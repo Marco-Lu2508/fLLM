@@ -321,7 +321,23 @@ int fllm_qgemm8_try(cudaStream_t s, const void *W, const float *X, float *Y, con
         if (const int rc = q8_launch<64, 32, 4, 1, 2, true>(s, w, x16, Y, bias, rows, cols, batch, part, part_bytes)) return rc;
         return q8_launch<64, 16, 4, 1, 3, true>(s, w, x16, Y, bias, rows, cols, batch, part, part_bytes);
     }
-    if (batch <= 64) return q8_launch<128, 64, 4, 1, 3, false>(s, w, x16, Y, bias, rows, cols, batch, part, part_bytes);
+    if (batch <= 64) {
+        if (const int rc = q8_launch<128, 64, 4, 1, 3, false>(s, w, x16, Y, bias, rows, cols, batch, part, part_bytes)) return rc;
+        // Turing: that tile does not fit into 64 KB of shared memory: two calls of up to 32 tokens (see above)
+        for (int b0 = 0; b0 < batch; b0 += 32) {
+            const int n = batch - b0 < 32 ? batch - b0 : 32;
+            const __half *xs = x16 + (size_t)b0 * cols;
+            float *ys = Y + (size_t)b0 * rows;
+            int rc = n <= 16 ? 0 : q8_launch<64, 32, 4, 1, 2, true>(s, w, xs, ys, bias, rows, cols, n, part, part_bytes);
+            if (!rc) {
+                for (int c0 = 0; c0 < n; c0 += 16) {
+                    const int m = n - c0 < 16 ? n - c0 : 16;
+                    if (!q8_launch<64, 16, 4, 1, 3, true>(s, w, xs + (size_t)c0 * cols, ys + (size_t)c0 * rows, bias, rows, cols, m, part, part_bytes)) return 0;
+                }
+            }
+        }
+        return 1;
+    }
     auto run = [&](int i) -> int {
         switch (i) {
             case 0: {
