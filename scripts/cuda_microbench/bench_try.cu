@@ -1,6 +1,7 @@
 // The engine entry point fllm_mmvq_try (mmvq.cu) for 1..16 tokens of Q4_K on a Turing card: the int8 tensor-core path (qmma_small.cu) against the dp4a kernels of mmvq.cu
 // (FLLM_CUDA_NO_QS=1 as environment of the run switches the new path off for the reference row).
 // Build from rust/engine/cuda:  nvcc -arch=sm_75 -O3 -std=c++17 -I. -w ../../../scripts/cuda_microbench/bench_try.cu -o /tmp/bench_try
+#include "qgemm4k.cu"
 #include "mmvq.cu"
 #include "qmma_small.cu"
 
@@ -84,7 +85,20 @@ int main() {
             cudaEventSynchronize(e1);
             float ms;
             cudaEventElapsedTime(&ms, e0, e1);
-            printf("  batch %2d: %s  fllm_mmvq_try (quantize + gemv) %6.1f us  err max/rms %.1e\n", batch, ok ? "taken   " : "DECLINED", ms * 10.0, maxd / sqrt(sumsq / ref.size()));
+            // the GEMM the engine used for these batches before (qgemm4k.cu, FP16 mma, Turing tile)
+            double us_old = -1;
+            if (batch >= 2) {
+                for (int i = 0; i < 5; i++) fllm_qgemm4k_try(s, W, X, Y, bias, rows, cols, batch, scratch, scratch_bytes);
+                cudaEventRecord(e0, s);
+                for (int i = 0; i < 100; i++) fllm_qgemm4k_try(s, W, X, Y, bias, rows, cols, batch, scratch, scratch_bytes);
+                cudaEventRecord(e1, s);
+                cudaEventSynchronize(e1);
+                float ms2;
+                cudaEventElapsedTime(&ms2, e0, e1);
+                us_old = ms2 * 10.0;
+            }
+            printf("  batch %2d: %s  fllm_mmvq_try %6.1f us (%4.0f GB/s)  err max/rms %.1e   qgemm4k %6.1f us\n", batch, ok ? "declined" : "ok      ", ms * 10.0,
+                   wbytes / (ms * 10.0 * 1e-6) / 1e9, maxd / sqrt(sumsq / ref.size()), us_old);
         }
         cudaFree(W); cudaFree(X); cudaFree(Y); cudaFree(bias);
     }
