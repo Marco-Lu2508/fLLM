@@ -945,3 +945,8 @@ GPU time by kernel: `qgemm8_sb<64,16,4,1,2>` 69.8 % (21690 launches, 113 us on a
 attention 2.9 %, split-K reduction 2.5 %, everything else under 1.5 % each; no generic FP32 `gemm_kernel` left. The weights are already converted with the 0x6400 magic-number trick
 (qgemm8.cu), so the remaining gap to vLLM's GPTQ-Int8 at 8 to 32 users with short prompts (0.80 / 0.83 / 0.67) is the structure of the tile kernel on Turing (64 KB shared memory,
 4 warps per SM), not an instruction-level detail; earlier tries (32-row tile, dp4a kernel, int8 tensor-core GEMM, FP16 activations) are listed above and did not help.
+
+### Correction: what the earlier fLLM-against-vLLM tables do and do not show
+The tables above that put fLLM Q4_K_M against vLLM AWQ and fLLM Q8_0 against vLLM GPTQ-Int8 compare **different weight formats** (different bits per weight, different
+kernels, different rounding): they say how the two engines perform at about the same model size, **not** whether fLLM is faster for the same weights. A claim of "faster than vLLM in
+a quantization" needs the same format on both sides: the same GGUF file (vLLM loads GGUF) or the same AWQ / GPTQ checkpoint (fLLM imports them). The next section does that.
