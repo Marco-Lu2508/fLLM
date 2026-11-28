@@ -884,3 +884,19 @@ The same projection shapes ran in `qgemm4k_sb` (24 rows-blocks: 41 us) and in th
 Cause: for 33..64 tokens (prefill of new users mixed into the step) the 64-token tile needs 2 * (64*144 + 64*512) = 83968 bytes of shared memory, Turing has 65536, so
 `launch_sb` returned 0 and `fllm_cuda_linear` fell through to the generic FP32 kernel; the same in qgemm6k (96 KB), qgemm5k and, for the 128 x 64 tile, qgemm8.
 Fix (commit a7d386b): two tiles of at most 32 tokens when the 64-token tile does not fit. Measured next.
+
+### T4: 33..64-token GEMM tiles on Turing, end to end (commit a7d386b, Qwen2.5-1.5B Q4_K_M)
+nsys at 16 users after the fix: no generic FP32 `gemm_kernel` left (it was 62 % of the GPU time), 7364 decode steps in the same 12 s window against 5320 before (+38 %).
+Staggered load (N workers, each sends the next request as soon as the last answered; 96 generated tokens, prompts of about 20 tokens; total tokens per second
+= prompt + generated, median of 3 windows of 15 s; old / new / old, old with `FLLM_CUDA_NO_QS=1`; same server flags, `--max-seqs 32`):
+
+| users | old (1st) | new | old (2nd) | new vs mean of old |
+|---|---|---|---|---|
+| 4 | 974 | 951 | 1002 | -4 % (noise) |
+| 8 | 1109 | 1416 | 1086 | +29 % |
+| 16 | 1439 | 2250 | 1515 | +52 % |
+| 32 | 2040 | 2985 | 2209 | +40 % |
+
+For orientation only (other harness, 32-token prompts, vLLM 0.34.0 AWQ, same GPU, earlier today): 4 users 719, 16 users 2124, 32 users 2882. fLLM is now above those numbers at 16 and 32 users with a
+similar load shape, but the two clients are not the same, so this is not a verdict; the same-harness comparison with vLLM is still to be run. The simultaneous-start run (all users start together, no
+33..64-token steps) showed no difference (606 / 629 / 581 at 16 users), as expected. At 4 users, nothing changed; the gap there (decode of 4 tokens, mmvq) is open.
