@@ -986,3 +986,17 @@ vLLM 0.34.0, same session and client: GPTQ-Int8 622 / 1077 / 1780 / 2339, GPTQ-I
 FP16 checkpoint (`Qwen/Qwen2.5-1.5B-Instruct`, same session and client): fLLM 408 / 700 / 1105 / 2000 against vLLM 466 / 887 / 1492 / 2233: fLLM / vLLM = 0.88 / 0.79 / 0.74 / 0.90.
 **With FP16 weights fLLM is behind in this load (short prompts, staggered arrivals)**; the older FP16 table above (all users start together, 96 generated tokens) was level, so
 the difference is the load shape: new requests arriving while others decode (mixed prompt and decode steps) are slower in fLLM.
+
+GPTQ-Int8 checkpoint with the converter that keeps it as Q8_0 (commit 8c94149), fLLM, same session and client: 512 / 751 / 1385 / 1629 (before, expanded to F16: 425 / 783 / 1177 / 1926).
+vLLM on the same checkpoint: 622 / 1077 / 1780 / 2339. fLLM / vLLM = 0.82 / 0.70 / 0.78 / 0.70. The Q8_0 form helps at 4 and 16 users (+20 %, +18 %) and does not at 8 and 32
+(-4 %, -15 %: in the F16 form those steps run the FP16 tensor-core GEMM, which is better at 32 tokens than the Q8_0 tile kernel). **For 8-bit weights fLLM stays 18 to 30 % behind vLLM
+on this load**; the 8-bit tile kernel on Turing (4 warps per SM, dequantization in the loop) remains the open item.
+
+Summary of the identical-weights comparisons on the T4 (Qwen2.5-1.5B, short prompts, staggered load, 4 / 8 / 16 / 32 users), fLLM / vLLM:
+
+| weights | 4 | 8 | 16 | 32 |
+|---|---|---|---|---|
+| AWQ (4 bit) | 1.18 | 1.04 | 1.05 | 1.14 |
+| GPTQ-Int4 | 1.26 | 1.16 | 1.12 | 1.20 |
+| GPTQ-Int8 (Q8_0 form) | 0.82 | 0.70 | 0.78 | 0.70 |
+| FP16 | 0.88 | 0.79 | 0.74 | 0.90 |
