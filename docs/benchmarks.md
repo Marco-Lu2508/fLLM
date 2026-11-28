@@ -858,3 +858,9 @@ checksummed, all tile shapes of a kernel give the same result bit for bit):
   fewer instructions per weight).
 - Variant 2 of the Q4_K kernel (`QG_VARIANT=2`, half2 scale arithmetic) is bit-identical to variant 0 in all 64 shape / batch / tile combinations and 10 % faster for the
   large projections (95 -> 84 us): now the default (commit `5283bfe`).
+
+### T4: what limits the int8-mma small-batch Q4_K kernel (qmma_small.cu, gate 8960x1536, batch 5)
+Debug switches remove one part of the work (results are wrong on purpose, timing only): full 67 us (115 GB/s); no activation loads 48 us; no mma 57 us; no scale update 50 us;
+all three removed 47 us (163 GB/s). So even with zero compute the weight-load pattern (8 rows x 4 lanes, 8-byte loads, plus the split-K reduce kernel) stops at ~160 GB/s;
+the compute parts add ~20 us on top because they are not overlapped with the loads. The way to the bandwidth limit is a better weight stream (16-byte row-contiguous loads staged
+through registers/smem, fused split-K reduction), not faster arithmetic.
