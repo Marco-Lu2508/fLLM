@@ -846,3 +846,15 @@ Kernel-level findings for the quantized small-batch decode (Tesla T4, `scripts/c
 End to end effect of the 128-row, 8-warp Q4_K tile on Turing (same T4 session, Qwen2.5-1.5B Q4_K_M, short prompt, total tokens per second with 2 / 4 / 6 / 8 / 12 / 16 / 32
 users): before 407 / 632 / 666 / 922 / 1178 / 1512 / 2269, after 405 / 640 / 690 / 961 / 1215 / 1609 / 2313 (+4 %, +3 %, +6 %, +2 % from 6 to 32 users; 2 and 4 users
 run the dp4a kernel and are unchanged). A small gain, not the 2x that the bandwidth ceiling would allow.
+
+Same micro-benchmark (Tesla T4, shapes of Qwen2.5-1.5B, 5 to 32 tokens) for the Q8_0 and Q6_K GEMM kernels (`scripts/cuda_microbench/bench_q8.cu`, `bench_q6k.cu`; results are
+checksummed, all tile shapes of a kernel give the same result bit for bit):
+
+- Q8_0, 14.6 MB gate / up projection: 123 / 124 / 129 us with 5 / 8 / 16 tokens (113 to 119 GB/s, about 45 % of the 250 GB/s ceiling), 204 / 207 us with 24 / 32 tokens
+  (two 16-token passes, because the 32-token tile of `fllm_qgemm8_try` needs 67 KB of shared memory and declines on Turing; a 128-row non-staged tile takes the same time).
+  The tile now used is the fastest of the ones that fit (32 rows: +42 %, 128 rows with 8 warps: +78 %, 128 rows with 4 warps: +143 %).
+- Q6_K, 12 MB gate / up projection: 161 to 168 us with 5 to 16 tokens (about 73 GB/s, 30 % of the ceiling), 211 us with 24 / 32 tokens; the 128-row tiles do not fit into
+  the 64 KB (they decline). Nothing to gain from a different tile there, the kernel needs the same restructuring as the Q4_K one (more warps per SM at the same shared memory,
+  fewer instructions per weight).
+- Variant 2 of the Q4_K kernel (`QG_VARIANT=2`, half2 scale arithmetic) is bit-identical to variant 0 in all 64 shape / batch / tile combinations and 10 % faster for the
+  large projections (95 -> 84 us): now the default (commit `5283bfe`).
