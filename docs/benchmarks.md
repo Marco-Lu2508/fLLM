@@ -900,3 +900,17 @@ Staggered load (N workers, each sends the next request as soon as the last answe
 For orientation only (other harness, 32-token prompts, vLLM 0.34.0 AWQ, same GPU, earlier today): 4 users 719, 16 users 2124, 32 users 2882. fLLM is now above those numbers at 16 and 32 users with a
 similar load shape, but the two clients are not the same, so this is not a verdict; the same-harness comparison with vLLM is still to be run. The simultaneous-start run (all users start together, no
 33..64-token steps) showed no difference (606 / 629 / 581 at 16 users), as expected. At 4 users, nothing changed; the gap there (decode of 4 tokens, mmvq) is open.
+
+### T4, same client, same session: fLLM Q4_K_M against vLLM 0.34.0 AWQ (Qwen2.5-1.5B-Instruct, short prompts, staggered load)
+Client: N workers, each sends the next request when the last was answered, 96 generated tokens, prompts of about 20 tokens, total tokens per second (prompt + generated), median of 3
+windows of 15 s after a warm-up. fLLM commit a7d386b (`--max-seqs 32`, 4096 context), vLLM `--dtype float16 --max-num-seqs 32 --max-model-len 4096 --gpu-memory-utilization 0.8`.
+The weight formats differ (Q4_K_M re-encoded 4.8 bits against AWQ 4 bit with FP16 activations): same size class, not the same numbers.
+
+| users | vLLM AWQ | fLLM Q4_K_M | fLLM / vLLM |
+|---|---|---|---|
+| 4 | 755 | 951 | 1.26 |
+| 8 | 1293 | 1416 | 1.10 |
+| 16 | 2030 | 2250 | 1.11 |
+| 32 | 2292 | 2985 | 1.30 |
+
+Not measured with this client: other quantizations, long contexts, MoE, other GPUs.
