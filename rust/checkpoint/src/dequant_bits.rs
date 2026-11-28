@@ -86,7 +86,9 @@ impl GptqBits {
     /// 8-bit codes whose `code - zero` fits a signed byte, one scale per whole `Q8_0` block (32 inputs), no activation reordering:
     /// then `Q8_0` stores every value exactly (up to the f16 rounding of the scale), at half the bytes of F16.
     pub(crate) fn q8_0_ok(&self) -> bool {
-        if self.bits != 8 || self.g_idx.is_some() || !self.in_features.is_multiple_of(32) || !self.group.is_multiple_of(32) {
+        // AutoGPTQ always stores `g_idx`; without activation reordering it is just `input / group`
+        let trivial_g_idx = self.g_idx.as_ref().is_none_or(|t| t.iter().enumerate().all(|(i, &g)| g as usize == i / self.group));
+        if self.bits != 8 || !trivial_g_idx || !self.in_features.is_multiple_of(32) || !self.group.is_multiple_of(32) {
             return false;
         }
         let groups = self.in_features.div_ceil(self.group);
@@ -1414,6 +1416,13 @@ mod tests {
         let scales: Vec<f32> = (0..groups * outf).map(|k| half::f16::from_f32(0.01 + k as f32 * 0.003).to_f32()).collect();
         let d = GptqBits::new({ let n = qw.len(); Payload::Owned(Arc::new(qw), 0..n) }, { let n = qz.len(); Payload::Owned(Arc::new(qz), 0..n) }, scales, None, 8, group, inf, outf, false).unwrap();
         assert!(d.q8_0_ok());
+        // a stored but trivial g_idx (AutoGPTQ without act-order) changes nothing
+        let trivial: Vec<u32> = (0..inf).map(|i| (i / group) as u32).collect();
+        let d_idx = GptqBits::new(d.qweight.clone(), d.qzeros.clone(), d.scales.clone(), Some(trivial), 8, group, inf, outf, false).unwrap();
+        assert!(d_idx.q8_0_ok());
+        let reordered: Vec<u32> = (0..inf).map(|i| ((i + 1) / group % (inf / group)) as u32).collect();
+        let d_act = GptqBits::new(d.qweight.clone(), d.qzeros.clone(), d.scales.clone(), Some(reordered), 8, group, inf, outf, false).unwrap();
+        assert!(!d_act.q8_0_ok());
         for o in 0..outf {
             let mut row = Vec::new();
             d.encode_q8_0_row(o, &mut row).unwrap();
