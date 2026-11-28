@@ -900,7 +900,7 @@ pub fn prepare_checkpoint(
                 let with_input = parts.iter().filter(|t| t.input_scale().is_some()).count();
                 parts.iter().all(|t| t.fits_gguf_blocks()) && (with_input == 0 || with_input == parts.len())
             });
-        let q8_0 = preserve && packed.sym_int().is_some_and(|t| t.q8_0_ok());
+        let q8_0 = preserve && (packed.sym_int().is_some_and(|t| t.q8_0_ok()) || packed.gptq_q8_0().is_some());
         let mxfp4 = preserve && packed.mxfp4().is_some();
         // block-wise FP8 stays FP8 with its tile scales (`FP8B`): a matrix or a stack of equally shaped matrices, and a row permutation (the
         // RoPE reordering of some architectures) may only move whole tile rows, otherwise the weights are expanded

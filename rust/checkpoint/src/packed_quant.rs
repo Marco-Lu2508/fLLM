@@ -536,6 +536,14 @@ impl PackedData {
         }
     }
 
+    /// The GPTQ 8-bit tensor, if this is one whose values `Q8_0` blocks hold exactly.
+    pub(crate) fn gptq_q8_0(&self) -> Option<&crate::dequant_bits::GptqBits> {
+        match self {
+            Self::Dyn(t) => t.gptq_q8_0(),
+            _ => None,
+        }
+    }
+
     /// The MXFP4 tensor, if this is one.
     pub fn mxfp4(&self) -> Option<&crate::dequant::Mxfp4> {
         match self {

@@ -967,3 +967,9 @@ tuned Q8_0 kernels.)
 vLLM 0.34.0 cannot load the GGUF files used for the fLLM Q4_K_M / Q8_0 runs: `--load-format gguf` is rejected ("Load format `gguf` is not supported") and a local `.gguf` path
 is treated as a repository id. So **for GGUF quantizations there is no identical-weights comparison with vLLM**; the identical-weights comparisons that exist are AWQ (fLLM ahead by
 4 to 18 %), GPTQ-Int8 (fLLM behind by 20 to 35 %) and FP16 (earlier table, level). The earlier fLLM-Q4_K_M-against-AWQ and fLLM-Q8_0-against-GPTQ-Int8 tables are comparisons across formats.
+
+### GPTQ 8-bit checkpoints are now kept as Q8_0 (converter, `rust/checkpoint`)
+Cause of the GPTQ-Int8 gap measured above: the converter expanded AutoGPTQ 8-bit weights (`GptqBits`) to **F16** (twice the bytes, FP16 speed: 410 tokens/s at 4 users, the same as
+the FP16 model), while the symmetric integer weights of `compressed-tensors` were already written as `Q8_0`. A GPTQ 8-bit tensor whose scales cover whole 32-input blocks, without
+activation reordering and with `code - zero` inside a signed byte, now becomes `Q8_0` exactly (same values, f16 scale), at half the bytes and on the tuned Q8_0 kernels. Unit test:
+`gptq_8_bit_is_written_as_q8_0_without_changing_a_value`. Measurement of the speed on a T4 follows with the next build.
