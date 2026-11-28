@@ -963,3 +963,7 @@ fLLM / vLLM = 1.18 / 1.04 / 1.05 / 1.14. fLLM GGUF Q8_0 in the same session: 568
 Same GPTQ-Int8 checkpoint (`Qwen/Qwen2.5-1.5B-Instruct-GPTQ-Int8`), same session, same client: vLLM 592 / 1099 / 1744 / 2291 against fLLM 410 / 748 / 1131 / 1827 at 4 / 8 / 16 / 32 users:
 fLLM / vLLM = 0.69 / 0.68 / 0.65 / 0.80. **With identical GPTQ-Int8 weights fLLM is 20 to 35 % slower.** (The fLLM path for this checkpoint is the generic one for GPTQ weights, not the
 tuned Q8_0 kernels.)
+
+vLLM 0.34.0 cannot load the GGUF files used for the fLLM Q4_K_M / Q8_0 runs: `--load-format gguf` is rejected ("Load format `gguf` is not supported") and a local `.gguf` path
+is treated as a repository id. So **for GGUF quantizations there is no identical-weights comparison with vLLM**; the identical-weights comparisons that exist are AWQ (fLLM ahead by
+4 to 18 %), GPTQ-Int8 (fLLM behind by 20 to 35 %) and FP16 (earlier table, level). The earlier fLLM-Q4_K_M-against-AWQ and fLLM-Q8_0-against-GPTQ-Int8 tables are comparisons across formats.
