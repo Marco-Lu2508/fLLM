@@ -19,10 +19,6 @@ pub trait Dequant: Send + Sync + std::fmt::Debug {
     fn mlx(&self) -> Option<&crate::dequant_bits::MlxAffine> {
         None
     }
-    /// The GPTQ 8-bit tensor behind this reader when its values fit `Q8_0` blocks exactly (the converter then stores it as `Q8_0`, not as F16).
-    fn gptq_q8_0(&self) -> Option<&crate::dequant_bits::GptqBits> {
-        None
-    }
 }
 
 fn range(start: usize, len: usize, total: usize) -> Result<std::ops::Range<usize>, String> {

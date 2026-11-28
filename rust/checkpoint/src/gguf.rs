@@ -411,10 +411,10 @@ fn write_packed(w: &mut impl Write, t: &OutTensor, p: &PackedData) -> io::Result
         });
     }
     if t.dtype == "Q8_0" {
-        return write_packed_rows(w, t, |row, buf| match (p.sym_int(), p.gptq_q8_0()) {
-            (Some(s), _) => s.encode_q8_0_row(row, buf),
-            (None, Some(g)) => g.encode_q8_0_row(row, buf),
-            _ => Err("tensor cannot be stored as Q8_0".to_owned()),
+        return write_packed_rows(w, t, |row, buf| {
+            p.sym_int()
+                .ok_or_else(|| "tensor cannot be stored as Q8_0".to_owned())?
+                .encode_q8_0_row(row, buf)
         });
     }
     if t.dtype.starts_with("Q4ZP") {

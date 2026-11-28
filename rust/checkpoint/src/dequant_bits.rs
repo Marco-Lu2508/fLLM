@@ -33,7 +33,7 @@ fn floats(t: &Tensor) -> Result<Vec<f32>, String> {
 /// little-endian bit stream down the input dimension; `qzeros` `[groups, out * bits / 32]` the zero points of one group
 /// as a bit stream along the outputs. Version 1 stores `zero - 1`, version 2 (`gptq_v2`) stores `zero`.
 #[derive(Debug)]
-pub struct GptqBits {
+pub(crate) struct GptqBits {
     qweight: Payload,
     qzeros: Payload,
     scales: Vec<f32>,
@@ -82,71 +82,9 @@ impl GptqBits {
     }
 }
 
-impl GptqBits {
-    /// 8-bit codes whose `code - zero` fits a signed byte, one scale per whole `Q8_0` block (32 inputs), no activation reordering:
-    /// then `Q8_0` stores every value exactly (up to the f16 rounding of the scale), at half the bytes of F16.
-    pub(crate) fn q8_0_ok(&self) -> bool {
-        if self.bits != 8 || self.g_idx.is_some() || !self.in_features.is_multiple_of(32) || !self.group.is_multiple_of(32) {
-            return false;
-        }
-        let groups = self.in_features.div_ceil(self.group);
-        let zero_words = (self.out_features * 8).div_ceil(32);
-        let qz = self.qzeros.as_slice();
-        let mask = 0xffu32;
-        (0..groups).all(|g| {
-            (0..self.out_features).all(|o| {
-                let stored = read_bits(&qz[g * zero_words * 4..(g + 1) * zero_words * 4], o * 8, 8);
-                let zero = if self.stored_minus_one { (stored + 1) & mask } else { stored } as i32;
-                // codes are 0..=255: code - zero in -128..=127 for every code needs zero == 128 (anything else may overflow, so scan the codes of this group)
-                zero == 128 || self.codes_fit(g, o, zero)
-            })
-        })
-    }
-
-    fn codes_fit(&self, g: usize, o: usize, zero: i32) -> bool {
-        let qw = self.qweight.as_slice();
-        (g * self.group..((g + 1) * self.group).min(self.in_features)).all(|i| {
-            let word = &qw[((i / 4) * self.out_features + o) * 4..][..4];
-            let code = word[i % 4] as i32;
-            (-128..=127).contains(&(code - zero))
-        })
-    }
-
-    /// Append the `Q8_0` blocks of output row `row`: f16 scale, 32 signed codes.
-    pub(crate) fn encode_q8_0_row(&self, row: usize, dst: &mut Vec<u8>) -> Result<(), String> {
-        if row >= self.out_features {
-            return Err(format!("row {row} out of range"));
-        }
-        let groups_zero_words = (self.out_features * 8).div_ceil(32);
-        let qw = self.qweight.as_slice();
-        let qz = self.qzeros.as_slice();
-        for block in 0..self.in_features / 32 {
-            let g = block * 32 / self.group;
-            let stored = read_bits(&qz[g * groups_zero_words * 4..(g + 1) * groups_zero_words * 4], row * 8, 8);
-            let zero = if self.stored_minus_one { (stored + 1) & 0xff } else { stored } as i32;
-            let scale = self.scales[g * self.out_features + row];
-            dst.extend_from_slice(&half::f16::from_f32(scale).to_bits().to_le_bytes());
-            for k in 0..32 {
-                let i = block * 32 + k;
-                let word = &qw[((i / 4) * self.out_features + row) * 4..][..4];
-                let code = word[i % 4] as i32 - zero;
-                if !(-128..=127).contains(&code) {
-                    return Err("GPTQ code does not fit a Q8_0 byte".into());
-                }
-                dst.push(code as i8 as u8);
-            }
-        }
-        Ok(())
-    }
-}
-
 impl Dequant for GptqBits {
     fn element_count(&self) -> usize {
         self.in_features * self.out_features
-    }
-
-    fn gptq_q8_0(&self) -> Option<&GptqBits> {
-        self.q8_0_ok().then_some(self)
     }
 
     fn decode_chunk(&self, start: usize, dst: &mut [f32]) -> Result<(), String> {
@@ -1390,43 +1328,6 @@ mod tests {
         assert_eq!(mlx_dtype_name(fllm_gguf_probe::MlxAffine { bits: 4, group: 64, bf16: true }), "MLXA4G64B");
         for bad in ["MLXA", "MLXA7G64", "MLXA4G0", "MLXA4G48", "MLXAxG64", "Q4Z32"] {
             assert_eq!(mlx_dtype_id(bad), None, "{bad}");
-        }
-    }
-
-    #[test]
-    fn gptq_8_bit_is_written_as_q8_0_without_changing_a_value() {
-        let (inf, outf, group) = (64usize, 6usize, 32usize);
-        let groups = inf / group;
-        // qweight [in/4, out]: byte i % 4 of word (i / 4, o) is the code of input i; codes spread over the whole 0..=255 range, zero point 128 (stored as 127)
-        let mut qw = vec![0u8; inf / 4 * outf * 4];
-        for i in 0..inf {
-            for o in 0..outf {
-                qw[((i / 4) * outf + o) * 4 + i % 4] = ((i * 37 + o * 91 + 11) % 256) as u8;
-            }
-        }
-        let zero_words = (outf * 8).div_ceil(32);
-        let mut qz = vec![0u8; groups * zero_words * 4];
-        for g in 0..groups {
-            for o in 0..outf {
-                qz[g * zero_words * 4 + o] = 127;
-            }
-        }
-        let scales: Vec<f32> = (0..groups * outf).map(|k| half::f16::from_f32(0.01 + k as f32 * 0.003).to_f32()).collect();
-        let d = GptqBits::new({ let n = qw.len(); Payload::Owned(Arc::new(qw), 0..n) }, { let n = qz.len(); Payload::Owned(Arc::new(qz), 0..n) }, scales, None, 8, group, inf, outf, false).unwrap();
-        assert!(d.q8_0_ok());
-        for o in 0..outf {
-            let mut row = Vec::new();
-            d.encode_q8_0_row(o, &mut row).unwrap();
-            assert_eq!(row.len(), inf / 32 * 34);
-            let mut want = vec![0f32; inf];
-            d.decode_chunk(o * inf, &mut want).unwrap();
-            for (b, block) in row.chunks(34).enumerate() {
-                let s = half::f16::from_le_bytes([block[0], block[1]]).to_f32();
-                for k in 0..32 {
-                    let got = block[2 + k] as i8 as f32 * s;
-                    assert!((got - want[b * 32 + k]).abs() <= 1e-6, "row {o} block {b} value {k}: {got} against {}", want[b * 32 + k]);
-                }
-            }
         }
     }
 }
