@@ -92,7 +92,11 @@ qs_q4k_kernel(const uint8_t *__restrict__ Wt, const int8_t *__restrict__ Xq, con
 #pragma unroll
         for (int nt = 0; nt < NT; nt++) acc[r][nt][0] = acc[r][nt][1] = 0.f;
 
-    for (int sb = sb_lo + warp; sb < sb_hi; sb += W) {
+    // each warp takes a contiguous run of super-blocks: the 144-byte blocks of a row are then read one after the other by the same warp, so the sectors they share are
+    // fetched from DRAM once (round-robin over the warps read 1.8 times the weight bytes from DRAM)
+    const int wper = (sb_hi - sb_lo + W - 1) / W;
+    const int w_lo = sb_lo + warp * wper, w_hi = min(sb_hi, w_lo + wper);
+    for (int sb = w_lo; sb < w_hi; sb++) {
         uint4 hdr[R];
         uint2 qv[R][4];
 #pragma unroll
