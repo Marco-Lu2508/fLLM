@@ -632,6 +632,10 @@ int fllm_qgemm4k_try(cudaStream_t s, const void *W, const float *X, float *Y, co
 #ifndef QG_NO_SB
     if (batch > 16 && batch <= 32) return launch_sb<64, 32, 4, 1, 3>(s, w, x16, Y, bias, rows, cols, batch, part, part_bytes);
     if (batch > 32 && batch <= 64) return launch_sb<64, 64, 4, 1, 2>(s, w, x16, Y, bias, rows, cols, batch, part, part_bytes);
+    // Turing (64 KB of shared memory: one 64-row block per SM, four warps, one per scheduler): 128 rows and eight warps per block hide more latency, 10 to 20 %
+    // faster for 5..8 tokens and for the small projections up to 16 (Tesla T4, Qwen2.5-1.5B shapes, scripts/cuda_microbench); not for k / v (256 rows)
+    if (batch <= 16 && fllm_cc() < 80 && rows >= 1024 && (batch <= 8 || rows <= 2048))
+        return launch_sb<128, 16, 8, 1, 2>(s, w, x16, Y, bias, rows, cols, batch, part, part_bytes);
     if (batch <= 16) return launch_sb<QG_SB_BM, 16, QG_SB_WM, 1, QG_SB_ST>(s, w, x16, Y, bias, rows, cols, batch, part, part_bytes);
 #endif
     if (batch <= 16) return launch_cfg<QG_S_BM, 16, QG_S_WM, 1, QG_S_ST>(s, w, x16, Y, bias, rows, cols, batch, part, part_bytes);

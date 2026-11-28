@@ -827,3 +827,18 @@ tensor-core GEMM it would replace. It is slower from 16 users on, and because it
 GEMM in a third of the requests of a batch (24 greedy tokens), so it was reverted. The estimate that made it look promising (about 7 ms per pass from bandwidth and
 issue rate) did not hold: the shared-memory staging with a barrier per 256 columns and the register pressure of 16 tokens x 2 rows per lane cost more than the
 re-read of the weights they save.
+
+Kernel-level findings for the quantized small-batch decode (Tesla T4, `scripts/cuda_microbench`, Nsight Systems and Nsight Compute on the Q4_K_M 1.5B model):
+
+- Share of the GPU time with 4 users: `mmvq_q4k_kernel` 58.7 % (31 us per call), `mmvq_q6k_kernel` 13.1 %, attention 6.9 %, the generic FP32 `gemm_kernel` 6.1 %
+  (336 calls of 460 us in some layers); with 16 users `qgemm4k_sb_kernel` 53 % (44 us per call), `qgemm6k_sb_kernel` 13 %.
+- Bandwidth ceiling of this card for the same 7.7 MB of weights (gate / up / down projection): a pure streaming read reaches 248 to 265 GB/s (30 us). The
+  dp4a kernel (`mmvq`) takes 47 / 64 / 69 / 83 us with 1 / 2 / 3 / 4 tokens: it is instruction-bound from the second token on (time grows with every token). The
+  tensor-core kernel takes 114 us with 5 to 16 tokens almost independent of the batch size: 30 % of the ceiling.
+- Nsight Compute on `qgemm4k_sb_kernel<64, 16, 4, 1, 2>` (8960 x 1536, 16 tokens): occupancy 12.5 % (4 warps per SM, one per scheduler: 34.8 KB of shared memory per block
+  allows one block), a scheduler issues every 3.5 cycles (28 % of the cycles), stalls 29 % long scoreboard, 20 % fixed-latency dependency, 7 % barrier; DRAM 31 %,
+  compute 24.5 %: latency-bound with about 8 instructions per weight (about twice the dequantization needs). A tail of 3.5 waves wastes up to 25 %.
+- More stages (3) and smaller tiles (32 rows, 2 warps) are slower (more activation traffic per weight, same occupancy); 128 rows with 8 warps is 10 to 20 % faster for
+  5 to 8 tokens and for the small projections (1536 x 1536: 12.3 -> 9.6 us), equal for the big ones at 16 tokens, 17 % slower for k / v (256 rows): used on Turing for
+  rows >= 1024 (commit after `d749c0d`).
+- What would close the rest is a restructured kernel (more warps per SM at the same shared memory, about half the instructions per weight), not a parameter.
