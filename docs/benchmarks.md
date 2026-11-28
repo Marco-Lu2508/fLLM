@@ -864,3 +864,8 @@ Debug switches remove one part of the work (results are wrong on purpose, timing
 all three removed 47 us (163 GB/s). So even with zero compute the weight-load pattern (8 rows x 4 lanes, 8-byte loads, plus the split-K reduce kernel) stops at ~160 GB/s;
 the compute parts add ~20 us on top because they are not overlapped with the loads. The way to the bandwidth limit is a better weight stream (16-byte row-contiguous loads staged
 through registers/smem, fused split-K reduction), not faster arithmetic.
+
+### T4: fllm_mmvq_try with the int8-mma Q4_K kernel against the FP16 GEMM it replaces (bench_try.cu, quantization of the activations included)
+Qwen2.5-1.5B shapes, us per call, new path / qgemm4k: gate 8960x1536 batch 5: 69.9 / 86.9, batch 8: 73.5 / 90.1, batch 12: 97.8 / 106.9, batch 16: 101.8 / 108.4;
+down 1536x8960 batch 8: 78.6 / 94.5; 1536x1536 batch 8: 21.3 / 21.9 but batch 12-16: 33 / 22 (slower). Results agree with the dp4a kernels to 1e-6 (relative to the rms).
+So the new kernel takes 5..8 tokens (-18 %) and Q4_K 9..16 tokens stay on qgemm4k. Includes the ~10 us quantization kernel, which a fused norm+quant would remove.
