@@ -195,17 +195,22 @@ static int qs_sm_count() {
     return sms;
 }
 
-// target: at least `QS_BLOCKS_PER_SM` blocks per SM, split along k where the rows alone do not give that
-#ifndef QS_BLOCKS_PER_SM
-#define QS_BLOCKS_PER_SM 3
-#endif
+// target: at least `bpsm` blocks per SM (FLLM_QS_BPSM, default 3), split along k where the rows alone do not give that
+static int qs_default_bpsm() {
+    static const int v = [] {
+        const char *e = getenv("FLLM_QS_BPSM");
+        const int n = e ? atoi(e) : 3;
+        return n >= 1 && n <= 16 ? n : 3;
+    }();
+    return v;
+}
 
 template <int NT, int R, int W>
 static int qs_launch_q4k(cudaStream_t s, const uint8_t *w, const int8_t *xq, const float2 *xs, float *Y, const float *bias, int rows, int cols, int batch, float *part,
-                         size_t part_bytes) {
+                         size_t part_bytes, int bpsm = qs_default_bpsm()) {
     const int row_blocks = (rows + 8 * R - 1) / (8 * R);
     const int nsb = cols >> 8;
-    int splits = (QS_BLOCKS_PER_SM * qs_sm_count() + row_blocks - 1) / row_blocks;
+    int splits = (bpsm * qs_sm_count() + row_blocks - 1) / row_blocks;
     if (splits > 8) splits = 8;
     if (splits > nsb / (2 * W) && nsb / (2 * W) >= 1) splits = nsb / (2 * W);
     if (splits < 1) splits = 1;

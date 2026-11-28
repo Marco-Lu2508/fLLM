@@ -118,6 +118,28 @@ int main() {
             printf("  batch %2d: new %6.1fus %4.0fGB/s  err max/rms %.2e (ref rms %.3g)%s", batch, us, wbytes / (us * 1e-6) / 1e9, maxd / rms, rms, ok ? "" : " DECLINED");
             if (us_ref > 0) printf("   dp4a %6.1fus %4.0fGB/s", us_ref, wbytes / (us_ref * 1e-6) / 1e9);
             printf("\n");
+            // tuning sweep of the tile shape: rows per warp (R), warps per block (W), blocks per SM aimed at (bpsm)
+            if (batch == 8 || batch == 16 || batch == 32) {
+                printf("    sweep (R,W,bpsm -> us):");
+                auto timeit = [&](auto f) {
+                    for (int i = 0; i < 3; i++) f();
+                    cudaEventRecord(e0, s);
+                    for (int i = 0; i < 50; i++) f();
+                    cudaEventRecord(e1, s);
+                    cudaEventSynchronize(e1);
+                    float m;
+                    cudaEventElapsedTime(&m, e0, e1);
+                    return m * 20.0;
+                };
+                for (int bp : {2, 3, 4, 6}) {
+#define SW(NTV, RV, WV) printf(" %d,%d,%d->%.0f", RV, WV, bp, timeit([&] { qs_launch_q4k<NTV, RV, WV>(s, (const uint8_t *)W, xq, xs, Ynew, nullptr, rows, cols, batch, part, part_bytes, bp); }))
+                    if (batch == 8) { SW(1, 2, 2); SW(1, 2, 4); SW(1, 4, 2); SW(1, 4, 4); }
+                    if (batch == 16) { SW(2, 2, 2); SW(2, 2, 4); SW(2, 4, 2); SW(2, 4, 4); }
+                    if (batch == 32) { SW(4, 1, 2); SW(4, 1, 4); SW(4, 2, 2); SW(4, 2, 4); }
+#undef SW
+                }
+                printf("\n");
+            }
         }
         cudaFree(W);
         cudaFree(xf);
