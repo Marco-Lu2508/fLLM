@@ -19,7 +19,9 @@
 #endif
 
 __device__ __forceinline__ void qs_mma(int &c0, int &c1, uint32_t a, uint32_t b) {
-#if QS_TC
+#ifdef QS_DBG_NOMMA
+    c0 += (int)(a ^ b); c1 += (int)(a + b);
+#elif QS_TC
     asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0, %1}, {%2}, {%3}, {%0, %1};\n" : "+r"(c0), "+r"(c1) : "r"(a), "r"(b));
 #else
     (void)c0; (void)c1; (void)a; (void)b;
@@ -118,11 +120,19 @@ qs_q4k_kernel(const uint8_t *__restrict__ Wt, const int8_t *__restrict__ Xq, con
             float2 sx[NT][2];
 #pragma unroll
             for (int nt = 0; nt < NT; nt++) {
+#ifdef QS_DBG_NOX
+                xb[nt] = make_uint2(0x01010101u * (unsigned)(q + 1), 0x01010101u);
+#else
                 xb[nt] = tv[nt] ? __ldg(reinterpret_cast<const uint2 *>(xp[nt] + (size_t)sb * 256 + 64 * j + 32 * hi)) : make_uint2(0u, 0u);
+#endif
 #pragma unroll
                 for (int c = 0; c < 2; c++) {
                     const int t = nt * 8 + kq * 2 + c;
+#ifdef QS_DBG_NOX
+                    sx[nt][c] = make_float2(0.5f, 0.25f);
+#else
                     sx[nt][c] = t < batch ? __ldg(Xs + (size_t)t * sg + sb * 8 + q) : make_float2(0.f, 0.f);
+#endif
                 }
             }
 #pragma unroll
@@ -143,7 +153,13 @@ qs_q4k_kernel(const uint8_t *__restrict__ Wt, const int8_t *__restrict__ Xq, con
 #pragma unroll
                 for (int nt = 0; nt < NT; nt++)
 #pragma unroll
-                    for (int c = 0; c < 2; c++) acc[r][nt][c] += ds * sx[nt][c].x * (float)ia[nt][c] - dm * sx[nt][c].y;
+                    for (int c = 0; c < 2; c++) {
+#ifdef QS_DBG_NOSC
+                        acc[r][nt][c] += (float)ia[nt][c];
+#else
+                        acc[r][nt][c] += ds * sx[nt][c].x * (float)ia[nt][c] - dm * sx[nt][c].y;
+#endif
+                    }
             }
         }
         if (PF) {

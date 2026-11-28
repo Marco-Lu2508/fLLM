@@ -118,6 +118,7 @@ int main() {
             printf("  batch %2d: new %6.1fus %4.0fGB/s  err max/rms %.2e (ref rms %.3g)%s", batch, us, wbytes / (us * 1e-6) / 1e9, maxd / rms, rms, ok ? "" : " DECLINED");
             if (us_ref > 0) printf("   dp4a %6.1fus %4.0fGB/s", us_ref, wbytes / (us_ref * 1e-6) / 1e9);
             printf("\n");
+#ifndef QS_BENCH_ONLY
             // tuning sweep of the tile shape: rows per warp (R), warps per block (W), blocks per SM aimed at (bpsm)
             if (batch == 8 || batch == 16 || batch == 32) {
                 printf("    sweep (R,W,bpsm -> us):");
@@ -140,6 +141,7 @@ int main() {
                 }
                 printf("\n");
             }
+#endif
         }
         cudaFree(W);
         cudaFree(xf);
