@@ -60,7 +60,8 @@ __device__ __forceinline__ void qs_scmin(const uint4 &h, int g, float &sc, float
 
 // Q4_K (144-byte blocks: d, dmin, 12 scale bytes, 128 nibble bytes). NT: tiles of 8 tokens, R: tiles of 8 rows per warp, W: warps of a block that share the k range.
 // grid.x = row blocks of 8 * R rows, grid.y = k slices (split-K: then Y holds splits partial results, summed by qs_reduce_kernel).
-template <int NT, int R, int W, bool PF>
+// IND: the W warps of a block are independent (each owns 8 * R rows and the whole k slice, no reduction); else they share the rows and split the k slice
+template <int NT, int R, int W, bool PF, bool IND>
 __global__ void __launch_bounds__(W * 32)
 qs_q4k_kernel(const uint8_t *__restrict__ Wt, const int8_t *__restrict__ Xq, const float2 *__restrict__ Xs, float *__restrict__ Y, const float *__restrict__ bias,
               int rows, int cols, int batch) {
@@ -68,7 +69,7 @@ qs_q4k_kernel(const uint8_t *__restrict__ Wt, const int8_t *__restrict__ Xq, con
     const int kq = lane & 3, rr = lane >> 2;
     const int nsb = cols >> 8, sg = cols >> 5;
     const size_t rowb = (size_t)nsb * 144;
-    const int row_base = blockIdx.x * (8 * R);
+    const int row_base = IND ? (blockIdx.x * W + warp) * (8 * R) : blockIdx.x * (8 * R);
     const uint8_t *rp[R];
 #pragma unroll
     for (int r = 0; r < R; r++) {
@@ -93,8 +94,8 @@ qs_q4k_kernel(const uint8_t *__restrict__ Wt, const int8_t *__restrict__ Xq, con
         for (int nt = 0; nt < NT; nt++) acc[r][nt][0] = acc[r][nt][1] = 0.f;
 
     // each warp takes a contiguous run of super-blocks: the 144-byte blocks of a row are then read one after the other by the same warp
-    const int wper = (sb_hi - sb_lo + W - 1) / W;
-    const int w_lo = sb_lo + warp * wper, w_hi = min(sb_hi, w_lo + wper);
+    const int wper = IND ? (sb_hi - sb_lo) : (sb_hi - sb_lo + W - 1) / W;
+    const int w_lo = IND ? sb_lo : sb_lo + warp * wper, w_hi = IND ? sb_hi : min(sb_hi, w_lo + wper);
     uint4 hdr[R], hdr_n[R];
     uint2 qv[R][4], qv_n[R][4];
     auto load_tile = [&](int sb, uint4 (&h)[R], uint2 (&q)[R][4]) {
@@ -157,8 +158,8 @@ qs_q4k_kernel(const uint8_t *__restrict__ Wt, const int8_t *__restrict__ Xq, con
         }
     }
     // the W warps of the block hold partial sums of the same outputs
-    __shared__ float red[W > 1 ? W - 1 : 1][R * NT * 2][32];
-    if (W > 1) {
+    __shared__ float red[(!IND && W > 1) ? W - 1 : 1][R * NT * 2][32];
+    if (!IND && W > 1) {
         if (warp > 0) {
 #pragma unroll
             for (int r = 0; r < R; r++)
@@ -223,18 +224,19 @@ static int qs_default_bpsm() {
     return v;
 }
 
-template <int NT, int R, int W, bool PF = true>
+template <int NT, int R, int W, bool PF = true, bool IND = false>
 static int qs_launch_q4k(cudaStream_t s, const uint8_t *w, const int8_t *xq, const float2 *xs, float *Y, const float *bias, int rows, int cols, int batch, float *part,
                          size_t part_bytes, int bpsm = qs_default_bpsm()) {
-    const int row_blocks = (rows + 8 * R - 1) / (8 * R);
+    const int row_blocks = (rows + 8 * R * (IND ? W : 1) - 1) / (8 * R * (IND ? W : 1));
     const int nsb = cols >> 8;
     int splits = (bpsm * qs_sm_count() + row_blocks - 1) / row_blocks;
     if (splits > 8) splits = 8;
-    if (splits > nsb / (2 * W) && nsb / (2 * W) >= 1) splits = nsb / (2 * W);
+    const int kmin = IND ? 2 : 2 * W;
+    if (splits > nsb / kmin && nsb / kmin >= 1) splits = nsb / kmin;
     if (splits < 1) splits = 1;
     while (splits > 1 && (size_t)splits * batch * rows * sizeof(float) > part_bytes) splits--;
     const dim3 grid(row_blocks, splits), block(W * 32);
-    qs_q4k_kernel<NT, R, W, PF><<<grid, block, 0, s>>>(w, xq, xs, splits > 1 ? part : Y, bias, rows, cols, batch);
+    qs_q4k_kernel<NT, R, W, PF, IND><<<grid, block, 0, s>>>(w, xq, xs, splits > 1 ? part : Y, bias, rows, cols, batch);
     if (splits > 1) {
         const size_t count = (size_t)batch * rows;
         qs_reduce_kernel<<<(unsigned)((count + 255) / 256), 256, 0, s>>>(part, Y, bias, rows, count, splits);
