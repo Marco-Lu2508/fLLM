@@ -956,3 +956,6 @@ Same client as above (short prompts, staggered load, total tokens per second at 
 - AWQ checkpoint `Qwen/Qwen2.5-1.5B-Instruct-AWQ` loaded directly: 897 / 1419 / 2150 / 2829
 - GPTQ-Int8 checkpoint `Qwen/Qwen2.5-1.5B-Instruct-GPTQ-Int8` loaded directly: 410 / 748 / 1131 / 1827
 - GGUF Q4_K_M: 1025 / 1428 / 2325 / 3044
+
+Same AWQ checkpoint (`Qwen/Qwen2.5-1.5B-Instruct-AWQ`), same session, same client: vLLM 0.34.0 757 / 1359 / 2056 / 2479 against fLLM 897 / 1419 / 2150 / 2829 at 4 / 8 / 16 / 32 users:
+fLLM / vLLM = 1.18 / 1.04 / 1.05 / 1.14. fLLM GGUF Q8_0 in the same session: 568 / 846 / 1416 / 1508.
