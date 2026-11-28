@@ -921,3 +921,13 @@ session were lost when the Colab runtime expired before the results were copied;
 
 ### T4, same client, long prompts (about 900 tokens of random words per request, unique, 96 generated tokens): fLLM (commit a7d386b)
 Total tokens per second (prompt + generated), 4 / 16 users: Q4_K_M 3863 / 3861, Q8_0 2247 / 2897. The vLLM numbers for the same load follow.
+
+### T4, same client: fLLM Q8_0 against vLLM 0.34.0 GPTQ-Int8 (short prompts, staggered load, total tokens per second)
+| users | vLLM GPTQ-Int8 | fLLM Q8_0 | fLLM / vLLM |
+|---|---|---|---|
+| 4 | 610 | 586 | 0.96 |
+| 8 | 1072 | 863 | 0.80 |
+| 16 | 1732 | 1440 | 0.83 |
+| 32 | 2310 | 1548 | 0.67 |
+
+**fLLM is behind on 8-bit weights with short prompts**, by 4 % (4 users) to 33 % (32 users). Q4_K_M is ahead (see above), so the next target is the Q8_0 path for 5..32 tokens.
