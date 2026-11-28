@@ -973,3 +973,8 @@ Cause of the GPTQ-Int8 gap measured above: the converter expanded AutoGPTQ 8-bit
 the FP16 model), while the symmetric integer weights of `compressed-tensors` were already written as `Q8_0`. A GPTQ 8-bit tensor whose scales cover whole 32-input blocks, without
 activation reordering and with `code - zero` inside a signed byte, now becomes `Q8_0` exactly (same values, f16 scale), at half the bytes and on the tuned Q8_0 kernels. Unit test:
 `gptq_8_bit_is_written_as_q8_0_without_changing_a_value`. Measurement of the speed on a T4 follows with the next build.
+
+### T4, identical checkpoints, new session (fLLM commit fb228a4, same client, 4 / 8 / 16 / 32 users, total tokens per second)
+fLLM, GPTQ-Int4 checkpoint (`Qwen/Qwen2.5-1.5B-Instruct-GPTQ-Int4`): 1011 / 1639 / 2443 / 3137.
+fLLM, GPTQ-Int8 checkpoint with the converter of that commit (still expanded to F16, see the warning of the converter; control for the Q8_0 conversion): 425 / 783 / 1177 / 1926.
+The vLLM side and the FP16 checkpoint follow.
