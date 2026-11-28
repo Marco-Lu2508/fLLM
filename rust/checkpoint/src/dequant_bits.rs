@@ -43,7 +43,15 @@ pub struct GptqBits {
     in_features: usize,
     out_features: usize,
     stored_minus_one: bool,
+    /// Codes of a window of output rows (`[first row, rows * in_features bytes]`): `qweight` runs down the input dimension per output column, so the rows are
+    /// transposed a window at a time (contiguous reads) instead of one byte per cache miss.
+    q8z_window: std::sync::Mutex<(usize, Vec<u8>)>,
+    /// `q8z_group()` scans all scales and the group index once; the encoder asks for every row.
+    q8z_checked: std::sync::OnceLock<Option<usize>>,
 }
+
+/// Output rows transposed at once by `encode_q8z_row`.
+const Q8Z_WINDOW_ROWS: usize = 256;
 
 impl GptqBits {
     #[allow(clippy::too_many_arguments)]
@@ -78,7 +86,7 @@ impl GptqBits {
                 return Err("g_idx does not match the input dimension and group count".into());
             }
         }
-        Ok(Self { qweight, qzeros, scales, g_idx, bits, group, in_features, out_features, stored_minus_one: !v2 })
+        Ok(Self { qweight, qzeros, scales, g_idx, bits, group, in_features, out_features, stored_minus_one: !v2, q8z_window: std::sync::Mutex::new((usize::MAX, Vec::new())), q8z_checked: std::sync::OnceLock::new() })
     }
 }
 
@@ -86,6 +94,10 @@ impl GptqBits {
     /// `Some(group)` when the weight can be stored as `Q8Z` rows without changing a value: 8-bit codes, a group of 32, 64 or 128 inputs that divides the input
     /// dimension, scales that are exact f16 values, and no activation reordering (AutoGPTQ always writes `g_idx`; without act-order it is `input / group`).
     pub(crate) fn q8z_group(&self) -> Option<usize> {
+        *self.q8z_checked.get_or_init(|| self.q8z_group_scan())
+    }
+
+    fn q8z_group_scan(&self) -> Option<usize> {
         let trivial_g_idx = self.g_idx.as_ref().is_none_or(|t| t.iter().enumerate().all(|(i, &g)| g as usize == i / self.group));
         if self.bits != 8 || !trivial_g_idx || !matches!(self.group, 32 | 64 | 128) || !self.in_features.is_multiple_of(self.group) {
             return None;
@@ -101,12 +113,26 @@ impl GptqBits {
         }
         let zero_words = (self.out_features * 8).div_ceil(32);
         let (qw, qz) = (self.qweight.as_slice(), self.qzeros.as_slice());
+        let mut window = self.q8z_window.lock().map_err(|_| "Q8Z window lock poisoned".to_owned())?;
+        let first = row / Q8Z_WINDOW_ROWS * Q8Z_WINDOW_ROWS;
+        if window.0 != first {
+            let last = (first + Q8Z_WINDOW_ROWS).min(self.out_features);
+            let (inf, outf) = (self.in_features, self.out_features);
+            window.1.clear();
+            window.1.resize((last - first) * inf, 0);
+            for kw in 0..inf / 4 {
+                let words = &qw[(kw * outf + first) * 4..(kw * outf + last) * 4];
+                for (o, word) in words.chunks_exact(4).enumerate() {
+                    window.1[o * inf + kw * 4..o * inf + kw * 4 + 4].copy_from_slice(word);
+                }
+            }
+            window.0 = first;
+        }
+        let codes = &window.1[(row - first) * self.in_features..(row - first + 1) * self.in_features];
         for g in 0..self.in_features / group {
             let stored = read_bits(&qz[g * zero_words * 4..(g + 1) * zero_words * 4], row * 8, 8);
             let zero = if self.stored_minus_one { (stored + 1) & 0xff } else { stored } as u8;
-            for i in g * group..(g + 1) * group {
-                dst.push(qw[((i / 4) * self.out_features + row) * 4 + i % 4]);
-            }
+            dst.extend_from_slice(&codes[g * group..(g + 1) * group]);
             dst.extend_from_slice(&half::f16::from_f32(self.scales[g * self.out_features + row]).to_bits().to_le_bytes());
             dst.push(zero);
         }

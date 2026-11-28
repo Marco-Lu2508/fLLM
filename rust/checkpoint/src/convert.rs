@@ -387,7 +387,8 @@ pub fn prepare_checkpoint(
     })?;
     // formats without a compact fLLM type are expanded when written; say what that costs
     let native_mlx = |g: &PackedData| options.output_dtype == OutputDType::Preserve && g.mlx().is_some_and(|m| m.native().is_some());
-    let expanded: u64 = packed_groups.iter().filter(|g| g.1.is_expanded() && (!g.1.is_bnb() || options.output_dtype == OutputDType::Preserve) && !native_mlx(&g.1)).map(|g| g.1.element_count() as u64).sum();
+    let native_q8z = |g: &PackedData| options.output_dtype == OutputDType::Preserve && g.gptq_q8z_group().is_some();
+    let expanded: u64 = packed_groups.iter().filter(|g| g.1.is_expanded() && (!g.1.is_bnb() || options.output_dtype == OutputDType::Preserve) && !native_mlx(&g.1) && !native_q8z(&g.1)).map(|g| g.1.element_count() as u64).sum();
     if expanded > 0 {
         let width = if options.output_dtype == OutputDType::F32 { 4.0 } else { 2.0 };
         eprintln!(
