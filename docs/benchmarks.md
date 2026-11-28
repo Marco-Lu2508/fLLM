@@ -950,3 +950,9 @@ attention 2.9 %, split-K reduction 2.5 %, everything else under 1.5 % each; no g
 The tables above that put fLLM Q4_K_M against vLLM AWQ and fLLM Q8_0 against vLLM GPTQ-Int8 compare **different weight formats** (different bits per weight, different
 kernels, different rounding): they say how the two engines perform at about the same model size, **not** whether fLLM is faster for the same weights. A claim of "faster than vLLM in
 a quantization" needs the same format on both sides: the same GGUF file (vLLM loads GGUF) or the same AWQ / GPTQ checkpoint (fLLM imports them). The next section does that.
+
+### T4, same weights on both sides (partial, written while the runs are still going; the vLLM side follows)
+Same client as above (short prompts, staggered load, total tokens per second at 4 / 8 / 16 / 32 users, commit a7d386b), fLLM:
+- AWQ checkpoint `Qwen/Qwen2.5-1.5B-Instruct-AWQ` loaded directly: 897 / 1419 / 2150 / 2829
+- GPTQ-Int8 checkpoint `Qwen/Qwen2.5-1.5B-Instruct-GPTQ-Int8` loaded directly: 410 / 748 / 1131 / 1827
+- GGUF Q4_K_M: 1025 / 1428 / 2325 / 3044
