@@ -396,7 +396,12 @@ int fllm_qgemm6k_try(cudaStream_t s, const void *W, const float *X, float *Y, co
     const size_t part_bytes = x16_bytes > x_used ? x16_bytes - x_used : 0;
 #ifndef Q6_NO_SB
     if (batch > 16 && batch <= 32) return q6_launch_sb<64, 32, 4, 1, 3>(s, w, x16, Y, bias, rows, cols, batch, part, part_bytes);
-    if (batch > 32 && batch <= 64) return q6_launch_sb<64, 64, 4, 1, 2>(s, w, x16, Y, bias, rows, cols, batch, part, part_bytes);
+    if (batch > 32 && batch <= 64) {
+        if (q6_launch_sb<64, 64, 4, 1, 2>(s, w, x16, Y, bias, rows, cols, batch, part, part_bytes)) return 1;
+        // Turing: the 64-token tile does not fit into 64 KB of shared memory: two tiles of up to 32 tokens instead of the generic FP32 kernel
+        return q6_launch_sb<64, 32, 4, 1, 3>(s, w, x16, Y, bias, rows, cols, 32, part, part_bytes) &&
+               q6_launch_sb<64, 32, 4, 1, 3>(s, w, x16 + (size_t)32 * cols, Y + (size_t)32 * rows, bias, rows, cols, batch - 32, part, part_bytes);
+    }
     if (batch <= 16) return q6_launch_sb<Q6_SB_BM, 16, Q6_SB_WM, 1, Q6_SB_ST>(s, w, x16, Y, bias, rows, cols, batch, part, part_bytes);
 #endif
     if (batch <= 16) return q6_launch<128, 16, 4, 1, 4>(s, w, x16, Y, bias, rows, cols, batch, part, part_bytes);
