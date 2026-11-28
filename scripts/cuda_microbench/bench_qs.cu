@@ -131,11 +131,11 @@ int main() {
                     cudaEventElapsedTime(&m, e0, e1);
                     return m * 20.0;
                 };
-                for (int bp : {2, 3, 4, 6}) {
-#define SW(NTV, RV, WV) printf(" %d,%d,%d->%.0f", RV, WV, bp, timeit([&] { qs_launch_q4k<NTV, RV, WV>(s, (const uint8_t *)W, xq, xs, Ynew, nullptr, rows, cols, batch, part, part_bytes, bp); }))
-                    if (batch == 8) { SW(1, 2, 2); SW(1, 2, 4); SW(1, 4, 2); SW(1, 4, 4); }
-                    if (batch == 16) { SW(2, 2, 2); SW(2, 2, 4); SW(2, 4, 2); SW(2, 4, 4); }
-                    if (batch == 32) { SW(4, 1, 2); SW(4, 1, 4); SW(4, 2, 2); SW(4, 2, 4); }
+                for (int bp : {3, 6}) {
+#define SW(NTV, RV, WV, PFV) printf(" %d,%d,pf%d,%d->%.0f", RV, WV, (int)PFV, bp, timeit([&] { qs_launch_q4k<NTV, RV, WV, PFV>(s, (const uint8_t *)W, xq, xs, Ynew, nullptr, rows, cols, batch, part, part_bytes, bp); }))
+                    if (batch == 8) { SW(1, 2, 2, false); SW(1, 2, 2, true); SW(1, 4, 2, false); SW(1, 4, 2, true); SW(1, 2, 4, true); SW(1, 4, 4, true); }
+                    if (batch == 16) { SW(2, 2, 2, false); SW(2, 2, 2, true); SW(2, 4, 2, false); SW(2, 4, 2, true); SW(2, 2, 4, true); SW(2, 4, 4, true); }
+                    if (batch == 32) { SW(4, 2, 2, false); SW(4, 2, 2, true); SW(4, 1, 2, true); SW(4, 2, 4, true); }
 #undef SW
                 }
                 printf("\n");

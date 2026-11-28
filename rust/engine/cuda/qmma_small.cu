@@ -60,7 +60,7 @@ __device__ __forceinline__ void qs_scmin(const uint4 &h, int g, float &sc, float
 
 // Q4_K (144-byte blocks: d, dmin, 12 scale bytes, 128 nibble bytes). NT: tiles of 8 tokens, R: tiles of 8 rows per warp, W: warps of a block that share the k range.
 // grid.x = row blocks of 8 * R rows, grid.y = k slices (split-K: then Y holds splits partial results, summed by qs_reduce_kernel).
-template <int NT, int R, int W>
+template <int NT, int R, int W, bool PF>
 __global__ void __launch_bounds__(W * 32)
 qs_q4k_kernel(const uint8_t *__restrict__ Wt, const int8_t *__restrict__ Xq, const float2 *__restrict__ Xs, float *__restrict__ Y, const float *__restrict__ bias,
               int rows, int cols, int batch) {
@@ -92,20 +92,24 @@ qs_q4k_kernel(const uint8_t *__restrict__ Wt, const int8_t *__restrict__ Xq, con
 #pragma unroll
         for (int nt = 0; nt < NT; nt++) acc[r][nt][0] = acc[r][nt][1] = 0.f;
 
-    // each warp takes a contiguous run of super-blocks: the 144-byte blocks of a row are then read one after the other by the same warp, so the sectors they share are
-    // fetched from DRAM once (round-robin over the warps read 1.8 times the weight bytes from DRAM)
+    // each warp takes a contiguous run of super-blocks: the 144-byte blocks of a row are then read one after the other by the same warp
     const int wper = (sb_hi - sb_lo + W - 1) / W;
     const int w_lo = sb_lo + warp * wper, w_hi = min(sb_hi, w_lo + wper);
-    for (int sb = w_lo; sb < w_hi; sb++) {
-        uint4 hdr[R];
-        uint2 qv[R][4];
+    uint4 hdr[R], hdr_n[R];
+    uint2 qv[R][4], qv_n[R][4];
+    auto load_tile = [&](int sb, uint4 (&h)[R], uint2 (&q)[R][4]) {
 #pragma unroll
         for (int r = 0; r < R; r++) {
             const uint8_t *bp = rp[r] + (size_t)sb * 144;
-            hdr[r] = __ldg(reinterpret_cast<const uint4 *>(bp));
+            h[r] = __ldg(reinterpret_cast<const uint4 *>(bp));
 #pragma unroll
-            for (int j = 0; j < 4; j++) qv[r][j] = __ldg(reinterpret_cast<const uint2 *>(bp + 16 + 32 * j + 8 * kq));
+            for (int j = 0; j < 4; j++) q[r][j] = __ldg(reinterpret_cast<const uint2 *>(bp + 16 + 32 * j + 8 * kq));
         }
+    };
+    if (w_lo < w_hi) load_tile(w_lo, hdr, qv);
+    for (int sb = w_lo; sb < w_hi; sb++) {
+        // the next block is requested before the current one is multiplied: its latency hides behind the mma and the scale arithmetic
+        if (PF && sb + 1 < w_hi) load_tile(sb + 1, hdr_n, qv_n);
 #pragma unroll
         for (int q = 0; q < 8; q++) {
             const int j = q >> 1, hi = q & 1;
@@ -140,6 +144,16 @@ qs_q4k_kernel(const uint8_t *__restrict__ Wt, const int8_t *__restrict__ Xq, con
 #pragma unroll
                     for (int c = 0; c < 2; c++) acc[r][nt][c] += ds * sx[nt][c].x * (float)ia[nt][c] - dm * sx[nt][c].y;
             }
+        }
+        if (PF) {
+#pragma unroll
+            for (int r = 0; r < R; r++) {
+                hdr[r] = hdr_n[r];
+#pragma unroll
+                for (int j = 0; j < 4; j++) qv[r][j] = qv_n[r][j];
+            }
+        } else if (sb + 1 < w_hi) {
+            load_tile(sb + 1, hdr, qv);
         }
     }
     // the W warps of the block hold partial sums of the same outputs
@@ -209,7 +223,7 @@ static int qs_default_bpsm() {
     return v;
 }
 
-template <int NT, int R, int W>
+template <int NT, int R, int W, bool PF = true>
 static int qs_launch_q4k(cudaStream_t s, const uint8_t *w, const int8_t *xq, const float2 *xs, float *Y, const float *bias, int rows, int cols, int batch, float *part,
                          size_t part_bytes, int bpsm = qs_default_bpsm()) {
     const int row_blocks = (rows + 8 * R - 1) / (8 * R);
@@ -220,7 +234,7 @@ static int qs_launch_q4k(cudaStream_t s, const uint8_t *w, const int8_t *xq, con
     if (splits < 1) splits = 1;
     while (splits > 1 && (size_t)splits * batch * rows * sizeof(float) > part_bytes) splits--;
     const dim3 grid(row_blocks, splits), block(W * 32);
-    qs_q4k_kernel<NT, R, W><<<grid, block, 0, s>>>(w, xq, xs, splits > 1 ? part : Y, bias, rows, cols, batch);
+    qs_q4k_kernel<NT, R, W, PF><<<grid, block, 0, s>>>(w, xq, xs, splits > 1 ? part : Y, bias, rows, cols, batch);
     if (splits > 1) {
         const size_t count = (size_t)batch * rows;
         qs_reduce_kernel<<<(unsigned)((count + 255) / 256), 256, 0, s>>>(part, Y, bias, rows, count, splits);
