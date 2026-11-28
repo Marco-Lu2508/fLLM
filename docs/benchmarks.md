@@ -877,3 +877,10 @@ errors in the warm-up, i.e. wrong logits in at least one configuration (CUDA gra
 in the engine the activations are quantized by a separate kernel and the fused norm / GLU quantization paths now see batch 5..8, which costs more than the kernel saves.
 Default is therefore back to the FP16 GEMM (qgemm4k.cu); the kernel stays behind FLLM_CUDA_QS=1 until the fused quantization and the wrong result are understood.
 Lesson (inference-optimisation skill): a micro-benchmark win has to be confirmed end to end with controls before it becomes a default.
+
+### T4, 16 users, Q4_K_M: where the short-prompt gap to vLLM comes from (nsys, 12 s of steady load, commit 7d5d846)
+GPU time by kernel: generic FP32 `gemm_kernel<Q4_K>` 48.9 % (6048 launches, 545 us on average), `qgemm4k_sb` 21 %, generic `gemm_kernel<Q6_K>` 13 %, `qgemm6k_sb` 10 %, attention 2 %.
+The same projection shapes ran in `qgemm4k_sb` (24 rows-blocks: 41 us) and in the generic kernel (451 us) in the same trace: 19 % of the Q4_K calls were declined by the tensor-core GEMM.
+Cause: for 33..64 tokens (prefill of new users mixed into the step) the 64-token tile needs 2 * (64*144 + 64*512) = 83968 bytes of shared memory, Turing has 65536, so
+`launch_sb` returned 0 and `fllm_cuda_linear` fell through to the generic FP32 kernel; the same in qgemm6k (96 KB), qgemm5k and, for the 128 x 64 tile, qgemm8.
+Fix (commit a7d386b): two tiles of at most 32 tokens when the 64-token tile does not fit. Measured next.
