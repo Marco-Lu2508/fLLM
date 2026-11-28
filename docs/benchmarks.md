@@ -918,3 +918,6 @@ Not measured with this client: other quantizations, long contexts, MoE, other GP
 ### T4, same client: fLLM Q8_0 (Qwen2.5-1.5B-Instruct, short prompts, staggered load, commit a7d386b)
 Total tokens per second at 4 / 8 / 16 / 32 users: 586 / 863 / 1440 / 1548 (median of 3 windows of 15 s). The vLLM GPTQ-Int8 run and the long-context runs of this
 session were lost when the Colab runtime expired before the results were copied; they are re-run.
+
+### T4, same client, long prompts (about 900 tokens of random words per request, unique, 96 generated tokens): fLLM (commit a7d386b)
+Total tokens per second (prompt + generated), 4 / 16 users: Q4_K_M 3863 / 3861, Q8_0 2247 / 2897. The vLLM numbers for the same load follow.
