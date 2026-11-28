@@ -978,3 +978,7 @@ activation reordering and with `code - zero` inside a signed byte, now becomes `
 fLLM, GPTQ-Int4 checkpoint (`Qwen/Qwen2.5-1.5B-Instruct-GPTQ-Int4`): 1011 / 1639 / 2443 / 3137.
 fLLM, GPTQ-Int8 checkpoint with the converter of that commit (still expanded to F16, see the warning of the converter; control for the Q8_0 conversion): 425 / 783 / 1177 / 1926.
 The vLLM side and the FP16 checkpoint follow.
+
+vLLM 0.34.0, same session and client: GPTQ-Int8 622 / 1077 / 1780 / 2339, GPTQ-Int4 804 / 1413 / 2185 / 2620. fLLM / vLLM:
+- GPTQ-Int4 (same checkpoint): 1011 / 1639 / 2443 / 3137 against 804 / 1413 / 2185 / 2620 = 1.26 / 1.16 / 1.12 / 1.20 (fLLM ahead).
+- GPTQ-Int8 (same checkpoint, fLLM still expanding it to F16): 425 / 783 / 1177 / 1926 against 622 / 1077 / 1780 / 2339 = 0.68 / 0.73 / 0.66 / 0.82 (fLLM behind).
