@@ -869,3 +869,11 @@ through registers/smem, fused split-K reduction), not faster arithmetic.
 Qwen2.5-1.5B shapes, us per call, new path / qgemm4k: gate 8960x1536 batch 5: 69.9 / 86.9, batch 8: 73.5 / 90.1, batch 12: 97.8 / 106.9, batch 16: 101.8 / 108.4;
 down 1536x8960 batch 8: 78.6 / 94.5; 1536x1536 batch 8: 21.3 / 21.9 but batch 12-16: 33 / 22 (slower). Results agree with the dp4a kernels to 1e-6 (relative to the rms).
 So the new kernel takes 5..8 tokens (-18 %) and Q4_K 9..16 tokens stay on qgemm4k. Includes the ~10 us quantization kernel, which a fused norm+quant would remove.
+
+### T4: the int8-mma Q4_K path inside the engine (rejected, opt-in with FLLM_CUDA_QS=1)
+Qwen2.5-1.5B Q4_K_M, 128 new tokens per request, unique prompts, median of 6 runs, aggregate tok/s, control (path off) / candidate (path on) / control:
+4 users 415 / 417 / -, 6 users 498 / 329, 8 users 647 / 413 (second control run did not finish: the candidate run left the server with 500 "generation controls leave no valid next token"
+errors in the warm-up, i.e. wrong logits in at least one configuration (CUDA graph with 2 rows recorded)). The micro-benchmark gain (-18 % per call at 5..8 tokens) does not carry over:
+in the engine the activations are quantized by a separate kernel and the fused norm / GLU quantization paths now see batch 5..8, which costs more than the kernel saves.
+Default is therefore back to the FP16 GEMM (qgemm4k.cu); the kernel stays behind FLLM_CUDA_QS=1 until the fused quantization and the wrong result are understood.
+Lesson (inference-optimisation skill): a micro-benchmark win has to be confirmed end to end with controls before it becomes a default.

@@ -287,7 +287,7 @@ int fllm_qs_maxb(int kind) {
     (void)kind;
     return fllm_mmvq_maxb();
 #else
-    static const bool off = getenv("FLLM_CUDA_NO_QS") != nullptr;
+    static const bool off = getenv("FLLM_CUDA_QS") == nullptr;  // opt-in: slower than the FP16 GEMM end to end on a T4 (docs/benchmarks.md)
     if (kind == KIND_Q4_K && !off && fllm_cc() < 80) return 8;
     return fllm_mmvq_maxb();
 #endif
