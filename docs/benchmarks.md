@@ -939,3 +939,9 @@ Total tokens per second (prompt + generated), 4 / 16 users: Q4_K_M 3863 / 3861, 
 | 8 bit (GPTQ-Int8 / Q8_0) | 1725 / 2629 | 2247 / 2897 | 1.30 / 1.10 |
 
 With long prompts fLLM is ahead for both quantizations. With short prompts it is ahead at 4 bit and behind at 8 bit (previous tables).
+
+### T4, 16 users, Q8_0 (Qwen2.5-1.5B), nsys, steady staggered load
+GPU time by kernel: `qgemm8_sb<64,16,4,1,2>` 69.8 % (21690 launches, 113 us on average, up to 1.9 ms for the output head), `qgemm8<128,64,4,1,3>` (prompt steps of 33..64 tokens) 19.9 %,
+attention 2.9 %, split-K reduction 2.5 %, everything else under 1.5 % each; no generic FP32 `gemm_kernel` left. The weights are already converted with the 0x6400 magic-number trick
+(qgemm8.cu), so the remaining gap to vLLM's GPTQ-Int8 at 8 to 32 users with short prompts (0.80 / 0.83 / 0.67) is the structure of the tile kernel on Turing (64 KB shared memory,
+4 warps per SM), not an instruction-level detail; earlier tries (32-row tile, dp4a kernel, int8 tensor-core GEMM, FP16 activations) are listed above and did not help.
