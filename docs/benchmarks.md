@@ -842,3 +842,7 @@ Kernel-level findings for the quantized small-batch decode (Tesla T4, `scripts/c
   5 to 8 tokens and for the small projections (1536 x 1536: 12.3 -> 9.6 us), equal for the big ones at 16 tokens, 17 % slower for k / v (256 rows): used on Turing for
   rows >= 1024 (commit after `d749c0d`).
 - What would close the rest is a restructured kernel (more warps per SM at the same shared memory, about half the instructions per weight), not a parameter.
+
+End to end effect of the 128-row, 8-warp Q4_K tile on Turing (same T4 session, Qwen2.5-1.5B Q4_K_M, short prompt, total tokens per second with 2 / 4 / 6 / 8 / 12 / 16 / 32
+users): before 407 / 632 / 666 / 922 / 1178 / 1512 / 2269, after 405 / 640 / 690 / 961 / 1215 / 1609 / 2313 (+4 %, +3 %, +6 %, +2 % from 6 to 32 users; 2 and 4 users
+run the dp4a kernel and are unchanged). A small gain, not the 2x that the bandwidth ceiling would allow.
