@@ -69,6 +69,8 @@ extern thread_local size_t fllm_skinny_part_bytes;
 // The same for the int8 activations of the integer dot-product kernels (mmvq.cu), which live in the same scratch.
 extern thread_local bool fllm_x8_reuse, fllm_x8_filled;
 int fllm_mmvq_maxb();
+int fllm_qs_maxb(int kind);
+int fllm_qs_q4k_run(cudaStream_t s, const void *W, const int8_t *xq, const float2 *xs, float *Y, const float *bias, int rows, int cols, int batch, float *part, size_t part_bytes);
 int fllm_mmvq_x_maxb();
 // Q2_K, Q3_K and IQ1_S .. IQ3_S with int8 activations (mmvq_x.cuh)
 int fllm_mmvq_x_try(cudaStream_t s, const void *W, int kind, const float *X, float *Y, const float *bias, int rows, int cols,

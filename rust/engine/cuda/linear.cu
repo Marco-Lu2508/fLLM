@@ -666,7 +666,7 @@ static int launch_kind(cudaStream_t s, const uint8_t *W, const float *X, float *
         return fllm_check_launch("linear");
     // 2..4 tokens: integer dot products (int8 activations) are the fastest way to stream the weights
     static const bool no_mmvq = getenv("FLLM_CUDA_NO_MMVQ") != nullptr;
-    if (!no_mmvq && (KIND == KIND_Q4_K || KIND == KIND_Q5_K || KIND == KIND_Q6_K) && batch >= 2 && batch <= fllm_mmvq_maxb() && !fllm_exact_math() &&
+    if (!no_mmvq && (KIND == KIND_Q4_K || KIND == KIND_Q5_K || KIND == KIND_Q6_K) && batch >= 2 && batch <= fllm_qs_maxb(KIND) && !fllm_exact_math() &&
         fllm_mmvq_try(s, W, KIND, X, Y, bias, rows, cols, batch, x16, x16_bytes))
         return fllm_check_launch("linear");
 #if !defined(__HIPCC__)

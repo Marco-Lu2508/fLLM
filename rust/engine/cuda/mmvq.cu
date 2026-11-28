@@ -281,6 +281,17 @@ int fllm_mmvq_maxb() {
 #endif
     return v > 16 ? 16 : v;
 }
+// Largest batch the int8 kernels take for a K-quant: Turing runs Q4_K up to 16 tokens on the int8 tensor-core kernel (qmma_small.cu)
+int fllm_qs_maxb(int kind) {
+#if defined(__HIPCC__)
+    (void)kind;
+    return fllm_mmvq_maxb();
+#else
+    static const bool off = getenv("FLLM_CUDA_NO_QS") != nullptr;
+    if (kind == KIND_Q4_K && !off && fllm_cc() < 80) return 16;
+    return fllm_mmvq_maxb();
+#endif
+}
 #ifndef MMVQ_MAXB
 #define MMVQ_MAXB 4
 #endif
@@ -319,7 +330,7 @@ static int mmvq_run(cudaStream_t s, const uint8_t *W, const int8_t *xq, const fl
 // buffer the FP16 GEMM uses for its activations, which is always large enough).
 int fllm_mmvq_try(cudaStream_t s, const void *W, int kind, const float *X, float *Y, const float *bias, int rows,
                   int cols, int batch, void *scratch, size_t scratch_bytes) {
-    if (batch < 1 || batch > fllm_mmvq_maxb() || (cols & 255) != 0) return 0;
+    if (batch < 1 || batch > fllm_qs_maxb(kind) || (cols & 255) != 0) return 0;
     if (kind != KIND_Q4_K && kind != KIND_Q5_K && kind != KIND_Q6_K) return 0;
     const size_t xq_bytes = ((size_t)batch * cols + 255) & ~size_t(255);
     const size_t need = xq_bytes + (size_t)batch * (cols / 32) * sizeof(float2);
@@ -341,6 +352,15 @@ int fllm_mmvq_try(cudaStream_t s, const void *W, int kind, const float *X, float
         }
     }
     const uint8_t *w = static_cast<const uint8_t *>(W);
+#if !defined(__HIPCC__)
+    if (kind == KIND_Q4_K && batch > 4 && fllm_cc() < 80) {  // 5..16 tokens: int8 tensor cores, split-K partials in the rest of the scratch
+        const size_t used = (need + 255) & ~size_t(255);
+        if (fllm_qs_q4k_run(s, W, xq, xs, Y, bias, rows, cols, batch, reinterpret_cast<float *>(static_cast<char *>(scratch) + used),
+                            scratch_bytes > used ? scratch_bytes - used : 0))
+            return fllm_check_launch("qs_q4k");
+        return 0;
+    }
+#endif
     if (kind == KIND_Q5_K) return mmvq_run<KIND_Q5_K>(s, w, xq, xs, Y, bias, rows, cols, batch);
     return kind == KIND_Q4_K ? mmvq_run<KIND_Q4_K>(s, w, xq, xs, Y, bias, rows, cols, batch)
                              : mmvq_run<KIND_Q6_K>(s, w, xq, xs, Y, bias, rows, cols, batch);
@@ -354,7 +374,7 @@ bool fllm_mmvq_prep_ok(int kind, int cols, int batch) {
     return false;
 #else
     if (fllm_exact_math() || (kind != KIND_Q4_K && kind != KIND_Q5_K && kind != KIND_Q6_K) || (cols & 255) != 0 || batch < 1 ||
-        batch > fllm_mmvq_maxb())
+        batch > fllm_qs_maxb(kind))
         return false;
     static const bool no_mmvq = getenv("FLLM_CUDA_NO_MMVQ") != nullptr;
     static const bool mmvq1 = getenv("FLLM_CUDA_NO_MMVQ1") == nullptr && !no_mmvq;
