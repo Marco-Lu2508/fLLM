@@ -914,3 +914,7 @@ The weight formats differ (Q4_K_M re-encoded 4.8 bits against AWQ 4 bit with FP1
 | 32 | 2292 | 2985 | 1.30 |
 
 Not measured with this client: other quantizations, long contexts, MoE, other GPUs.
+
+### T4, same client: fLLM Q8_0 (Qwen2.5-1.5B-Instruct, short prompts, staggered load, commit a7d386b)
+Total tokens per second at 4 / 8 / 16 / 32 users: 586 / 863 / 1440 / 1548 (median of 3 windows of 15 s). The vLLM GPTQ-Int8 run and the long-context runs of this
+session were lost when the Colab runtime expired before the results were copied; they are re-run.
