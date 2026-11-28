@@ -22,8 +22,10 @@
 //   4  3 + warp tiles that split the activation tile instead of replicating it in every warp
 // The tile shape itself is picked at run time by fllm_autotune; QG_BIG_* / QG_S_* override it.
 // See docs/cuda-qgemm4k.md for the measurements each step is expected to move.
+// default 2: bit-identical to 0 in all 64 shape / batch / tile combinations of scripts/cuda_microbench on a Tesla T4 (checksums of the results), 10 % faster for the
+// gate / up projection of Qwen2.5-1.5B with 5..16 tokens there
 #ifndef QG_VARIANT
-#define QG_VARIANT 0
+#define QG_VARIANT 2
 #endif
 
 #include "common.cuh"
