@@ -809,6 +809,19 @@ impl QuantType {
         all
     }
 
+    /// Group size of the 8-bit GPTQ format `Q8Z` (GGUF types 0x8000_0018 + log2(group / 32); they travel as `Other(id)`).
+    pub fn q8z_group(&self) -> Option<usize> {
+        match self {
+            Self::Other(id) => fllm_gguf_probe::q8z_group(*id).map(|g| g as usize),
+            _ => None,
+        }
+    }
+
+    /// Every `Q8Z` type (the ones a backend with a native 8-bit group kernel lists in `BackendCapabilities::supported_quants`).
+    pub fn q8z_common() -> Vec<QuantType> {
+        vec![Self::Other(0x8000_0018), Self::Other(0x8000_0019), Self::Other(0x8000_001A)]
+    }
+
     pub fn is_q4zp(&self) -> bool {
         matches!(self, Self::Q4ZP32 | Self::Q4ZP64 | Self::Q4ZP128)
     }
@@ -842,7 +855,7 @@ impl QuantType {
             Self::Nvfp4Marlin => 16,
             Self::Nf4B64 | Self::Fp4B64 | Self::Int8Row => 64,
             Self::Nf4B128 | Self::Fp4B128 => 128,
-            Self::Other(id) => fllm_gguf_probe::mlx_affine(*id).map_or(32, |m| m.group as usize),
+            Self::Other(id) => fllm_gguf_probe::q8z_group(*id).map_or_else(|| fllm_gguf_probe::mlx_affine(*id).map_or(32, |m| m.group as usize), |g| g as usize),
         }
     }
 
@@ -883,7 +896,7 @@ impl QuantType {
             Self::Q4Z128 | Self::Q4ZP128 => 67,
             Self::Nf4B64 | Self::Fp4B64 => 36,
             Self::Nf4B128 | Self::Fp4B128 | Self::Int8Row => 68,
-            Self::Other(id) => fllm_gguf_probe::mlx_affine(*id).map_or(32, |m| m.block_bytes() as usize),
+            Self::Other(id) => fllm_gguf_probe::q8z_group(*id).map_or_else(|| fllm_gguf_probe::mlx_affine(*id).map_or(32, |m| m.block_bytes() as usize), |g| g as usize + 3),
             _ => 32,
         }
     }

@@ -417,6 +417,13 @@ fn write_packed(w: &mut impl Write, t: &OutTensor, p: &PackedData) -> io::Result
                 .encode_q8_0_row(row, buf)
         });
     }
+    if t.dtype.starts_with("Q8Z") {
+        return write_packed_rows(w, t, |row, buf| {
+            p.gptq_q8z()
+                .ok_or_else(|| "tensor cannot be stored as Q8Z".to_owned())?
+                .encode_q8z_row(row, buf)
+        });
+    }
     if t.dtype.starts_with("Q4ZP") {
         return write_packed_q4zp(w, t, p);
     }

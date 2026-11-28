@@ -124,6 +124,44 @@ pub fn marlin_arrays(raw: &[u8], rows: usize, cols: usize, group: usize) -> (Vec
     (awq, scales, zeros)
 }
 
+/// Q8Z rows (per group: `group` unsigned 8-bit codes, an fp16 scale and a zero-point byte) to the arrays the 8-bit Marlin GEMM of vLLM expects before its repack
+/// kernel: the codes as GPTQ-ordered words `[cols / 4, rows]` (4 consecutive inputs per word, the first in the low byte) and the scales in the permuted order of
+/// vLLM's `marlin_permute_scales` as fp16 bits `[cols / group, rows]`. `None` when a zero point is not 128: the Marlin kernel built for the symmetric `uint8b128`
+/// type subtracts 128 from every code, so weights with other zero points are not run through it.
+pub fn q8z_marlin_arrays(raw: &[u8], rows: usize, cols: usize, group: usize) -> Option<(Vec<u32>, Vec<u16>)> {
+    let groups = cols / group;
+    let block = group + 3;
+    let row_bytes = groups * block;
+    if raw.len() != rows * row_bytes || cols % 4 != 0 || rows % 64 != 0 {
+        return None;
+    }
+    if raw.chunks_exact(block).any(|b| b[group + 2] != 128) {
+        return None;
+    }
+    let k_words = cols / 4;
+    let mut words = vec![0u32; k_words * rows];
+    words.par_chunks_mut(rows).enumerate().for_each(|(kw, out)| {
+        let k = kw * 4;
+        let (g, off) = (k / group, k % group);
+        for (n, slot) in out.iter_mut().enumerate() {
+            let b = &raw[n * row_bytes + g * block + off..];
+            *slot = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+        }
+    });
+    let perm = scale_perm();
+    let mut scales = vec![0u16; groups * rows];
+    for g in 0..groups {
+        for blk in 0..rows / 64 {
+            for j in 0..64 {
+                let n = blk * 64 + perm[j];
+                let i = n * row_bytes + g * block + group;
+                scales[g * rows + blk * 64 + j] = u16::from_le_bytes([raw[i], raw[i + 1]]);
+            }
+        }
+    }
+    Some((words, scales))
+}
+
 /// Value of an E4M3 byte as an f32 (llama.cpp's NVFP4 scales are unsigned; `0x7f` and `0` give 0).
 fn e4m3(x: u8) -> f32 {
     if x == 0 || x == 0x7f {

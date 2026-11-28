@@ -536,6 +536,21 @@ impl PackedData {
         }
     }
 
+    /// The group size when this is a GPTQ 8-bit tensor that `Q8Z` rows hold exactly.
+    pub(crate) fn gptq_q8z_group(&self) -> Option<usize> {
+        match self {
+            Self::Dyn(t) => t.gptq_q8z().and_then(|g| g.q8z_group()),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn gptq_q8z(&self) -> Option<&crate::dequant_bits::GptqBits> {
+        match self {
+            Self::Dyn(t) => t.gptq_q8z(),
+            _ => None,
+        }
+    }
+
     /// The MXFP4 tensor, if this is one.
     pub fn mxfp4(&self) -> Option<&crate::dequant::Mxfp4> {
         match self {

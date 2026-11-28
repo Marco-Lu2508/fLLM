@@ -8,7 +8,7 @@ import sys
 
 import jinja2
 
-FLLM_B_TYPES = ("kU4", "kU4B8", "kFE2M1f", "kFE4M3fn")
+FLLM_B_TYPES = ("kU4", "kU4B8", "kU8B128", "kFE2M1f", "kFE4M3fn")
 FLLM_BF16_B_TYPES = ("kU4", "kU4B8")
 ARCHS = []
 SUPPORT_FP8 = False

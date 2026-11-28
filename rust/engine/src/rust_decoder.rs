@@ -809,7 +809,7 @@ fn upload_mlx_expanded(
     static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
         eprintln!(
-            "[fllm-rs] {} has no kernel for MLX affine quantized weights yet; they are expanded to f16 when uploaded (first: {name})",
+            "[fllm-rs] {} has no kernel for MLX affine / 8-bit GPTQ (Q8Z) quantized weights yet; they are expanded to f16 when uploaded (first: {name})",
             backend.name()
         );
     }
@@ -4232,7 +4232,7 @@ impl RustDecoder {
                     }
                     // MLX affine weights on a backend without a kernel for them: expanded to f16 once, here (documented in docs/gpu-backends.md)
                     let quant = crate::backend::QuantType::from_gguf_type_id(kind);
-                    if quant.mlx_affine().is_some() && !caps.supports_quant(quant) {
+                    if (quant.mlx_affine().is_some() || quant.q8z_group().is_some()) && !caps.supports_quant(quant) {
                         return upload_mlx_expanded(&*backend, name, kind, bytes, linear);
                     }
                     // NVFP4: the backend stores the checkpoint's static activation scale next to the weight (read inside upload_weight_scaled)

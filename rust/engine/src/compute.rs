@@ -61,6 +61,9 @@ pub(crate) fn quant_layout(kind: u32) -> Option<(usize, usize)> {
         0x8000_0010 | 0x8000_0014 => Some((32, 19)),
         0x8000_0011 | 0x8000_0015 => Some((64, 35)),
         0x8000_0012 | 0x8000_0016 => Some((128, 67)),
+        0x8000_0018 => Some((32, 35)),
+        0x8000_0019 => Some((64, 67)),
+        0x8000_001A => Some((128, 131)),
         0x8000_0020 => Some((1, 1)),
         k if fllm_gguf_probe::fp8b_type(k) => Some((1, 1)),
         k if fllm_gguf_probe::bnb::is_bnb(k) => fllm_gguf_probe::bnb::layout(k).map(|l| (l.block, l.bytes)),
@@ -68,6 +71,21 @@ pub(crate) fn quant_layout(kind: u32) -> Option<(usize, usize)> {
             .map(|m| (m.group as usize, m.block_bytes() as usize))
             .or_else(|| fllm_gguf_probe::quant_types::by_id(kind).map(|ty| (ty.block_elements, ty.bytes_per_block))),
     }
+}
+
+/// Q8Z blocks (8-bit GPTQ weights: per group the unsigned codes, an f16 scale and a zero-point byte) to f32.
+fn dequantize_q8z(bytes: &[u8], group: usize, count: usize) -> Result<Vec<f32>, String> {
+    let width = group + 3;
+    if !count.is_multiple_of(group) || count / group * width != bytes.len() {
+        return Err("invalid Q8Z tensor size".into());
+    }
+    let mut out = Vec::with_capacity(count);
+    for b in bytes.chunks_exact(width) {
+        let scale = read_half(&b[group..]);
+        let zero = b[group + 2] as f32;
+        out.extend(b[..group].iter().map(|&q| (q as f32 - zero) * scale));
+    }
+    Ok(out)
 }
 
 /// Q4Z blocks (see `QuantType::Q4Z32`) to f32.
@@ -191,6 +209,9 @@ pub fn dequantize(bytes: &[u8], kind: u32, count: usize) -> Result<Vec<f32>, Str
     }
     if fllm_gguf_probe::bnb::is_bnb(kind) {
         return fllm_gguf_probe::bnb::dequantize(bytes, kind, count);
+    }
+    if let Some(group) = fllm_gguf_probe::q8z_group(kind) {
+        return dequantize_q8z(bytes, group as usize, count);
     }
     if let Some(group) = fllm_gguf_probe::q4zp_group(kind) {
         return dequantize_q4zp(bytes, group as usize, count);
@@ -1257,6 +1278,7 @@ impl Linear {
             } else if fllm_gguf_probe::fp8b_type(*kind)
                 || fllm_gguf_probe::bnb::is_bnb(*kind)
                 || fllm_gguf_probe::mlx_affine(*kind).is_some()
+                || fllm_gguf_probe::q8z_group(*kind).is_some()
                 || fllm_gguf_probe::exl::is_exl_type(*kind)
                 || *kind == 40
             {

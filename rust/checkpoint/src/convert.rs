@@ -901,6 +901,8 @@ pub fn prepare_checkpoint(
                 parts.iter().all(|t| t.fits_gguf_blocks()) && (with_input == 0 || with_input == parts.len())
             });
         let q8_0 = preserve && packed.sym_int().is_some_and(|t| t.q8_0_ok());
+        // GPTQ 8-bit weights stay 8-bit, in their own group format (`Q8Z32` / `Q8Z64` / `Q8Z128`): codes, f16 scale and zero point per group
+        let q8z = if preserve { packed.gptq_q8z_group() } else { None };
         let mxfp4 = preserve && packed.mxfp4().is_some();
         // block-wise FP8 stays FP8 with its tile scales (`FP8B`): a matrix or a stack of equally shaped matrices, and a row permutation (the
         // RoPE reordering of some architectures) may only move whole tile rows, otherwise the weights are expanded
@@ -923,6 +925,7 @@ pub fn prepare_checkpoint(
         let out_dtype = match (q4z, q4zp, fp8m, options.output_dtype) {
             _ if nvfp4 => "NVFP4".to_string(),
             _ if q8_0 => "Q8_0".to_string(),
+            _ if q8z.is_some() => format!("Q8Z{}", q8z.unwrap_or(0)),
             _ if mxfp4 => "MXFP4".to_string(),
             _ if fp8b.is_some() => crate::packed_quant::fp8b_dtype_name(fp8b.map_or(0, |(id, _)| id)),
             _ if bnb.is_some() => bnb.map_or_else(String::new, |t| t.1.to_ascii_uppercase()),
@@ -937,6 +940,7 @@ pub fn prepare_checkpoint(
         let data_len = match (q4z, q4zp, fp8m) {
             _ if nvfp4 => (rows_out * (in_features / 64 * 36)) as u64,
             _ if q8_0 => (rows_out * (in_features / 32 * 34)) as u64,
+            _ if q8z.is_some() => q8z.map_or(0, |g| rows_out * (in_features / g * (g + 3))) as u64,
             _ if mxfp4 => (rows_out * (in_features / 32 * 17)) as u64,
             _ if fp8b.is_some() => fp8b.map_or(0, |(_, layout)| layout.total_len() as u64),
             _ if bnb.is_some() => bnb.map_or(0, |t| rows_out * (in_features / t.2 * t.3)) as u64,
@@ -1494,6 +1498,9 @@ fn gguf_type_id(dtype: &str) -> Result<u32, CheckpointError> {
         "MXFP4" => 39,
         "NVFP4" => 40,
         other if fllm_gguf_probe::bnb::type_id_by_name(other).is_some() => fllm_gguf_probe::bnb::type_id_by_name(other).unwrap_or(0),
+        "Q8Z32" => 0x8000_0018,
+        "Q8Z64" => 0x8000_0019,
+        "Q8Z128" => 0x8000_001A,
         "Q4Z32" => 0x8000_0010,
         "Q4Z64" => 0x8000_0011,
         "Q4Z128" => 0x8000_0012,

@@ -380,6 +380,9 @@ int fllm_flashinfer_expand_half(cudaStream_t s, const void *o16, float *out, siz
 int fllm_nvfp4_norm_quant_try(cudaStream_t s, const float *x, const float *w, float *out, int rows, int cols, float eps, const void *weight,
                           int weight_rows, int mode);
 bool fllm_q4z_supported(int rows, int cols, int group);
+bool fllm_q8z_supported(int rows, int cols, int group);
+int fllm_q8z_launch(cudaStream_t s, int dev, int sms, const void *w, int group, const float *x, float *y, const float *bias, int rows, int cols, int batch,
+                    void *io, void *ctmp, void *workspace, bool reuse_x16);
 size_t fllm_q4z_io_bytes(int rows, int cols, int batch);
 size_t fllm_q4z_ctmp_bytes(int batch, int sms);
 size_t fllm_q4z_workspace_bytes(int rows);

@@ -183,6 +183,17 @@ pub fn q4z_group(type_id: u32) -> Option<u64> {
     }
 }
 
+/// Group size of the fLLM-specific `Q8Z` tensor types (8-bit GPTQ weights): ids 0x8000_0018 + log2(group / 32). Per group of 32, 64 or 128 values: `group` code bytes
+/// (unsigned, input order), an f16 scale and a zero-point byte; weight = (code - zero) * scale.
+pub fn q8z_group(type_id: u32) -> Option<u64> {
+    match type_id {
+        0x8000_0018 => Some(32),
+        0x8000_0019 => Some(64),
+        0x8000_001A => Some(128),
+        _ => None,
+    }
+}
+
 /// Group size of the fLLM-specific `Q4ZP` tensor types (4-bit GPTQ weights with column permutation table): ids 0x8000_0014 + log2(group / 32).
 pub fn q4zp_group(type_id: u32) -> Option<u64> {
     match type_id {
@@ -378,6 +389,10 @@ fn ggml_quant_size(type_id: u32) -> Option<(u64, u64)> {
     if let Some(group) = q4z_group(type_id) {
         // per group: group / 2 code bytes, an fp16 scale and a zero-point byte
         return Some((group, group / 2 + 3));
+    }
+    if let Some(group) = q8z_group(type_id) {
+        // per group: `group` code bytes, an fp16 scale and a zero-point byte
+        return Some((group, group + 3));
     }
     if fp8m_type(type_id) || fp8b_type(type_id) {
         return Some((1, 1));

@@ -33,7 +33,7 @@ fn floats(t: &Tensor) -> Result<Vec<f32>, String> {
 /// little-endian bit stream down the input dimension; `qzeros` `[groups, out * bits / 32]` the zero points of one group
 /// as a bit stream along the outputs. Version 1 stores `zero - 1`, version 2 (`gptq_v2`) stores `zero`.
 #[derive(Debug)]
-pub(crate) struct GptqBits {
+pub struct GptqBits {
     qweight: Payload,
     qzeros: Payload,
     scales: Vec<f32>,
@@ -82,9 +82,45 @@ impl GptqBits {
     }
 }
 
+impl GptqBits {
+    /// `Some(group)` when the weight can be stored as `Q8Z` rows without changing a value: 8-bit codes, a group of 32, 64 or 128 inputs that divides the input
+    /// dimension, scales that are exact f16 values, and no activation reordering (AutoGPTQ always writes `g_idx`; without act-order it is `input / group`).
+    pub(crate) fn q8z_group(&self) -> Option<usize> {
+        let trivial_g_idx = self.g_idx.as_ref().is_none_or(|t| t.iter().enumerate().all(|(i, &g)| g as usize == i / self.group));
+        if self.bits != 8 || !trivial_g_idx || !matches!(self.group, 32 | 64 | 128) || !self.in_features.is_multiple_of(self.group) {
+            return None;
+        }
+        self.scales.iter().all(|&s| half::f16::from_f32(s).to_f32() == s).then_some(self.group)
+    }
+
+    /// Append the `Q8Z` blocks of output row `row`: per group the codes, an f16 scale and the zero point (`code - zero` is the integer weight).
+    pub(crate) fn encode_q8z_row(&self, row: usize, dst: &mut Vec<u8>) -> Result<(), String> {
+        let group = self.q8z_group().ok_or("weight cannot be stored as Q8Z")?;
+        if row >= self.out_features {
+            return Err(format!("row {row} out of range"));
+        }
+        let zero_words = (self.out_features * 8).div_ceil(32);
+        let (qw, qz) = (self.qweight.as_slice(), self.qzeros.as_slice());
+        for g in 0..self.in_features / group {
+            let stored = read_bits(&qz[g * zero_words * 4..(g + 1) * zero_words * 4], row * 8, 8);
+            let zero = if self.stored_minus_one { (stored + 1) & 0xff } else { stored } as u8;
+            for i in g * group..(g + 1) * group {
+                dst.push(qw[((i / 4) * self.out_features + row) * 4 + i % 4]);
+            }
+            dst.extend_from_slice(&half::f16::from_f32(self.scales[g * self.out_features + row]).to_bits().to_le_bytes());
+            dst.push(zero);
+        }
+        Ok(())
+    }
+}
+
 impl Dequant for GptqBits {
     fn element_count(&self) -> usize {
         self.in_features * self.out_features
+    }
+
+    fn gptq_q8z(&self) -> Option<&GptqBits> {
+        self.q8z_group().map(|_| self)
     }
 
     fn decode_chunk(&self, start: usize, dst: &mut [f32]) -> Result<(), String> {
@@ -1328,6 +1364,51 @@ mod tests {
         assert_eq!(mlx_dtype_name(fllm_gguf_probe::MlxAffine { bits: 4, group: 64, bf16: true }), "MLXA4G64B");
         for bad in ["MLXA", "MLXA7G64", "MLXA4G0", "MLXA4G48", "MLXAxG64", "Q4Z32"] {
             assert_eq!(mlx_dtype_id(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn gptq_8_bit_is_written_as_q8z_rows_that_decode_to_the_same_values() {
+        let (inf, outf, group) = (64usize, 6usize, 32usize);
+        let groups = inf / group;
+        // qweight [in/4, out]: byte i % 4 of word (i / 4, o) is the code of input i
+        let mut qw = vec![0u8; inf / 4 * outf * 4];
+        for i in 0..inf {
+            for o in 0..outf {
+                qw[((i / 4) * outf + o) * 4 + i % 4] = ((i * 37 + o * 91 + 11) % 256) as u8;
+            }
+        }
+        let zero_words = (outf * 8).div_ceil(32);
+        let mut qz = vec![0u8; groups * zero_words * 4];
+        for g in 0..groups {
+            for o in 0..outf {
+                qz[g * zero_words * 4 + o] = (100 + 7 * o + 3 * g) as u8; // stored zero - 1: asymmetric on purpose
+            }
+        }
+        let scales: Vec<f32> = (0..groups * outf).map(|k| half::f16::from_f32(0.01 + k as f32 * 0.003).to_f32()).collect();
+        let (n_qw, n_qz) = (qw.len(), qz.len());
+        let mk = |g_idx: Option<Vec<u32>>| {
+            GptqBits::new(Payload::Owned(Arc::new(qw.clone()), 0..n_qw), Payload::Owned(Arc::new(qz.clone()), 0..n_qz), scales.clone(), g_idx, 8, group, inf, outf, false).unwrap()
+        };
+        let d = mk(None);
+        assert_eq!(d.q8z_group(), Some(32));
+        // AutoGPTQ always stores g_idx; without act-order it is input / group
+        assert_eq!(mk(Some((0..inf).map(|i| (i / group) as u32).collect())).q8z_group(), Some(32));
+        assert_eq!(mk(Some((0..inf).map(|i| ((i + 1) / group % groups) as u32).collect())).q8z_group(), None, "act-order must not be stored as Q8Z");
+        for o in 0..outf {
+            let mut row = Vec::new();
+            d.encode_q8z_row(o, &mut row).unwrap();
+            assert_eq!(row.len(), groups * (group + 3));
+            let mut want = vec![0f32; inf];
+            d.decode_chunk(o * inf, &mut want).unwrap();
+            for (g, block) in row.chunks(group + 3).enumerate() {
+                let s = half::f16::from_le_bytes([block[group], block[group + 1]]).to_f32();
+                let zero = block[group + 2] as f32;
+                for k in 0..group {
+                    let got = (block[k] as f32 - zero) * s;
+                    assert!((got - want[g * group + k]).abs() <= 1e-6, "row {o} group {g} value {k}: {got} against {}", want[g * group + k]);
+                }
+            }
         }
     }
 }

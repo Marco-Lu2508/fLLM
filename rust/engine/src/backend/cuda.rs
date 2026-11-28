@@ -254,6 +254,18 @@ extern "C" {
         batch: c_int,
     ) -> c_int;
     fn fllm_cuda_fp8_marlin_repack(dev: c_int, words: *const c_void, out: *mut c_void, k: c_int, n: c_int) -> c_int;
+    fn fllm_cuda_q8z_supported(rows: c_int, cols: c_int, group: c_int) -> c_int;
+    fn fllm_cuda_linear_q8z(
+        st: *mut RawStream,
+        w: *const c_void,
+        group: c_int,
+        x: *const f32,
+        y: *mut f32,
+        bias: *const f32,
+        rows: c_int,
+        cols: c_int,
+        batch: c_int,
+    ) -> c_int;
     fn fllm_cuda_fp8_marlin_supported(rows: c_int, cols: c_int) -> c_int;
     fn fllm_cuda_argmax(st: *mut RawStream, logits: *const f32, rows: c_int, vocab: c_int, host_out: *mut i32) -> c_int;
     #[allow(clippy::too_many_arguments)]
@@ -1566,6 +1578,10 @@ impl CudaBackend {
             // block-wise FP8 stays 8-bit on every NVIDIA GPU (FP32 GEMV; tensor cores for prompts from sm_75); the HIP build expands it to F16
             supported_quants.push(QuantType::Fp8Block);
         }
+        if cc >= 75 && !rocm {
+            // 8-bit GPTQ weights (Q8Z) run through the 8-bit Marlin GEMM of vLLM (symmetric ones; the others are expanded on upload)
+            supported_quants.extend(QuantType::q8z_common());
+        }
         if !rocm {
             // MLX affine group-quantized weights (cuda/mlx_affine.cu); AMD GPUs get them expanded to f16 by the decoder
             supported_quants.extend(QuantType::mlx_affine_common());
@@ -1770,6 +1786,58 @@ impl CudaBackend {
         Ok(DeviceWeight { name: name.to_string(), buffer, quant_type: QuantType::Nvfp4Marlin, rows, cols, bias, scale: 1.0, perm: None })
     }
 
+    /// 8-bit GPTQ weights (Q8Z, symmetric): vLLM's 8-bit Marlin GEMM (`uint8b128`). Marlin tiles of the codes, then the fp16 group scales in the Marlin order. `None` when the
+    /// zero points are not all 128.
+    #[allow(clippy::too_many_arguments)]
+    fn upload_q8z(
+        &self,
+        name: &str,
+        raw_bytes: &[u8],
+        quant_type: QuantType,
+        rows: usize,
+        cols: usize,
+        group: usize,
+        bias: Option<&[f32]>,
+    ) -> Result<Option<DeviceWeight>, BackendError> {
+        let groups = cols / group;
+        let expected = rows * groups * (group + 3);
+        if raw_bytes.len() != expected {
+            return Err(invalid(format!("{name}: {} bytes are not {rows} x {cols} {quant_type:?} (expected {expected})", raw_bytes.len())));
+        }
+        if bias.is_some_and(|b| b.len() != rows) {
+            return Err(invalid(format!("{name}: bias does not have {rows} values")));
+        }
+        let Some((words, scales)) = super::q4z::q8z_marlin_arrays(raw_bytes, rows, cols, group) else {
+            return Ok(None);
+        };
+        let align = |v: usize| v.div_ceil(256) * 256;
+        let qbytes = rows * cols;
+        let scale_at = align(qbytes);
+        let buffer = self.alloc(scale_at + groups * rows * 2)?;
+        {
+            let staging = self.alloc(qbytes)?;
+            // SAFETY: little-endian host; the u32 words are reinterpreted as their bytes.
+            let words_bytes = unsafe { std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), words.len() * 4) };
+            self.upload_sync(&staging, words_bytes)?;
+            // SAFETY: both buffers are live device allocations of the sizes the kernel reads and writes.
+            check(unsafe {
+                fllm_cuda_fp8_marlin_repack(self.device, dev_ptr(&staging)?.cast(), dev_ptr(&buffer)?.cast(), to_c(cols, "cols")?, to_c(rows, "rows")?)
+            })?;
+        }
+        let scale_bytes: Vec<u8> = scales.iter().flat_map(|v| v.to_le_bytes()).collect();
+        self.upload_sync(&buffer.slice(scale_at, scale_bytes.len())?, &scale_bytes)?;
+        let bias = match bias {
+            Some(b) => {
+                let buf = self.alloc(b.len() * 4)?;
+                let raw: Vec<u8> = b.iter().flat_map(|v| v.to_le_bytes()).collect();
+                self.upload_sync(&buf, &raw)?;
+                Some(buf)
+            }
+            None => None,
+        };
+        Ok(Some(DeviceWeight { name: name.to_string(), buffer, quant_type, rows, cols, bias, scale: 1.0, perm: None }))
+    }
+
     fn upload_fp8_marlin(
         &self,
         name: &str,
@@ -1963,6 +2031,23 @@ impl Backend for CudaBackend {
                 "cuda-fp8m-fallback",
                 &format!("FP8M weights are expanded to F32 on this GPU (first: {name}); Marlin FP8 needs sm_75 and 128-aligned shapes"),
             );
+        }
+        if let Some(group) = quant_type.q8z_group() {
+            // SAFETY: plain shape check.
+            let shape_ok = unsafe { fllm_cuda_q8z_supported(to_c(rows, "rows")?, to_c(cols, "cols")?, group as c_int) } != 0;
+            if self.cc >= 75 && !self.rocm && shape_ok && self.act() != ActDtype::Bf16 {
+                if let Some(weight) = self.upload_q8z(name, raw_bytes, quant_type, rows, cols, group, bias)? {
+                    return Ok(weight);
+                }
+            }
+            // asymmetric zero points, another shape, BF16 activations or an older GPU: the codes are expanded to F16 (never re-quantized)
+            log_once(
+                "cuda-q8z-fallback",
+                &format!("8-bit GPTQ {quant_type:?} weights are expanded to F16 on this GPU (first: {name}); the 8-bit Marlin GEMM needs sm_75, non-BF16 activations, 128-aligned shapes and zero points of 128"),
+            );
+            let values = crate::compute::dequantize(raw_bytes, kind, rows * cols).map_err(|e| BackendError::UnsupportedOperation(format!("{name}: {e}")))?;
+            let halves: Vec<u8> = values.iter().flat_map(|&v| half::f16::from_f32(v).to_bits().to_le_bytes()).collect();
+            return self.upload_weight(name, &halves, QuantType::F16, rows, cols, bias);
         }
         if let Some(group) = quant_type.q4z_group() {
             // SAFETY: plain shape check.
@@ -4016,6 +4101,37 @@ impl Stream for CudaStream {
                 fllm_cuda_linear_fp8_marlin(
                     self.raw,
                     dev_ptr(&weight.buffer)?.cast(),
+                    dev_ptr(x)?.cast(),
+                    dev_ptr(out)?.cast(),
+                    bias_ptr,
+                    to_c(rows, "rows")?,
+                    to_c(cols, "cols")?,
+                    to_c(batch, "batch")?,
+                )
+            });
+        }
+        if let Some(group) = weight.quant_type.q8z_group() {
+            let (rows, cols) = (weight.rows, weight.cols);
+            if rows == 0 || cols == 0 || !x.size.is_multiple_of(cols * 4) {
+                return Err(invalid("linear input dimensions do not match"));
+            }
+            let batch = x.size / (cols * 4);
+            if batch == 0 {
+                return Ok(());
+            }
+            if out.size < batch * rows * 4 || bias.is_some_and(|b| b.size < rows * 4) {
+                return Err(invalid("linear output or bias smaller than batch x rows"));
+            }
+            let bias_ptr = match bias {
+                Some(b) => dev_ptr(b)? as *const f32,
+                None => std::ptr::null(),
+            };
+            // SAFETY: sizes checked above; the weight was uploaded by `upload_q8z`.
+            return check(unsafe {
+                fllm_cuda_linear_q8z(
+                    self.raw,
+                    dev_ptr(&weight.buffer)?.cast(),
+                    group as c_int,
                     dev_ptr(x)?.cast(),
                     dev_ptr(out)?.cast(),
                     bias_ptr,

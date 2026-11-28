@@ -877,6 +877,67 @@ int fllm_cuda_linear_q4z(FllmStream *st, const void *w, int group, const float *
         return fllm_set_error("Marlin 4-bit GEMM rejected %d x %d, batch %d, group %d (alignment or configuration)", rows, cols, batch, group);
     return rc;
 }
+
+// 8-bit GPTQ weights (Q8Z, symmetric) through the 8-bit Marlin GEMM; `w` is the device layout built by the Rust upload (Marlin tiles of the codes, then the scales)
+#if !defined(__HIPCC__)
+int fllm_cuda_q8z_supported(int rows, int cols, int group) { return fllm_q8z_supported(rows, cols, group) ? 1 : 0; }
+int fllm_cuda_linear_q8z(FllmStream *st, const void *w, int group, const float *x, float *y, const float *bias, int rows, int cols, int batch) {
+    CHECK(cudaSetDevice(st->dev), "cudaSetDevice");
+    if (int e = flush_add(st)) return e;
+    if (int e = flush_glu(st)) return e;
+    st->fp4_ready = false;
+    st->x16_ready = false;
+    st->x_gen++;
+    st->x8_ready = false;
+    if (!fllm_q8z_supported(rows, cols, group)) return fllm_set_error("Marlin 8-bit GEMM unsupported for %d x %d (group %d)", rows, cols, group);
+    if (st->sms == 0) {
+        cudaDeviceProp prop;
+        CHECK(cudaGetDeviceProperties(&prop, st->dev), "cudaGetDeviceProperties");
+        st->sms = prop.multiProcessorCount;
+    }
+    const size_t io = fllm_q4z_io_bytes(rows, cols, batch), ctmp = fllm_q4z_ctmp_bytes(batch, st->sms), ws = fllm_q4z_workspace_bytes(rows);
+    if (io > st->q4z_io_bytes || ctmp > st->q4z_ctmp_bytes || ws > st->q4z_ws_bytes) {
+        CHECK(cudaStreamSynchronize(st->s), "cudaStreamSynchronize");
+        if (io > st->q4z_io_bytes) {
+            cudaFree(st->q4z_io);
+            st->epoch++;
+            st->q4z_io = nullptr;
+            st->q4z_io_bytes = io * 2;
+            st->q4z_ready = false;
+            CHECK(cudaMalloc(&st->q4z_io, st->q4z_io_bytes), "cudaMalloc(Marlin activations)");
+        }
+        if (ctmp > st->q4z_ctmp_bytes) {
+            cudaFree(st->q4z_ctmp);
+            st->epoch++;
+            st->q4z_ctmp = nullptr;
+            st->q4z_ctmp_bytes = ctmp;
+            CHECK(cudaMalloc(&st->q4z_ctmp, ctmp), "cudaMalloc(Marlin partials)");
+        }
+        if (ws > st->q4z_ws_bytes) {
+            cudaFree(st->q4z_ws);
+            st->epoch++;
+            st->q4z_ws = nullptr;
+            st->q4z_ws_bytes = ws * 2;
+            CHECK(cudaMalloc(&st->q4z_ws, st->q4z_ws_bytes), "cudaMalloc(Marlin locks)");
+            CHECK(cudaMemsetAsync(st->q4z_ws, 0, st->q4z_ws_bytes, st->s), "cudaMemset(Marlin locks)");
+        }
+    }
+    // q, k and v (and gate and up) of one layer read the same activations: the FP16 copy of the first is reused
+    static const bool no_reuse = getenv("FLLM_CUDA_NO_X16_REUSE") != nullptr;
+    const bool reuse = !no_reuse && st->q4z_ready && st->q4z_x == x && st->q4z_batch == batch && st->q4z_cols == cols && st->q4z_perm == nullptr;
+    const int rc = fllm_q8z_launch(st->s, st->dev, st->sms, w, group, x, y, bias, rows, cols, batch, st->q4z_io, st->q4z_ctmp, st->q4z_ws, reuse);
+    st->q4z_x = x;
+    st->q4z_batch = batch;
+    st->q4z_cols = cols;
+    st->q4z_perm = nullptr;
+    st->q4z_ready = rc == 0 && (const void *)y != (const void *)x;
+    if (rc == -1 || rc == -2) return fllm_set_error("Marlin 8-bit GEMM rejected %d x %d, batch %d, group %d (alignment or configuration)", rows, cols, batch, group);
+    return rc;
+}
+#else
+int fllm_cuda_q8z_supported(int, int, int) { return 0; }
+int fllm_cuda_linear_q8z(FllmStream *, const void *, int, const float *, float *, const float *, int, int, int) { return fllm_set_error("8-bit GPTQ (Q8Z) has no AMD kernel"); }
+#endif
 // Marlin tiles from the AutoAWQ-ordered int4 matrix `awq_words` [k, n / 8] (both device pointers), synchronous
 int fllm_cuda_q4z_repack(int dev, const void *awq_words, void *out, int k, int n) { return fllm_q4z_repack(dev, awq_words, out, k, n); }
 int fllm_cuda_gptq_repack(int dev, const void *words, void *out, int k, int n) { return fllm_q4z_gptq_repack(dev, words, out, k, n); }

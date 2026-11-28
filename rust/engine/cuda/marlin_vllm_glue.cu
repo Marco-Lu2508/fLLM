@@ -116,6 +116,33 @@ bool fllm_q4z_supported(int rows, int cols, int group) {
            cols / group > 1;
 }
 
+// 8-bit GPTQ weights (Q8Z, symmetric: uint8b128) through the 8-bit Marlin GEMM: the Marlin tiles of the codes (K * N bytes), then the permuted fp16 group scales
+bool fllm_q8z_supported(int rows, int cols, int group) {
+    return fllm_cc() >= 75 && (group == 32 || group == 64 || group == 128) && cols % 128 == 0 && rows % 128 == 0 && cols / group > 1;
+}
+
+int fllm_q8z_launch(cudaStream_t s, int dev, int sms, const void *w, int group, const float *x, float *y, const float *bias, int rows, int cols, int batch,
+                    void *io, void *ctmp, void *workspace, bool reuse_x16) {
+    if (!fllm_q8z_supported(rows, cols, group) || (reinterpret_cast<uintptr_t>(x) & 15) != 0) return -1;
+    const uint8_t *base = static_cast<const uint8_t *>(w);
+    const size_t qbytes = (size_t)cols * rows;
+    const void *scales = base + align256(qbytes);
+    const int m = marlin_rows(batch);
+    __half *x16 = static_cast<__half *>(io);
+    __half *y16 = reinterpret_cast<__half *>(static_cast<uint8_t *>(io) + align256((size_t)m * cols * 2));
+    const size_t n4 = (size_t)batch * cols / 4;
+    if (!reuse_x16) {
+        f32_to_f16_kernel<<<(unsigned)((n4 + 255) / 256), 256, 0, s>>>(reinterpret_cast<const float4 *>(x), reinterpret_cast<__half2 *>(x16), n4);
+        if (int e = fllm_check_launch("q8z convert")) return e;
+    }
+    // kind 2: uint8b128 (the code minus 128 times the scale of its group)
+    const int rc = fllm_vllm_marlin_gemm(x16, w, y16, ctmp, scales, nullptr, nullptr, nullptr, m, rows, cols, cols, workspace, 2, group, dev, sms, s);
+    if (rc != 0) return -2;
+    const size_t count4 = (size_t)batch * rows / 4;
+    f16_to_f32_bias_kernel<<<(unsigned)((count4 + 255) / 256), 256, 0, s>>>(reinterpret_cast<const __half2 *>(y16), bias, reinterpret_cast<float4 *>(y), count4, rows);
+    return fllm_check_launch("q8z result");
+}
+
 template <bool GLU>
 static __global__ void convert_to_f16_perm_kernel(const float *__restrict__ x,
                                                  const float *__restrict__ glu_gate,
