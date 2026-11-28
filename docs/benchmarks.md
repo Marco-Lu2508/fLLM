@@ -982,3 +982,7 @@ The vLLM side and the FP16 checkpoint follow.
 vLLM 0.34.0, same session and client: GPTQ-Int8 622 / 1077 / 1780 / 2339, GPTQ-Int4 804 / 1413 / 2185 / 2620. fLLM / vLLM:
 - GPTQ-Int4 (same checkpoint): 1011 / 1639 / 2443 / 3137 against 804 / 1413 / 2185 / 2620 = 1.26 / 1.16 / 1.12 / 1.20 (fLLM ahead).
 - GPTQ-Int8 (same checkpoint, fLLM still expanding it to F16): 425 / 783 / 1177 / 1926 against 622 / 1077 / 1780 / 2339 = 0.68 / 0.73 / 0.66 / 0.82 (fLLM behind).
+
+FP16 checkpoint (`Qwen/Qwen2.5-1.5B-Instruct`, same session and client): fLLM 408 / 700 / 1105 / 2000 against vLLM 466 / 887 / 1492 / 2233: fLLM / vLLM = 0.88 / 0.79 / 0.74 / 0.90.
+**With FP16 weights fLLM is behind in this load (short prompts, staggered arrivals)**; the older FP16 table above (all users start together, 96 generated tokens) was level, so
+the difference is the load shape: new requests arriving while others decode (mixed prompt and decode steps) are slower in fLLM.
