@@ -1000,3 +1000,8 @@ Summary of the identical-weights comparisons on the T4 (Qwen2.5-1.5B, short prom
 | GPTQ-Int4 | 1.26 | 1.16 | 1.12 | 1.20 |
 | GPTQ-Int8 (Q8_0 form) | 0.82 | 0.70 | 0.78 | 0.70 |
 | FP16 | 0.88 | 0.79 | 0.74 | 0.90 |
+
+### Decision: no conversion of checkpoint formats
+The GPTQ-Int8 to Q8_0 conversion of the converter (commits fb228a4, 8c94149) is reverted: every quantization has to run natively in its own format, not be re-encoded into another one. The GPTQ-Int8 numbers above that
+use the Q8_0 form (512 / 751 / 1385 / 1629) therefore do not describe a path that is kept. What remains to be done is a native kernel for the GPTQ 8-bit layout (`qweight` int32 `[in / 4, out]`, `qzeros`, `scales`,
+`g_idx`) and FP16 / BF16 paths that are faster than vLLM's in the mixed prompt and decode steps.
