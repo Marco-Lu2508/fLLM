@@ -931,3 +931,11 @@ Total tokens per second (prompt + generated), 4 / 16 users: Q4_K_M 3863 / 3861, 
 | 32 | 2310 | 1548 | 0.67 |
 
 **fLLM is behind on 8-bit weights with short prompts**, by 4 % (4 users) to 33 % (32 users). Q4_K_M is ahead (see above), so the next target is the Q8_0 path for 5..32 tokens.
+
+### T4, same client, long prompts (about 900 tokens of random words per request, unique): fLLM against vLLM 0.34.0, total tokens per second (4 / 16 users)
+| weights | vLLM | fLLM | fLLM / vLLM |
+|---|---|---|---|
+| 4 bit (AWQ / Q4_K_M) | 3052 / 3428 | 3863 / 3861 | 1.27 / 1.13 |
+| 8 bit (GPTQ-Int8 / Q8_0) | 1725 / 2629 | 2247 / 2897 | 1.30 / 1.10 |
+
+With long prompts fLLM is ahead for both quantizations. With short prompts it is ahead at 4 bit and behind at 8 bit (previous tables).
