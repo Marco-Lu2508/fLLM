@@ -9,9 +9,6 @@ int fllm_smem_limit() { return 64 * 1024; }
 int fllm_cc() { return 75; }
 bool fllm_exact_math() { return false; }
 thread_local bool fllm_glu_half = false;
-thread_local bool fllm_x16_reuse = false, fllm_x16_filled = false;
-thread_local bool fllm_x8_reuse = false, fllm_x8_filled = false;
-thread_local const float *fllm_glu_up = nullptr;
 int fllm_check_launch(const char *) { return 0; }
 int fllm_set_error(const char *, ...) { return -1; }
 void fllm_quantize_x8_glu_launch(cudaStream_t, const void *, const void *, int, int8_t *, float2 *, size_t, bool) {}
