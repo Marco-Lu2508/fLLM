@@ -959,3 +959,7 @@ Same client as above (short prompts, staggered load, total tokens per second at 
 
 Same AWQ checkpoint (`Qwen/Qwen2.5-1.5B-Instruct-AWQ`), same session, same client: vLLM 0.34.0 757 / 1359 / 2056 / 2479 against fLLM 897 / 1419 / 2150 / 2829 at 4 / 8 / 16 / 32 users:
 fLLM / vLLM = 1.18 / 1.04 / 1.05 / 1.14. fLLM GGUF Q8_0 in the same session: 568 / 846 / 1416 / 1508.
+
+Same GPTQ-Int8 checkpoint (`Qwen/Qwen2.5-1.5B-Instruct-GPTQ-Int8`), same session, same client: vLLM 592 / 1099 / 1744 / 2291 against fLLM 410 / 748 / 1131 / 1827 at 4 / 8 / 16 / 32 users:
+fLLM / vLLM = 0.69 / 0.68 / 0.65 / 0.80. **With identical GPTQ-Int8 weights fLLM is 20 to 35 % slower.** (The fLLM path for this checkpoint is the generic one for GPTQ weights, not the
+tuned Q8_0 kernels.)
