@@ -14,6 +14,7 @@ void fllm_quantize_x8_glu_launch(cudaStream_t, const void *, const void *, int, 
 
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <functional>
 #include <vector>
 
@@ -124,8 +125,13 @@ int main() {
                 float ms;
                 cudaEventElapsedTime(&ms, e0, e1);
                 const double us = ms * 10.0;
+                // checksum of the result: variants of the kernel that claim to be bit-identical must print the same value
+                std::vector<float> hy((size_t)batch * rows);
+                cudaMemcpy(hy.data(), Y, hy.size() * 4, cudaMemcpyDeviceToHost);
+                unsigned long long h = 1469598103934665603ull;
+                for (float f : hy) { unsigned u; memcpy(&u, &f, 4); h = (h ^ u) * 1099511628211ull; }
                 if (!ok) printf("  [%s: declined]", c.name);
-                else printf("  [%s %.1fus %.0fGB/s]", c.name, us, wbytes / (us * 1e-6) / 1e9);
+                else printf("  [%s %.1fus %.0fGB/s #%08llx]", c.name, us, wbytes / (us * 1e-6) / 1e9, h & 0xffffffffull);
             }
             printf("\n");
             cudaFree(x16);
