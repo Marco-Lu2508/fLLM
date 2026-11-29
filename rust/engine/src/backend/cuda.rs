@@ -2717,8 +2717,12 @@ impl Backend for CudaBackend {
             let raw_len = rows * (cols / block) * width;
             let dev_len = if kind == 14 {
                 (raw_len / 210) * 224
-            } else if kind == 39 {
-                rows * (cols / 32) * 18
+            } else if kind == 8 {
+                rows * padded_blocks(cols) * 34
+            } else if matches!(kind, 2 | 3 | 6 | 7) {
+                rows * padded_blocks(cols) * width
+            } else if matches!(kind, 20 | 39) {
+                rows * padded_blocks(cols) * 18
             } else {
                 raw_len
             };
