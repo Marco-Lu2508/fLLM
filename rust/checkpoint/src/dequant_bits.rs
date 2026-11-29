@@ -97,17 +97,54 @@ impl GptqBits {
         *self.q8z_checked.get_or_init(|| self.q8z_group_scan())
     }
 
+    fn q8z_common_ok(&self) -> bool {
+        self.bits == 8
+            && matches!(self.group, 32 | 64 | 128)
+            && self.in_features.is_multiple_of(self.group)
+            && self.scales.iter().all(|&s| half::f16::from_f32(s).to_f32() == s)
+    }
+
     fn q8z_group_scan(&self) -> Option<usize> {
         let trivial_g_idx = self.g_idx.as_ref().is_none_or(|t| t.iter().enumerate().all(|(i, &g)| g as usize == i / self.group));
-        if self.bits != 8 || !trivial_g_idx || !matches!(self.group, 32 | 64 | 128) || !self.in_features.is_multiple_of(self.group) {
+        (trivial_g_idx && self.q8z_common_ok()).then_some(self.group)
+    }
+
+    /// Column permutation table for `Q8ZP` tensors (8-bit GPTQ with act-order `desc_act = true`), or `None` if sequential/unsupported.
+    pub(crate) fn q8zp_perm(&self) -> Option<Vec<u32>> {
+        if self.q8z_group().is_some() || !self.q8z_common_ok() {
             return None;
         }
-        self.scales.iter().all(|&s| half::f16::from_f32(s).to_f32() == s).then_some(self.group)
+        let g_idx = self.g_idx.as_ref()?;
+        let mut perm: Vec<u32> = (0..self.in_features as u32).collect();
+        perm.sort_by_key(|&k| g_idx[k as usize]);
+        for (i, &k) in perm.iter().enumerate() {
+            if g_idx[k as usize] as usize != i / self.group {
+                return None;
+            }
+        }
+        Some(perm)
+    }
+
+    pub(crate) fn q8zp_group(&self) -> Option<usize> {
+        self.q8zp_perm().map(|_| self.group)
     }
 
     /// Append the `Q8Z` blocks of output row `row`: per group the codes, an f16 scale and the zero point (`code - zero` is the integer weight).
     pub(crate) fn encode_q8z_row(&self, row: usize, dst: &mut Vec<u8>) -> Result<(), String> {
         let group = self.q8z_group().ok_or("weight cannot be stored as Q8Z")?;
+        self.encode_q8z_row_with_perm(row, group, None, dst)
+    }
+
+    /// Append the `Q8ZP` blocks of output row `row`, permuting the codes in `perm` order.
+    pub(crate) fn encode_q8zp_row(&self, row: usize, perm: &[u32], dst: &mut Vec<u8>) -> Result<(), String> {
+        let group = self.q8zp_group().ok_or("weight cannot be stored as Q8ZP")?;
+        if perm.len() != self.in_features {
+            return Err("invalid perm length for Q8ZP".to_owned());
+        }
+        self.encode_q8z_row_with_perm(row, group, Some(perm), dst)
+    }
+
+    fn encode_q8z_row_with_perm(&self, row: usize, group: usize, perm: Option<&[u32]>, dst: &mut Vec<u8>) -> Result<(), String> {
         if row >= self.out_features {
             return Err(format!("row {row} out of range"));
         }
@@ -132,7 +169,13 @@ impl GptqBits {
         for g in 0..self.in_features / group {
             let stored = read_bits(&qz[g * zero_words * 4..(g + 1) * zero_words * 4], row * 8, 8);
             let zero = if self.stored_minus_one { (stored + 1) & 0xff } else { stored } as u8;
-            dst.extend_from_slice(&codes[g * group..(g + 1) * group]);
+            if let Some(perm) = perm {
+                for &orig_k in &perm[g * group..(g + 1) * group] {
+                    dst.push(codes[orig_k as usize]);
+                }
+            } else {
+                dst.extend_from_slice(&codes[g * group..(g + 1) * group]);
+            }
             dst.extend_from_slice(&half::f16::from_f32(self.scales[g * self.out_features + row]).to_bits().to_le_bytes());
             dst.push(zero);
         }
@@ -146,7 +189,7 @@ impl Dequant for GptqBits {
     }
 
     fn gptq_q8z(&self) -> Option<&GptqBits> {
-        self.q8z_group().map(|_| self)
+        (self.q8z_group().is_some() || self.q8zp_group().is_some()).then_some(self)
     }
 
     fn decode_chunk(&self, start: usize, dst: &mut [f32]) -> Result<(), String> {
@@ -1420,7 +1463,27 @@ mod tests {
         assert_eq!(d.q8z_group(), Some(32));
         // AutoGPTQ always stores g_idx; without act-order it is input / group
         assert_eq!(mk(Some((0..inf).map(|i| (i / group) as u32).collect())).q8z_group(), Some(32));
-        assert_eq!(mk(Some((0..inf).map(|i| ((i + 1) / group % groups) as u32).collect())).q8z_group(), None, "act-order must not be stored as Q8Z");
+        let act = mk(Some((0..inf).map(|i| ((i + 1) / group % groups) as u32).collect()));
+        assert_eq!(act.q8z_group(), None, "act-order must not be stored as Q8Z");
+        assert_eq!(act.q8zp_group(), Some(32));
+        let perm = act.q8zp_perm().expect("valid Q8ZP perm");
+        assert_eq!(perm.len(), inf);
+        for o in 0..outf {
+            let mut row = Vec::new();
+            act.encode_q8zp_row(o, &perm, &mut row).unwrap();
+            assert_eq!(row.len(), groups * (group + 3));
+            let mut want = vec![0f32; inf];
+            act.decode_chunk(o * inf, &mut want).unwrap();
+            for (g, block) in row.chunks(group + 3).enumerate() {
+                let s = half::f16::from_le_bytes([block[group], block[group + 1]]).to_f32();
+                let zero = block[group + 2] as f32;
+                for k in 0..group {
+                    let got = (block[k] as f32 - zero) * s;
+                    let orig_k = perm[g * group + k] as usize;
+                    assert!((got - want[orig_k]).abs() <= 1e-6, "Q8ZP row {o} group {g} col {orig_k}: {got} against {}", want[orig_k]);
+                }
+            }
+        }
         for o in 0..outf {
             let mut row = Vec::new();
             d.encode_q8z_row(o, &mut row).unwrap();

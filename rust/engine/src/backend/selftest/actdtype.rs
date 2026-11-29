@@ -143,7 +143,7 @@ impl Tester<'_> {
                 let r = self.act_rope_kv(dt, rows, rope_dim, neox, true);
                 self.record(&format!("actdtype qknorm+rope+kv {tag}"), &format!("{rows} rows, rotary {rope_dim}, {}", if neox { "neox" } else { "pairs" }), r);
             }
-            for kind in self.kinds(&[0x8000_0010u32, 0x8000_0011, 0x8000_0012]) {
+            for kind in self.kinds(&[0x8000_0010u32, 0x8000_0011, 0x8000_0012, 0x8000_0018, 0x8000_0019, 0x8000_001A]) {
                 for batch in [1usize, 2, 5, 40] {
                     let r = self.act_linear(dt, kind, 384, 1024, batch, batch == 5);
                     self.record(&format!("actdtype marlin {tag} {}", format_name(kind)), &format!("384x1024 batch {batch}{}", if batch == 5 { " +bias" } else { "" }), r);

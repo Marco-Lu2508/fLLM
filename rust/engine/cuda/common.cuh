@@ -70,6 +70,7 @@ enum FllmKind : uint32_t {
     KIND_TQ1_0 = 34, KIND_TQ2_0 = 35,
     KIND_Q4Z32 = 0x80000010, KIND_Q4Z64 = 0x80000011, KIND_Q4Z128 = 0x80000012,
     KIND_Q4ZP32 = 0x80000014, KIND_Q4ZP64 = 0x80000015, KIND_Q4ZP128 = 0x80000016,
+    KIND_Q8Z32 = 0x80000018, KIND_Q8Z64 = 0x80000019, KIND_Q8Z128 = 0x8000001A,
     KIND_FP8M = 0x80000020, KIND_FP8B = 0x80000021,
     // bitsandbytes (fllm_gguf_probe::bnb): NF4 / FP4 blocks of 64 or 128 values [f32 absmax][codes], int8 blocks of 64 [f32 row scale][i8]
     KIND_NF4B64 = 0x80000040, KIND_NF4B128 = 0x80000041, KIND_FP4B64 = 0x80000042, KIND_FP4B128 = 0x80000043, KIND_INT8R = 0x80000044
@@ -79,6 +80,9 @@ __host__ __device__ constexpr bool kind_is_bnb4(uint32_t kind) {
     return kind == KIND_NF4B64 || kind == KIND_NF4B128 || kind == KIND_FP4B64 || kind == KIND_FP4B128;
 }
 __host__ __device__ constexpr bool kind_is_bnb(uint32_t kind) { return kind_is_bnb4(kind) || kind == KIND_INT8R; }
+__host__ __device__ constexpr bool kind_is_q8z(uint32_t kind) {
+    return kind == KIND_Q8Z32 || kind == KIND_Q8Z64 || kind == KIND_Q8Z128;
+}
 
 __host__ __device__ constexpr bool kind_is_iq_or_kextra(uint32_t kind) {
     return kind == KIND_Q2_K || kind == KIND_Q3_K || kind == KIND_IQ2_XXS || kind == KIND_IQ2_XS || kind == KIND_IQ3_XXS ||
@@ -91,8 +95,8 @@ __host__ __device__ constexpr int kind_iq_block_bytes(uint32_t kind) {
 }
 __host__ __device__ constexpr int kind_block_elems(uint32_t kind) {
     return kind == KIND_F32 || kind == KIND_F16 || kind == KIND_BF16 || kind == KIND_FP8M || kind == KIND_FP8B ? 1
-           : kind == KIND_Q4Z64 || kind == KIND_Q4ZP64 ? 64
-           : kind == KIND_Q4Z128 || kind == KIND_Q4ZP128 || kind == KIND_NF4B128 || kind == KIND_FP4B128 ? 128
+           : kind == KIND_Q4Z64 || kind == KIND_Q4ZP64 || kind == KIND_Q8Z64 ? 64
+           : kind == KIND_Q4Z128 || kind == KIND_Q4ZP128 || kind == KIND_Q8Z128 || kind == KIND_NF4B128 || kind == KIND_FP4B128 ? 128
            : kind == KIND_NVFP4 || kind == KIND_Q2_0 || kind == KIND_NF4B64 || kind == KIND_FP4B64 || kind == KIND_INT8R ? 64
            : kind == KIND_Q4_K || kind == KIND_Q5_K || kind == KIND_Q6_K || kind == KIND_TQ1_0 || kind == KIND_TQ2_0 || kind_is_iq_or_kextra(kind) ? 256 : 32;
 }
@@ -104,6 +108,9 @@ __host__ __device__ constexpr int kind_block_bytes(uint32_t kind) {
         case KIND_Q4Z32: case KIND_Q4ZP32: return 19;
         case KIND_Q4Z64: case KIND_Q4ZP64: return 35;
         case KIND_Q4Z128: case KIND_Q4ZP128: return 67;
+        case KIND_Q8Z32: return 35;
+        case KIND_Q8Z64: return 67;
+        case KIND_Q8Z128: return 131;
         case KIND_NVFP4: return 36;
         case KIND_Q2_0: return 18;
         case KIND_TQ1_0: return 54;
@@ -125,12 +132,13 @@ __host__ __device__ constexpr int kind_block_bytes(uint32_t kind) {
 // (the padding blocks are zero), so that every array of the device layout starts on a 16-byte boundary.
 __host__ __device__ constexpr int pad256(int cols) { return (cols + 255) & ~255; }
 __host__ __device__ constexpr size_t kind_row_bytes(uint32_t kind, int cols) {
-    return (size_t)((kind_block_elems(kind) == 32 ? pad256(cols) : cols) / kind_block_elems(kind)) * kind_block_bytes(kind);
+    return (size_t)((kind_block_elems(kind) == 32 && !kind_is_q8z(kind) ? pad256(cols) : cols) / kind_block_elems(kind)) * kind_block_bytes(kind);
 }
 __host__ __device__ constexpr bool kind_supported(uint32_t kind) {
     return kind == KIND_F32 || kind == KIND_F16 || kind == KIND_BF16 || kind == KIND_Q4_0 || kind == KIND_IQ4_NL || kind == KIND_MXFP4 ||
            kind == KIND_Q4_1 || kind == KIND_Q5_0 || kind == KIND_Q5_1 || kind == KIND_Q8_0 ||
-           kind == KIND_Q4_K || kind == KIND_Q5_K || kind == KIND_Q6_K || kind == KIND_Q2_0 || kind == KIND_TQ1_0 || kind == KIND_TQ2_0 || kind_is_iq_or_kextra(kind) || kind_is_bnb(kind);
+           kind == KIND_Q4_K || kind == KIND_Q5_K || kind == KIND_Q6_K || kind == KIND_Q2_0 || kind == KIND_TQ1_0 || kind == KIND_TQ2_0 ||
+           kind_is_q8z(kind) || kind_is_iq_or_kextra(kind) || kind_is_bnb(kind);
 }
 
 // 16-entry code books of bitsandbytes NF4 / FP4 (identical to NF4_CODE / FP4_CODE of fllm_gguf_probe::bnb, 9 significant digits round-trip
@@ -385,6 +393,20 @@ __device__ __forceinline__ void decode16(const uint8_t *rp, int run, int cols, f
         }
         return;
     }
+    if (KIND == KIND_Q8Z32 || KIND == KIND_Q8Z64 || KIND == KIND_Q8Z128) {
+        constexpr int group = KIND == KIND_Q8Z32 ? 32 : (KIND == KIND_Q8Z64 ? 64 : 128);
+        constexpr int width = group + 3;
+        const int blk = (run * 16) / group;
+        const uint8_t *b = rp + (size_t)blk * width;
+        const float scale = h2f_bits(ld16_a1(b + group));
+        const float dm = (float)b[group + 2] * scale;
+        const uint8_t *qs = b + ((run * 16) % group);
+#pragma unroll
+        for (int i = 0; i < 16; i++) {
+            w[i] = fmaf((float)qs[i], scale, -dm);
+        }
+        return;
+    }
     if (KIND == KIND_NVFP4) {
         const int blk = (run * 16) / 64;
         const int grp = ((run * 16) % 64) / 16;
@@ -520,6 +542,9 @@ __device__ __forceinline__ float weight_at(const uint8_t *w, uint32_t kind, size
         case KIND_Q4Z32: decode16<KIND_Q4Z32>(rp, (int)run, cols, v); break;
         case KIND_Q4Z64: decode16<KIND_Q4Z64>(rp, (int)run, cols, v); break;
         case KIND_Q4Z128: decode16<KIND_Q4Z128>(rp, (int)run, cols, v); break;
+        case KIND_Q8Z32: decode16<KIND_Q8Z32>(rp, (int)run, cols, v); break;
+        case KIND_Q8Z64: decode16<KIND_Q8Z64>(rp, (int)run, cols, v); break;
+        case KIND_Q8Z128: decode16<KIND_Q8Z128>(rp, (int)run, cols, v); break;
         case KIND_NF4B64: decode16<KIND_NF4B64>(rp, (int)run, cols, v); break;
         case KIND_NF4B128: decode16<KIND_NF4B128>(rp, (int)run, cols, v); break;
         case KIND_FP4B64: decode16<KIND_FP4B64>(rp, (int)run, cols, v); break;

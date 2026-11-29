@@ -567,7 +567,7 @@ int fllm_mmvq_leg_try(cudaStream_t s, const void *W, int kind, const float *X, f
 // Mixture-of-experts: y[slot] = W[ids[slot]] x[slot / xdiv] for Q4_K / Q5_K / Q6_K / Q4Z / legacy experts whose device weights are
 // listed in a pointer table; the int8 activations are quantized once per input vector.
 // ---------------------------------------------------------------------------------------------
-template <int GROUP, int R>
+template <int GROUP, int R, bool Q8 = false>
 __global__ void __launch_bounds__(128)
 moe_q4z_gemv_kernel(const float *__restrict__ X_, float *__restrict__ Y_, int rows, int cols,
                     const uint8_t *const *wtab, const int32_t *ids, int xdiv, const float *const *btab) {
@@ -583,7 +583,7 @@ moe_q4z_gemv_kernel(const float *__restrict__ X_, float *__restrict__ Y_, int ro
     if (row0 >= rows) return;
 
     constexpr int SPB = GROUP >> 5;
-    constexpr int WIDTH = GROUP / 2 + 3;
+    constexpr int WIDTH = Q8 ? (GROUP + 3) : (GROUP / 2 + 3);
     const int sg = cols >> 5;
     const size_t rowb = (size_t)(cols / GROUP) * WIDTH;
     const uint8_t *rp[R];
@@ -608,26 +608,43 @@ moe_q4z_gemv_kernel(const float *__restrict__ X_, float *__restrict__ Y_, int ro
 #pragma unroll
         for (int r = 0; r < R; r++) {
             const uint8_t *bp = rp[r] + (size_t)blk * WIDTH;
-            const float d = h2f_bits(ld16_a1(bp + GROUP / 2));
-            const float dm = (float)(bp[GROUP / 2 + 2] & 15u) * d;
-            const uint8_t *qs = bp + sub * 16;
-            float s0 = 0.f, s1 = 0.f;
+            if constexpr (Q8) {
+                const float d = h2f_bits(ld16_a1(bp + GROUP));
+                const float dm = (float)bp[GROUP + 2] * d;
+                const uint8_t *qs = bp + sub * 32;
+                float s0 = 0.f, s1 = 0.f, s2 = 0.f, s3 = 0.f;
 #pragma unroll
-            for (int j = 0; j < 4; j++) {
-                const uint32_t p = ld32_a1(qs + j * 4);
-                const float4 a = xv[2 * j];
-                const float4 b = xv[2 * j + 1];
-                const uint32_t b0 = p & 0xffu, b1 = (p >> 8) & 0xffu, b2 = (p >> 16) & 0xffu, b3 = p >> 24;
-                s0 = fmaf((float)(b0 & 15u), a.x, s0);
-                s1 = fmaf((float)(b0 >> 4), a.y, s1);
-                s0 = fmaf((float)(b1 & 15u), a.z, s0);
-                s1 = fmaf((float)(b1 >> 4), a.w, s1);
-                s0 = fmaf((float)(b2 & 15u), b.x, s0);
-                s1 = fmaf((float)(b2 >> 4), b.y, s1);
-                s0 = fmaf((float)(b3 & 15u), b.z, s0);
-                s1 = fmaf((float)(b3 >> 4), b.w, s1);
+                for (int j = 0; j < 8; j++) {
+                    const uint32_t p = ld32_a1(qs + j * 4);
+                    const float4 a = xv[j];
+                    s0 = fmaf((float)(p & 0xffu), a.x, s0);
+                    s1 = fmaf((float)((p >> 8) & 0xffu), a.y, s1);
+                    s2 = fmaf((float)((p >> 16) & 0xffu), a.z, s2);
+                    s3 = fmaf((float)(p >> 24), a.w, s3);
+                }
+                acc[r] += d * ((s0 + s1) + (s2 + s3)) - dm * xsum;
+            } else {
+                const float d = h2f_bits(ld16_a1(bp + GROUP / 2));
+                const float dm = (float)(bp[GROUP / 2 + 2] & 15u) * d;
+                const uint8_t *qs = bp + sub * 16;
+                float s0 = 0.f, s1 = 0.f;
+#pragma unroll
+                for (int j = 0; j < 4; j++) {
+                    const uint32_t p = ld32_a1(qs + j * 4);
+                    const float4 a = xv[2 * j];
+                    const float4 b = xv[2 * j + 1];
+                    const uint32_t b0 = p & 0xffu, b1 = (p >> 8) & 0xffu, b2 = (p >> 16) & 0xffu, b3 = p >> 24;
+                    s0 = fmaf((float)(b0 & 15u), a.x, s0);
+                    s1 = fmaf((float)(b0 >> 4), a.y, s1);
+                    s0 = fmaf((float)(b1 & 15u), a.z, s0);
+                    s1 = fmaf((float)(b1 >> 4), a.w, s1);
+                    s0 = fmaf((float)(b2 & 15u), b.x, s0);
+                    s1 = fmaf((float)(b2 >> 4), b.y, s1);
+                    s0 = fmaf((float)(b3 & 15u), b.z, s0);
+                    s1 = fmaf((float)(b3 >> 4), b.w, s1);
+                }
+                acc[r] += d * (s0 + s1) - dm * xsum;
             }
-            acc[r] += d * (s0 + s1) - dm * xsum;
         }
     }
 #pragma unroll
@@ -643,17 +660,20 @@ moe_q4z_gemv_kernel(const float *__restrict__ X_, float *__restrict__ Y_, int ro
 int fllm_moe_linear_launch(cudaStream_t s, const void *const *tab, int kind, const int32_t *ids, const float *X, float *Y,
                            int rows, int cols, int slots, int xdiv, const void *const *btab, void *scratch, size_t scratch_bytes) {
     const bool k_quant = kind == KIND_Q4_K || kind == KIND_Q5_K || kind == KIND_Q6_K;
-    const int align = k_quant ? 256 : kind == KIND_Q4Z128 ? 128 : kind == KIND_Q4Z64 ? 64 : 32;
+    const int align = k_quant ? 256 : (kind == KIND_Q4Z128 || kind == KIND_Q8Z128) ? 128 : (kind == KIND_Q4Z64 || kind == KIND_Q8Z64) ? 64 : 32;
     if ((cols & (align - 1)) != 0 || slots <= 0 || xdiv <= 0) return fllm_set_error("moe_linear: unsupported shape");
     if ((reinterpret_cast<uintptr_t>(X) & 15) != 0)
         return fllm_set_error("moe_linear: activations unaligned");
     const uint8_t *const *wt = reinterpret_cast<const uint8_t *const *>(tab);
     const float *const *bt = reinterpret_cast<const float *const *>(btab);
-    if (kind == KIND_Q4Z32 || kind == KIND_Q4Z64 || kind == KIND_Q4Z128) {
+    if (kind == KIND_Q4Z32 || kind == KIND_Q4Z64 || kind == KIND_Q4Z128 || kind == KIND_Q8Z32 || kind == KIND_Q8Z64 || kind == KIND_Q8Z128) {
         const dim3 block(128), lgrid((rows + 7) / 8, slots);
         if (kind == KIND_Q4Z32) moe_q4z_gemv_kernel<32, 2><<<lgrid, block, 0, s>>>(X, Y, rows, cols, wt, ids, xdiv, bt);
         else if (kind == KIND_Q4Z64) moe_q4z_gemv_kernel<64, 2><<<lgrid, block, 0, s>>>(X, Y, rows, cols, wt, ids, xdiv, bt);
-        else moe_q4z_gemv_kernel<128, 2><<<lgrid, block, 0, s>>>(X, Y, rows, cols, wt, ids, xdiv, bt);
+        else if (kind == KIND_Q4Z128) moe_q4z_gemv_kernel<128, 2><<<lgrid, block, 0, s>>>(X, Y, rows, cols, wt, ids, xdiv, bt);
+        else if (kind == KIND_Q8Z32) moe_q4z_gemv_kernel<32, 2, true><<<lgrid, block, 0, s>>>(X, Y, rows, cols, wt, ids, xdiv, bt);
+        else if (kind == KIND_Q8Z64) moe_q4z_gemv_kernel<64, 2, true><<<lgrid, block, 0, s>>>(X, Y, rows, cols, wt, ids, xdiv, bt);
+        else moe_q4z_gemv_kernel<128, 2, true><<<lgrid, block, 0, s>>>(X, Y, rows, cols, wt, ids, xdiv, bt);
         return fllm_check_launch("moe_linear");
     }
     const int inputs = (slots + xdiv - 1) / xdiv;

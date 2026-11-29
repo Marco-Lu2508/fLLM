@@ -420,6 +420,9 @@ fn write_packed(w: &mut impl Write, t: &OutTensor, p: &PackedData) -> io::Result
                 .encode_q8_0_row(row, buf)
         });
     }
+    if t.dtype.starts_with("Q8ZP") {
+        return write_packed_q8zp(w, t, p);
+    }
     if t.dtype.starts_with("Q8Z") {
         return write_packed_rows(w, t, |row, buf| {
             p.gptq_q8z()
@@ -538,6 +541,34 @@ fn write_packed_q4zp(w: &mut impl Write, t: &OutTensor, p: &PackedData) -> io::R
         };
         buf.clear();
         p.encode_q4zp_row(src, &perm, &mut buf).map_err(bad)?;
+        w.write_all(&buf)?;
+    }
+    for &idx in &perm {
+        w.write_all(&idx.to_le_bytes())?;
+    }
+    Ok(t.data_len)
+}
+
+/// 8-bit GPTQ weights with act-order as native `Q8ZP` rows followed by column permutation indices.
+fn write_packed_q8zp(w: &mut impl Write, t: &OutTensor, p: &PackedData) -> io::Result<u64> {
+    let bad = |m: String| io::Error::new(io::ErrorKind::InvalidData, m);
+    let group = p.gptq_q8zp_group().ok_or_else(|| bad("tensor cannot be stored as Q8ZP".into()))?;
+    let perm = p.gptq_q8zp_perm().ok_or_else(|| bad("missing permutation table for Q8ZP".into()))?;
+    let gptq = p.gptq_q8z().ok_or_else(|| bad("tensor cannot be stored as Q8ZP".into()))?;
+    let rows = *t.dims.get(1).ok_or_else(|| bad("Q8ZP tensor needs two dimensions".into()))? as usize;
+    let row_bytes = p.element_count() / rows / group * (group + 3);
+    let perm_bytes = perm.len() * 4;
+    if (row_bytes * rows + perm_bytes) as u64 != t.data_len {
+        return Err(bad("Q8ZP output length mismatch".into()));
+    }
+    let mut buf = Vec::with_capacity(row_bytes);
+    for i in 0..rows {
+        let src = match &t.source_for_output {
+            Some(order) => *order.get(i).ok_or_else(|| bad("invalid packed row permutation".into()))?,
+            None => i,
+        };
+        buf.clear();
+        gptq.encode_q8zp_row(src, &perm, &mut buf).map_err(bad)?;
         w.write_all(&buf)?;
     }
     for &idx in &perm {

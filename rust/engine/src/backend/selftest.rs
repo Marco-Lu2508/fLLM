@@ -107,7 +107,7 @@ const QUANT_GROUPS: &[&str] = &["linear", "embedding", "moe", "host"];
 /// Weight formats the self test knows (GGUF type ids; `format_name` gives the names).
 const KINDS: &[u32] = &[
     0, 1, 30, 2, 3, 6, 7, 8, 10, 11, 12, 13, 14, 16, 17, 18, 19, 21, 22, 29, 34, 35, 20, 23, 39, 42, 40, 0x8000_0010, 0x8000_0011, 0x8000_0012, 0x8000_0014,
-    0x8000_0015, 0x8000_0016, 0x8000_0020, 0x8000_0021, 0x8000_0030, 0x8000_0031, fllm_gguf_probe::bnb::NF4_B64, fllm_gguf_probe::bnb::NF4_B128,
+    0x8000_0015, 0x8000_0016, 0x8000_0018, 0x8000_0019, 0x8000_001A, 0x8000_001C, 0x8000_001D, 0x8000_001E, 0x8000_0020, 0x8000_0021, 0x8000_0030, 0x8000_0031, fllm_gguf_probe::bnb::NF4_B64, fllm_gguf_probe::bnb::NF4_B128,
     fllm_gguf_probe::bnb::FP4_B64, fllm_gguf_probe::bnb::FP4_B128, fllm_gguf_probe::bnb::INT8_ROW,
 ];
 
@@ -143,7 +143,7 @@ pub fn parse_quants(list: &str) -> Result<Vec<u32>, String> {
                 .copied()
                 .filter(|&k| {
                     let name = normalize(format_name(k));
-                    (name.starts_with(&wanted) && !(wanted == "q4z" && name.starts_with("q4zp"))) || (wanted == "bnb" && fllm_gguf_probe::bnb::is_bnb(k))
+                    (name.starts_with(&wanted) && !(wanted == "q4z" && name.starts_with("q4zp")) && !(wanted == "q8z" && name.starts_with("q8zp"))) || (wanted == "bnb" && fllm_gguf_probe::bnb::is_bnb(k))
                 })
                 .collect()
         };
@@ -1399,7 +1399,7 @@ impl<'a> Tester<'a> {
             }
         }
         // 4-bit AWQ / GPTQ weights (Marlin GEMM): rows and columns multiples of 128, every batch size the decoder produces
-        for kind in self.kinds(&[0x8000_0010u32, 0x8000_0011, 0x8000_0012]) {
+        for kind in self.kinds(&[0x8000_0010u32, 0x8000_0011, 0x8000_0012, 0x8000_0018, 0x8000_0019, 0x8000_001A]) {
             for batch in [1usize, 2, 3, 4, 5, 8, 16, 17, 40, 129, 356] {
                 let with_bias = batch == 3 || batch == 129;
                 let r = self.linear(kind, 384, 1024, batch, with_bias).map(|mut o| {
@@ -1414,7 +1414,7 @@ impl<'a> Tester<'a> {
             }
         }
         // 4-bit GPTQ weights with act-order (Q4ZP): rows and columns multiples of 128
-        for kind in self.kinds(&[0x8000_0014u32, 0x8000_0015, 0x8000_0016]) {
+        for kind in self.kinds(&[0x8000_0014u32, 0x8000_0015, 0x8000_0016, 0x8000_001C, 0x8000_001D, 0x8000_001E]) {
             for batch in [1usize, 2, 3, 4, 5, 8, 16, 17, 40, 129, 356] {
                 let with_bias = batch == 3 || batch == 129;
                 let r = self.linear(kind, 384, 1024, batch, with_bias).map(|mut o| {
@@ -2643,11 +2643,12 @@ impl<'a> Tester<'a> {
         // Projections: every native format, two converted at upload (Q2_K, IQ4_NL); 13 rows,
         // batches 1/2/5 (the kernel tiles four batch rows), odd column counts for floats and
         // odd block counts for quants, a bias, and more output rows than one grid dimension.
-        for kind in self.kinds(&[0u32, 1, 30, 2, 3, 6, 7, 8, 12, 13, 14, 10, 11, 16, 17, 18, 19, 21, 22, 29, 20, 39, 42, BNB[0], BNB[1], BNB[2], BNB[3], BNB[4]]) {
+        for kind in self.kinds(&[0u32, 1, 30, 2, 3, 6, 7, 8, 12, 13, 14, 10, 11, 16, 17, 18, 19, 21, 22, 29, 20, 39, 42, 0x8000_0018, 0x8000_0019, 0x8000_001A, BNB[0], BNB[1], BNB[2], BNB[3], BNB[4]]) {
             let block = match kind {
                 0 | 1 | 30 => 1,
                 10..=14 | 16..=19 | 21 | 22 | 29 => 256,
-                42 => 64,
+                42 | 0x8000_0019 => 64,
+                0x8000_001A => 128,
                 k if fllm_gguf_probe::bnb::is_bnb(k) => fllm_gguf_probe::bnb::layout(k).map_or(64, |l| l.block),
                 _ => 32,
             };
@@ -2772,6 +2773,8 @@ impl<'a> Tester<'a> {
             (21, 256),
             (22, 768),
             (29, 256),
+            (0x8000_0018, 96),
+            (0x8000_0019, 128),
         ] {
             if !self.filter.wants_kind(kind) {
                 continue;
@@ -3450,7 +3453,7 @@ impl<'a> Tester<'a> {
                   stream: &mut dyn Stream,
                   ms: &mut f64|
          -> Result<Vec<f32>, BackendError> {
-            let weight = backend.upload_weight(
+            let weight = backend.upload_embedding_weight(
                 "selftest",
                 &weights,
                 QuantType::from_gguf_type_id(kind),
@@ -5912,6 +5915,9 @@ mod tests {
         assert_eq!(parse_quants("q4z").unwrap(), vec![0x8000_0010, 0x8000_0011, 0x8000_0012]);
         assert_eq!(parse_quants("q4zp").unwrap(), vec![0x8000_0014, 0x8000_0015, 0x8000_0016]);
         assert_eq!(parse_quants("q4z64").unwrap(), vec![0x8000_0011]);
+        assert_eq!(parse_quants("q8z").unwrap(), vec![0x8000_0018, 0x8000_0019, 0x8000_001A]);
+        assert_eq!(parse_quants("q8zp").unwrap(), vec![0x8000_001C, 0x8000_001D, 0x8000_001E]);
+        assert_eq!(parse_quants("q8z64").unwrap(), vec![0x8000_0019]);
         assert!(parse_quants("iq").unwrap().contains(&16));
         // errors name the known formats
         let error = parse_quants("q9_z").unwrap_err();

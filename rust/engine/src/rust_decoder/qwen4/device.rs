@@ -144,11 +144,11 @@ fn upload_table(backend: &dyn Backend, name: &str, table: &Embedding) -> Result<
     let quant = QuantType::from_gguf_type_id(table.kind);
     let raw = matches!(table.kind, 0 | 1 | 30) || backend.capabilities().supports_quant(quant);
     if raw {
-        return backend.upload_weight(name, &table.data, quant, table.rows, table.cols, None).map_err(|e| e.to_string());
+        return backend.upload_embedding_weight(name, &table.data, quant, table.rows, table.cols, None).map_err(|e| e.to_string());
     }
     let values = compute::dequantize(&table.data, table.kind, table.rows * table.cols)?;
     let half: Vec<u8> = values.iter().flat_map(|v| half::f16::from_f32(*v).to_le_bytes()).collect();
-    backend.upload_weight(name, &half, QuantType::F16, table.rows, table.cols, None).map_err(|e| e.to_string())
+    backend.upload_embedding_weight(name, &half, QuantType::F16, table.rows, table.cols, None).map_err(|e| e.to_string())
 }
 
 /// Bytes the n-gram tables may take on the device before the rows of a step are gathered on the host instead.

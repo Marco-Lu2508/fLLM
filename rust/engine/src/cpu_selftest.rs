@@ -48,6 +48,9 @@ pub(crate) fn layout(kind: u32) -> (usize, usize) {
         0x8000_0010 | 0x8000_0014 => (32, 19),
         0x8000_0011 | 0x8000_0015 => (64, 35),
         0x8000_0012 | 0x8000_0016 => (128, 67),
+        0x8000_0018 | 0x8000_001C => (32, 35),
+        0x8000_0019 | 0x8000_001D => (64, 67),
+        0x8000_001A | 0x8000_001E => (128, 131),
         10 => (256, 84),
         11 => (256, 110),
         12 => (256, 144),
@@ -108,6 +111,12 @@ pub(crate) fn format_name(kind: u32) -> &'static str {
         0x8000_0014 => "q4zp32",
         0x8000_0015 => "q4zp64",
         0x8000_0016 => "q4zp128",
+        0x8000_0018 => "q8z32",
+        0x8000_0019 => "q8z64",
+        0x8000_001A => "q8z128",
+        0x8000_001C => "q8zp32",
+        0x8000_001D => "q8zp64",
+        0x8000_001E => "q8zp128",
         0x8000_0020 => "fp8m",
         k if fllm_gguf_probe::fp8b_type(k) => "fp8b",
         fllm_gguf_probe::bnb::NF4_B64 => "nf4b64",
@@ -200,6 +209,24 @@ pub(crate) fn random_weights(kind: u32, rows: usize, cols: usize, rng: &mut Lcg)
                 b[block / 2..block / 2 + 2].copy_from_slice(&d);
                 b[block / 2 + 2] = (rng.next() % 16) as u8;
             }
+            0x8000_0018 => {
+                // unshiftable arbitrary zero points -> exercises native raw KIND_Q8Z32 path
+                b[block..block + 2].copy_from_slice(&d);
+                b[block + 2] = (rng.next() % 256) as u8;
+            }
+            0x8000_0019 | 0x8000_001C | 0x8000_001D => {
+                // symmetric zero point -> exercises 8-bit Marlin uint8b128 fast path
+                b[block..block + 2].copy_from_slice(&d);
+                b[block + 2] = 128;
+            }
+            0x8000_001A | 0x8000_001E => {
+                // shiftable non-128 zero point -> exercises zero-shift to uint8b128 Marlin
+                for byte in &mut b[..block] {
+                    *byte = (*byte).min(240);
+                }
+                b[block..block + 2].copy_from_slice(&d);
+                b[block + 2] = 120;
+            }
             k if fllm_gguf_probe::bnb::is_bnb(k) => {
                 // an f32 scale (absmax, or the row scale of int8) in front of the codes; int8 blocks of one row share it in a real file,
                 // random blocks do not need to: every block is checked on its own
@@ -210,7 +237,7 @@ pub(crate) fn random_weights(kind: u32, rows: usize, cols: usize, rng: &mut Lcg)
         }
         bytes.extend(b);
     }
-    if matches!(kind, 0x8000_0014..=0x8000_0016) {
+    if matches!(kind, 0x8000_0014..=0x8000_0016 | 0x8000_001C..=0x8000_001E) {
         let mut perm: Vec<u32> = (0..cols as u32).collect();
         for i in (1..cols).rev() {
             let j = (rng.next() as usize) % (i + 1);
@@ -232,7 +259,7 @@ pub(crate) fn stored_order_input(
     cols: usize,
     x: &[f32],
 ) -> Vec<f32> {
-    if !matches!(kind, 0x8000_0014..=0x8000_0016) {
+    if !matches!(kind, 0x8000_0014..=0x8000_0016 | 0x8000_001C..=0x8000_001E) {
         return x.to_vec();
     }
     let (block, width) = layout(kind);
@@ -270,6 +297,9 @@ pub(crate) fn reference_packed(
         0x8000_0014 => 0x8000_0010,
         0x8000_0015 => 0x8000_0011,
         0x8000_0016 => 0x8000_0012,
+        0x8000_001C => 0x8000_0018,
+        0x8000_001D => 0x8000_0019,
+        0x8000_001E => 0x8000_001A,
         other => other,
     };
     let dequantized = (0..rows)

@@ -809,7 +809,7 @@ impl QuantType {
         all
     }
 
-    /// Group size of the 8-bit GPTQ format `Q8Z` (GGUF types 0x8000_0018 + log2(group / 32); they travel as `Other(id)`).
+    /// Group size of the 8-bit GPTQ format `Q8Z` / `Q8ZP` (GGUF types 0x8000_0018..=0x8000_001E; they travel as `Other(id)`).
     pub fn q8z_group(&self) -> Option<usize> {
         match self {
             Self::Other(id) => fllm_gguf_probe::q8z_group(*id).map(|g| g as usize),
@@ -817,19 +817,49 @@ impl QuantType {
         }
     }
 
-    /// The group argument of the Marlin entry points of the CUDA library: the group size of a `Q4Z` weight, and for a `Q8Z` weight the group size with bit 8 set
-    /// (8-bit codes). `None` for every other format.
-    pub fn marlin_group_arg(&self) -> Option<usize> {
-        self.q4z_group().or_else(|| self.q8z_group().map(|g| g | 256))
+    /// Group size when this is the device-only 8-bit Marlin `uint8b128` weight (`0x8000_0028 + log2(group / 32)`).
+    pub fn q8z_marlin_group(&self) -> Option<usize> {
+        match self {
+            Self::Other(0x8000_0028) => Some(32),
+            Self::Other(0x8000_0029) => Some(64),
+            Self::Other(0x8000_002A) => Some(128),
+            _ => None,
+        }
     }
 
-    /// Every `Q8Z` type (the ones a backend with a native 8-bit group kernel lists in `BackendCapabilities::supported_quants`).
+    pub fn q8z_marlin_quant(group: usize) -> Self {
+        match group {
+            32 => Self::Other(0x8000_0028),
+            64 => Self::Other(0x8000_0029),
+            128 => Self::Other(0x8000_002A),
+            _ => panic!("invalid Q8Z Marlin group size {group}"),
+        }
+    }
+
+    /// The group argument of the Marlin entry points of the CUDA library: the group size of a `Q4Z` weight, and for a `Q8Z` Marlin weight the group size with bit 8 set
+    /// (8-bit codes). `None` for raw non-Marlin `Q8Z` and every other format.
+    pub fn marlin_group_arg(&self) -> Option<usize> {
+        self.q4z_group().or_else(|| self.q8z_marlin_group().map(|g| g | 256))
+    }
+
+    /// Every `Q8Z` and `Q8ZP` type (the ones a backend with a native 8-bit group kernel lists in `BackendCapabilities::supported_quants`).
     pub fn q8z_common() -> Vec<QuantType> {
-        vec![Self::Other(0x8000_0018), Self::Other(0x8000_0019), Self::Other(0x8000_001A)]
+        vec![
+            Self::Other(0x8000_0018),
+            Self::Other(0x8000_0019),
+            Self::Other(0x8000_001A),
+            Self::Other(0x8000_001C),
+            Self::Other(0x8000_001D),
+            Self::Other(0x8000_001E),
+        ]
     }
 
     pub fn is_q4zp(&self) -> bool {
         matches!(self, Self::Q4ZP32 | Self::Q4ZP64 | Self::Q4ZP128)
+    }
+
+    pub fn is_q8zp(&self) -> bool {
+        matches!(self, Self::Other(id) if fllm_gguf_probe::q8zp_group(*id).is_some())
     }
 
     /// Geometry of the bitsandbytes types (`Nf4B64` ... `Int8Row`).
@@ -861,7 +891,10 @@ impl QuantType {
             Self::Nvfp4Marlin => 16,
             Self::Nf4B64 | Self::Fp4B64 | Self::Int8Row => 64,
             Self::Nf4B128 | Self::Fp4B128 => 128,
-            Self::Other(id) => fllm_gguf_probe::q8z_group(*id).map_or_else(|| fllm_gguf_probe::mlx_affine(*id).map_or(32, |m| m.group as usize), |g| g as usize),
+            Self::Other(id) => fllm_gguf_probe::q8z_group(*id)
+                .map(|g| g as usize)
+                .or_else(|| self.q8z_marlin_group())
+                .unwrap_or_else(|| fllm_gguf_probe::mlx_affine(*id).map_or(32, |m| m.group as usize)),
         }
     }
 
@@ -902,7 +935,10 @@ impl QuantType {
             Self::Q4Z128 | Self::Q4ZP128 => 67,
             Self::Nf4B64 | Self::Fp4B64 => 36,
             Self::Nf4B128 | Self::Fp4B128 | Self::Int8Row => 68,
-            Self::Other(id) => fllm_gguf_probe::q8z_group(*id).map_or_else(|| fllm_gguf_probe::mlx_affine(*id).map_or(32, |m| m.block_bytes() as usize), |g| g as usize + 3),
+            Self::Other(id) => fllm_gguf_probe::q8z_group(*id)
+                .map(|g| g as usize + 3)
+                .or_else(|| self.q8z_marlin_group().map(|g| g + 3))
+                .unwrap_or_else(|| fllm_gguf_probe::mlx_affine(*id).map_or(32, |m| m.block_bytes() as usize)),
             _ => 32,
         }
     }
@@ -3410,6 +3446,20 @@ pub trait Backend: Send + Sync {
     /// Upload one weight tensor of a routed mixture-of-experts expert. Backends whose `moe_grouped_linear` reads raw block layouts while
     /// dense `quantized_linear` repacks into tensor-core tiles override this to keep the grouped layout without duplicating weights.
     fn upload_expert_weight(
+        &self,
+        name: &str,
+        raw_bytes: &[u8],
+        quant_type: QuantType,
+        rows: usize,
+        cols: usize,
+        bias: Option<&[f32]>,
+    ) -> Result<DeviceWeight, BackendError> {
+        self.upload_weight(name, raw_bytes, quant_type, rows, cols, bias)
+    }
+
+    /// Upload an embedding table that `Stream::embedding_lookup` indexes by row. Defaults to `upload_weight`; backends that repack linear weights
+    /// into tiled tensor-core layouts override this so embedding rows keep their native row-major layout.
+    fn upload_embedding_weight(
         &self,
         name: &str,
         raw_bytes: &[u8],

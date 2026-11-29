@@ -61,9 +61,9 @@ pub(crate) fn quant_layout(kind: u32) -> Option<(usize, usize)> {
         0x8000_0010 | 0x8000_0014 => Some((32, 19)),
         0x8000_0011 | 0x8000_0015 => Some((64, 35)),
         0x8000_0012 | 0x8000_0016 => Some((128, 67)),
-        0x8000_0018 => Some((32, 35)),
-        0x8000_0019 => Some((64, 67)),
-        0x8000_001A => Some((128, 131)),
+        0x8000_0018 | 0x8000_001C => Some((32, 35)),
+        0x8000_0019 | 0x8000_001D => Some((64, 67)),
+        0x8000_001A | 0x8000_001E => Some((128, 131)),
         0x8000_0020 => Some((1, 1)),
         k if fllm_gguf_probe::fp8b_type(k) => Some((1, 1)),
         k if fllm_gguf_probe::bnb::is_bnb(k) => fllm_gguf_probe::bnb::layout(k).map(|l| (l.block, l.bytes)),
@@ -84,6 +84,37 @@ fn dequantize_q8z(bytes: &[u8], group: usize, count: usize) -> Result<Vec<f32>, 
         let scale = read_half(&b[group..]);
         let zero = b[group + 2] as f32;
         out.extend(b[..group].iter().map(|&q| (q as f32 - zero) * scale));
+    }
+    Ok(out)
+}
+
+fn dequantize_q8zp(bytes: &[u8], group: usize, count: usize) -> Result<Vec<f32>, String> {
+    let width = group + 3;
+    let q8z_len = (count / group) * width;
+    if bytes.len() <= q8z_len {
+        return Err("missing perm table in Q8ZP tensor".into());
+    }
+    let perm_bytes = &bytes[q8z_len..];
+    let cols = perm_bytes.len() / 4;
+    if cols == 0 || !count.is_multiple_of(cols) || perm_bytes.len() != cols * 4 {
+        return Err("invalid perm table length in Q8ZP tensor".into());
+    }
+    let rows = count / cols;
+    let perm: Vec<usize> = (0..cols)
+        .map(|c| u32::from_le_bytes(perm_bytes[c * 4..(c + 1) * 4].try_into().unwrap()) as usize)
+        .collect();
+    let permuted = dequantize_q8z(&bytes[..q8z_len], group, count)?;
+    let mut out = vec![0.0f32; count];
+    for r in 0..rows {
+        let r_perm = &permuted[r * cols..(r + 1) * cols];
+        let r_out = &mut out[r * cols..(r + 1) * cols];
+        for c in 0..cols {
+            let orig_k = perm[c];
+            if orig_k >= cols {
+                return Err("perm index out of bounds".into());
+            }
+            r_out[orig_k] = r_perm[c];
+        }
     }
     Ok(out)
 }
@@ -209,6 +240,9 @@ pub fn dequantize(bytes: &[u8], kind: u32, count: usize) -> Result<Vec<f32>, Str
     }
     if fllm_gguf_probe::bnb::is_bnb(kind) {
         return fllm_gguf_probe::bnb::dequantize(bytes, kind, count);
+    }
+    if let Some(group) = fllm_gguf_probe::q8zp_group(kind) {
+        return dequantize_q8zp(bytes, group as usize, count);
     }
     if let Some(group) = fllm_gguf_probe::q8z_group(kind) {
         return dequantize_q8z(bytes, group as usize, count);
@@ -503,8 +537,8 @@ impl Linear {
             Some((8u32, TensorBytes::from_vec(blocks)))
         } else if let Some((block, bytes)) = quant_layout(info.type_id) {
             let raw = model.tensor_bytes(&name)?;
-            let is_q4zp = fllm_gguf_probe::q4zp_group(info.type_id).is_some();
-            let perm_bytes = if is_q4zp { cols.checked_mul(4).ok_or("cols overflow")? } else { 0 };
+            let has_perm = fllm_gguf_probe::q4zp_group(info.type_id).is_some() || fllm_gguf_probe::q8zp_group(info.type_id).is_some();
+            let perm_bytes = if has_perm { cols.checked_mul(4).ok_or("cols overflow")? } else { 0 };
             let extra_bytes = if fllm_gguf_probe::fp8m_type(info.type_id) {
                 rows.checked_mul(2).ok_or("rows overflow")?
             } else if fllm_gguf_probe::fp8b_type(info.type_id) {
@@ -635,10 +669,10 @@ impl Linear {
             }
             let row_bytes = cols / block * bytes;
             let raw = model.owned_tensor_bytes(name)?;
-            let is_q4zp = fllm_gguf_probe::q4zp_group(info.type_id).is_some();
+            let has_perm = fllm_gguf_probe::q4zp_group(info.type_id).is_some() || fllm_gguf_probe::q8zp_group(info.type_id).is_some();
             let is_fp8m = fllm_gguf_probe::fp8m_type(info.type_id);
             let is_fp8b = fllm_gguf_probe::fp8b_type(info.type_id);
-            let perm_bytes = if is_q4zp { cols.checked_mul(4).ok_or("cols overflow")? } else { 0 };
+            let perm_bytes = if has_perm { cols.checked_mul(4).ok_or("cols overflow")? } else { 0 };
             let extra_bytes = if is_fp8m {
                 total_rows.checked_mul(2).ok_or("total_rows overflow")?
             } else if is_fp8b {
@@ -650,7 +684,7 @@ impl Linear {
             if raw.len() != row_bytes * total_rows + extra_bytes {
                 return Err(format!("invalid packed tensor {name}"));
             }
-            let part = if is_q4zp && (first > 0 || rows < total_rows) {
+            let part = if has_perm && (first > 0 || rows < total_rows) {
                 let mut buf = Vec::with_capacity(rows * row_bytes + perm_bytes);
                 buf.extend_from_slice(&raw[first * row_bytes..(first + rows) * row_bytes]);
                 buf.extend_from_slice(&raw[total_rows * row_bytes..total_rows * row_bytes + perm_bytes]);
@@ -1190,13 +1224,18 @@ impl Linear {
                                 row_sum += xv * (e4m3fn_to_f32(b) * scale);
                             }
                             row_sum
-                        } else if let Some(group) = fllm_gguf_probe::q4zp_group(*kind) {
-                            // GPTQ with act-order: Q4Z rows over inputs sorted by group, then the permutation (u32 per input)
+                        } else if let Some((group, is_q8)) = fllm_gguf_probe::q4zp_group(*kind)
+                            .map(|g| (g, false))
+                            .or_else(|| fllm_gguf_probe::q8zp_group(*kind).map(|g| (g, true)))
+                        {
+                            // GPTQ with act-order: Q4Z/Q8Z rows over inputs sorted by group, then the permutation (u32 per input)
                             let group = group as usize;
-                            let row_bytes = self.cols / group * (group / 2 + 3);
+                            let block_bytes = if is_q8 { group + 3 } else { group / 2 + 3 };
+                            let base_kind = if is_q8 { 0x8000_0018 } else { 0x8000_0010 } + (group.trailing_zeros() - 5);
+                            let row_bytes = self.cols / group * block_bytes;
                             let row = &packed[i * row_bytes..(i + 1) * row_bytes];
                             let perm = &packed[self.rows * row_bytes..];
-                            let values = dequantize(row, 0x8000_0010 + (group.trailing_zeros() - 5), self.cols)?;
+                            let values = dequantize(row, base_kind, self.cols)?;
                             let mut row_sum = 0.0f32;
                             for (j, &w) in values.iter().enumerate() {
                                 let source = u32::from_le_bytes(perm[j * 4..j * 4 + 4].try_into().unwrap()) as usize;
@@ -1260,12 +1299,17 @@ impl Linear {
                     .iter()
                     .map(|&b| e4m3fn_to_f32(b) * scale)
                     .collect()
-            } else if let Some(group) = fllm_gguf_probe::q4zp_group(*kind) {
+            } else if let Some((group, is_q8)) = fllm_gguf_probe::q4zp_group(*kind)
+                .map(|g| (g, false))
+                .or_else(|| fllm_gguf_probe::q8zp_group(*kind).map(|g| (g, true)))
+            {
                 let group = group as usize;
-                let row_bytes = self.cols / group * (group / 2 + 3);
+                let block_bytes = if is_q8 { group + 3 } else { group / 2 + 3 };
+                let base_kind = if is_q8 { 0x8000_0018 } else { 0x8000_0010 } + (group.trailing_zeros() - 5);
+                let row_bytes = self.cols / group * block_bytes;
                 let row_slice = &packed[row * row_bytes..(row + 1) * row_bytes];
                 let perm = &packed[self.rows * row_bytes..];
-                let permuted = dequantize(row_slice, 0x8000_0010 + (group.trailing_zeros() - 5), self.cols)?;
+                let permuted = dequantize(row_slice, base_kind, self.cols)?;
                 let mut unperm = vec![0.0f32; self.cols];
                 for (j, &w) in permuted.iter().enumerate() {
                     let source = u32::from_le_bytes(perm[j * 4..j * 4 + 4].try_into().unwrap()) as usize;

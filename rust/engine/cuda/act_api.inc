@@ -165,7 +165,11 @@ int fllm_cuda_na_glu_merged(FllmStream *st, int dt, const void *gu, void *out, i
 int fllm_cuda_na_linear_q4z(FllmStream *st, int dt, const void *w, int group, const void *x, void *y, void *res, float res_scale, const float *bias, int rows,
                              int cols, int batch, const float *norm_w, void *norm_out, float eps) {
     PREP(st);
-    if (!fllm_q4z_supported(rows, cols, group) || (reinterpret_cast<uintptr_t>(x) & 15) != 0 || (reinterpret_cast<uintptr_t>(w) & 15) != 0) return 3;
+    const bool b8 = (group & 256) != 0;
+    const int g = group & 255;
+    if ((b8 && dt == 2) || !fllm_q4z_supported(rows, cols, group) || (reinterpret_cast<uintptr_t>(x) & 15) != 0 ||
+        (reinterpret_cast<uintptr_t>(w) & 15) != 0)
+        return 3;
     if (st->sms == 0) {
         cudaDeviceProp prop;
         CHECK(cudaGetDeviceProperties(&prop, st->dev), "cudaGetDeviceProperties");
@@ -199,12 +203,13 @@ int fllm_cuda_na_linear_q4z(FllmStream *st, int dt, const void *w, int group, co
     }
     const int mm = batch;
     const uint8_t *base = static_cast<const uint8_t *>(w);
-    const size_t qbytes = (size_t)cols * rows / 2;
+    const size_t qbytes = b8 ? (size_t)cols * rows : (size_t)cols * rows / 2;
     const size_t scale_at = (qbytes + 255) & ~size_t(255);
-    const size_t zero_at = scale_at + (((size_t)(cols / group) * rows * 2 + 255) & ~size_t(255));
-    const int rc = fllm_vllm_marlin_gemm_t(x, w, out, st->q4z_ctmp, base + scale_at, base + zero_at, nullptr, nullptr, mm, rows, cols, cols, st->q4z_ws, 0,
-                                           group, st->dev, st->sms, st->s, dt == 2 ? 1 : 0);
-    if (rc != 0) return rc == -1 ? 3 : fllm_set_error("Marlin 4-bit GEMM (narrow activations) failed for %d x %d, batch %d, group %d", rows, cols, batch, group);
+    const size_t zero_at = scale_at + (((size_t)(cols / g) * rows * 2 + 255) & ~size_t(255));
+    const void *zeros = b8 ? nullptr : base + zero_at;
+    const int rc = fllm_vllm_marlin_gemm_t(x, w, out, st->q4z_ctmp, base + scale_at, zeros, nullptr, nullptr, mm, rows, cols, cols, st->q4z_ws,
+                                           b8 ? 2 : 0, g, st->dev, st->sms, st->s, dt == 2 ? 1 : 0);
+    if (rc != 0) return rc == -1 ? 3 : fllm_set_error("Marlin %s GEMM (narrow activations) failed for %d x %d, batch %d, group %d", b8 ? "8-bit" : "4-bit", rows, cols, batch, g);
     if (int e = fllm_check_launch("act q4z")) return e;
     if (bias != nullptr && res == nullptr) {
         if (int e = fllm_na_bias_launch(st->s, dt, out, bias, rows, batch)) return e;
@@ -228,7 +233,7 @@ int fllm_cuda_na_linear_dense(FllmStream *st, int dt, const void *w, int kind, c
     PREP(st);
     if (!((kind == 30 && dt == 2) || (kind == 1 && dt == 1)) || batch < 1 || rows <= 0 || cols <= 0) return 3;
     if ((reinterpret_cast<uintptr_t>(x) & 15) != 0 || (reinterpret_cast<uintptr_t>(w) & 15) != 0) return 3;
-    if (batch <= 16) {
+    if (batch <= 16 || fllm_dense_skinny_variant(rows, cols, batch) != 0) {
         fllm_skinny_part = st->ws;
         fllm_skinny_part_bytes = st->ws_bytes;
         const bool done = fllm_dense_skinny_narrow_try(st->s, kind == 30, w, x, y, bias, rows, cols, batch);

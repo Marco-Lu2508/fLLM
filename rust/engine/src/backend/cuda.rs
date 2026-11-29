@@ -1775,30 +1775,19 @@ impl CudaBackend {
         Ok(DeviceWeight { name: name.to_string(), buffer, quant_type: QuantType::Nvfp4Marlin, rows, cols, bias, scale: 1.0, perm: None })
     }
 
-    /// 8-bit GPTQ weights (Q8Z, symmetric): vLLM's 8-bit Marlin GEMM (`uint8b128`). Marlin tiles of the codes, then the fp16 group scales in the Marlin order. `None` when the
-    /// zero points are not all 128.
     #[allow(clippy::too_many_arguments)]
-    fn upload_q8z(
+    fn upload_q8_marlin_words(
         &self,
         name: &str,
-        raw_bytes: &[u8],
+        words: &[u32],
+        scales: &[u16],
         quant_type: QuantType,
         rows: usize,
         cols: usize,
-        group: usize,
+        groups: usize,
         bias: Option<&[f32]>,
-    ) -> Result<Option<DeviceWeight>, BackendError> {
-        let groups = cols / group;
-        let expected = rows * groups * (group + 3);
-        if raw_bytes.len() != expected {
-            return Err(invalid(format!("{name}: {} bytes are not {rows} x {cols} {quant_type:?} (expected {expected})", raw_bytes.len())));
-        }
-        if bias.is_some_and(|b| b.len() != rows) {
-            return Err(invalid(format!("{name}: bias does not have {rows} values")));
-        }
-        let Some((words, scales)) = super::q4z::q8z_marlin_arrays(raw_bytes, rows, cols, group) else {
-            return Ok(None);
-        };
+        perm: Option<DeviceBuffer>,
+    ) -> Result<DeviceWeight, BackendError> {
         let align = |v: usize| v.div_ceil(256) * 256;
         let qbytes = rows * cols;
         let scale_at = align(qbytes);
@@ -1824,7 +1813,118 @@ impl CudaBackend {
             }
             None => None,
         };
-        Ok(Some(DeviceWeight { name: name.to_string(), buffer, quant_type, rows, cols, bias, scale: 1.0, perm: None }))
+        Ok(DeviceWeight { name: name.to_string(), buffer, quant_type, rows, cols, bias, scale: 1.0, perm })
+    }
+
+    /// 8-bit GPTQ weights (Q8Z / Q8ZP): vLLM's 8-bit Marlin GEMM (`uint8b128`). Marlin tiles of the codes, then the fp16 group scales in the Marlin order.
+    /// `None` when the zero points cannot be shifted to 128 cleanly.
+    #[allow(clippy::too_many_arguments)]
+    fn upload_q8z(
+        &self,
+        name: &str,
+        raw_bytes: &[u8],
+        quant_type: QuantType,
+        rows: usize,
+        cols: usize,
+        group: usize,
+        bias: Option<&[f32]>,
+    ) -> Result<Option<DeviceWeight>, BackendError> {
+        let groups = cols / group;
+        let q8z_bytes = rows * groups * (group + 3);
+        let (blocks_bytes, perm_buf) = if quant_type.is_q8zp() {
+            let perm_bytes = cols * 4;
+            if raw_bytes.len() != q8z_bytes + perm_bytes {
+                return Err(invalid(format!(
+                    "{name}: {} bytes are not {rows} x {cols} {quant_type:?} (expected {})",
+                    raw_bytes.len(),
+                    q8z_bytes + perm_bytes
+                )));
+            }
+            let (b, p) = raw_bytes.split_at(q8z_bytes);
+            let mut cache = self.perm_cache.lock().unwrap();
+            let p_buf = if let Some(existing) = cache.get(p) {
+                existing.clone()
+            } else {
+                let buf = self.alloc(perm_bytes)?;
+                self.upload_sync(&buf, p)?;
+                cache.insert(p.to_vec(), buf.clone());
+                buf
+            };
+            (b, Some(p_buf))
+        } else {
+            if raw_bytes.len() != q8z_bytes {
+                return Err(invalid(format!("{name}: {} bytes are not {rows} x {cols} {quant_type:?} (expected {q8z_bytes})", raw_bytes.len())));
+            }
+            (raw_bytes, None)
+        };
+        if bias.is_some_and(|b| b.len() != rows) {
+            return Err(invalid(format!("{name}: bias does not have {rows} values")));
+        }
+        let Some((words, scales)) = super::q4z::q8z_marlin_arrays(blocks_bytes, rows, cols, group) else {
+            return Ok(None);
+        };
+        self.upload_q8_marlin_words(name, &words, &scales, QuantType::q8z_marlin_quant(group), rows, cols, groups, bias, perm_buf)
+            .map(Some)
+    }
+
+    fn upload_q8_0_marlin(
+        &self,
+        name: &str,
+        raw_bytes: &[u8],
+        rows: usize,
+        cols: usize,
+        bias: Option<&[f32]>,
+    ) -> Result<Option<DeviceWeight>, BackendError> {
+        let groups = cols / 32;
+        if raw_bytes.len() != rows * groups * 34 {
+            return Err(invalid(format!("{name}: {} bytes are not {rows} x {cols} Q8_0", raw_bytes.len())));
+        }
+        if bias.is_some_and(|b| b.len() != rows) {
+            return Err(invalid(format!("{name}: bias does not have {rows} values")));
+        }
+        let Some((words, scales)) = super::q4z::q8_0_marlin_arrays(raw_bytes, rows, cols) else {
+            return Ok(None);
+        };
+        self.upload_q8_marlin_words(name, &words, &scales, QuantType::q8z_marlin_quant(32), rows, cols, groups, bias, None)
+            .map(Some)
+    }
+
+    fn upload_q8_0_raw(
+        &self,
+        name: &str,
+        raw_bytes: &[u8],
+        rows: usize,
+        cols: usize,
+        bias: Option<&[f32]>,
+    ) -> Result<DeviceWeight, BackendError> {
+        if !cols.is_multiple_of(32) || raw_bytes.len() != rows * (cols / 32) * 34 {
+            return Err(invalid(format!("{name}: {} bytes are not {rows} x {cols} Q8_0", raw_bytes.len())));
+        }
+        if bias.is_some_and(|b| b.len() != rows) {
+            return Err(invalid(format!("{name}: bias has {} values for {rows} rows", bias.map_or(0, <[f32]>::len))));
+        }
+        let converted = q8_0_device_layout(raw_bytes, rows, cols);
+        let buffer = self.alloc(converted.len())?;
+        self.upload_sync(&buffer, &converted)?;
+        let bias = match bias {
+            Some(b) => {
+                let buf = self.alloc(b.len() * 4)?;
+                let raw: Vec<u8> = b.iter().flat_map(|v| v.to_le_bytes()).collect();
+                self.upload_sync(&buf, &raw)?;
+                Some(buf)
+            }
+            None => None,
+        };
+        Ok(DeviceWeight {
+            name: name.to_string(),
+            buffer,
+            quant_type: QuantType::Q8_0,
+            rows,
+            cols,
+            bias,
+            scale: 1.0,
+            perm: None,
+        })
     }
 
     fn upload_fp8_marlin(
@@ -2021,18 +2121,59 @@ impl Backend for CudaBackend {
                 &format!("FP8M weights are expanded to F32 on this GPU (first: {name}); Marlin FP8 needs sm_75 and 128-aligned shapes"),
             );
         }
+        if quant_type == QuantType::Q8_0
+            && !self.rocm
+            && self.cc >= 75
+            && self.act() != ActDtype::Bf16
+            && !is_exact_math()
+            && !std::env::var("FLLM_Q8_0_MARLIN").is_ok_and(|v| v.trim() == "0")
+        {
+            // SAFETY: plain shape check.
+            let shape_ok = unsafe { fllm_cuda_q8z_supported(to_c(rows, "rows")?, to_c(cols, "cols")?, 32) } != 0;
+            if shape_ok {
+                if let Some(weight) = self.upload_q8_0_marlin(name, raw_bytes, rows, cols, bias)? {
+                    return Ok(weight);
+                }
+            }
+        }
         if let Some(group) = quant_type.q8z_group() {
             // SAFETY: plain shape check.
             let shape_ok = unsafe { fllm_cuda_q8z_supported(to_c(rows, "rows")?, to_c(cols, "cols")?, group as c_int) } != 0;
-            if self.cc >= 75 && !self.rocm && shape_ok && self.act() != ActDtype::Bf16 {
+            if self.cc >= 75 && !self.rocm && shape_ok && self.act() != ActDtype::Bf16 && !is_exact_math() {
                 if let Some(weight) = self.upload_q8z(name, raw_bytes, quant_type, rows, cols, group, bias)? {
                     return Ok(weight);
                 }
             }
-            // asymmetric zero points, another shape, BF16 activations or an older GPU: the codes are expanded to F16 (never re-quantized)
+            // asymmetric zero points, unaligned shapes or BF16 activations: non-permuted Q8Z runs natively in 8-bit via decode16/tc_gemm/moe
+            let q8z_len = rows * (cols / group) * (group + 3);
+            if !quant_type.is_q8zp() && !self.rocm && cols.is_multiple_of(group) && raw_bytes.len() == q8z_len {
+                let buffer = self.alloc(raw_bytes.len())?;
+                self.upload_sync(&buffer, raw_bytes)?;
+                let bias = match bias {
+                    Some(b) if b.len() != rows => return Err(invalid(format!("{name}: bias has {} values for {rows} rows", b.len()))),
+                    Some(b) => {
+                        let buf = self.alloc(b.len() * 4)?;
+                        let raw: Vec<u8> = b.iter().flat_map(|v| v.to_le_bytes()).collect();
+                        self.upload_sync(&buf, &raw)?;
+                        Some(buf)
+                    }
+                    None => None,
+                };
+                return Ok(DeviceWeight {
+                    name: name.to_string(),
+                    buffer,
+                    quant_type,
+                    rows,
+                    cols,
+                    bias,
+                    scale: 1.0,
+                    perm: None,
+                });
+            }
+            // unshiftable/unaligned Q8ZP act-order or unsupported platform: expand to F16 (never re-quantized)
             log_once(
                 "cuda-q8z-fallback",
-                &format!("8-bit GPTQ {quant_type:?} weights are expanded to F16 on this GPU (first: {name}); the 8-bit Marlin GEMM needs sm_75, non-BF16 activations, 128-aligned shapes and zero points of 128"),
+                &format!("8-bit GPTQ {quant_type:?} weights are expanded to F16 on this GPU (first: {name}); the 8-bit Marlin GEMM needs sm_75, non-BF16 activations, 128-aligned shapes and zero points shiftable to 128"),
             );
             let values = crate::compute::dequantize(raw_bytes, kind, rows * cols).map_err(|e| BackendError::UnsupportedOperation(format!("{name}: {e}")))?;
             let halves: Vec<u8> = values.iter().flat_map(|&v| half::f16::from_f32(v).to_bits().to_le_bytes()).collect();
@@ -2043,6 +2184,25 @@ impl Backend for CudaBackend {
             let ok = unsafe { fllm_cuda_q4z_supported(to_c(rows, "rows")?, to_c(cols, "cols")?, group as c_int) } != 0;
             if (self.cc >= 75 || self.rocm) && ok {
                 return self.upload_q4z(name, raw_bytes, quant_type, rows, cols, group, bias);
+            }
+            let q4z_len = rows * (cols / group) * (group / 2 + 3);
+            if !quant_type.is_q4zp() && !self.rocm && cols.is_multiple_of(group) && raw_bytes.len() == q4z_len {
+                log_once(
+                    "cuda-q4z-raw",
+                    &format!("4-bit {quant_type:?} weights without Marlin alignment run natively in 4-bit (first: {name})"),
+                );
+                let buffer = self.alloc(raw_bytes.len().max(4))?;
+                self.upload_sync(&buffer, raw_bytes)?;
+                let bias_buf = self.upload_bias(bias)?;
+                return Ok(DeviceWeight {
+                    buffer,
+                    quant_type: QuantType::Other(quant_type.to_gguf_type_id() | 0x200),
+                    rows,
+                    cols,
+                    bias: bias_buf,
+                    scale: 1.0,
+                    perm: None,
+                });
             }
             log_once(
                 "cuda-q4z-fallback",
@@ -2107,7 +2267,7 @@ impl Backend for CudaBackend {
             } else if kind == 8 && cols.is_multiple_of(32) {
                 converted = q8_0_device_layout(raw_bytes, rows, cols);
                 (&converted, quant_type)
-            } else if kind == 12 && cols.is_multiple_of(64) && rows.is_multiple_of(256) && self.cc >= 80 && is_marlin_q4k_enabled() {
+            } else if kind == 12 && cols.is_multiple_of(64) && rows.is_multiple_of(256) && self.cc >= 75 && is_marlin_q4k_enabled() {
                 let marlin_bytes = q4_k_marlin_device_layout(raw_bytes, rows, cols);
                 let mut dual = Vec::with_capacity(raw_bytes.len() + marlin_bytes.len());
                 dual.extend_from_slice(raw_bytes);
@@ -2238,12 +2398,80 @@ impl Backend for CudaBackend {
         cols: usize,
         bias: Option<&[f32]>,
     ) -> Result<DeviceWeight, BackendError> {
-        if let Some(group) = quant_type.q4z_group() {
-            if !quant_type.is_q4zp() && self.moe_grouped_supported(quant_type, cols, 16) {
-                let row_bytes = (cols / group) * (group / 2 + 3);
+        if let Some((group, row_bytes, raw_only)) = quant_type
+            .q4z_group()
+            .filter(|_| !quant_type.is_q4zp())
+            .map(|g| (g, (cols / g) * (g / 2 + 3), false))
+            .or_else(|| quant_type.q8z_group().filter(|_| !quant_type.is_q8zp()).map(|g| (g, (cols / g) * (g + 3), true)))
+        {
+            if (raw_only && !self.rocm && cols.is_multiple_of(group)) || (!raw_only && self.moe_grouped_supported(quant_type, cols, 16)) {
                 if raw_bytes.len() != rows * row_bytes {
                     return Err(invalid(format!("{name}: {} bytes are not {rows} x {cols} {quant_type:?}", raw_bytes.len())));
                 }
+                let buffer = self.alloc(raw_bytes.len())?;
+                self.upload_sync(&buffer, raw_bytes)?;
+                let bias = match bias {
+                    Some(b) if b.len() != rows => {
+                        return Err(invalid(format!("{name}: bias has {} values for {rows} rows", b.len())))
+                    }
+                    Some(b) => {
+                        let buf = self.alloc(b.len() * 4)?;
+                        let raw: Vec<u8> = b.iter().flat_map(|v| v.to_le_bytes()).collect();
+                        self.upload_sync(&buf, &raw)?;
+                        Some(buf)
+                    }
+                    None => None,
+                };
+                return Ok(DeviceWeight {
+                    name: name.to_string(),
+                    buffer,
+                    quant_type,
+                    rows,
+                    cols,
+                    bias,
+                    scale: 1.0,
+                    perm: None,
+                });
+            }
+        }
+        if quant_type == QuantType::Q8_0 && !self.rocm && cols.is_multiple_of(32) {
+            return self.upload_q8_0_raw(name, raw_bytes, rows, cols, bias);
+        }
+        self.upload_weight(name, raw_bytes, quant_type, rows, cols, bias)
+    }
+
+    fn upload_embedding_weight(
+        &self,
+        name: &str,
+        raw_bytes: &[u8],
+        quant_type: QuantType,
+        rows: usize,
+        cols: usize,
+        bias: Option<&[f32]>,
+    ) -> Result<DeviceWeight, BackendError> {
+        if quant_type == QuantType::Q8_0 && !self.rocm && cols.is_multiple_of(32) {
+            return self.upload_q8_0_raw(name, raw_bytes, rows, cols, bias);
+        }
+        if let Some(group) = quant_type.q4z_group().filter(|_| !quant_type.is_q4zp()) {
+            let expected = rows * (cols / group) * (group / 2 + 3);
+            if !self.rocm && cols.is_multiple_of(group) && raw_bytes.len() == expected {
+                let buffer = self.alloc(raw_bytes.len())?;
+                self.upload_sync(&buffer, raw_bytes)?;
+                let bias_buf = self.upload_bias(bias)?;
+                return Ok(DeviceWeight {
+                    buffer,
+                    quant_type: QuantType::Other(quant_type.to_gguf_type_id() | 0x200),
+                    rows,
+                    cols,
+                    bias: bias_buf,
+                    scale: 1.0,
+                    perm: None,
+                });
+            }
+        }
+        if let Some(group) = quant_type.q8z_group().filter(|_| !quant_type.is_q8zp()) {
+            let expected = rows * (cols / group) * (group + 3);
+            if !self.rocm && cols.is_multiple_of(group) && raw_bytes.len() == expected {
                 let buffer = self.alloc(raw_bytes.len())?;
                 self.upload_sync(&buffer, raw_bytes)?;
                 let bias = match bias {
@@ -2281,13 +2509,17 @@ impl Backend for CudaBackend {
         rows: usize,
         cols: usize,
     ) -> Result<Option<Vec<DeviceWeight>>, BackendError> {
-        let Some(group) = quant_type.q4z_group() else {
+        let (group, is_q8z) = if let Some(g) = quant_type.q4z_group().filter(|_| !quant_type.is_q4zp()) {
+            (g, false)
+        } else if let Some(g) = quant_type.q8z_group().filter(|_| !quant_type.is_q8zp()) {
+            (g, true)
+        } else {
             return Ok(None);
         };
-        if experts.is_empty() || quant_type.is_q4zp() || !self.moe_grouped_supported(quant_type, cols, 16) {
+        if experts.is_empty() || !self.moe_grouped_supported(quant_type, cols, 16) {
             return Ok(None);
         }
-        let raw_len = rows * (cols / group) * (group / 2 + 3);
+        let raw_len = rows * (cols / group) * if is_q8z { group + 3 } else { group / 2 + 3 };
         let all_bias = experts.iter().all(|(_, b)| b.is_some());
         let any_bias = experts.iter().any(|(_, b)| b.is_some());
         if any_bias && !all_bias {
@@ -2307,7 +2539,8 @@ impl Backend for CudaBackend {
             let at = idx * stride;
             packed[at..at + raw_len].copy_from_slice(bytes);
         }
-        let use_marlin = !self.rocm
+        let use_marlin = !is_q8z
+            && !self.rocm
             && self.cc >= 75
             && rows.is_multiple_of(64)
             && cols.is_multiple_of(128)
@@ -2395,6 +2628,9 @@ impl Backend for CudaBackend {
         let k_quant = matches!(kind, 12..=14);
         if let Some(group) = quant_type.q4z_group() {
             return !quant_type.is_q4zp() && cols.is_multiple_of(group);
+        }
+        if let Some(group) = quant_type.q8z_group() {
+            return !quant_type.is_q8zp() && cols.is_multiple_of(group);
         }
         (k_quant || matches!(kind, 2 | 3 | 6 | 7 | 8 | 20 | 39)) && cols.is_multiple_of(if k_quant { 256 } else { 32 })
     }
@@ -2949,9 +3185,18 @@ impl CudaStream {
         self.narrow_into(out, &of, on)
     }
 
-    /// The group size when `weight` is a Marlin 4-bit weight the narrow GEMM takes (group 32, 64 or 128, no activation permutation).
+    /// The group size (with bit 8 set for 8-bit Marlin) when the narrow GEMM takes this weight cleanly.
     fn narrow_q4z_group(&self, weight: &DeviceWeight) -> Option<usize> {
-        weight.quant_type.q4z_group().filter(|g| matches!(g, 32 | 64 | 128) && weight.perm.is_none() && weight.quant_type != QuantType::Nvfp4Marlin)
+        if weight.perm.is_some() || weight.quant_type == QuantType::Nvfp4Marlin {
+            return None;
+        }
+        if let Some(g) = weight.quant_type.q4z_group() {
+            return matches!(g, 32 | 64 | 128).then_some(g);
+        }
+        if self.act != ActDtype::Bf16 {
+            return weight.quant_type.q8z_marlin_group().filter(|g| matches!(g, 32 | 64 | 128)).map(|g| g | 256);
+        }
+        None
     }
 
     /// `residual += scale * (x * weight + bias)`; `false` when this weight needs the caller's linear + add.
@@ -3462,7 +3707,9 @@ impl Stream for CudaStream {
 
     fn embedding_lookup(&mut self, out: &mut DeviceBuffer, ids: &[i64], weight: &DeviceWeight) -> Result<(), BackendError> {
         let kind = weight.quant_type.to_gguf_type_id();
-        if !NATIVE_KINDS.contains(&kind) && kind != 20 && kind != 39 && !weight.quant_type.is_bnb() {
+        let raw_q4z = matches!(kind, 0x8000_0210..=0x8000_0212);
+        let raw_q8z = weight.quant_type.q8z_group().is_some() && !weight.quant_type.is_q8zp() && weight.quant_type.q8z_marlin_group().is_none();
+        if !NATIVE_KINDS.contains(&kind) && kind != 20 && kind != 39 && !weight.quant_type.is_bnb() && !raw_q4z && !raw_q8z {
             return Err(BackendError::UnsupportedQuant(weight.quant_type));
         }
         if let Some(&id) = ids.iter().find(|&&id| id < 0 || id as usize >= weight.rows) {
@@ -3474,12 +3721,13 @@ impl Stream for CudaStream {
         if out.size < ids.len() * weight.cols * 4 {
             return Err(invalid("embedding output smaller than ids x hidden"));
         }
+        let cuda_kind = if raw_q4z { kind & !0x200 } else { kind };
         // SAFETY: sizes checked above.
         check(unsafe {
             fllm_cuda_embedding(
                 self.raw,
                 dev_ptr(&weight.buffer)?.cast(),
-                kind as c_int,
+                cuda_kind as c_int,
                 ids.as_ptr(),
                 to_c(ids.len(), "token count")?,
                 dev_ptr(out)?.cast(),
@@ -4135,7 +4383,9 @@ impl Stream for CudaStream {
                 )
             });
         }
-        if !NATIVE_KINDS.contains(&kind) && kind != 40 && kind != 20 && kind != 39 && kind != 41 && !weight.quant_type.is_bnb() && weight.quant_type.mlx_affine().is_none() {
+        let raw_q4z = matches!(kind, 0x8000_0210..=0x8000_0212);
+        let raw_q8z = weight.quant_type.q8z_group().is_some() && !weight.quant_type.is_q8zp() && weight.quant_type.q8z_marlin_group().is_none();
+        if !NATIVE_KINDS.contains(&kind) && kind != 40 && kind != 20 && kind != 39 && kind != 41 && !weight.quant_type.is_bnb() && weight.quant_type.mlx_affine().is_none() && !raw_q4z && !raw_q8z {
             return Err(BackendError::UnsupportedQuant(weight.quant_type));
         }
         let (rows, cols) = (weight.rows, weight.cols);
@@ -4182,7 +4432,8 @@ impl Stream for CudaStream {
                 (dev_ptr(&weight.buffer)? as *const std::ffi::c_void, kind as c_int)
             }
         } else {
-            (dev_ptr(&weight.buffer)? as *const std::ffi::c_void, kind as c_int)
+            let cuda_kind = if raw_q4z { kind & !0x200 } else { kind };
+            (dev_ptr(&weight.buffer)? as *const std::ffi::c_void, cuda_kind as c_int)
         };
         // SAFETY: sizes checked above.
         check(unsafe {

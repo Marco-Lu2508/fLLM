@@ -862,6 +862,12 @@ static int fllm_linear_launch_impl(cudaStream_t s, const void *W, int kind, cons
         case KIND_FP4B64: return launch_bnb<KIND_FP4B64>(s, w, X, Y, bias, rows, cols, batch);
         case KIND_FP4B128: return launch_bnb<KIND_FP4B128>(s, w, X, Y, bias, rows, cols, batch);
         case KIND_INT8R: return launch_bnb<KIND_INT8R>(s, w, X, Y, bias, rows, cols, batch);
+        case KIND_Q4Z32: return launch_bnb<KIND_Q4Z32>(s, w, X, Y, bias, rows, cols, batch);
+        case KIND_Q4Z64: return launch_bnb<KIND_Q4Z64>(s, w, X, Y, bias, rows, cols, batch);
+        case KIND_Q4Z128: return launch_bnb<KIND_Q4Z128>(s, w, X, Y, bias, rows, cols, batch);
+        case KIND_Q8Z32: return launch_bnb<KIND_Q8Z32>(s, w, X, Y, bias, rows, cols, batch);
+        case KIND_Q8Z64: return launch_bnb<KIND_Q8Z64>(s, w, X, Y, bias, rows, cols, batch);
+        case KIND_Q8Z128: return launch_bnb<KIND_Q8Z128>(s, w, X, Y, bias, rows, cols, batch);
         default: return fllm_set_error("linear: unsupported weight type %d", kind);
     }
 }

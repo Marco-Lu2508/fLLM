@@ -406,6 +406,12 @@ int fllm_tc_gemm_try(cudaStream_t s, const void *W, int kind, const float *X, fl
         case KIND_FP4B64: return run<KIND_FP4B64>(s, w, X, Y, bias, rows, cols, batch);
         case KIND_FP4B128: return run<KIND_FP4B128>(s, w, X, Y, bias, rows, cols, batch);
         case KIND_INT8R: return run<KIND_INT8R>(s, w, X, Y, bias, rows, cols, batch);
+        case KIND_Q4Z32: return run<KIND_Q4Z32>(s, w, X, Y, bias, rows, cols, batch);
+        case KIND_Q4Z64: return run<KIND_Q4Z64>(s, w, X, Y, bias, rows, cols, batch);
+        case KIND_Q4Z128: return run<KIND_Q4Z128>(s, w, X, Y, bias, rows, cols, batch);
+        case KIND_Q8Z32: return run<KIND_Q8Z32>(s, w, X, Y, bias, rows, cols, batch);
+        case KIND_Q8Z64: return run<KIND_Q8Z64>(s, w, X, Y, bias, rows, cols, batch);
+        case KIND_Q8Z128: return run<KIND_Q8Z128>(s, w, X, Y, bias, rows, cols, batch);
         default: return 0;
     }
 }

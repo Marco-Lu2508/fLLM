@@ -387,7 +387,7 @@ pub fn prepare_checkpoint(
     })?;
     // formats without a compact fLLM type are expanded when written; say what that costs
     let native_mlx = |g: &PackedData| options.output_dtype == OutputDType::Preserve && g.mlx().is_some_and(|m| m.native().is_some());
-    let native_q8z = |g: &PackedData| options.output_dtype == OutputDType::Preserve && g.gptq_q8z_group().is_some();
+    let native_q8z = |g: &PackedData| options.output_dtype == OutputDType::Preserve && (g.gptq_q8z_group().is_some() || g.gptq_q8zp_group().is_some());
     let expanded: u64 = packed_groups.iter().filter(|g| g.1.is_expanded() && (!g.1.is_bnb() || options.output_dtype == OutputDType::Preserve) && !native_mlx(&g.1) && !native_q8z(&g.1)).map(|g| g.1.element_count() as u64).sum();
     if expanded > 0 {
         let width = if options.output_dtype == OutputDType::F32 { 4.0 } else { 2.0 };
@@ -902,8 +902,9 @@ pub fn prepare_checkpoint(
                 parts.iter().all(|t| t.fits_gguf_blocks()) && (with_input == 0 || with_input == parts.len())
             });
         let q8_0 = preserve && packed.sym_int().is_some_and(|t| t.q8_0_ok());
-        // GPTQ 8-bit weights stay 8-bit, in their own group format (`Q8Z32` / `Q8Z64` / `Q8Z128`): codes, f16 scale and zero point per group
+        // GPTQ 8-bit weights stay 8-bit, in their own group format (`Q8Z32` / `Q8Z64` / `Q8Z128`, or `Q8ZP*` with act-order): codes, f16 scale and zero point per group
         let q8z = if preserve { packed.gptq_q8z_group() } else { None };
+        let q8zp = if preserve && q8z.is_none() { packed.gptq_q8zp_group() } else { None };
         let mxfp4 = preserve && packed.mxfp4().is_some();
         // block-wise FP8 stays FP8 with its tile scales (`FP8B`): a matrix or a stack of equally shaped matrices, and a row permutation (the
         // RoPE reordering of some architectures) may only move whole tile rows, otherwise the weights are expanded
@@ -927,6 +928,7 @@ pub fn prepare_checkpoint(
             _ if nvfp4 => "NVFP4".to_string(),
             _ if q8_0 => "Q8_0".to_string(),
             _ if q8z.is_some() => format!("Q8Z{}", q8z.unwrap_or(0)),
+            _ if q8zp.is_some() => format!("Q8ZP{}", q8zp.unwrap_or(0)),
             _ if mxfp4 => "MXFP4".to_string(),
             _ if fp8b.is_some() => crate::packed_quant::fp8b_dtype_name(fp8b.map_or(0, |(id, _)| id)),
             _ if bnb.is_some() => bnb.map_or_else(String::new, |t| t.1.to_ascii_uppercase()),
@@ -942,6 +944,7 @@ pub fn prepare_checkpoint(
             _ if nvfp4 => (rows_out * (in_features / 64 * 36)) as u64,
             _ if q8_0 => (rows_out * (in_features / 32 * 34)) as u64,
             _ if q8z.is_some() => q8z.map_or(0, |g| rows_out * (in_features / g * (g + 3))) as u64,
+            _ if q8zp.is_some() => q8zp.map_or(0, |g| rows_out * (in_features / g * (g + 3)) + in_features * 4) as u64,
             _ if mxfp4 => (rows_out * (in_features / 32 * 17)) as u64,
             _ if fp8b.is_some() => fp8b.map_or(0, |(_, layout)| layout.total_len() as u64),
             _ if bnb.is_some() => bnb.map_or(0, |t| rows_out * (in_features / t.2 * t.3)) as u64,
@@ -1502,6 +1505,9 @@ fn gguf_type_id(dtype: &str) -> Result<u32, CheckpointError> {
         "Q8Z32" => 0x8000_0018,
         "Q8Z64" => 0x8000_0019,
         "Q8Z128" => 0x8000_001A,
+        "Q8ZP32" => 0x8000_001C,
+        "Q8ZP64" => 0x8000_001D,
+        "Q8ZP128" => 0x8000_001E,
         "Q4Z32" => 0x8000_0010,
         "Q4Z64" => 0x8000_0011,
         "Q4Z128" => 0x8000_0012,

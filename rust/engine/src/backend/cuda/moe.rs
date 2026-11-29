@@ -87,7 +87,7 @@ pub(super) fn moe_enabled() -> bool {
 pub(super) fn grouped_kind(kind: u32) -> bool {
     matches!(
         kind,
-        1 | 30 | 2 | 3 | 6 | 7 | 8 | 10..=14 | 16..=23 | 29 | 39 | 40 | 42 | 0x8000_0010..=0x8000_0012 | 0x8000_0021 | 0x8000_0110..=0x8000_0112
+        1 | 30 | 2 | 3 | 6 | 7 | 8 | 10..=14 | 16..=23 | 29 | 39 | 40 | 42 | 0x8000_0010..=0x8000_0012 | 0x8000_0018..=0x8000_001A | 0x8000_0021 | 0x8000_0110..=0x8000_0112
     )
 }
 
@@ -103,7 +103,7 @@ pub(super) fn grouped_supported(cc: u32, quant_type: QuantType, cols: usize, blo
     } else if matches!(kind, 0x8000_0110..=0x8000_0112) {
         128
     } else {
-        quant_type.q4z_group().unwrap_or(32)
+        quant_type.q4z_group().or_else(|| quant_type.q8z_group()).unwrap_or(32)
     };
     cc >= 75 && grouped_kind(kind) && matches!(block, 16 | 64) && cols.is_multiple_of(16) && cols.is_multiple_of(width)
 }

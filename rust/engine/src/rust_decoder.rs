@@ -4308,6 +4308,7 @@ impl RustDecoder {
             };
             let quant = crate::backend::QuantType::from_gguf_type_id(kind);
             let is_supported = (quant.q4z_group().is_some() && !quant.is_q4zp() && quant != crate::backend::QuantType::Nvfp4Marlin)
+                || (quant.q8z_group().is_some() && !quant.is_q8zp())
                 || quant == crate::backend::QuantType::NvFp4
                 || quant == crate::backend::QuantType::Nvfp4Marlin
                 || matches!(quant, crate::backend::QuantType::Q4_K | crate::backend::QuantType::Q5_K | crate::backend::QuantType::Q6_K | crate::backend::QuantType::Q8_0);

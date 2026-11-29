@@ -247,7 +247,7 @@ void fllm_cublaslt_x16_tag(const void *x, size_t n, int kind, uint64_t gen) {
 // input, the result is written narrow, and the bias (FP32) comes from the epilogue or, when cuBLASLt has no algorithm with one, from a small kernel afterwards.
 // Returns 0 when the product was computed, -1 when the caller has to use another way, > 0 on a launch error.
 int fllm_cublaslt_gemm_narrow_try(cudaStream_t s, const void *W, int kind, const void *X, void *Y, const float *bias, int rows, int cols, int batch) {
-    if (mode() == 0 || g_failed.load() || (kind != KIND_F16 && kind != KIND_BF16) || fllm_exact_math() || fllm_cc() < 80) return -1;
+    if (mode() == 0 || g_failed.load() || (kind != KIND_F16 && kind != KIND_BF16) || fllm_exact_math() || fllm_cc() < 75 || (fllm_cc() < 80 && kind == KIND_BF16)) return -1;
     if (batch < 9 || rows <= 0 || cols <= 0 || (cols & 7) != 0 || (rows & 7) != 0) return -1;
     if ((reinterpret_cast<uintptr_t>(W) & 15) != 0 || (reinterpret_cast<uintptr_t>(X) & 15) != 0 || (reinterpret_cast<uintptr_t>(Y) & 15) != 0) return -1;
     const Api &lt = api();

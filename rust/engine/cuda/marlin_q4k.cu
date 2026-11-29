@@ -47,9 +47,8 @@ __global__ void fp32_to_fp16_kernel(const float2 *__restrict__ x, const float2 *
     }
 }
 
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 800)
-// Marlin requires Ampere or newer (sm_80+) for cp.async and m16n8k16.
-// Turing and older architectures fall back to other kernels in fLLM.
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 750)
+// Marlin requires Turing (sm_75) or newer; older architectures fall back to other kernels in fLLM.
 #else
 
 __host__ __device__ constexpr int ceildiv(int a, int b) {
@@ -68,6 +67,23 @@ using FragA = Vec<half2, 4>;
 using FragB = Vec<half2, 2>;
 using FragC = Vec<float, 4>;
 using FragS = Vec<half2, 1>;
+
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 800)
+
+__device__ inline void cp_async4_pred(void *smem_ptr, const void *glob_ptr, bool pred = true) {
+    if (pred) *reinterpret_cast<int4 *>(smem_ptr) = *reinterpret_cast<const int4 *>(glob_ptr);
+}
+
+__device__ inline void cp_async4_stream(void *smem_ptr, const void *glob_ptr) {
+    *reinterpret_cast<int4 *>(smem_ptr) = *reinterpret_cast<const int4 *>(glob_ptr);
+}
+
+__device__ inline void cp_async_fence() {}
+
+template <int n>
+__device__ inline void cp_async_wait() {}
+
+#else
 
 __device__ inline void cp_async4_pred(void *smem_ptr, const void *glob_ptr, bool pred = true) {
     const int BYTES = 16;
@@ -102,10 +118,26 @@ __device__ inline void cp_async_wait() {
     asm volatile("cp.async.wait_group %0;\n" :: "n"(n));
 }
 
+#endif
+
 __device__ inline void mma(const FragA &a_frag, const FragB &frag_b, FragC &frag_c) {
     const uint32_t *a = reinterpret_cast<const uint32_t *>(&a_frag);
     const uint32_t *b = reinterpret_cast<const uint32_t *>(&frag_b);
     float *c = reinterpret_cast<float *>(&frag_c);
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 750)
+    asm volatile(
+        "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 "
+        "{%0,%1,%2,%3}, {%4,%5}, {%6}, {%7,%8,%9,%10};\n"
+        : "=f"(c[0]), "=f"(c[1]), "=f"(c[2]), "=f"(c[3])
+        : "r"(a[0]), "r"(a[1]), "r"(b[0]), "f"(c[0]), "f"(c[1]), "f"(c[2]), "f"(c[3])
+    );
+    asm volatile(
+        "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 "
+        "{%0,%1,%2,%3}, {%4,%5}, {%6}, {%7,%8,%9,%10};\n"
+        : "=f"(c[0]), "=f"(c[1]), "=f"(c[2]), "=f"(c[3])
+        : "r"(a[2]), "r"(a[3]), "r"(b[1]), "f"(c[0]), "f"(c[1]), "f"(c[2]), "f"(c[3])
+    );
+#else
     asm volatile(
         "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
         "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%11,%12,%13};\n"
@@ -113,6 +145,7 @@ __device__ inline void mma(const FragA &a_frag, const FragB &frag_b, FragC &frag
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]),
           "f"(c[0]), "f"(c[1]), "f"(c[2]), "f"(c[3])
     );
+#endif
 }
 
 __device__ inline void ldsm4(FragA &frag_a, const void *smem_ptr) {
@@ -476,35 +509,41 @@ __global__ void MarlinQ4K(
             ((float2 *)sh)[idx] = make_float2(c0, c1);
         };
 
-        if (warp_id < thread_n_blocks / 4) {
-            #pragma unroll
-            for (int i = 0; i < thread_m_blocks; i++) {
-                #pragma unroll
-                for (int j = 0; j < 4; j++) {
-                    int wr = c_sh_wr + (j * 8);
-                    write(wr + 0 * c_sh_stride + 0, frag_c[i][j][0][0], frag_c[i][j][0][1]);
-                    write(wr + 8 * c_sh_stride + 0, frag_c[i][j][0][2], frag_c[i][j][0][3]);
-                    write(wr + 0 * c_sh_stride + 4, frag_c[i][j][1][0], frag_c[i][j][1][1]);
-                    write(wr + 8 * c_sh_stride + 4, frag_c[i][j][1][2], frag_c[i][j][1][3]);
+        constexpr int chunk_m = (stages <= 2 && thread_m_blocks > 2) ? 2 : thread_m_blocks;
+        for (int m0 = 0; m0 < thread_m_blocks; m0 += chunk_m) {
+            const int m_cnt = (m0 + chunk_m <= thread_m_blocks) ? chunk_m : (thread_m_blocks - m0);
+            int wr_cur = c_sh_wr;
+            if (warp_id < thread_n_blocks / 4) {
+                for (int i = m0; i < m0 + m_cnt; i++) {
+                    #pragma unroll
+                    for (int j = 0; j < 4; j++) {
+                        int wr = wr_cur + (j * 8);
+                        write(wr + 0 * c_sh_stride + 0, frag_c[i][j][0][0], frag_c[i][j][0][1]);
+                        write(wr + 8 * c_sh_stride + 0, frag_c[i][j][0][2], frag_c[i][j][0][3]);
+                        write(wr + 0 * c_sh_stride + 4, frag_c[i][j][1][0], frag_c[i][j][1][1]);
+                        write(wr + 8 * c_sh_stride + 4, frag_c[i][j][1][2], frag_c[i][j][1][3]);
+                    }
+                    wr_cur += 16 * c_sh_stride;
                 }
-                c_sh_wr += 16 * c_sh_stride;
             }
-        }
-        __syncthreads();
+            __syncthreads();
 
-        #pragma unroll
-        for (int i = 0; i < ceildiv(16 * thread_m_blocks, threads / (8 * thread_n_blocks)); i++) {
-            if (c_gl_wr < c_gl_wr_end) {
-                float2 res = ((float2 *)sh)[c_sh_rd];
-                if (bias) {
-                    int col0 = 2 * (c_gl_wr % c_gl_stride);
-                    res.x += bias[col0];
-                    res.y += bias[col0 + 1];
+            int rd_cur = c_sh_rd;
+            const int total_rows = 16 * m_cnt;
+            for (int i = 0; i < ceildiv(total_rows, threads / (8 * thread_n_blocks)); i++) {
+                if (c_gl_wr < c_gl_wr_end) {
+                    float2 res = ((float2 *)sh)[rd_cur];
+                    if (bias) {
+                        int col0 = 2 * (c_gl_wr % c_gl_stride);
+                        res.x += bias[col0];
+                        res.y += bias[col0 + 1];
+                    }
+                    reinterpret_cast<float2 *>(C)[c_gl_wr] = res;
+                    c_gl_wr += c_gl_wr_delta;
+                    rd_cur += c_sh_rd_delta;
                 }
-                reinterpret_cast<float2 *>(C)[c_gl_wr] = res;
-                c_gl_wr += c_gl_wr_delta;
-                c_sh_rd += c_sh_rd_delta;
             }
+            if (m0 + chunk_m < thread_m_blocks) __syncthreads();
         }
     };
 
@@ -585,35 +624,45 @@ __global__ void MarlinQ4K(
 }
 
 const int MARLIN_THREADS = 256;
-const int MARLIN_STAGES = 4;
-const int MARLIN_SHARED_MEM = 96 * 1024;
 
-#define CALL_MARLIN_Q4K(THREAD_M_BLOCKS, THREAD_N_BLOCKS, THREAD_K_BLOCKS) \
+#define CALL_MARLIN_Q4K(THREAD_M_BLOCKS, THREAD_N_BLOCKS, THREAD_K_BLOCKS, STAGES, SMEM) \
     else if (thread_m_blocks == THREAD_M_BLOCKS && thread_n_blocks == THREAD_N_BLOCKS && thread_k_blocks == THREAD_K_BLOCKS) { \
-        cudaFuncSetAttribute( \
-            MarlinQ4K<MARLIN_THREADS, THREAD_M_BLOCKS, THREAD_N_BLOCKS, THREAD_K_BLOCKS, MARLIN_STAGES, 2>, \
-            cudaFuncAttributeMaxDynamicSharedMemorySize, \
-            MARLIN_SHARED_MEM \
-        ); \
+        static bool configured_80 = false, configured_75 = false; \
+        const int smem_bytes = SMEM; \
+        if (STAGES == 4 && !configured_80) { \
+            cudaFuncSetAttribute( \
+                MarlinQ4K<MARLIN_THREADS, THREAD_M_BLOCKS, THREAD_N_BLOCKS, THREAD_K_BLOCKS, 4, 2>, \
+                cudaFuncAttributeMaxDynamicSharedMemorySize, \
+                smem_bytes \
+            ); \
+            configured_80 = true; \
+        } else if (STAGES == 2 && !configured_75) { \
+            cudaFuncSetAttribute( \
+                MarlinQ4K<MARLIN_THREADS, THREAD_M_BLOCKS, THREAD_N_BLOCKS, THREAD_K_BLOCKS, 2, 2>, \
+                cudaFuncAttributeMaxDynamicSharedMemorySize, \
+                smem_bytes \
+            ); \
+            configured_75 = true; \
+        } \
         MarlinQ4K< \
-            MARLIN_THREADS, THREAD_M_BLOCKS, THREAD_N_BLOCKS, THREAD_K_BLOCKS, MARLIN_STAGES, 2 \
-        ><<<blocks, MARLIN_THREADS, MARLIN_SHARED_MEM, s>>>( \
+            MARLIN_THREADS, THREAD_M_BLOCKS, THREAD_N_BLOCKS, THREAD_K_BLOCKS, STAGES, 2 \
+        ><<<blocks, MARLIN_THREADS, smem_bytes, s>>>( \
             A_ptr, B_ptr, C_ptr, s_ptr, m_ptr, bias, \
             prob_m, prob_n, prob_k, \
             locks, C_tmp \
         ); \
     }
 
-#endif // sm_80+
+#endif // sm_75+
 #endif // !__HIPCC__
 
 int fllm_marlin_q4k_try(cudaStream_t s, const void *W, const float *X, float *Y, const float *bias,
                         int rows, int cols, int batch, void *x16, size_t x16_bytes) {
-#if defined(__HIPCC__) || (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 800))
-    // (the sm_75 device pass of nvcc parses this body too, without the kernels and helpers above)
+#if defined(__HIPCC__) || (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 750))
     return 0;
 #else
-    if (fllm_cc() < 80) return 0;
+    const int cc = fllm_cc();
+    if (cc < 75) return 0;
     static const bool disabled = getenv("FLLM_CUDA_NO_MARLIN") != nullptr;
     if (disabled) return 0;
     if (batch < 1 || (rows & 63) != 0 || (cols & 63) != 0) return 0;
@@ -698,12 +747,21 @@ int fllm_marlin_q4k_try(cudaStream_t s, const void *W, const float *X, float *Y,
         }
         int blocks = n_tiles * par;
 
-        if (false) {}
-        CALL_MARLIN_Q4K(1, 16, 4)
-        CALL_MARLIN_Q4K(2, 16, 4)
-        CALL_MARLIN_Q4K(3, 16, 4)
-        CALL_MARLIN_Q4K(4, 16, 4)
-        else return 0;
+        if (cc >= 80) {
+            if (false) {}
+            CALL_MARLIN_Q4K(1, 16, 4, 4, 96 * 1024)
+            CALL_MARLIN_Q4K(2, 16, 4, 4, 96 * 1024)
+            CALL_MARLIN_Q4K(3, 16, 4, 4, 96 * 1024)
+            CALL_MARLIN_Q4K(4, 16, 4, 4, 96 * 1024)
+            else return 0;
+        } else {
+            if (false) {}
+            CALL_MARLIN_Q4K(1, 16, 4, 2, 40 * 1024)
+            CALL_MARLIN_Q4K(2, 16, 4, 2, 40 * 1024)
+            CALL_MARLIN_Q4K(3, 16, 4, 2, 40 * 1024)
+            CALL_MARLIN_Q4K(4, 16, 4, 2, 40 * 1024)
+            else return 0;
+        }
 
         A_ptr += 16 * thread_m_blocks * (prob_k / 8) * par;
         C_ptr += 16 * thread_m_blocks * prob_n * par;

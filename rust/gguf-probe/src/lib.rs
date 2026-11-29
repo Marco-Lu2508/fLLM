@@ -183,13 +183,24 @@ pub fn q4z_group(type_id: u32) -> Option<u64> {
     }
 }
 
-/// Group size of the fLLM-specific `Q8Z` tensor types (8-bit GPTQ weights): ids 0x8000_0018 + log2(group / 32). Per group of 32, 64 or 128 values: `group` code bytes
-/// (unsigned, input order), an f16 scale and a zero-point byte; weight = (code - zero) * scale.
+/// Group size of the fLLM-specific `Q8Z` and `Q8ZP` tensor types (8-bit GPTQ weights): ids 0x8000_0018 + log2(group / 32)
+/// and `0x8000_001C + log2(group / 32)` (with act-order column permutation trailer). Per group of 32, 64 or 128 values:
+/// `group` code bytes (unsigned, input/perm order), an f16 scale and a zero-point byte; weight = (code - zero) * scale.
 pub fn q8z_group(type_id: u32) -> Option<u64> {
     match type_id {
-        0x8000_0018 => Some(32),
-        0x8000_0019 => Some(64),
-        0x8000_001A => Some(128),
+        0x8000_0018 | 0x8000_001C => Some(32),
+        0x8000_0019 | 0x8000_001D => Some(64),
+        0x8000_001A | 0x8000_001E => Some(128),
+        _ => None,
+    }
+}
+
+/// Group size of the fLLM-specific `Q8ZP` tensor types (8-bit GPTQ weights with column permutation table): ids 0x8000_001C + log2(group / 32).
+pub fn q8zp_group(type_id: u32) -> Option<u64> {
+    match type_id {
+        0x8000_001C => Some(32),
+        0x8000_001D => Some(64),
+        0x8000_001E => Some(128),
         _ => None,
     }
 }
@@ -451,7 +462,7 @@ fn tensor_payload_len(type_id: u32, dimensions: &[u64]) -> Result<u64, String> {
     if type_id == I2_S_TYPE {
         return q4z_len.checked_add(32).ok_or_else(|| "tensor payload length overflow".to_owned());
     }
-    if q4zp_group(type_id).is_some() {
+    if q4zp_group(type_id).is_some() || q8zp_group(type_id).is_some() {
         let perm_len = dimensions[0]
             .checked_mul(4)
             .ok_or_else(|| "tensor payload length overflow".to_owned())?;

@@ -544,6 +544,21 @@ impl PackedData {
         }
     }
 
+    /// The group size when this is a GPTQ 8-bit tensor with act-order (`Q8ZP`).
+    pub(crate) fn gptq_q8zp_group(&self) -> Option<usize> {
+        match self {
+            Self::Dyn(t) => t.gptq_q8z().and_then(|g| g.q8zp_group()),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn gptq_q8zp_perm(&self) -> Option<Vec<u32>> {
+        match self {
+            Self::Dyn(t) => t.gptq_q8z().and_then(|g| g.q8zp_perm()),
+            _ => None,
+        }
+    }
+
     pub(crate) fn gptq_q8z(&self) -> Option<&crate::dequant_bits::GptqBits> {
         match self {
             Self::Dyn(t) => t.gptq_q8z(),

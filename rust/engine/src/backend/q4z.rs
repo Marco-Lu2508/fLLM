@@ -126,8 +126,8 @@ pub fn marlin_arrays(raw: &[u8], rows: usize, cols: usize, group: usize) -> (Vec
 
 /// Q8Z rows (per group: `group` unsigned 8-bit codes, an fp16 scale and a zero-point byte) to the arrays the 8-bit Marlin GEMM of vLLM expects before its repack
 /// kernel: the codes as GPTQ-ordered words `[cols / 4, rows]` (4 consecutive inputs per word, the first in the low byte) and the scales in the permuted order of
-/// vLLM's `marlin_permute_scales` as fp16 bits `[cols / group, rows]`. `None` when a zero point is not 128: the Marlin kernel built for the symmetric `uint8b128`
-/// type subtracts 128 from every code, so weights with other zero points are not run through it.
+/// vLLM's `marlin_permute_scales` as fp16 bits `[cols / group, rows]`. Weights whose zero point differs from 128 are shifted into `uint8b128` (`code - zero + 128`)
+/// whenever every block's shifted codes fit in `0..=255` (bit-exact); returns `None` when a block overflows `u8` or the shape is unaligned.
 pub fn q8z_marlin_arrays(raw: &[u8], rows: usize, cols: usize, group: usize) -> Option<(Vec<u32>, Vec<u16>)> {
     let groups = cols / group;
     let block = group + 3;
@@ -135,7 +135,15 @@ pub fn q8z_marlin_arrays(raw: &[u8], rows: usize, cols: usize, group: usize) -> 
     if raw.len() != rows * row_bytes || !cols.is_multiple_of(4) || !rows.is_multiple_of(64) {
         return None;
     }
-    if raw.chunks_exact(block).any(|b| b[group + 2] != 128) {
+    let shiftable = raw.par_chunks_exact(block).all(|b| {
+        let z = b[group + 2] as i32;
+        if z == 128 {
+            return true;
+        }
+        let delta = 128 - z;
+        b[..group].iter().all(|&c| (0..=255).contains(&(c as i32 + delta)))
+    });
+    if !shiftable {
         return None;
     }
     let k_words = cols / 4;
@@ -144,8 +152,19 @@ pub fn q8z_marlin_arrays(raw: &[u8], rows: usize, cols: usize, group: usize) -> 
         let k = kw * 4;
         let (g, off) = (k / group, k % group);
         for (n, slot) in out.iter_mut().enumerate() {
-            let b = &raw[n * row_bytes + g * block + off..];
-            *slot = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+            let b = &raw[n * row_bytes + g * block..];
+            let delta = 128 - b[group + 2] as i32;
+            let q = &b[off..];
+            *slot = if delta == 0 {
+                u32::from_le_bytes([q[0], q[1], q[2], q[3]])
+            } else {
+                u32::from_le_bytes([
+                    (q[0] as i32 + delta) as u8,
+                    (q[1] as i32 + delta) as u8,
+                    (q[2] as i32 + delta) as u8,
+                    (q[3] as i32 + delta) as u8,
+                ])
+            };
         }
     });
     let perm = scale_perm();
@@ -155,6 +174,43 @@ pub fn q8z_marlin_arrays(raw: &[u8], rows: usize, cols: usize, group: usize) -> 
             for j in 0..64 {
                 let n = blk * 64 + perm[j];
                 let i = n * row_bytes + g * block + group;
+                scales[g * rows + blk * 64 + j] = u16::from_le_bytes([raw[i], raw[i + 1]]);
+            }
+        }
+    }
+    Some((words, scales))
+}
+
+/// GGUF `Q8_0` blocks (`[f16 scale (2 bytes), 32 x i8 codes (32 bytes)]`) to the arrays the 8-bit Marlin GEMM (`uint8b128`, group 32) expects before its repack:
+/// `(i8 as u8) ^ 0x80` maps signed `[-128..127]` to `uint8b128` (`(u - 128) == i8` bit-for-bit).
+pub fn q8_0_marlin_arrays(raw: &[u8], rows: usize, cols: usize) -> Option<(Vec<u32>, Vec<u16>)> {
+    const GROUP: usize = 32;
+    const BLOCK: usize = 34;
+    if !cols.is_multiple_of(GROUP) || !cols.is_multiple_of(4) || !rows.is_multiple_of(64) {
+        return None;
+    }
+    let groups = cols / GROUP;
+    let row_bytes = groups * BLOCK;
+    if raw.len() != rows * row_bytes {
+        return None;
+    }
+    let k_words = cols / 4;
+    let mut words = vec![0u32; k_words * rows];
+    words.par_chunks_mut(rows).enumerate().for_each(|(kw, out)| {
+        let k = kw * 4;
+        let (g, off) = (k / GROUP, k % GROUP);
+        for (n, slot) in out.iter_mut().enumerate() {
+            let b = &raw[n * row_bytes + g * BLOCK + 2 + off..];
+            *slot = u32::from_le_bytes([b[0], b[1], b[2], b[3]]) ^ 0x8080_8080;
+        }
+    });
+    let perm = scale_perm();
+    let mut scales = vec![0u16; groups * rows];
+    for g in 0..groups {
+        for blk in 0..rows / 64 {
+            for j in 0..64 {
+                let n = blk * 64 + perm[j];
+                let i = n * row_bytes + g * BLOCK;
                 scales[g * rows + blk * 64 + j] = u16::from_le_bytes([raw[i], raw[i + 1]]);
             }
         }
@@ -377,5 +433,64 @@ mod tests {
         }
         let repacked_gptq = fllm_q4z_gptq_repack(&gptq, cols, rows);
         assert_eq!(repacked_awq, repacked_gptq);
+    }
+
+    #[test]
+    fn q8z_shiftable_and_q8_0_marlin_arrays_preserve_weights() {
+        let (rows, cols, group) = (64usize, 64usize, 32usize);
+        let groups = cols / group;
+        // Shiftable Q8Z: zero = 127, codes in 1..=254 -> delta = +1, all shifted in 2..=255
+        let block_z = group + 3;
+        let mut raw_z = vec![0u8; rows * groups * block_z];
+        for n in 0..rows {
+            for g in 0..groups {
+                let b = &mut raw_z[(n * groups + g) * block_z..][..block_z];
+                for (k, slot) in b[..group].iter_mut().enumerate() {
+                    *slot = (1 + ((n * 17 + g * 13 + k) % 250)) as u8;
+                }
+                b[group..group + 2].copy_from_slice(&half::f16::from_f32(0.05).to_bits().to_le_bytes());
+                b[group + 2] = 127;
+            }
+        }
+        let (words, scales) = q8z_marlin_arrays(&raw_z, rows, cols, group).expect("shiftable z=127");
+        assert_eq!(words.len(), (cols / 4) * rows);
+        assert_eq!(scales.len(), groups * rows);
+        for n in 0..rows {
+            for k in 0..cols {
+                let g = k / group;
+                let off = k % group;
+                let b = &raw_z[(n * groups + g) * block_z..];
+                let want = (b[off] as i32 - b[group + 2] as i32) as i32;
+                let word = words[(k / 4) * rows + n];
+                let byte = ((word >> ((k % 4) * 8)) & 0xff) as i32;
+                assert_eq!(byte - 128, want);
+            }
+        }
+        // Unshiftable Q8Z: zero = 0, code = 250 -> +128 = 378 > 255 -> None
+        raw_z[group + 2] = 0;
+        raw_z[0] = 250;
+        assert!(q8z_marlin_arrays(&raw_z, rows, cols, group).is_none());
+
+        // Q8_0: signed i8 XOR 0x80 == uint8b128
+        let mut raw_q8 = vec![0u8; rows * groups * 34];
+        for n in 0..rows {
+            for g in 0..groups {
+                let b = &mut raw_q8[(n * groups + g) * 34..][..34];
+                b[..2].copy_from_slice(&half::f16::from_f32(0.025).to_bits().to_le_bytes());
+                for (k, slot) in b[2..34].iter_mut().enumerate() {
+                    *slot = ((n as i32 * 23 + k as i32 * 7) % 255 - 127) as i8 as u8;
+                }
+            }
+        }
+        let (w8, s8) = q8_0_marlin_arrays(&raw_q8, rows, cols).expect("q8_0 marlin");
+        assert_eq!(s8.len(), groups * rows);
+        for n in 0..rows {
+            for k in 0..cols {
+                let b = &raw_q8[(n * groups + k / group) * 34..];
+                let want = b[2 + (k % group)] as i8 as i32;
+                let byte = ((w8[(k / 4) * rows + n] >> ((k % 4) * 8)) & 0xff) as i32;
+                assert_eq!(byte - 128, want);
+            }
+        }
     }
 }
