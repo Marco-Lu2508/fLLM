@@ -1061,3 +1061,24 @@ Same T4 session, identical checkpoints converted with `--outtype preserve` (FP16
 | `Qwen1.5-MoE-A2.7B-Chat-GPTQ-Int4` (`~118 tok`: `1 / 4 / 16u`, `~825 tok`: `1 / 4 / 16u`) | `~118`: **248** / 231 (62 / 87 ms) | `~118`: 562 / **596** (169 / 225 ms) | `~118`: **1538** / 1157 (509 / 591 ms) | `~825`: **913** / 691 (261 / 361 ms) | `~825`: **1632** / 1104 (713 / 1007 ms) | `~825`: **2295** / 1373 (2275 / 3111 ms) |
 
 At long context with identical weights, fLLM leads vLLM 0.34.0 across every tested precision and concurrency: **1.24x–2.68x** on FP16 Dense, **1.25x–2.41x** on GPTQ-Int8 (`Q8Z` vs vLLM 8-bit Marlin), and **1.32x–1.67x** on `Qwen1.5-MoE-A2.7B-Chat-GPTQ-Int4` (4–16 users at ~825 tokens, and +33% at 16 users with ~118-token prompts). Note: on MoE with T4 16 GB VRAM, `--ctx 32768` initially spilled 11/24 layers to CPU due to 6.6 GB KV reservation; matching vLLM's `--max-model-len 6144` kept all 24/24 layers on GPU.
+
+### T4 Uncached Out-of-the-Box Benchmarks (`perf/t4-marlin-q8-native`, commit `9bfb8c7`) vs `llama-server b12845`
+
+Unique prompt prefixes per request (`0%` output-cache overlap; `wall_s ≈ lat_med_s`), default server settings (`F16` activations auto-enabled on CUDA `cc >= 75` for `Q8_0`/`Q8Z`, Turing `MarlinQ4K` minimum batch `49`, single-arena MoE expert packing + dynamic `moe_decode_max_rows`), total tokens/s:
+
+| model / quantization | engine | `1u` | `4u` | `8u` | `16u` | `32u` |
+|---|---|---|---|---|---|---|
+| `Qwen2.5-1.5B` `Q4_K_M` short (`ptok=57..60`, `mt=100`) | `fLLM 9bfb8c7` / `llama-server` | **144.6** / 131.3 | **407.1** / 326.6 | **629.5** / 401.0 | **1094.9** / 680.8 | **1534.8** / 819.2 |
+| `Qwen2.5-1.5B` `Q4_K_M` long (`ptok=1080`, `mt=64`) | `fLLM 9bfb8c7` / `c0dc3cc` / `llama-server` | **108.1** / 98.9 / 97.0 | **163.2** / 158.5 / 156.2 | **187.3** / 183.8 / 173.5 | **212.5** / 204.8 / 204.2 | — |
+| `Qwen2.5-1.5B` `Q8_0` short (`ptok=58..61`, `mt=100`) | `fLLM 9bfb8c7` / `c0dc3cc` / `llama-server` | **123.9** / 116.5 / 97.7 | **410.3** / 343.7 / 283.9 | **776.3** / 513.6 / 390.6 | **1368.1** / 901.8 / 627.0 | **2029.8** / 984.2 / 788.2 |
+| `Qwen2.5-1.5B` `FP16` short (`ptok=57`, `mt=100`) | `fLLM 9bfb8c7` | 66.8 | 237.2 | 397.4 | 721.4 | 1162.2 |
+| `Qwen2.5-1.5B` `AWQ` short (`ptok=56`, `mt=100`) | `fLLM 9bfb8c7` | 178.9 | 586.1 | 1028.4 | 1701.6 | 2441.2 |
+| `Qwen2.5-1.5B` `GPTQ-Int8 (Q8Z)` short (`ptok=57`, `mt=100`) | `fLLM 9bfb8c7` | 133.2 | 451.4 | 816.1 | 1447.8 | 2172.5 |
+| `OLMoE-1B-7B` `Q4_K_M` short (`ptok=46..48`, `mt=100`) | `fLLM 9bfb8c7` / `llama-server` | 164.6 / **168.5** | **286.8** / 270.8 | **335.6** / 288.6 | 314.0 / **565.8** | 456.3 / **776.3** |
+| `OLMoE-1B-7B` `Q4_K_M` long (`ptok=1171..1173`, `mt=64`) | `fLLM 9bfb8c7` / `llama-server` | 77.4 / **84.5** | 98.9 / **107.2** | 102.3 / **110.0** | 87.8 / **129.7** | — |
+
+Key verified wins on T4:
+- **`Q4_K_M`**: leads `llama-server b12845` across every concurrency (`1.10x–1.87x` short, `+4.1%–+11.4%` long).
+- **`Q8_0` & `Q8Z`**: auto-enabling `F16` activations via CUDA capability (`supports_quant(0x8000_0018)`) boosted `Q8_0` **+6.4% to +106.2%** over `c0dc3cc` (**1.27x–2.58x** faster than `llama-server b12845`), with zero F32 fallback warnings.
+- **`OLMoE-1B-7B` VRAM & `4u`/`8u`**: single contiguous CUDA arena packing (`48` vs `3,072` `cudaMalloc` allocations) fitted all `16/16` layers (`4.42 GB` weights, `7.68 GB` KV cache) without OOM, and dynamic `moe_decode_max_rows` (`8` for 64 experts / top-8) beat `llama-server` by **+5.9% (`4u`) / +16.3% (`8u`)**; multi-user MMQ MoE (`16u/32u` & long) remains open.
+
