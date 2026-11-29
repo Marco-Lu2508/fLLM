@@ -817,6 +817,12 @@ impl QuantType {
         }
     }
 
+    /// The group argument of the Marlin entry points of the CUDA library: the group size of a `Q4Z` weight, and for a `Q8Z` weight the group size with bit 8 set
+    /// (8-bit codes). `None` for every other format.
+    pub fn marlin_group_arg(&self) -> Option<usize> {
+        self.q4z_group().or_else(|| self.q8z_group().map(|g| g | 256))
+    }
+
     /// Every `Q8Z` type (the ones a backend with a native 8-bit group kernel lists in `BackendCapabilities::supported_quants`).
     pub fn q8z_common() -> Vec<QuantType> {
         vec![Self::Other(0x8000_0018), Self::Other(0x8000_0019), Self::Other(0x8000_001A)]

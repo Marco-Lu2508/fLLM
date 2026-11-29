@@ -255,17 +255,6 @@ extern "C" {
     ) -> c_int;
     fn fllm_cuda_fp8_marlin_repack(dev: c_int, words: *const c_void, out: *mut c_void, k: c_int, n: c_int) -> c_int;
     fn fllm_cuda_q8z_supported(rows: c_int, cols: c_int, group: c_int) -> c_int;
-    fn fllm_cuda_linear_q8z(
-        st: *mut RawStream,
-        w: *const c_void,
-        group: c_int,
-        x: *const f32,
-        y: *mut f32,
-        bias: *const f32,
-        rows: c_int,
-        cols: c_int,
-        batch: c_int,
-    ) -> c_int;
     fn fllm_cuda_fp8_marlin_supported(rows: c_int, cols: c_int) -> c_int;
     fn fllm_cuda_argmax(st: *mut RawStream, logits: *const f32, rows: c_int, vocab: c_int, host_out: *mut i32) -> c_int;
     #[allow(clippy::too_many_arguments)]
@@ -1335,7 +1324,7 @@ fn next_activation_format(weight: Option<&DeviceWeight>) -> (c_int, c_int) {
     let kind = w.quant_type.to_gguf_type_id();
     if kind == 40 {
         (2, 0)
-    } else if w.quant_type.q4z_group().is_some() {
+    } else if w.quant_type.marlin_group_arg().is_some() {
         if w.perm.is_some() {
             (0, 0)
         } else {
@@ -4110,38 +4099,7 @@ impl Stream for CudaStream {
                 )
             });
         }
-        if let Some(group) = weight.quant_type.q8z_group() {
-            let (rows, cols) = (weight.rows, weight.cols);
-            if rows == 0 || cols == 0 || !x.size.is_multiple_of(cols * 4) {
-                return Err(invalid("linear input dimensions do not match"));
-            }
-            let batch = x.size / (cols * 4);
-            if batch == 0 {
-                return Ok(());
-            }
-            if out.size < batch * rows * 4 || bias.is_some_and(|b| b.size < rows * 4) {
-                return Err(invalid("linear output or bias smaller than batch x rows"));
-            }
-            let bias_ptr = match bias {
-                Some(b) => dev_ptr(b)? as *const f32,
-                None => std::ptr::null(),
-            };
-            // SAFETY: sizes checked above; the weight was uploaded by `upload_q8z`.
-            return check(unsafe {
-                fllm_cuda_linear_q8z(
-                    self.raw,
-                    dev_ptr(&weight.buffer)?.cast(),
-                    group as c_int,
-                    dev_ptr(x)?.cast(),
-                    dev_ptr(out)?.cast(),
-                    bias_ptr,
-                    to_c(rows, "rows")?,
-                    to_c(cols, "cols")?,
-                    to_c(batch, "batch")?,
-                )
-            });
-        }
-        if let Some(group) = weight.quant_type.q4z_group() {
+        if let Some(group) = weight.quant_type.marlin_group_arg() {
             let (rows, cols) = (weight.rows, weight.cols);
             if rows == 0 || cols == 0 || !x.size.is_multiple_of(cols * 4) {
                 return Err(invalid("linear input dimensions do not match"));
@@ -4274,7 +4232,7 @@ impl Stream for CudaStream {
             unsafe { fllm_cuda_nvfp4_f16out(0) };
             return result.map(|()| true);
         }
-        if weight.quant_type.q4z_group().is_none() || weight.perm.is_some() || super::env_flag_once!("FLLM_NO_FUSED_QKV") {
+        if weight.quant_type.marlin_group_arg().is_none() || weight.perm.is_some() || super::env_flag_once!("FLLM_NO_FUSED_QKV") {
             return Ok(false);
         }
         // SAFETY: plain setter of a thread-local flag in the CUDA library.
@@ -4405,7 +4363,7 @@ impl Stream for CudaStream {
             unsafe { fllm_cuda_nvfp4_accumulate(0, 0.0) };
             return result.map(|()| true);
         }
-        if weight.quant_type.q4z_group().is_none() || super::env_flag_once!("FLLM_NO_FUSED_ADD") {
+        if weight.quant_type.marlin_group_arg().is_none() || super::env_flag_once!("FLLM_NO_FUSED_ADD") {
             return Ok(false);
         }
         // SAFETY: plain setter of a thread-local flag in the CUDA library.
@@ -4491,7 +4449,7 @@ impl Stream for CudaStream {
         if self.act.is_narrow() {
             return self.narrow_linear_add_norm(residual, x, weight, bias, scale, norm, eps, out);
         }
-        let Some(group) = weight.quant_type.q4z_group() else {
+        let Some(group) = weight.quant_type.marlin_group_arg() else {
             return Ok(false);
         };
         if scale == 0.0 || std::env::var_os("FLLM_NO_FUSED_ADD").is_some() {

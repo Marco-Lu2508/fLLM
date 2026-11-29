@@ -104,6 +104,7 @@ static size_t align256(size_t v) { return (v + 255) & ~size_t(255); }
 // Turing keeps vLLM's split: on a T4 the whole-tile launch gave other results than the split (and the split matches the reference).
 static int marlin_rows(int batch) { return batch > 64 && fllm_opt(FLLM_OPT_MARLIN_CFG) != 0 && fllm_cc() >= 80 ? (batch + 63) / 64 * 64 : batch; }
 
+bool fllm_q8z_supported(int rows, int cols, int group);
 size_t fllm_q4z_io_bytes(int rows, int cols, int batch) {
     batch = marlin_rows(batch);
     return align256((size_t)batch * cols * 2) + align256((size_t)batch * rows * 2);
@@ -112,6 +113,8 @@ size_t fllm_q4z_ctmp_bytes(int batch, int sms) { return fllm_vllm_marlin_ctmp_by
 size_t fllm_q4z_workspace_bytes(int rows) { return fllm_vllm_marlin_workspace_bytes(rows); }
 
 bool fllm_q4z_supported(int rows, int cols, int group) {
+    // group | 256: the 8-bit weights (Q8Z) run through the same entry points, with the 8-bit Marlin kernel
+    if (group & 256) return fllm_q8z_supported(rows, cols, group & 255);
     return fllm_cc() >= 75 && (group == 16 || group == 32 || group == 64 || group == 128) && cols % 128 == 0 && rows % 128 == 0 &&
            cols / group > 1;
 }
@@ -119,28 +122,6 @@ bool fllm_q4z_supported(int rows, int cols, int group) {
 // 8-bit GPTQ weights (Q8Z, symmetric: uint8b128) through the 8-bit Marlin GEMM: the Marlin tiles of the codes (K * N bytes), then the permuted fp16 group scales
 bool fllm_q8z_supported(int rows, int cols, int group) {
     return fllm_cc() >= 75 && (group == 32 || group == 64 || group == 128) && cols % 128 == 0 && rows % 128 == 0 && cols / group > 1;
-}
-
-int fllm_q8z_launch(cudaStream_t s, int dev, int sms, const void *w, int group, const float *x, float *y, const float *bias, int rows, int cols, int batch,
-                    void *io, void *ctmp, void *workspace, bool reuse_x16) {
-    if (!fllm_q8z_supported(rows, cols, group) || (reinterpret_cast<uintptr_t>(x) & 15) != 0) return -1;
-    const uint8_t *base = static_cast<const uint8_t *>(w);
-    const size_t qbytes = (size_t)cols * rows;
-    const void *scales = base + align256(qbytes);
-    const int m = marlin_rows(batch);
-    __half *x16 = static_cast<__half *>(io);
-    __half *y16 = reinterpret_cast<__half *>(static_cast<uint8_t *>(io) + align256((size_t)m * cols * 2));
-    const size_t n4 = (size_t)batch * cols / 4;
-    if (!reuse_x16) {
-        f32_to_f16_kernel<<<(unsigned)((n4 + 255) / 256), 256, 0, s>>>(reinterpret_cast<const float4 *>(x), reinterpret_cast<__half2 *>(x16), n4);
-        if (int e = fllm_check_launch("q8z convert")) return e;
-    }
-    // kind 2: uint8b128 (the code minus 128 times the scale of its group)
-    const int rc = fllm_vllm_marlin_gemm(x16, w, y16, ctmp, scales, nullptr, nullptr, nullptr, m, rows, cols, cols, workspace, 2, group, dev, sms, s);
-    if (rc != 0) return -2;
-    const size_t count4 = (size_t)batch * rows / 4;
-    f16_to_f32_bias_kernel<<<(unsigned)((count4 + 255) / 256), 256, 0, s>>>(reinterpret_cast<const __half2 *>(y16), bias, reinterpret_cast<float4 *>(y), count4, rows);
-    return fllm_check_launch("q8z result");
 }
 
 template <bool GLU>
@@ -177,11 +158,13 @@ int fllm_q4z_launch(cudaStream_t s, int dev, int sms, const void *w, int group, 
                     int cols, int batch, void *io, void *ctmp, void *workspace, const float *glu_gate, const float *glu_up, int glu_mode,
                     bool reuse_x16, const int *perm) {
     if (!fllm_q4z_supported(rows, cols, group) || (reinterpret_cast<uintptr_t>(glu_gate ? glu_gate : x) & 15) != 0) return -1;
+    const bool b8 = (group & 256) != 0;  // 8-bit GPTQ weights (Q8Z): uint8b128 codes and fp16 scales, no zero points
+    group &= 255;
     const uint8_t *base = static_cast<const uint8_t *>(w);
-    const size_t qbytes = (size_t)cols * rows / 2;
+    const size_t qbytes = b8 ? (size_t)cols * rows : (size_t)cols * rows / 2;
     const bool fp4 = group == 16;
     const void *scales = base + align256(qbytes);
-    const void *zeros = fp4 ? nullptr : base + align256(qbytes) + align256((size_t)(cols / group) * rows * 2);
+    const void *zeros = (fp4 || b8) ? nullptr : base + align256(qbytes) + align256((size_t)(cols / group) * rows * 2);
     const void *global = fp4 ? base + align256(qbytes) + align256((size_t)(cols / group) * rows) : nullptr;
     const int m = marlin_rows(batch);
     __half *x16 = static_cast<__half *>(io);
@@ -213,7 +196,7 @@ int fllm_q4z_launch(cudaStream_t s, int dev, int sms, const void *w, int group, 
     }
     // fllm_q4z_f16out: the caller wants the FP16 result as it is (y points to a buffer of batch x rows halves)
     const int rc = fllm_vllm_marlin_gemm(x16, w, fllm_q4z_f16out ? static_cast<void *>(y) : static_cast<void *>(y16), ctmp, scales, zeros,
-                                         nullptr, global, m, rows, cols, cols, workspace, fp4 ? 3 : 0, group, dev, sms, s);
+                                         nullptr, global, m, rows, cols, cols, workspace, b8 ? 2 : (fp4 ? 3 : 0), group, dev, sms, s);
     if (rc != 0) return -2;
     if (fllm_q4z_f16out) return fllm_check_launch("q4z");
     if (fllm_q4z_skip_result) return fllm_check_launch("q4z");  // the FP16 result stays in y16 for a fused consumer
