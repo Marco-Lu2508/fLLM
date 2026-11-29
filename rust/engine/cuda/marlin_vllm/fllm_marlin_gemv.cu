@@ -66,8 +66,10 @@ struct Num<__nv_bfloat16> {
 
 constexpr int kWarps = 4;
 
-// M rows (1..4), U tiles per unit (2, 4), ZP: AWQ zero points (else the symmetric zero point 8 of GPTQ)
-template <typename T, int M, int U, bool ZP>
+// M rows (1..4), U tiles per unit (2, 4), ZP: AWQ zero points (else the symmetric zero point 8 of GPTQ), B8: 8-bit codes (uint8b128: symmetric, zero point 128).
+// 8-bit tiles hold 256 words: lane `th` owns the 8 words th * 8 .. th * 8 + 7, word 2 * w + j of warp-column w (j = 0: column c, j = 1: column c + 8) with the bytes
+// k = r, r + 8, r + 1, r + 9 (the order of gptq_marlin_repack_kernel).
+template <typename T, int M, int U, bool ZP, bool B8>
 __global__ void __launch_bounds__(32 * kWarps)
 gemv_kernel(const T *__restrict__ A, const uint4 *__restrict__ B, T *__restrict__ C, float *__restrict__ part, int *__restrict__ tickets,
             const T *__restrict__ S, const uint32_t *__restrict__ Z, int n, int k, int lda, int gtiles, int splits) {
@@ -90,9 +92,16 @@ gemv_kernel(const T *__restrict__ A, const uint4 *__restrict__ B, T *__restrict_
         const int kt0 = u * U;
         const int g = kt0 / gtiles;
         // independent loads first: the weights of U tiles, the scales and zero points of the group
-        uint4 wq[U];
+        uint4 wq[U][B8 ? 2 : 1];
 #pragma unroll
-        for (int i = 0; i < U; i++) wq[i] = __ldcs(B + ((size_t)(kt0 + i) * n_tiles + nt) * 32 + lane);
+        for (int i = 0; i < U; i++) {
+            if (B8) {
+                wq[i][0] = __ldcs(B + ((size_t)(kt0 + i) * n_tiles + nt) * 64 + lane * 2);
+                wq[i][B8 ? 1 : 0] = __ldcs(B + ((size_t)(kt0 + i) * n_tiles + nt) * 64 + lane * 2 + 1);
+            } else {
+                wq[i][0] = __ldcs(B + ((size_t)(kt0 + i) * n_tiles + nt) * 32 + lane);
+            }
+        }
         const uint4 sv = *reinterpret_cast<const uint4 *>(S + (size_t)g * n + (size_t)nt * 64 + 8 * c8);
         uint32_t zw = 0;
         if (ZP) zw = Z[(size_t)g * (n >> 3) + (size_t)nt * 8 + c8];
@@ -113,7 +122,20 @@ gemv_kernel(const T *__restrict__ A, const uint4 *__restrict__ B, T *__restrict_
                 const float2 xa = Num<T>::to2(*reinterpret_cast<const uint32_t *>(A + (size_t)m * lda + kk));
                 const float2 xb = Num<T>::to2(*reinterpret_cast<const uint32_t *>(A + (size_t)m * lda + kk + 8));
                 xs[m] += (xa.x + xa.y) + (xb.x + xb.y);
-                const uint32_t words[4] = {wq[i].x, wq[i].y, wq[i].z, wq[i].w};
+                if (B8) {
+                    const uint32_t wd[8] = {wq[i][0].x, wq[i][0].y, wq[i][0].z, wq[i][0].w, wq[i][B8 ? 1 : 0].x, wq[i][B8 ? 1 : 0].y, wq[i][B8 ? 1 : 0].z, wq[i][B8 ? 1 : 0].w};
+#pragma unroll
+                    for (int w = 0; w < 4; w++) {
+#pragma unroll
+                        for (int j = 0; j < 2; j++) {
+                            const uint32_t v = wd[2 * w + j];
+                            accg[m][w][j] = fmaf((float)(v & 255u), xa.x, fmaf((float)((v >> 8) & 255u), xb.x, fmaf((float)((v >> 16) & 255u), xa.y,
+                                                                                                                  fmaf((float)(v >> 24), xb.y, accg[m][w][j]))));
+                        }
+                    }
+                    continue;
+                }
+                const uint32_t words[4] = {wq[i][0].x, wq[i][0].y, wq[i][0].z, wq[i][0].w};
 #pragma unroll
                 for (int w = 0; w < 4; w++) {
                     const uint32_t v = words[w];
@@ -128,8 +150,8 @@ gemv_kernel(const T *__restrict__ A, const uint4 *__restrict__ B, T *__restrict_
 #pragma unroll
         for (int w = 0; w < 4; w++) {
             const float2 s = Num<T>::to2(sw[w]);
-            const float z0 = ZP ? (float)((zw >> (4 * w)) & 15u) : 8.f;
-            const float z1 = ZP ? (float)((zw >> (4 * (w + 4))) & 15u) : 8.f;
+            const float z0 = B8 ? 128.f : (ZP ? (float)((zw >> (4 * w)) & 15u) : 8.f);
+            const float z1 = B8 ? 128.f : (ZP ? (float)((zw >> (4 * (w + 4))) & 15u) : 8.f);
 #pragma unroll
             for (int m = 0; m < M; m++) {
                 total[m][w][0] = fmaf(s.x, accg[m][w][0] - z0 * xs[m], total[m][w][0]);
@@ -194,37 +216,37 @@ gemv_kernel(const T *__restrict__ A, const uint4 *__restrict__ B, T *__restrict_
     if (t == 0) tickets[nt] = 0;
 }
 
-template <typename T, int M, int U, bool ZP>
+template <typename T, int M, int U, bool ZP, bool B8>
 static void launch(const void *A, const void *B, void *C, float *part, int *tickets, const void *S, const void *Z, int n, int k, int lda, int gtiles,
                    int splits, cudaStream_t s) {
     dim3 grid(n / 64, splits);
-    fllm_launch_pdl(gemv_kernel<T, M, U, ZP>, grid, dim3(32 * kWarps), 0, s, static_cast<const T *>(A), static_cast<const uint4 *>(B), static_cast<T *>(C), part,
+    fllm_launch_pdl(gemv_kernel<T, M, U, ZP, B8>, grid, dim3(32 * kWarps), 0, s, static_cast<const T *>(A), static_cast<const uint4 *>(B), static_cast<T *>(C), part,
                     tickets, static_cast<const T *>(S), static_cast<const uint32_t *>(Z), n, k, lda, gtiles, splits);
 }
 
-template <typename T, int U, bool ZP>
+template <typename T, int U, bool ZP, bool B8>
 static void launch_m(int m, const void *A, const void *B, void *C, float *part, int *tickets, const void *S, const void *Z, int n, int k, int lda,
                      int gtiles, int splits, cudaStream_t s) {
     switch (m) {
-        case 1: launch<T, 1, U, ZP>(A, B, C, part, tickets, S, Z, n, k, lda, gtiles, splits, s); break;
-        case 2: launch<T, 2, U, ZP>(A, B, C, part, tickets, S, Z, n, k, lda, gtiles, splits, s); break;
-        case 3: launch<T, 3, U, ZP>(A, B, C, part, tickets, S, Z, n, k, lda, gtiles, splits, s); break;
-        default: launch<T, 4, U, ZP>(A, B, C, part, tickets, S, Z, n, k, lda, gtiles, splits, s); break;
+        case 1: launch<T, 1, U, ZP, B8>(A, B, C, part, tickets, S, Z, n, k, lda, gtiles, splits, s); break;
+        case 2: launch<T, 2, U, ZP, B8>(A, B, C, part, tickets, S, Z, n, k, lda, gtiles, splits, s); break;
+        case 3: launch<T, 3, U, ZP, B8>(A, B, C, part, tickets, S, Z, n, k, lda, gtiles, splits, s); break;
+        default: launch<T, 4, U, ZP, B8>(A, B, C, part, tickets, S, Z, n, k, lda, gtiles, splits, s); break;
     }
 }
 
-template <typename T, bool ZP>
+template <typename T, bool ZP, bool B8 = false>
 static void launch_u(int u, int m, const void *A, const void *B, void *C, float *part, int *tickets, const void *S, const void *Z, int n, int k,
                      int lda, int gtiles, int splits, cudaStream_t s) {
-    if (u == 2) launch_m<T, 2, ZP>(m, A, B, C, part, tickets, S, Z, n, k, lda, gtiles, splits, s);
-    else launch_m<T, 4, ZP>(m, A, B, C, part, tickets, S, Z, n, k, lda, gtiles, splits, s);
+    if (u == 2) launch_m<T, 2, ZP, B8>(m, A, B, C, part, tickets, S, Z, n, k, lda, gtiles, splits, s);
+    else launch_m<T, 4, ZP, B8>(m, A, B, C, part, tickets, S, Z, n, k, lda, gtiles, splits, s);
 }
 
 }  // namespace fllm_gemv
 
-// Is this product one the kernel handles? kind: 0 AWQ (zero points), 1 GPTQ symmetric. group: 32, 64 or 128.
+// Is this product one the kernel handles? kind: 0 AWQ (zero points), 1 GPTQ symmetric, 2 GPTQ 8-bit symmetric (uint8b128). group: 32, 64 or 128.
 extern "C" int fllm_marlin_gemv_supported(int m, int n, int k, int kind, int group) {
-    if (m < 1 || m > 4 || (kind != 0 && kind != 1)) return 0;
+    if (m < 1 || m > 4 || (kind != 0 && kind != 1 && kind != 2)) return 0;
     if (group != 32 && group != 64 && group != 128) return 0;
     if (n % 64 != 0 || k % group != 0) return 0;
     const int u = group == 32 ? 2 : 4;
@@ -260,6 +282,9 @@ extern "C" int fllm_marlin_gemv(const void *A, const void *B, void *C, void *par
     if (kind == 0) {
         if (bf16) fllm_gemv::launch_u<__nv_bfloat16, true>(group == 32 ? 2 : 4, m, A, B, C, p, t, scales, zeros, n, k, lda, gtiles, splits, stream);
         else fllm_gemv::launch_u<__half, true>(group == 32 ? 2 : 4, m, A, B, C, p, t, scales, zeros, n, k, lda, gtiles, splits, stream);
+    } else if (kind == 2) {
+        if (bf16) fllm_gemv::launch_u<__nv_bfloat16, false, true>(group == 32 ? 2 : 4, m, A, B, C, p, t, scales, zeros, n, k, lda, gtiles, splits, stream);
+        else fllm_gemv::launch_u<__half, false, true>(group == 32 ? 2 : 4, m, A, B, C, p, t, scales, zeros, n, k, lda, gtiles, splits, stream);
     } else {
         if (bf16) fllm_gemv::launch_u<__nv_bfloat16, false>(group == 32 ? 2 : 4, m, A, B, C, p, t, scales, zeros, n, k, lda, gtiles, splits, stream);
         else fllm_gemv::launch_u<__half, false>(group == 32 ? 2 : 4, m, A, B, C, p, t, scales, zeros, n, k, lda, gtiles, splits, stream);

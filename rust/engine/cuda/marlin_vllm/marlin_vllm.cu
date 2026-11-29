@@ -538,13 +538,13 @@ extern "C" int fllm_vllm_marlin_gemm_t(const void* A, const void* B, void* C, vo
   auto gemv = [&](void* out) {
     return run_gemv(A, B, out, C_tmp, scales, zeros, m, n, k, lda, workspace, kind, group_size, sms, stream, bf16);
   };
-  const int mode = (m <= 4 && bias == nullptr && (kind == 0 || kind == 1)) ? small_m_mode() : 0;
+  const int mode = (m <= 4 && bias == nullptr && (kind == 0 || kind == 1 || kind == 2)) ? small_m_mode() : 0;
   if (mode == 0 || !fllm_marlin_gemv_supported(m, n, k, kind, group_size)) return marlin();
   if (mode == 1) return gemv(C) == 0 ? 0 : marlin();
   // auto
   static std::mutex mu;
   static std::map<std::tuple<int, int, int, int, int>, int> decided;  // 1 GEMV, 0 Marlin
-  const auto key = std::make_tuple(dev, n, k, m * 4 + kind * 2 + bf16, group_size);
+  const auto key = std::make_tuple(dev, n, k, m * 8 + kind * 2 + bf16, group_size);
   int known = -1;
   {
     std::lock_guard<std::mutex> lock(mu);
