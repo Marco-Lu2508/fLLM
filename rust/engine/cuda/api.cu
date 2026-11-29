@@ -2548,11 +2548,7 @@ int fllm_cuda_ink2_clip(FllmStream *st, float *out, const float *x, const float 
 int fllm_cuda_ink2_mix(FllmStream *st, float *out, const void *const *states_host, int n_states, const float *query, int rows,
                        int n_queries, int hidden, float eps) {
     PREP(st);
-    void *ds = nullptr;
-    if (n_states > 0) {
-        if (int e = stage(st, -1, states_host, (size_t)n_states * sizeof(void *), &ds)) return e;
-    }
-    return fllm_ink2_mix_launch(st->s, out, static_cast<const float *const *>(ds), n_states, query, rows, n_queries, hidden, eps);
+    return fllm_ink2_mix_launch(st->s, out, reinterpret_cast<const float *const *>(states_host), n_states, query, rows, n_queries, hidden, eps);
 }
 int fllm_cuda_ink2_pair_norm(FllmStream *st, float *out, const float *a, const float *b, int rows, int hidden, float eps) {
     PREP(st);
