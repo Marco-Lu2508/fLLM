@@ -30,7 +30,9 @@ int fllm_qgemm8_try(cudaStream_t, const void *, const float *, float *, const fl
 int fllm_qgemm_leg_try(cudaStream_t, const void *, int, const float *, float *, const float *, int, int, int, void *, size_t) { return 0; }
 
 // 4-bit AWQ / GPTQ weights: fllm_q4z_supported / _io_bytes / _ctmp_bytes / _workspace_bytes / _launch / _repack are implemented for AMD in
-// hip/hip_q4z.cu (matrix-core GEMM and GEMV, no Marlin). Only the GPTQ-ordered repack, which the NVFP4 Marlin path uses, has no AMD version.
+// hip/hip_q4z.cu (matrix-core GEMM and GEMV, no Marlin). Only the GPTQ-ordered repack, which the NVFP4 Marlin path uses, has no AMD version;
+// 8-bit GPTQ weights (Q8Z) use the 8-bit Marlin kernel and are NVIDIA-only for now.
+bool fllm_q8z_supported(int, int, int) { return false; }
 
 // FP8 weights through the Marlin GEMM of vLLM need NVIDIA tensor cores (the public entry points are in api.cu)
 bool fllm_fp8_marlin_supported(int, int) { return false; }

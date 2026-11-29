@@ -122,7 +122,7 @@ impl GptqBits {
             window.1.resize((last - first) * inf, 0);
             for kw in 0..inf / 4 {
                 let words = &qw[(kw * outf + first) * 4..(kw * outf + last) * 4];
-                for (o, word) in words.chunks_exact(4).enumerate() {
+                for (o, word) in words.as_chunks::<4>().0.iter().enumerate() {
                     window.1[o * inf + kw * 4..o * inf + kw * 4 + 4].copy_from_slice(word);
                 }
             }

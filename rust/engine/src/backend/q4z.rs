@@ -132,7 +132,7 @@ pub fn q8z_marlin_arrays(raw: &[u8], rows: usize, cols: usize, group: usize) -> 
     let groups = cols / group;
     let block = group + 3;
     let row_bytes = groups * block;
-    if raw.len() != rows * row_bytes || cols % 4 != 0 || rows % 64 != 0 {
+    if raw.len() != rows * row_bytes || !cols.is_multiple_of(4) || !rows.is_multiple_of(64) {
         return None;
     }
     if raw.chunks_exact(block).any(|b| b[group + 2] != 128) {
