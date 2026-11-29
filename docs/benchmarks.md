@@ -1005,3 +1005,10 @@ Summary of the identical-weights comparisons on the T4 (Qwen2.5-1.5B, short prom
 The GPTQ-Int8 to Q8_0 conversion of the converter (commits fb228a4, 8c94149) is reverted: every quantization has to run natively in its own format, not be re-encoded into another one. The GPTQ-Int8 numbers above that
 use the Q8_0 form (512 / 751 / 1385 / 1629) therefore do not describe a path that is kept. What remains to be done is a native kernel for the GPTQ 8-bit layout (`qweight` int32 `[in / 4, out]`, `qzeros`, `scales`,
 `g_idx`) and FP16 / BF16 paths that are faster than vLLM's in the mixed prompt and decode steps.
+
+### GPTQ-Int8 native: Q8Z + vLLM's 8-bit Marlin GEMM (commit 370bb75, T4, Qwen2.5-1.5B-Instruct-GPTQ-Int8, same client)
+No conversion of the weights' values: the 8-bit codes, the f16 group scales and the zero points are kept (`Q8Z128` rows) and multiplied by the 8-bit Marlin kernel (uint8b128), the one vLLM runs for this checkpoint.
+Checked: greedy answers are correct ("The capital of France is Paris.", "17 x 23 = 391"), no request failed. Total tokens per second at 4 / 8 / 16 / 32 users: **587 / 1015 / 1761 / 2633**
+(before: F16-expanded 425 / 783 / 1177 / 1926). vLLM on the same checkpoint in two earlier sessions: 592-622 / 1077-1099 / 1744-1780 / 2291-2339. fLLM / vLLM = about 0.94 / 0.94 / 0.99 / 1.13:
+level at 16 users, ahead at 32, 6 % behind at 4 and 8. This first version loses the GLU fusion and the residual accumulation that the 4-bit Marlin path has; the load of the checkpoint was slow (column-wise
+reads) and is fixed in the next commit.
