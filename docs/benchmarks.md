@@ -1016,3 +1016,6 @@ reads) and is fixed in the next commit.
 Same session, same GPU and client, identical checkpoint (`Qwen/Qwen2.5-1.5B-Instruct-GPTQ-Int8`; fLLM commit 01e44ee, 8-bit Marlin without the GLU / residual fusions): fLLM native **591 / 1042 / 1721 / 2617**,
 vLLM 0.34.0 **603 / 1062 / 1725 / 2336** at 4 / 8 / 16 / 32 users, no failed requests; the greedy answers of both engines are word for word the same. fLLM / vLLM = 0.98 / 0.98 / 1.00 / 1.12.
 That is level with vLLM at 4 to 16 users and 12 % ahead at 32. The next commit (fac3607) runs 8-bit weights through the 4-bit entry points, which brings the GLU fusion, the fused residual add / norm and the shared FP16 activations to them.
+
+With the fusions (commit fac3607: 8-bit weights through the 4-bit Marlin entry points), same session: **599 / 1047 / 1774 / 2630** against vLLM 603 / 1062 / 1725 / 2336 at 4 / 8 / 16 / 32 users:
+fLLM / vLLM = 0.99 / 0.99 / 1.03 / 1.13. At 4 and 8 users the two are level; the 4-bit weights have a small-M GEMV of their own for 1 to 4 rows (`fllm_marlin_gemv.cu`) that the 8-bit kernel does not have yet.
