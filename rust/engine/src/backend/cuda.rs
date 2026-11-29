@@ -2193,8 +2193,18 @@ impl Backend for CudaBackend {
                 );
                 let buffer = self.alloc(raw_bytes.len().max(4))?;
                 self.upload_sync(&buffer, raw_bytes)?;
-                let bias_buf = self.upload_bias(bias)?;
+                let bias_buf = match bias {
+                    Some(b) if b.len() != rows => return Err(invalid(format!("{name}: bias has {} values for {rows} rows", b.len()))),
+                    Some(b) => {
+                        let buf = self.alloc(b.len() * 4)?;
+                        let raw: Vec<u8> = b.iter().flat_map(|v| v.to_le_bytes()).collect();
+                        self.upload_sync(&buf, &raw)?;
+                        Some(buf)
+                    }
+                    None => None,
+                };
                 return Ok(DeviceWeight {
+                    name: name.to_string(),
                     buffer,
                     quant_type: QuantType::Other(quant_type.to_gguf_type_id() | 0x200),
                     rows,
@@ -2457,8 +2467,18 @@ impl Backend for CudaBackend {
             if !self.rocm && cols.is_multiple_of(group) && raw_bytes.len() == expected {
                 let buffer = self.alloc(raw_bytes.len())?;
                 self.upload_sync(&buffer, raw_bytes)?;
-                let bias_buf = self.upload_bias(bias)?;
+                let bias_buf = match bias {
+                    Some(b) if b.len() != rows => return Err(invalid(format!("{name}: bias has {} values for {rows} rows", b.len()))),
+                    Some(b) => {
+                        let buf = self.alloc(b.len() * 4)?;
+                        let raw: Vec<u8> = b.iter().flat_map(|v| v.to_le_bytes()).collect();
+                        self.upload_sync(&buf, &raw)?;
+                        Some(buf)
+                    }
+                    None => None,
+                };
                 return Ok(DeviceWeight {
+                    name: name.to_string(),
                     buffer,
                     quant_type: QuantType::Other(quant_type.to_gguf_type_id() | 0x200),
                     rows,
