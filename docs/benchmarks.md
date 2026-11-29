@@ -1023,3 +1023,10 @@ fLLM / vLLM = 0.99 / 0.99 / 1.03 / 1.13. At 4 and 8 users the two are level; the
 With the 8-bit small-M GEMV (commit cedde74), a new session, identical checkpoint, same client, fLLM then vLLM one after the other: fLLM **618 / 1057 / 1822 / 2678**, vLLM 0.34.0 **597 / 1108 / 1737 / 2317** at 4 / 8 / 16 / 32 users,
 no failed requests, same greedy answers. fLLM / vLLM = 1.04 / 0.95 / 1.05 / 1.16. Across the sessions of this work vLLM measured 592-622 / 1062-1108 / 1725-1780 / 2291-2339 on this checkpoint, so the 8-user cell
 is the only one where fLLM stays behind (0.95 to 0.99): ahead at 4, 16 and 32 users, 1 to 5 % behind at 8.
+
+### FP16 (Qwen2.5-1.5B-Instruct), same session, same client, staggered load: fLLM against vLLM 0.34.0 (commit 3252001 binary)
+Total tokens per second at 4 / 16 / 32 users: fLLM **405 / 1112 / 1917**, vLLM **442 / 1444 / 2028**; fLLM / vLLM = 0.92 / 0.77 / 0.95. `nvidia-smi` utilization was 95 to 100 % for both, so the gap is in
+the GPU work, not idle time. nsys at 16 users (12 s window of the fLLM server, FP16 weights): the projections run in cuBLASLt's `turing_s1688gemm_fp16_256x64_sliced1x2` (35 % of the kernel time, 153 us for the 8960 x 1536
+gate / up projections of 27.5 MB, 180 GB/s = 72 % of the card), `128x64` 22 %, `64x64` 9 %, the sampler `sample_rows_kernel` 10 % (273 us per call), attention 4 %. With 16 users arriving one after
+the other most steps are mixed (16 decode rows plus the tokens of a new prompt, 17 to 60 rows), which is the range where fLLM leaves the FP16 tensor-core GEMV (<= 16 rows) for cuBLASLt. Open: a GEMM for 17 to 64 rows that
+reads the 16-bit weights at the bandwidth limit, and a cheaper sampler (273 us per step is 10 % of the GPU time at 16 users).
