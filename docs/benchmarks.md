@@ -1012,3 +1012,7 @@ Checked: greedy answers are correct ("The capital of France is Paris.", "17 x 23
 (before: F16-expanded 425 / 783 / 1177 / 1926). vLLM on the same checkpoint in two earlier sessions: 592-622 / 1077-1099 / 1744-1780 / 2291-2339. fLLM / vLLM = about 0.94 / 0.94 / 0.99 / 1.13:
 level at 16 users, ahead at 32, 6 % behind at 4 and 8. This first version loses the GLU fusion and the residual accumulation that the 4-bit Marlin path has; the load of the checkpoint was slow (column-wise
 reads) and is fixed in the next commit.
+
+Same session, same GPU and client, identical checkpoint (`Qwen/Qwen2.5-1.5B-Instruct-GPTQ-Int8`; fLLM commit 01e44ee, 8-bit Marlin without the GLU / residual fusions): fLLM native **591 / 1042 / 1721 / 2617**,
+vLLM 0.34.0 **603 / 1062 / 1725 / 2336** at 4 / 8 / 16 / 32 users, no failed requests; the greedy answers of both engines are word for word the same. fLLM / vLLM = 0.98 / 0.98 / 1.00 / 1.12.
+That is level with vLLM at 4 to 16 users and 12 % ahead at 32. The next commit (fac3607) runs 8-bit weights through the 4-bit entry points, which brings the GLU fusion, the fused residual add / norm and the shared FP16 activations to them.
