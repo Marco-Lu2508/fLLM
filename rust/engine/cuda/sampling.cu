@@ -127,9 +127,11 @@ __device__ uint32_t kth_largest_key(const float *w, int vocab, int k, Shared &sh
         for (int i = threadIdx.x; i < 256; i += blockDim.x) sh.hist[i] = 0;
         __syncthreads();
         const uint32_t prefix = sh.prefix;
-        for (int i = threadIdx.x; i < vocab; i += blockDim.x) {
-            const uint32_t key = f2key(w[i]);
-            const bool match = pass == 0 || (key >> (shift + 8)) == (prefix >> (shift + 8));
+        for (int base = 0; base < vocab; base += blockDim.x) {
+            const int i = base + threadIdx.x;
+            const bool in = i < vocab;
+            const uint32_t key = in ? f2key(w[i]) : 0u;
+            const bool match = in && (pass == 0 || ((uint64_t)key >> (shift + 8)) == ((uint64_t)prefix >> (shift + 8)));
 #if !defined(__HIPCC__) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
             const unsigned active = __ballot_sync(0xffffffffu, match);
             if (match) {
