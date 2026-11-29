@@ -464,10 +464,14 @@ int fllm_dense_skinny_variant(int rows, int cols, int batch) {
     const int forced = g_dense_skinny_mode.load();
     const int mode = forced >= 0 ? forced : env;
     // FLLM_CUDA_SKINNY_MAXB (default 16): the largest batch of the tensor-core GEMV; 17 to 64 tokens run it with 3 to 8 token tiles (one 16-row tile per warp)
+    static const char *maxb_env = getenv("FLLM_CUDA_SKINNY_MAXB");
+    static const bool maxb_set = maxb_env != nullptr && atoi(maxb_env) > 16;
     static const int maxb = [] { const char *v = getenv("FLLM_CUDA_SKINNY_MAXB"); const int n = v ? atoi(v) : 16; return n < 16 ? 16 : (n > 64 ? 64 : n); }();
+    static const bool cublas_on = [] { const char *v = getenv("FLLM_CUBLASLT"); return v == nullptr || *v == 0 || fllm_env_tri("FLLM_CUBLASLT") != 0; }();
     if (mode == 0 || batch < 1 || batch > maxb || (cols & 31) != 0 || rows <= 0 || fllm_exact_math() || fllm_cc() < 75) return 0;
-    // Turing: one token is faster with the bandwidth-bound GEMV below (Tesla T4, Qwen2.5-0.5B FP16: 184 against 158 tokens/s), two and more with the tensor cores
-    if (mode < 0 && fllm_cc() < 80 && batch < 2) return 0;
+    // Turing: one token uses the bandwidth-bound GEMV below, two to eight use the tensor-core GEMV, and nine and more use cuBLASLt
+    // when available (Qwen2.5-1.5B FP16 on T4: +7.3 % at 12 and +9.6 % at 16 tokens; 17..64 also stayed slower in dense_skinny).
+    if (mode < 0 && fllm_cc() < 80 && (batch < 2 || (!maxb_set && cublas_on && batch > 8))) return 0;
     if (mode < 0 && (batch < FLLM_DENSE_SKINNY_MIN_BATCH || batch > (maxb > FLLM_DENSE_SKINNY_MAX_BATCH ? maxb : FLLM_DENSE_SKINNY_MAX_BATCH))) return 0;
     // automatic choice for 9-16 tokens, measured on an A100 (bf16, 16 tokens, GB/s of weights; one tile per warp / two tiles / cuBLASLt):
     //   3584 x 3584: 1161 / 1053 / 869,  18944 x 3584: 1005 / 1145 / 1046,  3584 x 18944: 808 / 824 / 1167,  512 x 3584: 253 / 315 / 282.

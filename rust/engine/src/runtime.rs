@@ -2506,6 +2506,7 @@ impl InferenceRuntime {
         let mut prefill_rows = 0usize;
         let mut decode_rows = 0usize;
 
+        let mut logit_sids = Vec::new();
         for (sid, start, count) in &step.prefill {
             let sequence = self
                 .scheduler
@@ -2537,6 +2538,7 @@ impl InferenceRuntime {
                 if completes_prompt {
                     prefill_commits.push((*sid, *count, Some(row)));
                     logit_rows.push(row);
+                    logit_sids.push(*sid);
                 }
             }
             if !prefill_commits.iter().any(|item| item.0 == *sid) {
@@ -2568,6 +2570,7 @@ impl InferenceRuntime {
             decode_rows += 1;
             decode_row.insert(*sid, row);
             logit_rows.push(row);
+            logit_sids.push(*sid);
         }
 
         for (sid, draft) in &step.verify {
@@ -2652,16 +2655,26 @@ impl InferenceRuntime {
         let forward_started = Instant::now();
         let mut hidden_capture = Vec::new();
         let mut dspine_tapped: Option<Vec<f32>> = None;
-        // A decode-only step in which every sequence just takes the largest logit needs no logits on the host: the device returns
-        // the ids (vLLM's greedy_sample is an argmax on the GPU as well).
+        // Any completed prompt that immediately enters decode (no beam search, multi-choice fork, or zero max_tokens) can be sampled
+        // on the device alongside the decode rows in `logit_sids` order, avoiding downloading 20+ MB logits on mixed staggered steps.
+        let prefill_finals_to_decode = prefill_commits.iter().all(|(sid, _, final_row)| {
+            final_row.is_none()
+                || (!self.beam_seq.contains_key(sid)
+                    && !self.pending_choices.contains_key(sid)
+                    && self
+                        .scheduler
+                        .sequences
+                        .get(sid)
+                        .is_some_and(|s| s.remaining_max() > 0))
+        });
         let use_greedy_ids = !rows.is_empty()
             && !logit_rows.is_empty()
             && verify_candidates.is_empty()
             && self.mtp.is_none()
             && self.dspine.is_none()
-            && logit_rows.len() == decode_row.len()
-            && prefill_commits.iter().all(|(_, _, final_row)| final_row.is_none())
-            && step.decode.iter().all(|sid| {
+            && logit_rows.len() == logit_sids.len()
+            && prefill_finals_to_decode
+            && logit_sids.iter().all(|sid| {
                 !self.pending_logits.contains_key(sid)
                     && !self.beam_seq.contains_key(sid)
                     && !self.constraints.contains_key(sid)
@@ -2669,8 +2682,8 @@ impl InferenceRuntime {
                         s.sampling.argmax_only() && s.sampling.logprobs.is_none() && s.output_len >= s.sampling.min_tokens
                     })
             });
-        // Sampled decode rows can be sampled on the device as well (FLLM_DEVICE_SAMPLING=1, CUDA): the same eligibility as above, but any
-        // sampler setting except mirostat / DRY is allowed, because the penalties, bias, controls and log-probabilities run on the device.
+        // Sampled rows (decode and completed-prompt immediate decode) can be sampled on the device as well (FLLM_DEVICE_SAMPLING=1, CUDA):
+        // the same eligibility as above, but any sampler setting except mirostat / DRY is allowed.
         let device_job = if !use_greedy_ids
             && crate::rust_decoder::device_sampling_enabled()
             && !rows.is_empty()
@@ -2678,13 +2691,13 @@ impl InferenceRuntime {
             && verify_candidates.is_empty()
             && self.mtp.is_none()
             && self.dspine.is_none()
-            && logit_rows.len() == decode_row.len()
-            && prefill_commits.iter().all(|(_, _, final_row)| final_row.is_none())
-            && step.decode.iter().all(|sid| {
+            && logit_rows.len() == logit_sids.len()
+            && prefill_finals_to_decode
+            && logit_sids.iter().all(|sid| {
                 !self.pending_logits.contains_key(sid) && !self.beam_seq.contains_key(sid) && !self.constraints.contains_key(sid)
             })
         {
-            self.device_sample_job(&step.decode, false)
+            self.device_sample_job(&logit_sids, false)
         } else {
             None
         };

@@ -18,8 +18,9 @@
 
 namespace {
 
-constexpr int kBlock = 1024;
+constexpr int kBlock = 512;
 constexpr int kMaxTop = 20;
+constexpr int kCompactCap = 512;
 
 struct Philox4 {
     uint32_t x, y, z, w;
@@ -50,13 +51,16 @@ __device__ __forceinline__ uint32_t f2key(float f) {
 
 struct Shared {
     double red[32];
+    double mbuf[16][16];
     float fred[32];
     float bval[32];
     int bidx[32];
     unsigned hist[256];
+    float sval[kCompactCap];
+    int sidx[kCompactCap];
     uint32_t prefix;
     int remaining;
-    int flag;
+    int surv_cnt;
     double scalar;
 };
 
@@ -126,7 +130,18 @@ __device__ uint32_t kth_largest_key(const float *w, int vocab, int k, Shared &sh
         for (int i = threadIdx.x; i < vocab; i += blockDim.x) {
             const uint32_t key = f2key(w[i]);
             const bool match = pass == 0 || (key >> (shift + 8)) == (prefix >> (shift + 8));
+#if !defined(__HIPCC__) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+            const unsigned active = __ballot_sync(0xffffffffu, match);
+            if (match) {
+                const uint32_t bin = (key >> shift) & 255u;
+                const unsigned peers = __match_any_sync(active, bin);
+                if ((peers & ((1u << (threadIdx.x & 31)) - 1u)) == 0u) {
+                    atomicAdd(&sh.hist[bin], (unsigned)__popc(peers));
+                }
+            }
+#else
             if (match) atomicAdd(&sh.hist[(key >> shift) & 255u], 1u);
+#endif
         }
         __syncthreads();
         if (threadIdx.x == 0) {
@@ -160,23 +175,52 @@ static_assert(sizeof(FllmSampleRow) == 80, "FllmSampleRow must match the Rust st
 
 namespace {
 
-// Smallest key t such that the mass of {key >= t} is still at least `target`: bisection on the 32-bit key space. `keyfn(i)` gives the
-// key of element i (0 for an element that is gone), `mass(i)` its weight. Returns 0 (keep everything) when even the full mass is short.
+// Largest key t such that the mass of {key >= t} is still at least `target`: 8-pass 4-bit radix search over the 32-bit key space.
+// `keyfn(i)` gives the key of element i (0 for an excluded element), `massfn(i)` its weight. Returns 0 (keep everything) when short.
 template <typename KeyFn, typename MassFn>
 __device__ uint32_t mass_threshold(int vocab, double target, Shared &sh, KeyFn keyfn, MassFn massfn) {
-    uint32_t lo = 0, hi = 0xFFFFFFFFu;  // invariant: mass(lo) >= target (assumed), find the largest such key
-    while (lo < hi) {
-        const uint32_t mid = lo + ((hi - lo) >> 1) + 1;
-        double part = 0.0;
+    uint32_t prefix = 0;
+    double above = 0.0;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, warps = (int)(blockDim.x >> 5);
+    for (int pass = 0; pass < 8; pass++) {
+        const int shift = 28 - 4 * pass;
+        double lbin[16];
+#pragma unroll
+        for (int b = 0; b < 16; b++) lbin[b] = 0.0;
         for (int i = threadIdx.x; i < vocab; i += blockDim.x) {
             const uint32_t k = keyfn(i);
-            if (k >= mid) part += massfn(i);
+            if (k == 0u) continue;
+            if (pass == 0 || ((uint64_t)k >> (shift + 4)) == ((uint64_t)prefix >> (shift + 4))) {
+                lbin[(k >> shift) & 15u] += massfn(i);
+            }
         }
-        const double total = block_sum_d(part, sh);
-        if (total >= target) lo = mid;
-        else hi = mid - 1;
+#pragma unroll
+        for (int b = 0; b < 16; b++) {
+            double v = lbin[b];
+            for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+            if (lane == 0) sh.mbuf[b][warp] = v;
+        }
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            double acc = above;
+            uint32_t chosen_b = 0;
+            for (int b = 15; b >= 0; b--) {
+                double bsum = 0.0;
+                for (int w = 0; w < warps; w++) bsum += sh.mbuf[b][w];
+                if (acc + bsum >= target || b == 0) {
+                    chosen_b = (uint32_t)b;
+                    sh.scalar = acc;
+                    break;
+                }
+                acc += bsum;
+            }
+            sh.prefix = prefix | (chosen_b << shift);
+        }
+        __syncthreads();
+        prefix = sh.prefix;
+        above = sh.scalar;
     }
-    return lo;
+    return prefix;
 }
 
 __global__ void __launch_bounds__(kBlock)
@@ -195,167 +239,293 @@ sample_rows_kernel(const float *__restrict__ logits, float *work, int vocab, con
     const float *src = logits + (size_t)row * vocab;
     float *w = work + (size_t)row * vocab;
     const bool in_place = (const float *)w == src;
+    const bool greedy = p.temperature <= 1e-5f;
 
-    for (int i = threadIdx.x; i < vocab; i += blockDim.x) w[i] = sanitize(src[i]);
-    __syncthreads();
+    // Pure greedy with no logit edits and no logprobs: a single scan of src without touching work.
+    if (greedy && p.logprobs_mode == 0 && p.pen_len == 0 && p.bias_len == 0 && p.mask_row < 0) {
+        float best = -INFINITY;
+        int besti = 0x7fffffff;
+        for (int i = threadIdx.x; i < vocab; i += blockDim.x) {
+            const float v = sanitize(src[i]);
+            if (v > best) {
+                best = v;
+                besti = i;
+            }
+        }
+        float mb;
+        int bi;
+        block_argmax(best, besti, sh, mb, bi);
+        if (threadIdx.x == 0) {
+            out_ids[row] = (mb > -INFINITY) ? bi : -1;
+            out_logprob[row] = 0.f;
+        }
+        return;
+    }
 
-    // log-sum-exp of the raw distribution, for the raw log-probabilities
     float raw_max = 0.f;
     double raw_lse = 0.0;
-    if (p.logprobs_mode == 1 && !in_place) {
-        float m = -INFINITY;
-        for (int i = threadIdx.x; i < vocab; i += blockDim.x) m = fmaxf(m, w[i]);
-        raw_max = block_max_f(m, sh);
-        double s = 0.0;
-        for (int i = threadIdx.x; i < vocab; i += blockDim.x) s += (double)expf(w[i] - raw_max);
-        raw_lse = log(block_sum_d(s, sh));
-    }
-
-    // penalties: repetition first, then presence / frequency, then the bias (the order of sampling::apply_penalties)
-    for (int j = threadIdx.x; j < p.pen_len; j += blockDim.x) {
-        const int id = pen_ids[p.pen_off + j];
-        if (id < 0 || id >= vocab) continue;
-        int count = pen_counts[p.pen_off + j];
-        if (id == extra) {
-            count += 1;
-            extra_found = 1;
-        }
-        float v = w[id];
-        if (fabsf(p.repetition_penalty - 1.f) >= 1e-5f) v = v > 0.f ? v / p.repetition_penalty : v * p.repetition_penalty;
-        v -= p.presence_penalty + p.frequency_penalty * (float)count;
-        w[id] = v;
-    }
-    __syncthreads();
-    if (threadIdx.x == 0 && extra >= 0 && extra < vocab && !extra_found &&
-        (fabsf(p.repetition_penalty - 1.f) >= 1e-5f || p.presence_penalty != 0.f || p.frequency_penalty != 0.f)) {
-        // the sampled token was not in the window yet: it enters it with a count of 1
-        float v = w[extra];
-        if (fabsf(p.repetition_penalty - 1.f) >= 1e-5f) v = v > 0.f ? v / p.repetition_penalty : v * p.repetition_penalty;
-        v -= p.presence_penalty + p.frequency_penalty * 1.f;
-        w[extra] = v;
-    }
-    __syncthreads();
-    for (int j = threadIdx.x; j < p.bias_len; j += blockDim.x) {
-        const int id = bias_ids[p.bias_off + j];
-        if (id >= 0 && id < vocab) w[id] += bias_vals[p.bias_off + j];  // ids of one row are unique
-    }
-    __syncthreads();
-    if (p.mask_row >= 0) {
-        const uint32_t *bits = mask + (size_t)p.mask_row * mask_words;
-        for (int i = threadIdx.x; i < vocab; i += blockDim.x) {
-            if (!((bits[i >> 5] >> (i & 31)) & 1u)) w[i] = -INFINITY;
-        }
-    }
-    __syncthreads();
-
     float m = -INFINITY;
-    for (int i = threadIdx.x; i < vocab; i += blockDim.x) {
-        const float v = w[i];
-        m = fmaxf(m, isfinite(v) ? v : -INFINITY);
+    int m_idx = 0x7fffffff;
+
+    const bool no_edits = p.pen_len == 0 && p.bias_len == 0 && p.mask_row < 0 && !(p.logprobs_mode == 1 && !in_place);
+    if (no_edits) {
+        float best = -INFINITY;
+        int besti = 0x7fffffff;
+        for (int i = threadIdx.x; i < vocab; i += blockDim.x) {
+            const float v = sanitize(src[i]);
+            w[i] = v;
+            if (v > best) {
+                best = v;
+                besti = i;
+            }
+        }
+        block_argmax(best, besti, sh, m, m_idx);
+    } else {
+        for (int i = threadIdx.x; i < vocab; i += blockDim.x) w[i] = sanitize(src[i]);
+        __syncthreads();
+
+        // log-sum-exp of the raw distribution, for the raw log-probabilities
+        if (p.logprobs_mode == 1 && !in_place) {
+            float rm = -INFINITY;
+            for (int i = threadIdx.x; i < vocab; i += blockDim.x) rm = fmaxf(rm, w[i]);
+            raw_max = block_max_f(rm, sh);
+            double s = 0.0;
+            for (int i = threadIdx.x; i < vocab; i += blockDim.x) s += (double)expf(w[i] - raw_max);
+            raw_lse = log(block_sum_d(s, sh));
+        }
+
+        // penalties: repetition first, then presence / frequency, then the bias (the order of sampling::apply_penalties)
+        for (int j = threadIdx.x; j < p.pen_len; j += blockDim.x) {
+            const int id = pen_ids[p.pen_off + j];
+            if (id < 0 || id >= vocab) continue;
+            int count = pen_counts[p.pen_off + j];
+            if (id == extra) {
+                count += 1;
+                extra_found = 1;
+            }
+            float v = w[id];
+            if (fabsf(p.repetition_penalty - 1.f) >= 1e-5f) v = v > 0.f ? v / p.repetition_penalty : v * p.repetition_penalty;
+            v -= p.presence_penalty + p.frequency_penalty * (float)count;
+            w[id] = v;
+        }
+        __syncthreads();
+        if (threadIdx.x == 0 && extra >= 0 && extra < vocab && !extra_found &&
+            (fabsf(p.repetition_penalty - 1.f) >= 1e-5f || p.presence_penalty != 0.f || p.frequency_penalty != 0.f)) {
+            // the sampled token was not in the window yet: it enters it with a count of 1
+            float v = w[extra];
+            if (fabsf(p.repetition_penalty - 1.f) >= 1e-5f) v = v > 0.f ? v / p.repetition_penalty : v * p.repetition_penalty;
+            v -= p.presence_penalty + p.frequency_penalty * 1.f;
+            w[extra] = v;
+        }
+        __syncthreads();
+        for (int j = threadIdx.x; j < p.bias_len; j += blockDim.x) {
+            const int id = bias_ids[p.bias_off + j];
+            if (id >= 0 && id < vocab) w[id] += bias_vals[p.bias_off + j];  // ids of one row are unique
+        }
+        __syncthreads();
+        if (p.mask_row >= 0) {
+            const uint32_t *bits = mask + (size_t)p.mask_row * mask_words;
+            for (int i = threadIdx.x; i < vocab; i += blockDim.x) {
+                if (!((bits[i >> 5] >> (i & 31)) & 1u)) w[i] = -INFINITY;
+            }
+            __syncthreads();
+        }
+
+        float best = -INFINITY;
+        int besti = 0x7fffffff;
+        for (int i = threadIdx.x; i < vocab; i += blockDim.x) {
+            const float v = w[i];
+            if (isfinite(v) && v > best) {
+                best = v;
+                besti = i;
+            }
+        }
+        block_argmax(best, besti, sh, m, m_idx);
     }
-    m = block_max_f(m, sh);
+
     int chosen = -1;
     double lnz = 0.0;  // log of the normalizer of the final distribution, when it is needed
-    const bool greedy = p.temperature <= 1e-5f;
     const float inv_t = greedy ? 1.f : (float)(1.0 / (double)p.temperature);
 
     if (!(m > -INFINITY)) {
         chosen = -1;  // no token left: the host reports it
     } else if (greedy) {
-        float best = -INFINITY;
-        int besti = 0x7fffffff;
-        for (int i = threadIdx.x; i < vocab; i += blockDim.x) {
-            if (w[i] > best) {
-                best = w[i];
-                besti = i;
-            }
-        }
-        float b;
-        int bi;
-        block_argmax(best, besti, sh, b, bi);
-        chosen = bi;
+        chosen = m_idx;
     } else {
+        bool compacted = false;
         // top-k
         if (p.top_k > 0 && p.top_k < vocab) {
-            const uint32_t t = kth_largest_key(w, vocab, p.top_k, sh);
-            for (int i = threadIdx.x; i < vocab; i += blockDim.x)
-                if (f2key(w[i]) < t) w[i] = -INFINITY;
+            if (threadIdx.x == 0) sh.surv_cnt = 0;
             __syncthreads();
-        }
-        // normalizer of the survivors
-        auto e_of = [&](int i) -> float { return isfinite(w[i]) ? expf((w[i] - m) * inv_t) : 0.f; };
-        double z = 0.0;
-        {
-            double part = 0.0;
-            for (int i = threadIdx.x; i < vocab; i += blockDim.x) part += (double)e_of(i);
-            z = block_sum_d(part, sh);
-        }
-        // min-p: relative to the largest probability (e = 1 at the maximum)
-        if (p.min_p > 0.f) {
-            const float thr = p.min_p;
-            for (int i = threadIdx.x; i < vocab; i += blockDim.x)
-                if (e_of(i) < thr) w[i] = -INFINITY;
-            __syncthreads();
-            double part = 0.0;
-            for (int i = threadIdx.x; i < vocab; i += blockDim.x) part += (double)e_of(i);
-            z = block_sum_d(part, sh);
-        }
-        // typical-p: keep the tokens whose surprise is closest to the entropy until their mass reaches typical_p
-        if (p.typical_p < 1.f) {
-            double part = 0.0;
+            const uint32_t t = (p.top_k == 1) ? f2key(m) : kth_largest_key(w, vocab, p.top_k, sh);
+            const bool compact_try = p.top_k <= kCompactCap;
             for (int i = threadIdx.x; i < vocab; i += blockDim.x) {
-                const float e = e_of(i);
-                if (e > 0.f) {
-                    const float pr = e / (float)z;
-                    part += (double)(-pr * logf(fmaxf(pr, 1e-30f)));
+                const float v = w[i];
+                if (f2key(v) < t) {
+                    w[i] = -INFINITY;
+                } else if (compact_try && isfinite(v)) {
+                    const int slot = atomicAdd(&sh.surv_cnt, 1);
+                    if (slot < kCompactCap) {
+                        sh.sval[slot] = v;
+                        sh.sidx[slot] = i;
+                    }
                 }
             }
-            const float entropy = (float)block_sum_d(part, sh);
-            auto keyfn = [&](int i) -> uint32_t {
-                const float e = e_of(i);
-                if (!(e > 0.f)) return 0u;
-                const float pr = e / (float)z;
-                return f2key(-fabsf(-logf(fmaxf(pr, 1e-30f)) - entropy));
-            };
-            auto massfn = [&](int i) -> double { return (double)e_of(i); };
-            const uint32_t t = mass_threshold(vocab, (double)p.typical_p * z, sh, keyfn, massfn);
-            for (int i = threadIdx.x; i < vocab; i += blockDim.x)
-                if (e_of(i) > 0.f && keyfn(i) < t) w[i] = -INFINITY;
             __syncthreads();
-            part = 0.0;
-            for (int i = threadIdx.x; i < vocab; i += blockDim.x) part += (double)e_of(i);
-            z = block_sum_d(part, sh);
+            compacted = compact_try && sh.surv_cnt > 0 && sh.surv_cnt <= kCompactCap;
         }
-        // top-p
-        if (p.top_p > 0.f && p.top_p < 1.f) {
-            auto keyfn = [&](int i) -> uint32_t { return e_of(i) > 0.f ? f2key(w[i]) : 0u; };
-            auto massfn = [&](int i) -> double { return (double)e_of(i); };
-            const uint32_t t = mass_threshold(vocab, (double)p.top_p * z, sh, keyfn, massfn);
-            for (int i = threadIdx.x; i < vocab; i += blockDim.x)
-                if (e_of(i) > 0.f && f2key(w[i]) < t) w[i] = -INFINITY;
-            __syncthreads();
-            double part = 0.0;
-            for (int i = threadIdx.x; i < vocab; i += blockDim.x) part += (double)e_of(i);
-            z = block_sum_d(part, sh);
-        }
-        lnz = log(z);
-        // Gumbel-max draw over the survivors
-        float best = -INFINITY;
-        int besti = 0x7fffffff;
-        for (int i = threadIdx.x; i < vocab; i += blockDim.x) {
-            if (!isfinite(w[i])) continue;
-            const float u = philox_uniform(p.seed, p.draw, (uint32_t)i);
-            const float g = -logf(-logf(u));
-            const float score = (w[i] - m) * inv_t + g;
-            if (score > best) {
-                best = score;
-                besti = i;
+        if (compacted) {
+            const int n = sh.surv_cnt;
+            auto se_of = [&](int s) -> float { return isfinite(sh.sval[s]) ? expf((sh.sval[s] - m) * inv_t) : 0.f; };
+            double z = 0.0;
+            {
+                double part = 0.0;
+                for (int s = threadIdx.x; s < n; s += blockDim.x) part += (double)se_of(s);
+                z = block_sum_d(part, sh);
             }
+            if (p.min_p > 0.f) {
+                const float thr = p.min_p;
+                for (int s = threadIdx.x; s < n; s += blockDim.x)
+                    if (se_of(s) < thr) sh.sval[s] = -INFINITY;
+                __syncthreads();
+                double part = 0.0;
+                for (int s = threadIdx.x; s < n; s += blockDim.x) part += (double)se_of(s);
+                z = block_sum_d(part, sh);
+            }
+            if (p.typical_p < 1.f) {
+                double part = 0.0;
+                for (int s = threadIdx.x; s < n; s += blockDim.x) {
+                    const float e = se_of(s);
+                    if (e > 0.f) {
+                        const float pr = e / (float)z;
+                        part += (double)(-pr * logf(fmaxf(pr, 1e-30f)));
+                    }
+                }
+                const float entropy = (float)block_sum_d(part, sh);
+                auto keyfn = [&](int s) -> uint32_t {
+                    const float e = se_of(s);
+                    if (!(e > 0.f)) return 0u;
+                    const float pr = e / (float)z;
+                    return f2key(-fabsf(-logf(fmaxf(pr, 1e-30f)) - entropy));
+                };
+                auto massfn = [&](int s) -> double { return (double)se_of(s); };
+                const uint32_t t = mass_threshold(n, (double)p.typical_p * z, sh, keyfn, massfn);
+                for (int s = threadIdx.x; s < n; s += blockDim.x)
+                    if (se_of(s) > 0.f && keyfn(s) < t) sh.sval[s] = -INFINITY;
+                __syncthreads();
+                part = 0.0;
+                for (int s = threadIdx.x; s < n; s += blockDim.x) part += (double)se_of(s);
+                z = block_sum_d(part, sh);
+            }
+            if (p.top_p > 0.f && p.top_p < 1.f) {
+                auto keyfn = [&](int s) -> uint32_t { return se_of(s) > 0.f ? f2key(sh.sval[s]) : 0u; };
+                auto massfn = [&](int s) -> double { return (double)se_of(s); };
+                const uint32_t t = mass_threshold(n, (double)p.top_p * z, sh, keyfn, massfn);
+                for (int s = threadIdx.x; s < n; s += blockDim.x)
+                    if (se_of(s) > 0.f && f2key(sh.sval[s]) < t) sh.sval[s] = -INFINITY;
+                __syncthreads();
+                double part = 0.0;
+                for (int s = threadIdx.x; s < n; s += blockDim.x) part += (double)se_of(s);
+                z = block_sum_d(part, sh);
+            }
+            lnz = log(z);
+            float best = -INFINITY;
+            int besti = 0x7fffffff;
+            for (int s = threadIdx.x; s < n; s += blockDim.x) {
+                if (!isfinite(sh.sval[s])) continue;
+                const int id = sh.sidx[s];
+                const float u = philox_uniform(p.seed, p.draw, (uint32_t)id);
+                const float g = -logf(-logf(u));
+                const float score = (sh.sval[s] - m) * inv_t + g;
+                if (score > best || (score == best && id < besti)) {
+                    best = score;
+                    besti = id;
+                }
+            }
+            float b;
+            int bi;
+            block_argmax(best, besti, sh, b, bi);
+            chosen = bi;
+            if (p.logprobs_mode == 2 && p.top_n > 0) {
+                for (int s = threadIdx.x; s < n; s += blockDim.x) w[sh.sidx[s]] = sh.sval[s];
+                __syncthreads();
+            }
+        } else {
+            // normalizer of the survivors
+            auto e_of = [&](int i) -> float { return isfinite(w[i]) ? expf((w[i] - m) * inv_t) : 0.f; };
+            double z = 0.0;
+            {
+                double part = 0.0;
+                for (int i = threadIdx.x; i < vocab; i += blockDim.x) part += (double)e_of(i);
+                z = block_sum_d(part, sh);
+            }
+            // min-p: relative to the largest probability (e = 1 at the maximum)
+            if (p.min_p > 0.f) {
+                const float thr = p.min_p;
+                for (int i = threadIdx.x; i < vocab; i += blockDim.x)
+                    if (e_of(i) < thr) w[i] = -INFINITY;
+                __syncthreads();
+                double part = 0.0;
+                for (int i = threadIdx.x; i < vocab; i += blockDim.x) part += (double)e_of(i);
+                z = block_sum_d(part, sh);
+            }
+            // typical-p: keep the tokens whose surprise is closest to the entropy until their mass reaches typical_p
+            if (p.typical_p < 1.f) {
+                double part = 0.0;
+                for (int i = threadIdx.x; i < vocab; i += blockDim.x) {
+                    const float e = e_of(i);
+                    if (e > 0.f) {
+                        const float pr = e / (float)z;
+                        part += (double)(-pr * logf(fmaxf(pr, 1e-30f)));
+                    }
+                }
+                const float entropy = (float)block_sum_d(part, sh);
+                auto keyfn = [&](int i) -> uint32_t {
+                    const float e = e_of(i);
+                    if (!(e > 0.f)) return 0u;
+                    const float pr = e / (float)z;
+                    return f2key(-fabsf(-logf(fmaxf(pr, 1e-30f)) - entropy));
+                };
+                auto massfn = [&](int i) -> double { return (double)e_of(i); };
+                const uint32_t t = mass_threshold(vocab, (double)p.typical_p * z, sh, keyfn, massfn);
+                for (int i = threadIdx.x; i < vocab; i += blockDim.x)
+                    if (e_of(i) > 0.f && keyfn(i) < t) w[i] = -INFINITY;
+                __syncthreads();
+                part = 0.0;
+                for (int i = threadIdx.x; i < vocab; i += blockDim.x) part += (double)e_of(i);
+                z = block_sum_d(part, sh);
+            }
+            // top-p
+            if (p.top_p > 0.f && p.top_p < 1.f) {
+                auto keyfn = [&](int i) -> uint32_t { return e_of(i) > 0.f ? f2key(w[i]) : 0u; };
+                auto massfn = [&](int i) -> double { return (double)e_of(i); };
+                const uint32_t t = mass_threshold(vocab, (double)p.top_p * z, sh, keyfn, massfn);
+                for (int i = threadIdx.x; i < vocab; i += blockDim.x)
+                    if (e_of(i) > 0.f && f2key(w[i]) < t) w[i] = -INFINITY;
+                __syncthreads();
+                double part = 0.0;
+                for (int i = threadIdx.x; i < vocab; i += blockDim.x) part += (double)e_of(i);
+                z = block_sum_d(part, sh);
+            }
+            lnz = log(z);
+            // Gumbel-max draw over the survivors
+            float best = -INFINITY;
+            int besti = 0x7fffffff;
+            for (int i = threadIdx.x; i < vocab; i += blockDim.x) {
+                if (!isfinite(w[i])) continue;
+                const float u = philox_uniform(p.seed, p.draw, (uint32_t)i);
+                const float g = -logf(-logf(u));
+                const float score = (w[i] - m) * inv_t + g;
+                if (score > best) {
+                    best = score;
+                    besti = i;
+                }
+            }
+            float b;
+            int bi;
+            block_argmax(best, besti, sh, b, bi);
+            chosen = bi;
         }
-        float b;
-        int bi;
-        block_argmax(best, besti, sh, b, bi);
-        chosen = bi;
     }
 
     // log-probabilities
