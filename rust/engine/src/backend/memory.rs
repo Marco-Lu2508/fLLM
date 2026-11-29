@@ -77,17 +77,21 @@ pub fn device_tensor_bytes(t: &fllm_gguf_probe::TensorInfo, backend: &str) -> u6
 
 /// Bytes of the second, Marlin-ordered copy that the CUDA backend keeps of the Q4_K tensors (160 bytes per 256 weights, 5/8 byte per weight) for the
 /// tensors it applies to: 64-wide columns and rows in whole 256s. A stacked expert tensor of a mixture-of-experts model has a third (and
-/// further) dimension, one matrix per expert, and every matrix gets the copy: counting one matrix per tensor left out the copies of all but
-/// one expert (Qwen3-30B-A3B on a 96 GB card planned 62 GB of cache next to 19.5 GB of weights and then ran out of memory while uploading the experts).
+/// Extra VRAM allocated for dual Q4_K + Marlin-repacked weights on dense/shared 2D matrices (`upload_weight` keeps routed experts raw in `upload_expert_weight`).
 pub fn marlin_q4k_extra_bytes(tensors: &[fllm_gguf_probe::TensorInfo]) -> u64 {
     let mut extra = 0u64;
     for t in tensors {
-        if t.type_id == 12 && t.dimensions.len() >= 2 {
+        if t.type_id == 12
+            && t.dimensions.len() == 2
+            && !t.name.contains("_exps")
+            && !t.name.contains(".experts.")
+            && !t.name.contains("_exp.")
+            && !t.name.contains(".exp")
+        {
             let cols = t.dimensions[0];
             let rows = t.dimensions[1];
             if cols % 64 == 0 && rows % 256 == 0 {
-                let matrices: u64 = t.dimensions[2..].iter().product();
-                extra = extra.saturating_add(cols.saturating_mul(rows).saturating_mul(matrices) * 5 / 8);
+                extra = extra.saturating_add(cols.saturating_mul(rows) * 5 / 8);
             }
         }
     }
@@ -716,24 +720,29 @@ mod tests {
 
     #[test]
     fn the_marlin_copy_of_an_expert_tensor_is_counted_for_every_expert() {
-        let tensor = |type_id: u32, dimensions: &[u64]| fllm_gguf_probe::TensorInfo {
-            name: "blk.0.ffn_up_exps.weight".into(),
+        let tensor_named = |name: &str, type_id: u32, dimensions: &[u64]| fllm_gguf_probe::TensorInfo {
+            name: name.into(),
             dimensions: dimensions.to_vec(),
             type_id,
             data_offset: 0,
             payload_len: 0,
         };
-        // one matrix: 2048 x 768 weights, 5/8 byte each (768 is a whole number of 256-row blocks)
+        let tensor = |type_id: u32, dimensions: &[u64]| tensor_named("blk.0.ffn_up.weight", type_id, dimensions);
+        // one dense matrix: 2048 x 768 weights, 5/8 byte each (768 is a whole number of 256-row blocks)
         let one = marlin_q4k_extra_bytes(&[tensor(12, &[2048, 768])]);
         assert_eq!(one, 2048 * 768 * 5 / 8);
-        // 128 experts stacked in the third dimension: 128 copies
-        assert_eq!(marlin_q4k_extra_bytes(&[tensor(12, &[2048, 768, 128])]), 128 * one);
-        // a fourth dimension multiplies too
-        assert_eq!(marlin_q4k_extra_bytes(&[tensor(12, &[2048, 768, 4, 3])]), 12 * one);
+        // shared experts still use upload_linear and get dual Marlin
+        assert_eq!(marlin_q4k_extra_bytes(&[tensor_named("blk.0.ffn_up_shexp.weight", 12, &[2048, 768])]), one);
+        // routed experts stacked in 3D+ or per-expert 2D names stay raw without Marlin duplication
+        assert_eq!(marlin_q4k_extra_bytes(&[tensor_named("blk.0.ffn_up_exps.weight", 12, &[2048, 768, 128])]), 0);
+        assert_eq!(marlin_q4k_extra_bytes(&[tensor_named("blk.0.ffn_up_exp.0.weight", 12, &[2048, 768])]), 0);
         // tensors the backend leaves alone: another format, columns not a multiple of 64, rows not a multiple of 256, a vector
-        assert_eq!(marlin_q4k_extra_bytes(&[tensor(14, &[2048, 768, 128]), tensor(12, &[2050, 768, 8]), tensor(12, &[2048, 700, 8]), tensor(12, &[2048])]), 0);
-        // the sum over tensors
-        assert_eq!(marlin_q4k_extra_bytes(&[tensor(12, &[2048, 768]), tensor(12, &[2048, 768, 128])]), 129 * one);
+        assert_eq!(marlin_q4k_extra_bytes(&[tensor(14, &[2048, 768]), tensor(12, &[2050, 768]), tensor(12, &[2048, 700]), tensor(12, &[2048])]), 0);
+        // the sum over tensors counts only dense/shared 2D tensors
+        assert_eq!(
+            marlin_q4k_extra_bytes(&[tensor(12, &[2048, 768]), tensor_named("blk.0.ffn_up_exps.weight", 12, &[2048, 768, 128])]),
+            one
+        );
     }
 
     #[test]

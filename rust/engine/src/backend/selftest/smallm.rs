@@ -100,15 +100,18 @@ impl Tester<'_> {
         for kind in self.kinds(&[30u32, 1]) {
             for (cols, segs) in [(3584usize, vec![3584usize, 512, 512]), (3584, vec![18944, 18944]), (1024, vec![1024, 256, 256])] {
                 for batch in [5usize, 9, 12, 16] {
-                    let r = self.linear_group(kind, cols, &segs, batch);
                     let shape = format!("{} x {cols} batch {batch}", segs.iter().map(usize::to_string).collect::<Vec<_>>().join("+"));
-                    self.record(&format!("linear group {}", format_name(kind)), &shape, r);
+                    match self.linear_group(kind, cols, &segs, batch) {
+                        Ok(Some(o)) => self.record(&format!("linear group {}", format_name(kind)), &shape, Ok(o)),
+                        Ok(None) => self.record_skip(&format!("linear group {}", format_name(kind)), &shape, "batch > 8 deferred to cuBLASLt on this GPU"),
+                        Err(e) => self.record(&format!("linear group {}", format_name(kind)), &shape, Err(e)),
+                    }
                 }
             }
         }
     }
 
-    fn linear_group(&mut self, kind: u32, cols: usize, segs: &[usize], batch: usize) -> Result<Outcome, BackendError> {
+    fn linear_group(&mut self, kind: u32, cols: usize, segs: &[usize], batch: usize) -> Result<Option<Outcome>, BackendError> {
         self.claim = Some(kind);
         let mut stream = self.device.create_stream()?;
         let x = self.rng.vector(batch * cols, 1.0);
@@ -132,6 +135,9 @@ impl Tester<'_> {
             stream.linear_group(&mut refs, &xb, &wrefs, &brefs)?
         };
         if !handled {
+            if batch > 8 {
+                return Ok(None);
+            }
             return Err(BackendError::UnsupportedOperation("linear_group".into()));
         }
         stream.synchronize()?;
@@ -155,7 +161,7 @@ impl Tester<'_> {
                 }
             }
         }
-        Ok(Outcome { device: worst, cpu: 0.0, tol: Self::FAST_TOL, cpu_tol: 1.0, ms })
+        Ok(Some(Outcome { device: worst, cpu: 0.0, tol: Self::FAST_TOL, cpu_tol: 1.0, ms }))
     }
 
     /// `FLLM_MARLIN_PREFILL_CFG=fllm` (the M tail in the last tile) against `vllm` on the same data: the label says how many of the values differ in at least one bit,

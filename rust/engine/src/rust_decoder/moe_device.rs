@@ -11,9 +11,15 @@ use super::*;
 pub(super) type LatentArgs<'a> = (&'a crate::backend::DeviceBuffer, usize, &'a mut Option<(Option<crate::backend::DeviceBuffer>, Option<crate::backend::DeviceBuffer>)>);
 use crate::backend::{moe::moe_block_for, moe::moe_sort_bytes, BufferPool, MoeGlu, MoeGrouped, MoeRoute, MoeSort, Stream};
 
-fn moe_decode_max_rows() -> usize {
-    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *N.get_or_init(|| std::env::var("FLLM_MOE_DECODE_MAX_ROWS").ok().and_then(|v| v.trim().parse::<usize>().ok()).filter(|&n| n > 0).unwrap_or(4))
+fn moe_decode_max_rows(experts: usize, used: usize) -> usize {
+    static N: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    let env = *N.get_or_init(|| {
+        std::env::var("FLLM_MOE_DECODE_MAX_ROWS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|&n| n > 0)
+    });
+    env.unwrap_or_else(|| (experts / used.max(1)).clamp(4, 8))
 }
 
 impl RustDecoder {
@@ -61,7 +67,7 @@ impl RustDecoder {
             return self.moe_device_latent(stream, scratch, layer_idx, dm, fast, dev, latent, x, rows);
         }
         // small batches through the per-slot decode kernels when the formats allow it; larger batches through the grouped GEMM
-        let decode_cap = moe_decode_max_rows();
+        let decode_cap = moe_decode_max_rows(cfg.experts, cfg.used);
         // a backend without grouped products (Vulkan) takes the per-pair decode kernels for every batch size
         let decode = (rows <= decode_cap || stream.moe_decode_any_rows()) && fast.dp4a && !cfg.input_scaled;
         if rows == 0 || (!decode && !dev.grouped) {
@@ -492,7 +498,7 @@ impl RustDecoder {
         if stream.act_dtype().is_narrow() {
             return Err("latent-space experts need F32 activations".into());
         }
-        let decode = (rows <= moe_decode_max_rows() || stream.moe_decode_any_rows()) && fast.dp4a && !cfg.input_scaled;
+        let decode = (rows <= moe_decode_max_rows(cfg.experts, cfg.used) || stream.moe_decode_any_rows()) && fast.dp4a && !cfg.input_scaled;
         if rows == 0 || (!decode && !dev.grouped) {
             return Err("latent-space experts need the device MoE kernels for the formats of this layer".into());
         }

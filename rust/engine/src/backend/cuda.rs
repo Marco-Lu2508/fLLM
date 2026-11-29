@@ -2518,6 +2518,33 @@ impl Backend for CudaBackend {
                 });
             }
         }
+        if quant_type == QuantType::Q4_K && cols.is_multiple_of(256) && raw_bytes.len() == rows * (cols / 256) * 144 {
+            let buffer = self.alloc(raw_bytes.len())?;
+            self.upload_sync(&buffer, raw_bytes)?;
+            let bias = match bias {
+                Some(b) if b.len() != rows => return Err(invalid(format!("{name}: bias has {} values for {rows} rows", b.len()))),
+                Some(b) => {
+                    let buf = self.alloc(b.len() * 4)?;
+                    let raw: Vec<u8> = b.iter().flat_map(|v| v.to_le_bytes()).collect();
+                    self.upload_sync(&buf, &raw)?;
+                    Some(buf)
+                }
+                None => None,
+            };
+            return Ok(DeviceWeight {
+                name: name.to_string(),
+                buffer,
+                quant_type,
+                rows,
+                cols,
+                bias,
+                scale: 1.0,
+                perm: None,
+            });
+        }
+        if quant_type == QuantType::Q8_0 && cols.is_multiple_of(32) && raw_bytes.len() == rows * (cols / 32) * 34 {
+            return self.upload_q8_0_raw(name, raw_bytes, rows, cols, bias);
+        }
         self.upload_weight(name, raw_bytes, quant_type, rows, cols, bias)
     }
 
@@ -4442,7 +4469,7 @@ impl Stream for CudaStream {
                 )
             });
         }
-        let (weight_ptr, effective_kind) = if kind == 12 && batch >= 16 && !is_exact_math() {
+        let (weight_ptr, effective_kind) = if kind == 12 && batch >= marlin_q4k_min_batch(self.cc) && !is_exact_math() {
             let raw_bytes_len = rows * (cols / 256) * 144;
             let marlin_bytes_len = (cols * rows / 2) + (cols * rows / 8);
             if weight.buffer.size >= raw_bytes_len + marlin_bytes_len {
@@ -8166,6 +8193,17 @@ pub fn is_marlin_q4k_enabled() -> bool {
         return false;
     }
     MARLIN_Q4K_ENABLED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn marlin_q4k_min_batch(cc: u32) -> usize {
+    static MINB: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    let env = *MINB.get_or_init(|| {
+        std::env::var("FLLM_CUDA_MARLIN_Q4K_MINB")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map(|v| v.max(1))
+    });
+    env.unwrap_or(if cc < 80 { 49 } else { 16 })
 }
 
 /// MXFP4 blocks `[e8m0 scale][16 bytes: element j low, element j + 16 high nibble]` as IQ4_NL-style blocks

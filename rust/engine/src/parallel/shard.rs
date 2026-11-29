@@ -68,7 +68,7 @@ pub fn layout_for(kind: u32) -> Result<PackedLayout, String> {
     };
     let tail = if fllm_gguf_probe::fp8m_type(kind) {
         Tail::RowScales
-    } else if fllm_gguf_probe::q4zp_group(kind).is_some() {
+    } else if fllm_gguf_probe::q4zp_group(kind).is_some() || fllm_gguf_probe::q8zp_group(kind).is_some() {
         Tail::ColPerm
     } else {
         Tail::None

@@ -776,8 +776,8 @@ impl Stream for CpuStream {
             }
             return write_f32(out, &out_data, "quantized_linear");
         }
-        let is_q4zp = weight.quant_type.is_q4zp();
-        let perm_bytes = if is_q4zp { cols * 4 } else { 0 };
+        let has_perm = weight.quant_type.is_q4zp() || weight.quant_type.is_q8zp();
+        let perm_bytes = if has_perm { cols * 4 } else { 0 };
         if weight.buffer.size < perm_bytes || !(weight.buffer.size - perm_bytes).is_multiple_of(rows) {
             return Err(invalid("linear weight size is not rows x row bytes (+ perm)"));
         }
@@ -797,7 +797,7 @@ impl Stream for CpuStream {
                 return write_f32(out, &values, "quantized_linear");
             }
         }
-        let perm: Option<Vec<usize>> = if is_q4zp {
+        let perm: Option<Vec<usize>> = if has_perm {
             let p_bytes = &w_bytes[rows * row_bytes..];
             Some((0..cols).map(|c| u32::from_le_bytes(p_bytes[c * 4..(c + 1) * 4].try_into().unwrap()) as usize).collect())
         } else {

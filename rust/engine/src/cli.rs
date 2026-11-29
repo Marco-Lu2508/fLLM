@@ -795,6 +795,9 @@ fn fllm_types() -> Vec<(u32, String, u64, u64)> {
     for (id, name, group) in [(0x8000_0010u32, "q4z32", 32u64), (0x8000_0011, "q4z64", 64), (0x8000_0012, "q4z128", 128), (0x8000_0014, "q4zp32", 32), (0x8000_0015, "q4zp64", 64), (0x8000_0016, "q4zp128", 128)] {
         types.push((id, name.to_owned(), group, group / 2 + 3));
     }
+    for (id, name, group) in [(0x8000_0018u32, "q8z32", 32u64), (0x8000_0019, "q8z64", 64), (0x8000_001A, "q8z128", 128), (0x8000_001C, "q8zp32", 32), (0x8000_001D, "q8zp64", 64), (0x8000_001E, "q8zp128", 128)] {
+        types.push((id, name.to_owned(), group, group + 3));
+    }
     types.push((0x8000_0020, "fp8m".to_owned(), 1, 1));
     types.push((0x8000_0021, "fp8b".to_owned(), 1, 1));
     for (id, name, block, bytes) in fllm_gguf_probe::bnb::TYPES {
