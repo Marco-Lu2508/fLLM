@@ -1019,3 +1019,7 @@ That is level with vLLM at 4 to 16 users and 12 % ahead at 32. The next commit (
 
 With the fusions (commit fac3607: 8-bit weights through the 4-bit Marlin entry points), same session: **599 / 1047 / 1774 / 2630** against vLLM 603 / 1062 / 1725 / 2336 at 4 / 8 / 16 / 32 users:
 fLLM / vLLM = 0.99 / 0.99 / 1.03 / 1.13. At 4 and 8 users the two are level; the 4-bit weights have a small-M GEMV of their own for 1 to 4 rows (`fllm_marlin_gemv.cu`) that the 8-bit kernel does not have yet.
+
+With the 8-bit small-M GEMV (commit cedde74), a new session, identical checkpoint, same client, fLLM then vLLM one after the other: fLLM **618 / 1057 / 1822 / 2678**, vLLM 0.34.0 **597 / 1108 / 1737 / 2317** at 4 / 8 / 16 / 32 users,
+no failed requests, same greedy answers. fLLM / vLLM = 1.04 / 0.95 / 1.05 / 1.16. Across the sessions of this work vLLM measured 592-622 / 1062-1108 / 1725-1780 / 2291-2339 on this checkpoint, so the 8-user cell
+is the only one where fLLM stays behind (0.95 to 0.99): ahead at 4, 16 and 32 users, 1 to 5 % behind at 8.
