@@ -103,7 +103,10 @@ impl Tester<'_> {
                     let shape = format!("{} x {cols} batch {batch}", segs.iter().map(usize::to_string).collect::<Vec<_>>().join("+"));
                     match self.linear_group(kind, cols, &segs, batch) {
                         Ok(Some(o)) => self.record(&format!("linear group {}", format_name(kind)), &shape, Ok(o)),
-                        Ok(None) => self.record_skip(&format!("linear group {}", format_name(kind)), &shape, "batch > 8 deferred to cuBLASLt on this GPU"),
+                        Ok(None) => {
+                            self.claim = None;
+                            self.record_skip(&format!("linear group {}", format_name(kind)), &shape, "batch > 8 deferred to cuBLASLt on this GPU");
+                        }
                         Err(e) => self.record(&format!("linear group {}", format_name(kind)), &shape, Err(e)),
                     }
                 }

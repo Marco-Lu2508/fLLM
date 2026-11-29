@@ -787,6 +787,9 @@ impl Stream for CpuStream {
             QuantType::Q4ZP32 => 0x8000_0010,
             QuantType::Q4ZP64 => 0x8000_0011,
             QuantType::Q4ZP128 => 0x8000_0012,
+            QuantType::Other(0x8000_001C) => 0x8000_0018,
+            QuantType::Other(0x8000_001D) => 0x8000_0019,
+            QuantType::Other(0x8000_001E) => 0x8000_001A,
             _ => weight.quant_type.to_gguf_type_id(),
         };
         let w_bytes = read_bytes(&weight.buffer)?;
