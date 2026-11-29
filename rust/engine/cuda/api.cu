@@ -1874,7 +1874,7 @@ int fllm_cuda_moe_grouped(FllmStream *st, int kind, int glu, const void *const *
 #endif
     if (act_dt != 0) return fllm_set_error("moe_grouped: narrow activations require Q4ZM Marlin experts");
 #if !defined(__HIPCC__)
-    if (uk == KIND_Q4_K && !fllm_exact_math() && (cols & 255) == 0 && pairs > 0 && rows > 0 && xdiv >= 1) {
+    if (uk == KIND_Q4_K && block == 16 && !fllm_exact_math() && (cols & 255) == 0 && pairs > 0 && rows > 0 && xdiv >= 1) {
         const int inputs = (pairs + xdiv - 1) / xdiv;
         const size_t need = (((size_t)inputs * cols + 255) & ~size_t(255)) + (size_t)inputs * (cols / 32) * 8 + ((size_t)4 << 20);
         if (need > st->x16_bytes && !st->capture) {

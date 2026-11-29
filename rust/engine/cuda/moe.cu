@@ -320,11 +320,11 @@ __device__ __forceinline__ void moe_decode16_q4k_h2(const uint8_t *rp, int run, 
     }
 }
 
-__device__ __forceinline__ void moe_decode16_q8_0_h2(const uint8_t *rp, int run, __half2 *out) {
-    const uint8_t *b = rp + (size_t)(run >> 1) * 34;
-    const __half2 hd = __half2half2(__ushort_as_half(ld16_a1(b)));
+__device__ __forceinline__ void moe_decode16_q8_0_h2(const uint8_t *rp, int run, int cols, __half2 *out) {
+    const int blk = run >> 1, nb = ((cols + 255) & ~255) >> 5;
+    const __half2 hd = __half2half2(__ushort_as_half(ld16_a1(rp + (size_t)blk * 2)));
     const __half2 hm1152 = __half2half2(__ushort_as_half(0xE480u));
-    const uint8_t *qs = b + 2 + (run & 1) * 16;
+    const uint8_t *qs = rp + (size_t)nb * 2 + (size_t)blk * 32 + (run & 1) * 16;
     uint32_t words[4];
     memcpy(words, qs, 16);
 #pragma unroll
@@ -438,7 +438,7 @@ moe_tc_kernel(const uint8_t *const *__restrict__ wtab, const uint8_t *const *__r
                 } else if constexpr (KIND == KIND_Q4_K) {
                     moe_decode16_q4k_h2(wrow[i], k >> 4, wv[i]);
                 } else if constexpr (KIND == KIND_Q8_0) {
-                    moe_decode16_q8_0_h2(wrow[i], k >> 4, wv[i]);
+                    moe_decode16_q8_0_h2(wrow[i], k >> 4, cols, wv[i]);
                 } else {
                     float tmp[16];
                     decode16<KIND>(wrow[i], k >> 4, cols, tmp);
@@ -840,7 +840,7 @@ int fllm_moe_grouped_launch(cudaStream_t s, uint32_t kind, int glu, const void *
     if ((reinterpret_cast<uintptr_t>(X) & 15) != 0) return fllm_set_error("moe_grouped: unaligned activations");
 #if !defined(__HIPCC__)
     static const bool no_moe_qs = getenv("FLLM_CUDA_NO_MOE_QS") != nullptr;
-    if (kind == KIND_Q4_K && !no_moe_qs && !fllm_exact_math() && scratch && (cols & 255) == 0 && (block == 16 || block == 64)) {
+    if (kind == KIND_Q4_K && !no_moe_qs && !fllm_exact_math() && scratch && (cols & 255) == 0 && block == 16) {
         const int inputs = (pairs + xdiv - 1) / xdiv;
         const size_t xq_bytes = ((size_t)inputs * cols + 255) & ~size_t(255);
         const size_t need = xq_bytes + (size_t)inputs * (cols / 32) * sizeof(float2);
@@ -855,15 +855,9 @@ int fllm_moe_grouped_launch(cudaStream_t s, uint32_t kind, int glu, const void *
             const uint8_t *const *wt2 = reinterpret_cast<const uint8_t *const *>(wtab2);
             const float *const *bt = reinterpret_cast<const float *const *>(btab);
             const float *const *bt2 = reinterpret_cast<const float *const *>(btab2);
-            if (block == 16) {
-                const dim3 grid((rows + 63) / 64, max_blocks), blk(128);
-                if (glu) moe_qs_q4k_kernel<16, 2, 2, 4, true><<<grid, blk, 0, s>>>(wt, wt2, bt, bt2, xq, xs, pw, Y, sorted, block_expert, num_post, rows, cols, pairs, xdiv, glu_mode, alpha, limit);
-                else moe_qs_q4k_kernel<16, 2, 2, 4, false><<<grid, blk, 0, s>>>(wt, wt2, bt, bt2, xq, xs, pw, Y, sorted, block_expert, num_post, rows, cols, pairs, xdiv, glu_mode, alpha, limit);
-            } else {
-                const dim3 grid((rows + 63) / 64, max_blocks * 2), blk(128);
-                if (glu) moe_qs_q4k_kernel<64, 4, 2, 4, true><<<grid, blk, 0, s>>>(wt, wt2, bt, bt2, xq, xs, pw, Y, sorted, block_expert, num_post, rows, cols, pairs, xdiv, glu_mode, alpha, limit);
-                else moe_qs_q4k_kernel<64, 4, 2, 4, false><<<grid, blk, 0, s>>>(wt, wt2, bt, bt2, xq, xs, pw, Y, sorted, block_expert, num_post, rows, cols, pairs, xdiv, glu_mode, alpha, limit);
-            }
+            const dim3 grid((rows + 63) / 64, max_blocks), blk(128);
+            if (glu) moe_qs_q4k_kernel<16, 2, 2, 4, true><<<grid, blk, 0, s>>>(wt, wt2, bt, bt2, xq, xs, pw, Y, sorted, block_expert, num_post, rows, cols, pairs, xdiv, glu_mode, alpha, limit);
+            else moe_qs_q4k_kernel<16, 2, 2, 4, false><<<grid, blk, 0, s>>>(wt, wt2, bt, bt2, xq, xs, pw, Y, sorted, block_expert, num_post, rows, cols, pairs, xdiv, glu_mode, alpha, limit);
             return fllm_check_launch("moe_grouped_qs");
         }
     }
