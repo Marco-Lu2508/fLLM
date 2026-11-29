@@ -70,7 +70,7 @@ pub fn moe_block_for(pairs: usize, local: usize) -> usize {
 /// `gate/up` of a grouped product: the activation applied in the epilogue.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MoeGlu {
-    /// 0 SwiGLU, 1 GeGLU (tanh), 2 gpt-oss clamped SwiGLU.
+    /// 0 SwiGLU, 1 GeGLU (tanh), 2 gpt-oss clamped SwiGLU, 3 SiTU (alpha = beta, limit = linear_beta).
     pub mode: i32,
     pub alpha: f32,
     pub limit: f32,
@@ -86,6 +86,8 @@ pub struct MoeGrouped<'a> {
     pub table_up: Option<&'a DeviceBuffer>,
     pub bias: Option<&'a DeviceBuffer>,
     pub bias_up: Option<&'a DeviceBuffer>,
+    /// Optional per-expert scalar weight multipliers (one `f32` per expert), applied before bias/activation.
+    pub w_scales: Option<&'a DeviceBuffer>,
     /// Routing weight of every pair, multiplied into the activations (Llama 4 scales the expert input).
     pub input_weights: Option<&'a DeviceBuffer>,
     pub sort: &'a MoeSort,

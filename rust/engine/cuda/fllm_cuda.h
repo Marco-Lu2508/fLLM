@@ -55,7 +55,7 @@ int fllm_cuda_moe_align(FllmStream *st, const int32_t *ids, int32_t *sorted, int
                         int expert_offset, int num_local, int block);
 int fllm_cuda_moe_grouped_supported(int kind, int cols, int block);
 int fllm_cuda_moe_grouped(FllmStream *st, int kind, int glu, const void *const *wtab, const void *const *wtab2, const void *const *btab,
-                          const void *const *btab2, const float *x, const float *pw, float *y, const int32_t *sorted,
+                          const void *const *btab2, const float *w_scales, const float *x, const float *pw, float *y, const int32_t *sorted,
                           const int32_t *block_expert, const int32_t *num_post, int rows, int cols, int pairs, int xdiv, int block,
                           int max_blocks, int glu_mode, float alpha, float limit, int act_dt);
 int fllm_cuda_moe_combine2(FllmStream *st, float *out, const float *y, const float *w, const float *shared, const float *gate, int tokens,
@@ -113,6 +113,18 @@ int fllm_cuda_tree_attention(FllmStream *st, const float *q, const uint16_t *kpo
 int fllm_cuda_spec_verify(FllmStream *st, const int32_t *draft, const int32_t *target,
                           int num_draft, int32_t *out_accepted, int32_t *out_next,
                           int64_t *seq_length);
+
+int fllm_cuda_conv_resid2(FllmStream *st, const void *runs, int nruns, int channels, int taps, size_t state_off,
+                          const float *x, const float *convw, const float *dyn, int dyn_heads, float out_scale, float *out);
+int fllm_cuda_rel_attention2(FllmStream *st, const float *q, const float *rel, const float *profile, const float *sinks,
+                             const uint16_t *kpool, const uint16_t *vpool, float *out, const int64_t *tables_host,
+                             size_t tables_len, const int64_t *lengths_host, int rows, int heads, int kv_heads, int hd, int d_rel,
+                             int extent, int window, int log_floor, float log_alpha, float scale, int stride, int block_size);
+int fllm_cuda_ink2_clip(FllmStream *st, float *out, const float *x, const float *scale, int n_vecs, int dim, int scale_len, float threshold);
+int fllm_cuda_ink2_mix(FllmStream *st, float *out, const void *const *states_host, int n_states, const float *query, int rows,
+                       int n_queries, int hidden, float eps);
+int fllm_cuda_ink2_pair_norm(FllmStream *st, float *out, const float *a, const float *b, int rows, int hidden, float eps);
+int fllm_cuda_ink2_blend(FllmStream *st, float *out, const float *cur, const float *msg, const float *forget, const float *gain, size_t count);
 
 #ifdef __cplusplus
 }

@@ -501,6 +501,45 @@ pub struct V4Config {
     pub hash: Vec<bool>,
 }
 
+#[derive(Clone, Debug)]
+pub struct Inkling2Config {
+    pub phys_layers: usize,
+    pub attn_res_block: usize,
+    pub conv_taps: usize,
+    pub d_rel: usize,
+    pub rel_extent: usize,
+    pub qk_clip: f32,
+    pub rel_clip: f32,
+    pub log_floor: usize,
+    pub log_alpha: f32,
+    pub situ_beta: f32,
+    pub situ_linear_beta: f32,
+    pub routed: usize,
+    pub used: usize,
+    pub ff_exp: usize,
+    pub route_scale: f32,
+    pub vocab_padded: usize,
+    pub loop_start: usize,
+    pub loop_end: usize,
+    pub loop_passes: usize,
+    pub gate_rank: usize,
+    pub varying: bool,
+}
+
+impl Inkling2Config {
+    pub fn layer_phys(&self, slot: usize) -> usize {
+        if slot < self.phys_layers {
+            slot
+        } else {
+            self.loop_start + (slot - self.phys_layers) % (self.loop_end - self.loop_start)
+        }
+    }
+
+    pub fn is_looped(&self) -> bool {
+        self.loop_passes > 1
+    }
+}
+
 /// Attention geometry of one layer. A model whose layers differ in head count, head width, KV heads or
 /// KV sharing carries one entry per layer in `ModelConfig::layer_geoms`; the scalar fields of
 /// `ModelConfig` then describe the first layer that owns a cache.
@@ -576,6 +615,7 @@ pub struct ModelConfig {
     pub gated_norm_rank: usize,
     pub v4: Option<V4Config>,
     pub inkling: Option<InklingConfig>,
+    pub inkling2: Option<Inkling2Config>,
     pub minimax3: Option<Minimax3Config>,
     pub qwen4: Option<Qwen4Config>,
     /// SiTU gated activation (Kimi K3): `beta * tanh(gate / beta) * sigmoid(gate) * (linear_beta * tanh(up / linear_beta))`;
@@ -731,7 +771,7 @@ impl ModelConfig {
         let name = arch.clone();
         let a = name.as_str();
         let hidden = uint(meta, a, "embedding_length").ok_or("missing embedding_length")?;
-        let layers = uint(meta, a, "block_count").ok_or("missing block_count")?;
+        let phys_layers = uint(meta, a, "block_count").ok_or("missing block_count")?;
         // state-space models have no attention; a one-head dummy keeps the cache tiny
         let state_space = matches!(a, "mamba2" | "mamba" | "rwkv6" | "rwkv7");
         let heads = if state_space {
@@ -749,7 +789,7 @@ impl ModelConfig {
             });
         let value_dim = uint(meta, a, "attention.value_length").unwrap_or(head_dim);
         let ff = uniform(meta, a, "feed_forward_length").unwrap_or(hidden * 4);
-        if hidden == 0 || layers == 0 || heads == 0 || kv_heads == 0 || head_dim == 0 {
+        if hidden == 0 || phys_layers == 0 || heads == 0 || kv_heads == 0 || head_dim == 0 {
             return Err(format!("GGUF has invalid {arch} dimensions"));
         }
         if !heads.is_multiple_of(kv_heads) {
@@ -759,9 +799,18 @@ impl ModelConfig {
         }
         let (vocab, tied) = if matches!(a, "dspine" | "dflash") {
             (
-                uint(meta, a, "vocab_size").ok_or("missing vocab_size for DSpine/DFlash draft")?,
+                uint(meta, a, "vocab_size")
+                    .or_else(|| (a == "dflash").then_some(0))
+                    .ok_or("missing vocab_size for DSpine/DFlash draft")?,
                 false,
             )
+        } else if matches!(a, "inkling2" | "inkling2_loop") {
+            let padded = uint(meta, a, "vocab_size").ok_or("missing vocab_size")?;
+            let unpadded = uint(meta, a, "vocab_size_unpadded").ok_or("missing vocab_size_unpadded")?;
+            if unpadded == 0 || unpadded > padded {
+                return Err(format!("invalid inkling2 vocab_size_unpadded={unpadded} > vocab_size={padded}"));
+            }
+            (unpadded, false)
         } else {
             let embedding = mapping
                 .index()
@@ -788,6 +837,61 @@ impl ModelConfig {
                     .unwrap_or(0)
             };
             (vocab, tied)
+        };
+        let inkling2 = if matches!(a, "inkling2" | "inkling2_loop") {
+            let need = |k: &str| uint(meta, a, k).ok_or_else(|| format!("inkling2: missing {a}.{k}"));
+            let needf = |k: &str| float(meta, a, k).ok_or_else(|| format!("inkling2: missing {a}.{k}"));
+            let attn_res_block = need("attn_res.block_size")?;
+            let conv_taps = need("shortconv.l_cache")?;
+            let (loop_start, loop_end, loop_passes, gate_rank, varying) = if a == "inkling2_loop" {
+                let ls = need("loop.start")?;
+                let le = need("loop.end")?;
+                let lp = need("loop.count")?;
+                let gr = need("loop.gate_rank")?;
+                let var = key(meta, a, "loop.varying").and_then(Value::as_bool).unwrap_or(false);
+                if lp < if var { 1 } else { 2 }
+                    || gr == 0
+                    || ls == 0
+                    || ls >= le
+                    || le > phys_layers
+                    || !ls.is_multiple_of(attn_res_block)
+                    || !le.is_multiple_of(attn_res_block)
+                {
+                    return Err(format!("inkling2_loop: invalid loop [{ls}, {le}) block {attn_res_block} passes {lp} rank {gr}"));
+                }
+                (ls, le, lp, gr, var)
+            } else {
+                (0, 0, 1, 0, false)
+            };
+            Some(Inkling2Config {
+                phys_layers,
+                attn_res_block,
+                conv_taps,
+                d_rel: need("attention.relative_length")?,
+                rel_extent: need("attention.relative_extent")?,
+                qk_clip: needf("attention.qk_clip")?,
+                rel_clip: needf("attention.relative_clip")?,
+                log_floor: need("attention.log_scale_floor")?,
+                log_alpha: float(meta, a, "attention.log_scale_alpha").unwrap_or(0.0),
+                situ_beta: needf("activation.situ_beta")?,
+                situ_linear_beta: needf("activation.situ_linear_beta")?,
+                routed: need("expert_count")?,
+                used: need("expert_used_count")?,
+                ff_exp: uint(meta, a, "expert_feed_forward_length").unwrap_or(ff),
+                route_scale: float(meta, a, "expert_weights_scale").unwrap_or(1.0),
+                vocab_padded: uint(meta, a, "vocab_size").unwrap_or(vocab),
+                loop_start,
+                loop_end,
+                loop_passes,
+                gate_rank,
+                varying,
+            })
+        } else {
+            None
+        };
+        let layers = match &inkling2 {
+            Some(i2) if i2.is_looped() => i2.phys_layers + (i2.loop_passes - 1) * (i2.loop_end - i2.loop_start),
+            _ => phys_layers,
         };
         let eps = float(meta, a, "attention.layer_norm_rms_epsilon")
             .or_else(|| float(meta, a, "attention.layer_norm_epsilon"))
@@ -896,11 +1000,17 @@ impl ModelConfig {
             && has(mapping, "blk.0.post_ffw_norm.weight");
         let sliding_window = uint(meta, a, "attention.sliding_window").filter(|&w| w > 0);
         let window_flags = match key(meta, a, "attention.sliding_window_pattern") {
-            Some(Value::Array(values)) if values.len() == layers => values
-                .iter()
-                // llama.cpp writes the pattern as booleans or as 0/1 integers
-                .map(|v| v.as_bool().or_else(|| v.as_u64().map(|n| n != 0)))
-                .collect::<Option<Vec<bool>>>(),
+            Some(Value::Array(values)) if values.len() == phys_layers => {
+                let base = values
+                    .iter()
+                    // llama.cpp writes the pattern as booleans or as 0/1 integers
+                    .map(|v| v.as_bool().or_else(|| v.as_u64().map(|n| n != 0)))
+                    .collect::<Option<Vec<bool>>>();
+                match (&inkling2, base) {
+                    (Some(i2), Some(b)) if layers != phys_layers => Some((0..layers).map(|s| b[i2.layer_phys(s)]).collect()),
+                    (_, b) => b,
+                }
+            }
             _ => None,
         };
         let gemma = a.starts_with("gemma") || a == "vaultgemma";
@@ -1224,9 +1334,12 @@ impl ModelConfig {
             },
             v4,
             inkling,
+            inkling2,
             minimax3,
             qwen4,
-            situ: float(meta, a, "situ_beta").map(|b| (b, float(meta, a, "situ_linear_beta").unwrap_or(0.0))),
+            situ: float(meta, a, "situ_beta")
+                .or_else(|| float(meta, a, "activation.situ_beta"))
+                .map(|b| (b, float(meta, a, "situ_linear_beta").or_else(|| float(meta, a, "activation.situ_linear_beta")).unwrap_or(0.0))),
             attn_res: uint(meta, a, "attention_residual_block_size").filter(|&n| n > 0),
             longcat_ngram: match (uint(meta, a, "ngram.neighbor"), uint(meta, a, "ngram.split"), uint(meta, a, "ngram.vocab_ratio")) {
                 (Some(neighbor), Some(split), Some(ratio)) if neighbor >= 2 && split > 0 => {
@@ -1642,14 +1755,14 @@ fn parse_moe(mapping: &MappedGguf, arch: &str, ff: usize, layers: usize) -> Resu
         Some(3) => Gating::SparseMixer {
             jitter_eps: float(meta, arch, "expert_router_jitter_noise").unwrap_or(0.01),
         },
-        // llama.cpp defaults K2 Horizon to sigmoid scores
-        None if is_k2(arch) => Gating::Sigmoid,
+        // llama.cpp defaults K2 Horizon and Inkling2 to sigmoid scores with normalization
+        None if is_k2(arch) || matches!(arch, "inkling2" | "inkling2_loop") => Gating::Sigmoid,
         _ => Gating::Softmax,
     };
     // Mixtral-style (llama arch) models always renormalise; others say so in the metadata.
     let normalize = key(meta, arch, "expert_weights_norm")
         .and_then(Value::as_bool)
-        .unwrap_or(matches!(arch, "llama" | "mistral" | "granitemoe" | "gpt-oss")); // gpt-oss: softmax over the selected logits
+        .unwrap_or(matches!(arch, "llama" | "mistral" | "granitemoe" | "gpt-oss" | "inkling2" | "inkling2_loop")); // gpt-oss: softmax over the selected logits
     let weight_norm_p = if arch == "dbrx" {
         float(meta, arch, "expert_weights_norm_p")
     } else {
@@ -1845,6 +1958,7 @@ pub(crate) mod tests_support {
             gated_norm_rank: 0,
             v4: None,
             inkling: None,
+            inkling2: None,
             minimax3: None,
             qwen4: None,
             situ: None,

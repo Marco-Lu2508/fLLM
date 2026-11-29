@@ -26,6 +26,8 @@ mod rwkv;
 mod deepseek4;
 mod hc;
 mod inkling;
+mod inkling2;
+mod inkling2_device;
 mod inkling_device;
 mod minimax3;
 mod qwen4;
@@ -937,6 +939,12 @@ pub struct DeviceMoeFast {
     pub gate_bias: Option<crate::backend::DeviceBuffer>,
     pub up_bias: Option<crate::backend::DeviceBuffer>,
     pub down_bias: Option<crate::backend::DeviceBuffer>,
+    /// Per-expert weight scale vectors (`{stem}.scale`), when non-unit.
+    pub gate_scales: Option<crate::backend::DeviceBuffer>,
+    pub up_scales: Option<crate::backend::DeviceBuffer>,
+    pub down_scales: Option<crate::backend::DeviceBuffer>,
+    /// True when fused gate+up can share a single per-expert scale vector.
+    pub same_gate_up_scales: bool,
     pub kinds: [crate::backend::QuantType; 3],
     pub ff: usize,
     /// Every expert weight is a format of the int8 dot-product decode kernels (`moe_linear`).
@@ -1385,6 +1393,8 @@ pub struct DeviceModelWeights {
     v4_ones: Option<crate::backend::DeviceBuffer>,
     /// Gates, n-gram embeddings and token indexers of Qwen3.8-Flash-Next; its streams likewise live in a buffer of their own.
     q4: Option<qwen4::DeviceQwen4>,
+    /// Inkling 2 / Inkling2-Loop device weights.
+    ink2: Option<inkling2_device::DeviceInk2>,
 }
 
 /// Rotary cos/sin tables shared between the decoder and device `RopeParams`.
@@ -1747,6 +1757,8 @@ pub struct RustDecoder {
     ngram_store: std::sync::Mutex<NgramStore>,
     /// Inkling weights.
     inkling: Option<Box<inkling::InklingModel>>,
+    /// Inkling 2 / Inkling2-Loop weights.
+    inkling2: Option<Box<inkling2::Ink2Model>>,
     /// Hyper-connection weights of Hy4 and GLM-5-Next.
     hc: Option<Box<hc::HcModel>>,
     /// Token ids of the rows of the current pass (hash-routed experts).
@@ -1768,6 +1780,8 @@ pub struct RustDecoder {
     m3_run: bool,
     /// Inkling runs on the accelerator (convolutions, relative-position attention, experts); set when the model is attached.
     ink_device: bool,
+    /// Inkling 2 / Inkling2-Loop runs completely on the accelerator; set when the model is attached.
+    ink2_device: bool,
     /// Latent-space experts run through the device MoE operations (`moe_device_latent`); false: those layers use the host (`FLLM_LATENT=device` not set, or a backend
     /// without `Backend::moe_device_available`).
     latent_device: bool,
@@ -2258,7 +2272,7 @@ impl RustDecoder {
             Some(m) => m.nope + m.rope,
             None => cfg.head_dim,
         };
-        if cfg.v4.is_none() && cfg.inkling.is_none() && cfg.minimax3.is_none() && (0..cfg.layers).any(|l| {
+        if cfg.v4.is_none() && cfg.inkling.is_none() && cfg.inkling2.is_none() && cfg.minimax3.is_none() && (0..cfg.layers).any(|l| {
             let (d, r) = if cfg.mla.is_some() { (dk, cfg.rope.dims) } else { (cfg.layer_head_dim(l), cfg.layer_rope_dims(l)) };
             !d.is_multiple_of(2) || !r.is_multiple_of(2) || r > d
         }) {
@@ -2294,8 +2308,8 @@ impl RustDecoder {
         let mut layers = Vec::with_capacity(layer_range.len());
         let mut saw_indexer = false;
         for i in layer_range {
-            if par.as_ref().is_some_and(|ctx| !ctx.layer_range(cfg.layers).contains(&i)) {
-                // another pipeline stage runs this layer
+            if cfg.inkling2.is_some() || par.as_ref().is_some_and(|ctx| !ctx.layer_range(cfg.layers).contains(&i)) {
+                // another pipeline stage runs this layer, or Inkling 2 loads its physical and loop layers directly
                 layers.push(par_shard::placeholder_layer());
                 continue;
             }
@@ -3045,11 +3059,20 @@ impl RustDecoder {
         if let Some(ctx) = &par {
             par_shard::shard_embedding(ctx, &mut embedding)?;
         }
+        let load_head = || -> Result<Linear, String> {
+            if cfg.inkling2.as_ref().is_some_and(|i2| i2.vocab_padded > cfg.vocab) {
+                let mut l = Linear::load_rows(mapping, &format!("{head_name}.weight"), None, 0, cfg.vocab, hidden)?;
+                l.enable_fast_cpu();
+                Ok(l)
+            } else {
+                linear(&head_name, cfg.vocab, hidden)
+            }
+        };
         let head = match &par {
             // the output head lives on the last pipeline stage, cut by vocabulary rows over the tensor-parallel group
             Some(ctx) if !ctx.is_last_stage() => par_shard::dummy_linear(),
-            Some(ctx) => par_shard::shard_head(ctx, linear(&head_name, cfg.vocab, hidden)?, cfg.vocab)?,
-            None => linear(&head_name, cfg.vocab, hidden)?,
+            Some(ctx) => par_shard::shard_head(ctx, load_head()?, cfg.vocab)?,
+            None => load_head()?,
         };
         let cfg = match &par {
             Some(ctx) => par_shard::localize_cfg(ctx, &cfg)?,
@@ -3075,6 +3098,7 @@ impl RustDecoder {
         let v4 = if cfg.v4.is_some() { Some(Box::new(deepseek4::V4Model::load(model, &cfg)?)) } else { None };
         let hc = if cfg.hc.is_some() { Some(Box::new(hc::HcModel::load(mapping, &cfg)?)) } else { None };
         let inkling = if cfg.inkling.is_some() { Some(Box::new(inkling::InklingModel::load(model, &cfg)?)) } else { None };
+        let inkling2 = if cfg.inkling2.is_some() { Some(Box::new(inkling2::Ink2Model::load(model, &cfg)?)) } else { None };
         let minimax3 = if cfg.minimax3.is_some() { Some(Box::new(minimax3::Minimax3Model::load(model, &cfg)?)) } else { None };
         let qwen4 = if cfg.qwen4.is_some() { Some(Box::new(qwen4::Qwen4Model::load(model, &cfg)?)) } else { None };
         let output_res = if cfg.attn_res.is_some() && has_tensor(mapping, "output_res_norm.weight") {
@@ -3191,6 +3215,7 @@ impl RustDecoder {
             row_visible_lengths: std::sync::Mutex::new(None),
             v4,
             inkling,
+            inkling2,
             output_res,
             minimax3,
             qwen4,
@@ -3203,6 +3228,7 @@ impl RustDecoder {
             m3_device: false,
             m3_run: false,
             ink_device: false,
+            ink2_device: false,
             latent_device: false,
             xielu_device: false,
             diff_device: false,
@@ -3742,6 +3768,13 @@ impl RustDecoder {
             // the host pass of this model is a pass of its own over all layers: one layer that needs it sends them all there
             return Some("Inkling convolutions and relative position bias (no kernels for this backend or shape, or FLLM_INKLING=host)");
         }
+        if cfg.inkling2.is_some() {
+            return if self.ink2_device {
+                None
+            } else {
+                Some("Inkling 2 convolutions, relative position bias and grouped experts (no kernels for this backend or shape, or FLLM_INKLING=host)")
+            };
+        }
         if cfg.minimax3.is_some() && !self.m3_run {
             // the host pass of this model is a pass of its own over all layers: one layer that needs it sends them all there
             return Some("MiniMax-M3 block-sparse attention (no kernels for this backend or shape, FLLM_M3=host, or an indexer narrower than the rotary part)");
@@ -4066,8 +4099,10 @@ impl RustDecoder {
         self.m3_run = m3_run;
         self.m3_device = m3_device;
         self.ink_device = self.cfg.inkling.is_some() && self.ink_device_possible(&*backend);
+        self.ink2_device = self.cfg.inkling2.is_some() && self.ink2_device_possible(&*backend);
         self.xielu_device = backend.create_stream().is_ok_and(|s| s.supports_xielu()) && !std::env::var_os("FLLM_XIELU_HOST").is_some();
-        self.attn_res_device = self.cfg.attn_res.is_some_and(|block| {
+        self.attn_res_device = self.cfg.inkling2.is_none()
+            && self.cfg.attn_res.is_some_and(|block| {
             self.layers.len() / block.max(1) < 62
                 && self.cfg.hidden > 0
                 && backend.create_stream().is_ok_and(|s| s.supports_arch_ops() && s.supports_copy_columns())
@@ -4887,7 +4922,15 @@ impl RustDecoder {
                             } else {
                                 gs.drain(..).map(Some).collect()
                             };
-                            for ((gate, up), down) in g_iter.into_iter().zip(us).zip(ds) {
+                            for (idx, ((gate, up), down)) in g_iter.into_iter().zip(us).zip(ds).enumerate() {
+                                let mut gate = gate;
+                                if let (Some(dw), Some(sw)) = (gate.as_mut(), moe.experts[idx].gate.as_ref()) {
+                                    dw.scale = sw.scale;
+                                }
+                                let mut up = up;
+                                up.scale = moe.experts[idx].up.scale;
+                                let mut down = down;
+                                down.scale = moe.experts[idx].down.scale;
                                 list.push(Some(DeviceExpert { gate, up, down }));
                             }
                             packed_experts = Some(list);
@@ -4930,10 +4973,13 @@ impl RustDecoder {
                                     && list[0].down.cols == ff
                                     && hid.is_multiple_of(16)
                                     && ff.is_multiple_of(16)
-                                    && kinds.iter().all(|q| {
+                                    && kinds.iter().enumerate().all(|(idx, q)| {
                                         let id = q.to_gguf_type_id();
+                                        let k = if idx < 2 { hid } else { ff };
                                         if matches!(id, 10..=14 | 16..=19 | 21 | 22 | 29) {
-                                            hid.is_multiple_of(256) && ff.is_multiple_of(256)
+                                            k.is_multiple_of(256)
+                                        } else if id == 40 {
+                                            k.is_multiple_of(64)
                                         } else {
                                             true
                                         }
@@ -4944,7 +4990,12 @@ impl RustDecoder {
                                             && ok(|e| e.up.bias.is_some())
                                             && ok(|e| e.down.bias.is_some())
                                     };
-                                let dp4a = kinds.iter().all(|&q| ok_kind(q))
+                                let gate_sc: Vec<f32> = moe.experts.iter().map(|e| e.gate.as_ref().map_or(1.0, |g| g.scale)).collect();
+                                let up_sc: Vec<f32> = moe.experts.iter().map(|e| e.up.scale).collect();
+                                let down_sc: Vec<f32> = moe.experts.iter().map(|e| e.down.scale).collect();
+                                let unscaled = gate_sc.iter().chain(&up_sc).chain(&down_sc).all(|&s| s == 1.0);
+                                let dp4a = unscaled
+                                    && kinds.iter().all(|&q| ok_kind(q))
                                     && (plain || backend.moe_linear_supported(kinds[0], hid))
                                     && backend.moe_linear_supported(kinds[1], hid)
                                     && backend.moe_linear_supported(kinds[2], ff);
@@ -4976,6 +5027,14 @@ impl RustDecoder {
                                         }
                                     };
                                     let biases = (bias_table(&gates), bias_table(&ups), bias_table(&downs));
+                                    let upload_scales = |sc: &[f32]| -> Result<Option<crate::backend::DeviceBuffer>, String> {
+                                        if sc.iter().any(|&s| s != 1.0) {
+                                            upload_vec(&sc.to_vec()).map(Some)
+                                        } else {
+                                            Ok(None)
+                                        }
+                                    };
+                                    let same_gate_up_scales = plain || gate_sc == up_sc;
                                     match (tables, biases) {
                                         ((Ok(gate), Ok(up), Ok(down)), (Ok(gate_bias), Ok(up_bias), Ok(down_bias))) => Some(DeviceMoeFast {
                                             router: upload_linear(&format!("blk.{i}.router"), &moe.router)?,
@@ -4985,6 +5044,10 @@ impl RustDecoder {
                                             gate_bias,
                                             up_bias,
                                             down_bias,
+                                            gate_scales: if plain { None } else { upload_scales(&gate_sc)? },
+                                            up_scales: upload_scales(&up_sc)?,
+                                            down_scales: upload_scales(&down_sc)?,
+                                            same_gate_up_scales,
                                             kinds,
                                             ff,
                                             dp4a,
@@ -5356,6 +5419,13 @@ impl RustDecoder {
             }
             _ => None,
         };
+        let ink2_weights = if self.ink2_device {
+            let dev = self.upload_ink2(&*backend)?;
+            eprintln!("[fllm-rs] Inkling 2 runs on the device: convolutions, relative-position attention, residual blocks and MoE");
+            Some(dev)
+        } else {
+            None
+        };
         let dev_weights = DeviceModelWeights {
             layers: dev_layers,
             final_norm,
@@ -5382,6 +5452,7 @@ impl RustDecoder {
             hc: hc_weights,
             v4_ones,
             q4: q4_weights,
+            ink2: ink2_weights,
         };
 
         // where every layer of this stage runs, for the log, /api/studio/status and the strict device mode (placement.rs)
@@ -5811,7 +5882,11 @@ impl RustDecoder {
             let streams = hc_streams.as_mut().ok_or("DeepSeek-V4 needs the residual streams on the device")?;
             self.v4_device_layers(&mut **stream, &mut scratch, dev_weights, streams, &mut x_buf, ids, &positions, tables, lengths)?;
         }
-        for (i, layer) in self.layers.iter().enumerate().filter(|_| !self.v4_device) {
+        if self.ink2_device {
+            let di = dev_weights.ink2.as_ref().ok_or("Inkling2 device weights missing")?;
+            self.ink2_device_layers(&mut **stream, &mut scratch, di, &dev_weights.final_norm, &mut x_buf, &positions, &slots, tables, lengths, dev_kv, recording)?;
+        }
+        for (i, layer) in self.layers.iter().enumerate().filter(|_| !self.v4_device && !self.ink2_device) {
             if !stage.contains(&i) {
                 continue;
             }
@@ -7262,7 +7337,7 @@ impl RustDecoder {
         let mut final_normed = scratch.acquire(rows * hidden * 4).map_err(err)?;
         if let Some(carried) = carried_norm.take() {
             scratch.recycle(std::mem::replace(&mut final_normed, carried));
-        } else if q4_dev.is_some() {
+        } else if q4_dev.is_some() || self.ink2_device {
             // Qwen3.8-Flash-Next has no output norm: the gate that collapsed the streams normalised them
             stream.copy_buffer(&mut final_normed, &x_buf).map_err(err)?;
         } else {
@@ -7872,6 +7947,8 @@ impl RustDecoder {
         if self.cfg.inkling.is_some() {
             // likewise (its convolution histories are fed step by step like a host run would)
             host_x = self.inkling_layers(&host_x, positions, tables, lengths, first..i + 1)?;
+        } else if self.cfg.inkling2.is_some() {
+            host_x = self.inkling2_layers(&host_x, positions, tables, lengths)?;
         } else if self.cfg.minimax3.is_some() {
             // the host pass of this model has its own layer loop (and keeps its own per-sequence state, which the check feeds step by step like a host run would)
             host_x = self.minimax3_layers(&host_x, positions, tables, lengths, first..i + 1)?;
@@ -9829,6 +9906,7 @@ impl RustDecoder {
                 table_up: None,
                 bias: None,
                 bias_up: None,
+                w_scales: None,
                 input_weights: None,
                 sort: &sort,
                 quant_type: kind,
@@ -9956,6 +10034,7 @@ impl RustDecoder {
                                 table_up: None,
                                 bias: None,
                                 bias_up: None,
+                                w_scales: None,
                                 input_weights: None,
                                 sort: &sort,
                                 quant_type: kind,
@@ -10946,6 +11025,38 @@ impl RustDecoder {
 
     /// Runs the target LM head directly on a device hidden buffer (`rows x hidden`), returning `Ok(argmax_ids)` when `greedy`
     /// and the stream implements `argmax_rows`, or `Err(logits)` otherwise.
+    pub(crate) fn head_logits_device(
+        &self,
+        stream: &mut dyn crate::backend::Stream,
+        scratch: &mut crate::backend::BufferPool,
+        hidden_buf: &crate::backend::DeviceBuffer,
+        rows: usize,
+    ) -> Result<Result<crate::backend::DeviceBuffer, Vec<f32>>, String> {
+        let h = self.cfg.hidden;
+        if rows == 0 {
+            return Ok(Err(Vec::new()));
+        }
+        let err = |e: crate::backend::BackendError| e.to_string();
+        if let Some(weights) = self.backend_weights.as_ref().filter(|_| self.par.is_none()) {
+            let mut out_buf = scratch.acquire(rows * weights.head.rows * 4).map_err(err)?;
+            stream
+                .quantized_linear_wide(&mut out_buf, hidden_buf, &weights.head, weights.head.bias.as_ref())
+                .map_err(err)?;
+            return Ok(Ok(out_buf));
+        }
+        let mut host_hidden = vec![0.0f32; rows * h];
+        if stream.act_dtype().is_narrow() {
+            let mut wide = scratch.acquire(rows * h * 4).map_err(err)?;
+            stream.widen_activations(&mut wide, hidden_buf).map_err(err)?;
+            stream.download(cast_f32_to_u8_mut(&mut host_hidden), &wide).map_err(err)?;
+            scratch.recycle(wide);
+        } else {
+            stream.download(cast_f32_to_u8_mut(&mut host_hidden), hidden_buf).map_err(err)?;
+        }
+        let logits = self.head.forward(&host_hidden)?;
+        Ok(Err(logits))
+    }
+
     pub(crate) fn head_logits_or_argmax_device(
         &self,
         stream: &mut dyn crate::backend::Stream,
@@ -11188,6 +11299,8 @@ impl RustDecoder {
                 x = self.v4_layers(&x, ids, &positions, tables, lengths)?;
             } else if cfg.inkling.is_some() {
                 x = self.inkling_layers(&x, &positions, tables, lengths, 0..cfg.layers)?;
+            } else if cfg.inkling2.is_some() {
+                x = self.inkling2_layers(&x, &positions, tables, lengths)?;
             } else if cfg.minimax3.is_some() {
                 x = self.minimax3_layers(&x, &positions, tables, lengths, 0..cfg.layers)?;
             } else if cfg.qwen4.is_some() {
@@ -11204,8 +11317,8 @@ impl RustDecoder {
             if self.altup.is_some() {
                 x = self.altup_merge(&streams)?;
             }
-            // Qwen3.8-Flash-Next has no output norm: the gate that collapses the streams already normalised them
-            if cfg.qwen4.is_none() {
+            // Qwen3.8-Flash-Next and Inkling 2 already apply their output norm (with final mix for Inkling 2)
+            if cfg.qwen4.is_none() && cfg.inkling2.is_none() {
                 self.norm(&mut x, &self.final_norm);
             }
             if let Some(capture) = &mut capture {

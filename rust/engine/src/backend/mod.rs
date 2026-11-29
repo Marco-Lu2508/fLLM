@@ -2603,6 +2603,98 @@ pub trait Stream: Send {
         Err(BackendError::UnsupportedOperation("rel_attention".into()))
     }
 
+    /// Inkling 2 primitives: dynamic convolution with output scale, relative-position attention with per-head sink logits,
+    /// L2 norm clipping, softmax depth mixing over normalised block sums, pairwise RMS norm and loop control blending.
+    fn supports_inkling2(&self) -> bool {
+        false
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn conv_resid2(
+        &mut self,
+        _channels: usize,
+        _taps: usize,
+        _weights: &DeviceBuffer,
+        _dyn_weights: Option<&DeviceBuffer>,
+        _dyn_heads: usize,
+        _out_scale: f32,
+        _runs: &[DeltaRun<'_>],
+        _state_offset: usize,
+        _x: &DeviceBuffer,
+        _out: &mut DeviceBuffer,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::UnsupportedOperation("conv_resid2".into()))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn rel_attention2(
+        &mut self,
+        _out: &mut DeviceBuffer,
+        _q: &DeviceBuffer,
+        _rel: &DeviceBuffer,
+        _profile: &DeviceBuffer,
+        _sinks: Option<&DeviceBuffer>,
+        _kv: &DeviceKvCache,
+        _block_tables: &[i64],
+        _lengths: &[i64],
+        _layer_idx: usize,
+        _params: &RelAttnParams,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::UnsupportedOperation("rel_attention2".into()))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ink2_clip(
+        &mut self,
+        _out: &mut DeviceBuffer,
+        _x: &DeviceBuffer,
+        _scale: Option<&DeviceBuffer>,
+        _n_vecs: usize,
+        _dim: usize,
+        _scale_len: usize,
+        _threshold: f32,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::UnsupportedOperation("ink2_clip".into()))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ink2_mix(
+        &mut self,
+        _out: &mut DeviceBuffer,
+        _states: &[&DeviceBuffer],
+        _query: &DeviceBuffer,
+        _rows: usize,
+        _n_queries: usize,
+        _hidden: usize,
+        _eps: f32,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::UnsupportedOperation("ink2_mix".into()))
+    }
+
+    fn ink2_pair_norm(
+        &mut self,
+        _out: &mut DeviceBuffer,
+        _a: &DeviceBuffer,
+        _b: &DeviceBuffer,
+        _rows: usize,
+        _hidden: usize,
+        _eps: f32,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::UnsupportedOperation("ink2_pair_norm".into()))
+    }
+
+    fn ink2_blend(
+        &mut self,
+        _out: &mut DeviceBuffer,
+        _cur: &DeviceBuffer,
+        _msg: &DeviceBuffer,
+        _forget: &DeviceBuffer,
+        _gain: &DeviceBuffer,
+        _count: usize,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::UnsupportedOperation("ink2_blend".into()))
+    }
+
     /// The scoring and the top-k selection of [`Stream::dsa_select`] over keys that are already in `store` (`params.block_size` keys of `dim` floats per
     /// block of the table; the keys of the indexer of DeepSeek-V4 are written by [`Stream::v4_compress`]). `block_tables` and `lengths` are as there.
     #[allow(clippy::too_many_arguments)]

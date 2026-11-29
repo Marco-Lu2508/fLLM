@@ -44,6 +44,7 @@ extern "C" {
         wtab2: *const *const c_void,
         btab: *const *const c_void,
         btab2: *const *const c_void,
+        w_scales: *const f32,
         x: *const f32,
         pw: *const f32,
         y: *mut f32,
@@ -175,7 +176,7 @@ pub(super) fn align(raw: *mut RawStream, ids: &DeviceBuffer, sort: &mut MoeSort,
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn grouped(raw: *mut RawStream, cc: u32, act_dt: c_int, call: MoeGrouped<'_>) -> Result<(), BackendError> {
-    let MoeGrouped { out, x, table, table_up, bias, bias_up, input_weights, sort, quant_type, rows, cols, x_div, glu } = call;
+    let MoeGrouped { out, x, table, table_up, bias, bias_up, w_scales, input_weights, sort, quant_type, rows, cols, x_div, glu } = call;
     if !grouped_supported(cc, quant_type, cols, sort.block) || x_div == 0 {
         return Err(BackendError::UnsupportedQuant(quant_type));
     }
@@ -198,6 +199,7 @@ pub(super) fn grouped(raw: *mut RawStream, cc: u32, act_dt: c_int, call: MoeGrou
             opt(table_up)?,
             opt(bias)?,
             opt(bias_up)?,
+            opt(w_scales)?,
             dev_ptr(x)?.cast(),
             opt(input_weights)?,
             dev_ptr(out)?.cast(),
@@ -343,6 +345,7 @@ impl CudaStream {
             table_up: None,
             bias: None,
             bias_up: None,
+            w_scales: None,
             input_weights: None,
             sort: &sort,
             quant_type: quant,

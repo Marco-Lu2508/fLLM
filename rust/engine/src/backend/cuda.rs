@@ -773,6 +773,87 @@ extern "C" {
         block_size: c_int,
     ) -> c_int;
     #[allow(clippy::too_many_arguments)]
+    fn fllm_cuda_conv_resid2(
+        st: *mut RawStream,
+        runs: *const c_void,
+        nruns: c_int,
+        channels: c_int,
+        taps: c_int,
+        state_off: usize,
+        x: *const f32,
+        convw: *const f32,
+        dyn_w: *const f32,
+        dyn_heads: c_int,
+        out_scale: f32,
+        out: *mut f32,
+    ) -> c_int;
+    #[allow(clippy::too_many_arguments)]
+    fn fllm_cuda_rel_attention2(
+        st: *mut RawStream,
+        q: *const f32,
+        rel: *const f32,
+        profile: *const f32,
+        sinks: *const f32,
+        kpool: *const u16,
+        vpool: *const u16,
+        out: *mut f32,
+        tables: *const i64,
+        tables_len: usize,
+        lengths: *const i64,
+        rows: c_int,
+        heads: c_int,
+        kv_heads: c_int,
+        hd: c_int,
+        d_rel: c_int,
+        extent: c_int,
+        window: c_int,
+        log_floor: c_int,
+        log_alpha: f32,
+        scale: f32,
+        stride: c_int,
+        block_size: c_int,
+    ) -> c_int;
+    fn fllm_cuda_ink2_clip(
+        st: *mut RawStream,
+        out: *mut f32,
+        x: *const f32,
+        scale: *const f32,
+        n_vecs: c_int,
+        dim: c_int,
+        scale_len: c_int,
+        threshold: f32,
+    ) -> c_int;
+    #[allow(clippy::too_many_arguments)]
+    fn fllm_cuda_ink2_mix(
+        st: *mut RawStream,
+        out: *mut f32,
+        states: *const *const c_void,
+        n_states: c_int,
+        query: *const f32,
+        rows: c_int,
+        n_queries: c_int,
+        hidden: c_int,
+        eps: f32,
+    ) -> c_int;
+    fn fllm_cuda_ink2_pair_norm(
+        st: *mut RawStream,
+        out: *mut f32,
+        a: *const f32,
+        b: *const f32,
+        rows: c_int,
+        hidden: c_int,
+        eps: f32,
+    ) -> c_int;
+    fn fllm_cuda_ink2_blend(
+        st: *mut RawStream,
+        out: *mut f32,
+        cur: *const f32,
+        msg: *const f32,
+        forget: *const f32,
+        gain: *const f32,
+        count: usize,
+    ) -> c_int;
+    #[allow(clippy::too_many_arguments)]
     fn fllm_cuda_block_select(
         st: *mut RawStream,
         q: *const f32,
@@ -2626,7 +2707,9 @@ impl Backend for CudaBackend {
                 self.upload_sync(&arena, &packed)?;
                 (arena, stride, raw_len, quant_type)
             }
-        } else if matches!(kind, 0 | 1 | 2 | 3 | 6 | 7 | 8 | 12 | 13 | 14 | 20 | 30 | 39) && !(kind == 30 && self.cc < 80) {
+        } else if matches!(kind, 0 | 1 | 2 | 3 | 6 | 7 | 8 | 10..=14 | 16..=22 | 29 | 30 | 39 | 40)
+            && !(kind == 30 && self.cc < 80)
+        {
             let (block, width) = (quant_type.block_size(), quant_type.block_bytes());
             if !cols.is_multiple_of(block) {
                 return Ok(None);
@@ -6877,6 +6960,263 @@ impl Stream for CudaStream {
                 p.scale,
                 to_c(p.stride, "block table stride")?,
                 to_c(p.block_size, "page size")?,
+            )
+        })
+    }
+
+    fn supports_inkling2(&self) -> bool {
+        !self.rocm && !self.act.is_narrow()
+    }
+
+    fn conv_resid2(
+        &mut self,
+        channels: usize,
+        taps: usize,
+        weights: &DeviceBuffer,
+        dyn_weights: Option<&DeviceBuffer>,
+        dyn_heads: usize,
+        out_scale: f32,
+        runs: &[DeltaRun<'_>],
+        state_offset: usize,
+        x: &DeviceBuffer,
+        out: &mut DeviceBuffer,
+    ) -> Result<(), BackendError> {
+        if runs.is_empty() || channels == 0 {
+            return Ok(());
+        }
+        let rows: usize = runs.iter().map(|r| r.rows).sum();
+        if x.size < rows * channels * 4 || out.size < rows * channels * 4 || weights.size < channels * taps * 4 {
+            return Err(invalid("conv_resid2: buffers too small"));
+        }
+        if let Some(d) = dyn_weights {
+            if dyn_heads == 0 || !channels.is_multiple_of(dyn_heads) || d.size < rows * dyn_heads * taps * 4 {
+                return Err(invalid("conv_resid2: dynamic weights do not match channels and heads"));
+            }
+        }
+        #[repr(C)]
+        struct Ink2Run {
+            state: u64,
+            x0: i32,
+            pad: i32,
+            n: i32,
+            reset: i32,
+        }
+        let packed: Vec<Ink2Run> = runs
+            .iter()
+            .map(|r| {
+                Ok(Ink2Run {
+                    state: dev_ptr(r.state)? as u64,
+                    x0: to_c(r.first_row, "first_row")?,
+                    pad: 0,
+                    n: to_c(r.rows, "rows")?,
+                    reset: i32::from(r.reset),
+                })
+            })
+            .collect::<Result<Vec<_>, BackendError>>()?;
+        check(unsafe {
+            fllm_cuda_conv_resid2(
+                self.raw,
+                packed.as_ptr().cast(),
+                to_c(packed.len(), "runs")?,
+                to_c(channels, "channels")?,
+                to_c(taps, "taps")?,
+                state_offset,
+                dev_ptr(x)?.cast(),
+                dev_ptr(weights)?.cast(),
+                dyn_weights.map(|b| dev_ptr(b).map(|p| p.cast())).transpose()?.unwrap_or(std::ptr::null()),
+                to_c(dyn_heads, "dyn_heads")?,
+                out_scale,
+                dev_ptr(out)?.cast(),
+            )
+        })
+    }
+
+    fn rel_attention2(
+        &mut self,
+        out: &mut DeviceBuffer,
+        q: &DeviceBuffer,
+        rel: &DeviceBuffer,
+        profile: &DeviceBuffer,
+        sinks: Option<&DeviceBuffer>,
+        kv: &DeviceKvCache,
+        block_tables: &[i64],
+        lengths: &[i64],
+        layer_idx: usize,
+        p: &RelAttnParams,
+    ) -> Result<(), BackendError> {
+        let rows = lengths.len();
+        if rows == 0 {
+            return Ok(());
+        }
+        if kv.kind != 1 || p.block_size != kv.block_size || block_tables.len() < rows * p.stride {
+            return Err(invalid("rel_attention2: cache format or block table shape does not match"));
+        }
+        if q.size < rows * p.heads * p.head_dim * 4
+            || out.size < rows * p.heads * p.head_dim * 4
+            || rel.size < rows * p.heads * p.d_rel * 4
+            || profile.size < p.d_rel * p.extent * 4
+            || sinks.is_some_and(|s| s.size < rows * p.heads * 4)
+        {
+            return Err(invalid("rel_attention2: buffers too small"));
+        }
+        check(unsafe {
+            fllm_cuda_rel_attention2(
+                self.raw,
+                dev_ptr(q)?.cast(),
+                dev_ptr(rel)?.cast(),
+                dev_ptr(profile)?.cast(),
+                sinks.map(|s| dev_ptr(s).map(|p| p.cast())).transpose()?.unwrap_or(std::ptr::null()),
+                dev_ptr(&kv.key_pool)?.add(kv.layer_key_offset(layer_idx) * 2).cast(),
+                dev_ptr(&kv.value_pool)?.add(kv.layer_value_offset(layer_idx) * 2).cast(),
+                dev_ptr(out)?.cast(),
+                block_tables.as_ptr(),
+                block_tables.len(),
+                lengths.as_ptr(),
+                to_c(rows, "rows")?,
+                to_c(p.heads, "heads")?,
+                to_c(p.kv_heads, "kv heads")?,
+                to_c(p.head_dim, "head width")?,
+                to_c(p.d_rel, "relative channels")?,
+                to_c(p.extent, "extent")?,
+                to_c(p.window, "window")?,
+                to_c(p.log_floor, "log floor")?,
+                p.log_alpha,
+                p.scale,
+                to_c(p.stride, "block table stride")?,
+                to_c(p.block_size, "page size")?,
+            )
+        })
+    }
+
+    fn ink2_clip(
+        &mut self,
+        out: &mut DeviceBuffer,
+        x: &DeviceBuffer,
+        scale: Option<&DeviceBuffer>,
+        n_vecs: usize,
+        dim: usize,
+        scale_len: usize,
+        threshold: f32,
+    ) -> Result<(), BackendError> {
+        if n_vecs == 0 || dim == 0 {
+            return Ok(());
+        }
+        if x.size < n_vecs * dim * 4 || out.size < n_vecs * dim * 4 {
+            return Err(invalid("ink2_clip: buffers too small"));
+        }
+        let (sc_ptr, sc_len) = match scale {
+            Some(s) => {
+                if scale_len == 0 || s.size < scale_len * 4 || !(n_vecs * dim).is_multiple_of(scale_len) {
+                    return Err(invalid("ink2_clip: invalid scale buffer"));
+                }
+                (dev_ptr(s)?.cast(), scale_len)
+            }
+            None => (std::ptr::null(), 1),
+        };
+        check(unsafe {
+            fllm_cuda_ink2_clip(
+                self.raw,
+                dev_ptr(out)?.cast(),
+                dev_ptr(x)?.cast(),
+                sc_ptr,
+                to_c(n_vecs, "n_vecs")?,
+                to_c(dim, "dim")?,
+                to_c(sc_len, "scale_len")?,
+                threshold,
+            )
+        })
+    }
+
+    fn ink2_mix(
+        &mut self,
+        out: &mut DeviceBuffer,
+        states: &[&DeviceBuffer],
+        query: &DeviceBuffer,
+        rows: usize,
+        n_queries: usize,
+        hidden: usize,
+        eps: f32,
+    ) -> Result<(), BackendError> {
+        if rows == 0 || states.is_empty() || n_queries == 0 {
+            return Ok(());
+        }
+        if out.size < n_queries * rows * hidden * 4 || query.size < n_queries * hidden * 4 {
+            return Err(invalid("ink2_mix: buffers too small"));
+        }
+        let mut ptrs = Vec::with_capacity(states.len());
+        for s in states {
+            if s.size < rows * hidden * 4 {
+                return Err(invalid("ink2_mix: state buffer too small"));
+            }
+            ptrs.push(dev_ptr(s)?.cast());
+        }
+        check(unsafe {
+            fllm_cuda_ink2_mix(
+                self.raw,
+                dev_ptr(out)?.cast(),
+                ptrs.as_ptr(),
+                to_c(ptrs.len(), "n_states")?,
+                dev_ptr(query)?.cast(),
+                to_c(rows, "rows")?,
+                to_c(n_queries, "n_queries")?,
+                to_c(hidden, "hidden")?,
+                eps,
+            )
+        })
+    }
+
+    fn ink2_pair_norm(
+        &mut self,
+        out: &mut DeviceBuffer,
+        a: &DeviceBuffer,
+        b: &DeviceBuffer,
+        rows: usize,
+        hidden: usize,
+        eps: f32,
+    ) -> Result<(), BackendError> {
+        if rows == 0 || hidden == 0 {
+            return Ok(());
+        }
+        if a.size < rows * hidden * 4 || b.size < rows * hidden * 4 || out.size < rows * 2 * hidden * 4 {
+            return Err(invalid("ink2_pair_norm: buffers too small"));
+        }
+        check(unsafe {
+            fllm_cuda_ink2_pair_norm(
+                self.raw,
+                dev_ptr(out)?.cast(),
+                dev_ptr(a)?.cast(),
+                dev_ptr(b)?.cast(),
+                to_c(rows, "rows")?,
+                to_c(hidden, "hidden")?,
+                eps,
+            )
+        })
+    }
+
+    fn ink2_blend(
+        &mut self,
+        out: &mut DeviceBuffer,
+        cur: &DeviceBuffer,
+        msg: &DeviceBuffer,
+        forget: &DeviceBuffer,
+        gain: &DeviceBuffer,
+        count: usize,
+    ) -> Result<(), BackendError> {
+        if count == 0 {
+            return Ok(());
+        }
+        if [out.size, cur.size, msg.size, forget.size, gain.size].iter().any(|&s| s < count * 4) {
+            return Err(invalid("ink2_blend: buffers too small"));
+        }
+        check(unsafe {
+            fllm_cuda_ink2_blend(
+                self.raw,
+                dev_ptr(out)?.cast(),
+                dev_ptr(cur)?.cast(),
+                dev_ptr(msg)?.cast(),
+                dev_ptr(forget)?.cast(),
+                dev_ptr(gain)?.cast(),
+                count,
             )
         })
     }

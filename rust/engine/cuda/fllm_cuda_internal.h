@@ -114,7 +114,7 @@ int fllm_moe_align_launch(cudaStream_t s, const int32_t *ids, int32_t *sorted, i
                           int expert_offset, int num_local, int block);
 int fllm_moe_grouped_supported(uint32_t kind, int cols, int block);
 int fllm_moe_grouped_launch(cudaStream_t s, uint32_t kind, int glu, const void *const *wtab, const void *const *wtab2, const void *const *btab,
-                            const void *const *btab2, const float *X, const float *pw, float *Y, const int32_t *sorted,
+                            const void *const *btab2, const float *w_scales, const float *X, const float *pw, float *Y, const int32_t *sorted,
                             const int32_t *block_expert, const int32_t *num_post, int rows, int cols, int pairs, int xdiv, int block,
                             int max_blocks, int glu_mode, float alpha, float limit, void *scratch, size_t scratch_bytes);
 size_t fllm_moe_marlin_expert_bytes(int rows, int cols, int group);
@@ -496,6 +496,17 @@ int fllm_rel_attention_supported(int hd, int d_rel);
 int fllm_rel_attention_launch(cudaStream_t s, const float *q, const float *rel, const float *profile, const uint16_t *kpool, const uint16_t *vpool, float *out,
                               const int64_t *tables, const int64_t *lengths, int rows, int heads, int kv_heads, int hd, int d_rel, int extent, int window,
                               int log_floor, float log_alpha, float scale, int stride, int block_size);
+int fllm_conv_resid2_launch(cudaStream_t s, const void *runs, int nruns, int channels, int taps, size_t state_off,
+                            const float *x, const float *convw, const float *dyn, int dyn_heads, float out_scale, float *out);
+int fllm_rel_attention2_launch(cudaStream_t s, const float *q, const float *rel, const float *profile, const float *sinks,
+                               const uint16_t *kpool, const uint16_t *vpool, float *out, const int64_t *tables,
+                               const int64_t *lengths, int rows, int heads, int kv_heads, int hd, int d_rel, int extent, int window,
+                               int log_floor, float log_alpha, float scale, int stride, int block_size);
+int fllm_ink2_clip_launch(cudaStream_t s, float *out, const float *x, const float *scale, int n_vecs, int dim, int scale_len, float threshold);
+int fllm_ink2_mix_launch(cudaStream_t s, float *out, const float *const *states_host, int n_states, const float *query, int rows,
+                         int n_queries, int hidden, float eps);
+int fllm_ink2_pair_norm_launch(cudaStream_t s, float *out, const float *a, const float *b, int rows, int hidden, float eps);
+int fllm_ink2_blend_launch(cudaStream_t s, float *out, const float *cur, const float *msg, const float *forget, const float *gain, size_t n);
 // Qwen3.8-Flash-Next (qwen4.cu)
 int fllm_q4_supported(int hc, int kernel, int dilation);
 int fllm_q4_pool_supported(int dim, int rope_half);

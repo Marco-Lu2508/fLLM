@@ -120,6 +120,10 @@ fn glu(g: f32, u: f32, glu: &MoeGlu) -> f32 {
     match glu.mode {
         0 => g / (1.0 + (-g).exp()) * u,
         1 => 0.5 * g * (1.0 + (0.797_884_6 * (g + 0.044_715 * g * g * g)).tanh()) * u,
+        3 => {
+            let ub = if glu.limit > 0.0 { glu.limit * (u / glu.limit).tanh() } else { u };
+            glu.alpha * (g / glu.alpha).tanh() / (1.0 + (-g).exp()) * ub
+        }
         _ => {
             let gc = g.min(glu.limit);
             let uc = u.clamp(-glu.limit, glu.limit);
@@ -129,10 +133,11 @@ fn glu(g: f32, u: f32, glu: &MoeGlu) -> f32 {
 }
 
 pub(super) fn grouped(call: MoeGrouped<'_>) -> Result<(), BackendError> {
-    let MoeGrouped { out, x, table, table_up, bias, bias_up, input_weights, sort, quant_type, rows, cols, x_div, glu: act } = call;
+    let MoeGrouped { out, x, table, table_up, bias, bias_up, w_scales, input_weights, sort, quant_type, rows, cols, x_div, glu: act } = call;
     let (pairs, block) = (sort.pairs, sort.block);
     let kind = quant_type.to_gguf_type_id();
     let xv = read_f32(x)?;
+    let ws = w_scales.map(read_f32).transpose()?;
     let pw = input_weights.map(read_f32).transpose()?;
     let sorted = read_i32(&sort.sorted, sort.max_blocks * block)?;
     let block_expert = read_i32(&sort.block_expert, sort.max_blocks)?;
@@ -163,15 +168,16 @@ pub(super) fn grouped(call: MoeGrouped<'_>) -> Result<(), BackendError> {
         }
     }
     let mut y = vec![0.0f32; pairs * rows];
-    let dot = |w: &[f32], bias: &Option<Vec<f32>>, input: &[f32], factor: f32, r: usize| -> f32 {
+    let dot = |w: &[f32], bias: &Option<Vec<f32>>, wscale: f32, input: &[f32], factor: f32, r: usize| -> f32 {
         let sum: f32 = w[r * cols..(r + 1) * cols].iter().zip(input).map(|(a, b)| a * (b * factor)).sum();
-        sum + bias.as_ref().map_or(0.0, |b| b[r])
+        sum * wscale + bias.as_ref().map_or(0.0, |b| b[r])
     };
     for b in 0..post / block {
         if block_expert[b] < 0 {
             continue;
         }
         let e = block_expert[b] as usize;
+        let wscale = ws.as_ref().map_or(1.0, |v| v[e]);
         for &p in &sorted[b * block..(b + 1) * block] {
             let p = p as usize;
             if p >= pairs {
@@ -181,11 +187,11 @@ pub(super) fn grouped(call: MoeGrouped<'_>) -> Result<(), BackendError> {
             let factor = pw.as_ref().map_or(1.0, |w| w[p]);
             let (wg, bg) = &cache[&(e, false)];
             for r in 0..rows {
-                let g = dot(wg, bg, input, factor, r);
+                let g = dot(wg, bg, wscale, input, factor, r);
                 y[p * rows + r] = match &act {
                     Some(a) => {
                         let (wu, bu) = &cache[&(e, true)];
-                        glu(g, dot(wu, bu, input, factor, r), a)
+                        glu(g, dot(wu, bu, wscale, input, factor, r), a)
                     }
                     None => g,
                 };

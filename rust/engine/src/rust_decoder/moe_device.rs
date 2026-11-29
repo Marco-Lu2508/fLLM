@@ -307,12 +307,17 @@ impl RustDecoder {
             let fuse = fast.gate.is_some()
                 && fast.kinds[0] == fast.kinds[1]
                 && fast.gate_bias.is_some() == fast.up_bias.is_some()
-                && !matches!(mode, GluMode::Clamped(_) | GluMode::Act(_) | GluMode::Plain(_));
+                && fast.same_gate_up_scales
+                && matches!(
+                    mode,
+                    GluMode::Swiglu | GluMode::Geglu | GluMode::SwigluOai(..) | GluMode::Clamped(crate::backend::ClampedGlu::Situ(..))
+                );
             if let (true, Some(gate_tbl)) = (fuse, fast.gate.as_ref()) {
                 let glu = match mode {
                     GluMode::Swiglu => MoeGlu { mode: 0, alpha: 0.0, limit: 0.0 },
                     GluMode::Geglu => MoeGlu { mode: 1, alpha: 0.0, limit: 0.0 },
                     GluMode::SwigluOai(alpha, limit) => MoeGlu { mode: 2, alpha, limit },
+                    GluMode::Clamped(crate::backend::ClampedGlu::Situ(alpha, limit)) => MoeGlu { mode: 3, alpha, limit },
                     GluMode::Clamped(_) | GluMode::Act(_) | GluMode::Plain(_) => {
                         return Err("the fused expert kernels have no clamped or custom activation".into());
                     }
@@ -325,6 +330,7 @@ impl RustDecoder {
                         table_up: Some(&fast.up),
                         bias: fast.gate_bias.as_ref(),
                         bias_up: fast.up_bias.as_ref(),
+                        w_scales: fast.gate_scales.as_ref().or(fast.up_scales.as_ref()),
                         input_weights,
                         sort: &sort,
                         quant_type: fast.kinds[0],
@@ -337,7 +343,10 @@ impl RustDecoder {
             } else if let Some(gate_tbl) = fast.gate.as_ref() {
                 let mut gate = scratch.acquire(pairs * ff * 4).map_err(err)?;
                 let mut up = scratch.acquire(pairs * ff * 4).map_err(err)?;
-                for (out, table, bias, quant) in [(&mut gate, gate_tbl, &fast.gate_bias, fast.kinds[0]), (&mut up, &fast.up, &fast.up_bias, fast.kinds[1])] {
+                for (out, table, bias, w_scales, quant) in [
+                    (&mut gate, gate_tbl, &fast.gate_bias, &fast.gate_scales, fast.kinds[0]),
+                    (&mut up, &fast.up, &fast.up_bias, &fast.up_scales, fast.kinds[1]),
+                ] {
                     stream
                         .moe_grouped_linear(MoeGrouped {
                             out,
@@ -346,6 +355,7 @@ impl RustDecoder {
                             table_up: None,
                             bias: bias.as_ref(),
                             bias_up: None,
+                            w_scales: w_scales.as_ref(),
                             input_weights,
                             sort: &sort,
                             quant_type: quant,
@@ -368,6 +378,7 @@ impl RustDecoder {
                         table_up: None,
                         bias: fast.up_bias.as_ref(),
                         bias_up: None,
+                        w_scales: fast.up_scales.as_ref(),
                         input_weights,
                         sort: &sort,
                         quant_type: fast.kinds[1],
@@ -388,6 +399,7 @@ impl RustDecoder {
                     table_up: None,
                     bias: fast.down_bias.as_ref(),
                     bias_up: None,
+                    w_scales: fast.down_scales.as_ref(),
                     input_weights: None,
                     sort: &sort,
                     quant_type: fast.kinds[2],

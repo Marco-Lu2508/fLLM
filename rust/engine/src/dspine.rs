@@ -39,10 +39,14 @@ pub struct DSpineConfig {
     pub block_size: usize,
     pub mask_token_id: i64,
     pub target_layer_ids: Vec<usize>,
-    pub num_target_layers: usize,
+    pub num_target_layers: Option<usize>,
     pub target_hidden: usize,
     pub block_causal: bool,
     pub sliding_window: Option<usize>,
+    pub window_flags: Vec<bool>,
+    pub sample_from_anchor: bool,
+    pub has_markov_context: bool,
+    pub logit_softcap: Option<f32>,
     pub has_bridge: bool,
     pub code_size: usize,
     pub rank: usize,
@@ -50,6 +54,7 @@ pub struct DSpineConfig {
     pub head_topk: usize,
     pub feature_layers: Vec<usize>,
     pub terminal_residual_rank: usize,
+    pub markov_rank: usize,
 }
 
 struct DraftLayerWeights {
@@ -64,6 +69,48 @@ struct DraftLayerWeights {
     gate_proj: Linear,
     up_proj: Linear,
     down_proj: Linear,
+    ctx_mix: Option<Vec<f32>>,
+    ctx_norm: Option<Vec<f32>>,
+    k_ctx_proj: Option<Linear>,
+    v_ctx_proj: Option<Linear>,
+    k_ctx_norm: Option<Vec<f32>>,
+}
+
+fn lookup_linear_row(l: &Linear, id: usize, dst: &mut [f32]) -> Result<(), String> {
+    if id >= l.rows || dst.len() != l.cols {
+        return Err(format!("markov_w1 row {id} (rows={}, cols={}, dst={}) out of range", l.rows, l.cols, dst.len()));
+    }
+    if let Some((kind, bytes)) = l.packed_weights() {
+        match kind {
+            1 => {
+                let off = id * l.cols * 2;
+                for (d, c) in dst.iter_mut().zip(bytes[off..off + l.cols * 2].as_chunks::<2>().0) {
+                    *d = half::f16::from_le_bytes(*c).to_f32();
+                }
+            }
+            30 => {
+                let off = id * l.cols * 2;
+                for (d, c) in dst.iter_mut().zip(bytes[off..off + l.cols * 2].as_chunks::<2>().0) {
+                    *d = f32::from_bits((u16::from_le_bytes(*c) as u32) << 16);
+                }
+            }
+            _ => return Err(format!("markov_w1: unsupported packed GGUF type {kind}")),
+        }
+    } else {
+        let off = id * l.cols;
+        dst.copy_from_slice(&l.weight.data[off..off + l.cols]);
+    }
+    Ok(())
+}
+
+struct DSparkWeights {
+    token_embd_norm: Option<Vec<f32>>,
+    mask_embd: Option<Vec<f32>>,
+    markov_ctx_mix: Option<Vec<f32>>,
+    markov_ctx_norm: Option<Vec<f32>>,
+    joint_proj: Option<Linear>,
+    markov_w1: Option<Linear>,
+    markov_w2: Option<Linear>,
 }
 
 struct BridgeWeights {
@@ -127,6 +174,9 @@ struct SeqDeviceKv {
 pub(crate) struct DSpineSeqSnapshot {
     pending_target_hidden: Vec<f32>,
     pending_rows: usize,
+    next_pos: usize,
+    ctx_embd: Vec<f32>,
+    ctx_pos: Vec<Option<usize>>,
     host_kv: Vec<LayerKvCache>,
     dev_kv: SeqDeviceKv,
     had_state: bool,
@@ -138,6 +188,9 @@ struct SeqState {
     dev_kv: SeqDeviceKv,
     pending_target_hidden: Vec<f32>,
     pending_rows: usize,
+    next_pos: usize,
+    ctx_embd: Vec<f32>,
+    ctx_pos: Vec<Option<usize>>,
 }
 
 #[derive(Default)]
@@ -159,14 +212,19 @@ struct DeviceDraftLayer {
     gate_proj: DeviceWeight,
     up_proj: DeviceWeight,
     down_proj: DeviceWeight,
+    k_ctx_proj: Option<DeviceWeight>,
+    v_ctx_proj: Option<DeviceWeight>,
+    k_ctx_norm: Option<DeviceBuffer>,
 }
 
 struct DeviceDraftCompute {
     stream: Mutex<Box<dyn Stream>>,
     scratch: Mutex<BufferPool>,
-    fc: DeviceWeight,
-    hidden_norm: DeviceBuffer,
+    fc: Option<DeviceWeight>,
+    hidden_norm: Option<DeviceBuffer>,
     output_norm: DeviceBuffer,
+    joint_proj: Option<DeviceWeight>,
+    markov_w2: Option<DeviceWeight>,
     layers: Vec<DeviceDraftLayer>,
     kv: DeviceKvCache,
     free_blocks: Mutex<Vec<usize>>,
@@ -175,11 +233,12 @@ struct DeviceDraftCompute {
 
 pub struct DSpineEngine {
     pub cfg: DSpineConfig,
-    fc: Linear,
-    hidden_norm: Vec<f32>,
+    fc: Option<Linear>,
+    hidden_norm: Option<Vec<f32>>,
     output_norm: Vec<f32>,
     layers: Vec<DraftLayerWeights>,
     bridge: Option<BridgeWeights>,
+    dspark: Option<DSparkWeights>,
     rope_cfg: crate::config::RopeConfig,
     rope_base: f32,
     rope: RopeTables,
@@ -366,49 +425,86 @@ impl DSpineEngine {
         let kv_heads = model_cfg.kv_heads;
         let head_dim = model_cfg.head_dim;
         let layers_count = model_cfg.layers;
-        let vocab_size = model_cfg.vocab;
+        let vocab_size = if model_cfg.vocab > 0 {
+            model_cfg.vocab
+        } else if let Some(t) = ["markov_w1.weight", "markov_w2.weight", "output.weight", "token_embd.weight"]
+            .iter()
+            .find_map(|n| mapped.index().tensors.iter().find(|t| t.name == *n))
+        {
+            *t.dimensions.get(1).ok_or("invalid vocab tensor shape")? as usize
+        } else {
+            0
+        };
         let eps = model_cfg.eps;
 
         let block_size = meta_u32(meta, &format!("{arch}.block_size"))?;
         if block_size < 2 {
             return Err(format!("invalid {arch}.block_size {block_size}"));
         }
-        let mask_token_id = meta_u32(meta, &format!("{arch}.mask_token_id"))? as i64;
-        let target_layer_ids = meta_u32s(meta, &format!("{arch}.target_layer_ids"))?;
+        let has_mask_embd = has_tensor(mapped, "mask_embd.weight");
+        let mask_token_id = match meta_u32(meta, &format!("{arch}.mask_token_id"))
+            .or_else(|_| meta_u32(meta, "tokenizer.ggml.mask_token_id"))
+        {
+            Ok(id) => id as i64,
+            Err(e) => {
+                if has_mask_embd {
+                    0
+                } else {
+                    return Err(e);
+                }
+            }
+        };
+        let target_layer_ids = meta_u32s(meta, &format!("{arch}.target_layer_ids"))
+            .or_else(|_| meta_u32s(meta, &format!("{arch}.target_layers")))?;
         if target_layer_ids.is_empty() {
             return Err(format!("{arch}.target_layer_ids must not be empty"));
         }
-        let num_target_layers = meta_u32(meta, &format!("{arch}.num_target_layers"))?;
-        let block_causal = meta_bool(meta, &format!("{arch}.block_causal")).unwrap_or(true);
+        let num_target_layers = meta_u32(meta, &format!("{arch}.num_target_layers")).ok();
+        let block_causal = meta_bool(meta, &format!("{arch}.block_causal")).unwrap_or(arch == "dspine");
         let sliding_window = meta_u32(meta, &format!("{arch}.sliding_window")).ok().filter(|&w| w > 0);
+        let window_flags = match &model_cfg.window_flags {
+            Some(w) if w.len() == layers_count => w.clone(),
+            _ => vec![sliding_window.is_some(); layers_count],
+        };
+        let sample_from_anchor = meta_bool(meta, &format!("{arch}.sample_from_anchor")).unwrap_or(true);
+        let has_markov_context = meta_bool(meta, &format!("{arch}.has_markov_context"))
+            .unwrap_or_else(|| has_tensor(mapped, "markov_ctx_mix.weight"));
+        let logit_softcap = model_cfg.logit_softcap;
         let has_bridge = meta_bool(meta, &format!("{arch}.has_bridge")).unwrap_or(arch == "dspine");
 
-        let fc_info = mapped
-            .index()
-            .tensors
-            .iter()
-            .find(|t| t.name == "dspine.fc.weight")
-            .ok_or("missing dspine.fc.weight")?;
-        if fc_info.dimensions.len() != 2 || fc_info.dimensions[1] as usize != hidden {
-            return Err(format!(
-                "dspine.fc.weight shape {:?} incompatible with hidden={hidden}",
-                fc_info.dimensions
-            ));
-        }
-        let fc_cols = fc_info.dimensions[0] as usize;
-        if !fc_cols.is_multiple_of(target_layer_ids.len()) {
-            return Err(format!(
-                "dspine.fc.weight cols {fc_cols} is not divisible by {} target layers",
-                target_layer_ids.len()
-            ));
-        }
-        let target_hidden = fc_cols / target_layer_ids.len();
-
-        let fc = Linear::load(mapped, "dspine.fc", hidden, fc_cols)?;
-        let hidden_norm = load_vec(mapped, "dspine.hidden_norm.weight", &[hidden])?;
+        let (fc, hidden_norm, target_hidden) = if has_tensor(mapped, "dspine.fc.weight") {
+            let fc_info = mapped
+                .index()
+                .tensors
+                .iter()
+                .find(|t| t.name == "dspine.fc.weight")
+                .ok_or("missing dspine.fc.weight")?;
+            if fc_info.dimensions.len() != 2 || fc_info.dimensions[1] as usize != hidden {
+                return Err(format!(
+                    "dspine.fc.weight shape {:?} incompatible with hidden={hidden}",
+                    fc_info.dimensions
+                ));
+            }
+            let fc_cols = fc_info.dimensions[0] as usize;
+            if !fc_cols.is_multiple_of(target_layer_ids.len()) {
+                return Err(format!(
+                    "dspine.fc.weight cols {fc_cols} is not divisible by {} target layers",
+                    target_layer_ids.len()
+                ));
+            }
+            let target_hidden = fc_cols / target_layer_ids.len();
+            let fc = Linear::load(mapped, "dspine.fc", hidden, fc_cols)?;
+            let hidden_norm = load_vec(mapped, "dspine.hidden_norm.weight", &[hidden])?;
+            (Some(fc), Some(hidden_norm), target_hidden)
+        } else if has_tensor(mapped, "blk.0.ctx_mix.weight") {
+            (None, None, hidden)
+        } else {
+            return Err("missing dspine.fc.weight and blk.0.ctx_mix.weight".into());
+        };
         let output_norm = load_vec(mapped, "output_norm.weight", &[hidden])?;
 
         let mut layers = Vec::with_capacity(layers_count);
+        let k_taps = target_layer_ids.len();
         for i in 0..layers_count {
             let attn_norm = load_vec(mapped, &format!("blk.{i}.attn_norm.weight"), &[hidden])?;
             let ffn_norm = load_vec(mapped, &format!("blk.{i}.ffn_norm.weight"), &[hidden])?;
@@ -431,6 +527,21 @@ impl DSpineEngine {
             let gate_proj = Linear::load(mapped, &format!("blk.{i}.ffn_gate"), intermediate, hidden)?;
             let up_proj = Linear::load(mapped, &format!("blk.{i}.ffn_up"), intermediate, hidden)?;
             let down_proj = Linear::load(mapped, &format!("blk.{i}.ffn_down"), hidden, intermediate)?;
+            let ctx_mix_name = format!("blk.{i}.ctx_mix.weight");
+            let (ctx_mix, ctx_norm, k_ctx_proj, v_ctx_proj, k_ctx_norm) = if has_tensor(mapped, &ctx_mix_name) {
+                let cm = load_vec(mapped, &ctx_mix_name, &[k_taps])?;
+                let cn = load_vec(mapped, &format!("blk.{i}.ctx_norm.weight"), &[hidden])?;
+                let kc = Linear::load(mapped, &format!("blk.{i}.attn_k_ctx"), kv_heads * head_dim, hidden)?;
+                let vc = Linear::load(mapped, &format!("blk.{i}.attn_v_ctx"), kv_heads * head_dim, hidden)?;
+                let kcn = if has_tensor(mapped, &format!("blk.{i}.attn_k_ctx_norm.weight")) {
+                    Some(load_vec(mapped, &format!("blk.{i}.attn_k_ctx_norm.weight"), &[head_dim])?)
+                } else {
+                    None
+                };
+                (Some(cm), Some(cn), Some(kc), Some(vc), kcn)
+            } else {
+                (None, None, None, None, None)
+            };
             layers.push(DraftLayerWeights {
                 attn_norm,
                 ffn_norm,
@@ -443,8 +554,80 @@ impl DSpineEngine {
                 gate_proj,
                 up_proj,
                 down_proj,
+                ctx_mix,
+                ctx_norm,
+                k_ctx_proj,
+                v_ctx_proj,
+                k_ctx_norm,
             });
         }
+
+        let (markov_rank, dspark) = if has_markov_context
+            || has_mask_embd
+            || has_tensor(mapped, "token_embd_norm.weight")
+            || has_tensor(mapped, "joint_proj.weight")
+        {
+            let token_embd_norm = if has_tensor(mapped, "token_embd_norm.weight") {
+                Some(load_vec(mapped, "token_embd_norm.weight", &[hidden])?)
+            } else {
+                None
+            };
+            let mask_embd = if has_mask_embd {
+                Some(load_vec(mapped, "mask_embd.weight", &[hidden, block_size - 1])?)
+            } else {
+                None
+            };
+            let markov_ctx_mix = if has_tensor(mapped, "markov_ctx_mix.weight") {
+                Some(load_vec(mapped, "markov_ctx_mix.weight", &[k_taps])?)
+            } else {
+                None
+            };
+            let markov_ctx_norm = if has_tensor(mapped, "markov_ctx_norm.weight") {
+                Some(load_vec(mapped, "markov_ctx_norm.weight", &[hidden])?)
+            } else {
+                None
+            };
+            let (markov_rank, joint_proj, markov_w1, markov_w2) = if has_tensor(mapped, "joint_proj.weight") {
+                let jp_info = mapped
+                    .index()
+                    .tensors
+                    .iter()
+                    .find(|t| t.name == "joint_proj.weight")
+                    .ok_or("missing joint_proj.weight")?;
+                if jp_info.dimensions.len() != 2 || !jp_info.dimensions[1].is_multiple_of(3) {
+                    return Err(format!("invalid joint_proj.weight shape {:?}", jp_info.dimensions));
+                }
+                let out_dim = jp_info.dimensions[1] as usize;
+                let in_dim = jp_info.dimensions[0] as usize;
+                let mr = out_dim / 3;
+                if in_dim != 2 * hidden + 2 * mr {
+                    return Err(format!(
+                        "joint_proj.weight shape {:?} expected cols=2*{hidden}+2*{mr}",
+                        jp_info.dimensions
+                    ));
+                }
+                let jp = Linear::load(mapped, "joint_proj", out_dim, in_dim)?;
+                let w1 = Linear::load(mapped, "markov_w1", vocab_size, mr)?;
+                let w2 = Linear::load(mapped, "markov_w2", vocab_size, mr)?;
+                (mr, Some(jp), Some(w1), Some(w2))
+            } else {
+                (0, None, None, None)
+            };
+            (
+                markov_rank,
+                Some(DSparkWeights {
+                    token_embd_norm,
+                    mask_embd,
+                    markov_ctx_mix,
+                    markov_ctx_norm,
+                    joint_proj,
+                    markov_w1,
+                    markov_w2,
+                }),
+            )
+        } else {
+            (0, None)
+        };
 
         let (code_size, rank, bridge_eps, head_topk, feature_layers, terminal_residual_rank, bridge) =
             if has_bridge {
@@ -559,6 +742,10 @@ impl DSpineEngine {
                 target_hidden,
                 block_causal,
                 sliding_window,
+                window_flags,
+                sample_from_anchor,
+                has_markov_context,
+                logit_softcap,
                 has_bridge,
                 code_size,
                 rank,
@@ -566,12 +753,14 @@ impl DSpineEngine {
                 head_topk,
                 feature_layers,
                 terminal_residual_rank,
+                markov_rank,
             },
             fc,
             hidden_norm,
             output_norm,
             layers,
             bridge,
+            dspark,
             rope_cfg,
             rope_base,
             rope,
@@ -594,9 +783,21 @@ impl DSpineEngine {
             let _ = stream.set_act_dtype(ActDtype::F32);
         }
         let res = (|| -> Result<DeviceDraftCompute, String> {
-            let fc = upload_draft_linear(&*backend, "dspine.fc", &self.fc)?;
-            let hidden_norm = upload_vec_buffer(&*backend, &mut *stream, &self.hidden_norm)?;
+            let fc = self.fc.as_ref().map(|w| upload_draft_linear(&*backend, "dspine.fc", w)).transpose()?;
+            let hidden_norm = self.hidden_norm.as_ref().map(|v| upload_vec_buffer(&*backend, &mut *stream, v)).transpose()?;
             let output_norm = upload_vec_buffer(&*backend, &mut *stream, &self.output_norm)?;
+            let joint_proj = self
+                .dspark
+                .as_ref()
+                .and_then(|d| d.joint_proj.as_ref())
+                .map(|w| upload_draft_linear(&*backend, "joint_proj", w))
+                .transpose()?;
+            let markov_w2 = self
+                .dspark
+                .as_ref()
+                .and_then(|d| d.markov_w2.as_ref())
+                .map(|w| upload_draft_linear(&*backend, "markov_w2", w))
+                .transpose()?;
             let mut dev_layers = Vec::with_capacity(self.layers.len());
             for (i, l) in self.layers.iter().enumerate() {
                 dev_layers.push(DeviceDraftLayer {
@@ -619,6 +820,21 @@ impl DSpineEngine {
                     gate_proj: upload_draft_linear(&*backend, &format!("dspine.blk.{i}.ffn_gate"), &l.gate_proj)?,
                     up_proj: upload_draft_linear(&*backend, &format!("dspine.blk.{i}.ffn_up"), &l.up_proj)?,
                     down_proj: upload_draft_linear(&*backend, &format!("dspine.blk.{i}.ffn_down"), &l.down_proj)?,
+                    k_ctx_proj: l
+                        .k_ctx_proj
+                        .as_ref()
+                        .map(|w| upload_draft_linear(&*backend, &format!("dspine.blk.{i}.attn_k_ctx"), w))
+                        .transpose()?,
+                    v_ctx_proj: l
+                        .v_ctx_proj
+                        .as_ref()
+                        .map(|w| upload_draft_linear(&*backend, &format!("dspine.blk.{i}.attn_v_ctx"), w))
+                        .transpose()?,
+                    k_ctx_norm: l
+                        .k_ctx_norm
+                        .as_ref()
+                        .map(|v| upload_vec_buffer(&*backend, &mut *stream, v))
+                        .transpose()?,
                 });
             }
             let per_block_bytes = 2
@@ -627,7 +843,8 @@ impl DSpineEngine {
                 * self.cfg.head_dim.max(1)
                 * 2
                 * self.layers.len().max(1);
-            let pool_blocks = if let Some(w) = self.cfg.sliding_window {
+            let all_sliding = self.cfg.window_flags.iter().all(|&w| w);
+            let pool_blocks = if let Some(w) = self.cfg.sliding_window.filter(|_| all_sliding) {
                 (w.div_ceil(DRAFT_KV_BLOCK_SIZE) + self.cfg.block_size.div_ceil(DRAFT_KV_BLOCK_SIZE) + 2) * 32
             } else {
                 ((256usize << 20) / per_block_bytes.max(1)).clamp(64, 4096)
@@ -657,6 +874,8 @@ impl DSpineEngine {
                 fc,
                 hidden_norm,
                 output_norm,
+                joint_proj,
+                markov_w2,
                 layers: dev_layers,
                 kv,
                 free_blocks: Mutex::new(free_blocks),
@@ -711,13 +930,15 @@ impl DSpineEngine {
     }
 
     pub fn validate_target(&self, target_layers: usize, target_hidden: usize, target_vocab: usize) -> Result<(), String> {
-        if self.cfg.num_target_layers != target_layers {
-            return Err(format!(
-                "{} expects a {}-layer target model, loaded target has {target_layers} layers",
-                self.cfg.arch, self.cfg.num_target_layers
-            ));
+        if let Some(expected_layers) = self.cfg.num_target_layers {
+            if expected_layers != target_layers {
+                return Err(format!(
+                    "{} expects a {expected_layers}-layer target model, loaded target has {target_layers} layers",
+                    self.cfg.arch
+                ));
+            }
         }
-        if let Some(&bad) = self.cfg.target_layer_ids.iter().find(|&&id| id >= target_layers) {
+        if let Some(&bad) = self.cfg.target_layer_ids.iter().find(|&&id| id > target_layers) {
             return Err(format!(
                 "{} target_layer_id {bad} exceeds target layer count {target_layers}",
                 self.cfg.arch
@@ -729,7 +950,7 @@ impl DSpineEngine {
                 self.cfg.arch, self.cfg.target_hidden
             ));
         }
-        if self.cfg.vocab_size != target_vocab {
+        if self.cfg.vocab_size > 0 && self.cfg.vocab_size != target_vocab {
             return Err(format!(
                 "{} draft vocab {} does not match target vocab {target_vocab}",
                 self.cfg.arch, self.cfg.vocab_size
@@ -769,6 +990,9 @@ impl DSpineEngine {
                 had_state: false,
                 pending_target_hidden: Vec::new(),
                 pending_rows: 0,
+                next_pos: 0,
+                ctx_embd: Vec::new(),
+                ctx_pos: Vec::new(),
                 host_kv: Vec::new(),
                 dev_kv: SeqDeviceKv::default(),
             };
@@ -777,6 +1001,9 @@ impl DSpineEngine {
             had_state: true,
             pending_target_hidden: st.pending_target_hidden.clone(),
             pending_rows: st.pending_rows,
+            next_pos: st.next_pos,
+            ctx_embd: st.ctx_embd.clone(),
+            ctx_pos: st.ctx_pos.clone(),
             host_kv: if self.dev.is_some() { Vec::new() } else { st.kv.clone() },
             dev_kv: st.dev_kv.clone(),
         }
@@ -815,11 +1042,66 @@ impl DSpineEngine {
         }
         st.pending_target_hidden = snap.pending_target_hidden;
         st.pending_rows = snap.pending_rows;
+        st.next_pos = snap.next_pos;
+        st.ctx_embd = snap.ctx_embd;
+        st.ctx_pos = snap.ctx_pos;
+    }
+
+    fn mix_tap_rows(&self, rows: usize, mix: &[f32], norm: &[f32], concat_hidden: &[f32]) -> Vec<f32> {
+        let k_taps = mix.len();
+        let th = self.cfg.target_hidden;
+        let row_width = k_taps * th;
+        let mut out = vec![0.0f32; rows * th];
+        for r in 0..rows {
+            let src = &concat_hidden[r * row_width..(r + 1) * row_width];
+            let dst = &mut out[r * th..(r + 1) * th];
+            for (k, &w) in mix.iter().enumerate() {
+                let slice = &src[k * th..(k + 1) * th];
+                for (d, &v) in dst.iter_mut().zip(slice) {
+                    *d += w * v;
+                }
+            }
+        }
+        rms_norm_rows_inplace(&mut out, norm, self.cfg.eps, th);
+        out
+    }
+
+    fn build_block_embed(&self, anchor: i64, t_block: usize, target: &RustDecoder) -> Result<Vec<f32>, String> {
+        let h = self.cfg.hidden;
+        if let Some(ds) = &self.dspark {
+            if let Some(mask_embd) = &ds.mask_embd {
+                if t_block - 1 > mask_embd.len() / h {
+                    return Err(format!("mask_embd has {} rows, need {}", mask_embd.len() / h, t_block - 1));
+                }
+                let mut anchor_emb = target.embed_tokens(&[anchor])?;
+                if anchor_emb.len() != h {
+                    return Err(format!("target embed_tokens returned {} floats for 1x{h}", anchor_emb.len()));
+                }
+                if let Some(tn) = &ds.token_embd_norm {
+                    rms_norm_rows_inplace(&mut anchor_emb, tn, self.cfg.eps, h);
+                }
+                let mut out = Vec::with_capacity(t_block * h);
+                out.extend_from_slice(&anchor_emb);
+                out.extend_from_slice(&mask_embd[..(t_block - 1) * h]);
+                return Ok(out);
+            }
+        }
+        let mut block_ids = vec![self.cfg.mask_token_id; t_block];
+        block_ids[0] = anchor;
+        let block_embed = target.embed_tokens(&block_ids)?;
+        if block_embed.len() != t_block * h {
+            return Err(format!(
+                "target embed_tokens returned {} floats for {t_block}x{h}",
+                block_embed.len()
+            ));
+        }
+        Ok(block_embed)
     }
 
     /// Appends committed concatenated target hidden states (`rows * k * target_hidden` floats)
-    /// to sequence `sid`'s pending buffer, to be projected into draft context KV on the next draft round.
-    pub fn observe_target_hidden(&mut self, sid: u64, rows: usize, concat_hidden: &[f32]) -> Result<(), String> {
+    /// at explicit positions to sequence `sid`.
+    pub fn observe_target_hidden_at(&mut self, sid: u64, positions: &[usize], concat_hidden: &[f32]) -> Result<(), String> {
+        let rows = positions.len();
         if rows == 0 {
             return Ok(());
         }
@@ -831,15 +1113,50 @@ impl DSpineEngine {
                 concat_hidden.len()
             ));
         }
+        let f_rnn = if self.cfg.has_markov_context {
+            let ds = self.dspark.as_ref().ok_or("missing DSpark weights")?;
+            let mix = ds.markov_ctx_mix.as_ref().ok_or("missing markov_ctx_mix.weight")?;
+            let norm = ds.markov_ctx_norm.as_ref().ok_or("missing markov_ctx_norm.weight")?;
+            Some(self.mix_tap_rows(rows, mix, norm, &concat_hidden[..need]))
+        } else {
+            None
+        };
+        let cap = self.cfg.block_size + 1;
+        let h = self.cfg.hidden;
         let state = self.states.entry(sid).or_insert_with(|| SeqState {
             kv: vec![LayerKvCache::default(); self.cfg.layers],
             dev_kv: SeqDeviceKv::default(),
             pending_target_hidden: Vec::new(),
             pending_rows: 0,
+            next_pos: 0,
+            ctx_embd: if f_rnn.is_some() { vec![0.0f32; cap * h] } else { Vec::new() },
+            ctx_pos: if f_rnn.is_some() { vec![None; cap] } else { Vec::new() },
         });
         state.pending_target_hidden.extend_from_slice(&concat_hidden[..need]);
         state.pending_rows += rows;
+        if let Some(&last) = positions.last() {
+            state.next_pos = last + 1;
+        }
+        if let Some(fr) = f_rnn {
+            if state.ctx_pos.len() != cap {
+                state.ctx_embd.resize(cap * h, 0.0);
+                state.ctx_pos.resize(cap, None);
+            }
+            for (t, &pos) in positions.iter().enumerate() {
+                let slot = pos % cap;
+                state.ctx_embd[slot * h..(slot + 1) * h].copy_from_slice(&fr[t * h..(t + 1) * h]);
+                state.ctx_pos[slot] = Some(pos);
+            }
+        }
         Ok(())
+    }
+
+    /// Appends committed concatenated target hidden states (`rows * k * target_hidden` floats)
+    /// to sequence `sid`'s pending buffer, to be projected into draft context KV on the next draft round.
+    pub fn observe_target_hidden(&mut self, sid: u64, rows: usize, concat_hidden: &[f32]) -> Result<(), String> {
+        let start = self.states.get(&sid).map_or(0, |s| s.next_pos);
+        let positions: Vec<usize> = (start..start + rows).collect();
+        self.observe_target_hidden_at(sid, &positions, concat_hidden)
     }
 
     fn ensure_rope_len(&mut self, needed: usize) {
@@ -888,28 +1205,44 @@ impl DSpineEngine {
         target: &RustDecoder,
     ) -> Result<(Vec<i64>, Vec<Option<Dist>>), String> {
         let t_block = draft_len + 1;
+        let h = self.cfg.hidden;
         let row_width = self.cfg.target_layer_ids.len() * self.cfg.target_hidden;
+        let all_sliding = self.cfg.window_flags.iter().all(|&w| w);
 
-        let (ctx_rows, ctx_hidden, prev_pos, prev_ctx_in_blocks) = {
+        let (ctx_rows, ctx_hidden, prev_pos, prev_ctx_in_blocks, f_rnn_anchor) = {
+            let cap = self.cfg.block_size + 1;
             let state = self.states.entry(sid).or_insert_with(|| SeqState {
                 kv: vec![LayerKvCache::default(); self.cfg.layers],
                 dev_kv: SeqDeviceKv::default(),
                 pending_target_hidden: Vec::new(),
                 pending_rows: 0,
+                next_pos: 0,
+                ctx_embd: if self.cfg.has_markov_context { vec![0.0f32; cap * h] } else { Vec::new() },
+                ctx_pos: if self.cfg.has_markov_context { vec![None; cap] } else { Vec::new() },
             });
             let mut rows = state.pending_rows;
             let mut buf = std::mem::take(&mut state.pending_target_hidden);
             state.pending_rows = 0;
 
             let offset = state.dev_kv.total_len;
-            if let Some(w) = self.cfg.sliding_window {
+            if let Some(w) = self.cfg.sliding_window.filter(|_| all_sliding) {
                 if offset == 0 && rows > w {
                     let drop = rows - w;
                     buf.drain(..drop * row_width);
                     rows = w;
                 }
             }
-            (rows, buf, offset, state.dev_kv.ctx_rows_in_blocks)
+            let f_rnn = if self.cfg.has_markov_context {
+                let anchor_pos = history.len().checked_sub(1).ok_or("DSpark requires non-empty history")?;
+                let slot = anchor_pos % cap;
+                if state.ctx_pos.get(slot).copied().flatten() != Some(anchor_pos) {
+                    return Err(format!("missing DSpark Markov context for anchor_pos={anchor_pos}"));
+                }
+                Some(state.ctx_embd[slot * h..(slot + 1) * h].to_vec())
+            } else {
+                None
+            };
+            (rows, buf, offset, state.dev_kv.ctx_rows_in_blocks, f_rnn)
         };
 
         if prev_pos + ctx_rows == 0 {
@@ -917,16 +1250,27 @@ impl DSpineEngine {
         }
         self.ensure_rope_len(prev_pos + ctx_rows + t_block + 8);
 
-        let mut block_ids = vec![self.cfg.mask_token_id; t_block];
-        block_ids[0] = anchor;
-        let block_embed = target.embed_tokens(&block_ids)?;
-        if block_embed.len() != t_block * self.cfg.hidden {
-            return Err(format!(
-                "target embed_tokens returned {} floats for {t_block}x{}",
-                block_embed.len(),
-                self.cfg.hidden
-            ));
-        }
+        let block_embed = self.build_block_embed(anchor, t_block, target)?;
+        let block_ids = if self.bridge.is_some() {
+            let mut ids = vec![self.cfg.mask_token_id; t_block];
+            ids[0] = anchor;
+            Some(ids)
+        } else {
+            None
+        };
+
+        // Precompute per-layer mixed context when using DSpark per-layer ctx_mix/ctx_norm
+        let layer_ctx_mixed: Vec<Option<Vec<f32>>> = if ctx_rows > 0 && self.fc.is_none() {
+            self.layers
+                .iter()
+                .map(|l| match (&l.ctx_mix, &l.ctx_norm) {
+                    (Some(cm), Some(cn)) => Some(self.mix_tap_rows(ctx_rows, cm, cn, &ctx_hidden)),
+                    _ => None,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
 
         let dev = self.dev.as_ref().ok_or("missing DSpine device compute")?;
         let state = self.states.get_mut(&sid).ok_or("missing DSpine sequence state")?;
@@ -947,7 +1291,7 @@ impl DSpineEngine {
             Option<Vec<i32>>,
             Option<Vec<f32>>,
             Option<BridgeStash>,
-            Option<Vec<f32>>,
+            Option<(Vec<i64>, Vec<Option<Dist>>)>,
         );
         let round_result = (|| -> Result<ProposeRoundOut, String> {
             let mut round_blocks = Vec::with_capacity(state.dev_kv.blocks.len() + tail_blocks.len());
@@ -984,22 +1328,26 @@ impl DSpineEngine {
             stream.begin_step();
 
             let pass = (|| -> Result<ProposeRoundOut, String> {
-                let h = self.cfg.hidden;
                 let inter = self.cfg.intermediate;
                 let q_dim = self.cfg.heads * self.cfg.head_dim;
                 let kv_dim = self.cfg.kv_heads * self.cfg.head_dim;
                 let last_layer = self.layers.len() - 1;
 
                 let ctx_proj_buf = if ctx_rows > 0 {
-                    let mut ctx_in = scratch.acquire(ctx_rows * self.fc.cols * 4).map_err(err)?;
-                    stream.upload(&mut ctx_in, f32_slice_as_bytes(&ctx_hidden)).map_err(err)?;
-                    let mut ctx_raw = scratch.acquire(ctx_rows * h * 4).map_err(err)?;
-                    stream.quantized_linear(&mut ctx_raw, &ctx_in, &dev.fc, dev.fc.bias.as_ref()).map_err(err)?;
-                    scratch.recycle(ctx_in);
-                    let mut ctx_proj = scratch.acquire(ctx_rows * h * 4).map_err(err)?;
-                    stream.rms_norm(&mut ctx_proj, &ctx_raw, &dev.hidden_norm, self.cfg.eps).map_err(err)?;
-                    scratch.recycle(ctx_raw);
-                    Some(ctx_proj)
+                    if let (Some(dev_fc), Some(dev_hn)) = (&dev.fc, &dev.hidden_norm) {
+                        let fc_cols = self.fc.as_ref().ok_or("missing fc")?.cols;
+                        let mut ctx_in = scratch.acquire(ctx_rows * fc_cols * 4).map_err(err)?;
+                        stream.upload(&mut ctx_in, f32_slice_as_bytes(&ctx_hidden)).map_err(err)?;
+                        let mut ctx_raw = scratch.acquire(ctx_rows * h * 4).map_err(err)?;
+                        stream.quantized_linear(&mut ctx_raw, &ctx_in, dev_fc, dev_fc.bias.as_ref()).map_err(err)?;
+                        scratch.recycle(ctx_in);
+                        let mut ctx_proj = scratch.acquire(ctx_rows * h * 4).map_err(err)?;
+                        stream.rms_norm(&mut ctx_proj, &ctx_raw, dev_hn, self.cfg.eps).map_err(err)?;
+                        scratch.recycle(ctx_raw);
+                        Some(ctx_proj)
+                    } else {
+                        None
+                    }
                 } else {
                     None
                 };
@@ -1018,32 +1366,32 @@ impl DSpineEngine {
                     cos: Arc::clone(&dev.rope_tables.0),
                     sin: Arc::clone(&dev.rope_tables.1),
                 };
-                let attn_params = AttentionParams {
-                    num_heads: self.cfg.heads,
-                    num_kv_heads: self.cfg.kv_heads,
-                    head_dim: self.cfg.head_dim,
-                    value_dim: self.cfg.head_dim,
-                    stride,
-                    block_size: DRAFT_KV_BLOCK_SIZE,
-                    scale: 1.0 / (self.cfg.head_dim as f32).sqrt(),
-                    softcap: None,
-                    window: self.cfg.sliding_window,
-                    chunk: None,
-                    sinks: None,
-                    alibi_slopes: None,
-                };
 
                 let mut last_stash: Option<BridgeStash> = None;
                 let mut host_tail_fallback: Option<Vec<f32>> = None;
 
                 for (l_idx, dl) in dev.layers.iter().enumerate() {
+                    let attn_params = AttentionParams {
+                        num_heads: self.cfg.heads,
+                        num_kv_heads: self.cfg.kv_heads,
+                        head_dim: self.cfg.head_dim,
+                        value_dim: self.cfg.head_dim,
+                        stride,
+                        block_size: DRAFT_KV_BLOCK_SIZE,
+                        scale: 1.0 / (self.cfg.head_dim as f32).sqrt(),
+                        softcap: None,
+                        window: if self.cfg.window_flags[l_idx] { self.cfg.sliding_window } else { None },
+                        chunk: None,
+                        sinks: None,
+                        alibi_slopes: None,
+                    };
+
                     let mut q_buf = scratch.acquire(t_block * q_dim * 4).map_err(err)?;
                     let mut k_buf = scratch.acquire(t_block * kv_dim * 4).map_err(err)?;
-                    let v_buf = scratch.acquire(t_block * kv_dim * 4).map_err(err)?;
+                    let mut v_mut = scratch.acquire(t_block * kv_dim * 4).map_err(err)?;
 
                     stream.quantized_linear(&mut q_buf, &x_in_buf, &dl.q_proj, dl.q_proj.bias.as_ref()).map_err(err)?;
                     stream.quantized_linear(&mut k_buf, &x_in_buf, &dl.k_proj, dl.k_proj.bias.as_ref()).map_err(err)?;
-                    let mut v_mut = v_buf;
                     stream.quantized_linear(&mut v_mut, &x_in_buf, &dl.v_proj, dl.v_proj.bias.as_ref()).map_err(err)?;
 
                     if let Some(qn) = &dl.q_norm {
@@ -1054,12 +1402,26 @@ impl DSpineEngine {
                     }
                     stream.rope(&mut q_buf, &mut k_buf, &blk_positions, &rope_params).map_err(err)?;
 
-                    if let Some(ctx_proj) = ctx_proj_buf.as_ref() {
+                    if ctx_rows > 0 {
+                        let mut temp_ctx_buf: Option<DeviceBuffer> = None;
+                        let (ctx_in_ref, k_w, v_w, k_n) = if let Some(ctx_proj) = ctx_proj_buf.as_ref() {
+                            (ctx_proj, &dl.k_proj, &dl.v_proj, dl.k_norm.as_ref())
+                        } else if let (Some(Some(host_mixed)), Some(kc_w), Some(vc_w)) = (layer_ctx_mixed.get(l_idx), dl.k_ctx_proj.as_ref(), dl.v_ctx_proj.as_ref()) {
+                            let mut buf = scratch.acquire(ctx_rows * h * 4).map_err(err)?;
+                            stream.upload(&mut buf, f32_slice_as_bytes(host_mixed)).map_err(err)?;
+                            temp_ctx_buf = Some(buf);
+                            (temp_ctx_buf.as_ref().unwrap(), kc_w, vc_w, dl.k_ctx_norm.as_ref())
+                        } else {
+                            return Err(format!("layer {l_idx}: missing context projection"));
+                        };
                         let mut k_ctx = scratch.acquire(ctx_rows * kv_dim * 4).map_err(err)?;
                         let mut v_ctx = scratch.acquire(ctx_rows * kv_dim * 4).map_err(err)?;
-                        stream.quantized_linear(&mut k_ctx, ctx_proj, &dl.k_proj, dl.k_proj.bias.as_ref()).map_err(err)?;
-                        stream.quantized_linear(&mut v_ctx, ctx_proj, &dl.v_proj, dl.v_proj.bias.as_ref()).map_err(err)?;
-                        if let Some(kn) = &dl.k_norm {
+                        stream.quantized_linear(&mut k_ctx, ctx_in_ref, k_w, k_w.bias.as_ref()).map_err(err)?;
+                        stream.quantized_linear(&mut v_ctx, ctx_in_ref, v_w, v_w.bias.as_ref()).map_err(err)?;
+                        if let Some(tb) = temp_ctx_buf {
+                            scratch.recycle(tb);
+                        }
+                        if let Some(kn) = k_n {
                             device_rms_inplace_buf(&mut **stream, &mut scratch, &mut k_ctx, kn, self.cfg.eps)?;
                         }
                         let mut dummy_q = scratch.acquire(ctx_rows * q_dim * 4).map_err(err)?;
@@ -1105,7 +1467,7 @@ impl DSpineEngine {
                     scratch.recycle(act_buf);
 
                     let mut handled_next = false;
-                    if let Some(bridge) = &self.bridge {
+                    if let (Some(bridge), Some(bids)) = (&self.bridge, &block_ids) {
                         if bridge.active_layers.contains(&l_idx) {
                             let mut host_h = vec![0.0f32; t_block * h];
                             stream.download(f32_slice_as_bytes_mut(&mut host_h), &residual_buf).map_err(err)?;
@@ -1119,7 +1481,7 @@ impl DSpineEngine {
                                 bridge,
                                 &self.cfg,
                                 &host_h,
-                                &block_ids,
+                                bids,
                                 t_block,
                                 l_idx,
                                 next_norm_w,
@@ -1153,12 +1515,39 @@ impl DSpineEngine {
                 }
                 scratch.recycle(residual_buf);
 
-                let greedy_dflash = !self.cfg.has_bridge && params.argmax_only();
                 if let Some(host_tail) = host_tail_fallback {
                     // Active bridge on last layer already normalized tail rows on host into `host_tail`.
                     stream.upload(&mut x_in_buf.slice(h * 4, draft_len * h * 4).map_err(err)?, f32_slice_as_bytes(&host_tail)).map_err(err)?;
                 }
                 let tail_buf = x_in_buf.slice(h * 4, draft_len * h * 4).map_err(err)?;
+
+                if self.cfg.has_markov_context {
+                    let f_rnn = f_rnn_anchor.as_deref().ok_or("missing f_rnn anchor context")?;
+                    let ds = self.dspark.as_ref().ok_or("missing DSpark weights")?;
+                    let mut cur_tail = vec![0.0f32; draft_len * h];
+                    stream.download(f32_slice_as_bytes_mut(&mut cur_tail), &tail_buf).map_err(err)?;
+                    let base_head = target.head_logits_device(&mut **stream, &mut scratch, &tail_buf, draft_len)?;
+                    scratch.recycle(x_in_buf);
+                    let out = dspark_sample_device(
+                        &mut **stream,
+                        &mut scratch,
+                        ds,
+                        dev.joint_proj.as_ref(),
+                        dev.markov_w2.as_ref(),
+                        &self.cfg,
+                        &cur_tail,
+                        f_rnn,
+                        base_head,
+                        anchor,
+                        draft_len,
+                        params,
+                        sampler,
+                        history,
+                    )?;
+                    return Ok((None, None, last_stash, Some(out)));
+                }
+
+                let greedy_dflash = !self.cfg.has_bridge && params.argmax_only();
                 let head_res = target.head_logits_or_argmax_device(
                     &mut **stream,
                     &mut scratch,
@@ -1169,7 +1558,10 @@ impl DSpineEngine {
                 scratch.recycle(x_in_buf);
                 match head_res? {
                     Ok(ids) => Ok((Some(ids), None, last_stash, None)),
-                    Err(logits) => Ok((None, Some(logits), last_stash, None)),
+                    Err(mut logits) => {
+                        apply_softcap(&mut logits, self.cfg.logit_softcap);
+                        Ok((None, Some(logits), last_stash, None))
+                    }
                 }
             })();
 
@@ -1178,11 +1570,11 @@ impl DSpineEngine {
         })();
 
         release_kv_blocks(&dev.free_blocks, &tail_blocks);
-        let (greedy_ids, logits, last_stash, _) = round_result?;
+        let (greedy_ids, logits, last_stash, markov_out) = round_result?;
 
         state.dev_kv.ctx_rows_in_blocks = ctx_end;
         state.dev_kv.total_len += ctx_rows;
-        if let Some(w) = self.cfg.sliding_window {
+        if let Some(w) = self.cfg.sliding_window.filter(|_| all_sliding) {
             while state.dev_kv.ctx_rows_in_blocks >= w + DRAFT_KV_BLOCK_SIZE {
                 let dropped = state.dev_kv.blocks.remove(0);
                 release_kv_blocks(&dev.free_blocks, &[dropped]);
@@ -1190,6 +1582,9 @@ impl DSpineEngine {
             }
         }
 
+        if let Some(out) = markov_out {
+            return Ok(out);
+        }
         if let Some(bridge) = &self.bridge {
             let stash = last_stash.ok_or("DSpine last layer did not populate refinement stash")?;
             let logits = logits.ok_or("DSpine refine_tail expected full logits")?;
@@ -1227,28 +1622,44 @@ impl DSpineEngine {
         target: &RustDecoder,
     ) -> Result<(Vec<i64>, Vec<Option<Dist>>), String> {
         let t_block = draft_len + 1;
+        let h = self.cfg.hidden;
         let row_width = self.cfg.target_layer_ids.len() * self.cfg.target_hidden;
+        let all_sliding = self.cfg.window_flags.iter().all(|&w| w);
 
-        let (ctx_rows, ctx_hidden, prev_pos) = {
+        let (ctx_rows, ctx_hidden, prev_pos, f_rnn_anchor) = {
+            let cap = self.cfg.block_size + 1;
             let state = self.states.entry(sid).or_insert_with(|| SeqState {
                 kv: vec![LayerKvCache::default(); self.cfg.layers],
                 dev_kv: SeqDeviceKv::default(),
                 pending_target_hidden: Vec::new(),
                 pending_rows: 0,
+                next_pos: 0,
+                ctx_embd: if self.cfg.has_markov_context { vec![0.0f32; cap * h] } else { Vec::new() },
+                ctx_pos: if self.cfg.has_markov_context { vec![None; cap] } else { Vec::new() },
             });
             let mut rows = state.pending_rows;
             let mut buf = std::mem::take(&mut state.pending_target_hidden);
             state.pending_rows = 0;
 
             let offset = state.kv.first().map_or(0, |c| c.total_len);
-            if let Some(w) = self.cfg.sliding_window {
+            if let Some(w) = self.cfg.sliding_window.filter(|_| all_sliding) {
                 if offset == 0 && rows > w {
                     let drop = rows - w;
                     buf.drain(..drop * row_width);
                     rows = w;
                 }
             }
-            (rows, buf, offset)
+            let f_rnn = if self.cfg.has_markov_context {
+                let anchor_pos = history.len().checked_sub(1).ok_or("DSpark requires non-empty history")?;
+                let slot = anchor_pos % cap;
+                if state.ctx_pos.get(slot).copied().flatten() != Some(anchor_pos) {
+                    return Err(format!("missing DSpark Markov context for anchor_pos={anchor_pos}"));
+                }
+                Some(state.ctx_embd[slot * h..(slot + 1) * h].to_vec())
+            } else {
+                None
+            };
+            (rows, buf, offset, f_rnn)
         };
 
         if prev_pos + ctx_rows == 0 {
@@ -1257,69 +1668,82 @@ impl DSpineEngine {
         self.ensure_rope_len(prev_pos + ctx_rows + t_block + 8);
 
         let ctx_proj = if ctx_rows > 0 {
-            let mut projected = self.fc.forward(&ctx_hidden)?;
-            rms_norm_rows_inplace(&mut projected, &self.hidden_norm, self.cfg.eps, self.cfg.hidden);
-            Some(projected)
+            if let (Some(fc), Some(hn)) = (&self.fc, &self.hidden_norm) {
+                let mut projected = fc.forward(&ctx_hidden)?;
+                rms_norm_rows_inplace(&mut projected, hn, self.cfg.eps, h);
+                Some(projected)
+            } else {
+                None
+            }
         } else {
             None
         };
 
-        let mut block_ids = vec![self.cfg.mask_token_id; t_block];
-        block_ids[0] = anchor;
-        let block_embed = target.embed_tokens(&block_ids)?;
-        if block_embed.len() != t_block * self.cfg.hidden {
-            return Err(format!(
-                "target embed_tokens returned {} floats for {t_block}x{}",
-                block_embed.len(),
-                self.cfg.hidden
-            ));
-        }
+        let block_embed = self.build_block_embed(anchor, t_block, target)?;
+        let block_ids = if self.bridge.is_some() {
+            let mut ids = vec![self.cfg.mask_token_id; t_block];
+            ids[0] = anchor;
+            Some(ids)
+        } else {
+            None
+        };
 
         let mut residual = block_embed;
-        let mut x_in = rms_norm_rows_to(
-            &residual,
-            &self.layers[0].attn_norm,
-            self.cfg.eps,
-            self.cfg.hidden,
-        );
+        let mut x_in = rms_norm_rows_to(&residual, &self.layers[0].attn_norm, self.cfg.eps, h);
         let mut input_normed = true;
         let mut last_stash: Option<BridgeStash> = None;
+
+        let last_layer = self.layers.len() - 1;
+        let layer_ctx_mixed: Vec<Option<Vec<f32>>> = if ctx_rows > 0 && ctx_proj.is_none() {
+            self.layers
+                .iter()
+                .map(|l| match (&l.ctx_mix, &l.ctx_norm) {
+                    (Some(cm), Some(cn)) => Some(self.mix_tap_rows(ctx_rows, cm, cn, &ctx_hidden)),
+                    _ => None,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
 
         let state = self
             .states
             .get_mut(&sid)
             .ok_or("missing DSpine sequence state")?;
-        let last_layer = self.layers.len() - 1;
 
         for (l_idx, layer) in self.layers.iter().enumerate() {
             if !input_normed {
-                x_in = rms_norm_rows_to(&residual, &layer.attn_norm, self.cfg.eps, self.cfg.hidden);
+                x_in = rms_norm_rows_to(&residual, &layer.attn_norm, self.cfg.eps, h);
             }
+            let layer_window = if self.cfg.window_flags[l_idx] { self.cfg.sliding_window } else { None };
+            let layer_mixed_ref = layer_ctx_mixed.get(l_idx).and_then(Option::as_deref);
             let attn_out = draft_layer_attention(
                 layer,
                 &self.cfg,
                 &x_in,
                 ctx_proj.as_deref(),
+                layer_mixed_ref,
+                layer_window,
                 ctx_rows,
                 t_block,
                 &self.rope,
                 &mut state.kv[l_idx],
             )?;
-            let mut h = residual;
-            for (dst, a) in h.iter_mut().zip(&attn_out) {
+            let mut res = residual;
+            for (dst, a) in res.iter_mut().zip(&attn_out) {
                 *dst += *a;
             }
-            let ffn_in = rms_norm_rows_to(&h, &layer.ffn_norm, self.cfg.eps, self.cfg.hidden);
+            let ffn_in = rms_norm_rows_to(&res, &layer.ffn_norm, self.cfg.eps, h);
             let mut gate = layer.gate_proj.forward(&ffn_in)?;
             let up = layer.up_proj.forward(&ffn_in)?;
             crate::cpu_elementwise::swiglu(&mut gate, &up);
             let mlp_out = layer.down_proj.forward(&gate)?;
-            for (dst, m) in h.iter_mut().zip(&mlp_out) {
+            for (dst, m) in res.iter_mut().zip(&mlp_out) {
                 *dst += *m;
             }
 
             input_normed = false;
-            if let Some(bridge) = &self.bridge {
+            if let (Some(bridge), Some(bids)) = (&self.bridge, &block_ids) {
                 if bridge.active_layers.contains(&l_idx) {
                     let next_norm_w = if l_idx < last_layer {
                         &self.layers[l_idx + 1].attn_norm
@@ -1330,8 +1754,8 @@ impl DSpineEngine {
                     let (next_in, next_res, filled_stash) = bridge_forward(
                         bridge,
                         &self.cfg,
-                        &h,
-                        &block_ids,
+                        &res,
+                        bids,
                         t_block,
                         l_idx,
                         next_norm_w,
@@ -1345,18 +1769,35 @@ impl DSpineEngine {
                     }
                     input_normed = true;
                 } else {
-                    residual = h;
+                    residual = res;
                 }
             } else {
-                residual = h;
+                residual = res;
             }
         }
 
         if !input_normed {
-            x_in = rms_norm_rows_to(&residual, &self.output_norm, self.cfg.eps, self.cfg.hidden);
+            x_in = rms_norm_rows_to(&residual, &self.output_norm, self.cfg.eps, h);
         }
 
-        let norm_tail_rows = &x_in[self.cfg.hidden..]; // [draft_len, H]
+        let norm_tail_rows = &x_in[h..]; // [draft_len, H]
+        if self.cfg.has_markov_context {
+            let f_rnn = f_rnn_anchor.as_deref().ok_or("missing f_rnn anchor context")?;
+            let ds = self.dspark.as_ref().ok_or("missing DSpark weights")?;
+            let base_logits = target.head_logits(norm_tail_rows)?;
+            return dspark_sample_host(
+                ds,
+                &self.cfg,
+                norm_tail_rows,
+                f_rnn,
+                &base_logits,
+                anchor,
+                draft_len,
+                params,
+                sampler,
+                history,
+            );
+        }
         if let Some(bridge) = &self.bridge {
             let stash = last_stash.ok_or("DSpine last layer did not populate refinement stash")?;
             let logits = target.head_logits(norm_tail_rows)?;
@@ -1373,10 +1814,229 @@ impl DSpineEngine {
                 target,
             )
         } else {
-            let logits = target.head_logits(norm_tail_rows)?;
+            let mut logits = target.head_logits(norm_tail_rows)?;
+            apply_softcap(&mut logits, self.cfg.logit_softcap);
             dflash_sample_from_logits(&logits, draft_len, params, sampler, history)
         }
     }
+}
+
+fn apply_softcap(logits: &mut [f32], softcap: Option<f32>) {
+    if let Some(cap) = softcap {
+        if cap > 0.0 {
+            let inv = cap.recip();
+            for v in logits.iter_mut() {
+                *v = cap * (*v * inv).tanh();
+            }
+        }
+    }
+}
+
+fn dspark_gru_step(
+    joint_out: &[f32],
+    state: &mut [f32],
+    markov_out: &mut [f32],
+    rank: usize,
+) {
+    let g = &joint_out[..rank];
+    let c = &joint_out[rank..2 * rank];
+    let m_in = &joint_out[2 * rank..3 * rank];
+    for i in 0..rank {
+        let cand = c[i].tanh();
+        let gate = 1.0 / (1.0 + (-g[i]).exp());
+        state[i] = cand + gate * (state[i] - cand);
+        markov_out[i] = m_in[i].tanh();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dspark_sample_host(
+    ds: &DSparkWeights,
+    cfg: &DSpineConfig,
+    cur_tail: &[f32],
+    f_rnn: &[f32],
+    base_logits: &[f32],
+    anchor: i64,
+    draft_len: usize,
+    params: &SamplingParams,
+    sampler: &mut SamplingState,
+    history: &[i64],
+) -> Result<(Vec<i64>, Vec<Option<Dist>>), String> {
+    let jp = ds.joint_proj.as_ref().ok_or("missing joint_proj")?;
+    let w1 = ds.markov_w1.as_ref().ok_or("missing markov_w1")?;
+    let w2 = ds.markov_w2.as_ref().ok_or("missing markov_w2")?;
+    let r = cfg.markov_rank;
+    let h = cfg.hidden;
+    let vocab = base_logits.len().checked_div(draft_len).unwrap_or(0);
+    if vocab == 0 {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let greedy = params.argmax_only();
+    let mut state = vec![0.0f32; r];
+    let mut w1_prev = vec![0.0f32; r];
+    let mut joint_in = vec![0.0f32; 2 * r + 2 * h];
+    let mut markov = vec![0.0f32; r];
+    let mut logits_i = vec![0.0f32; vocab];
+    let mut prev = anchor;
+    let mut tokens = Vec::with_capacity(draft_len);
+    let mut dists = Vec::with_capacity(draft_len);
+
+    for i in 0..draft_len {
+        let p_idx = usize::try_from(prev).map_err(|_| format!("negative token id {prev}"))?;
+        lookup_linear_row(w1, p_idx, &mut w1_prev)?;
+        joint_in[..r].copy_from_slice(&state);
+        joint_in[r..2 * r].copy_from_slice(&w1_prev);
+        joint_in[2 * r..2 * r + h].copy_from_slice(&cur_tail[i * h..(i + 1) * h]);
+        joint_in[2 * r + h..].copy_from_slice(f_rnn);
+
+        let joint_out = jp.forward(&joint_in)?;
+        dspark_gru_step(&joint_out, &mut state, &mut markov, r);
+
+        let ml = w2.forward(&markov)?;
+        let base_row = &base_logits[i * vocab..(i + 1) * vocab];
+        for ((dst, &b), &m) in logits_i.iter_mut().zip(base_row).zip(&ml) {
+            *dst = b + m;
+        }
+        apply_softcap(&mut logits_i, cfg.logit_softcap);
+
+        let tok = if greedy {
+            dists.push(None);
+            sampling::argmax(&logits_i) as i64
+        } else {
+            let dist = processed_distribution(&logits_i, history, params, 0.0);
+            let u = sampler.next_uniform();
+            let (t, _) = select_from(&dist, u);
+            dists.push(Some(dist));
+            t as i64
+        };
+        tokens.push(tok);
+        prev = tok;
+    }
+    Ok((tokens, dists))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dspark_sample_device(
+    stream: &mut dyn Stream,
+    scratch: &mut BufferPool,
+    ds: &DSparkWeights,
+    dev_jp: Option<&DeviceWeight>,
+    dev_w2: Option<&DeviceWeight>,
+    cfg: &DSpineConfig,
+    cur_tail: &[f32],
+    f_rnn: &[f32],
+    base_head: Result<DeviceBuffer, Vec<f32>>,
+    anchor: i64,
+    draft_len: usize,
+    params: &SamplingParams,
+    sampler: &mut SamplingState,
+    history: &[i64],
+) -> Result<(Vec<i64>, Vec<Option<Dist>>), String> {
+    let (Some(base_buf), Some(w2_dev)) = (base_head.as_ref().ok(), dev_w2) else {
+        let host_base = match base_head {
+            Ok(buf) => {
+                let mut v = vec![0.0f32; buf.size / 4];
+                stream.download(f32_slice_as_bytes_mut(&mut v), &buf).map_err(|e| e.to_string())?;
+                scratch.recycle(buf);
+                v
+            }
+            Err(v) => v,
+        };
+        return dspark_sample_host(ds, cfg, cur_tail, f_rnn, &host_base, anchor, draft_len, params, sampler, history);
+    };
+
+    let err = |e: crate::backend::BackendError| e.to_string();
+    let jp_host = ds.joint_proj.as_ref().ok_or("missing joint_proj")?;
+    let w1 = ds.markov_w1.as_ref().ok_or("missing markov_w1")?;
+    let r = cfg.markov_rank;
+    let h = cfg.hidden;
+    let vocab = base_buf.size / (draft_len * 4);
+    if vocab == 0 {
+        scratch.recycle(base_head.unwrap());
+        return Ok((Vec::new(), Vec::new()));
+    }
+
+    let greedy = params.argmax_only();
+    let mut state = vec![0.0f32; r];
+    let mut w1_prev = vec![0.0f32; r];
+    let mut joint_in = vec![0.0f32; 2 * r + 2 * h];
+    let mut joint_out_host = vec![0.0f32; 3 * r];
+    let mut markov = vec![0.0f32; r];
+    let mut prev = anchor;
+    let mut tokens = Vec::with_capacity(draft_len);
+    let mut dists = Vec::with_capacity(draft_len);
+
+    let mut jp_in_buf = scratch.acquire(joint_in.len() * 4).map_err(err)?;
+    let mut jp_out_buf = scratch.acquire(3 * r * 4).map_err(err)?;
+    let mut markov_buf = scratch.acquire(r * 4).map_err(err)?;
+    let mut row_logits_buf = scratch.acquire(vocab * 4).map_err(err)?;
+    let mut host_logits = if !greedy { vec![0.0f32; vocab] } else { Vec::new() };
+
+    for i in 0..draft_len {
+        let p_idx = usize::try_from(prev).map_err(|_| format!("negative token id {prev}"))?;
+        lookup_linear_row(w1, p_idx, &mut w1_prev)?;
+        joint_in[..r].copy_from_slice(&state);
+        joint_in[r..2 * r].copy_from_slice(&w1_prev);
+        joint_in[2 * r..2 * r + h].copy_from_slice(&cur_tail[i * h..(i + 1) * h]);
+        joint_in[2 * r + h..].copy_from_slice(f_rnn);
+
+        if let Some(jp_w) = dev_jp {
+            stream.upload(&mut jp_in_buf, f32_slice_as_bytes(&joint_in)).map_err(err)?;
+            stream.quantized_linear(&mut jp_out_buf, &jp_in_buf, jp_w, jp_w.bias.as_ref()).map_err(err)?;
+            stream.download(f32_slice_as_bytes_mut(&mut joint_out_host), &jp_out_buf).map_err(err)?;
+        } else {
+            joint_out_host = jp_host.forward(&joint_in)?;
+        }
+        dspark_gru_step(&joint_out_host, &mut state, &mut markov, r);
+
+        stream.upload(&mut markov_buf, f32_slice_as_bytes(&markov)).map_err(err)?;
+        stream.quantized_linear_wide(&mut row_logits_buf, &markov_buf, w2_dev, w2_dev.bias.as_ref()).map_err(err)?;
+        let base_row = base_buf.slice(i * vocab * 4, vocab * 4).map_err(err)?;
+        stream.residual_add(&mut row_logits_buf, &base_row, 1.0).map_err(err)?;
+
+        let tok = if greedy {
+            match stream.argmax_rows(&row_logits_buf, 1, vocab) {
+                Ok(ids) => {
+                    dists.push(None);
+                    i64::from(ids[0])
+                }
+                Err(crate::backend::BackendError::UnsupportedOperation(_)) => {
+                    if host_logits.is_empty() {
+                        host_logits.resize(vocab, 0.0);
+                    }
+                    stream.download(f32_slice_as_bytes_mut(&mut host_logits), &row_logits_buf).map_err(err)?;
+                    apply_softcap(&mut host_logits, cfg.logit_softcap);
+                    dists.push(None);
+                    sampling::argmax(&host_logits) as i64
+                }
+                Err(e) => {
+                    scratch.recycle(jp_in_buf);
+                    scratch.recycle(jp_out_buf);
+                    scratch.recycle(markov_buf);
+                    scratch.recycle(row_logits_buf);
+                    scratch.recycle(base_head.unwrap());
+                    return Err(e.to_string());
+                }
+            }
+        } else {
+            stream.download(f32_slice_as_bytes_mut(&mut host_logits), &row_logits_buf).map_err(err)?;
+            apply_softcap(&mut host_logits, cfg.logit_softcap);
+            let dist = processed_distribution(&host_logits, history, params, 0.0);
+            let u = sampler.next_uniform();
+            let (t, _) = select_from(&dist, u);
+            dists.push(Some(dist));
+            t as i64
+        };
+        tokens.push(tok);
+        prev = tok;
+    }
+
+    scratch.recycle(jp_in_buf);
+    scratch.recycle(jp_out_buf);
+    scratch.recycle(markov_buf);
+    scratch.recycle(row_logits_buf);
+    scratch.recycle(base_head.unwrap());
+    Ok((tokens, dists))
 }
 
 fn rms_norm_rows_inplace(x: &mut [f32], weight: &[f32], eps: f32, cols: usize) {
@@ -1433,6 +2093,8 @@ fn draft_layer_attention(
     cfg: &DSpineConfig,
     x_in: &[f32],
     ctx_proj: Option<&[f32]>,
+    ctx_mixed: Option<&[f32]>,
+    layer_window: Option<usize>,
     ctx_rows: usize,
     t_block: usize,
     rope: &RopeTables,
@@ -1457,15 +2119,23 @@ fn draft_layer_attention(
     apply_neox_rope_rows(&mut q, t_block, cfg.heads, cfg.head_dim, rope, blk_pos);
     apply_neox_rope_rows(&mut k_blk, t_block, cfg.kv_heads, cfg.head_dim, rope, blk_pos);
 
-    if let Some(ctx) = ctx_proj {
-        if ctx_rows > 0 {
+    if ctx_rows > 0 {
+        if let Some(ctx) = ctx_proj {
             let mut k_ctx = layer.k_proj.forward(ctx)?;
             let v_ctx = layer.v_proj.forward(ctx)?;
             if let Some(kn) = &layer.k_norm {
                 rms_norm_rows_inplace(&mut k_ctx, kn, cfg.eps, cfg.head_dim);
             }
             apply_neox_rope_rows(&mut k_ctx, ctx_rows, cfg.kv_heads, cfg.head_dim, rope, offset);
-            cache.append(&k_ctx, &v_ctx, ctx_rows, kv_dim, cfg.sliding_window);
+            cache.append(&k_ctx, &v_ctx, ctx_rows, kv_dim, layer_window);
+        } else if let (Some(ctx), Some(kc_p), Some(vc_p)) = (ctx_mixed, &layer.k_ctx_proj, &layer.v_ctx_proj) {
+            let mut k_ctx = kc_p.forward(ctx)?;
+            let v_ctx = vc_p.forward(ctx)?;
+            if let Some(kn) = &layer.k_ctx_norm {
+                rms_norm_rows_inplace(&mut k_ctx, kn, cfg.eps, cfg.head_dim);
+            }
+            apply_neox_rope_rows(&mut k_ctx, ctx_rows, cfg.kv_heads, cfg.head_dim, rope, offset);
+            cache.append(&k_ctx, &v_ctx, ctx_rows, kv_dim, layer_window);
         }
     }
 
@@ -1490,9 +2160,7 @@ fn draft_layer_attention(
             let mut active = 0usize;
 
             // Context keys come first [0..cached_rows], then block keys [cached_rows..cached_rows+t_block].
-            let min_kpos = cfg
-                .sliding_window
-                .map_or(0, |w| (qpos + 1).saturating_sub(w));
+            let min_kpos = layer_window.map_or(0, |w| (qpos + 1).saturating_sub(w));
             let max_kpos = if cfg.block_causal { qpos } else { blk_pos + t_block - 1 };
 
             for ki in 0..cached_rows {
@@ -2091,10 +2759,14 @@ mod tests {
             block_size: t_block,
             mask_token_id: 11,
             target_layer_ids: vec![0],
-            num_target_layers: 2,
+            num_target_layers: Some(2),
             target_hidden: h,
             block_causal: true,
             sliding_window: None,
+            window_flags: vec![false; layers],
+            sample_from_anchor: true,
+            has_markov_context: false,
+            logit_softcap: None,
             has_bridge: true,
             code_size: c,
             rank: r,
@@ -2102,6 +2774,7 @@ mod tests {
             head_topk: 4,
             feature_layers: vec![0, 1],
             terminal_residual_rank: 0,
+            markov_rank: 0,
         };
         let next_norm_w: Vec<f32> = (0..h).map(|i| 0.8 + i as f32 * 0.05).collect();
         let raw: Vec<f32> = (0..t_block * h).map(|i| ((i as f32) * 0.31).sin()).collect();

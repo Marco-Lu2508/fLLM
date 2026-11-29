@@ -3333,11 +3333,13 @@ impl InferenceRuntime {
                 for (sid, mut items) in per_seq {
                     items.sort_by_key(|(pos, _)| *pos);
                     let count = items.len();
+                    let mut pos_vec = Vec::with_capacity(count);
                     let mut buf = Vec::with_capacity(count * width);
-                    for (_, slice) in items {
+                    for (pos, slice) in items {
+                        pos_vec.push(pos);
                         buf.extend_from_slice(slice);
                     }
-                    dspine.observe_target_hidden(sid as u64, count, &buf)?;
+                    dspine.observe_target_hidden_at(sid as u64, &pos_vec, &buf)?;
                 }
             }
         }

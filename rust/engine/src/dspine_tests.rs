@@ -1018,4 +1018,185 @@ fn step37_plain_moe_and_value_moe_match_host_on_backend() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn dspark_markov_draft_matches_host_and_device_with_window_pattern() {
+    use fllm_checkpoint::gguf::{write_to, Meta, OutTensor};
+    use fllm_checkpoint::safetensors::Payload;
+
+    let dir = scratch("dspark-markov");
+    let target_gguf = build_gguf(&dir.join("t-qwen3"), Arch::Qwen3, Encoding::F32, 0x5151);
+    let target_model = GgufModel::load(target_gguf.to_str().unwrap(), 64, 4, 2).unwrap();
+
+    let (h, heads, kvh, hd, ff, layers, vocab) = (HIDDEN, HEADS, KV_HEADS, HEAD_DIM, INTER, 3usize, VOCAB);
+    let (q_dim, kv_dim, block_size, rank, swa_win) = (heads * hd, kvh * hd, 4usize, 16usize, 3usize);
+    let target_layers = vec![0u32, 1u32, LAYERS as u32]; // includes tap == LAYERS!
+    let k_taps = target_layers.len();
+    let window_flags = vec![true, false, true];
+
+    let mut rng = Rng(0x7359);
+    let f32_t = |name: &str, dims: Vec<u64>, data: &[f32]| -> OutTensor {
+        let mut bytes = Vec::with_capacity(data.len() * 4);
+        for v in data {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        let data_len = bytes.len() as u64;
+        OutTensor {
+            name: name.to_owned(),
+            dims,
+            source_dtype: "F32".into(),
+            dtype: "F32".into(),
+            data: Payload::Owned(std::sync::Arc::new(Vec::new()), 0..0),
+            packed: None,
+            data_len,
+            source_for_output: None,
+            add: 0.0,
+            owned: Some(bytes),
+            parts: Vec::new(),
+        }
+    };
+    let bf16_t = |name: &str, dims: Vec<u64>, data: &[f32]| -> OutTensor {
+        let mut bytes = Vec::with_capacity(data.len() * 2);
+        for v in data {
+            bytes.extend_from_slice(&((v.to_bits() >> 16) as u16).to_le_bytes());
+        }
+        let data_len = bytes.len() as u64;
+        OutTensor {
+            name: name.to_owned(),
+            dims,
+            source_dtype: "BF16".into(),
+            dtype: "BF16".into(),
+            data: Payload::Owned(std::sync::Arc::new(Vec::new()), 0..0),
+            packed: None,
+            data_len,
+            source_for_output: None,
+            add: 0.0,
+            owned: Some(bytes),
+            parts: Vec::new(),
+        }
+    };
+
+    let meta = vec![
+        ("general.architecture".into(), Meta::Str("dflash".into())),
+        ("dflash.block_count".into(), Meta::U32(layers as u32)),
+        ("dflash.embedding_length".into(), Meta::U32(h as u32)),
+        ("dflash.feed_forward_length".into(), Meta::U32(ff as u32)),
+        ("dflash.attention.head_count".into(), Meta::U32(heads as u32)),
+        ("dflash.attention.head_count_kv".into(), Meta::U32(kvh as u32)),
+        ("dflash.attention.key_length".into(), Meta::U32(hd as u32)),
+        ("dflash.attention.value_length".into(), Meta::U32(hd as u32)),
+        ("dflash.rope.dimension_count".into(), Meta::U32(hd as u32)),
+        ("dflash.rope.freq_base".into(), Meta::F32(1_000_000.0)),
+        ("dflash.attention.layer_norm_rms_epsilon".into(), Meta::F32(1e-6)),
+        ("dflash.attention.sliding_window".into(), Meta::U32(swa_win as u32)),
+        ("dflash.attention.sliding_window_pattern".into(), Meta::Bools(window_flags)),
+        ("dflash.final_logit_softcapping".into(), Meta::F32(30.0)),
+        ("dflash.block_size".into(), Meta::U32(block_size as u32)),
+        ("dflash.target_layers".into(), Meta::U32s(target_layers)),
+        ("dflash.sample_from_anchor".into(), Meta::Bool(false)),
+        ("dflash.has_confidence_head".into(), Meta::Bool(false)),
+        ("dflash.has_markov_context".into(), Meta::Bool(true)),
+    ];
+
+    let jp_in = 2 * h + 2 * rank;
+    let mut tensors = vec![
+        f32_t("token_embd_norm.weight", vec![h as u64], &vec![1.1; h]),
+        f32_t("mask_embd.weight", vec![h as u64, (block_size - 1) as u64], &rng.vec((block_size - 1) * h, 0.15)),
+        f32_t("markov_ctx_mix.weight", vec![k_taps as u64], &rng.vec(k_taps, 0.4)),
+        f32_t("markov_ctx_norm.weight", vec![h as u64], &vec![1.0; h]),
+        f32_t("output_norm.weight", vec![h as u64], &vec![1.0; h]),
+        bf16_t("joint_proj.weight", vec![jp_in as u64, (3 * rank) as u64], &rng.vec(3 * rank * jp_in, 0.08)),
+        f32_t("joint_proj.bias", vec![(3 * rank) as u64], &rng.vec(3 * rank, 0.05)),
+        bf16_t("markov_w1.weight", vec![rank as u64, vocab as u64], &rng.vec(vocab * rank, 0.15)),
+        bf16_t("markov_w2.weight", vec![rank as u64, vocab as u64], &rng.vec(vocab * rank, 0.15)),
+        f32_t("markov_w2.bias", vec![vocab as u64], &rng.vec(vocab, 0.05)),
+    ];
+    for l in 0..layers {
+        let p = format!("blk.{l}");
+        tensors.extend([
+            f32_t(&format!("{p}.attn_norm.weight"), vec![h as u64], &vec![1.0; h]),
+            f32_t(&format!("{p}.ffn_norm.weight"), vec![h as u64], &vec![1.0; h]),
+            f32_t(&format!("{p}.attn_q_norm.weight"), vec![hd as u64], &vec![1.0; hd]),
+            f32_t(&format!("{p}.attn_k_norm.weight"), vec![hd as u64], &vec![1.0; hd]),
+            f32_t(&format!("{p}.attn_k_ctx_norm.weight"), vec![hd as u64], &vec![1.0; hd]),
+            f32_t(&format!("{p}.ctx_mix.weight"), vec![k_taps as u64], &rng.vec(k_taps, 0.4)),
+            f32_t(&format!("{p}.ctx_norm.weight"), vec![h as u64], &vec![1.0; h]),
+            f32_t(&format!("{p}.attn_q.weight"), vec![h as u64, q_dim as u64], &rng.vec(q_dim * h, 0.08)),
+            f32_t(&format!("{p}.attn_k.weight"), vec![h as u64, kv_dim as u64], &rng.vec(kv_dim * h, 0.08)),
+            f32_t(&format!("{p}.attn_v.weight"), vec![h as u64, kv_dim as u64], &rng.vec(kv_dim * h, 0.08)),
+            f32_t(&format!("{p}.attn_k_ctx.weight"), vec![h as u64, kv_dim as u64], &rng.vec(kv_dim * h, 0.08)),
+            f32_t(&format!("{p}.attn_v_ctx.weight"), vec![h as u64, kv_dim as u64], &rng.vec(kv_dim * h, 0.08)),
+            f32_t(&format!("{p}.attn_output.weight"), vec![q_dim as u64, h as u64], &rng.vec(h * q_dim, 0.08)),
+            f32_t(&format!("{p}.ffn_gate.weight"), vec![h as u64, ff as u64], &rng.vec(ff * h, 0.08)),
+            f32_t(&format!("{p}.ffn_up.weight"), vec![h as u64, ff as u64], &rng.vec(ff * h, 0.08)),
+            f32_t(&format!("{p}.ffn_down.weight"), vec![ff as u64, h as u64], &rng.vec(h * ff, 0.08)),
+        ]);
+    }
+    let dspark_path = dir.join("dspark.gguf");
+    {
+        let mut f = fs::File::create(&dspark_path).unwrap();
+        write_to(&mut f, &meta, &tensors).unwrap();
+    }
+    let draft_model = GgufModel::load(dspark_path.to_str().unwrap(), 64, 4, 2).unwrap();
+
+    let backend: std::sync::Arc<dyn crate::backend::Backend> =
+        std::sync::Arc::new(crate::backend::cpu::CpuBackend::new());
+    let host_dec = crate::rust_decoder::RustDecoder::load(&target_model, "cpu").unwrap();
+    let mut dev_dec = crate::rust_decoder::RustDecoder::load(&target_model, "cpu").unwrap();
+    dev_dec.init_backend(std::sync::Arc::clone(&backend)).unwrap();
+
+    let mut host_eng = crate::dspine::DSpineEngine::new(&draft_model).unwrap();
+    host_eng
+        .validate_target(target_model.config().layers, target_model.config().hidden, target_model.config().vocab)
+        .unwrap();
+    let mut dev_eng = crate::dspine::DSpineEngine::new(&draft_model).unwrap();
+    dev_eng.attach_compute("gpu", Some(std::sync::Arc::clone(&backend))).unwrap();
+
+    let prompt: Vec<i64> = vec![1, 4, 9, 16, 25, 31];
+    let pos_all: Vec<usize> = (0..prompt.len()).collect();
+    let lengths: Vec<i64> = (1..=prompt.len() as i64).collect();
+    let table: Vec<i64> = (0..target_model.table_stride() as i64).collect();
+    let tables: Vec<i64> = (0..prompt.len()).flat_map(|_| table.iter().copied()).collect();
+
+    host_dec.set_layer_tap(host_eng.target_layer_ids());
+    dev_dec.set_layer_tap(dev_eng.target_layer_ids());
+    let mut hk = vec![0u16; target_model.key_buffer_len().unwrap()];
+    let mut hv = vec![0u16; target_model.value_buffer_len().unwrap()];
+    let mut dk = hk.clone();
+    let mut dv = hv.clone();
+    host_dec.forward(&prompt, &lengths, &tables, &mut hk, &mut hv, &[prompt.len() - 1], false).unwrap();
+    dev_dec.forward(&prompt, &lengths, &tables, &mut dk, &mut dv, &[prompt.len() - 1], false).unwrap();
+    let taps_host = host_dec.take_layer_tap();
+    let taps_dev = dev_dec.take_layer_tap();
+    host_eng.observe_target_hidden_at(1, &pos_all, &taps_host).unwrap();
+    dev_eng.observe_target_hidden_at(1, &pos_all, &taps_dev).unwrap();
+
+    // Greedy round 1 (6 tokens > SWA window 3, exercises layer 1 full attention + Markov GRU)
+    let mut sh = crate::sampling::SamplingState::new(&SamplingParams::default(), 1);
+    let mut sd = crate::sampling::SamplingState::new(&SamplingParams::default(), 1);
+    let (tok_h, _) = host_eng.propose(1, 31, 3, 16, &SamplingParams::default(), &mut sh, &prompt, &host_dec).unwrap();
+    let (tok_d, _) = dev_eng.propose(1, 31, 3, 16, &SamplingParams::default(), &mut sd, &prompt, &dev_dec).unwrap();
+    assert_eq!(tok_h.len(), 3);
+    assert_eq!(tok_h, tok_d, "DSpark greedy host vs dev mismatch");
+
+    // Verify next committed token at position 6 + sampled round 2
+    let next_tok = tok_h[0];
+    let hist2 = [1, 4, 9, 16, 25, 31, next_tok];
+    let len2 = [hist2.len() as i64];
+    host_dec.forward(&[next_tok], &len2, &table, &mut hk, &mut hv, &[0], false).unwrap();
+    dev_dec.forward(&[next_tok], &len2, &table, &mut dk, &mut dv, &[0], false).unwrap();
+    host_eng.observe_target_hidden_at(1, &[6], &host_dec.take_layer_tap()).unwrap();
+    dev_eng.observe_target_hidden_at(1, &[6], &dev_dec.take_layer_tap()).unwrap();
+
+    let sp = SamplingParams { temperature: 0.7, top_k: 8, ..SamplingParams::default() };
+    let mut ssh = crate::sampling::SamplingState::new(&sp, 77);
+    let mut ssd = crate::sampling::SamplingState::new(&sp, 77);
+    let (st_h, dist_h) = host_eng.propose(1, next_tok, 3, 15, &sp, &mut ssh, &hist2, &host_dec).unwrap();
+    let (st_d, dist_d) = dev_eng.propose(1, next_tok, 3, 15, &sp, &mut ssd, &hist2, &dev_dec).unwrap();
+    assert_eq!(st_h, st_d, "DSpark sampled host vs dev mismatch");
+    assert_eq!(dist_h.len(), 3);
+    assert_eq!(dist_d.len(), 3);
+    assert!(dist_h.iter().all(Option::is_some));
+
+    let _ = fs::remove_dir_all(&dir);
+}
 

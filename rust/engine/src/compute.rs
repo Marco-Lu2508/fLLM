@@ -584,9 +584,13 @@ impl Linear {
             bias,
             rows,
             cols,
-            scale: match &packed {
-                Some((40, _)) => nvfp4_tensor_scale(model, &name, 0, rows)?,
-                _ => 1.0,
+            scale: if name.strip_suffix(".weight").is_some_and(|s| {
+                let target = format!("{s}.scale");
+                model.index().tensors.iter().any(|t| t.name == target)
+            }) {
+                nvfp4_tensor_scale(model, &name, 0, rows)?
+            } else {
+                1.0
             },
             input_scale: match &packed {
                 Some((40, _)) => nvfp4_input_scale(model, &name, 0, rows),
@@ -708,7 +712,14 @@ impl Linear {
                 rows,
                 cols,
                 packed: Some((info.type_id, part)),
-                scale: if info.type_id == 40 { nvfp4_tensor_scale(model, name, first, total_rows)? } else { 1.0 },
+                scale: if name.strip_suffix(".weight").is_some_and(|s| {
+                    let target = format!("{s}.scale");
+                    model.index().tensors.iter().any(|t| t.name == target)
+                }) {
+                    nvfp4_tensor_scale(model, name, first, total_rows)?
+                } else {
+                    1.0
+                },
                 input_scale: if info.type_id == 40 { nvfp4_input_scale(model, name, first, total_rows) } else { 0.0 },
                 fast_cpu: false,
                 #[cfg(feature = "rust-gpu")]
@@ -785,7 +796,7 @@ impl Linear {
                 if p.gpu.is_some() {
                     return false;
                 }
-                p.fast_cpu && p.cols == cols && matches!(p.packed, Some((8, _)))
+                p.fast_cpu && p.scale == 1.0 && p.cols == cols && matches!(p.packed, Some((8, _)))
             });
         if reusable_q8 {
             if !input.len().is_multiple_of(cols) {
@@ -948,7 +959,7 @@ impl Linear {
                 if p.gpu.is_some() {
                     return false;
                 }
-                p.fast_cpu && p.cols == cols && matches!(p.packed, Some((8, _)))
+                p.fast_cpu && p.scale == 1.0 && p.cols == cols && matches!(p.packed, Some((8, _)))
             });
         if reusable {
             if !input.len().is_multiple_of(cols) {
@@ -979,7 +990,7 @@ impl Linear {
                     if p.gpu.is_some() {
                         return None;
                     }
-                    if !p.fast_cpu || p.cols != cols {
+                    if !p.fast_cpu || p.scale != 1.0 || p.cols != cols {
                         return None;
                     }
                     p.packed.as_ref().map(|(kind, _)| *kind)
@@ -1020,6 +1031,7 @@ impl Linear {
                         return false;
                     }
                     p.fast_cpu
+                        && p.scale == 1.0
                         && p.cols == cols
                         && match &p.packed {
                             None => kind == 0,
@@ -1124,7 +1136,7 @@ impl Linear {
                 }
             }
         }
-        if self.fast_cpu {
+        if self.fast_cpu && self.scale == 1.0 {
             let float = if let Some((kind @ (1 | 30), packed)) = &self.packed {
                 Some(crate::cpu_float::linear(
                     packed,

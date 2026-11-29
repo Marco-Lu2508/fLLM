@@ -1767,4 +1767,300 @@ fn attention_paged(
         }
         Ok(())
     }
+
+    fn supports_inkling2(&self) -> bool {
+        true
+    }
+
+    fn conv_resid2(
+        &mut self,
+        channels: usize,
+        taps: usize,
+        weights: &DeviceBuffer,
+        dyn_weights: Option<&DeviceBuffer>,
+        dyn_heads: usize,
+        out_scale: f32,
+        runs: &[super::DeltaRun<'_>],
+        state_offset: usize,
+        x: &DeviceBuffer,
+        out: &mut DeviceBuffer,
+    ) -> Result<(), BackendError> {
+        if runs.is_empty() || channels == 0 {
+            return Ok(());
+        }
+        let x_data = read_f32(x)?;
+        let w_data = read_f32(weights)?;
+        let d_data = dyn_weights.map(read_f32).transpose()?;
+        let rows: usize = runs.iter().map(|r| r.rows).sum();
+        if x_data.len() < rows * channels || w_data.len() < channels * taps {
+            return Err(invalid("cpu conv_resid2: buffers too small"));
+        }
+        let mut y = vec![0.0f32; rows * channels];
+        let ch_per_head = channels.checked_div(dyn_heads).unwrap_or(channels);
+        for run in runs {
+            let mut h = vec![0.0f32; channels * (taps - 1)];
+            if !run.reset {
+                with_typed_mut::<u8, _>(run.state, |bytes| {
+                    let slice = &bytes[state_offset..state_offset + h.len() * 4];
+                    for (dst, ch) in h.iter_mut().zip(slice.as_chunks::<4>().0) {
+                        *dst = f32::from_le_bytes(*ch);
+                    }
+                    Ok::<(), BackendError>(())
+                })??;
+            }
+            for i in 0..run.rows {
+                let row = run.first_row + i;
+                for c in 0..channels {
+                    let xi = x_data[row * channels + c];
+                    let hc = &mut h[c * (taps - 1)..(c + 1) * (taps - 1)];
+                    let dyn_p = d_data.as_ref().map(|dv| {
+                        let head = c / ch_per_head;
+                        &dv[(row * dyn_heads + head) * taps..(row * dyn_heads + head + 1) * taps]
+                    });
+                    let mut acc = 0.0f32;
+                    for d in 0..taps {
+                        let s_val = if d == 0 { xi } else { hc[d - 1] };
+                        let w_stat = w_data[c * taps + (taps - 1 - d)];
+                        let w_dyn = dyn_p.map_or(0.0, |p| p[d]);
+                        acc += s_val * (w_stat + w_dyn);
+                    }
+                    for d in (1..taps - 1).rev() {
+                        hc[d] = hc[d - 1];
+                    }
+                    if taps > 1 {
+                        hc[0] = xi;
+                    }
+                    y[row * channels + c] = (xi + acc) * out_scale;
+                }
+            }
+            with_typed_mut::<u8, _>(run.state, |bytes| {
+                let slice = &mut bytes[state_offset..state_offset + h.len() * 4];
+                for (src, dst) in h.iter().zip(slice.as_chunks_mut::<4>().0) {
+                    *dst = src.to_le_bytes();
+                }
+                Ok::<(), BackendError>(())
+            })??;
+        }
+        write_f32(out, &y, "conv_resid2")
+    }
+
+    fn rel_attention2(
+        &mut self,
+        out: &mut DeviceBuffer,
+        q: &DeviceBuffer,
+        rel: &DeviceBuffer,
+        profile: &DeviceBuffer,
+        sinks: Option<&DeviceBuffer>,
+        kv: &DeviceKvCache,
+        block_tables: &[i64],
+        lengths: &[i64],
+        layer_idx: usize,
+        p: &super::RelAttnParams,
+    ) -> Result<(), BackendError> {
+        let rows = lengths.len();
+        if rows == 0 {
+            return Ok(());
+        }
+        let qd = read_f32(q)?;
+        let rd = read_f32(rel)?;
+        let pd = read_f32(profile)?;
+        let sd = sinks.map(read_f32).transpose()?;
+        let key_words = with_typed_mut::<u16, _>(&kv.key_pool, |s| s.to_vec())?;
+        let val_words = with_typed_mut::<u16, _>(&kv.value_pool, |s| s.to_vec())?;
+        let (k_off, v_off) = (kv.layer_key_offset(layer_idx), kv.layer_value_offset(layer_idx));
+        let k_layer = &key_words[k_off..k_off + kv.layer_key_words(layer_idx)];
+        let v_layer = &val_words[v_off..v_off + kv.layer_value_words(layer_idx)];
+        let kv_dim = p.kv_heads * p.head_dim;
+        let group = p.heads / p.kv_heads;
+        let mut y = vec![0.0f32; rows * p.heads * p.head_dim];
+        for r in 0..rows {
+            let l = lengths[r].max(0) as usize;
+            if l == 0 {
+                continue;
+            }
+            let pos_q = l - 1;
+            let start = if p.window > 0 && l > p.window { l - p.window } else { 0 };
+            let tau = if p.log_alpha > 0.0 && p.log_floor > 0 {
+                1.0 + p.log_alpha * ((l as f32 / p.log_floor as f32).max(1.0)).ln()
+            } else {
+                1.0
+            };
+            let tab = &block_tables[r * p.stride..];
+            for h in 0..p.heads {
+                let kh = h / group;
+                let qv = &qd[(r * p.heads + h) * p.head_dim..(r * p.heads + h + 1) * p.head_dim];
+                let rv = &rd[(r * p.heads + h) * p.d_rel..(r * p.heads + h + 1) * p.d_rel];
+                let mut scores = Vec::with_capacity(l - start);
+                let mut max_s = sd.as_ref().map_or(f32::NEG_INFINITY, |v| v[r * p.heads + h]);
+                for kp in start..l {
+                    let blk = tab[kp / p.block_size] as usize;
+                    let off = (blk * p.block_size + (kp % p.block_size)) * kv_dim + kh * p.head_dim;
+                    let mut dot = 0.0f32;
+                    for d in 0..p.head_dim {
+                        dot += (qv[d] * tau) * crate::quant_iq::f16_to_f32(k_layer[off + d]);
+                    }
+                    let dist = pos_q - kp;
+                    let mut rb = 0.0f32;
+                    if dist < p.extent {
+                        for d in 0..p.d_rel {
+                            rb += (rv[d] * tau) * pd[d * p.extent + dist];
+                        }
+                    }
+                    let z = p.scale * dot + rb;
+                    max_s = max_s.max(z);
+                    scores.push((off, z));
+                }
+                let mut sum = sd.as_ref().map_or(0.0f32, |v| (v[r * p.heads + h] - max_s).exp());
+                let out_h = &mut y[(r * p.heads + h) * p.head_dim..(r * p.heads + h + 1) * p.head_dim];
+                for &(off, z) in &scores {
+                    let w = (z - max_s).exp();
+                    sum += w;
+                    for d in 0..p.head_dim {
+                        out_h[d] += w * crate::quant_iq::f16_to_f32(v_layer[off + d]);
+                    }
+                }
+                if sum > 0.0 {
+                    for x in out_h.iter_mut() {
+                        *x /= sum;
+                    }
+                }
+            }
+        }
+        write_f32(out, &y, "rel_attention2")
+    }
+
+    fn ink2_clip(
+        &mut self,
+        out: &mut DeviceBuffer,
+        x: &DeviceBuffer,
+        scale: Option<&DeviceBuffer>,
+        n_vecs: usize,
+        dim: usize,
+        scale_len: usize,
+        threshold: f32,
+    ) -> Result<(), BackendError> {
+        let xd = read_f32(x)?;
+        let sd = scale.map(read_f32).transpose()?;
+        let mut y = vec![0.0f32; n_vecs * dim];
+        for v in 0..n_vecs {
+            let base = if sd.is_some() { (v * dim) % scale_len } else { 0 };
+            let mut ssq = 0.0f32;
+            for d in 0..dim {
+                let val = xd[v * dim + d] * sd.as_ref().map_or(1.0, |s| s[base + d]);
+                y[v * dim + d] = val;
+                ssq += val * val;
+            }
+            let norm = ssq.sqrt();
+            if norm > threshold && norm > 0.0 {
+                let f = threshold / norm;
+                for d in 0..dim {
+                    y[v * dim + d] *= f;
+                }
+            }
+        }
+        write_f32(out, &y, "ink2_clip")
+    }
+
+    fn ink2_mix(
+        &mut self,
+        out: &mut DeviceBuffer,
+        states: &[&DeviceBuffer],
+        query: &DeviceBuffer,
+        rows: usize,
+        n_queries: usize,
+        hidden: usize,
+        eps: f32,
+    ) -> Result<(), BackendError> {
+        let qd = read_f32(query)?;
+        let st: Vec<Vec<f32>> = states.iter().map(|s| read_f32(s)).collect::<Result<_, _>>()?;
+        let mut y = vec![0.0f32; n_queries * rows * hidden];
+        let inv_sqrt_h = (hidden as f32).sqrt().recip();
+        for r in 0..rows {
+            let mut invs = Vec::with_capacity(st.len());
+            for s in &st {
+                let row = &s[r * hidden..(r + 1) * hidden];
+                let inv = (row.iter().map(|v| v * v).sum::<f32>() / hidden as f32 + eps).sqrt().recip();
+                invs.push(inv);
+            }
+            for q in 0..n_queries {
+                let qv = &qd[q * hidden..(q + 1) * hidden];
+                let mut scores: Vec<f32> = st
+                    .iter()
+                    .zip(&invs)
+                    .map(|(s, &inv)| {
+                        s[r * hidden..(r + 1) * hidden]
+                            .iter()
+                            .zip(qv)
+                            .map(|(a, b)| (a * inv) * b)
+                            .sum::<f32>()
+                            * inv_sqrt_h
+                    })
+                    .collect();
+                let mx = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let mut sum = 0.0f32;
+                for sc in &mut scores {
+                    *sc = (*sc - mx).exp();
+                    sum += *sc;
+                }
+                let dst = &mut y[(q * rows + r) * hidden..(q * rows + r + 1) * hidden];
+                for ((s, &inv), &w) in st.iter().zip(&invs).zip(&scores) {
+                    let fac = (w / sum) * inv;
+                    for h in 0..hidden {
+                        dst[h] += fac * s[r * hidden + h];
+                    }
+                }
+            }
+        }
+        write_f32(out, &y, "ink2_mix")
+    }
+
+    fn ink2_pair_norm(
+        &mut self,
+        out: &mut DeviceBuffer,
+        a: &DeviceBuffer,
+        b: &DeviceBuffer,
+        rows: usize,
+        hidden: usize,
+        eps: f32,
+    ) -> Result<(), BackendError> {
+        let ad = read_f32(a)?;
+        let bd = read_f32(b)?;
+        let mut y = vec![0.0f32; rows * 2 * hidden];
+        for r in 0..rows {
+            for (p, src) in [&ad, &bd].iter().enumerate() {
+                let row = &src[r * hidden..(r + 1) * hidden];
+                let inv = (row.iter().map(|v| v * v).sum::<f32>() / hidden as f32 + eps).sqrt().recip();
+                let dst = &mut y[r * 2 * hidden + p * hidden..r * 2 * hidden + (p + 1) * hidden];
+                for h in 0..hidden {
+                    dst[h] = row[h] * inv;
+                }
+            }
+        }
+        write_f32(out, &y, "ink2_pair_norm")
+    }
+
+    fn ink2_blend(
+        &mut self,
+        out: &mut DeviceBuffer,
+        cur: &DeviceBuffer,
+        msg: &DeviceBuffer,
+        forget: &DeviceBuffer,
+        gain: &DeviceBuffer,
+        count: usize,
+    ) -> Result<(), BackendError> {
+        let cd = read_f32(cur)?;
+        let md = read_f32(msg)?;
+        let fd = read_f32(forget)?;
+        let gd = read_f32(gain)?;
+        let y: Vec<f32> = (0..count).map(|i| (cd[i] - fd[i].tanh() * cd[i]) + gd[i].tanh() * md[i]).collect();
+        write_f32(out, &y, "ink2_blend")
+    }
+
+    fn sigmoid_gate_mul(&mut self, x: &mut DeviceBuffer, gate: &DeviceBuffer) -> Result<(), BackendError> {
+        let xd = read_f32(x)?;
+        let gd = read_f32(gate)?;
+        let count = xd.len().min(gd.len());
+        let y: Vec<f32> = (0..count).map(|i| xd[i] / (1.0f32 + (-gd[i]).exp())).collect();
+        write_f32(x, &y, "sigmoid_gate_mul")
+    }
 }

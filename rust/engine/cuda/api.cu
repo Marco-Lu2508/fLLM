@@ -1861,20 +1861,21 @@ int fllm_cuda_moe_grouped_supported(int kind, int cols, int block) {
     return fllm_moe_grouped_supported((uint32_t)kind, cols, block);
 }
 int fllm_cuda_moe_grouped(FllmStream *st, int kind, int glu, const void *const *wtab, const void *const *wtab2, const void *const *btab,
-                          const void *const *btab2, const float *x, const float *pw, float *y, const int32_t *sorted,
+                          const void *const *btab2, const float *w_scales, const float *x, const float *pw, float *y, const int32_t *sorted,
                           const int32_t *block_expert, const int32_t *num_post, int rows, int cols, int pairs, int xdiv, int block,
                           int max_blocks, int glu_mode, float alpha, float limit, int act_dt) {
     PREP(st);
 #if !defined(__HIPCC__)
     const uint32_t uk = (uint32_t)kind;
     if (uk == 0x80000110u || uk == 0x80000111u || uk == 0x80000112u) {
+        if (w_scales) return fllm_set_error("moe_grouped: Q4ZM Marlin does not support per-expert tensor scales");
         return fllm_moe_marlin_grouped_launch(st->s, uk, glu, wtab, wtab2, btab, btab2, x, pw, y, sorted, block_expert, num_post, rows,
                                               cols, pairs, xdiv, block, max_blocks, glu_mode, alpha, limit, act_dt);
     }
 #endif
     if (act_dt != 0) return fllm_set_error("moe_grouped: narrow activations require Q4ZM Marlin experts");
 #if !defined(__HIPCC__)
-    if (uk == KIND_Q4_K && block == 16 && !fllm_exact_math() && (cols & 255) == 0 && pairs > 0 && rows > 0 && xdiv >= 1) {
+    if (uk == KIND_Q4_K && block == 16 && !fllm_exact_math() && (cols & 255) == 0 && pairs > 0 && rows > 0 && xdiv >= 1 && !w_scales) {
         const int inputs = (pairs + xdiv - 1) / xdiv;
         const size_t need = (((size_t)inputs * cols + 255) & ~size_t(255)) + (size_t)inputs * (cols / 32) * 8 + ((size_t)4 << 20);
         if (need > st->x16_bytes && !st->capture) {
@@ -1890,8 +1891,8 @@ int fllm_cuda_moe_grouped(FllmStream *st, int kind, int glu, const void *const *
         st->x_gen++;
     }
 #endif
-    return fllm_moe_grouped_launch(st->s, (uint32_t)kind, glu, wtab, wtab2, btab, btab2, x, pw, y, sorted, block_expert, num_post, rows, cols, pairs,
-                                   xdiv, block, max_blocks, glu_mode, alpha, limit, st->x16, st->x16_bytes);
+    return fllm_moe_grouped_launch(st->s, (uint32_t)kind, glu, wtab, wtab2, btab, btab2, w_scales, x, pw, y, sorted, block_expert, num_post,
+                                   rows, cols, pairs, xdiv, block, max_blocks, glu_mode, alpha, limit, st->x16, st->x16_bytes);
 }
 int fllm_cuda_moe_combine2(FllmStream *st, float *out, const float *y, const float *w, const float *shared, const float *gate, int tokens,
                            int k, int hidden, int act_dt) {
@@ -2520,6 +2521,46 @@ int fllm_cuda_rel_attention(FllmStream *st, const float *q, const float *rel, co
     if (int e = stage(st, -1, lengths_host, (size_t)rows * sizeof(int64_t), &dl)) return e;
     return fllm_rel_attention_launch(st->s, q, rel, profile, kpool, vpool, out, static_cast<const int64_t *>(dt), static_cast<const int64_t *>(dl), rows, heads, kv_heads,
                                      hd, d_rel, extent, window, log_floor, log_alpha, scale, stride, block_size);
+}
+int fllm_cuda_conv_resid2(FllmStream *st, const void *runs, int nruns, int channels, int taps, size_t state_off,
+                          const float *x, const float *convw, const float *dyn, int dyn_heads, float out_scale, float *out) {
+    PREP(st);
+    void *d = nullptr;
+    if (int e = stage(st, 4, runs, (size_t)nruns * 24, &d)) return e;
+    return fllm_conv_resid2_launch(st->s, d, nruns, channels, taps, state_off, x, convw, dyn, dyn_heads, out_scale, out);
+}
+int fllm_cuda_rel_attention2(FllmStream *st, const float *q, const float *rel, const float *profile, const float *sinks,
+                             const uint16_t *kpool, const uint16_t *vpool, float *out, const int64_t *tables_host,
+                             size_t tables_len, const int64_t *lengths_host, int rows, int heads, int kv_heads, int hd, int d_rel,
+                             int extent, int window, int log_floor, float log_alpha, float scale, int stride, int block_size) {
+    PREP(st);
+    void *dt = nullptr, *dl = nullptr;
+    if (int e = stage(st, -1, tables_host, tables_len * sizeof(int64_t), &dt)) return e;
+    if (int e = stage(st, -1, lengths_host, (size_t)rows * sizeof(int64_t), &dl)) return e;
+    return fllm_rel_attention2_launch(st->s, q, rel, profile, sinks, kpool, vpool, out, static_cast<const int64_t *>(dt),
+                                      static_cast<const int64_t *>(dl), rows, heads, kv_heads, hd, d_rel, extent, window,
+                                      log_floor, log_alpha, scale, stride, block_size);
+}
+int fllm_cuda_ink2_clip(FllmStream *st, float *out, const float *x, const float *scale, int n_vecs, int dim, int scale_len, float threshold) {
+    PREP(st);
+    return fllm_ink2_clip_launch(st->s, out, x, scale, n_vecs, dim, scale_len, threshold);
+}
+int fllm_cuda_ink2_mix(FllmStream *st, float *out, const void *const *states_host, int n_states, const float *query, int rows,
+                       int n_queries, int hidden, float eps) {
+    PREP(st);
+    void *ds = nullptr;
+    if (n_states > 0) {
+        if (int e = stage(st, -1, states_host, (size_t)n_states * sizeof(void *), &ds)) return e;
+    }
+    return fllm_ink2_mix_launch(st->s, out, static_cast<const float *const *>(ds), n_states, query, rows, n_queries, hidden, eps);
+}
+int fllm_cuda_ink2_pair_norm(FllmStream *st, float *out, const float *a, const float *b, int rows, int hidden, float eps) {
+    PREP(st);
+    return fllm_ink2_pair_norm_launch(st->s, out, a, b, rows, hidden, eps);
+}
+int fllm_cuda_ink2_blend(FllmStream *st, float *out, const float *cur, const float *msg, const float *forget, const float *gain, size_t count) {
+    PREP(st);
+    return fllm_ink2_blend_launch(st->s, out, cur, msg, forget, gain, count);
 }
 // Qwen3.8-Flash-Next (qwen4.cu)
 int fllm_cuda_q4_supported(int hc, int kernel, int dilation) { return !ssm_kernels_off() && fllm_q4_supported(hc, kernel, dilation); }

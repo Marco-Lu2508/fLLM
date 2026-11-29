@@ -23,6 +23,11 @@ fn glu_reference(g: f64, u: f64, glu: MoeGlu) -> f64 {
     match glu.mode {
         0 => g / (1.0 + (-g).exp()) * u,
         1 => 0.5 * g * (1.0 + (0.7978846 * (g + 0.044715 * g * g * g)).tanh()) * u,
+        3 => {
+            let (alpha, limit) = (f64::from(glu.alpha), f64::from(glu.limit));
+            let ub = if limit > 0.0 { limit * (u / limit).tanh() } else { u };
+            alpha * (g / alpha).tanh() / (1.0 + (-g).exp()) * ub
+        }
         _ => {
             let (alpha, limit) = (f64::from(glu.alpha), f64::from(glu.limit));
             let gc = g.min(limit);
@@ -595,6 +600,7 @@ impl Tester<'_> {
                 table_up: glu.map(|_| &tables[1]),
                 bias: bias_tables[0].as_ref(),
                 bias_up: if glu.is_some() { bias_tables[1].as_ref() } else { None },
+                w_scales: None,
                 input_weights: pwb.as_ref(),
                 sort: &sort,
                 quant_type: device_quant,
@@ -719,6 +725,7 @@ impl Tester<'_> {
                 table_up: glu.map(|_| &tables[1]),
                 bias: bias_tables[0].as_ref(),
                 bias_up: if glu.is_some() { bias_tables[1].as_ref() } else { None },
+                w_scales: None,
                 input_weights: None,
                 sort: &sort,
                 quant_type: device_quant,
@@ -928,6 +935,7 @@ impl Tester<'_> {
                 table_up: Some(&tables[1]),
                 bias: None,
                 bias_up: None,
+                w_scales: None,
                 input_weights: c.scaled.then_some(&weights),
                 sort: &sort,
                 quant_type: dev[0][0].quant_type,
@@ -943,6 +951,7 @@ impl Tester<'_> {
                 table_up: None,
                 bias: None,
                 bias_up: None,
+                w_scales: None,
                 input_weights: None,
                 sort: &sort,
                 quant_type: dev[2][0].quant_type,
@@ -1115,6 +1124,7 @@ impl Tester<'_> {
                     table_up: Some(&tables[1]),
                     bias: None,
                     bias_up: None,
+                    w_scales: None,
                     input_weights: None,
                     sort: &sort,
                     quant_type: dq,
@@ -1132,6 +1142,7 @@ impl Tester<'_> {
                     table_up: None,
                     bias: None,
                     bias_up: None,
+                    w_scales: None,
                     input_weights: None,
                     sort: &sort,
                     quant_type: dq,

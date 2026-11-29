@@ -348,12 +348,16 @@ __device__ __forceinline__ void moe_store16_h2(__half *dst, const __half2 *v) {
     d[1] = src[1];
 }
 
-// glu_mode 0: SwiGLU, 1: GeGLU (tanh), 2: gpt-oss clamped SwiGLU (alpha, limit)
+// glu_mode 0: SwiGLU, 1: GeGLU (tanh), 2: gpt-oss clamped SwiGLU (alpha, limit), 3: SiTU (alpha=beta, limit=linear_beta)
 __device__ __forceinline__ float moe_glu(float g, float u, int mode, float alpha, float limit) {
     if (mode == 2) {
         const float gc = fminf(g, limit);
         const float uc = fminf(fmaxf(u, -limit), limit);
         return (uc + 1.f) * gc / (1.f + expf(-alpha * gc));
+    }
+    if (mode == 3) {
+        const float ub = limit > 0.f ? limit * tanhf(u / limit) : u;
+        return alpha * tanhf(g / alpha) / (1.f + expf(-g)) * ub;
     }
     return fllm_glu(g, u, mode);
 }
@@ -361,9 +365,10 @@ __device__ __forceinline__ float moe_glu(float g, float u, int mode, float alpha
 template <uint32_t KIND, int BN, bool GLU>
 __global__ void __launch_bounds__(MoeTile<BN>::NT)
 moe_tc_kernel(const uint8_t *const *__restrict__ wtab, const uint8_t *const *__restrict__ wtab2, const float *const *__restrict__ btab,
-              const float *const *__restrict__ btab2, const float *__restrict__ X, const float *__restrict__ pw, float *__restrict__ Y,
-              const int32_t *__restrict__ sorted, const int32_t *__restrict__ block_expert, const int32_t *__restrict__ num_post,
-              int rows, int cols, int pairs, int xdiv, int glu_mode, float alpha, float limit) {
+              const float *const *__restrict__ btab2, const float *__restrict__ w_scales, const float *__restrict__ X,
+              const float *__restrict__ pw, float *__restrict__ Y, const int32_t *__restrict__ sorted,
+              const int32_t *__restrict__ block_expert, const int32_t *__restrict__ num_post, int rows, int cols, int pairs,
+              int xdiv, int glu_mode, float alpha, float limit) {
 #if FLLM_TC
     using T = MoeTile<BN>;
     if ((int)blockIdx.y * BN >= num_post[0]) return;
@@ -512,6 +517,7 @@ moe_tc_kernel(const uint8_t *const *__restrict__ wtab, const uint8_t *const *__r
     }
 
     const int g = lane >> 2, t = lane & 3;
+    const float ws = w_scales ? w_scales[e] : 1.f;
     const float *bg = btab ? btab[e] : nullptr;
     if (!GLU) {
 #pragma unroll
@@ -522,7 +528,7 @@ moe_tc_kernel(const uint8_t *const *__restrict__ wtab, const uint8_t *const *__r
                 for (int c = 0; c < 4; c++) {
                     const int m = m0 + wm * (T::BM / T::WM) + mi * 16 + g + (c >> 1) * 8;
                     const int p = my_sorted[wn * (BN / T::WN) + ni * 8 + 2 * t + (c & 1)];
-                    if (m < rows && p < pairs) Y[(size_t)p * rows + m] = acc[mi][ni][c] + (bg ? bg[m] : 0.f);
+                    if (m < rows && p < pairs) Y[(size_t)p * rows + m] = acc[mi][ni][c] * ws + (bg ? bg[m] : 0.f);
                 }
     } else {
         const float *bu = btab2 ? btab2[e] : nullptr;
@@ -535,8 +541,8 @@ moe_tc_kernel(const uint8_t *const *__restrict__ wtab, const uint8_t *const *__r
                     const int m = m0 + wm * HALF + mi * 16 + g + (c >> 1) * 8;
                     const int p = my_sorted[wn * (BN / T::WN) + ni * 8 + 2 * t + (c & 1)];
                     if (m < rows && p < pairs) {
-                        const float gv = acc[mi][ni][c] + (bg ? bg[m] : 0.f);
-                        const float uv = acc[mi + T::MI / 2][ni][c] + (bu ? bu[m] : 0.f);
+                        const float gv = acc[mi][ni][c] * ws + (bg ? bg[m] : 0.f);
+                        const float uv = acc[mi + T::MI / 2][ni][c] * ws + (bu ? bu[m] : 0.f);
                         Y[(size_t)p * rows + m] = moe_glu(gv, uv, glu_mode, alpha, limit);
                     }
                 }
@@ -546,7 +552,7 @@ moe_tc_kernel(const uint8_t *const *__restrict__ wtab, const uint8_t *const *__r
 
 struct MoeGemmArgs {
     const void *const *wtab, *const *wtab2, *const *btab, *const *btab2;
-    const float *X, *pw;
+    const float *w_scales, *X, *pw;
     float *Y;
     const int32_t *sorted, *block_expert, *num_post;
     int rows, cols, pairs, xdiv, max_blocks, glu_mode;
@@ -568,8 +574,8 @@ static int moe_tc_run(cudaStream_t s, const MoeGemmArgs &a) {
     const dim3 grid((a.rows + per_block - 1) / per_block, a.max_blocks), block(T::NT);
     moe_tc_kernel<KIND, BN, GLU><<<grid, block, T::SMEM, s>>>(
         reinterpret_cast<const uint8_t *const *>(a.wtab), reinterpret_cast<const uint8_t *const *>(a.wtab2),
-        reinterpret_cast<const float *const *>(a.btab), reinterpret_cast<const float *const *>(a.btab2), a.X, a.pw, a.Y, a.sorted,
-        a.block_expert, a.num_post, a.rows, a.cols, a.pairs, a.xdiv, a.glu_mode, a.alpha, a.limit);
+        reinterpret_cast<const float *const *>(a.btab), reinterpret_cast<const float *const *>(a.btab2), a.w_scales, a.X, a.pw, a.Y,
+        a.sorted, a.block_expert, a.num_post, a.rows, a.cols, a.pairs, a.xdiv, a.glu_mode, a.alpha, a.limit);
     return fllm_check_launch("moe_grouped");
 }
 
@@ -671,10 +677,7 @@ moe_qs_q4k_kernel(const uint8_t *const *__restrict__ wtab, const uint8_t *const 
     const int row_base = (blockIdx.x * W + warp) * (8 * R);
     if (row_base >= rows) return;
 
-    bool use_nt[NT];
-#pragma unroll
-    for (int nt = 0; nt < NT; nt++) use_nt[nt] = nt == 0 ? true : (sub_sorted[nt * 8] < pairs);
-
+    const bool use_nt1 = NT > 1 && (sub_sorted[8] < pairs);
     const uint8_t *Wg = wtab[e], *Wu = GLU ? wtab2[e] : nullptr;
     const uint8_t *rpg[R], *rpu[GLU ? R : 1];
 #pragma unroll
@@ -685,97 +688,94 @@ moe_qs_q4k_kernel(const uint8_t *const *__restrict__ wtab, const uint8_t *const 
         if constexpr (GLU) rpu[r] = Wu + off;
     }
 
-    bool tv[NT];
-    const int8_t *xp[NT];
-    int p_xs[NT][2];
-#pragma unroll
-    for (int nt = 0; nt < NT; nt++) {
-        if (use_nt[nt]) {
-            const int p = sub_sorted[nt * 8 + rr];
-            tv[nt] = p < pairs;
-            const int xin = tv[nt] ? (p / xdiv) : 0;
-            xp[nt] = Xq + (size_t)xin * cols + 8 * kq;
-#pragma unroll
-            for (int c = 0; c < 2; c++) {
-                const int ps = sub_sorted[nt * 8 + kq * 2 + c];
-                p_xs[nt][c] = ps < pairs ? (ps / xdiv) : -1;
-            }
-        } else {
-            tv[nt] = false;
-            xp[nt] = nullptr;
-            p_xs[nt][0] = -1;
-            p_xs[nt][1] = -1;
-        }
-    }
+    const int p0 = sub_sorted[rr];
+    const bool tv0 = p0 < pairs;
+    const int8_t *xp0 = Xq + (size_t)(tv0 ? (p0 / xdiv) : 0) * cols + 8 * kq;
+    const int ps0a = sub_sorted[kq * 2], ps0b = sub_sorted[kq * 2 + 1];
+    const int px0a = ps0a < pairs ? (ps0a / xdiv) : -1;
+    const int px0b = ps0b < pairs ? (ps0b / xdiv) : -1;
 
-    float accg[R][NT][2] = {};
-    float accu[GLU ? R : 1][NT][2] = {};
+    const int p1 = use_nt1 ? sub_sorted[8 + rr] : pairs;
+    const bool tv1 = p1 < pairs;
+    const int8_t *xp1 = Xq + (size_t)(tv1 ? (p1 / xdiv) : 0) * cols + 8 * kq;
+    const int ps1a = use_nt1 ? sub_sorted[8 + kq * 2] : pairs;
+    const int ps1b = use_nt1 ? sub_sorted[8 + kq * 2 + 1] : pairs;
+    const int px1a = ps1a < pairs ? (ps1a / xdiv) : -1;
+    const int px1b = ps1b < pairs ? (ps1b / xdiv) : -1;
+
+    float accg[R][2][2] = {};
+    float accu[GLU ? R : 1][2][2] = {};
 
     for (int sb = 0; sb < nsb; sb++) {
         uint4 hg[R], hu[GLU ? R : 1];
-        uint2 qvg[R][4], qvu[GLU ? R : 1][4];
 #pragma unroll
         for (int r = 0; r < R; r++) {
-            const uint8_t *bp = rpg[r] + (size_t)sb * 144;
-            hg[r] = __ldg(reinterpret_cast<const uint4 *>(bp));
-#pragma unroll
-            for (int j = 0; j < 4; j++) qvg[r][j] = __ldg(reinterpret_cast<const uint2 *>(bp + 16 + 32 * j + 8 * kq));
-            if constexpr (GLU) {
-                const uint8_t *bpu = rpu[r] + (size_t)sb * 144;
-                hu[r] = __ldg(reinterpret_cast<const uint4 *>(bpu));
-#pragma unroll
-                for (int j = 0; j < 4; j++) qvu[r][j] = __ldg(reinterpret_cast<const uint2 *>(bpu + 16 + 32 * j + 8 * kq));
-            }
+            hg[r] = __ldg(reinterpret_cast<const uint4 *>(rpg[r] + (size_t)sb * 144));
+            if constexpr (GLU) hu[r] = __ldg(reinterpret_cast<const uint4 *>(rpu[r] + (size_t)sb * 144));
         }
 #pragma unroll
-        for (int q = 0; q < 8; q++) {
-            const int j = q >> 1, hi = q & 1;
-            uint2 xb[NT];
-            float2 sx[NT][2];
-#pragma unroll
-            for (int nt = 0; nt < NT; nt++) {
-                if (use_nt[nt]) {
-                    xb[nt] = tv[nt] ? __ldg(reinterpret_cast<const uint2 *>(xp[nt] + (size_t)sb * 256 + 64 * j + 32 * hi)) : make_uint2(0u, 0u);
-#pragma unroll
-                    for (int c = 0; c < 2; c++) {
-                        const int xi = p_xs[nt][c];
-                        sx[nt][c] = xi >= 0 ? __ldg(Xs + (size_t)xi * sg + sb * 8 + q) : make_float2(0.f, 0.f);
-                    }
-                }
-            }
+        for (int j = 0; j < 4; j++) {
+            uint2 qvg[R], qvu[GLU ? R : 1];
 #pragma unroll
             for (int r = 0; r < R; r++) {
-                const uint32_t wx = hi ? (qvg[r][j].x >> 4) & 0x0F0F0F0Fu : qvg[r][j].x & 0x0F0F0F0Fu;
-                const uint32_t wy = hi ? (qvg[r][j].y >> 4) & 0x0F0F0F0Fu : qvg[r][j].y & 0x0F0F0F0Fu;
-                const float d = h2f_bits((uint16_t)(hg[r].x & 0xffffu)), dmin = h2f_bits((uint16_t)(hg[r].x >> 16));
-                float sc, mn;
-                moe_qs_scmin(hg[r], q, sc, mn);
-                const float ds = d * sc, dm = dmin * mn;
+                qvg[r] = __ldg(reinterpret_cast<const uint2 *>(rpg[r] + (size_t)sb * 144 + 16 + 32 * j + 8 * kq));
+                if constexpr (GLU) qvu[r] = __ldg(reinterpret_cast<const uint2 *>(rpu[r] + (size_t)sb * 144 + 16 + 32 * j + 8 * kq));
+            }
 #pragma unroll
-                for (int nt = 0; nt < NT; nt++) {
-                    if (use_nt[nt]) {
-                        int ia0 = 0, ia1 = 0;
-                        moe_qs_mma(ia0, ia1, wx, xb[nt].x);
-                        moe_qs_mma(ia0, ia1, wy, xb[nt].y);
-                        accg[r][nt][0] += ds * sx[nt][0].x * (float)ia0 - dm * sx[nt][0].y;
-                        accg[r][nt][1] += ds * sx[nt][1].x * (float)ia1 - dm * sx[nt][1].y;
-                    }
+            for (int hi = 0; hi < 2; hi++) {
+                const int q = j * 2 + hi;
+                const uint2 xb0 = tv0 ? __ldg(reinterpret_cast<const uint2 *>(xp0 + (size_t)sb * 256 + 64 * j + 32 * hi)) : make_uint2(0u, 0u);
+                const float2 s0a = px0a >= 0 ? __ldg(Xs + (size_t)px0a * sg + sb * 8 + q) : make_float2(0.f, 0.f);
+                const float2 s0b = px0b >= 0 ? __ldg(Xs + (size_t)px0b * sg + sb * 8 + q) : make_float2(0.f, 0.f);
+                uint2 xb1 = make_uint2(0u, 0u);
+                float2 s1a = make_float2(0.f, 0.f), s1b = make_float2(0.f, 0.f);
+                if (use_nt1) {
+                    xb1 = tv1 ? __ldg(reinterpret_cast<const uint2 *>(xp1 + (size_t)sb * 256 + 64 * j + 32 * hi)) : make_uint2(0u, 0u);
+                    s1a = px1a >= 0 ? __ldg(Xs + (size_t)px1a * sg + sb * 8 + q) : make_float2(0.f, 0.f);
+                    s1b = px1b >= 0 ? __ldg(Xs + (size_t)px1b * sg + sb * 8 + q) : make_float2(0.f, 0.f);
                 }
-                if constexpr (GLU) {
-                    const uint32_t uwx = hi ? (qvu[r][j].x >> 4) & 0x0F0F0F0Fu : qvu[r][j].x & 0x0F0F0F0Fu;
-                    const uint32_t uwy = hi ? (qvu[r][j].y >> 4) & 0x0F0F0F0Fu : qvu[r][j].y & 0x0F0F0F0Fu;
-                    const float ud = h2f_bits((uint16_t)(hu[r].x & 0xffffu)), udmin = h2f_bits((uint16_t)(hu[r].x >> 16));
-                    float usc, umn;
-                    moe_qs_scmin(hu[r], q, usc, umn);
-                    const float uds = ud * usc, udm = udmin * umn;
 #pragma unroll
-                    for (int nt = 0; nt < NT; nt++) {
-                        if (use_nt[nt]) {
+                for (int r = 0; r < R; r++) {
+                    const uint32_t wx = hi ? (qvg[r].x >> 4) & 0x0F0F0F0Fu : qvg[r].x & 0x0F0F0F0Fu;
+                    const uint32_t wy = hi ? (qvg[r].y >> 4) & 0x0F0F0F0Fu : qvg[r].y & 0x0F0F0F0Fu;
+                    float sc, mn;
+                    moe_qs_scmin(hg[r], q, sc, mn);
+                    const float ds = h2f_bits((uint16_t)(hg[r].x & 0xffffu)) * sc;
+                    const float dm = h2f_bits((uint16_t)(hg[r].x >> 16)) * mn;
+                    {
+                        int ia0 = 0, ia1 = 0;
+                        moe_qs_mma(ia0, ia1, wx, xb0.x);
+                        moe_qs_mma(ia0, ia1, wy, xb0.y);
+                        accg[r][0][0] += ds * s0a.x * (float)ia0 - dm * s0a.y;
+                        accg[r][0][1] += ds * s0b.x * (float)ia1 - dm * s0b.y;
+                    }
+                    if (use_nt1) {
+                        int ia0 = 0, ia1 = 0;
+                        moe_qs_mma(ia0, ia1, wx, xb1.x);
+                        moe_qs_mma(ia0, ia1, wy, xb1.y);
+                        accg[r][1][0] += ds * s1a.x * (float)ia0 - dm * s1a.y;
+                        accg[r][1][1] += ds * s1b.x * (float)ia1 - dm * s1b.y;
+                    }
+                    if constexpr (GLU) {
+                        const uint32_t uwx = hi ? (qvu[r].x >> 4) & 0x0F0F0F0Fu : qvu[r].x & 0x0F0F0F0Fu;
+                        const uint32_t uwy = hi ? (qvu[r].y >> 4) & 0x0F0F0F0Fu : qvu[r].y & 0x0F0F0F0Fu;
+                        float usc, umn;
+                        moe_qs_scmin(hu[r], q, usc, umn);
+                        const float uds = h2f_bits((uint16_t)(hu[r].x & 0xffffu)) * usc;
+                        const float udm = h2f_bits((uint16_t)(hu[r].x >> 16)) * umn;
+                        {
                             int ia0 = 0, ia1 = 0;
-                            moe_qs_mma(ia0, ia1, uwx, xb[nt].x);
-                            moe_qs_mma(ia0, ia1, uwy, xb[nt].y);
-                            accu[r][nt][0] += uds * sx[nt][0].x * (float)ia0 - udm * sx[nt][0].y;
-                            accu[r][nt][1] += uds * sx[nt][1].x * (float)ia1 - udm * sx[nt][1].y;
+                            moe_qs_mma(ia0, ia1, uwx, xb0.x);
+                            moe_qs_mma(ia0, ia1, uwy, xb0.y);
+                            accu[r][0][0] += uds * s0a.x * (float)ia0 - udm * s0a.y;
+                            accu[r][0][1] += uds * s0b.x * (float)ia1 - udm * s0b.y;
+                        }
+                        if (use_nt1) {
+                            int ia0 = 0, ia1 = 0;
+                            moe_qs_mma(ia0, ia1, uwx, xb1.x);
+                            moe_qs_mma(ia0, ia1, uwy, xb1.y);
+                            accu[r][1][0] += uds * s1a.x * (float)ia0 - udm * s1a.y;
+                            accu[r][1][1] += uds * s1b.x * (float)ia1 - udm * s1b.y;
                         }
                     }
                 }
@@ -791,19 +791,28 @@ moe_qs_q4k_kernel(const uint8_t *const *__restrict__ wtab, const uint8_t *const 
         const float b_g = bg ? bg[row] : 0.f;
         const float b_u = bu ? bu[row] : 0.f;
 #pragma unroll
-        for (int nt = 0; nt < NT; nt++) {
-            if (!use_nt[nt]) continue;
-#pragma unroll
-            for (int c = 0; c < 2; c++) {
-                const int p = sub_sorted[nt * 8 + kq * 2 + c];
-                if (p < pairs) {
-                    const float psc = pw ? pw[p] : 1.f;
-                    const float gv = accg[r][nt][c] * psc + b_g;
+        for (int c = 0; c < 2; c++) {
+            const int p = sub_sorted[kq * 2 + c];
+            if (p < pairs) {
+                const float psc = pw ? pw[p] : 1.f;
+                const float gv = accg[r][0][c] * psc + b_g;
+                if constexpr (GLU) {
+                    const float uv = accu[r][0][c] * psc + b_u;
+                    Y[(size_t)p * rows + row] = moe_glu(gv, uv, glu_mode, alpha, limit);
+                } else {
+                    Y[(size_t)p * rows + row] = gv;
+                }
+            }
+            if (use_nt1) {
+                const int p2 = sub_sorted[8 + kq * 2 + c];
+                if (p2 < pairs) {
+                    const float psc = pw ? pw[p2] : 1.f;
+                    const float gv = accg[r][1][c] * psc + b_g;
                     if constexpr (GLU) {
-                        const float uv = accu[r][nt][c] * psc + b_u;
-                        Y[(size_t)p * rows + row] = moe_glu(gv, uv, glu_mode, alpha, limit);
+                        const float uv = accu[r][1][c] * psc + b_u;
+                        Y[(size_t)p2 * rows + row] = moe_glu(gv, uv, glu_mode, alpha, limit);
                     } else {
-                        Y[(size_t)p * rows + row] = gv;
+                        Y[(size_t)p2 * rows + row] = gv;
                     }
                 }
             }
@@ -831,7 +840,7 @@ int fllm_moe_grouped_supported(uint32_t kind, int cols, int block) {
 }
 
 int fllm_moe_grouped_launch(cudaStream_t s, uint32_t kind, int glu, const void *const *wtab, const void *const *wtab2,
-                            const void *const *btab, const void *const *btab2, const float *X, const float *pw, float *Y,
+                            const void *const *btab, const void *const *btab2, const float *w_scales, const float *X, const float *pw, float *Y,
                             const int32_t *sorted, const int32_t *block_expert, const int32_t *num_post, int rows, int cols, int pairs,
                             int xdiv, int block, int max_blocks, int glu_mode, float alpha, float limit, void *scratch, size_t scratch_bytes) {
     if (pairs <= 0 || rows <= 0) return 0;
@@ -840,7 +849,7 @@ int fllm_moe_grouped_launch(cudaStream_t s, uint32_t kind, int glu, const void *
     if ((reinterpret_cast<uintptr_t>(X) & 15) != 0) return fllm_set_error("moe_grouped: unaligned activations");
 #if !defined(__HIPCC__)
     static const bool no_moe_qs = getenv("FLLM_CUDA_NO_MOE_QS") != nullptr;
-    if (kind == KIND_Q4_K && !no_moe_qs && !fllm_exact_math() && scratch && (cols & 255) == 0 && block == 16) {
+    if (kind == KIND_Q4_K && !no_moe_qs && !fllm_exact_math() && scratch && (cols & 255) == 0 && block == 16 && !w_scales) {
         const int inputs = (pairs + xdiv - 1) / xdiv;
         const size_t xq_bytes = ((size_t)inputs * cols + 255) & ~size_t(255);
         const size_t need = xq_bytes + (size_t)inputs * (cols / 32) * sizeof(float2);
@@ -862,7 +871,7 @@ int fllm_moe_grouped_launch(cudaStream_t s, uint32_t kind, int glu, const void *
         }
     }
 #endif
-    MoeGemmArgs a{wtab, wtab2, btab, btab2, X, pw, Y, sorted, block_expert, num_post, rows, cols, pairs, xdiv, max_blocks, glu_mode, alpha, limit};
+    MoeGemmArgs a{wtab, wtab2, btab, btab2, w_scales, X, pw, Y, sorted, block_expert, num_post, rows, cols, pairs, xdiv, max_blocks, glu_mode, alpha, limit};
     if (glu) return block == 16 ? moe_tc_kind<16, true>(s, kind, a) : moe_tc_kind<64, true>(s, kind, a);
     return block == 16 ? moe_tc_kind<16, false>(s, kind, a) : moe_tc_kind<64, false>(s, kind, a);
 }
