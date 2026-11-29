@@ -3980,12 +3980,13 @@ impl RustDecoder {
     /// for the 4-bit GEMMs). The default is f32, which leaves everything as it was.
     fn choose_activation_dtype(&self, backend: &dyn crate::backend::Backend, layer_reasons: &[Option<&'static str>]) -> crate::backend::act_dtype::ActDtype {
         use crate::backend::act_dtype::{decide, request_from_env, ActDtype, ModelFacts};
+        let supports_q8_marlin = backend.capabilities().supports_quant(crate::backend::QuantType::Other(0x8000_0018));
         let marlin_weights = self.layers.iter().any(|l| {
             matches!(&l.attn, Attn::Std { q, .. } if q.packed_weights().is_some_and(|(kind, _)| {
                 let qt = crate::backend::QuantType::from_gguf_type_id(kind);
                 qt.q4z_group().is_some_and(|g| g != 16)
                     || qt.q8z_marlin_group().is_some()
-                    || (backend.name() == "cuda" && (qt == crate::backend::QuantType::Q8_0 || qt.q8z_group().is_some()))
+                    || (supports_q8_marlin && (qt == crate::backend::QuantType::Q8_0 || qt.q8z_group().is_some()))
             }))
         });
         // dense 16-bit projections of one type in every standard-attention layer

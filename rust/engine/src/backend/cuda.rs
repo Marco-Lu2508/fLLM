@@ -2556,75 +2556,122 @@ impl Backend for CudaBackend {
         rows: usize,
         cols: usize,
     ) -> Result<Option<Vec<DeviceWeight>>, BackendError> {
-        let (group, is_q8z) = if let Some(g) = quant_type.q4z_group().filter(|_| !quant_type.is_q4zp()) {
-            (g, false)
-        } else if let Some(g) = quant_type.q8z_group().filter(|_| !quant_type.is_q8zp()) {
-            (g, true)
-        } else {
-            return Ok(None);
-        };
         if experts.is_empty() || !self.moe_grouped_supported(quant_type, cols, 16) {
             return Ok(None);
         }
-        let raw_len = rows * (cols / group) * if is_q8z { group + 3 } else { group / 2 + 3 };
         let all_bias = experts.iter().all(|(_, b)| b.is_some());
         let any_bias = experts.iter().any(|(_, b)| b.is_some());
         if any_bias && !all_bias {
             return Ok(None);
         }
-        for (idx, (bytes, bias)) in experts.iter().enumerate() {
-            if bytes.len() != raw_len {
-                return Err(invalid(format!("{name}.exp{idx}: {} bytes are not {rows} x {cols} {quant_type:?}", bytes.len())));
+        let kind = quant_type.to_gguf_type_id();
+        let (arena, expert_stride, expert_len, out_quant) = if let Some((group, is_q8z)) = quant_type
+            .q4z_group()
+            .filter(|_| !quant_type.is_q4zp())
+            .map(|g| (g, false))
+            .or_else(|| quant_type.q8z_group().filter(|_| !quant_type.is_q8zp()).map(|g| (g, true)))
+        {
+            let raw_len = rows * (cols / group) * if is_q8z { group + 3 } else { group / 2 + 3 };
+            for (idx, (bytes, bias)) in experts.iter().enumerate() {
+                if bytes.len() != raw_len {
+                    return Err(invalid(format!("{name}.exp{idx}: {} bytes are not {rows} x {cols} {quant_type:?}", bytes.len())));
+                }
+                if bias.is_some_and(|b| b.len() != rows) {
+                    return Err(invalid(format!("{name}.exp{idx}: bias does not have {rows} values")));
+                }
             }
-            if bias.is_some_and(|b| b.len() != rows) {
-                return Err(invalid(format!("{name}.exp{idx}: bias does not have {rows} values")));
+            let stride = raw_len.max(1).div_ceil(256) * 256;
+            let mut packed = vec![0u8; experts.len() * stride];
+            for (idx, (bytes, _)) in experts.iter().enumerate() {
+                let at = idx * stride;
+                packed[at..at + raw_len].copy_from_slice(bytes);
             }
-        }
-        let stride = raw_len.max(1).div_ceil(256) * 256;
-        let mut packed = vec![0u8; experts.len() * stride];
-        for (idx, (bytes, _)) in experts.iter().enumerate() {
-            let at = idx * stride;
-            packed[at..at + raw_len].copy_from_slice(bytes);
-        }
-        let use_marlin = !is_q8z
-            && !self.rocm
-            && self.cc >= 75
-            && rows.is_multiple_of(64)
-            && cols.is_multiple_of(128)
-            && cols.is_multiple_of(group)
-            && matches!(group, 32 | 64 | 128)
-            && !matches!(std::env::var("FLLM_MOE_MARLIN").ok().as_deref(), Some("0" | "off" | "false" | "no"));
-        let (arena, expert_stride, expert_len, out_quant) = if use_marlin {
-            let mstride = unsafe { fllm_cuda_moe_marlin_expert_bytes(to_c(rows, "rows")?, to_c(cols, "cols")?, to_c(group, "group")?) };
-            let marlin_arena = self.alloc((experts.len() * mstride).max(1))?;
-            {
-                let staging = self.alloc(packed.len().max(1))?;
-                self.upload_sync(&staging, &packed)?;
-                check(unsafe {
-                    fllm_cuda_moe_marlin_pack(
-                        self.device,
-                        dev_ptr(&staging)?.cast(),
-                        stride,
-                        dev_ptr(&marlin_arena)?.cast(),
-                        mstride,
-                        to_c(experts.len(), "experts")?,
-                        to_c(rows, "rows")?,
-                        to_c(cols, "cols")?,
-                        to_c(group, "group")?,
-                    )
-                })?;
+            let use_marlin = !is_q8z
+                && !self.rocm
+                && self.cc >= 75
+                && rows.is_multiple_of(64)
+                && cols.is_multiple_of(128)
+                && cols.is_multiple_of(group)
+                && matches!(group, 32 | 64 | 128)
+                && !matches!(std::env::var("FLLM_MOE_MARLIN").ok().as_deref(), Some("0" | "off" | "false" | "no"));
+            if use_marlin {
+                let mstride = unsafe { fllm_cuda_moe_marlin_expert_bytes(to_c(rows, "rows")?, to_c(cols, "cols")?, to_c(group, "group")?) };
+                let marlin_arena = self.alloc((experts.len() * mstride).max(1))?;
+                {
+                    let staging = self.alloc(packed.len().max(1))?;
+                    self.upload_sync(&staging, &packed)?;
+                    check(unsafe {
+                        fllm_cuda_moe_marlin_pack(
+                            self.device,
+                            dev_ptr(&staging)?.cast(),
+                            stride,
+                            dev_ptr(&marlin_arena)?.cast(),
+                            mstride,
+                            to_c(experts.len(), "experts")?,
+                            to_c(rows, "rows")?,
+                            to_c(cols, "cols")?,
+                            to_c(group, "group")?,
+                        )
+                    })?;
+                }
+                let mq = match group {
+                    32 => QuantType::Other(0x8000_0110),
+                    64 => QuantType::Other(0x8000_0111),
+                    128 => QuantType::Other(0x8000_0112),
+                    _ => unreachable!(),
+                };
+                (marlin_arena, mstride, mstride, mq)
+            } else {
+                let arena = self.alloc(packed.len().max(1))?;
+                self.upload_sync(&arena, &packed)?;
+                (arena, stride, raw_len, quant_type)
             }
-            let mq = match group {
-                32 => QuantType::Other(0x8000_0110),
-                64 => QuantType::Other(0x8000_0111),
-                128 => QuantType::Other(0x8000_0112),
-                _ => unreachable!(),
+        } else if matches!(kind, 0 | 1 | 2 | 3 | 6 | 7 | 8 | 12 | 13 | 14 | 20 | 30 | 39) && !(kind == 30 && self.cc < 80) {
+            let (block, width) = (quant_type.block_size(), quant_type.block_bytes());
+            if !cols.is_multiple_of(block) {
+                return Ok(None);
+            }
+            let raw_len = rows * (cols / block) * width;
+            let dev_len = if kind == 14 {
+                (raw_len / 210) * 224
+            } else if kind == 39 {
+                rows * (cols / 32) * 18
+            } else {
+                raw_len
             };
-            (marlin_arena, mstride, mstride, mq)
-        } else {
+            for (idx, (bytes, bias)) in experts.iter().enumerate() {
+                if bytes.len() != raw_len {
+                    return Err(invalid(format!("{name}.exp{idx}: {} bytes are not {rows} x {cols} {quant_type:?}", bytes.len())));
+                }
+                if bias.is_some_and(|b| b.len() != rows) {
+                    return Err(invalid(format!("{name}.exp{idx}: bias does not have {rows} values")));
+                }
+            }
+            let stride = dev_len.max(1).div_ceil(256) * 256;
+            let mut packed = vec![0u8; experts.len() * stride];
+            for (idx, (bytes, _)) in experts.iter().enumerate() {
+                let dst = &mut packed[idx * stride..idx * stride + dev_len];
+                if kind == 14 {
+                    for (b, chunk) in bytes.chunks_exact(210).enumerate() {
+                        dst[b * 224..b * 224 + 210].copy_from_slice(chunk);
+                    }
+                } else if kind == 8 {
+                    dst.copy_from_slice(&q8_0_device_layout(bytes, rows, cols));
+                } else if matches!(kind, 2 | 3 | 6 | 7) {
+                    dst.copy_from_slice(&legacy_device_layout(bytes, rows, cols, kind));
+                } else if kind == 20 {
+                    dst.copy_from_slice(&legacy_device_layout(bytes, rows, cols, 2));
+                } else if kind == 39 {
+                    dst.copy_from_slice(&legacy_device_layout(&mxfp4_to_nl(bytes), rows, cols, 2));
+                } else {
+                    dst.copy_from_slice(bytes);
+                }
+            }
             let arena = self.alloc(packed.len().max(1))?;
             self.upload_sync(&arena, &packed)?;
-            (arena, stride, raw_len, quant_type)
+            (arena, stride, dev_len, quant_type)
+        } else {
+            return Ok(None);
         };
         let bias_arena = if all_bias {
             let bstride = (rows * 4).max(1).div_ceil(256) * 256;
