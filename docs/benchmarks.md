@@ -1030,3 +1030,34 @@ the GPU work, not idle time. nsys at 16 users (12 s window of the fLLM server, F
 gate / up projections of 27.5 MB, 180 GB/s = 72 % of the card), `128x64` 22 %, `64x64` 9 %, the sampler `sample_rows_kernel` 10 % (273 us per call), attention 4 %. With 16 users arriving one after
 the other most steps are mixed (16 decode rows plus the tokens of a new prompt, 17 to 60 rows), which is the range where fLLM leaves the FP16 tensor-core GEMV (<= 16 rows) for cuBLASLt. Open: a GEMM for 17 to 64 rows that
 reads the 16-bit weights at the bandwidth limit, and a cheaper sampler (273 us per step is 10 % of the GPU time at 16 users).
+
+### T4 A/B (`FLLM_CUDA_SKINNY_MAXB=32/64`, Turing `9..16` threshold, mixed-step device sampling and CUDA sampler; same session)
+
+**`FLLM_CUDA_SKINNY_MAXB=32` / `64` rejected on Turing (commit `0b476eb`, `Qwen/Qwen2.5-1.5B-Instruct` FP16, ABCA order, greedy outputs verified identical):** at `32` concurrent users (`sync`, `temp=0`), `dense_skinny_kernel` with 16-row tiles fell behind `cuBLASLt`: default (`cuBLASLt`, max 16) **3990 / 3780** total tok/s vs `MAXB=32` **2974** (-23%) and `MAXB=64` **3263** (-16%); staggered `32u` similarly dropped from **3286 / 3054** to **2617** (`MAXB=32`) and **3031** (`MAXB=64`). `FLLM_CUDA_SKINNY_MAXB` therefore stays `16` by default.
+
+**Where `dense_skinny_kernel` actually crosses over against `cuBLASLt` on Turing (`sm_75`, pure decode `max_tokens=96`, `ignore_eos=True`, ABA order):** `4` users **532 / 526 vs 249** (`dense_skinny` +113%), `8` users **925 / 905 vs 268** (+242%), `12` users **1067 / 1047 vs 1134** (`cuBLASLt` **+7.3%**), `16` users **1367 / 1317 vs 1471** (`cuBLASLt` **+9.6%**). Routing `batch >= 9` on Turing (`fllm_cc() < 80`) to `cuBLASLt` in auto mode recovers that `9..16` gap while keeping `2..8` on `dense_skinny`.
+
+**Mixed-step device sampling + CUDA sampler speedup:** in staggered `t=0.7` loads (`Qwen2.5-1.5B-Instruct`, `vocab=151936`, `generation_config.json` defaults `top_k=20, top_p=0.8, repetition_penalty=1.1`), any step with a finished prefill fell back to host sampling across all rows (`postprocess_ms` **6.68 ms/step** at `16u` and **16.01 ms/step** at `32u`), and `sample_rows_kernel` ran 32 global passes in `mass_threshold` with `kBlock=1024`. Keeping completed-prompt immediate-decode rows in the device sampler (`runtime.rs`) and compacting `top_k <= 512` survivors into shared memory with an 8-pass 4-bit radix `mass_threshold` and `kBlock=512` (`sampling.cu`) cut `selftest-gpu --device cuda --only sampling` `sample_rows filters` from **1.63 / 4.04 / 12.55 ms** to **0.43 / 1.17 / 3.78 ms** (`3.3x–3.9x` faster) and dropped `postprocess_ms` from **6.68 / 16.01 ms** to **0.03 / 0.05 ms**.
+
+ABCA check in the same T4 session (`Qwen/Qwen2.5-1.5B-Instruct` FP16, prefix/output cache and speculation off, `max_tokens=96`; `new` = `c0dc3cc` measured twice around `0b476eb` and `vLLM 0.34.0`), total tokens/s (and mean TTFT):
+
+| workload (`Qwen2.5-1.5B` FP16) | `fLLM 0b476eb` | `fLLM c0dc3cc` (run 1 / run 2) | `vLLM 0.34.0` | `fLLM new / vLLM` |
+|---|---|---|---|---|
+| `sync` `t=0`, `ignore_eos`, `16u` | 1381.7 (322 ms) | **1584.3 / 1570.7** (272 / 336 ms) | 1635.0 (345 ms) | 0.96x (+14% vs `0b476eb`) |
+| `sync` `t=0`, `ignore_eos`, `32u` | 2338.6 (537 ms) | **2380.2 / 2332.3** (479 / 527 ms) | 2248.5 (551 ms) | **1.05x** |
+| `staggered` `t=0.7`, `16u` | 950.5 (132 ms) | **1183.5 / 1148.5** (83 / 86 ms) | 1270.5 (86 ms) | 0.92x (+23% vs `0b476eb`) |
+| `staggered` `t=0.7`, `32u` | 1288.2 (186 ms) | **1724.7 / 1661.1** (105 / 114 ms) | 2006.3 (128 ms) | 0.84x (+31% vs `0b476eb`) |
+| `staggered` `t=0.7`, `ignore_eos`, `16u` | 960.1 (108 ms) | **1246.1 / 1231.4** (75 / 80 ms) | 1403.5 (80 ms) | 0.88x (+29% vs `0b476eb`) |
+| `staggered` `t=0.7`, `ignore_eos`, `32u` | 1650.0 (195 ms) | **1972.3 / 2047.8** (128 / 117 ms) | 1961.9 (153 ms) | **1.02x** (+22% vs `0b476eb`) |
+
+### T4 identical-weights Long-Context & MoE comparisons against vLLM 0.34.0 (same session)
+
+Same T4 session, identical checkpoints converted with `--outtype preserve` (FP16, GPTQ-Int8 `Q8Z`, and `Qwen1.5-MoE-A2.7B-Chat-GPTQ-Int4` as `Q4Z`), prefix caching off on both engines, `max_tokens=64`, `ignore_eos=True`, total tokens/s (and mean TTFT):
+
+| model, quantization | `~835 tok` `1u` | `4u` | `16u` | `~2346 tok` `1u` | `4u` | `16u` |
+|---|---|---|---|---|---|---|
+| Dense `Qwen2.5-1.5B-Instruct` FP16 (`fLLM` / `vLLM`) | **832** / 669 (146 / 294 ms) | **2220** / 1711 (419 / 698 ms) | **3817** / 2646 (1327 / 2213 ms) | **1762** / 1010 (415 / 1244 ms) | **3532** / 1517 (1192 / 3429 ms) | **4547** / 1699 (3737 / 11032 ms) |
+| Dense `Qwen2.5-1.5B-Instruct-GPTQ-Int8` (`Q8Z` / `vLLM`) | **1184** / 946 (171 / 312 ms) | **2544** / 2041 (498 / 744 ms) | **3958** / 2868 (1577 / 2260 ms) | **2186** / 1218 (494 / 1251 ms) | **3498** / 1616 (1435 / 3483 ms) | **4171** / 1727 (4457 / 11063 ms) |
+| `Qwen1.5-MoE-A2.7B-Chat-GPTQ-Int4` (`~118 tok`: `1 / 4 / 16u`, `~825 tok`: `1 / 4 / 16u`) | `~118`: **248** / 231 (62 / 87 ms) | `~118`: 562 / **596** (169 / 225 ms) | `~118`: **1538** / 1157 (509 / 591 ms) | `~825`: **913** / 691 (261 / 361 ms) | `~825`: **1632** / 1104 (713 / 1007 ms) | `~825`: **2295** / 1373 (2275 / 3111 ms) |
+
+At long context with identical weights, fLLM leads vLLM 0.34.0 across every tested precision and concurrency: **1.24x–2.68x** on FP16 Dense, **1.25x–2.41x** on GPTQ-Int8 (`Q8Z` vs vLLM 8-bit Marlin), and **1.32x–1.67x** on `Qwen1.5-MoE-A2.7B-Chat-GPTQ-Int4` (4–16 users at ~825 tokens, and +33% at 16 users with ~118-token prompts). Note: on MoE with T4 16 GB VRAM, `--ctx 32768` initially spilled 11/24 layers to CPU due to 6.6 GB KV reservation; matching vLLM's `--max-model-len 6144` kept all 24/24 layers on GPU.
