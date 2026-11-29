@@ -463,15 +463,18 @@ int fllm_dense_skinny_variant(int rows, int cols, int batch) {
     }();
     const int forced = g_dense_skinny_mode.load();
     const int mode = forced >= 0 ? forced : env;
-    if (mode == 0 || batch < 1 || batch > 16 || (cols & 31) != 0 || rows <= 0 || fllm_exact_math() || fllm_cc() < 75) return 0;
+    // FLLM_CUDA_SKINNY_MAXB (default 16): the largest batch of the tensor-core GEMV; 17 to 64 tokens run it with 3 to 8 token tiles (one 16-row tile per warp)
+    static const int maxb = [] { const char *v = getenv("FLLM_CUDA_SKINNY_MAXB"); const int n = v ? atoi(v) : 16; return n < 16 ? 16 : (n > 64 ? 64 : n); }();
+    if (mode == 0 || batch < 1 || batch > maxb || (cols & 31) != 0 || rows <= 0 || fllm_exact_math() || fllm_cc() < 75) return 0;
     // Turing: one token is faster with the bandwidth-bound GEMV below (Tesla T4, Qwen2.5-0.5B FP16: 184 against 158 tokens/s), two and more with the tensor cores
     if (mode < 0 && fllm_cc() < 80 && batch < 2) return 0;
-    if (mode < 0 && (batch < FLLM_DENSE_SKINNY_MIN_BATCH || batch > FLLM_DENSE_SKINNY_MAX_BATCH)) return 0;
+    if (mode < 0 && (batch < FLLM_DENSE_SKINNY_MIN_BATCH || batch > (maxb > FLLM_DENSE_SKINNY_MAX_BATCH ? maxb : FLLM_DENSE_SKINNY_MAX_BATCH))) return 0;
     // automatic choice for 9-16 tokens, measured on an A100 (bf16, 16 tokens, GB/s of weights; one tile per warp / two tiles / cuBLASLt):
     //   3584 x 3584: 1161 / 1053 / 869,  18944 x 3584: 1005 / 1145 / 1046,  3584 x 18944: 808 / 824 / 1167,  512 x 3584: 253 / 315 / 282.
     // A long column range over many blocks but few rows leaves SMs without work in the last wave (224 or 112 blocks on 108 SMs): cuBLASLt splits those
     // columns. Under 2048 rows there are less blocks than SMs and the rest of the card is idle anyway, so the single launch (no conversion, no
     // split-K reduction, no bias kernel) wins.
+    if (batch > 16) return 1;
     int variant = mode == 2 ? 2 : 1;
     if (mode < 0 && batch > 8) {
         if (rows >= 2048 && cols >= 4 * (size_t)rows) return 0;
@@ -486,6 +489,14 @@ static bool dense_skinny_launch(cudaStream_t s, const uint8_t *W, const void *X,
     const int variant = fllm_dense_skinny_variant(rows, cols, batch);
     if (variant == 0) return false;
     if ((reinterpret_cast<uintptr_t>(W) & 15) != 0 || (reinterpret_cast<uintptr_t>(X) & 15) != 0) return false;
+    if (batch > 16) {
+        // 17 to 64 tokens: one 16-row tile per warp, 3 to 8 token tiles of 8 (the weights are read once for all of them)
+        if (batch <= 24) dense_skinny_kernel<bf16, 3, 8, 1, 2, XN, YN><<<dim3((rows + 15) / 16), 256, 0, s>>>(W, X, Y, bias, rows, cols, batch);
+        else if (batch <= 32) dense_skinny_kernel<bf16, 4, 8, 1, 2, XN, YN><<<dim3((rows + 15) / 16), 256, 0, s>>>(W, X, Y, bias, rows, cols, batch);
+        else if (batch <= 48) dense_skinny_kernel<bf16, 6, 8, 1, 1, XN, YN><<<dim3((rows + 15) / 16), 256, 0, s>>>(W, X, Y, bias, rows, cols, batch);
+        else dense_skinny_kernel<bf16, 8, 8, 1, 1, XN, YN><<<dim3((rows + 15) / 16), 256, 0, s>>>(W, X, Y, bias, rows, cols, batch);
+        return true;
+    }
     // two row tiles per warp and sixteen warps per block
     const int tiles = batch > 8 && variant == 2 ? (rows + 31) / 32 : (rows + 15) / 16;
     // few tiles: split the columns so that about a thousand blocks of equal size are launched (never less than four slabs of 32 columns per part)
@@ -548,7 +559,7 @@ bool fllm_dense_skinny_narrow_try(cudaStream_t s, bool bf16, const void *W, cons
 // launches up to the order of the sums over the columns).
 bool fllm_dense_skinny_group_try(cudaStream_t s, uint32_t kind, int n, const void *const *W, void *const *Y, const void *const *bias, const int *rows, int cols,
                                  int batch, const float *X) {
-    if (n < 2 || n > 3 || (kind != KIND_BF16 && kind != KIND_F16) || (reinterpret_cast<uintptr_t>(X) & 15) != 0) return false;
+    if (n < 2 || n > 3 || (kind != KIND_BF16 && kind != KIND_F16) || (reinterpret_cast<uintptr_t>(X) & 15) != 0 || batch > 16) return false;
     if (kind == KIND_BF16 && fllm_cc() < 80) return false;
     int variant = 2;
     for (int i = 0; i < n; i++) {
@@ -672,7 +683,7 @@ static int launch_kind(cudaStream_t s, const uint8_t *W, const float *X, float *
 #if !defined(__HIPCC__)
     // F16 / BF16 weights, up to sixteen tokens: the tensor-core GEMV reads the activation itself, so a gated activation is computed first
     if constexpr (KIND == KIND_F16 || KIND == KIND_BF16) {
-        if (batch <= 16) {
+        if (batch <= 16 || fllm_dense_skinny_variant(rows, cols, batch) != 0) {  // (17 to 64 tokens only with FLLM_CUDA_SKINNY_MAXB)
             X = glu_recover(s, X, batch, cols);
             if (dense_skinny_try<KIND>(s, W, X, Y, bias, rows, cols, batch)) return fllm_check_launch("linear");
         }
