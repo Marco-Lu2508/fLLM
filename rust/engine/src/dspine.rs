@@ -1234,10 +1234,14 @@ impl DSpineEngine {
             }
             let f_rnn = if self.cfg.has_markov_context {
                 let anchor_pos = history.len().checked_sub(1).ok_or("DSpark requires non-empty history")?;
-                let slot = anchor_pos % cap;
-                if state.ctx_pos.get(slot).copied().flatten() != Some(anchor_pos) {
+                let slot_exact = anchor_pos % cap;
+                let slot = if state.ctx_pos.get(slot_exact).copied().flatten() == Some(anchor_pos) {
+                    slot_exact
+                } else if anchor_pos > 0 && state.ctx_pos.get((anchor_pos - 1) % cap).copied().flatten() == Some(anchor_pos - 1) {
+                    (anchor_pos - 1) % cap
+                } else {
                     return Err(format!("missing DSpark Markov context for anchor_pos={anchor_pos}"));
-                }
+                };
                 Some(state.ctx_embd[slot * h..(slot + 1) * h].to_vec())
             } else {
                 None
@@ -1651,10 +1655,14 @@ impl DSpineEngine {
             }
             let f_rnn = if self.cfg.has_markov_context {
                 let anchor_pos = history.len().checked_sub(1).ok_or("DSpark requires non-empty history")?;
-                let slot = anchor_pos % cap;
-                if state.ctx_pos.get(slot).copied().flatten() != Some(anchor_pos) {
+                let slot_exact = anchor_pos % cap;
+                let slot = if state.ctx_pos.get(slot_exact).copied().flatten() == Some(anchor_pos) {
+                    slot_exact
+                } else if anchor_pos > 0 && state.ctx_pos.get((anchor_pos - 1) % cap).copied().flatten() == Some(anchor_pos - 1) {
+                    (anchor_pos - 1) % cap
+                } else {
                     return Err(format!("missing DSpark Markov context for anchor_pos={anchor_pos}"));
-                }
+                };
                 Some(state.ctx_embd[slot * h..(slot + 1) * h].to_vec())
             } else {
                 None
@@ -1966,10 +1974,16 @@ fn dspark_sample_device(
     let mut tokens = Vec::with_capacity(draft_len);
     let mut dists = Vec::with_capacity(draft_len);
 
+    let w2_rows = w2_dev.rows.min(vocab);
     let mut jp_in_buf = scratch.acquire(joint_in.len() * 4).map_err(err)?;
     let mut jp_out_buf = scratch.acquire(3 * r * 4).map_err(err)?;
     let mut markov_buf = scratch.acquire(r * 4).map_err(err)?;
     let mut row_logits_buf = scratch.acquire(vocab * 4).map_err(err)?;
+    let mut w2_buf = if w2_dev.rows != vocab {
+        Some(scratch.acquire(w2_dev.rows * 4).map_err(err)?)
+    } else {
+        None
+    };
     let mut host_logits = if !greedy { vec![0.0f32; vocab] } else { Vec::new() };
 
     for i in 0..draft_len {
@@ -1990,9 +2004,17 @@ fn dspark_sample_device(
         dspark_gru_step(&joint_out_host, &mut state, &mut markov, r);
 
         stream.upload(&mut markov_buf, f32_slice_as_bytes(&markov)).map_err(err)?;
-        stream.quantized_linear_wide(&mut row_logits_buf, &markov_buf, w2_dev, w2_dev.bias.as_ref()).map_err(err)?;
         let base_row = base_buf.slice(i * vocab * 4, vocab * 4).map_err(err)?;
-        stream.residual_add(&mut row_logits_buf, &base_row, 1.0).map_err(err)?;
+        if let Some(w2_out) = w2_buf.as_mut() {
+            stream.copy_buffer(&mut row_logits_buf, &base_row).map_err(err)?;
+            stream.quantized_linear_wide(w2_out, &markov_buf, w2_dev, w2_dev.bias.as_ref()).map_err(err)?;
+            let mut prefix = row_logits_buf.slice(0, w2_rows * 4).map_err(err)?;
+            let w2_prefix = w2_out.slice(0, w2_rows * 4).map_err(err)?;
+            stream.residual_add(&mut prefix, &w2_prefix, 1.0).map_err(err)?;
+        } else {
+            stream.quantized_linear_wide(&mut row_logits_buf, &markov_buf, w2_dev, w2_dev.bias.as_ref()).map_err(err)?;
+            stream.residual_add(&mut row_logits_buf, &base_row, 1.0).map_err(err)?;
+        }
 
         let tok = if greedy {
             match stream.argmax_rows(&row_logits_buf, 1, vocab) {
@@ -2014,6 +2036,9 @@ fn dspark_sample_device(
                     scratch.recycle(jp_out_buf);
                     scratch.recycle(markov_buf);
                     scratch.recycle(row_logits_buf);
+                    if let Some(b) = w2_buf {
+                        scratch.recycle(b);
+                    }
                     scratch.recycle(base_head.unwrap());
                     return Err(e.to_string());
                 }
@@ -2035,6 +2060,9 @@ fn dspark_sample_device(
     scratch.recycle(jp_out_buf);
     scratch.recycle(markov_buf);
     scratch.recycle(row_logits_buf);
+    if let Some(b) = w2_buf {
+        scratch.recycle(b);
+    }
     scratch.recycle(base_head.unwrap());
     Ok((tokens, dists))
 }
