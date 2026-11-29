@@ -710,4 +710,137 @@ int fllm_moe_linear_launch(cudaStream_t s, const void *const *tab, int kind, con
     return fllm_check_launch("moe_linear");
 }
 
+template <int R>
+__global__ void __launch_bounds__(128)
+mmvq_q4k_glu_kernel(const uint8_t *const *wtab_gate, const uint8_t *const *wtab_up, const float *const *btab_gate,
+                    const float *const *btab_up, const int8_t *Xq_, const float2 *Xs_, float *Y_, const int32_t *ids,
+                    int rows, int cols, int xdiv, int glu_mode, float alpha, float limit) {
+    const int slot = blockIdx.y;
+    const int e = ids[slot];
+    const uint8_t *Wg = wtab_gate[e];
+    const uint8_t *Wu = wtab_up[e];
+    const int8_t *Xq = Xq_ + (size_t)(slot / xdiv) * cols;
+    const float2 *Xs = Xs_ + (size_t)(slot / xdiv) * (cols >> 5);
+    float *Y = Y_ + (size_t)slot * rows;
+    const float *bg = btab_gate ? btab_gate[e] : nullptr;
+    const float *bu = btab_up ? btab_up[e] : nullptr;
+
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int row0 = (blockIdx.x * 4 + warp) * R;
+    if (row0 >= rows) return;
+    const int nb = cols >> 8, nchunks = nb * 8;
+    const size_t rowb = (size_t)nb * 144;
+    const uint8_t *rpg[R], *rpu[R];
+#pragma unroll
+    for (int r = 0; r < R; r++) {
+        const size_t off = (size_t)min(row0 + r, rows - 1) * rowb;
+        rpg[r] = Wg + off;
+        rpu[r] = Wu + off;
+    }
+    float accg[R], accu[R];
+#pragma unroll
+    for (int r = 0; r < R; r++) {
+        accg[r] = 0.f;
+        accu[r] = 0.f;
+    }
+
+    for (int c = lane; c < nchunks; c += 32) {
+        const int blk = c >> 3, cc = c & 7, j = cc >> 1, t = (cc & 1) * 16;
+        const int g0 = 2 * j, g1 = 2 * j + 1;
+        const bool first = (cc & 1) == 0;
+        uint4 qg[R], hg[R], qu[R], hu[R];
+#pragma unroll
+        for (int r = 0; r < R; r++) {
+            const uint8_t *bpg = rpg[r] + (size_t)blk * 144;
+            const uint8_t *bpu = rpu[r] + (size_t)blk * 144;
+            hg[r] = __ldg(reinterpret_cast<const uint4 *>(bpg));
+            qg[r] = __ldg(reinterpret_cast<const uint4 *>(bpg + 16 + j * 32 + t));
+            hu[r] = __ldg(reinterpret_cast<const uint4 *>(bpu));
+            qu[r] = __ldg(reinterpret_cast<const uint4 *>(bpu + 16 + j * 32 + t));
+        }
+        const int8_t *xp = Xq + (size_t)blk * 256;
+        const uint4 xl = __ldg(reinterpret_cast<const uint4 *>(xp + g0 * 32 + t));
+        const uint4 xh = __ldg(reinterpret_cast<const uint4 *>(xp + g1 * 32 + t));
+        const float2 s0 = __ldg(Xs + blk * 8 + g0);
+        const float2 s1 = __ldg(Xs + blk * 8 + g1);
+        const uint32_t xlw[4] = {xl.x, xl.y, xl.z, xl.w}, xhw[4] = {xh.x, xh.y, xh.z, xh.w};
+#pragma unroll
+        for (int r = 0; r < R; r++) {
+            const uint32_t gqw[4] = {qg[r].x, qg[r].y, qg[r].z, qg[r].w};
+            const uint32_t uqw[4] = {qu[r].x, qu[r].y, qu[r].z, qu[r].w};
+            int dgl = 0, dgh = 0, dul = 0, duh = 0;
+#pragma unroll
+            for (int k = 0; k < 4; k++) {
+                dgl = __dp4a((int)(gqw[k] & 0x0F0F0F0Fu), (int)xlw[k], dgl);
+                dgh = __dp4a((int)((gqw[k] >> 4) & 0x0F0F0F0Fu), (int)xhw[k], dgh);
+                dul = __dp4a((int)(uqw[k] & 0x0F0F0F0Fu), (int)xlw[k], dul);
+                duh = __dp4a((int)((uqw[k] >> 4) & 0x0F0F0F0Fu), (int)xhw[k], duh);
+            }
+            const float gd = h2f_bits((uint16_t)(hg[r].x & 0xffffu)), gdm = h2f_bits((uint16_t)(hg[r].x >> 16));
+            float gsc0, gmn0, gsc1, gmn1;
+            mv_scmin(hg[r], g0, gsc0, gmn0);
+            mv_scmin(hg[r], g1, gsc1, gmn1);
+            accg[r] += (gd * gsc0) * s0.x * (float)dgl + (gd * gsc1) * s1.x * (float)dgh
+                     - (first ? gdm * gmn0 * s0.y : 0.f) - (first ? gdm * gmn1 * s1.y : 0.f);
+
+            const float ud = h2f_bits((uint16_t)(hu[r].x & 0xffffu)), udm = h2f_bits((uint16_t)(hu[r].x >> 16));
+            float usc0, umn0, usc1, umn1;
+            mv_scmin(hu[r], g0, usc0, umn0);
+            mv_scmin(hu[r], g1, usc1, umn1);
+            accu[r] += (ud * usc0) * s0.x * (float)dul + (ud * usc1) * s1.x * (float)duh
+                     - (first ? udm * umn0 * s0.y : 0.f) - (first ? udm * umn1 * s1.y : 0.f);
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < R; r++) {
+        accg[r] = warp_sum(accg[r]);
+        accu[r] = warp_sum(accu[r]);
+    }
+    if (lane == 0) {
+#pragma unroll
+        for (int r = 0; r < R; r++) {
+            if (row0 + r >= rows) break;
+            const float g = accg[r] + (bg ? bg[row0 + r] : 0.f);
+            const float u = accu[r] + (bu ? bu[row0 + r] : 0.f);
+            float val;
+            if (glu_mode == 2) {
+                const float gc = fminf(g, limit);
+                const float uc = fminf(fmaxf(u, -limit), limit);
+                val = (uc + 1.f) * gc / (1.f + expf(-alpha * gc));
+            } else {
+                val = fllm_glu(g, u, glu_mode);
+            }
+            Y[row0 + r] = val;
+        }
+    }
+}
+
+int fllm_moe_linear_glu_launch(cudaStream_t s, const void *const *wtab_gate, const void *const *wtab_up,
+                               const void *const *btab_gate, const void *const *btab_up, int kind, const int32_t *ids,
+                               const float *X, float *Y, int rows, int cols, int slots, int xdiv, int glu_mode, float alpha,
+                               float limit, void *scratch, size_t scratch_bytes) {
+    if (kind != KIND_Q4_K || (cols & 255) != 0 || slots <= 0 || xdiv <= 0 || !wtab_gate || !wtab_up)
+        return fllm_set_error("moe_linear_glu: unsupported shape or weight type");
+    if ((reinterpret_cast<uintptr_t>(X) & 15) != 0)
+        return fllm_set_error("moe_linear_glu: activations unaligned");
+    const int inputs = (slots + xdiv - 1) / xdiv;
+    const size_t xq_bytes = ((size_t)inputs * cols + 255) & ~size_t(255);
+    const size_t need = xq_bytes + (size_t)inputs * (cols / 32) * sizeof(float2);
+    if (!scratch || need > scratch_bytes)
+        return fllm_set_error("moe_linear_glu: scratch too small");
+    fllm_x16_filled = false;
+    fllm_x8_filled = false;
+    int8_t *xq = static_cast<int8_t *>(scratch);
+    float2 *xs = reinterpret_cast<float2 *>(static_cast<char *>(scratch) + xq_bytes);
+    const size_t groups = (size_t)inputs * cols / 32;
+    quantize_x8_kernel<<<(unsigned)((groups * 32 + 255) / 256), 256, 0, s>>>(X, xq, xs, groups);
+    const dim3 block(128), grid((rows + 7) / 8, slots);
+    mmvq_q4k_glu_kernel<2><<<grid, block, 0, s>>>(reinterpret_cast<const uint8_t *const *>(wtab_gate),
+                                                  reinterpret_cast<const uint8_t *const *>(wtab_up),
+                                                  reinterpret_cast<const float *const *>(btab_gate),
+                                                  reinterpret_cast<const float *const *>(btab_up),
+                                                  xq, xs, Y, ids, rows, cols, xdiv, glu_mode, alpha, limit);
+    return fllm_check_launch("moe_linear_glu");
+}
+
 #include "mmvq_x.cuh"

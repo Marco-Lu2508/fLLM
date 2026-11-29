@@ -106,7 +106,7 @@ int fllm_moe_align_launch(cudaStream_t, const int32_t *, int32_t *, int32_t *, i
 int fllm_moe_grouped_supported(uint32_t, int, int) { return 0; }
 int fllm_moe_grouped_launch(cudaStream_t, uint32_t, int, const void *const *, const void *const *, const void *const *, const void *const *,
                             const float *, const float *, float *, const int32_t *, const int32_t *, const int32_t *, int, int, int, int,
-                            int, int, int, float, float) {
+                            int, int, int, float, float, void *, size_t) {
     return fllm_set_error("grouped MoE GEMM needs an NVIDIA GPU");
 }
 int fllm_moe_combine2_launch(cudaStream_t, float *, const float *, const float *, const float *, const float *, int, int, int, int) {

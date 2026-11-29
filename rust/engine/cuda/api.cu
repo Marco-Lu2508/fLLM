@@ -1811,6 +1811,27 @@ int fllm_cuda_moe_marlin_linear_glu(FllmStream *st, const void *const *wtab_gate
                                     const float *x, float *y, int rows, int cols, int slots, int xdiv, int glu_mode, float alpha,
                                     float limit, int act_dt) {
     PREP(st);
+    const uint32_t uk = (uint32_t)kind;
+    if (uk == KIND_Q4_K) {
+        if (act_dt != 0) return fllm_set_error("moe_linear_glu: Q4_K requires F32 activations");
+        const int inputs = (slots + xdiv - 1) / xdiv;
+        const size_t need = (((size_t)inputs * cols + 255) & ~size_t(255)) + (size_t)inputs * (cols / 32) * 8 + ((size_t)4 << 20);
+        if (need > st->x16_bytes) {
+            if (st->capture) {
+                return fllm_set_error("cuda_moe_linear_glu: scratch buffer must not reallocate during graph capture (needs %zu, has %zu)", need, st->x16_bytes);
+            }
+            CHECK(cudaStreamSynchronize(st->s), "cudaStreamSynchronize");
+            cudaFree(st->x16);
+            st->epoch++;
+            st->x16 = nullptr;
+            st->x16_bytes = (need * 2 + 255) & ~size_t(255);
+            CHECK(cudaMalloc(&st->x16, st->x16_bytes), "cudaMalloc(activation scratch)");
+        }
+        st->x16_ready = false;
+        st->x8_ready = false;
+        st->x_gen++;
+        return fllm_moe_linear_glu_launch(st->s, wtab_gate, wtab_up, btab_gate, btab_up, kind, ids, x, y, rows, cols, slots, xdiv, glu_mode, alpha, limit, st->x16, st->x16_bytes);
+    }
 #if !defined(__HIPCC__)
     return fllm_moe_marlin_linear_glu_launch(st->s, wtab_gate, wtab_up, btab_gate, btab_up, kind, ids, x, y, rows, cols, slots, xdiv,
                                              glu_mode, alpha, limit, act_dt);
@@ -1852,8 +1873,25 @@ int fllm_cuda_moe_grouped(FllmStream *st, int kind, int glu, const void *const *
     }
 #endif
     if (act_dt != 0) return fllm_set_error("moe_grouped: narrow activations require Q4ZM Marlin experts");
+#if !defined(__HIPCC__)
+    if (uk == KIND_Q4_K && !fllm_exact_math() && (cols & 255) == 0 && pairs > 0 && rows > 0 && xdiv >= 1) {
+        const int inputs = (pairs + xdiv - 1) / xdiv;
+        const size_t need = (((size_t)inputs * cols + 255) & ~size_t(255)) + (size_t)inputs * (cols / 32) * 8 + ((size_t)4 << 20);
+        if (need > st->x16_bytes && !st->capture) {
+            CHECK(cudaStreamSynchronize(st->s), "cudaStreamSynchronize");
+            cudaFree(st->x16);
+            st->epoch++;
+            st->x16 = nullptr;
+            st->x16_bytes = (need * 2 + 255) & ~size_t(255);
+            CHECK(cudaMalloc(&st->x16, st->x16_bytes), "cudaMalloc(activation scratch)");
+        }
+        st->x16_ready = false;
+        st->x8_ready = false;
+        st->x_gen++;
+    }
+#endif
     return fllm_moe_grouped_launch(st->s, (uint32_t)kind, glu, wtab, wtab2, btab, btab2, x, pw, y, sorted, block_expert, num_post, rows, cols, pairs,
-                                   xdiv, block, max_blocks, glu_mode, alpha, limit);
+                                   xdiv, block, max_blocks, glu_mode, alpha, limit, st->x16, st->x16_bytes);
 }
 int fllm_cuda_moe_combine2(FllmStream *st, float *out, const float *y, const float *w, const float *shared, const float *gate, int tokens,
                            int k, int hidden, int act_dt) {

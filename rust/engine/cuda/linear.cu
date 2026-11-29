@@ -468,11 +468,13 @@ int fllm_dense_skinny_variant(int rows, int cols, int batch) {
     static const bool maxb_set = maxb_env != nullptr && atoi(maxb_env) > 16;
     static const int maxb = [] { const char *v = getenv("FLLM_CUDA_SKINNY_MAXB"); const int n = v ? atoi(v) : 16; return n < 16 ? 16 : (n > 64 ? 64 : n); }();
     static const bool cublas_on = [] { const char *v = getenv("FLLM_CUBLASLT"); return v == nullptr || *v == 0 || fllm_env_tri("FLLM_CUBLASLT") != 0; }();
-    if (mode == 0 || batch < 1 || batch > maxb || (cols & 31) != 0 || rows <= 0 || fllm_exact_math() || fllm_cc() < 75) return 0;
-    // Turing: one token uses the bandwidth-bound GEMV below, two to eight use the tensor-core GEMV, and nine and more use cuBLASLt
-    // when available (Qwen2.5-1.5B FP16 on T4: +7.3 % at 12 and +9.6 % at 16 tokens; 17..64 also stayed slower in dense_skinny).
-    if (mode < 0 && fllm_cc() < 80 && (batch < 2 || (!maxb_set && cublas_on && batch > 8))) return 0;
-    if (mode < 0 && (batch < FLLM_DENSE_SKINNY_MIN_BATCH || batch > (maxb > FLLM_DENSE_SKINNY_MAX_BATCH ? maxb : FLLM_DENSE_SKINNY_MAX_BATCH))) return 0;
+    const bool turing = fllm_cc() < 80;
+    const bool turing_small = mode < 0 && !maxb_set && turing && batch >= 9 && batch <= 48 && rows <= 2048 && (cols <= 4096 || batch <= 20);
+    if (mode == 0 || batch < 1 || (!turing_small && batch > maxb) || (cols & 31) != 0 || rows <= 0 || fllm_exact_math() || fllm_cc() < 75) return 0;
+    // Turing: 1 token uses gemv2, 2..8 use skinny GEMV, and 9..48 with rows<=2048 & (cols<=4096 || batch<=20) beat cuBLASLt with skinny MT=1/2 UF=1 kernels.
+    if (mode < 0 && turing && (batch < 2 || (!turing_small && !maxb_set && cublas_on && batch > 8))) return 0;
+    if (mode < 0 && !turing_small && (batch < FLLM_DENSE_SKINNY_MIN_BATCH || batch > (maxb > FLLM_DENSE_SKINNY_MAX_BATCH ? maxb : FLLM_DENSE_SKINNY_MAX_BATCH))) return 0;
+    if (turing_small) return rows <= 512 ? 1 : 2;
     // automatic choice for 9-16 tokens, measured on an A100 (bf16, 16 tokens, GB/s of weights; one tile per warp / two tiles / cuBLASLt):
     //   3584 x 3584: 1161 / 1053 / 869,  18944 x 3584: 1005 / 1145 / 1046,  3584 x 18944: 808 / 824 / 1167,  512 x 3584: 253 / 315 / 282.
     // A long column range over many blocks but few rows leaves SMs without work in the last wave (224 or 112 blocks on 108 SMs): cuBLASLt splits those
@@ -494,11 +496,23 @@ static bool dense_skinny_launch(cudaStream_t s, const uint8_t *W, const void *X,
     if (variant == 0) return false;
     if ((reinterpret_cast<uintptr_t>(W) & 15) != 0 || (reinterpret_cast<uintptr_t>(X) & 15) != 0) return false;
     if (batch > 16) {
-        // 17 to 64 tokens: one 16-row tile per warp, 3 to 8 token tiles of 8 (the weights are read once for all of them)
-        if (batch <= 24) dense_skinny_kernel<bf16, 3, 8, 1, 2, XN, YN><<<dim3((rows + 15) / 16), 256, 0, s>>>(W, X, Y, bias, rows, cols, batch);
-        else if (batch <= 32) dense_skinny_kernel<bf16, 4, 8, 1, 2, XN, YN><<<dim3((rows + 15) / 16), 256, 0, s>>>(W, X, Y, bias, rows, cols, batch);
-        else if (batch <= 48) dense_skinny_kernel<bf16, 6, 8, 1, 1, XN, YN><<<dim3((rows + 15) / 16), 256, 0, s>>>(W, X, Y, bias, rows, cols, batch);
-        else dense_skinny_kernel<bf16, 8, 8, 1, 1, XN, YN><<<dim3((rows + 15) / 16), 256, 0, s>>>(W, X, Y, bias, rows, cols, batch);
+        if (variant == 2) {
+            if (batch <= 24) dense_skinny_kernel<bf16, 3, 4, 2, 1, XN, YN><<<dim3((rows + 31) / 32), 128, 0, s>>>(W, X, Y, bias, rows, cols, batch);
+            else if (batch <= 32) dense_skinny_kernel<bf16, 4, 4, 2, 1, XN, YN><<<dim3((rows + 31) / 32), 128, 0, s>>>(W, X, Y, bias, rows, cols, batch);
+            else if (batch <= 48) dense_skinny_kernel<bf16, 6, 4, 2, 1, XN, YN><<<dim3((rows + 31) / 32), 128, 0, s>>>(W, X, Y, bias, rows, cols, batch);
+            else dense_skinny_kernel<bf16, 8, 8, 1, 1, XN, YN><<<dim3((rows + 15) / 16), 256, 0, s>>>(W, X, Y, bias, rows, cols, batch);
+        } else if (fllm_cc() < 80) {
+            if (batch <= 24) dense_skinny_kernel<bf16, 3, 8, 1, 1, XN, YN><<<dim3((rows + 15) / 16), 256, 0, s>>>(W, X, Y, bias, rows, cols, batch);
+            else if (batch <= 32) dense_skinny_kernel<bf16, 4, 8, 1, 1, XN, YN><<<dim3((rows + 15) / 16), 256, 0, s>>>(W, X, Y, bias, rows, cols, batch);
+            else if (batch <= 48) dense_skinny_kernel<bf16, 6, 8, 1, 1, XN, YN><<<dim3((rows + 15) / 16), 256, 0, s>>>(W, X, Y, bias, rows, cols, batch);
+            else dense_skinny_kernel<bf16, 8, 8, 1, 1, XN, YN><<<dim3((rows + 15) / 16), 256, 0, s>>>(W, X, Y, bias, rows, cols, batch);
+        } else {
+            // 17 to 64 tokens: one 16-row tile per warp, 3 to 8 token tiles of 8 (the weights are read once for all of them)
+            if (batch <= 24) dense_skinny_kernel<bf16, 3, 8, 1, 2, XN, YN><<<dim3((rows + 15) / 16), 256, 0, s>>>(W, X, Y, bias, rows, cols, batch);
+            else if (batch <= 32) dense_skinny_kernel<bf16, 4, 8, 1, 2, XN, YN><<<dim3((rows + 15) / 16), 256, 0, s>>>(W, X, Y, bias, rows, cols, batch);
+            else if (batch <= 48) dense_skinny_kernel<bf16, 6, 8, 1, 1, XN, YN><<<dim3((rows + 15) / 16), 256, 0, s>>>(W, X, Y, bias, rows, cols, batch);
+            else dense_skinny_kernel<bf16, 8, 8, 1, 1, XN, YN><<<dim3((rows + 15) / 16), 256, 0, s>>>(W, X, Y, bias, rows, cols, batch);
+        }
         return true;
     }
     // two row tiles per warp and sixteen warps per block
@@ -529,7 +543,8 @@ static bool dense_skinny_launch(cudaStream_t s, const uint8_t *W, const void *X,
         // per tile (A100, 18944 x 3584, 16 tokens: 119 -> 110 us)
         dense_skinny_kernel<bf16, 2, 4, 4, 1, XN, YN><<<dim3((rows + 63) / 64), 128, 0, s>>>(W, X, Y, bias, rows, cols, batch);
     } else if (batch > 8 && variant == 2) {
-        dense_skinny_kernel<bf16, 2, 16, 2, dense_uf(2), XN, YN><<<dim3((rows + 31) / 32), 512, 0, s>>>(W, X, Y, bias, rows, cols, batch);
+        if (fllm_cc() < 80) dense_skinny_kernel<bf16, 2, 4, 2, 1, XN, YN><<<dim3((rows + 31) / 32), 128, 0, s>>>(W, X, Y, bias, rows, cols, batch);
+        else dense_skinny_kernel<bf16, 2, 16, 2, dense_uf(2), XN, YN><<<dim3((rows + 31) / 32), 512, 0, s>>>(W, X, Y, bias, rows, cols, batch);
     } else if (batch <= 8) {
         // FLLM_CUDA_SKINNY_WARPS=4|2: fewer warps per block (more blocks per SM and a shorter last wave for small hidden sizes); default 16 on Turing (Tesla T4, Qwen2.5-0.5B FP16, 8 requests: 1231 -> 1285 tokens/s), 8 elsewhere (not measured on Ampere or newer)
         static const int warps = [] { const char *v = getenv("FLLM_CUDA_SKINNY_WARPS"); return v ? atoi(v) : (fllm_cc() < 80 ? 16 : 8); }();

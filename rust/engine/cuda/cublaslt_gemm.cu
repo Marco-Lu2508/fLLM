@@ -173,7 +173,8 @@ Context &context_for(int dev) {
     return contexts[dev];
 }
 
-bool make_plan(const Api &api, Context &ctx, Plan &p, int rows, int cols, int batch, cudaDataType in, bool biased, bool narrow_out = false) {
+bool make_plan(const Api &api, Context &ctx, Plan &p, int rows, int cols, int batch, cudaDataType in, bool biased, bool narrow_out = false,
+               cudaStream_t s = nullptr, const void *W = nullptr, const void *X_buf = nullptr, void *Y = nullptr, const float *bias = nullptr) {
     if (api.desc_create(&p.desc, CUBLAS_COMPUTE_32F, CUDA_R_32F) != CUBLAS_STATUS_SUCCESS) return false;
     const cublasOperation_t trans = CUBLAS_OP_T, none = CUBLAS_OP_N;
     if (api.desc_set(p.desc, CUBLASLT_MATMUL_DESC_TRANSA, &trans, sizeof trans) != CUBLAS_STATUS_SUCCESS ||
@@ -195,15 +196,48 @@ bool make_plan(const Api &api, Context &ctx, Plan &p, int rows, int cols, int ba
     cublasLtMatmulPreference_t pref = nullptr;
     if (api.pref_create(&pref) != CUBLAS_STATUS_SUCCESS) return false;
     const uint64_t ws = kWorkspace;
-    bool ok = api.pref_set(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws, sizeof ws) == CUBLAS_STATUS_SUCCESS;
-    cublasLtMatmulHeuristicResult_t result;
+    cublasLtMatmulHeuristicResult_t results[8];
     int found = 0;
-    ok = ok && api.heuristic(ctx.handle, p.desc, p.a, p.b, p.c, p.c, pref, 1, &result, &found) == CUBLAS_STATUS_SUCCESS && found > 0 &&
-         result.state == CUBLAS_STATUS_SUCCESS;
+    const int want = (batch <= 64 && W && X_buf && Y) ? 8 : 1;
+    bool ok = api.pref_set(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws, sizeof ws) == CUBLAS_STATUS_SUCCESS &&
+              api.heuristic(ctx.handle, p.desc, p.a, p.b, p.c, p.c, pref, want, results, &found) == CUBLAS_STATUS_SUCCESS && found > 0 &&
+              results[0].state == CUBLAS_STATUS_SUCCESS;
     api.pref_destroy(pref);
     if (!ok) return false;
-    p.algo = result.algo;
-    p.workspace = result.workspaceSize;
+    int best = 0;
+    if (want > 1 && found > 1 && (!p.biased || (bias && api.desc_set(p.desc, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &bias, sizeof bias) == CUBLAS_STATUS_SUCCESS))) {
+        const float alpha = 1.f, beta = 0.f;
+        float best_ms = 1e30f;
+        cudaEvent_t ea = nullptr, eb = nullptr;
+        if (cudaEventCreate(&ea) == cudaSuccess && cudaEventCreate(&eb) == cudaSuccess) {
+            for (int k = 0; k < found; k++) {
+                if (results[k].state != CUBLAS_STATUS_SUCCESS) continue;
+                void *wsp = results[k].workspaceSize ? ctx.workspace : nullptr;
+                if (api.matmul(ctx.handle, p.desc, &alpha, W, p.a, X_buf, p.b, &beta, Y, p.c, Y, p.c, &results[k].algo, wsp, results[k].workspaceSize, s) !=
+                    CUBLAS_STATUS_SUCCESS) {
+                    cudaGetLastError();
+                    continue;
+                }
+                if (cudaEventRecord(ea, s) != cudaSuccess) break;
+                for (int it = 0; it < 3; it++) {
+                    if (api.matmul(ctx.handle, p.desc, &alpha, W, p.a, X_buf, p.b, &beta, Y, p.c, Y, p.c, &results[k].algo, wsp, results[k].workspaceSize, s) !=
+                        CUBLAS_STATUS_SUCCESS)
+                        break;
+                }
+                if (cudaEventRecord(eb, s) == cudaSuccess && cudaEventSynchronize(eb) == cudaSuccess) {
+                    float ms = 1e30f;
+                    if (cudaEventElapsedTime(&ms, ea, eb) == cudaSuccess && ms < best_ms) {
+                        best_ms = ms;
+                        best = k;
+                    }
+                }
+            }
+        }
+        if (ea) cudaEventDestroy(ea);
+        if (eb) cudaEventDestroy(eb);
+    }
+    p.algo = results[best].algo;
+    p.workspace = results[best].workspaceSize;
     return true;
 }
 
@@ -274,17 +308,20 @@ int fllm_cublaslt_gemm_narrow_try(cudaStream_t s, const void *W, int kind, const
     }
     static const bool no_epilogue = getenv("FLLM_CUBLASLT_NO_BIAS_EPILOGUE") != nullptr;
     const bool want_bias = bias != nullptr && !no_epilogue && (reinterpret_cast<uintptr_t>(bias) & 15) == 0;
+    const char *x_lo = reinterpret_cast<const char *>(X), *x_hi = x_lo + (size_t)batch * cols * 2;
+    const char *y_lo = reinterpret_cast<const char *>(Y), *y_hi = y_lo + (size_t)batch * rows * 2;
+    const void *x_bench = (y_lo >= x_hi || x_lo >= y_hi) ? X : nullptr;
     const auto key = std::make_tuple(rows, cols, batch, kind, 2 | (want_bias ? 1 : 0));
     auto it = ctx.plans.find(key);
     if (it == ctx.plans.end()) {
         if (capturing) return -1;
         Plan p;
         const cudaDataType in = kind == KIND_F16 ? CUDA_R_16F : CUDA_R_16BF;
-        if (!make_plan(lt, ctx, p, rows, cols, batch, in, want_bias, true)) {
+        if (!make_plan(lt, ctx, p, rows, cols, batch, in, want_bias, true, s, W, x_bench, Y, bias)) {
             if (want_bias) {
                 if (p.desc) lt.desc_destroy(p.desc);
                 p = Plan();
-                if (!make_plan(lt, ctx, p, rows, cols, batch, in, false, true)) p.desc = nullptr;
+                if (!make_plan(lt, ctx, p, rows, cols, batch, in, false, true, s, W, x_bench, Y, nullptr)) p.desc = nullptr;
             } else {
                 p.desc = nullptr;
             }
@@ -361,28 +398,7 @@ int fllm_cublaslt_gemm_try(cudaStream_t s, const void *W, int kind, const float 
     const bool want_bias = bias != nullptr && !no_epilogue && (reinterpret_cast<uintptr_t>(bias) & 15) == 0;
     const auto key = std::make_tuple(rows, cols, batch, kind, want_bias ? 1 : 0);
     auto it = ctx.plans.find(key);
-    if (it == ctx.plans.end()) {
-        if (capturing) return -1;
-        Plan p;
-        const cudaDataType in = kind == KIND_F16 ? CUDA_R_16F : CUDA_R_16BF;
-        if (!make_plan(lt, ctx, p, rows, cols, batch, in, want_bias)) {
-            // no algorithm with the epilogue: the plan without it and the separate bias kernel; no algorithm at all: remember that with an empty plan
-            if (want_bias) {
-                if (p.desc) lt.desc_destroy(p.desc);
-                p = Plan();
-                if (!make_plan(lt, ctx, p, rows, cols, batch, in, false)) p.desc = nullptr;
-            } else {
-                p.desc = nullptr;
-            }
-        }
-        it = ctx.plans.emplace(key, p).first;
-    }
-    const Plan &p = it->second;
-    if (!p.desc) return -1;
-    if (p.biased && lt.desc_set(p.desc, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &bias, sizeof bias) != CUBLAS_STATUS_SUCCESS) {
-        g_failed = true;
-        return -1;
-    }
+    if (it == ctx.plans.end() && capturing) return -1;
     const size_t n = (size_t)batch * cols;
     const unsigned grid = (unsigned)((n + 255) / 256 > 4096 ? 4096 : (n + 255) / 256);
     // the projections of one input follow each other (q, k, v; gate, up): the conversion of the first one serves the others while nothing ran in between
@@ -410,6 +426,27 @@ int fllm_cublaslt_gemm_try(cudaStream_t s, const void *W, int kind, const float 
         ctx.tag_n = n;
         ctx.tag_kind = kind;
         ctx.tag_gen = fllm_x_gen;
+    }
+    if (it == ctx.plans.end()) {
+        Plan p;
+        const cudaDataType in = kind == KIND_F16 ? CUDA_R_16F : CUDA_R_16BF;
+        if (!make_plan(lt, ctx, p, rows, cols, batch, in, want_bias, false, s, W, ctx.x16, Y, bias)) {
+            // no algorithm with the epilogue: the plan without it and the separate bias kernel; no algorithm at all: remember that with an empty plan
+            if (want_bias) {
+                if (p.desc) lt.desc_destroy(p.desc);
+                p = Plan();
+                if (!make_plan(lt, ctx, p, rows, cols, batch, in, false, false, s, W, ctx.x16, Y, nullptr)) p.desc = nullptr;
+            } else {
+                p.desc = nullptr;
+            }
+        }
+        it = ctx.plans.emplace(key, p).first;
+    }
+    const Plan &p = it->second;
+    if (!p.desc) return -1;
+    if (p.biased && lt.desc_set(p.desc, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &bias, sizeof bias) != CUBLAS_STATUS_SUCCESS) {
+        g_failed = true;
+        return -1;
     }
     const float alpha = 1.f, beta = 0.f;
     const cublasStatus_t st = lt.matmul(ctx.handle, p.desc, &alpha, W, p.a, ctx.x16, p.b, &beta, Y, p.c, Y, p.c, &p.algo,

@@ -347,8 +347,7 @@ __device__ __forceinline__ void decode16(const uint8_t *rp, int run, int cols, f
         const uint8_t *qs = b + (five ? 48 : 16) + (g >> 1) * 32 + (local & 31);
         const int shift = (g & 1) * 4;
         const uint8_t *qh = b + 16 + (local & 31);
-#if defined(__HIPCC__)
-        if (!five) {
+        if (!five && (reinterpret_cast<uintptr_t>(qs) & 15) == 0) {
             // the 16 quantized bytes of the run are 16-byte aligned (144-byte blocks, 16-byte header): one vector load and word-wide nibble
             // extraction instead of 16 byte loads
             const uint4 v = *reinterpret_cast<const uint4 *>(qs);
@@ -363,7 +362,6 @@ __device__ __forceinline__ void decode16(const uint8_t *rp, int run, int cols, f
             }
             return;
         }
-#endif
 #pragma unroll
         for (int i = 0; i < 16; i++) {
             uint32_t q = (qs[i] >> shift) & 15u;

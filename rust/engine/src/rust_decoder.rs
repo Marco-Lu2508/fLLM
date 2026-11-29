@@ -4002,14 +4002,25 @@ impl RustDecoder {
             _ => None,
         };
         let facts = ModelFacts { arch: self.cfg.arch.clone(), source_bf16: self.act_source_bf16, blocker: self.narrow_blocker(backend, layer_reasons), marlin_weights, dense_dtype };
-        let decision = decide(request_from_env(), &facts);
+        let req = request_from_env();
+        let decision = decide(req, &facts);
         let mut dtype = decision.dtype;
         if let Some(note) = &decision.note {
             eprintln!("[fllm-rs] {note}");
         }
         if dtype.is_narrow() && !backend.set_activation_dtype(dtype) {
-            eprintln!("[fllm-rs] {} does not support {dtype} activations on this device; activations stay f32", backend.name());
-            dtype = ActDtype::F32;
+            let try_f16 = dtype == ActDtype::Bf16
+                && matches!(req, crate::backend::act_dtype::ActRequest::Auto | crate::backend::act_dtype::ActRequest::Default)
+                && dense_dtype == Some(ActDtype::Bf16)
+                && !crate::backend::act_dtype::overflow_prone(&self.cfg.arch)
+                && !std::env::var("FLLM_BF16_AS_F16").is_ok_and(|v| v.trim() == "0")
+                && backend.set_activation_dtype(ActDtype::F16);
+            if try_f16 {
+                dtype = ActDtype::F16;
+            } else {
+                eprintln!("[fllm-rs] {} does not support {dtype} activations on this device; activations stay f32", backend.name());
+                dtype = ActDtype::F32;
+            }
         }
         if !dtype.is_narrow() {
             backend.set_activation_dtype(ActDtype::F32);

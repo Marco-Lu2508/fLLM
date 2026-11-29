@@ -4090,7 +4090,9 @@ impl Stream for CudaStream {
         glu: MoeGlu,
     ) -> Result<bool, BackendError> {
         let kind = quant_type.to_gguf_type_id();
-        if self.cc < 75 || !matches!(kind, 0x8000_0110..=0x8000_0112) || !rows.is_multiple_of(64) || !cols.is_multiple_of(128) || x_div == 0 {
+        let is_marlin = matches!(kind, 0x8000_0110..=0x8000_0112) && rows.is_multiple_of(64) && cols.is_multiple_of(128);
+        let is_q4k = kind == 12 && self.act == ActDtype::F32 && cols.is_multiple_of(256) && !is_exact_math();
+        if self.cc < 75 || (!is_marlin && !is_q4k) || x_div == 0 {
             return Ok(false);
         }
         let inputs = slots.div_ceil(x_div);
