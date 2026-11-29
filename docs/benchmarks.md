@@ -1082,3 +1082,27 @@ Key verified wins on T4:
 - **`Q8_0` & `Q8Z`**: auto-enabling `F16` activations via CUDA capability (`supports_quant(0x8000_0018)`) boosted `Q8_0` **+6.4% to +106.2%** over `c0dc3cc` (**1.27x–2.58x** faster than `llama-server b12845`), with zero F32 fallback warnings.
 - **`OLMoE-1B-7B` VRAM & `4u`/`8u`**: single contiguous CUDA arena packing (`48` vs `3,072` `cudaMalloc` allocations) fitted all `16/16` layers (`4.42 GB` weights, `7.68 GB` KV cache) without OOM, and dynamic `moe_decode_max_rows` (`8` for 64 experts / top-8) beat `llama-server` by **+5.9% (`4u`) / +16.3% (`8u`)**; multi-user MMQ MoE (`16u/32u` & long) remains open.
 
+### T4 `OLMoE-1B-7B` Re-benchmark & `Inkling-2-Mini-UD-IQ3_XXS` + `DSpark Q8_0` (`main` commits `1d900f0` / `0004b3c`)
+
+Fresh Tesla T4 (`15360 MiB`, `sm_75`), uncached unique prompts (`FLLM_PREFIX_CACHE=off`, `FLLM_OUTPUT_CACHE=off`), total tokens/s:
+
+| model / quantization | engine | `1u` | `4u` | `8u` | `16u` | `32u` |
+|---|---|---|---|---|---|---|
+| `OLMoE-1B-7B` `Q4_K_M` short (`ptok=51`, `mt=100`) | `fLLM 1d900f0` / `llama-server b12845` | **189.1** / 162.0 | **305.4** / 270.6 | **345.8** / 328.0 | 446.6 / **698.2** | 714.6 / **828.9** |
+| `OLMoE-1B-7B` `Q4_K_M` long (`ptok=1176`, `mt=64`) | `fLLM 1d900f0` / `llama-server b12845` | **88.9** / 87.5 | **109.5** / 108.4 | **114.7** / 108.5 | 123.0 / **131.0** | — |
+
+- `OLMoE-1B-7B Q4_K_M`: `fLLM` now leads `llama-server b12845` in **6 of 9** cells (`+16.7%` short `1u`, `+12.9%` short `4u`, `+5.4%` short `8u`, `+1.6%` long `1u`, `+1.0%` long `4u`, `+5.7%` long `8u`) and improved `+40.1%–+56.6%` at `16u`/`32u` over `9bfb8c7`; setting `FLLM_CUDA_SKINNY_MAXB=32` reaches **522.7** tok/s at short `16u` (vs `487.9` default in a separate sweep) at the cost of `32u` (`624.5` vs `733.2`), while `llama-server` still leads at `16u`/`32u` (`698.2`/`828.9` short, `131.0` long).
+
+Native Tesla T4 E2E verification of `unsloth/Inkling-2-Mini-GGUF` (`Inkling-2-Mini-UD-IQ3_XXS.gguf`, `11.67 GB` weights, `0.40 GB` FP16 KV cache, `55.27 MB` scratchpad, `48/48` layers on GPU with zero CPU fallback, `--ctx 1024 --max-seqs 2 --max-batched-tokens 256`, `fLLM 0004b3c`):
+
+| mode | EN (`ptok=34, mt=96`) | DE (`ptok=36, mt=96`) | speculative metrics (`/metrics`) |
+|---|---|---|---|
+| Standalone (`--speculative off`) | **15.49** tok/s (`6.197s`) | **15.36** tok/s (`6.249s`) | `fllm_spec_steps_total 0` |
+| DSpark (`--speculative-model dspark-Inkling-2-Mini-Q8_0.gguf`, default adaptive `spec=7`) | 11.86 tok/s (`8.096s`) | 11.12 tok/s (`8.634s`) | `92` steps, `251` proposed / `104` accepted (`0.414` ratio), `2.13` tok/step |
+| DSpark (`--num-speculative-tokens 2`) | 12.36 tok/s (`7.768s`) | 12.79 tok/s (`7.508s`) | `99` steps, `193` proposed / `97` accepted (`0.503` ratio), `1.98` tok/step |
+| DSpark (`--num-speculative-tokens 4`) | 11.39 tok/s (`8.430s`) | 10.66 tok/s (`9.002s`) | `93` steps, `241` proposed / `103` accepted (`0.427` ratio), `2.11` tok/step |
+
+- Key fixes enabling full native T4 execution of `Inkling-2-Mini-UD-IQ3_XXS` + `dspark-Inkling-2-Mini-Q8_0`:
+  - `upload_moe_experts` (`cuda.rs`, `6de9bb5`): compute `dev_len` with `padded_blocks(cols)` for 32-value layouts (`Q8_0`, `Q4_0`/`Q4_1`/`Q5_0`/`Q5_1`, `IQ4_NL`, `MXFP4`) when `cols` is not a multiple of 256 (e.g. `blk.20.ffn_down_exps.weight` `IQ4_NL` `cols=1152`).
+  - `fllm_cuda_ink2_mix` (`api.cu`, `4726920`): forward `states_host` directly instead of staging a device pointer dereferenced on the CPU by `fllm_ink2_mix_launch`.
+  - DSpark Markov context & unpadded `w2` (`dspine.rs`, `0004b3c`): allow `anchor_pos - 1` context lookup when the newly sampled anchor has not yet run through the target, and copy `base_row` before adding `markov_w2` (`200058` unpadded rows vs `201024` padded target vocab).
