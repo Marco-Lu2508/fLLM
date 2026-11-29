@@ -584,13 +584,9 @@ impl Linear {
             bias,
             rows,
             cols,
-            scale: if name.strip_suffix(".weight").is_some_and(|s| {
-                let target = format!("{s}.scale");
-                model.index().tensors.iter().any(|t| t.name == target)
-            }) {
-                nvfp4_tensor_scale(model, &name, 0, rows)?
-            } else {
-                1.0
+            scale: match &packed {
+                Some((40, _)) => nvfp4_tensor_scale(model, &name, 0, rows)?,
+                _ => 1.0,
             },
             input_scale: match &packed {
                 Some((40, _)) => nvfp4_input_scale(model, &name, 0, rows),
@@ -712,10 +708,12 @@ impl Linear {
                 rows,
                 cols,
                 packed: Some((info.type_id, part)),
-                scale: if name.strip_suffix(".weight").is_some_and(|s| {
-                    let target = format!("{s}.scale");
-                    model.index().tensors.iter().any(|t| t.name == target)
-                }) {
+                scale: if (info.type_id == 40 || info.dimensions.len() >= 3)
+                    && name.strip_suffix(".weight").is_some_and(|s| {
+                        let target = format!("{s}.scale");
+                        model.index().tensors.iter().any(|t| t.name == target)
+                    })
+                {
                     nvfp4_tensor_scale(model, name, first, total_rows)?
                 } else {
                     1.0
