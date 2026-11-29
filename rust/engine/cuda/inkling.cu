@@ -384,7 +384,11 @@ int fllm_ink2_clip_launch(cudaStream_t s, float *out, const float *x, const floa
     return fllm_check_launch("ink2_clip");
 }
 
-__global__ void ink2_mix_kernel(float *__restrict__ out, const float *const *__restrict__ states, int n_states,
+struct Ink2StatePtrs {
+    const float *p[32];
+};
+
+__global__ void ink2_mix_kernel(float *__restrict__ out, Ink2StatePtrs states, int n_states,
                                 const float *__restrict__ query, int rows, int n_queries, int hidden, float eps) {
     const int r = (int)blockIdx.x;
     if (r >= rows) return;
@@ -399,7 +403,7 @@ __global__ void ink2_mix_kernel(float *__restrict__ out, const float *const *__r
     __shared__ float s_red[8];
 
     for (int s_idx = 0; s_idx < n_states; ++s_idx) {
-        const float *src = states[s_idx] + (size_t)r * hidden;
+        const float *src = states.p[s_idx] + (size_t)r * hidden;
         float ssq = 0.f;
         for (int h = t; h < hidden; h += blockDim.x) {
             const float v = src[h];
@@ -453,7 +457,7 @@ __global__ void ink2_mix_kernel(float *__restrict__ out, const float *const *__r
         for (int q = 0; q < n_queries; ++q) {
             float acc = 0.f;
             for (int s_idx = 0; s_idx < n_states; ++s_idx) {
-                acc += (s_w[q * 32 + s_idx] * s_inv[s_idx]) * states[s_idx][(size_t)r * hidden + h];
+                acc += (s_w[q * 32 + s_idx] * s_inv[s_idx]) * states.p[s_idx][(size_t)r * hidden + h];
             }
             out[((size_t)q * rows + r) * hidden + h] = acc;
         }
@@ -464,8 +468,9 @@ int fllm_ink2_mix_launch(cudaStream_t s, float *out, const float *const *states_
                          int n_queries, int hidden, float eps) {
     if (rows <= 0 || n_states <= 0 || n_queries <= 0) return 0;
     if (n_states > 32 || n_queries > 4) return fllm_set_error("ink2_mix: n_states %d > 32 or n_queries %d > 4", n_states, n_queries);
-    // Stage state pointers on device asynchronously? Caller stages pointer table on stream.
-    ink2_mix_kernel<<<rows, 256, 0, s>>>(out, states_host, n_states, query, rows, n_queries, hidden, eps);
+    Ink2StatePtrs ptrs{};
+    for (int i = 0; i < n_states; ++i) ptrs.p[i] = states_host[i];
+    ink2_mix_kernel<<<rows, 256, 0, s>>>(out, ptrs, n_states, query, rows, n_queries, hidden, eps);
     return fllm_check_launch("ink2_mix");
 }
 

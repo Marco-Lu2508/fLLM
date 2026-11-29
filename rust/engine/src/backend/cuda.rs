@@ -6965,7 +6965,7 @@ impl Stream for CudaStream {
     }
 
     fn supports_inkling2(&self) -> bool {
-        !self.rocm && !self.act.is_narrow()
+        !cfg!(feature = "hip") && !self.act.is_narrow()
     }
 
     fn conv_resid2(
@@ -7023,7 +7023,7 @@ impl Stream for CudaStream {
                 state_offset,
                 dev_ptr(x)?.cast(),
                 dev_ptr(weights)?.cast(),
-                dyn_weights.map(|b| dev_ptr(b).map(|p| p.cast())).transpose()?.unwrap_or(std::ptr::null()),
+                dyn_weights.map(|b| Ok::<_, BackendError>(dev_ptr(b)?.cast_const().cast())).transpose()?.unwrap_or(std::ptr::null()),
                 to_c(dyn_heads, "dyn_heads")?,
                 out_scale,
                 dev_ptr(out)?.cast(),
@@ -7048,7 +7048,7 @@ impl Stream for CudaStream {
         if rows == 0 {
             return Ok(());
         }
-        if kv.kind != 1 || p.block_size != kv.block_size || block_tables.len() < rows * p.stride {
+        if kv.kv_kind != 1 || p.block_size != kv.block_size || block_tables.len() < rows * p.stride {
             return Err(invalid("rel_attention2: cache format or block table shape does not match"));
         }
         if q.size < rows * p.heads * p.head_dim * 4
@@ -7065,7 +7065,7 @@ impl Stream for CudaStream {
                 dev_ptr(q)?.cast(),
                 dev_ptr(rel)?.cast(),
                 dev_ptr(profile)?.cast(),
-                sinks.map(|s| dev_ptr(s).map(|p| p.cast())).transpose()?.unwrap_or(std::ptr::null()),
+                sinks.map(|s| Ok::<_, BackendError>(dev_ptr(s)?.cast_const().cast())).transpose()?.unwrap_or(std::ptr::null()),
                 dev_ptr(&kv.key_pool)?.add(kv.layer_key_offset(layer_idx) * 2).cast(),
                 dev_ptr(&kv.value_pool)?.add(kv.layer_value_offset(layer_idx) * 2).cast(),
                 dev_ptr(out)?.cast(),
@@ -7104,12 +7104,12 @@ impl Stream for CudaStream {
         if x.size < n_vecs * dim * 4 || out.size < n_vecs * dim * 4 {
             return Err(invalid("ink2_clip: buffers too small"));
         }
-        let (sc_ptr, sc_len) = match scale {
+        let (sc_ptr, sc_len): (*const std::ffi::c_void, usize) = match scale {
             Some(s) => {
                 if scale_len == 0 || s.size < scale_len * 4 || !(n_vecs * dim).is_multiple_of(scale_len) {
                     return Err(invalid("ink2_clip: invalid scale buffer"));
                 }
-                (dev_ptr(s)?.cast(), scale_len)
+                (dev_ptr(s)?.cast_const().cast(), scale_len)
             }
             None => (std::ptr::null(), 1),
         };
@@ -7143,12 +7143,12 @@ impl Stream for CudaStream {
         if out.size < n_queries * rows * hidden * 4 || query.size < n_queries * hidden * 4 {
             return Err(invalid("ink2_mix: buffers too small"));
         }
-        let mut ptrs = Vec::with_capacity(states.len());
+        let mut ptrs: Vec<*const std::ffi::c_void> = Vec::with_capacity(states.len());
         for s in states {
             if s.size < rows * hidden * 4 {
                 return Err(invalid("ink2_mix: state buffer too small"));
             }
-            ptrs.push(dev_ptr(s)?.cast());
+            ptrs.push(dev_ptr(s)?.cast_const().cast());
         }
         check(unsafe {
             fllm_cuda_ink2_mix(
