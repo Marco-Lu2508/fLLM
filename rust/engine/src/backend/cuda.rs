@@ -7104,7 +7104,7 @@ impl Stream for CudaStream {
         if x.size < n_vecs * dim * 4 || out.size < n_vecs * dim * 4 {
             return Err(invalid("ink2_clip: buffers too small"));
         }
-        let (sc_ptr, sc_len): (*const std::ffi::c_void, usize) = match scale {
+        let (sc_ptr, sc_len): (*const f32, usize) = match scale {
             Some(s) => {
                 if scale_len == 0 || s.size < scale_len * 4 || !(n_vecs * dim).is_multiple_of(scale_len) {
                     return Err(invalid("ink2_clip: invalid scale buffer"));
