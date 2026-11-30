@@ -19,7 +19,10 @@ fn moe_decode_max_rows(experts: usize, used: usize) -> usize {
             .and_then(|v| v.trim().parse::<usize>().ok())
             .filter(|&n| n > 0)
     });
-    env.unwrap_or_else(|| (experts / used.max(1)).clamp(4, 8))
+    // Measured on a T4 (OLMoE, 64 experts, top-8): capping the dense decode path
+    // at 4 rows beats 8 at 8 concurrent streams (363-397 vs 256-304 tok/s) and
+    // on the long-context cells (116-130 vs 105-123), and ties at 1 and 4.
+    env.unwrap_or_else(|| (experts / used.max(1)).clamp(4, 8).min(4))
 }
 
 impl RustDecoder {
