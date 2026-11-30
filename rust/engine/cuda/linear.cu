@@ -654,6 +654,74 @@ static const float *glu_recover(cudaStream_t s, const float *X, int batch, int c
     return rc == 0 ? fllm_glu_dst : X;
 }
 
+template <int BT>
+__global__ void __launch_bounds__(256)
+gemv_f32_small_kernel(const float *__restrict__ W, const float *__restrict__ X, float *__restrict__ Y,
+                      const float *__restrict__ bias, int rows, int cols, int batch) {
+    const int row = blockIdx.x;
+    if (row >= rows) return;
+    const float *wr = W + (size_t)row * cols;
+    const bool w_vec = ((cols & 3) == 0) && (((uintptr_t)wr & 15) == 0);
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    __shared__ float smem[8 * BT];
+    for (int b0 = 0; b0 < batch; b0 += BT) {
+        const int nb = batch - b0 < BT ? batch - b0 : BT;
+        float acc[BT];
+#pragma unroll
+        for (int b = 0; b < BT; b++) acc[b] = 0.f;
+        if (w_vec) {
+            const int cols4 = cols >> 2;
+            const float4 *w4 = reinterpret_cast<const float4 *>(wr);
+            bool x_vec[BT];
+            const float4 *x4[BT];
+            const float *xr[BT];
+#pragma unroll
+            for (int b = 0; b < BT; b++) {
+                xr[b] = b < nb ? (X + (size_t)(b0 + b) * cols) : nullptr;
+                x_vec[b] = xr[b] && (((uintptr_t)xr[b] & 15) == 0);
+                x4[b] = reinterpret_cast<const float4 *>(xr[b]);
+            }
+            for (int c4 = tid; c4 < cols4; c4 += 256) {
+                const float4 wv = __ldg(w4 + c4);
+                const int c = c4 << 2;
+#pragma unroll
+                for (int b = 0; b < BT; b++) {
+                    if (b >= nb) break;
+                    const float4 xv = x_vec[b] ? __ldg(x4[b] + c4)
+                                               : make_float4(__ldg(xr[b] + c), __ldg(xr[b] + c + 1), __ldg(xr[b] + c + 2), __ldg(xr[b] + c + 3));
+                    acc[b] = fmaf(wv.x, xv.x, acc[b]);
+                    acc[b] = fmaf(wv.y, xv.y, acc[b]);
+                    acc[b] = fmaf(wv.z, xv.z, acc[b]);
+                    acc[b] = fmaf(wv.w, xv.w, acc[b]);
+                }
+            }
+        } else {
+            for (int c = tid; c < cols; c += 256) {
+                const float wv = __ldg(wr + c);
+#pragma unroll
+                for (int b = 0; b < BT; b++) {
+                    if (b >= nb) break;
+                    acc[b] = fmaf(wv, __ldg(X + (size_t)(b0 + b) * cols + c), acc[b]);
+                }
+            }
+        }
+#pragma unroll
+        for (int b = 0; b < BT; b++) acc[b] = warp_sum(acc[b]);
+        if (lane == 0) {
+#pragma unroll
+            for (int b = 0; b < BT; b++) smem[warp * BT + b] = acc[b];
+        }
+        __syncthreads();
+        if (tid < nb) {
+            float sum = bias ? bias[row] : 0.f;
+#pragma unroll
+            for (int w = 0; w < 8; w++) sum += smem[w * BT + tid];
+            Y[(size_t)(b0 + tid) * rows + row] = sum;
+        }
+        __syncthreads();
+    }
+}
+
 template <int KIND>
 static int launch_kind(cudaStream_t s, const uint8_t *W, const float *X, float *Y, const float *bias,
                        int rows, int cols, int batch, void *x16, size_t x16_bytes) {
@@ -738,6 +806,16 @@ static int launch_kind(cudaStream_t s, const uint8_t *W, const float *X, float *
         fllm_qgemm6k_try(s, W, X, Y, bias, rows, cols, batch, x16, x16_bytes))
         return fllm_check_launch("linear");
     X = glu_recover(s, X, batch, cols);  // none of the GEMMs above ran: the kernels below read the activation itself
+    if constexpr (KIND == KIND_F32) {
+        if (!fllm_exact_math() && batch >= 1 && batch <= 64 && rows > 0 && rows <= 512) {
+            const float *wf = reinterpret_cast<const float *>(W);
+            if (batch == 1) gemv_f32_small_kernel<1><<<rows, 256, 0, s>>>(wf, X, Y, bias, rows, cols, batch);
+            else if (batch <= 4) gemv_f32_small_kernel<4><<<rows, 256, 0, s>>>(wf, X, Y, bias, rows, cols, batch);
+            else if (batch <= 8) gemv_f32_small_kernel<8><<<rows, 256, 0, s>>>(wf, X, Y, bias, rows, cols, batch);
+            else gemv_f32_small_kernel<16><<<rows, 256, 0, s>>>(wf, X, Y, bias, rows, cols, batch);
+            return fllm_check_launch("linear");
+        }
+    }
     if (!old_gemv && (KIND == KIND_Q4_K || KIND == KIND_Q6_K) && fllm_gemv2_try(s, W, KIND, X, Y, bias, rows, cols, batch))
         return fllm_check_launch("linear");
 #if defined(__HIPCC__)

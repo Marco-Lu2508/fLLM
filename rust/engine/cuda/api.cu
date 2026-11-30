@@ -1754,17 +1754,18 @@ int fllm_cuda_moe_combine(FllmStream *st, float *out, const float *y, const floa
     PREP(st);
     return fllm_moe_combine_launch(st->s, out, y, w, tokens, k, hidden);
 }
-int fllm_cuda_moe_linear(FllmStream *st, const void *const *tab, const void *const *btab, int kind, const int32_t *ids,
-                         const float *x, float *y, int rows, int cols, int slots, int xdiv, int act_dt) {
+int fllm_cuda_moe_linear_scaled(FllmStream *st, const void *const *tab, const void *const *btab, const float *w_scales, int kind,
+                                const int32_t *ids, const float *x, float *y, int rows, int cols, int slots, int xdiv, int act_dt) {
     PREP(st);
 #if !defined(__HIPCC__)
     const uint32_t uk = (uint32_t)kind;
     if (uk == 0x80000110u || uk == 0x80000111u || uk == 0x80000112u) {
+        if (w_scales) return fllm_set_error("moe_linear: Q4ZM Marlin does not support per-expert tensor scales");
         return fllm_moe_marlin_linear_launch(st->s, tab, btab, kind, ids, x, y, rows, cols, slots, xdiv, act_dt);
     }
     if (act_dt != 0) return fllm_set_error("moe_linear: narrow activations require Q4ZM Marlin experts");
     if (uk == KIND_Q4Z32 || uk == KIND_Q4Z64 || uk == KIND_Q4Z128) {
-        return fllm_moe_linear_launch(st->s, tab, kind, ids, x, y, rows, cols, slots, xdiv, btab, nullptr, 0);
+        return fllm_moe_linear_launch(st->s, tab, kind, ids, x, y, rows, cols, slots, xdiv, btab, nullptr, 0, w_scales);
     }
 #else
     if (act_dt != 0) return fllm_set_error("moe_linear: narrow activations require Q4ZM Marlin experts");
@@ -1783,7 +1784,11 @@ int fllm_cuda_moe_linear(FllmStream *st, const void *const *tab, const void *con
         st->x16_bytes = (need * 2 + 255) & ~size_t(255);
         CHECK(cudaMalloc(&st->x16, st->x16_bytes), "cudaMalloc(activation scratch)");
     }
-    return fllm_moe_linear_launch(st->s, tab, kind, ids, x, y, rows, cols, slots, xdiv, btab, st->x16, st->x16_bytes);
+    return fllm_moe_linear_launch(st->s, tab, kind, ids, x, y, rows, cols, slots, xdiv, btab, st->x16, st->x16_bytes, w_scales);
+}
+int fllm_cuda_moe_linear(FllmStream *st, const void *const *tab, const void *const *btab, int kind, const int32_t *ids,
+                         const float *x, float *y, int rows, int cols, int slots, int xdiv, int act_dt) {
+    return fllm_cuda_moe_linear_scaled(st, tab, btab, nullptr, kind, ids, x, y, rows, cols, slots, xdiv, act_dt);
 }
 size_t fllm_cuda_moe_marlin_expert_bytes(int rows, int cols, int group) {
 #if !defined(__HIPCC__)
@@ -1806,10 +1811,10 @@ int fllm_cuda_moe_marlin_pack(int dev, const void *raw_arena, size_t raw_stride,
     return fllm_set_error("moe_marlin_pack needs NVIDIA CUDA");
 #endif
 }
-int fllm_cuda_moe_marlin_linear_glu(FllmStream *st, const void *const *wtab_gate, const void *const *wtab_up,
-                                    const void *const *btab_gate, const void *const *btab_up, int kind, const int32_t *ids,
-                                    const float *x, float *y, int rows, int cols, int slots, int xdiv, int glu_mode, float alpha,
-                                    float limit, int act_dt) {
+int fllm_cuda_moe_linear_glu_scaled(FllmStream *st, const void *const *wtab_gate, const void *const *wtab_up,
+                                    const void *const *btab_gate, const void *const *btab_up, const float *w_scales, int kind,
+                                    const int32_t *ids, const float *x, float *y, int rows, int cols, int slots, int xdiv, int glu_mode,
+                                    float alpha, float limit, int act_dt) {
     PREP(st);
     const uint32_t uk = (uint32_t)kind;
     if (uk == KIND_Q4_K) {
@@ -1830,8 +1835,9 @@ int fllm_cuda_moe_marlin_linear_glu(FllmStream *st, const void *const *wtab_gate
         st->x16_ready = false;
         st->x8_ready = false;
         st->x_gen++;
-        return fllm_moe_linear_glu_launch(st->s, wtab_gate, wtab_up, btab_gate, btab_up, kind, ids, x, y, rows, cols, slots, xdiv, glu_mode, alpha, limit, st->x16, st->x16_bytes);
+        return fllm_moe_linear_glu_launch(st->s, wtab_gate, wtab_up, btab_gate, btab_up, kind, ids, x, y, rows, cols, slots, xdiv, glu_mode, alpha, limit, st->x16, st->x16_bytes, w_scales);
     }
+    if (w_scales) return fllm_set_error("moe_linear_glu: Q4ZM Marlin does not support per-expert tensor scales");
 #if !defined(__HIPCC__)
     return fllm_moe_marlin_linear_glu_launch(st->s, wtab_gate, wtab_up, btab_gate, btab_up, kind, ids, x, y, rows, cols, slots, xdiv,
                                              glu_mode, alpha, limit, act_dt);
@@ -1840,6 +1846,13 @@ int fllm_cuda_moe_marlin_linear_glu(FllmStream *st, const void *const *wtab_gate
     (void)rows; (void)cols; (void)slots; (void)xdiv; (void)glu_mode; (void)alpha; (void)limit; (void)act_dt;
     return fllm_set_error("moe_marlin_linear_glu needs NVIDIA CUDA");
 #endif
+}
+int fllm_cuda_moe_marlin_linear_glu(FllmStream *st, const void *const *wtab_gate, const void *const *wtab_up,
+                                    const void *const *btab_gate, const void *const *btab_up, int kind, const int32_t *ids,
+                                    const float *x, float *y, int rows, int cols, int slots, int xdiv, int glu_mode, float alpha,
+                                    float limit, int act_dt) {
+    return fllm_cuda_moe_linear_glu_scaled(st, wtab_gate, wtab_up, btab_gate, btab_up, nullptr, kind, ids, x, y, rows, cols, slots, xdiv,
+                                           glu_mode, alpha, limit, act_dt);
 }
 int fllm_cuda_moe_route2(FllmStream *st, const float *logits, const float *bias, int32_t *ids, float *w, int rows, int experts, int k,
                          int sigmoid, int normalize, float scale, float eps, int groups, int groups_used, int top2) {
@@ -1875,7 +1888,7 @@ int fllm_cuda_moe_grouped(FllmStream *st, int kind, int glu, const void *const *
 #endif
     if (act_dt != 0) return fllm_set_error("moe_grouped: narrow activations require Q4ZM Marlin experts");
 #if !defined(__HIPCC__)
-    if (uk == KIND_Q4_K && block == 16 && !fllm_exact_math() && (cols & 255) == 0 && pairs > 0 && rows > 0 && xdiv >= 1 && !w_scales) {
+    if ((uk == KIND_Q4_K || uk == KIND_Q6_K) && (block == 16 || block == 64) && !fllm_exact_math() && (cols & 255) == 0 && pairs > 0 && rows > 0 && xdiv >= 1 && !w_scales) {
         const int inputs = (pairs + xdiv - 1) / xdiv;
         const size_t need = (((size_t)inputs * cols + 255) & ~size_t(255)) + (size_t)inputs * (cols / 32) * 8 + ((size_t)4 << 20);
         if (need > st->x16_bytes && !st->capture) {

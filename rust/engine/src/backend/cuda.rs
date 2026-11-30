@@ -417,10 +417,10 @@ extern "C" {
     fn fllm_cuda_moe_route(st: *mut RawStream, logits: *const f32, ids: *mut i32, w: *mut f32, rows: c_int, experts: c_int, k: c_int, normalize: c_int, scale: f32) -> c_int;
     fn fllm_cuda_moe_combine(st: *mut RawStream, out: *mut f32, y: *const f32, w: *const f32, tokens: c_int, k: c_int, hidden: c_int) -> c_int;
     fn fllm_cuda_swiglu_oai(st: *mut RawStream, gate: *const f32, up: *const f32, out: *mut f32, count: usize, alpha: f32, limit: f32) -> c_int;
-    fn fllm_cuda_moe_linear(st: *mut RawStream, tab: *const *const c_void, btab: *const *const c_void, kind: c_int, ids: *const i32, x: *const f32, y: *mut f32, rows: c_int, cols: c_int, slots: c_int, xdiv: c_int, act_dt: c_int) -> c_int;
+    fn fllm_cuda_moe_linear_scaled(st: *mut RawStream, tab: *const *const c_void, btab: *const *const c_void, w_scales: *const f32, kind: c_int, ids: *const i32, x: *const f32, y: *mut f32, rows: c_int, cols: c_int, slots: c_int, xdiv: c_int, act_dt: c_int) -> c_int;
     fn fllm_cuda_moe_marlin_expert_bytes(rows: c_int, cols: c_int, group: c_int) -> usize;
     fn fllm_cuda_moe_marlin_pack(dev: c_int, raw_arena: *const c_void, raw_stride: usize, dst_arena: *mut c_void, dst_stride: usize, experts: c_int, rows: c_int, cols: c_int, group: c_int) -> c_int;
-    fn fllm_cuda_moe_marlin_linear_glu(st: *mut RawStream, wtab_gate: *const *const c_void, wtab_up: *const *const c_void, btab_gate: *const *const c_void, btab_up: *const *const c_void, kind: c_int, ids: *const i32, x: *const f32, y: *mut f32, rows: c_int, cols: c_int, slots: c_int, xdiv: c_int, glu_mode: c_int, alpha: f32, limit: f32, act_dt: c_int) -> c_int;
+    fn fllm_cuda_moe_linear_glu_scaled(st: *mut RawStream, wtab_gate: *const *const c_void, wtab_up: *const *const c_void, btab_gate: *const *const c_void, btab_up: *const *const c_void, w_scales: *const f32, kind: c_int, ids: *const i32, x: *const f32, y: *mut f32, rows: c_int, cols: c_int, slots: c_int, xdiv: c_int, glu_mode: c_int, alpha: f32, limit: f32, act_dt: c_int) -> c_int;
     fn fllm_cuda_set_exact(on: c_int) -> c_int;
     fn fllm_cuda_repack(st: *mut RawStream, dst: *mut c_void, src: *const c_void, kind: c_int, rows: usize, cols: usize) -> c_int;
     fn fllm_cuda_glu(
@@ -2806,14 +2806,21 @@ impl Backend for CudaBackend {
         if matches!(kind, 0x8000_0110..=0x8000_0112) {
             return !self.rocm && self.cc >= 75 && cols.is_multiple_of(128);
         }
-        let k_quant = matches!(kind, 12..=14);
+        let k_quant = matches!(kind, 10..=14 | 16..=19 | 21 | 22);
         if let Some(group) = quant_type.q4z_group() {
             return !quant_type.is_q4zp() && cols.is_multiple_of(group);
         }
         if let Some(group) = quant_type.q8z_group() {
             return !quant_type.is_q8zp() && cols.is_multiple_of(group);
         }
+        if kind == 40 {
+            return cols.is_multiple_of(64);
+        }
         (k_quant || matches!(kind, 2 | 3 | 6 | 7 | 8 | 20 | 39)) && cols.is_multiple_of(if k_quant { 256 } else { 32 })
+    }
+
+    fn moe_linear_scales_supported(&self) -> bool {
+        true
     }
 
     fn moe_grouped_supported(&self, quant_type: QuantType, cols: usize, block: usize) -> bool {
@@ -4117,21 +4124,44 @@ impl Stream for CudaStream {
         slots: usize,
         x_div: usize,
     ) -> Result<(), BackendError> {
+        self.moe_linear_scaled(out, x, table, bias_table, None, ids, quant_type, rows, cols, slots, x_div)
+    }
+
+    fn moe_linear_scaled(
+        &mut self,
+        out: &mut DeviceBuffer,
+        x: &DeviceBuffer,
+        table: &DeviceBuffer,
+        bias_table: Option<&DeviceBuffer>,
+        w_scales: Option<&DeviceBuffer>,
+        ids: &DeviceBuffer,
+        quant_type: QuantType,
+        rows: usize,
+        cols: usize,
+        slots: usize,
+        x_div: usize,
+    ) -> Result<(), BackendError> {
         let kind = quant_type.to_gguf_type_id();
         let q4zm = matches!(kind, 0x8000_0110..=0x8000_0112);
-        let k_quant = matches!(kind, 12..=14);
+        let k_quant = matches!(kind, 10..=14 | 16..=19 | 21 | 22);
         let q4z_group = quant_type.q4z_group().filter(|_| !quant_type.is_q4zp());
+        let q8z_group = quant_type.q8z_group().filter(|_| !quant_type.is_q8zp());
         let align = if q4zm {
             128
+        } else if kind == 40 {
+            64
         } else {
-            k_quant.then_some(256).or(q4z_group).unwrap_or(32)
+            k_quant.then_some(256).or(q4z_group).or(q8z_group).unwrap_or(32)
         };
-        if !(q4zm || k_quant || q4z_group.is_some() || matches!(kind, 2 | 3 | 6 | 7 | 8 | 20 | 39))
+        if !(q4zm || k_quant || q4z_group.is_some() || q8z_group.is_some() || kind == 40 || matches!(kind, 2 | 3 | 6 | 7 | 8 | 20 | 39))
             || !cols.is_multiple_of(align)
             || (q4zm && !rows.is_multiple_of(64))
             || x_div == 0
         {
             return Err(BackendError::UnsupportedQuant(quant_type));
+        }
+        if (q4zm || kind == 14) && w_scales.is_some() {
+            return Err(invalid("moe_linear_scaled: weight format does not support per-expert scales"));
         }
         let inputs = slots.div_ceil(x_div);
         if x.size < inputs * cols * 4 || out.size < slots * rows * 4 || ids.size < slots * 4 {
@@ -4140,11 +4170,15 @@ impl Stream for CudaStream {
         let act_dt = c_int::from(q4zm && self.act == ActDtype::F16);
         // SAFETY: sizes checked above; the table was built by `upload_pointer_table` for weights of `quant_type`.
         check(unsafe {
-            fllm_cuda_moe_linear(
+            fllm_cuda_moe_linear_scaled(
                 self.raw,
                 dev_ptr(table)?.cast(),
                 match bias_table {
                     Some(b) => dev_ptr(b)?.cast(),
+                    None => std::ptr::null(),
+                },
+                match w_scales {
+                    Some(s) => dev_ptr(s)?.cast(),
                     None => std::ptr::null(),
                 },
                 kind as c_int,
@@ -4176,8 +4210,28 @@ impl Stream for CudaStream {
         x_div: usize,
         glu: MoeGlu,
     ) -> Result<bool, BackendError> {
+        self.moe_linear_glu_scaled(out, x, table_gate, table_up, bias_gate, bias_up, None, ids, quant_type, rows, cols, slots, x_div, glu)
+    }
+
+    fn moe_linear_glu_scaled(
+        &mut self,
+        out: &mut DeviceBuffer,
+        x: &DeviceBuffer,
+        table_gate: &DeviceBuffer,
+        table_up: &DeviceBuffer,
+        bias_gate: Option<&DeviceBuffer>,
+        bias_up: Option<&DeviceBuffer>,
+        w_scales: Option<&DeviceBuffer>,
+        ids: &DeviceBuffer,
+        quant_type: QuantType,
+        rows: usize,
+        cols: usize,
+        slots: usize,
+        x_div: usize,
+        glu: MoeGlu,
+    ) -> Result<bool, BackendError> {
         let kind = quant_type.to_gguf_type_id();
-        let is_marlin = matches!(kind, 0x8000_0110..=0x8000_0112) && rows.is_multiple_of(64) && cols.is_multiple_of(128);
+        let is_marlin = matches!(kind, 0x8000_0110..=0x8000_0112) && rows.is_multiple_of(64) && cols.is_multiple_of(128) && w_scales.is_none() && glu.mode != 3;
         let is_q4k = kind == 12 && self.act == ActDtype::F32 && cols.is_multiple_of(256) && !is_exact_math();
         if self.cc < 75 || (!is_marlin && !is_q4k) || x_div == 0 {
             return Ok(false);
@@ -4188,7 +4242,7 @@ impl Stream for CudaStream {
         }
         let act_dt = c_int::from(self.act == ActDtype::F16);
         check(unsafe {
-            fllm_cuda_moe_marlin_linear_glu(
+            fllm_cuda_moe_linear_glu_scaled(
                 self.raw,
                 dev_ptr(table_gate)?.cast(),
                 dev_ptr(table_up)?.cast(),
@@ -4198,6 +4252,10 @@ impl Stream for CudaStream {
                 },
                 match bias_up {
                     Some(b) => dev_ptr(b)?.cast(),
+                    None => std::ptr::null(),
+                },
+                match w_scales {
+                    Some(s) => dev_ptr(s)?.cast(),
                     None => std::ptr::null(),
                 },
                 kind as c_int,

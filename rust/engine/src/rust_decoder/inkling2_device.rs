@@ -215,7 +215,13 @@ impl RustDecoder {
                 same_gate_up_scales: same_gu,
                 kinds,
                 ff: ic.ff_exp,
-                dp4a: false,
+                dp4a: backend.moe_linear_scales_supported()
+                    && !(kinds[0].to_gguf_type_id() == 14 && g_sep)
+                    && !(kinds[1].to_gguf_type_id() == 14 && u_sep)
+                    && !(kinds[2].to_gguf_type_id() == 14 && d_sep)
+                    && backend.moe_linear_supported(kinds[0], self.cfg.hidden)
+                    && backend.moe_linear_supported(kinds[1], self.cfg.hidden)
+                    && backend.moe_linear_supported(kinds[2], ic.ff_exp),
                 device: Some(DeviceMoeDevice {
                     route: self.device_route(moe),
                     bias: moe.bias.as_ref().map(|b| upload_dev_vec(backend, &mut *stream, b)).transpose()?,

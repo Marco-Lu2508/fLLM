@@ -103,7 +103,8 @@ int fllm_layer_norm_launch(cudaStream_t s, const float *x, const float *w, const
 int fllm_gather_rows_launch(cudaStream_t s, float *dst, const float *src, const int32_t *idx, const float *w, int n, int row_len);
 int fllm_scatter_add_rows_launch(cudaStream_t s, float *dst, const float *src, const int32_t *idx, const float *w, int n, int row_len);
 int fllm_moe_linear_launch(cudaStream_t s, const void *const *tab, int kind, const int32_t *ids, const float *X, float *Y,
-                           int rows, int cols, int slots, int xdiv, const void *const *btab, void *scratch, size_t scratch_bytes);
+                           int rows, int cols, int slots, int xdiv, const void *const *btab, void *scratch, size_t scratch_bytes,
+                           const float *w_scales = nullptr);
 int fllm_moe_route_launch(cudaStream_t s, const float *logits, int32_t *ids, float *w, int rows, int experts, int k,
                           int normalize, float scale);
 int fllm_moe_combine_launch(cudaStream_t s, float *out, const float *y, const float *w, int tokens, int k, int hidden);
@@ -133,7 +134,7 @@ int fllm_moe_marlin_linear_glu_launch(cudaStream_t s, const void *const *wtab_ga
 int fllm_moe_linear_glu_launch(cudaStream_t s, const void *const *wtab_gate, const void *const *wtab_up,
                                const void *const *btab_gate, const void *const *btab_up, int kind, const int32_t *ids,
                                const float *X, float *Y, int rows, int cols, int slots, int xdiv, int glu_mode, float alpha,
-                               float limit, void *scratch, size_t scratch_bytes);
+                               float limit, void *scratch, size_t scratch_bytes, const float *w_scales = nullptr);
 int fllm_moe_combine2_launch(cudaStream_t s, float *out, const float *y, const float *w, const float *shared, const float *gate, int tokens,
                              int k, int hidden, int act_dt);
 int fllm_moe_gate_scale_launch(cudaStream_t s, float *gate, const float *x, const float *g, int tokens, int hidden, int act_dt);

@@ -240,22 +240,28 @@ impl RustDecoder {
             let fuse = fast.gate.is_some()
                 && fast.kinds[0] == fast.kinds[1]
                 && fast.gate_bias.is_some() == fast.up_bias.is_some()
-                && !matches!(mode, GluMode::Clamped(_) | GluMode::Act(_) | GluMode::Plain(_));
+                && fast.same_gate_up_scales
+                && matches!(
+                    mode,
+                    GluMode::Swiglu | GluMode::Geglu | GluMode::SwigluOai(..) | GluMode::Clamped(crate::backend::ClampedGlu::Situ(..))
+                );
             let fused_done = if let (true, Some(gate_tbl)) = (fuse, fast.gate.as_ref()) {
                 let glu = match mode {
                     GluMode::Swiglu => MoeGlu { mode: 0, alpha: 0.0, limit: 0.0 },
                     GluMode::Geglu => MoeGlu { mode: 1, alpha: 0.0, limit: 0.0 },
                     GluMode::SwigluOai(alpha, limit) => MoeGlu { mode: 2, alpha, limit },
+                    GluMode::Clamped(crate::backend::ClampedGlu::Situ(alpha, limit)) => MoeGlu { mode: 3, alpha, limit },
                     GluMode::Clamped(_) | GluMode::Act(_) | GluMode::Plain(_) => unreachable!(),
                 };
                 stream
-                    .moe_linear_glu(
+                    .moe_linear_glu_scaled(
                         &mut act,
                         xe,
                         gate_tbl,
                         &fast.up,
                         fast.gate_bias.as_ref(),
                         fast.up_bias.as_ref(),
+                        fast.gate_scales.as_ref().or(fast.up_scales.as_ref()),
                         &ids,
                         fast.kinds[0],
                         ff,
@@ -271,12 +277,36 @@ impl RustDecoder {
             if !fused_done {
                 let mut up = scratch.acquire(pairs * ff * 4).map_err(err)?;
                 stream
-                    .moe_linear(&mut up, xe, &fast.up, fast.up_bias.as_ref(), &ids, fast.kinds[1], ff, width, pairs, k)
+                    .moe_linear_scaled(
+                        &mut up,
+                        xe,
+                        &fast.up,
+                        fast.up_bias.as_ref(),
+                        fast.up_scales.as_ref(),
+                        &ids,
+                        fast.kinds[1],
+                        ff,
+                        width,
+                        pairs,
+                        k,
+                    )
                     .map_err(err)?;
                 if let Some(gate_tbl) = fast.gate.as_ref() {
                     let mut gate = scratch.acquire(pairs * ff * 4).map_err(err)?;
                     stream
-                        .moe_linear(&mut gate, xe, gate_tbl, fast.gate_bias.as_ref(), &ids, fast.kinds[0], ff, width, pairs, k)
+                        .moe_linear_scaled(
+                            &mut gate,
+                            xe,
+                            gate_tbl,
+                            fast.gate_bias.as_ref(),
+                            fast.gate_scales.as_ref(),
+                            &ids,
+                            fast.kinds[0],
+                            ff,
+                            width,
+                            pairs,
+                            k,
+                        )
                         .map_err(err)?;
                     Self::device_glu(stream, mode, &mut act, &gate, &up)?;
                     temps.push(gate);
@@ -286,7 +316,19 @@ impl RustDecoder {
                 temps.push(up);
             }
             stream
-                .moe_linear(&mut y, &act, &fast.down, fast.down_bias.as_ref(), &ids, fast.kinds[2], width, ff, pairs, 1)
+                .moe_linear_scaled(
+                    &mut y,
+                    &act,
+                    &fast.down,
+                    fast.down_bias.as_ref(),
+                    fast.down_scales.as_ref(),
+                    &ids,
+                    fast.kinds[2],
+                    width,
+                    ff,
+                    pairs,
+                    1,
+                )
                 .map_err(err)?;
             temps.push(act);
         } else {

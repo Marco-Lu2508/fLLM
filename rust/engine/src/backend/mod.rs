@@ -2116,6 +2116,28 @@ pub trait Stream: Send {
         Err(BackendError::UnsupportedQuant(quant_type))
     }
 
+    /// `moe_linear` with optional per-expert weight scales `[experts]`.
+    #[allow(clippy::too_many_arguments)]
+    fn moe_linear_scaled(
+        &mut self,
+        out: &mut DeviceBuffer,
+        x: &DeviceBuffer,
+        table: &DeviceBuffer,
+        bias_table: Option<&DeviceBuffer>,
+        w_scales: Option<&DeviceBuffer>,
+        ids: &DeviceBuffer,
+        quant_type: QuantType,
+        rows: usize,
+        cols: usize,
+        slots: usize,
+        x_div: usize,
+    ) -> Result<(), BackendError> {
+        if w_scales.is_some() {
+            return Err(BackendError::UnsupportedOperation("moe_linear_scaled".into()));
+        }
+        self.moe_linear(out, x, table, bias_table, ids, quant_type, rows, cols, slots, x_div)
+    }
+
     /// Fused `out[s] = glu(W_gate[e(s)] * x[s / x_div], W_up[e(s)] * x[s / x_div])` for small-batch decode (`Ok(false)` when unsupported).
     #[allow(clippy::too_many_arguments)]
     fn moe_linear_glu(
@@ -2135,6 +2157,31 @@ pub trait Stream: Send {
         _glu: MoeGlu,
     ) -> Result<bool, BackendError> {
         Ok(false)
+    }
+
+    /// `moe_linear_glu` with optional per-expert weight scales `[experts]` shared by gate and up.
+    #[allow(clippy::too_many_arguments)]
+    fn moe_linear_glu_scaled(
+        &mut self,
+        out: &mut DeviceBuffer,
+        x: &DeviceBuffer,
+        table_gate: &DeviceBuffer,
+        table_up: &DeviceBuffer,
+        bias_gate: Option<&DeviceBuffer>,
+        bias_up: Option<&DeviceBuffer>,
+        w_scales: Option<&DeviceBuffer>,
+        ids: &DeviceBuffer,
+        quant_type: QuantType,
+        rows: usize,
+        cols: usize,
+        slots: usize,
+        x_div: usize,
+        glu: MoeGlu,
+    ) -> Result<bool, BackendError> {
+        if w_scales.is_some() {
+            return Ok(false);
+        }
+        self.moe_linear_glu(out, x, table_gate, table_up, bias_gate, bias_up, ids, quant_type, rows, cols, slots, x_div, glu)
     }
 
     /// `out[t] = sum_j weights[t * k + j] * y[t * k + j]` over rows of `hidden` floats.
@@ -3585,6 +3632,11 @@ pub trait Backend: Send + Sync {
     /// Whether `Stream::moe_linear` (the small-batch per-expert decode kernel) supports `quant_type` weights with `cols` inputs.
     fn moe_linear_supported(&self, _quant_type: QuantType, _cols: usize) -> bool {
         true
+    }
+
+    /// Whether `Stream::moe_linear_scaled` supports per-expert `w_scales`.
+    fn moe_linear_scales_supported(&self) -> bool {
+        false
     }
 
     /// Whether `Stream::moe_grouped_linear` runs weights of `quant_type` with `cols` inputs in tiles of `block` pairs.

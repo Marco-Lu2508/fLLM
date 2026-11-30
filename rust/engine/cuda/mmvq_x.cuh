@@ -132,7 +132,20 @@ __device__ __forceinline__ void x_run(const uint8_t *rp, int run, uint32_t *q, f
 template <int KIND, int NB>
 __global__ void __launch_bounds__(128)
 mmvq_x_kernel(const uint8_t *__restrict__ W, const int8_t *__restrict__ Xq, const float2 *__restrict__ Xs,
-              float *__restrict__ Y, const float *__restrict__ bias, int rows, int cols, int batch) {
+              float *__restrict__ Y, const float *__restrict__ bias, int rows, int cols, int batch,
+              const uint8_t *const *wtab = nullptr, const int32_t *ids = nullptr, int xdiv = 1,
+              const float *const *btab = nullptr, const float *w_scales = nullptr) {
+    float ws = 1.f;
+    if (wtab) {
+        const int slot = blockIdx.y;
+        const int e = ids[slot];
+        W = wtab[e];
+        Xq += (size_t)(slot / xdiv) * cols;
+        Xs += (size_t)(slot / xdiv) * (cols >> 5);
+        Y += (size_t)slot * rows;
+        if (btab) bias = btab[e];
+        if (w_scales) ws = w_scales[e];
+    }
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int row = blockIdx.x * 4 + warp;
     if (row >= rows) return;
@@ -171,7 +184,7 @@ mmvq_x_kernel(const uint8_t *__restrict__ W, const int8_t *__restrict__ Xq, cons
         const float bv = bias ? bias[row] : 0.f;
 #pragma unroll
         for (int b = 0; b < NB; b++)
-            if (b < batch) Y[(size_t)b * rows + row] = acc[b] + bv;
+            if (b < batch) Y[(size_t)b * rows + row] = acc[b] * ws + bv;
     }
 }
 
@@ -229,3 +242,24 @@ int fllm_mmvq_x_try(cudaStream_t s, const void *W, int kind, const float *X, flo
         default: return 0;  // IQ1_M: its two 8-value entries of a run carry different deltas, left to the generic kernels
     }
 }
+
+static int fllm_moe_linear_x_launch(cudaStream_t s, const void *const *tab, int kind, const int32_t *ids, const int8_t *xq,
+                                    const float2 *xs, float *Y, int rows, int cols, int slots, int xdiv, const void *const *btab,
+                                    const float *w_scales) {
+    const dim3 block(128), grid((rows + 3) / 4, slots);
+    const uint8_t *const *wt = reinterpret_cast<const uint8_t *const *>(tab);
+    const float *const *bt = reinterpret_cast<const float *const *>(btab);
+    switch (kind) {
+        case KIND_Q2_K: mmvq_x_kernel<KIND_Q2_K, 1><<<grid, block, 0, s>>>(nullptr, xq, xs, Y, nullptr, rows, cols, 1, wt, ids, xdiv, bt, w_scales); break;
+        case KIND_Q3_K: mmvq_x_kernel<KIND_Q3_K, 1><<<grid, block, 0, s>>>(nullptr, xq, xs, Y, nullptr, rows, cols, 1, wt, ids, xdiv, bt, w_scales); break;
+        case KIND_IQ2_XXS: mmvq_x_kernel<KIND_IQ2_XXS, 1><<<grid, block, 0, s>>>(nullptr, xq, xs, Y, nullptr, rows, cols, 1, wt, ids, xdiv, bt, w_scales); break;
+        case KIND_IQ2_XS: mmvq_x_kernel<KIND_IQ2_XS, 1><<<grid, block, 0, s>>>(nullptr, xq, xs, Y, nullptr, rows, cols, 1, wt, ids, xdiv, bt, w_scales); break;
+        case KIND_IQ2_S: mmvq_x_kernel<KIND_IQ2_S, 1><<<grid, block, 0, s>>>(nullptr, xq, xs, Y, nullptr, rows, cols, 1, wt, ids, xdiv, bt, w_scales); break;
+        case KIND_IQ3_XXS: mmvq_x_kernel<KIND_IQ3_XXS, 1><<<grid, block, 0, s>>>(nullptr, xq, xs, Y, nullptr, rows, cols, 1, wt, ids, xdiv, bt, w_scales); break;
+        case KIND_IQ3_S: mmvq_x_kernel<KIND_IQ3_S, 1><<<grid, block, 0, s>>>(nullptr, xq, xs, Y, nullptr, rows, cols, 1, wt, ids, xdiv, bt, w_scales); break;
+        case KIND_IQ1_S: mmvq_x_kernel<KIND_IQ1_S, 1><<<grid, block, 0, s>>>(nullptr, xq, xs, Y, nullptr, rows, cols, 1, wt, ids, xdiv, bt, w_scales); break;
+        default: return fllm_set_error("moe_linear: unsupported weight type %d", kind);
+    }
+    return fllm_check_launch("moe_linear_x");
+}
+
