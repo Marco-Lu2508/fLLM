@@ -2474,7 +2474,9 @@ impl Backend for CudaBackend {
             .map_err(|e| BackendError::UnsupportedOperation(format!("{name}: {e}")))?;
         log_once(
             "cuda-nvfp4-fallback",
-            &format!("NVFP4 weights are expanded to F16 on this GPU (first: {name}); FP4 tensor cores need sm_120"),
+            &format!(
+                "{quant_type:?} weights with a tensor scale are expanded to F16 on this GPU (first: {name}, {rows} x {cols}); NVFP4 would need FP4 tensor cores (sm_120)"
+            ),
         );
         let bytes: Vec<u8> = values.iter().flat_map(|v| f32_to_f16_bits(v * scale).to_le_bytes()).collect();
         self.upload_weight(name, &bytes, QuantType::F16, rows, cols, bias)
@@ -2707,7 +2709,7 @@ impl Backend for CudaBackend {
                 self.upload_sync(&arena, &packed)?;
                 (arena, stride, raw_len, quant_type)
             }
-        } else if matches!(kind, 0 | 1 | 2 | 3 | 6 | 7 | 8 | 10..=14 | 16..=22 | 29 | 30 | 39 | 40)
+        } else if matches!(kind, 0 | 1 | 2 | 3 | 6 | 7 | 8 | 10..=14 | 16..=22 | 29 | 30 | 39 | 40 | 42)
             && !(kind == 30 && self.cc < 80)
         {
             let (block, width) = (quant_type.block_size(), quant_type.block_bytes());
