@@ -12,7 +12,7 @@ were added with it. Test levels are stated per feature in [changes/spec.md](chan
 | `ngram` (or a number, the older syntax) | longest earlier match of the conversation's last tokens (prompt lookup) | nothing | every backend |
 | `suffix` | longest match across the whole conversation and a cache of recent generations; follows the continuation most matches agree on | nothing | every backend |
 | `draft` | a small model of the same tokenizer | `--speculative-model PATH_OR_HF` (or `--draft-model`) | the same device as the target, own KV pool |
-| `mtp` | the NextN / MTP head of the checkpoint (DeepSeek-V3 style), one candidate | a checkpoint with the head | CPU or CUDA (`--device cpu`, `auto` or `cuda`; the other backends are refused) |
+| `mtp` | the NextN / MTP head of the checkpoint (DeepSeek-V3 style; DeepSeek-V2/V3, GLM-4 MoE, Qwen3.5), one candidate | a checkpoint with the head | CPU or CUDA (`--device cpu`, `auto` or `cuda`; the other backends are refused) |
 | `eagle`, `eagle3`, `medusa` | | | not implemented: the flags are rejected with an explanation |
 
 Other flags: `--num-speculative-tokens N` (1 to 32, the largest number of draft tokens per verification; default 5 for `ngram` and
@@ -50,9 +50,13 @@ sequence before every verification pass (`RustDecoder::snapshot_state`); when dr
 where plain decoding would have it. A pass whose draft is accepted completely needs no restore. For Qwen3.8-Flash-Next the copy also
 holds the n-gram ids and convolution histories and the token-indexer keys, which live next to the layer states.
 
-The alternative, a checkpoint of the state after every token of the verification pass, would avoid the second run, but it needs a
-state copy per draft token inside every kernel of every backend. The copy before the pass costs one state-sized copy per verified
-sequence and per pass plus a short second run only after a rejection. It is the same code for every layer kind and every device.
+The alternative, a checkpoint of the state after every token of the verification pass, avoids the second run, but it needs a
+state copy per draft token inside the kernels. The host DeltaNet layers do it (`RustDecoder::want_step_checkpoints`): when every
+recurrent layer of the model is one of them and the model runs on the CPU, the pass folds its run up to each possible accepted
+length, keeps a copy there (buffers reused between steps, the copy runs on the decode threads), and a rejection puts back the copy
+at the accepted length (`restore_step_checkpoint`) with no second run. On Bonsai-2.5-27B (Qwen3.5 layout, `--speculative mtp`, i9-13900H)
+a step after a rejection went from about 350 ms (verification plus the second run) to about 170 ms. Every other layer kind and every
+device keeps the copy before the pass, which is the same code for every layer kind and every device.
 
 A draft model with recurrent layers keeps its own copy of the state taken before its draft tokens and goes back to it, or starts over
 when the history changed earlier.
@@ -63,8 +67,10 @@ decoding when the drafts are rarely right. Because that has not been measured on
 default** for models with recurrent layers (`--speculative suffix` turns it on), and the Studio offers all choices except
 multi-token prediction.
 
-Not available for these models: **multi-token prediction** (`mtp`), whose heads are only implemented for DeepSeek and GLM
-checkpoints, and `n > 1` / forked sequences.
+Multi-token prediction (`mtp`) works for Qwen3.5 / Qwen3.5-MoE files with a NextN block (llama.cpp layout: the layer under
+`blk.N`, `eh_proj`, `enorm`, `hnorm` and `shared_head_norm` under `blk.N.nextn`; the trunk stops before block N). The block is a full
+attention layer, so only the target's state is rolled back. Bonsai-2.5-27B PQ2_0 on an i9-13900H: 82 % of the drafts accepted, 7.2
+tokens/s against 6.5 without speculation. Not available for these models: `n > 1` / forked sequences.
 
 What has been run: greedy output with scripted drafts that are wrong at different positions is token-for-token the output of plain
 decoding on small random models of Gated DeltaNet + attention (the Qwen3.5 layout), RWKV 6, RWKV 7, Mamba 2 + attention (Falcon-H1),

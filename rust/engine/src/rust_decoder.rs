@@ -1718,6 +1718,8 @@ pub struct RustDecoder {
     embd_norm: Option<Norm>,
     /// Recurrent state of hybrid layers, per live sequence.
     states: std::sync::Mutex<StateStore>,
+    /// Copies of the recurrent state taken inside a verification pass (`state_api::StepCheckpoints`).
+    step_ckpts: std::sync::Mutex<state_api::StepCheckpoints>,
     /// Recurrent state of the DeltaNet layers that run on the device.
     device_states: std::sync::Mutex<DeviceStates>,
     state_capacity: usize,
@@ -2208,15 +2210,31 @@ impl RustDecoder {
         Self::load_layers_ex(model, device, None, Some(par))
     }
 
+    /// Hybrid architectures whose NextN block is a plain attention layer (no recurrent state of its own).
+    pub(crate) fn mtp_supports_stateful(arch: &str) -> bool {
+        matches!(arch, "qwen35" | "qwen35moe")
+    }
+
+    /// The prefix of the NextN block's layer tensors. DeepSeek / GLM files keep them under the NextN prefix
+    /// (`blk.N.nextn.attn_norm`); llama.cpp's Qwen3.5 files keep the layer under `blk.N` and only the NextN extras
+    /// (`eh_proj`, `enorm`, `hnorm`, `shared_head_norm`) under `blk.N.nextn`.
+    fn mtp_layer_prefix(map: &MappedGguf, prefix: &str) -> String {
+        match prefix.strip_suffix(".nextn") {
+            Some(layer) if !has_tensor(map, &format!("{prefix}.attn_norm.weight")) && has_tensor(map, &format!("{layer}.attn_norm.weight")) => layer.to_owned(),
+            _ => prefix.to_owned(),
+        }
+    }
+
     pub(crate) fn load_mtp(model: &GgufModel, device: &str) -> Result<Self, String> {
-        if model.is_stateful() {
+        let arch = model.config().arch.as_str();
+        if model.is_stateful() && !Self::mtp_supports_stateful(arch) {
             return Err(
                 "MTP speculative decoding is unavailable for stateful DeltaNet/Mamba models".into(),
             );
         }
-        if !matches!(model.config().arch.as_str(), "deepseek2" | "glm4moe") {
+        if !matches!(arch, "deepseek2" | "glm4moe" | "qwen35" | "qwen35moe") {
             return Err(format!(
-                "MTP is supported only for DeepSeek-V2/V3 and GLM-4 MoE, got {}",
+                "MTP is supported only for DeepSeek-V2/V3, GLM-4 MoE and Qwen3.5, got {}",
                 model.config().arch
             ));
         }
@@ -2228,24 +2246,26 @@ impl RustDecoder {
         } else {
             &appended
         };
-        for suffix in [
-            "eh_proj",
-            "enorm",
-            "hnorm",
-            "attn_norm",
-            "ffn_norm",
-            "attn_output",
+        let layer = Self::mtp_layer_prefix(map, prefix);
+        let ffn_norm = if has_tensor(map, &format!("{layer}.post_attention_norm.weight")) { "post_attention_norm" } else { "ffn_norm" };
+        for (base, suffix) in [
+            (prefix, "eh_proj"),
+            (prefix, "enorm"),
+            (prefix, "hnorm"),
+            (&layer, "attn_norm"),
+            (&layer, ffn_norm),
+            (&layer, "attn_output"),
         ] {
-            let name = format!("{prefix}.{suffix}.weight");
+            let name = format!("{base}.{suffix}.weight");
             if !has_tensor(map, &name) {
                 return Err(format!("MTP: missing GGUF tensor {name}; older imports retaining raw HF NextN names must be converted again"));
             }
         }
-        if !has_tensor(map, &format!("{prefix}.ffn_up.weight"))
-            && !has_tensor(map, &format!("{prefix}.ffn_gate_inp.weight"))
+        if !has_tensor(map, &format!("{layer}.ffn_up.weight"))
+            && !has_tensor(map, &format!("{layer}.ffn_gate_inp.weight"))
         {
             return Err(format!(
-                "MTP: missing {prefix}.ffn_up.weight or {prefix}.ffn_gate_inp.weight"
+                "MTP: missing {layer}.ffn_up.weight or {layer}.ffn_gate_inp.weight"
             ));
         }
         Self::load_layers(model, device, Some(prefix))
@@ -2270,7 +2290,12 @@ impl RustDecoder {
         }
         let state_capacity = model.max_sequences().max(1) * 2;
         let mapping = model.mapping();
-        let cfg = model.config().clone();
+        let mut cfg = model.config().clone();
+        if mtp_prefix.is_some() {
+            // the NextN block is the decoder's only layer (index 0) and has the model's attention geometry, whatever the per-layer
+            // geometry of the trunk says about its layer 0 (a DeltaNet layer without KV heads in Qwen3.5)
+            cfg.layer_geoms = None;
+        }
         let meta = &mapping.index().metadata;
         let hidden = cfg.hidden;
         // the projections of an MLA layer have the per-head widths of the model, also when the cache geometry is the latent one
@@ -2327,7 +2352,7 @@ impl RustDecoder {
                 layers.push(par_shard::placeholder_layer());
                 continue;
             }
-            let p = mtp_prefix.map_or_else(|| format!("blk.{i}"), str::to_owned);
+            let p = mtp_prefix.map_or_else(|| format!("blk.{i}"), |pre| Self::mtp_layer_prefix(mapping, pre));
             let (heads, kv_heads, dk, dv) = (cfg.layer_heads(i), cfg.layer_kv_heads(i), cfg.layer_head_dim(i), cfg.layer_value_dim(i));
             let ff_i = cfg.layer_ff(i);
             let kv_shared = mtp_prefix.is_none() && cfg.layer_kv_source(i).is_some();
@@ -3206,6 +3231,7 @@ impl RustDecoder {
             },
             embd_norm: load_norm(mapping, "token_embd_norm", hidden)?,
             states: std::sync::Mutex::new(StateStore::default()),
+            step_ckpts: Default::default(),
             device_states: std::sync::Mutex::new(DeviceStates::default()),
             state_capacity,
             cfg,
@@ -8750,19 +8776,29 @@ impl RustDecoder {
                 ));
             }
             state.len += n;
-            crate::cpu_delta::run(
-                &params,
-                &mut state.conv,
-                &mut state.rec,
-                (
-                    &qkv[start * conv_dim..end * conv_dim],
-                    &z[start * value_dim..end * value_dim],
-                    &beta[start * vh..end * vh],
-                    &alpha[start * vh..end * vh],
-                ),
-                &mut out[start * value_dim..end * value_dim],
-                n,
-            );
+            // copies the caller wants inside this run (the verification of draft tokens): fold up to each point, copy, go on
+            let points = self.step_ckpts.lock().map_err(|_| "step checkpoint lock poisoned")?.points(first, position, n);
+            let mut done = 0;
+            for cut in points.iter().copied().chain([n]) {
+                let (a, b) = (start + done, start + cut);
+                crate::cpu_delta::run(
+                    &params,
+                    &mut state.conv,
+                    &mut state.rec,
+                    (
+                        &qkv[a * conv_dim..b * conv_dim],
+                        &z[a * value_dim..b * value_dim],
+                        &beta[a * vh..b * vh],
+                        &alpha[a * vh..b * vh],
+                    ),
+                    &mut out[a * value_dim..b * value_dim],
+                    cut - done,
+                );
+                if cut < n {
+                    self.step_ckpts.lock().map_err(|_| "step checkpoint lock poisoned")?.record(first, position + cut, cfg.layers, layer, &*state);
+                }
+                done = cut;
+            }
             start = end;
         }
         drop(store);
@@ -11708,6 +11744,9 @@ impl RustDecoder {
                     let (key_region, value_region) = (self.key_region(i), self.value_region(i));
                     if !layer.kv_shared {
                         for (r, &position) in positions.iter().enumerate() {
+                            // the cache slot of a row is its sequence index (`lengths - 1`); an MTP block rotates with the next position
+                            // (`positions` is one ahead there) but stores and reads its cache like any other layer
+                            let position = if self.mtp.is_some() { lengths[r] as usize - 1 } else { position };
                             let block = tables[r * self.stride + position / self.block_size] as usize;
                             let slot = block * self.block_size + position % self.block_size;
                             self.write_cache(key, key_region, slot, &k[r * kv_k..(r + 1) * kv_k], fmt_k);

@@ -891,6 +891,16 @@ impl ModelConfig {
         };
         let layers = match &inkling2 {
             Some(i2) if i2.is_looped() => i2.phys_layers + (i2.loop_passes - 1) * (i2.loop_end - i2.loop_start),
+            // llama.cpp's Qwen3.5 files count the multi-token-prediction block (`blk.N.nextn.*`, after the trunk) in block_count;
+            // the trunk stops before it, the block is the MTP draft (`--speculative mtp`)
+            _ if matches!(a, "qwen35" | "qwen35moe") => {
+                let nextn = uint(meta, a, "nextn_predict_layers").unwrap_or(0);
+                if nextn > 0 && nextn < phys_layers && has(mapping, &format!("blk.{}.nextn.eh_proj.weight", phys_layers - nextn)) {
+                    phys_layers - nextn
+                } else {
+                    phys_layers
+                }
+            }
             _ => phys_layers,
         };
         let eps = float(meta, a, "attention.layer_norm_rms_epsilon")

@@ -229,7 +229,9 @@ struct MtpSequence {
 
 impl MtpEngine {
     pub(crate) fn new(model: &GgufModel) -> Result<Self, String> {
-        if model.is_stateful() {
+        // Qwen3.5's NextN block is a full-attention layer: the target keeps its DeltaNet state and rolls it back after a rejected
+        // draft like for any other draft source; the MTP block itself has no recurrent state
+        if model.is_stateful() && !crate::rust_decoder::RustDecoder::mtp_supports_stateful(&model.config().arch) {
             return Err("MTP is unavailable for stateful DeltaNet/Mamba models".into());
         }
         // Validate all weights at compute attachment, without running a model.

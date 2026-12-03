@@ -2496,6 +2496,8 @@ impl InferenceRuntime {
             position: usize,
             table: std::sync::Arc<Vec<i64>>,
             state_snapshot: Option<crate::rust_decoder::SequenceSnapshot>,
+            /// the pass copies the recurrent state at every possible accepted length (`RustDecoder::want_step_checkpoints`)
+            step_ckpt: bool,
             first_block: Option<i64>,
         }
         let mut verify_candidates = Vec::<VerifyCandidate>::new();
@@ -2610,11 +2612,20 @@ impl InferenceRuntime {
                 decode_rows += 1;
             }
             let first_block = sequence.blocks.first().copied().map(|b| b as i64);
-            // A model with recurrent layers cannot truncate its state like a KV cache: copy it now, so that the rejected draft tokens
-            // can be undone (restore, then run the accepted prefix again) after the verification pass. Skipping the copy would leave
-            // the state ahead of the sequence after a rejection, so a missing copy is an error.
+            // A model with recurrent layers cannot truncate its state like a KV cache. Where every recurrent layer can leave a copy of
+            // its state inside the pass (host DeltaNet layers), the pass copies it after the verified token and after each draft token
+            // but the last, and a rejection puts back the copy at the accepted length. Otherwise the whole state is copied now, so that
+            // the rejected draft tokens can be undone (restore, then run the accepted prefix again) after the verification pass.
+            // Skipping the copy would leave the state ahead of the sequence after a rejection, so a missing copy is an error.
+            let step_ckpt = match (&self.decoder, first_block) {
+                (Some(decoder), Some(first)) if decoder.has_recurrent_state() && decoder.step_checkpoints_supported() && !draft.is_empty() => {
+                    decoder.want_step_checkpoints(first, (1..=draft.len()).map(|k| position + k).collect())?;
+                    true
+                }
+                _ => false,
+            };
             let state_snapshot = match (&self.decoder, first_block) {
-                (Some(decoder), Some(first)) if decoder.has_recurrent_state() => Some(
+                (Some(decoder), Some(first)) if decoder.has_recurrent_state() && !step_ckpt => Some(
                     decoder
                         .snapshot_state(first)?
                         .ok_or_else(|| format!("sequence {sid} has no recurrent state to roll back to"))?,
@@ -2633,6 +2644,7 @@ impl InferenceRuntime {
                 position,
                 table: table.clone(),
                 state_snapshot,
+                step_ckpt,
                 first_block,
             });
             self.batch_stats.draft_proposed += draft.len();
@@ -3211,7 +3223,14 @@ impl InferenceRuntime {
                     break;
                 }
             }
-            if accepted < cand.draft.len() {
+            if accepted < cand.draft.len() && cand.step_ckpt {
+                if let (Some(decoder), Some(first)) = (&self.decoder, cand.first_block) {
+                    // the state the pass left after the verified token and the accepted draft tokens
+                    if !decoder.restore_step_checkpoint(first, cand.position + 1 + accepted)? {
+                        return Err(format!("sequence {sid}: the verification pass left no state copy at {} tokens", cand.position + 1 + accepted));
+                    }
+                }
+            } else if accepted < cand.draft.len() {
                 if let (Some(snap), Some(first)) = (&cand.state_snapshot, cand.first_block) {
                     if let Some(decoder) = &self.decoder {
                         decoder.restore_state(first, snap)?;
@@ -3243,6 +3262,11 @@ impl InferenceRuntime {
             self.scheduler
                 .commit_verify(sid)
                 .map_err(|e| e.to_string())?;
+            if cand.step_ckpt {
+                if let (Some(decoder), Some(first)) = (&self.decoder, cand.first_block) {
+                    decoder.clear_step_checkpoints(first);
+                }
+            }
             if finished {
                 self.finish_choice(&request_id, sid)?;
                 let done = !self.scheduler.requests.contains_key(&request_id);

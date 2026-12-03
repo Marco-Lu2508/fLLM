@@ -10,6 +10,7 @@
 //! when some of them are rejected and the verified prefix is decoded again; a prefix cache stores one snapshot per cached prefix
 //! and restores it into the key of the new sequence.
 use super::*;
+use std::collections::HashMap;
 
 /// A state that can be copied out and put back.
 pub trait RecurrentState {
@@ -58,6 +59,82 @@ pub struct SequenceSnapshot {
     pub(super) qwen4: Option<qwen4::Q4Snapshot>,
 }
 
+/// Copies of one wanted point: one entry per layer, with the generation (request) it was taken in.
+type PointCopies = Vec<Option<(u64, LayerStateSnapshot)>>;
+
+/// Copies of the recurrent state taken in the middle of a pass, at token counts a caller asked for (see
+/// `RustDecoder::want_step_checkpoints`). The buffers of a sequence are kept and overwritten by the next pass, so a verification
+/// step does not allocate the state again.
+#[derive(Default)]
+pub struct StepCheckpoints {
+    /// Per sequence (first KV block): the generation of the current request and the token counts to copy at.
+    want: HashMap<i64, (u64, Vec<usize>)>,
+    /// Per sequence: for every wanted point, one copy per layer with the generation it was taken in.
+    taken: HashMap<i64, Vec<PointCopies>>,
+    generation: u64,
+}
+
+impl StepCheckpoints {
+    pub(super) fn want(&mut self, first: i64, points: Vec<usize>) {
+        self.generation += 1;
+        if points.is_empty() {
+            self.want.remove(&first);
+        } else {
+            self.want.insert(first, (self.generation, points));
+        }
+    }
+
+    /// The wanted points strictly inside a run that starts with `start` folded tokens and folds `rows` more, as offsets into the run.
+    pub(super) fn points(&self, first: i64, start: usize, rows: usize) -> Vec<usize> {
+        let mut inside: Vec<usize> =
+            self.want.get(&first).map_or_else(Vec::new, |(_, p)| p.iter().filter(|&&c| c > start && c < start + rows).map(|&c| c - start).collect());
+        inside.sort_unstable();
+        inside.dedup();
+        inside
+    }
+
+    /// Keep a copy of `state` (layer `layer` of `layers`) at `tokens` folded tokens, reusing the buffers of the last request.
+    pub(super) fn record(&mut self, first: i64, tokens: usize, layers: usize, layer: usize, state: &LayerState) {
+        let Some((generation, points)) = self.want.get(&first) else { return };
+        let Some(index) = points.iter().position(|&p| p == tokens) else { return };
+        let slots = self.taken.entry(first).or_default();
+        if slots.len() <= index {
+            slots.resize_with(index + 1, || vec![None; layers]);
+        }
+        let Some(slot) = slots[index].get_mut(layer) else { return };
+        match slot {
+            Some((g, copy)) if copy.rec.len() == state.rec.len() => {
+                *g = *generation;
+                copy.tokens = tokens;
+                copy.conv.clone_from(&state.conv);
+                // a DeltaNet state is a few MB per layer: copied on the decode threads, not by this one alone
+                const CHUNK: usize = 1 << 16;
+                crate::cpu_spin::chunks_mut(&mut copy.rec, CHUNK, |i, dst| dst.copy_from_slice(&state.rec[i * CHUNK..i * CHUNK + dst.len()]));
+            }
+            _ => *slot = Some((*generation, LayerStateSnapshot { tokens, conv: state.conv.clone(), rec: state.rec.clone() })),
+        }
+    }
+
+    /// The copies of the current request at `tokens`, one entry per layer (`None`: the layer left none).
+    pub(super) fn copies(&self, first: i64, tokens: usize) -> Option<Vec<Option<&LayerStateSnapshot>>> {
+        let (generation, points) = self.want.get(&first)?;
+        let index = points.iter().position(|&p| p == tokens)?;
+        let slots = self.taken.get(&first)?.get(index)?;
+        Some(slots.iter().map(|s| s.as_ref().filter(|(g, _)| g == generation).map(|(_, c)| c)).collect())
+    }
+
+    /// Ends the request of a sequence (its buffers stay for the next one).
+    pub(super) fn clear(&mut self, first: i64) {
+        self.want.remove(&first);
+    }
+
+    /// Drops everything kept for a sequence.
+    pub(super) fn forget(&mut self, first: i64) {
+        self.want.remove(&first);
+        self.taken.remove(&first);
+    }
+}
+
 impl SequenceSnapshot {
     /// Tokens folded into the state (the smallest count over all layers that hold one).
     pub fn tokens(&self) -> Option<usize> {
@@ -74,6 +151,60 @@ impl SequenceSnapshot {
 }
 
 impl RustDecoder {
+    /// Whether every recurrent layer of this decoder can leave a copy of its state in the middle of a pass
+    /// (`want_step_checkpoints`): host DeltaNet layers can, other recurrent kinds and device states cannot.
+    pub fn step_checkpoints_supported(&self) -> bool {
+        self.backend.is_none()
+            && self.v4.is_none()
+            && self.inkling.is_none()
+            && self.inkling2.is_none()
+            && self.minimax3.is_none()
+            && self.qwen4.is_none()
+            && self.layers.iter().all(|l| matches!(l.attn, Attn::Std { .. } | Attn::Mla(_) | Attn::None | Attn::Linear(_)) && l.parallel.is_none() && l.zaya.is_none())
+    }
+
+    /// Ask the next pass of the sequence whose first KV block is `first` to copy its recurrent state when `points` tokens are folded
+    /// in (the verification of draft tokens: one point after the verified token and after every draft token but the last). A
+    /// rejection then restores the copy at the accepted length (`restore_step_checkpoint`) instead of running the accepted tokens
+    /// through the layers again.
+    pub fn want_step_checkpoints(&self, first: i64, points: Vec<usize>) -> Result<(), String> {
+        self.step_ckpts.lock().map_err(|_| "step checkpoint lock poisoned")?.want(first, points);
+        Ok(())
+    }
+
+    /// Puts back the state the last pass left at `tokens` folded tokens. `false` when no complete copy exists (the caller then
+    /// has to roll back another way). The checkpoints of the sequence are dropped either way.
+    pub fn restore_step_checkpoint(&self, first: i64, tokens: usize) -> Result<bool, String> {
+        // the lock order of `delta_forward`: the states, then the copies
+        let mut store = self.states.lock().map_err(|_| "recurrent state lock poisoned")?;
+        let mut ckpts = self.step_ckpts.lock().map_err(|_| "step checkpoint lock poisoned")?;
+        let restored = (|| {
+            let saved = ckpts.copies(first, tokens)?;
+            let seq = store.map.get_mut(&first)?;
+            // every layer that holds a state must have left its copy, else the rollback would be partial
+            let complete = seq.layers.iter().zip(saved.iter().copied().chain(std::iter::repeat(None))).all(|(live, copy)| live.is_none() || copy.is_some());
+            if !complete {
+                return None;
+            }
+            for (live, copy) in seq.layers.iter_mut().zip(&saved) {
+                if let (Some(state), Some(copy)) = (live.as_mut(), copy) {
+                    state.restore(copy);
+                }
+            }
+            Some(())
+        })()
+        .is_some();
+        ckpts.clear(first);
+        Ok(restored)
+    }
+
+    /// Ends the checkpoint request of a sequence (the copy buffers are kept for its next verification).
+    pub fn clear_step_checkpoints(&self, first: i64) {
+        if let Ok(mut c) = self.step_ckpts.lock() {
+            c.clear(first);
+        }
+    }
+
     /// Whether the model keeps state that a snapshot has to cover.
     pub fn has_recurrent_state(&self) -> bool {
         self.v4.is_some() || self.inkling.is_some() || self.inkling2.is_some() || self.minimax3.is_some() || self.layers.iter().any(|l| !matches!(l.attn, Attn::Std { .. } | Attn::Mla(_) | Attn::None) || l.parallel.is_some())
@@ -181,6 +312,9 @@ impl RustDecoder {
 
     /// Forgets the recurrent state of a finished sequence.
     pub fn forget_state(&self, first: i64) {
+        if let Ok(mut c) = self.step_ckpts.lock() {
+            c.forget(first);
+        }
         if let Some(model) = &self.qwen4 {
             model.forget(first);
         }
@@ -198,6 +332,29 @@ impl RustDecoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn step_checkpoints_are_taken_inside_a_run_and_reuse_their_buffers() {
+        let mut c = StepCheckpoints::default();
+        c.want(7, vec![11, 12]);
+        assert_eq!(c.points(7, 10, 3), vec![1, 2]);
+        assert!(c.points(7, 12, 3).is_empty(), "a point at the start of a run is not inside it");
+        assert!(c.points(8, 10, 3).is_empty());
+        let state = LayerState { len: 11, conv: vec![1.0], rec: vec![2.0] };
+        c.record(7, 11, 3, 1, &state);
+        let copies = c.copies(7, 11).expect("recorded");
+        assert_eq!(copies[1].map(|s| s.tokens), Some(11));
+        assert!(copies[0].is_none() && copies[2].is_none());
+        // a new request does not see the copies of the last one, but writes into the same buffers
+        c.clear(7);
+        assert!(c.copies(7, 11).is_none());
+        c.want(7, vec![20]);
+        assert!(c.copies(7, 20).expect("buffers kept")[1].is_none(), "stale copy of the earlier request");
+        c.record(7, 20, 3, 1, &LayerState { len: 20, conv: vec![3.0], rec: vec![4.0] });
+        assert_eq!(c.copies(7, 20).unwrap()[1].map(|s| (s.tokens, s.rec[0])), Some((20, 4.0)));
+        c.forget(7);
+        assert!(c.copies(7, 20).is_none());
+    }
 
     #[test]
     fn layer_state_snapshot_round_trips() {

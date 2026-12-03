@@ -255,9 +255,10 @@ not a repeated benchmark or an AMD/multi-GPU result.
   the CPU and on Vulkan/DirectX; on CUDA, HIP and Metal it stays off until its kernels have been checked on hardware; with
   `FLLM_SUFFIX_DIR` its generations are kept across a restart),
   prompt lookup, a draft model of your own (`--speculative-model`, browse for it in the load dialog) and the
-  multi-token-prediction heads of DeepSeek-V2/V3 and GLM-4 MoE (`--speculative mtp`, CPU only). Models with a recurrent
-  state (Qwen3.5, Mamba, RWKV) speculate too with lookup or a draft model, by copying the state before each verification
-  pass and putting it back after a rejection (checked with small random models on the CPU, not with real checkpoints or a
+  multi-token-prediction heads of DeepSeek-V2/V3, GLM-4 MoE and Qwen3.5 (`--speculative mtp`, CPU only). Models with a recurrent
+  state (Qwen3.5, Mamba, RWKV) speculate too with lookup, a draft model or (Qwen3.5) MTP, by copying the state before each verification
+  pass and putting it back after a rejection (host DeltaNet layers keep a copy at every possible accepted length inside the pass instead;
+  checked with small random models on the CPU and with Bonsai-2.5-27B, not on a
   graphics card; not on by default there, `--speculative suffix` turns it on). On the CPU the verification pass runs with
   batch-invariant kernels, so a greedy request gives the same text with and without speculation (bit-identical logits on the AVX2
   tier in 12 small random models; other CPU tiers and graphics cards unchecked, see
