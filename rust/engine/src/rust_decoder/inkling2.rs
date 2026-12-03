@@ -93,26 +93,20 @@ pub(super) fn ink2_mix_host(blocks: &[Vec<f32>], cur: &[f32], query: &[f32], row
     let states: Vec<&[f32]> = blocks.iter().map(Vec::as_slice).chain(std::iter::once(cur)).collect();
     let inv_sqrt_h = (hidden as f32).sqrt().recip();
     let mut outs = vec![vec![0.0f32; rows * hidden]; n_queries];
+    // `compute::dot` keeps eight partial sums, so the reductions vectorize (a scalar `sum` of a 2304-value row is one long
+    // dependency chain); the mixes run two to five times in each of the 48 layer visits of a token.
+    let mut invs = Vec::with_capacity(states.len());
+    let mut scores = Vec::with_capacity(states.len());
     for r in 0..rows {
-        let mut invs = Vec::with_capacity(states.len());
+        invs.clear();
         for s in &states {
             let row = &s[r * hidden..(r + 1) * hidden];
-            invs.push((row.iter().map(|v| v * v).sum::<f32>() / hidden as f32 + eps).sqrt().recip());
+            invs.push((compute::dot(row, row) / hidden as f32 + eps).sqrt().recip());
         }
         for q in 0..n_queries {
             let qv = &query[q * hidden..(q + 1) * hidden];
-            let mut scores: Vec<f32> = states
-                .iter()
-                .zip(&invs)
-                .map(|(s, &inv)| {
-                    s[r * hidden..(r + 1) * hidden]
-                        .iter()
-                        .zip(qv)
-                        .map(|(a, b)| (a * inv) * b)
-                        .sum::<f32>()
-                        * inv_sqrt_h
-                })
-                .collect();
+            scores.clear();
+            scores.extend(states.iter().zip(&invs).map(|(s, &inv)| compute::dot(&s[r * hidden..(r + 1) * hidden], qv) * inv * inv_sqrt_h));
             let mx = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
             let mut sum = 0.0f32;
             for sc in &mut scores {
@@ -122,8 +116,8 @@ pub(super) fn ink2_mix_host(blocks: &[Vec<f32>], cur: &[f32], query: &[f32], row
             let dst = &mut outs[q][r * hidden..(r + 1) * hidden];
             for ((s, &inv), &w) in states.iter().zip(&invs).zip(&scores) {
                 let fac = (w / sum) * inv;
-                for h in 0..hidden {
-                    dst[h] += fac * s[r * hidden + h];
+                for (d, &x) in dst.iter_mut().zip(&s[r * hidden..(r + 1) * hidden]) {
+                    *d += fac * x;
                 }
             }
         }
@@ -132,23 +126,91 @@ pub(super) fn ink2_mix_host(blocks: &[Vec<f32>], cur: &[f32], query: &[f32], row
 }
 
 fn ink2_control_host(cur: &[f32], message: &[f32], ctrl: &Ink2LoopCtrl, rows: usize, hidden: usize, eps: f32) -> Result<Vec<f32>, String> {
+    // timed as "inject" (inside the "hc_mix" span of the caller)
+    let _span = crate::cpu_profile::ops::span(crate::cpu_profile::ops::INJECT);
     let mut pair = vec![0.0f32; rows * 2 * hidden];
     for r in 0..rows {
         for (p, src) in [cur, message].iter().enumerate() {
             let row = &src[r * hidden..(r + 1) * hidden];
-            let inv = (row.iter().map(|v| v * v).sum::<f32>() / hidden as f32 + eps).sqrt().recip();
+            let inv = (compute::dot(row, row) / hidden as f32 + eps).sqrt().recip();
             let dst = &mut pair[r * 2 * hidden + p * hidden..r * 2 * hidden + (p + 1) * hidden];
-            for h in 0..hidden {
-                dst[h] = row[h] * inv;
+            for (d, &x) in dst.iter_mut().zip(row) {
+                *d = x * inv;
             }
         }
     }
     let gate = ctrl.down.forward(&pair)?;
-    let mut gain = ctrl.gain.forward(&gate)?;
-    let mut forget = ctrl.forget.forward(&gate)?;
+    // gain and forget read the same input: one packing, one work queue
+    let [mut gain, mut forget]: [Vec<f32>; 2] = compute::Linear::forward_group(&[&ctrl.gain, &ctrl.forget], &gate)?
+        .try_into()
+        .map_err(|_| "invalid inkling2 loop control projections")?;
     gain.iter_mut().for_each(|v| *v = v.tanh());
     forget.iter_mut().for_each(|v| *v = v.tanh());
     Ok((0..cur.len()).map(|i| (cur[i] - forget[i] * cur[i]) + gain[i] * message[i]).collect())
+}
+
+/// The plain row-major F32 weights of a projection without bias, if that is how it is stored.
+fn f32_weights(l: &Linear) -> Option<&[f32]> {
+    (l.bias.is_none() && l.weight.data.len() == l.rows * l.cols).then_some(l.weight.data.as_slice())
+}
+
+/// `ink2_control_host` for several (input, message, control) triples of one decode row at once. The control projections are
+/// small F32 matrices (rank 64 against 2 x hidden, and back); run one by one, every one of them is a fork/join that costs more
+/// than its arithmetic. Here all rows of all triples share two parallel passes. The dot products are those of `compute::dot`,
+/// so the result does not depend on the thread count. Falls back to the per-triple path for prompts and other weight layouts.
+fn ink2_controls_host(items: &[(&[f32], &[f32], &Ink2LoopCtrl)], rows: usize, hidden: usize, eps: f32) -> Result<Vec<Vec<f32>>, String> {
+    let weights = items
+        .iter()
+        .map(|(_, _, c)| Some((f32_weights(&c.down)?, f32_weights(&c.gain)?, f32_weights(&c.forget)?, c.down.rows)))
+        .collect::<Option<Vec<_>>>();
+    let Some(weights) = weights.filter(|w| rows == 1 && w.iter().zip(items).all(|(w, (_, _, c))| c.down.cols == 2 * hidden && c.gain.rows == hidden && c.forget.rows == hidden && c.gain.cols == w.3 && c.forget.cols == w.3)) else {
+        return items.iter().map(|(cur, msg, ctrl)| ink2_control_host(cur, msg, ctrl, rows, hidden, eps)).collect();
+    };
+    let _span = crate::cpu_profile::ops::span(crate::cpu_profile::ops::INJECT);
+    let pairs: Vec<Vec<f32>> = items
+        .iter()
+        .map(|(cur, msg, _)| {
+            let mut pair = Vec::with_capacity(2 * hidden);
+            for row in [*cur, *msg] {
+                let inv = (compute::dot(row, row) / hidden as f32 + eps).sqrt().recip();
+                pair.extend(row.iter().map(|&x| x * inv));
+            }
+            pair
+        })
+        .collect();
+    // (item, rank row) -> gate value, the rows of all items in one queue on the decode threads
+    let offsets: Vec<usize> = weights.iter().scan(0, |at, w| { let start = *at; *at += w.3; Some(start) }).collect();
+    let total_rank: usize = weights.iter().map(|w| w.3).sum();
+    let mut gates_flat = vec![0.0f32; total_rank];
+    crate::cpu_spin::chunks_mut(&mut gates_flat, 8, |chunk, out| {
+        for (k, g) in out.iter_mut().enumerate() {
+            let n = chunk * 8 + k;
+            let i = offsets.partition_point(|&start| start <= n) - 1;
+            let r = n - offsets[i];
+            *g = compute::dot(&weights[i].0[r * 2 * hidden..(r + 1) * 2 * hidden], &pairs[i]);
+        }
+    });
+    // (item, gain|forget, output row) -> tanh(projection)
+    let per_item = 2 * hidden;
+    let mut mixed = vec![0.0f32; items.len() * per_item];
+    crate::cpu_spin::chunks_mut(&mut mixed, 256, |chunk, out| {
+        for (k, y) in out.iter_mut().enumerate() {
+            let n = chunk * 256 + k;
+            let (i, rest) = (n / per_item, n % per_item);
+            let (matrix, o) = if rest < hidden { (weights[i].1, rest) } else { (weights[i].2, rest - hidden) };
+            let rank = weights[i].3;
+            let gate = &gates_flat[offsets[i]..offsets[i] + rank];
+            *y = compute::dot(&matrix[o * rank..(o + 1) * rank], gate).tanh();
+        }
+    });
+    Ok(items
+        .iter()
+        .enumerate()
+        .map(|(i, (cur, msg, _))| {
+            let (gain, forget) = mixed[i * per_item..(i + 1) * per_item].split_at(hidden);
+            (0..hidden).map(|h| (cur[h] - forget[h] * cur[h]) + gain[h] * msg[h]).collect()
+        })
+        .collect())
 }
 
 pub(super) fn conv_step_scaled(conv: &Conv, state: &mut [f32], x: &[f32], dyn_taps: Option<&[f32]>, dyn_heads: usize, out_scale: f32) -> Vec<f32> {
@@ -312,6 +374,7 @@ impl RustDecoder {
         positions: &[usize],
         tables: &[i64],
         lengths: &[i64],
+        ws: &mut compute::ProjectionGroupWorkspace,
     ) -> Result<(), String> {
         let (cfg, model) = (&self.cfg, self.inkling2.as_deref().ok_or("Inkling2 weights missing")?);
         let ic = cfg.inkling2.as_ref().ok_or("Inkling2 config missing")?;
@@ -323,6 +386,7 @@ impl RustDecoder {
         let dyn_scale = ((2 * ic.conv_taps + 1) as f32).sqrt().recip();
 
         let inp_sa = cur.to_vec();
+        let mix_span = crate::cpu_profile::ops::span(crate::cpu_profile::ops::MIX);
         let mut inputs = match &il.attn_res_query {
             Some(q_vec) => {
                 let nq = if il.is_swa { 1 } else { 3 };
@@ -336,8 +400,10 @@ impl RustDecoder {
             None => [inp_sa.clone(), inp_sa.clone(), inp_sa.clone()],
         };
         if let (Some(msgs), Some(ll)) = (messages, loop_l) {
-            for j in 0..3 {
-                inputs[j] = ink2_control_host(&inputs[j], &msgs[j], &ll.ctrl[j], rows, hidden, 1e-6)?;
+            let items: Vec<(&[f32], &[f32], &Ink2LoopCtrl)> = (0..3).map(|j| (inputs[j].as_slice(), msgs[j].as_slice(), &ll.ctrl[j])).collect();
+            let controlled = ink2_controls_host(&items, rows, hidden, 1e-6)?;
+            for (input, c) in inputs.iter_mut().zip(controlled) {
+                *input = c;
             }
         }
         if il.is_swa {
@@ -356,17 +422,43 @@ impl RustDecoder {
             rms(&mut inputs[1], il.attn_k_inp_norm.as_deref().ok_or("missing attn_k_inp_norm")?, cfg.eps);
             rms(&mut inputs[2], il.attn_v_inp_norm.as_deref().ok_or("missing attn_v_inp_norm")?, cfg.eps);
         }
+        drop(mix_span);
+        let proj_span = crate::cpu_profile::ops::span(crate::cpu_profile::ops::PROJ);
 
-        let mut q = il.q.forward(&inputs[0])?;
-        let mut k = il.k.forward(&inputs[1])?;
-        let mut v = il.v.forward(&inputs[2])?;
-        let mut r_vec = il.r.forward(&inputs[0])?;
-        let sinks = il.sink_proj.forward(&inputs[0])?;
-        let k_dyn = il.k_conv_proj.as_ref().map(|p| p.forward(&inputs[1])).transpose()?;
-        let v_dyn = il.v_conv_proj.as_ref().map(|p| p.forward(&inputs[2])).transpose()?;
-
-        let mut gate = il.attn_gate.forward(&inputs[0])?;
+        // The projections of one input share one activation packing and one work queue (24 to 48 layer visits per token make the
+        // fork/join of every separate projection count at decode).
+        let mut q_group: Vec<&compute::Linear> = vec![&il.q, &il.r, &il.sink_proj, &il.attn_gate];
+        let mut k_group: Vec<&compute::Linear> = vec![&il.k];
+        k_group.extend(il.k_conv_proj.as_ref());
+        let mut v_group: Vec<&compute::Linear> = vec![&il.v];
+        v_group.extend(il.v_conv_proj.as_ref());
+        let (q_parts, k_parts, v_parts) = if il.is_swa && messages.is_none() {
+            // the three inputs are the same normed row: one group for all of them
+            let (nq, nk) = (q_group.len(), k_group.len());
+            q_group.extend(k_group);
+            q_group.extend(v_group);
+            let mut all = compute::Linear::forward_group(&q_group, &inputs[0])?;
+            let v_parts = all.split_off(nq + nk);
+            let k_parts = all.split_off(nq);
+            (all, k_parts, v_parts)
+        } else {
+            (
+                compute::Linear::forward_group(&q_group, &inputs[0])?,
+                compute::Linear::forward_group(&k_group, &inputs[1])?,
+                compute::Linear::forward_group(&v_group, &inputs[2])?,
+            )
+        };
+        let [mut q, mut r_vec, sinks, mut gate]: [Vec<f32>; 4] =
+            q_parts.try_into().map_err(|_| "invalid inkling2 query projection group")?;
+        let mut k_parts = k_parts.into_iter();
+        let mut k = k_parts.next().ok_or("invalid inkling2 key projection group")?;
+        let k_dyn = k_parts.next();
+        let mut v_parts = v_parts.into_iter();
+        let mut v = v_parts.next().ok_or("invalid inkling2 value projection group")?;
+        let v_dyn = v_parts.next();
         crate::cpu_elementwise::sigmoid(&mut gate);
+        drop(proj_span);
+        let attention_span = crate::cpu_profile::ops::span(crate::cpu_profile::ops::ATTENTION);
 
         let taps = ic.conv_taps;
         let step_bytes_kv = kv_dim * (taps - 1);
@@ -429,7 +521,9 @@ impl RustDecoder {
                     } else {
                         1.0
                     };
-                    for h in 0..heads {
+                    // Heads are independent: long histories split them over the pool, short ones (most decode steps of the sliding
+                    // layers) stay on this thread, where a fork/join would cost more than the dot products.
+                    let attend = |h: usize, dst: &mut [f32]| {
                         let kh = h / group;
                         let qh = &q[(r * heads + h) * hd..(r * heads + h + 1) * hd];
                         let rh = &r_vec[(r * heads + h) * ic.d_rel..(r * heads + h + 1) * ic.d_rel];
@@ -438,7 +532,7 @@ impl RustDecoder {
                         let mut scs = Vec::with_capacity(total - kv_start);
                         for kp in kv_start..total {
                             let krow = &rs.rec[kp * 2 * kv_dim + kh * hd..kp * 2 * kv_dim + (kh + 1) * hd];
-                            let dot: f32 = qh.iter().zip(krow).map(|(a, b)| (a * tau) * b).sum();
+                            let dot = tau * compute::dot(qh, krow);
                             let dist = pos_q - kp;
                             let mut rb = 0.0f32;
                             if dist < il.extent {
@@ -451,14 +545,13 @@ impl RustDecoder {
                             scs.push(z);
                         }
                         let mut sum = (sink - max_s).exp();
-                        let dst = &mut attn_out[(r * heads + h) * hd..(r * heads + h + 1) * hd];
                         for (idx, &z) in scs.iter().enumerate() {
                             let kp = kv_start + idx;
                             let w = (z - max_s).exp();
                             sum += w;
                             let vrow = &rs.rec[kp * 2 * kv_dim + kv_dim + kh * hd..kp * 2 * kv_dim + kv_dim + (kh + 1) * hd];
-                            for d in 0..hd {
-                                dst[d] += w * vrow[d];
+                            for (d, &v) in dst.iter_mut().zip(vrow) {
+                                *d += w * v;
                             }
                         }
                         if sum > 0.0 {
@@ -466,6 +559,13 @@ impl RustDecoder {
                                 *val /= sum;
                             }
                         }
+                    };
+                    let row_out = &mut attn_out[r * heads * hd..(r + 1) * heads * hd];
+                    if (total - kv_start) * heads >= 16_384 {
+                        // on the spinning decode threads: a rayon fork here would leave its workers spinning next to them
+                        crate::cpu_spin::chunks_mut(row_out, hd, |h, dst| attend(h, dst));
+                    } else {
+                        row_out.chunks_mut(hd).enumerate().for_each(|(h, dst)| attend(h, dst));
                     }
                 }
             },
@@ -473,7 +573,10 @@ impl RustDecoder {
         for (a, g) in attn_out.iter_mut().zip(&gate) {
             *a *= *g;
         }
+        drop(attention_span);
+        let proj_span = crate::cpu_profile::ops::span(crate::cpu_profile::ops::PROJ);
         let o_out = il.o.forward(&attn_out)?;
+        drop(proj_span);
         let mut attn_conv_out = vec![0.0f32; rows * hidden];
         {
             let mut store = self.states.lock().map_err(|_| "recurrent state lock poisoned")?;
@@ -495,13 +598,15 @@ impl RustDecoder {
         }
 
         let ffn_inp = cur.to_vec();
+        let mix_span = crate::cpu_profile::ops::span(crate::cpu_profile::ops::MIX);
         let mut ffn_x = ink2_mix_host(blocks, &ffn_inp, &il.ffn_res_query, rows, 1, hidden, 1e-6).pop().unwrap();
         if let (Some(msgs), Some(ll)) = (messages, loop_l) {
-            ffn_x = ink2_control_host(&ffn_x, &msgs[3], &ll.ctrl[3], rows, hidden, 1e-6)?;
+            ffn_x = ink2_controls_host(&[(ffn_x.as_slice(), msgs[3].as_slice(), &ll.ctrl[3])], rows, hidden, 1e-6)?.pop().ok_or("missing ffn control")?;
         }
         rms(&mut ffn_x, &il.ffn_norm, cfg.eps);
-        let mut ws = compute::ProjectionGroupWorkspace::default();
-        let moe_out = self.moe_forward(slot, &il.moe, &ffn_x, &mut ws)?;
+        drop(mix_span);
+        // one workspace for every visit of a pass: the expert scratch buffers are reused, not allocated per layer
+        let moe_out = self.moe_forward(slot, &il.moe, &ffn_x, ws)?;
         let mut ffn_conv_out = vec![0.0f32; rows * hidden];
         {
             let mut store = self.states.lock().map_err(|_| "recurrent state lock poisoned")?;
@@ -526,12 +631,14 @@ impl RustDecoder {
         let mut cur = x.to_vec();
         let mut blocks: Vec<Vec<f32>> = Vec::new();
         let mut visit = 0usize;
+        let mut ws = compute::ProjectionGroupWorkspace::default();
+        let _layers_span = crate::cpu_profile::ops::span(crate::cpu_profile::ops::LAYERS);
 
         if ic.is_looped() {
             for il in 0..ic.loop_start {
                 self.record_layer_tap_host(visit, &cur, rows);
                 visit += 1;
-                self.ink2_visit_host(il, il, &mut cur, &mut blocks, None, None, positions, tables, lengths)?;
+                self.ink2_visit_host(il, il, &mut cur, &mut blocks, None, None, positions, tables, lengths, &mut ws)?;
             }
             let prelude = cur.clone();
             let prelude_blocks = blocks.clone();
@@ -553,24 +660,24 @@ impl RustDecoder {
                     self.record_layer_tap_host(visit, &cur, rows);
                     visit += 1;
                     if pass == 0 {
-                        self.ink2_visit_host(il, ip, &mut cur, &mut blocks, None, None, positions, tables, lengths)?;
+                        self.ink2_visit_host(il, ip, &mut cur, &mut blocks, None, None, positions, tables, lengths, &mut ws)?;
                     } else {
                         let ll = &model.loop_layers[ip - ic.loop_start];
                         let msgs = ink2_mix_host(&bank, &bank_out, &ll.msg_query, rows, 4, cfg.hidden, 1e-6);
-                        self.ink2_visit_host(il, ip, &mut cur, &mut blocks, Some(&msgs), Some(ll), positions, tables, lengths)?;
+                        self.ink2_visit_host(il, ip, &mut cur, &mut blocks, Some(&msgs), Some(ll), positions, tables, lengths, &mut ws)?;
                     }
                 }
             }
             for il in ic.loop_end..ic.phys_layers {
                 self.record_layer_tap_host(visit, &cur, rows);
                 visit += 1;
-                self.ink2_visit_host(il, il, &mut cur, &mut blocks, None, None, positions, tables, lengths)?;
+                self.ink2_visit_host(il, il, &mut cur, &mut blocks, None, None, positions, tables, lengths, &mut ws)?;
             }
         } else {
             for il in 0..ic.phys_layers {
                 self.record_layer_tap_host(visit, &cur, rows);
                 visit += 1;
-                self.ink2_visit_host(il, il, &mut cur, &mut blocks, None, None, positions, tables, lengths)?;
+                self.ink2_visit_host(il, il, &mut cur, &mut blocks, None, None, positions, tables, lengths, &mut ws)?;
             }
         }
 

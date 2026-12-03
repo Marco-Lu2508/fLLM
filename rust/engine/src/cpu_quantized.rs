@@ -1134,10 +1134,14 @@ fn experts_prompt_stream(
             && e.experts.up.rows == ff
             && e.experts.down.rows > 0
             // the width of the experts is the column count of the down projection: whole blocks of its format (256 for the K
-            // formats and the lattice formats, 64 for Q2_0 as `d == 42` below checks)
-            && (ff.is_multiple_of(256) || (d == 42 && ff.is_multiple_of(64)))
+            // formats and the lattice formats, 64 for Q2_0 as `d == 42` below checks, 32 for the codebook formats IQ4_NL / MXFP4)
+            && (ff.is_multiple_of(256)
+                || (d == 42 && ff.is_multiple_of(64))
+                || (matches!(d, 20 | 39) && ff.is_multiple_of(32)))
             && [g, u].iter().all(|&kind| activation(kind) == Some(Activation::Q8K))
-            && (activation(d) == Some(Activation::Q8K) || (d == 42 && ff.is_multiple_of(64)));
+            && (activation(d) == Some(Activation::Q8K)
+                || (d == 42 && ff.is_multiple_of(64))
+                || matches!(d, 20 | 39));
         if !ok {
             return None;
         }
@@ -1319,6 +1323,18 @@ unsafe fn k_stream_panel(
         }
         return;
     }
+    // An IQ4_NL or MXFP4 down projection of a mixed expert FFN (Inkling-2 IQ3_XXS files): the codebook kernels `linear_x86` runs
+    // for these formats, against the Q8_0 records the caller packed, so a row gets the bits of the per-projection path.
+    if matches!(kind, 20 | 39) {
+        #[cfg(feature = "avx512")]
+        let done = crate::cpu_avx512::codebook::panel(w, kind, first, valid, x, nb, batch, out);
+        #[cfg(not(feature = "avx512"))]
+        let done = false;
+        if !done {
+            x86::codebook_avx2(w, kind, first, valid, x, nb, batch, out);
+        }
+        return;
+    }
     // Q2_K, Q3_K and IQ4_XS on 512-bit vectors (the `avx512` feature), ahead of the 256-bit AVX-VNNI
     // kernel they would otherwise take on CPUs that have both.
     #[cfg(feature = "avx512")]
@@ -1445,14 +1461,15 @@ fn experts_x86<'s>(
     let count = experts.len();
     let kinds = experts.first()?.kinds;
     let [gate_kind, up_kind, down_kind] = kinds;
-    // Gate and up are K formats; the down projection may also be Q2_0 (it reads its own Q8_0
-    // activation records, packed separately below).
+    // Gate and up are K formats; the down projection may also be Q2_0 or a codebook format (IQ4_NL, MXFP4); those read their own
+    // Q8_0 activation records, packed separately below.
     if experts.iter().any(|e| e.kinds != kinds)
         || ![gate_kind, up_kind]
             .iter()
             .all(|&kind| activation(kind) == Some(Activation::Q8K))
         || !(activation(down_kind) == Some(Activation::Q8K)
-            || (down_kind == 42 && experts[0].gate.rows.is_multiple_of(64)))
+            || (down_kind == 42 && experts[0].gate.rows.is_multiple_of(64))
+            || matches!(down_kind, 20 | 39))
     {
         return None;
     }
@@ -1469,6 +1486,16 @@ fn experts_x86<'s>(
     let size = |kinds: &[u32]| {
         if wide && kinds.iter().all(|k| matches!(k, 12..=14)) {
             8
+        } else if kinds.iter().all(|k| matches!(k, 20 | 39)) {
+            // the panel height `linear_x86` gives the codebook formats at decode
+            #[cfg(feature = "avx512")]
+            {
+                crate::cpu_avx512::codebook::panel_rows(1)
+            }
+            #[cfg(not(feature = "avx512"))]
+            {
+                4
+            }
         } else {
             4
         }

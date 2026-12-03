@@ -69,8 +69,13 @@ pub(crate) mod ops {
     pub(crate) const EXPERTS: usize = 7;
     pub(crate) const SHARED: usize = 8;
     pub(crate) const HEAD: usize = 9;
-    const COUNT: usize = 10;
-    const LABELS: [&str; COUNT] = ["embed", "ple", "hc_mix", "delta", "attention", "inject", "router", "experts", "shared", "lm_head"];
+    /// dense projections of a layer that are not part of another stage (Inkling-2 attention projections)
+    pub(crate) const PROJ: usize = 10;
+    /// the whole layer stack of a pass (Inkling-2), to see the time the other stages do not cover
+    pub(crate) const LAYERS: usize = 11;
+    const COUNT: usize = 12;
+    const LABELS: [&str; COUNT] =
+        ["embed", "ple", "hc_mix", "delta", "attention", "inject", "router", "experts", "shared", "lm_head", "proj", "layers"];
     static TOTALS: [AtomicU64; COUNT] = [const { AtomicU64::new(0) }; COUNT];
 
     pub(crate) fn enabled() -> bool {
