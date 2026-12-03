@@ -77,6 +77,10 @@ pub const GGML_TYPES: &[QuantType] = &[
     ty!(40, "nvfp4", 64, 36, ExtraRust),
     ty!(41, "q1_0", 128, 18, ExtraRust),
     ty!(42, "q2_0", 64, 18, ExtraRust),
+    // Prism ML formats of the PrismML-Eng llama.cpp fork (Bonsai 2.5): 2-bit and ternary codes at group 128, 1-bit at group 64
+    ty!(142, "pq2_0", 128, 34, ExtraRust),
+    ty!(143, "ptq1_0", 128, 28, ExtraRust),
+    ty!(144, "pq1_0", 64, 10, ExtraRust),
 ];
 
 /// Removed/reserved slots retained by the stable enum so they are rejected
@@ -97,7 +101,7 @@ mod tests {
 
     #[test]
     fn current_type_registry_is_contiguous_and_marks_removed_ids() {
-        assert_eq!(GGML_TYPES.len(), 35);
+        assert_eq!(GGML_TYPES.len(), 38);
         for pair in GGML_TYPES.windows(2) {
             assert!(pair[0].id < pair[1].id);
         }

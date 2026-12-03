@@ -234,6 +234,8 @@ mod glm5_gguf;
 mod qwen4_gguf;
 pub mod quant_i2s;
 pub mod quant_iq;
+pub mod quant_prism;
+pub mod hadamard;
 
 pub mod cli;
 pub mod hub;

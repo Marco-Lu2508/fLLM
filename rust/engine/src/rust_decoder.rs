@@ -839,6 +839,8 @@ struct Embedding {
     /// Vocabulary-parallel embedding: this rank stores the rows `first_row..first_row + held` (all rows otherwise).
     first_row: usize,
     held: usize,
+    /// Prism files store rotated rows (`prism.hadamard.inverse_weight_names`): turned back after the lookup.
+    inverse: Option<Arc<crate::hadamard::InverseTransform>>,
 }
 impl Embedding {
     fn load_named(model: &GgufModel, name: &str) -> Result<Self, String> {
@@ -879,6 +881,7 @@ impl Embedding {
             cols,
             first_row: 0,
             held: rows,
+            inverse: None,
         })
     }
     fn row(&self, id: usize) -> Result<Vec<f32>, String> {
@@ -887,13 +890,16 @@ impl Embedding {
             return Ok(vec![0.0; self.cols]);
         }
         let id = id - self.first_row;
-        let values = compute::dequantize(
+        let mut values = compute::dequantize(
             &self.data[id * self.row_bytes..(id + 1) * self.row_bytes],
             self.kind,
             self.cols,
         )?;
         if values.iter().any(|v| !v.is_finite()) {
             return Err("non-finite token embeddings".into());
+        }
+        if let Some(inverse) = &self.inverse {
+            inverse.apply_row(&mut values)?;
         }
         Ok(values)
     }
@@ -2288,14 +2294,22 @@ impl RustDecoder {
         if groups == 0 || !hidden.is_multiple_of(groups) {
             return Err("invalid grouped normalization".into());
         }
+        // Prism files (Bonsai 2.5) store most projections with rotated inputs; every projection named in the file reads the rotation
+        let prism = crate::hadamard::PrismHadamard::from_metadata(meta)?;
         let linear = |name: &str, rows, cols| -> Result<Linear, String> {
             let mut l = Linear::load(mapping, name, rows, cols)?;
             l.replace_weights(model.adapted_projection(&format!("{name}.weight")))?;
+            if let Some(p) = &prism {
+                l.set_input_transform(p.transform(&format!("{name}.weight"), cols)?)?;
+            }
             l.enable_fast_cpu();
             Ok(l)
         };
         let part = |name: &str, bias: &str, first, rows, cols| -> Result<Linear, String> {
             let mut l = Linear::load_rows(mapping, name, Some(bias), first, rows, cols)?;
+            if let Some(p) = &prism {
+                l.set_input_transform(p.transform(name, cols)?)?;
+            }
             l.enable_fast_cpu();
             Ok(l)
         };
@@ -3056,6 +3070,9 @@ impl RustDecoder {
             .filter(|p| has_tensor(mapping, p))
             .unwrap_or_else(|| "token_embd.weight".into());
         let mut embedding = Embedding::load_named(model, &embedding_name)?;
+        if let Some(p) = &prism {
+            embedding.inverse = p.inverse(&embedding_name, hidden)?;
+        }
         if let Some(ctx) = &par {
             par_shard::shard_embedding(ctx, &mut embedding)?;
         }
@@ -3549,6 +3566,10 @@ impl RustDecoder {
 
     /// Create the backend `selected_backend` (number `selected_dev_id` within that backend) and move the model onto it.
     fn attach_accelerator(&mut self, selected_backend: &str, selected_dev_id: usize) -> Result<(), String> {
+        if self.head.input_transform().is_some() || self.embedding.inverse.is_some() {
+            // the rotations of Prism files (`prism.hadamard`) are applied by the host projections only
+            return Err(format!("Prism Hadamard-rotated weights cannot run on the {selected_backend} device yet"));
+        }
         crate::placement::begin_load(&Self::device_name(selected_backend, selected_dev_id), selected_backend);
         let (backend, kind_label) = open_accelerator_backend(selected_backend, selected_dev_id)?;
         let is_cuda_native = kind_label == "cuda";

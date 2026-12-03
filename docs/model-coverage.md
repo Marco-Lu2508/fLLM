@@ -118,7 +118,7 @@ sentence-transformers). Encoders run on the CPU; the GPU is used only through th
 | Format | Read natively | Notes / verified |
 | --- | --- | --- |
 | GGUF F32/F16/BF16, Q4_0/Q4_1/Q5_0/Q5_1/Q8_0 | yes, native kernels | the writer is byte-identical to `llama-quantize` for the classic types |
-| GGUF Q2_K..Q6_K (K-quants), IQ1..IQ4 (I-quants), TQ1_0/TQ2_0, MXFP4, NVFP4, Q1_0/Q2_0 | yes (35 types, `fllm-rs formats`) | native kernels for Q4_0..Q8_0 and Q4_K/Q5_K/Q6_K; the other types are decoded (expanded to F16/F32 at upload on GPUs) |
+| GGUF Q2_K..Q6_K (K-quants), IQ1..IQ4 (I-quants), TQ1_0/TQ2_0, MXFP4, NVFP4, Q1_0/Q2_0, Prism PQ2_0/PTQ1_0/PQ1_0 | yes (38 types, `fllm-rs formats`) | native kernels for Q4_0..Q8_0 and Q4_K/Q5_K/Q6_K; the other types are decoded (expanded to F16/F32 at upload on GPUs) |
 | safetensors F32/F16/BF16, sharded; PyTorch `.bin`/`.pt` | yes | direct loading without writing a GGUF file |
 | GPTQ 2/3/4/8-bit, `gptq_v2`, `g_idx`, sym/asym | yes | checked against gptqmodel fixtures |
 | AWQ 4-bit GEMM, asymmetric and symmetric (`zero_point: false`) | yes | symmetric added 2026-10-30; the layout of a real AutoRound-AWQ repository was checked from its tensor headers (qzeros all 8) |

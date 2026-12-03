@@ -265,6 +265,9 @@ pub fn dequantize(bytes: &[u8], kind: u32, count: usize) -> Result<Vec<f32>, Str
     if matches!(kind, 9..=11 | 15 | 24..=28 | 34 | 35 | 39..=42) {
         return crate::quant_extra::dequantize_extra(bytes, kind, count);
     }
+    if crate::quant_prism::handles(kind) {
+        return crate::quant_prism::dequantize(bytes, kind, count);
+    }
     let (block, width) = match kind {
         0 => (1, 4),
         1 | 30 => (1, 2),
@@ -355,8 +358,17 @@ pub struct Linear {
     /// Static activation scale of an NVFP4 weight (ModelOpt `input_scale`, the F32 tensor `x.input_scale` of the GGUF); 0 = the checkpoint has none.
     pub input_scale: f32,
     fast_cpu: bool,
+    /// Rotation of the input rows before the product (Prism `prism.hadamard` files): the weights were stored rotated.
+    input_transform: Option<std::sync::Arc<crate::hadamard::InputTransform>>,
     #[cfg(feature = "rust-gpu")]
     gpu: Option<Vec<crate::gpu::GpuLinear>>,
+}
+
+/// What the members of a projection group read: their plain input, one shared rotation of it, or different inputs.
+enum SharedTransform<'a> {
+    None,
+    One(&'a crate::hadamard::InputTransform),
+    Mixed,
 }
 
 /// Retained scratch for sibling Q8 projections within one decoder invocation.
@@ -485,6 +497,7 @@ impl Linear {
             scale,
             input_scale,
             fast_cpu: false,
+            input_transform: None,
             #[cfg(feature = "rust-gpu")]
             gpu: None,
         })
@@ -512,6 +525,7 @@ impl Linear {
             scale: 1.0,
             input_scale: 0.0,
             fast_cpu: false,
+            input_transform: None,
             #[cfg(feature = "rust-gpu")]
             gpu: None,
         })
@@ -594,6 +608,7 @@ impl Linear {
             },
             packed,
             fast_cpu: false,
+            input_transform: None,
             #[cfg(feature = "rust-gpu")]
             gpu: None,
         })
@@ -659,6 +674,7 @@ impl Linear {
                 scale: 1.0,
                 input_scale: 0.0,
                 fast_cpu: false,
+                input_transform: None,
                 #[cfg(feature = "rust-gpu")]
                 gpu: None,
             });
@@ -720,6 +736,7 @@ impl Linear {
                 },
                 input_scale: if info.type_id == 40 { nvfp4_input_scale(model, name, first, total_rows) } else { 0.0 },
                 fast_cpu: false,
+                input_transform: None,
                 #[cfg(feature = "rust-gpu")]
                 gpu: None,
             })
@@ -777,13 +794,65 @@ impl Linear {
         input: &[f32],
         workspace: &'a mut ProjectionGroupWorkspace,
     ) -> Result<&'a mut [Vec<f32>], String> {
+        match Self::shared_transform(projections) {
+            SharedTransform::None => Self::forward_group_with_workspace_untransformed(projections, input, workspace),
+            SharedTransform::One(t) => {
+                let rotated = t.apply(input, t.width())?;
+                Self::forward_group_with_workspace_untransformed(projections, &rotated, workspace)
+            }
+            SharedTransform::Mixed => {
+                workspace.q8_output = projections.iter().map(|p| p.forward(input)).collect::<Result<_, _>>()?;
+                Ok(&mut workspace.q8_output)
+            }
+        }
+    }
+
+    /// Attach the input rotation of a Prism file to this projection (`None` removes it).
+    pub fn set_input_transform(&mut self, transform: Option<std::sync::Arc<crate::hadamard::InputTransform>>) -> Result<(), String> {
+        if let Some(t) = &transform {
+            if t.width() != self.cols {
+                return Err(format!("Hadamard rotation of width {} for a projection of {} inputs", t.width(), self.cols));
+            }
+        }
+        self.input_transform = transform;
+        Ok(())
+    }
+
+    pub fn input_transform(&self) -> Option<&crate::hadamard::InputTransform> {
+        self.input_transform.as_deref()
+    }
+
+    /// Whether a group of projections reads one rotated input, none, or different ones.
+    fn shared_transform<'p>(projections: &[&'p Self]) -> SharedTransform<'p> {
+        let mut first: Option<&'p crate::hadamard::InputTransform> = None;
+        let mut plain = false;
+        for p in projections {
+            match (p.input_transform.as_deref(), first) {
+                (None, _) => plain = true,
+                (Some(t), None) => first = Some(t),
+                (Some(t), Some(f)) if t.same(f) => {}
+                (Some(_), Some(_)) => return SharedTransform::Mixed,
+            }
+        }
+        match (first, plain) {
+            (None, _) => SharedTransform::None,
+            (Some(_), true) => SharedTransform::Mixed,
+            (Some(t), false) => SharedTransform::One(t),
+        }
+    }
+
+    fn forward_group_with_workspace_untransformed<'a>(
+        projections: &[&Self],
+        input: &[f32],
+        workspace: &'a mut ProjectionGroupWorkspace,
+    ) -> Result<&'a mut [Vec<f32>], String> {
         let Some(first) = projections.first() else {
             workspace.q8_output.clear();
             return Ok(&mut workspace.q8_output);
         };
         #[cfg(feature = "npu-openvino")]
         if first.npu_host_wants(input) {
-            workspace.q8_output = projections.iter().map(|p| p.forward(input)).collect::<Result<_, _>>()?;
+            workspace.q8_output = projections.iter().map(|p| p.forward_untransformed(input)).collect::<Result<_, _>>()?;
             return Ok(&mut workspace.q8_output);
         }
         let cols = first.cols;
@@ -820,7 +889,7 @@ impl Linear {
             )
             .ok_or_else(|| "shared Q8 projection unavailable".to_owned())?;
         } else {
-            workspace.q8_output = Self::forward_group(projections, input)?;
+            workspace.q8_output = Self::forward_group_untransformed(projections, input)?;
         }
         Ok(&mut workspace.q8_output)
     }
@@ -832,7 +901,7 @@ impl Linear {
         if self.gpu.is_some() {
             return None;
         }
-        if !self.fast_cpu || self.scale != 1.0 || !crate::cpu_kernels::packed_simd() {
+        if !self.fast_cpu || self.scale != 1.0 || !crate::cpu_kernels::packed_simd() || self.input_transform.is_some() {
             return None;
         }
         let (kind, weights) = self.packed.as_ref()?;
@@ -943,12 +1012,20 @@ impl Linear {
     }
 
     pub fn forward_group(projections: &[&Self], input: &[f32]) -> Result<Vec<Vec<f32>>, String> {
+        match Self::shared_transform(projections) {
+            SharedTransform::None => Self::forward_group_untransformed(projections, input),
+            SharedTransform::One(t) => Self::forward_group_untransformed(projections, &t.apply(input, t.width())?),
+            SharedTransform::Mixed => projections.iter().map(|p| p.forward(input)).collect(),
+        }
+    }
+
+    fn forward_group_untransformed(projections: &[&Self], input: &[f32]) -> Result<Vec<Vec<f32>>, String> {
         let Some(first) = projections.first() else {
             return Ok(Vec::new());
         };
         #[cfg(feature = "npu-openvino")]
         if first.npu_host_wants(input) {
-            return projections.iter().map(|p| p.forward(input)).collect();
+            return projections.iter().map(|p| p.forward_untransformed(input)).collect();
         }
         let cols = first.cols;
         let reusable = crate::cpu_kernels::packed_simd()
@@ -1069,10 +1146,17 @@ impl Linear {
                     }
                 }
             }
-            projections.iter().map(|p| p.forward(input)).collect()
+            projections.iter().map(|p| p.forward_untransformed(input)).collect()
         }
     }
     pub fn forward(&self, input: &[f32]) -> Result<Vec<f32>, String> {
+        match &self.input_transform {
+            Some(t) => self.forward_untransformed(&t.apply(input, self.cols)?),
+            None => self.forward_untransformed(input),
+        }
+    }
+
+    fn forward_untransformed(&self, input: &[f32]) -> Result<Vec<f32>, String> {
         #[cfg(feature = "rust-gpu")]
         if let Some(gpu) = &self.gpu {
             let batch = input.len() / self.cols;
@@ -1118,7 +1202,7 @@ impl Linear {
                 }
             }
             // the rows the NPU did not take (fewer than a full block) run on the CPU kernels
-            out.extend(self.forward(&input[done * self.cols..])?);
+            out.extend(self.forward_untransformed(&input[done * self.cols..])?);
             return Ok(out);
         }
         if let Some((kind, packed)) = &self.packed {

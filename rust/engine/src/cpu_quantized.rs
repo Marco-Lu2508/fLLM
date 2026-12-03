@@ -45,7 +45,7 @@ pub(crate) fn prepare_into(x: &[f32], cols: usize, kind: u32, packed: &mut Vec<X
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
     let fast = crate::cpu_kernels::neon();
     let pack_row = |dst: &mut [X], row: &[f32]| {
-        let k = matches!(kind, 10..=14 | 23) || crate::cpu_iqgrid::handles(kind);
+        let k = matches!(kind, 10..=14 | 23) || crate::cpu_iqgrid::handles(kind) || kind == crate::quant_prism::PQ2_0;
         let group = if k { 256 } else { 32 };
         for (chunk, out) in row.chunks_exact(group).zip(dst.chunks_mut(group / 32)) {
             #[cfg(target_arch = "x86_64")]
@@ -210,6 +210,8 @@ fn activation(kind: u32) -> Option<Activation> {
         10..=14 | 23 => Some(Activation::Q8K),
         // the grid IQ formats take the Q8_K records too
         16 | 17 | 18 | 19 | 21 | 22 | 29 | 34 | 35 => Some(Activation::Q8K),
+        // Prism PQ2_0 (`quant_prism`): 128-value blocks against the Q8_K records, like the fork's `vec_dot_pq2_0_q8_K`
+        crate::quant_prism::PQ2_0 => Some(Activation::Q8K),
         _ => None,
     }
 }
@@ -233,6 +235,7 @@ fn layout(kind: u32) -> Option<(usize, usize)> {
         // Q2_0: 64 values, an fp16 scale and 16 bytes of 2-bit codes; the activation records stay
         // 32 values wide, so one block meets two consecutive records.
         42 => (64, 18),
+        crate::quant_prism::PQ2_0 => (128, 34),
         _ => return None,
     })
 }
@@ -342,6 +345,10 @@ pub fn linear_mixed(
     if kinds.contains(&42) && !cols.is_multiple_of(64) {
         return None;
     }
+    // PQ2_0 reads Q8_K records, whose scale covers 256 values; the kernels are x86-64 only (other machines decode the rows)
+    if kinds.contains(&crate::quant_prism::PQ2_0) && (!cols.is_multiple_of(256) || cfg!(not(target_arch = "x86_64"))) {
+        return None;
+    }
     // A pass that has to equal single-token decoding (the verification pass of speculative decoding): every token goes through
     // the batch-one path. Decided here, before the architecture is chosen, so that no x86 panel, tile, VNNI or AVX-512 kernel and
     // no NEON/i8mm kernel can combine the rows of several tokens.
@@ -349,8 +356,8 @@ pub fn linear_mixed(
     // The lattice IQ formats are the exception: their panel kernel decodes a block once and then runs every token by itself with the
     // same order of sums, so a token gets its single-token bits whatever the batch (`projection_kernels_give_a_token_the_same_bits\
     // _alone_and_in_a_batch` prints no DIFF line for them with the default kernels). Splitting them only re-decodes the lattice
-    // once per token.
-    let lattice_only = kinds.iter().all(|&kind| crate::cpu_iqgrid::handles(kind));
+    // once per token. PQ2_0 (`quant_prism`) runs every token by itself in a fixed order as well.
+    let lattice_only = kinds.iter().all(|&kind| crate::cpu_iqgrid::handles(kind) || kind == crate::quant_prism::PQ2_0);
     if batch > 1 && crate::cpu_kernels::batch_invariant() && !lattice_only {
         if let Some(output) = exact_by_row_blocks(projections, kinds, x, cols, batch) {
             return Some(output);
@@ -579,6 +586,8 @@ fn linear_x86(
             } else {
                 size
             };
+        // PQ2_0 orders the activations once per panel and token: taller panels share that work over more rows
+        let size = if kinds.iter().all(|&k| k == crate::quant_prism::PQ2_0) { 32 } else { size };
         // Prompts: a worker decodes its four-row panel once and every token pair reuses it.
         // The AVX-512 tier keeps its own streaming kernels.
         let predecode = batch >= PREDECODE_MIN_BATCH
@@ -1313,6 +1322,11 @@ unsafe fn k_stream_panel(
     // IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS and IQ3_S: lattice kernels, decode and prompts alike.
     if crate::cpu_iqgrid::handles(kind) {
         crate::cpu_iqgrid::x86::panel(w, kind, first, valid, x, nb, batch, out);
+        return;
+    }
+    // Prism PQ2_0 (Bonsai 2.5): 2-bit codes against the Q8_K records, decode and prompts alike.
+    if kind == crate::quant_prism::PQ2_0 {
+        crate::quant_prism::x86::panel(w, first, valid, x, nb, batch, vnni, out);
         return;
     }
     // A Q2_0 down projection of a mixed expert FFN. Tokens run one after the other over the same few rows: the panel is a

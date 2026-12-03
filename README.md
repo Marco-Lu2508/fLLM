@@ -1,7 +1,7 @@
 # fLLM
 
 fLLM is an LLM inference engine written in Rust, with a desktop app (chat, coding agent and model manager)
-on top. It runs models **as they are published**: GGUF files (all 35 ggml storage types it registers, including the K
+on top. It runs models **as they are published**: GGUF files (all 38 ggml storage types it registers, including the K
 and IQ quants) and Hugging Face checkpoints in safetensors or PyTorch form load directly, with no conversion step and
 no GGUF file written, and quantized weights **stay quantized**: AWQ and GPTQ 4-bit (act-order included), FP8 (per-tensor
 and block-wise), NVFP4, MXFP4, bitsandbytes NF4 / FP4 / int8, MLX affine (2 to 8 bits), EXL2 and EXL3 are computed in
@@ -86,7 +86,7 @@ formats were **not** run end to end; models in the usual GGUF quantizations were
 
 | Input | How it is handled | Notes |
 | --- | --- | --- |
-| GGUF v2/v3 with F32/F16/BF16, Q4_0 ... Q8_0, Q2_K ... Q6_K, IQ1 ... IQ4, TQ, MXFP4, NVFP4; the BitNet fork's `bitnet-b1.58` with `I2_S` tensors | loaded directly (`I2_S` is kept as exact Q8_0 blocks) | `fllm-rs formats` lists the 35 registered types; registration is not a promise of a fast kernel |
+| GGUF v2/v3 with F32/F16/BF16, Q4_0 ... Q8_0, Q2_K ... Q6_K, IQ1 ... IQ4, TQ, MXFP4, NVFP4; the BitNet fork's `bitnet-b1.58` with `I2_S` tensors; the Prism ML fork's PQ2_0 / PTQ1_0 / PQ1_0 with `prism.hadamard` input rotations (Bonsai 2.5) | loaded directly (`I2_S` is kept as exact Q8_0 blocks; PQ2_0 has AVX2 / AVX-VNNI kernels, the rotations run on the CPU only) | `fllm-rs formats` lists the 38 registered types; registration is not a promise of a fast kernel |
 | safetensors (single or sharded) and PyTorch `.bin` / `.pt` / `.pth` | checkpoints of unquantized, AWQ, GPTQ, FP8, NVFP4, compressed-tensors, MXFP4, bitsandbytes, MLX, EXL2 and EXL3 weights, in safetensors or PyTorch ZIP files, are loaded directly by `run` / `serve` (no GGUF file; `--no-direct-load` converts instead; proven on tiny synthetic models and by the GPU self tests, not on large real checkpoints); `convert` writes a file you name | Hub repository, local directory or file; `config.json` and `tokenizer.json` are required. Unquantized bf16/f16/f32 stay as they are (`--outtype f16`/`f32` to change) or are re-encoded with `--quant q4_k_m`, `q8_0`, ... |
 | bitsandbytes 4-bit (NF4, FP4, double quantization) and LLM.int8() | loaded directly (or converted); the packed codes stay 4-bit / 8-bit as fLLM-specific `NF4B64/128`, `FP4B64/128` and `INT8R` tensors, nothing is expanded when the rows are a multiple of 64 values | CPU kernels (AVX2 and portable) are tested; the CUDA kernels pass the `linear` self test on an RTX 2000 Ada, an L4 and a T4; the native Vulkan shaders read them in place and pass it on a Radeon 840M and an RTX 2000 Ada (`FLLM_VULKAN_NO_EXT_FORMATS=1` expands them), ROCm/HIP on the Radeon 840M; native Metal kernels are written (NF4 / FP4 / INT8R, checked as C++ on the CPU, awaiting the Apple-silicon run; `FLLM_METAL_NO_BNB=1` switches them off); wgpu decodes them in its shaders (checked on software Vulkan and OpenGL only) ([docs/rust-formats-and-import.md](docs/rust-formats-and-import.md)) |
 | Intel AutoRound exports (`auto_round:auto_gptq`, `auto_round:auto_awq`), symmetric AWQ, Hugging Face BitNet packed ternary weights | read as GPTQ / AWQ; BitNet is expanded to F16 | the AutoRound tensor layout was checked on real repositories' headers only; BitNet packed matches transformers on a tiny checkpoint |
