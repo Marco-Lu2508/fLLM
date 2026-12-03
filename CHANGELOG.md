@@ -6,6 +6,19 @@ behaviour between versions).
 
 ## [Unreleased]
 
+### Added
+- **Bonsai 2.5 (Prism ML) files**: the GGML types PQ2_0 (142), PTQ1_0 (143) and PQ1_0 (144) of the PrismML-Eng llama.cpp fork are read (`quant_prism.rs`), PQ2_0 with AVX2 / AVX-VNNI kernels against the Q8_K records, and the `prism.hadamard` input rotations (sign vectors, blockwise Walsh-Hadamard, the regrouped DeltaNet value heads of `ssm_out`, the inverse rotation of the token embedding) are applied by the host projections (`hadamard.rs`; accelerators fall back to the CPU). Bonsai-2.5-27B-UNCENSORED PQ2_0 on an i9-13900H: 6.5 tokens/s.
+- **`--speculative mtp` for Qwen3.5 / Qwen3.5-MoE** files with a NextN block (7.2 tokens/s on the same Bonsai file, 82 % of the drafts accepted). The trunk of such a file now stops before the NextN block instead of running it as a 65th layer.
+- **Inkling 2 reasoning parser** (`inkling`, picked from the `<|content_thinking|>` marker of the chat template): the thinking part goes to `reasoning_content`, the text part to `content`; the `inkling2` pre-tokenizer is the GPT-4o split.
+- `FLLM_CPU_OPS` reports `proj` and `layers` for Inkling 2 as well.
+
+### Changed
+- **Inkling 2 on the CPU is about four times faster at decode** (Inkling-2-Mini AD-IQ3_XXS, i9-13900H: 1.9 -> 8 tokens/s with the default threads). The fused one-token expert pass now also takes IQ4_NL / MXFP4 down projections (it rejected them, and the layer fell back to one fork/join per projection of every expert); the attention projections of one input share one packing and work queue; the loop controls of a layer run in two joined passes on the decode threads; the attention heads split over the decode threads at long contexts.
+- **Speculation with host DeltaNet layers** (Qwen3.5, Qwen3-Next on the CPU) keeps a copy of the state at every possible accepted length inside the verification pass and restores the one at the accepted length, instead of copying the state before the pass and running the accepted tokens a second time.
+
+### Fixed
+- The MTP block wrote its cache one slot past the row (the slot of the next RoPE position), off the block table at a block boundary.
+
 ## [0.2.4] - 2026-11-17
 
 Fixes for the native app of 0.2.3, and the Settings pages and the Hugging Face account it lacked.
