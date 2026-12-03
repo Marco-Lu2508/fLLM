@@ -514,6 +514,7 @@ pub enum Family {
     GptOss,
     Granite,
     Hunyuan,
+    Inkling,
     None,
 }
 
@@ -539,6 +540,7 @@ const NAMES: &[(&str, Family, &[&str])] = &[
     ),
     ("granite", Family::Granite, &["granite3", "granite-3.3", "granite3.3"]),
     ("hunyuan", Family::Hunyuan, &["hunyuan_a13b", "hunyuan-a13b"]),
+    ("inkling", Family::Inkling, &["inkling2", "inkling-2"]),
     ("none", Family::None, &["off", "disabled"]),
 ];
 
@@ -583,6 +585,7 @@ impl Family {
             ("<mm:think>", Family::MiniMaxM3),
             ("[THINK]", Family::Mistral),
             ("Here is my thought process:", Family::Granite),
+            ("<|content_thinking|>", Family::Inkling),
         ];
         for (marker, family) in BY_TEMPLATE {
             if chat_template.contains(marker) {
@@ -647,6 +650,7 @@ impl Family {
                 false,
             )),
             Family::Hunyuan => Arc::new(AnswerTagged::new(tail.ends_with("<think>"))),
+            Family::Inkling => Arc::new(InklingReasoning),
             Family::Seed => tags("seed", "<seed:think>", "</seed:think>", tail),
             Family::MiniMaxM3 => tags("minimax_m3", "<mm:think>", "</mm:think>", tail),
             Family::Gemma4 => {
@@ -672,6 +676,95 @@ fn tags(id: &'static str, open: &str, close: &str, tail: &str) -> Arc<dyn Reason
         &[open, close],
         tail.ends_with(open),
     ))
+}
+
+/// Inkling 2 messages: the model answers with `<|message_model|><|content_thinking|>…<|end_message|>` (its reasoning, which
+/// it writes at every effort level) followed by `<|message_model|><|content_text|>…<|end_message|>` (the answer) and the
+/// stop token `<|content_model_end_sampling|>`. The markers are control tokens; the server keeps them while detokenizing so
+/// that the parts can be told apart, and none of them reaches the reasoning or the content. Text outside a content part
+/// (a model that skips the markers) is content.
+pub struct InklingReasoning;
+
+impl InklingReasoning {
+    const MESSAGE: &'static str = "<|message_model|>";
+    const THINKING: &'static str = "<|content_thinking|>";
+    const TEXT: &'static str = "<|content_text|>";
+    const END: &'static str = "<|end_message|>";
+    const STOP: &'static str = "<|content_model_end_sampling|>";
+    const MARKERS: [&'static str; 5] = [Self::MESSAGE, Self::THINKING, Self::TEXT, Self::END, Self::STOP];
+}
+
+impl ReasoningParser for InklingReasoning {
+    fn id(&self) -> &'static str {
+        "inkling"
+    }
+
+    fn markers(&self) -> Vec<String> {
+        Self::MARKERS.iter().map(|m| (*m).to_owned()).collect()
+    }
+
+    fn split(&self, text: &str, complete: bool) -> ReasoningParts {
+        let mut reasoning: Vec<String> = Vec::new();
+        let mut content = String::new();
+        let mut found = false;
+        let mut thinking = false;
+        let mut rest = text;
+        loop {
+            let Some((index, len)) = earliest(rest, &Self::MARKERS) else {
+                let keep = if complete { rest.len() } else { safe_prefix_end(rest, &Self::MARKERS) };
+                let piece = &rest[..keep];
+                if thinking {
+                    reasoning.last_mut().expect("a thinking part is open").push_str(piece);
+                } else {
+                    content.push_str(piece);
+                }
+                break;
+            };
+            let piece = &rest[..index];
+            if thinking {
+                reasoning.last_mut().expect("a thinking part is open").push_str(piece);
+            } else {
+                content.push_str(piece);
+            }
+            match &rest[index..index + len] {
+                Self::THINKING => {
+                    found = true;
+                    thinking = true;
+                    reasoning.push(String::new());
+                }
+                Self::TEXT | Self::END | Self::STOP => thinking = false,
+                _ => {}
+            }
+            rest = &rest[index + len..];
+        }
+        let reasoning = reasoning.iter().map(|r| r.trim()).filter(|r| !r.is_empty()).collect::<Vec<_>>().join("\n\n");
+        ReasoningParts {
+            reasoning,
+            content: if complete { content.trim().to_owned() } else { content.trim_start().to_owned() },
+            reasoning_found: found,
+        }
+    }
+
+    fn probe(&self, text: &str) -> Probe {
+        match text.rfind(Self::THINKING) {
+            None => Probe::Absent,
+            Some(at) => {
+                let rest = &text[at + Self::THINKING.len()..];
+                if earliest(rest, &[Self::END, Self::TEXT, Self::STOP]).is_some() {
+                    Probe::Closed
+                } else if safe_prefix_end(rest, &[Self::END]) < rest.len() {
+                    Probe::Closing
+                } else {
+                    Probe::Open
+                }
+            }
+        }
+    }
+
+    fn close_tag(&self, _text: &str) -> Option<String> {
+        // ending the reasoning early: close the thinking part and open the answer
+        Some(format!("{}{}{}", Self::END, Self::MESSAGE, Self::TEXT))
+    }
 }
 
 #[cfg(test)]
@@ -721,6 +814,24 @@ mod tests {
         assert_eq!((cut.reasoning.as_str(), cut.content.as_str()), ("still thi", ""));
         let selected = Family::select("... write your response after 'Here is my thought process:' ...", None).unwrap();
         assert_eq!(selected, Family::Granite);
+    }
+
+    #[test]
+    fn inkling_thinking_and_text_parts() {
+        let parser = Family::select("{{ '<|content_thinking|>' }}", None).unwrap().parser("<|message_user|><|content_text|>hi<|end_message|>");
+        assert_eq!(parser.id(), "inkling");
+        let text = "<|message_model|><|content_thinking|>The user greets. Answer briefly.<|end_message|><|message_model|><|content_text|>Hallo!<|end_message|><|content_model_end_sampling|>";
+        let parts = stream(parser.as_ref(), text);
+        assert_eq!(parts.reasoning, "The user greets. Answer briefly.");
+        assert_eq!(parts.content, "Hallo!");
+        assert!(parts.reasoning_found);
+        // no reasoning part: everything is the answer
+        let plain = stream(parser.as_ref(), "<|message_model|><|content_text|>Hallo!<|end_message|>");
+        assert_eq!((plain.reasoning.as_str(), plain.content.as_str(), plain.reasoning_found), ("", "Hallo!", false));
+        // cut off while thinking
+        let cut = parser.split("<|message_model|><|content_thinking|>still thinking", true);
+        assert_eq!((cut.reasoning.as_str(), cut.content.as_str()), ("still thinking", ""));
+        assert!(parser.markers().iter().any(|m| m == "<|content_thinking|>"));
     }
 
     #[test]

@@ -629,7 +629,7 @@ fn pre_patterns(pre_type: &str) -> Option<&'static [&'static str]> {
         "llama-bpe" | "llama3" | "dbrx" | "smaug-bpe" | "llama-v3" | "falcon3" | "falcon-h1" | "pixtral" | "midm-2.0" | "lfm2" | "jina-v5-nano" | "chatglm-bpe" | "glm4" | "glm5" => Some(&[LLAMA3]),
         "qwen2" | "qwen35" | "qwen3" | "deepseek-r1-qwen" | "kormo" | "f2llmv2" | "stablelm2" | "megrez" | "hunyuan" | "grok-2" | "solar-open" => Some(&[QWEN2]),
         "k2-horizon" | "k2_horizon" => Some(&[K2]),
-        "gpt-4o" | "llama4" | "kimi-k2" | "minimax-m2" | "kanana2" | "talkie" => Some(&[GPT4O]),
+        "gpt-4o" | "llama4" | "kimi-k2" | "minimax-m2" | "kanana2" | "talkie" | "inkling2" => Some(&[GPT4O]),
         "deepseek-v3" | "hunyuan-dense" | "hy_v4" | "joyai-llm" => Some(&DEEPSEEK3),
         "default" => Some(&DEFAULT),
         "minicpm5" => Some(&MINICPM5),
