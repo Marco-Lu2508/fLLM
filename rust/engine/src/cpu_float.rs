@@ -427,7 +427,8 @@ mod tests {
         for kind in [0u32, 1, 30] {
             // Same condition as the guard in `exact_panels`: with a 512-bit float kernel the single-token
             // call is not the four-row tile, so the panel path is off and there is nothing to compare.
-            if cfg!(feature = "avx512") && crate::cpu_avx512::float::wide(kind).is_some() {
+            #[cfg(all(target_arch = "x86_64", feature = "avx512"))]
+            if crate::cpu_avx512::float::wide(kind).is_some() {
                 println!("kind {kind}: the 512-bit float kernel is the single-token path here, no four-row panel");
                 continue;
             }

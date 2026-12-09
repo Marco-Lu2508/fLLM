@@ -469,3 +469,64 @@ default = "Q4_K_M"
 name = "nemotron-mini:4b"
 repo = "bartowski/Nemotron-Mini-4B-Instruct-GGUF"
 default = "Q4_K_M"
+
+[[models]]
+name = "qwen4:35b-a3b"
+repo = "unsloth/Qwen4-35B-A3B-GGUF"
+default = "Q4_K_M"
+
+[[models]]
+name = "qwen4:27b"
+repo = "unsloth/Qwen4-27B-GGUF"
+default = "Q4_K_M"
+
+[[models]]
+name = "lfm3:1.7b"
+repo = "LiquidAI/LFM3-1.7B-GGUF"
+default = "Q4_K_M"
+
+[[models]]
+name = "lfm3:2b-vl"
+repo = "LiquidAI/LFM3-VL-2B-GGUF"
+default = "Q4_K_M"
+
+[[models]]
+name = "minicpm5:15b-a2.5b"
+repo = "openbmb/MiniCPM5-15B-A2.5B"
+default = "Q4_K_M"
+
+[[models]]
+name = "nanbeige4.3:33b"
+repo = "Nanbeige/Nanbeige4.3-33B"
+default = "Q4_K_M"
+
+[[models]]
+name = "ling3.2:air"
+repo = "inclusionAI/Ling-3.2-air"
+default = "Q4_K_M"
+
+[[models]]
+name = "ling3.2:flash"
+repo = "inclusionAI/Ling-3.2-flash"
+default = "Q4_K_M"
+
+[[models]]
+name = "nemotron3-nano:4b"
+repo = "unsloth/NVIDIA-Nemotron-3-Nano-4B-GGUF"
+default = "Q4_K_M"
+
+[[models]]
+name = "nemotron3.5:30b-a3b"
+repo = "unsloth/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-GGUF"
+default = "Q4_K_M"
+
+[[models]]
+name = "nemotron3.5:74b-a9b"
+repo = "nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB"
+default = "Q4_K_M"
+
+[[models]]
+name = "inkling2:mini"
+repo = "thinkingmachines/Inkling-2-Mini"
+default = "Q4_K_M"
+

@@ -515,7 +515,7 @@ pub(in crate::server) async fn models_hub_with(loaded: Value) -> Response {
 
 /// General-purpose chat models that are known to run well, best first: what the Studio suggests when they fit into the memory.
 const STARTER_MODELS: &[&str] = &[
-    "qwen3.5:9b", "qwen3:14b", "gpt-oss:20b", "gemma3:12b", "qwen3:8b", "llama3.1:8b", "qwen3.5:4b", "gemma3:4b", "phi4-mini:3.8b", "llama3.2:3b", "qwen3.5:0.8b",
+    "qwen4:35b-a3b", "minicpm5:15b-a2.5b", "qwen3.5:9b", "qwen3:14b", "gpt-oss:20b", "nemotron3-nano:4b", "lfm3:1.7b", "gemma3:12b", "qwen3:8b", "llama3.1:8b", "qwen3.5:4b", "gemma3:4b", "phi4-mini:3.8b", "llama3.2:3b", "qwen3.5:0.8b",
 ];
 
 /// The model page data: the loaded model (`Null` when the server runs without one), downloads and suggestions.

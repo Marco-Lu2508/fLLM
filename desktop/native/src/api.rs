@@ -44,7 +44,7 @@ pub struct Thinking {
     pub default: String,
 }
 
-pub const THINKING_LEVELS: [&str; 4] = ["off", "low", "medium", "high"];
+pub const THINKING_LEVELS: [&str; 5] = ["off", "low", "medium", "high", "xhigh"];
 
 impl Thinking {
     pub fn from_caps(raw: Option<&serde_json::Value>) -> Thinking {
@@ -126,6 +126,7 @@ impl Thinking {
             "low" => "Low",
             "medium" => "Medium",
             "high" => "High",
+            "xhigh" => "Extra High",
             _ => "",
         };
         let label = if level == "off" || name.is_empty() { "Thinking".to_string() } else { format!("Thinking: {name}") };

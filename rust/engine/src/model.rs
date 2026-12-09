@@ -160,6 +160,9 @@ const ARCHITECTURE_ALIASES: &[(&str, &str)] = &[
     ("glm-dsa", "deepseek2"),
     // the BitNet fork of llama.cpp (Microsoft): the tensors and metadata of `bitnet`, weights in the I2_S type
     ("bitnet-b1.58", "bitnet"),
+    // LFM3 uses the LFM2 ShortConv + Attention architecture (plus sandwich norm, SWA and per-head gate)
+    ("lfm3", "lfm2"),
+    ("minicpm5_moe", "glm4moe"),
     // MiMo-V2-Flash: the metadata keys and tensor names of the converter's `mimo_v2` (per-layer KV heads, sinks, value scale)
     ("mimo2", "mimo_v2"),
 ];
@@ -169,8 +172,8 @@ const UNSUPPORTED_ARCHITECTURES: &[(&str, &str)] = &[];
 
 fn canonical_architecture(mapping: MappedGguf) -> Result<MappedGguf, String> {
     let arch = mapping.index().metadata.get("general.architecture").and_then(Value::as_str).unwrap_or_default();
-    if arch == "qwen4exp" {
-        // Qwen3.8-Flash-Next as llama.cpp writes it: other metadata keys and tensor names than fLLM's own files
+    if matches!(arch, "qwen4exp" | "qwen4moe" | "qwen4") {
+        // Qwen4 / Qwen3.8-Flash-Next as llama.cpp writes it: other metadata keys and tensor names than fLLM's own files
         return crate::qwen4_gguf::view(mapping);
     }
     if arch == "glm5-next" {

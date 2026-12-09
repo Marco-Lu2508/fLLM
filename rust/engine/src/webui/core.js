@@ -159,14 +159,15 @@
       `).join('');
     }
 
-    // --- Surface Navigation (Chat / Hub / Settings) ---
+    // --- Surface Navigation (Chat / Create / Hub / Settings) ---
     function switchSurface(surfaceName, settingsPane) {
       state.surface = surfaceName;
       if (surfaceName === 'chat' || surfaceName === 'code') state.tab = surfaceName;
-      ['chat', 'code', 'hub', 'settings'].forEach((s) => {
+      ['chat', 'code', 'create', 'hub', 'settings'].forEach((s) => {
         $(`surface-${s}`).classList.toggle('active', s === surfaceName);
       });
       document.querySelectorAll('#sidebarModeTabs .nav-tab').forEach((b) => b.classList.toggle('active', b.dataset.tab === state.tab));
+      $('navCreate').classList.toggle('active', surfaceName === 'create');
       $('navHub').classList.toggle('active', surfaceName === 'hub');
       $('navSettings').classList.toggle('active', surfaceName === 'settings');
       $('appShell').classList.toggle('tab-code', state.tab === 'code');
@@ -175,6 +176,7 @@
 
       if (surfaceName === 'code') { loadWorkspace(); setTimeout(() => $('codeTextarea').focus(), 30); }
       if (surfaceName === 'chat') setTimeout(() => $('chatTextarea').focus(), 30);
+      if (surfaceName === 'create' && typeof refreshCreateGallery === 'function') refreshCreateGallery();
       if (surfaceName === 'hub') refreshHub();
       if (surfaceName === 'settings') {
         if (settingsPane) switchSettingsPane(settingsPane);

@@ -31,103 +31,107 @@
 use fllm_gguf_probe::MappedGguf;
 use serde_json::{Map, Value};
 
-const FROM: &str = "qwen4exp";
-const TO: &str = "qwen35moe";
-
-fn uint(meta: &Map<String, Value>, name: &str) -> Option<u64> {
-    meta.get(&format!("{FROM}.{name}")).and_then(Value::as_u64)
+fn uint(meta: &Map<String, Value>, from: &str, name: &str) -> Option<u64> {
+    meta.get(&format!("{from}.{name}")).and_then(Value::as_u64)
 }
 
-fn list<'a>(meta: &'a Map<String, Value>, name: &str) -> Option<&'a Vec<Value>> {
-    meta.get(&format!("{FROM}.{name}")).and_then(Value::as_array)
+fn list<'a>(meta: &'a Map<String, Value>, from: &str, name: &str) -> Option<&'a Vec<Value>> {
+    meta.get(&format!("{from}.{name}")).and_then(Value::as_array)
 }
 
-fn need(meta: &Map<String, Value>, name: &str) -> Result<u64, String> {
-    uint(meta, name).filter(|&v| v > 0).ok_or_else(|| format!("qwen4exp GGUF needs {FROM}.{name}"))
+fn need(meta: &Map<String, Value>, from: &str, name: &str) -> Result<u64, String> {
+    uint(meta, from, name).filter(|&v| v > 0).ok_or_else(|| format!("{from} GGUF needs {from}.{name}"))
 }
 
 /// The translated keys, the layers with an n-gram embedding and the number of trunk layers.
 type Translated = (Vec<(String, Value)>, Vec<usize>, usize);
 
-/// Metadata of the engine view: the translated keys of the table above (under the `qwen35moe.` prefix).
-fn translated(meta: &Map<String, Value>) -> Result<Translated, String> {
-    let all_layers = need(meta, "block_count")? as usize;
+/// Metadata of the engine view: the translated keys of the table above (under the `qwen35moe.` or `qwen35.` prefix).
+fn translated(meta: &Map<String, Value>, from: &str, to: &str) -> Result<Translated, String> {
+    let all_layers = need(meta, from, "block_count")? as usize;
     // the draft block of a file with a multi-token-prediction head is not part of the trunk
-    let layers = all_layers.saturating_sub(uint(meta, "nextn_predict_layers").unwrap_or(0) as usize);
+    let layers = all_layers.saturating_sub(uint(meta, from, "nextn_predict_layers").unwrap_or(0) as usize);
     if layers == 0 {
-        return Err("qwen4exp GGUF without layers".into());
+        return Err(format!("{from} GGUF without layers"));
     }
     let mut out: Vec<(String, Value)> = Vec::new();
-    let mut put = |key: &str, value: Value| out.push((format!("{TO}.{key}"), value));
+    let mut put = |key: &str, value: Value| out.push((format!("{to}.{key}"), value));
     put("block_count", Value::from(layers as u64));
-    put("hc.count", Value::from(need(meta, "hyper_connection.count")?));
-    put("hc.lowrank", Value::from(need(meta, "hyper_connection.low_rank")?));
-    let budget = need(meta, "attention.indexer.top_k")?;
-    let ratios: Vec<u64> = list(meta, "attention.compress_ratios").map(|a| a.iter().take(layers).map(|v| v.as_u64().unwrap_or(0)).collect()).unwrap_or_default();
-    // no layer with a block size: the trunk has no attention layer that selects blocks (a slice of the first layers of a model)
-    if let Some(ratio) = ratios.iter().copied().find(|&r| r > 0) {
-        if ratios.iter().any(|&r| r > 0 && r != ratio) {
-            return Err("the attention layers of a qwen4exp GGUF must share one compress ratio".into());
+    put("hc.count", Value::from(need(meta, from, "hyper_connection.count")?));
+    put("hc.lowrank", Value::from(need(meta, from, "hyper_connection.low_rank")?));
+    if let Some(budget) = uint(meta, from, "attention.indexer.top_k").filter(|&v| v > 0) {
+        let ratios: Vec<u64> = list(meta, from, "attention.compress_ratios").map(|a| a.iter().take(layers).map(|v| v.as_u64().unwrap_or(0)).collect()).unwrap_or_default();
+        // no layer with a block size: the trunk has no attention layer that selects blocks (a slice of the first layers of a model)
+        if let Some(ratio) = ratios.iter().copied().find(|&r| r > 0) {
+            if ratios.iter().any(|&r| r > 0 && r != ratio) {
+                return Err(format!("the attention layers of a {from} GGUF must share one compress ratio"));
+            }
+            if ratio < 2 || !budget.is_multiple_of(ratio) {
+                return Err(format!("{from} indexer budget {budget} must be a multiple of the compress ratio {ratio} (above 1)"));
+            }
+            put("indexer.heads", Value::from(need(meta, from, "attention.indexer.head_count")?));
+            put("indexer.head_dim", Value::from(need(meta, from, "attention.indexer.key_length")?));
+            put("indexer.budget", Value::from(budget));
+            put("indexer.compress_ratio", Value::from(ratio));
         }
-        if ratio < 2 || !budget.is_multiple_of(ratio) {
-            return Err(format!("qwen4exp indexer budget {budget} must be a multiple of the compress ratio {ratio} (above 1)"));
-        }
-        put("indexer.heads", Value::from(need(meta, "attention.indexer.head_count")?));
-        put("indexer.head_dim", Value::from(need(meta, "attention.indexer.key_length")?));
-        put("indexer.budget", Value::from(budget));
-        put("indexer.compress_ratio", Value::from(ratio));
     }
-    let ple_layers: Vec<usize> = list(meta, "ple.layers").map(|a| a.iter().filter_map(Value::as_u64).map(|v| v as usize).collect()).unwrap_or_default();
+    let ple_layers: Vec<usize> = list(meta, from, "ple.layers").map(|a| a.iter().filter_map(Value::as_u64).map(|v| v as usize).collect()).unwrap_or_default();
     if let Some(bad) = ple_layers.iter().find(|&&l| l >= layers) {
-        return Err(format!("qwen4exp ple.layers holds {bad}, outside 0..{layers}"));
+        return Err(format!("{from} ple.layers holds {bad}, outside 0..{layers}"));
     }
     if ple_layers.len() > 1 {
-        return Err("a qwen4exp GGUF carries the n-gram hash constants of one layer; several n-gram layers are not supported".into());
+        return Err(format!("a {from} GGUF carries the n-gram hash constants of one layer; several n-gram layers are not supported"));
     }
     if !ple_layers.is_empty() {
-        let (ngram, per_ngram, row) = (need(meta, "ple.ngram_size")?, need(meta, "ple.heads_per_ngram")?, need(meta, "embedding_length_per_layer_input")?);
+        let (ngram, per_ngram, row) = (need(meta, from, "ple.ngram_size")?, need(meta, from, "ple.heads_per_ngram")?, need(meta, from, "embedding_length_per_layer_input")?);
         if ngram < 2 {
-            return Err("qwen4exp ple.ngram_size must be at least 2".into());
+            return Err(format!("{from} ple.ngram_size must be at least 2"));
         }
         let heads = ((ngram - 1) * per_ngram) as usize;
         let table = |name: &str, min: usize| -> Result<Value, String> {
-            let values = list(meta, name).ok_or_else(|| format!("qwen4exp GGUF needs {FROM}.{name}"))?;
+            let values = list(meta, from, name).ok_or_else(|| format!("{from} GGUF needs {from}.{name}"))?;
             if values.len() < min || values.iter().any(|v| v.as_u64().is_none() && v.as_i64().is_none()) {
-                return Err(format!("{FROM}.{name} needs {min} integers"));
+                return Err(format!("{from}.{name} needs {min} integers"));
             }
             Ok(Value::Array(values.clone()))
         };
         put("ple.layer_flags", Value::Array((0..layers).map(|l| Value::Bool(ple_layers.contains(&l))).collect()));
         put("ple.ngram_size", Value::from(ngram));
         put("ple.heads_per_ngram", Value::from(per_ngram));
-        put("ple.conv_kernel", Value::from(need(meta, "ple.conv_kernel")?));
-        put("ple.eos", Value::from(uint(meta, "ple.eos_token_id").ok_or("qwen4exp GGUF needs ple.eos_token_id")?));
+        put("ple.conv_kernel", Value::from(need(meta, from, "ple.conv_kernel")?));
+        put("ple.eos", Value::from(uint(meta, from, "ple.eos_token_id").ok_or_else(|| format!("{from} GGUF needs ple.eos_token_id"))?));
         put("ple.embed_dim", Value::from(row * heads as u64));
         put("ple.multipliers", table("ple.layer_multipliers", ngram as usize)?);
         put("ple.head_offsets", table("ple.head_offsets", heads)?);
         put("ple.head_sizes", table("ple.head_vocab_sizes", heads)?);
     }
-    // the gate of the delta output norm
-    put("delta.gate_sigmoid", Value::Bool(true));
+    // the gate of the delta output norm: sigmoid by default for qwen4exp/qwen4 unless explicitly marked silu
+    let gate_sigmoid = meta.get(&format!("{from}.ssm.output_gate")).and_then(Value::as_str) != Some("silu");
+    put("delta.gate_sigmoid", Value::Bool(gate_sigmoid));
     Ok((out, ple_layers, layers))
 }
 
-/// The engine view of a llama.cpp `qwen4exp` file.
+/// The engine view of a llama.cpp `qwen4exp` / `qwen4moe` / `qwen4` file.
 pub(crate) fn view(mapping: MappedGguf) -> Result<MappedGguf, String> {
     let meta = mapping.index().metadata.clone();
-    let (keys, ple_layers, layers) = translated(&meta)?;
-    let mut view = mapping.with_architecture_alias(FROM, TO);
+    let from = meta.get("general.architecture").and_then(Value::as_str).unwrap_or("qwen4exp").to_owned();
+    let is_moe = uint(&meta, &from, "expert_count").unwrap_or(0) > 0;
+    let to = if is_moe { "qwen35moe" } else { "qwen35" };
+    let (keys, ple_layers, layers) = translated(&meta, &from, to)?;
+    let mut view = mapping.with_architecture_alias(&from, to);
     for (key, value) in keys {
         view = view.with_metadata(&key, value);
     }
-    // llama.cpp normalises the weights of the routed experts for this architecture without storing the flag
-    view = view.with_metadata_default(&format!("{TO}.expert_weights_norm"), Value::Bool(true));
+    if is_moe {
+        // llama.cpp normalises the weights of the routed experts for this architecture without storing the flag
+        view = view.with_metadata_default(&format!("{to}.expert_weights_norm"), Value::Bool(true));
+    }
     let has = |view: &MappedGguf, name: &str| view.index().tensors.iter().any(|t| t.name == name);
     let dims = |view: &MappedGguf, name: &str| view.index().tensors.iter().find(|t| t.name == name).map(|t| t.dimensions.clone());
-    let lowrank = need(&meta, "hyper_connection.low_rank")? as usize;
-    let hc = need(&meta, "hyper_connection.count")? as usize;
-    let inner = need(&meta, "ssm.inner_size")? as usize;
-    let v_heads = need(&meta, "ssm.time_step_rank")? as usize;
+    let lowrank = need(&meta, &from, "hyper_connection.low_rank")? as usize;
+    let hc = need(&meta, &from, "hyper_connection.count")? as usize;
+    let inner = need(&meta, &from, "ssm.inner_size")? as usize;
+    let v_heads = need(&meta, &from, "ssm.time_step_rank")? as usize;
     let mut aliases: Vec<(String, String)> = Vec::new();
     let mut slices: Vec<(String, String, usize, usize)> = Vec::new();
     for l in 0..layers {
@@ -183,7 +187,7 @@ mod tests {
 
     #[test]
     fn metadata_is_translated() {
-        let (keys, ple, layers) = translated(&meta()).unwrap();
+        let (keys, ple, layers) = translated(&meta(), "qwen4exp", "qwen35moe").unwrap();
         assert_eq!((ple, layers), (vec![1], 8));
         let get = |k: &str| keys.iter().find(|(n, _)| n == &format!("qwen35moe.{k}")).map(|(_, v)| v.clone());
         assert_eq!(get("hc.count"), Some(json!(4)));
@@ -196,23 +200,49 @@ mod tests {
     }
 
     #[test]
+    fn dense_qwen4_metadata_is_translated() {
+        let Value::Object(m) = json!({
+            "qwen4.block_count": 4,
+            "qwen4.hyper_connection.count": 4,
+            "qwen4.hyper_connection.low_rank": 16,
+            "qwen4.ssm.inner_size": 64,
+            "qwen4.ssm.time_step_rank": 4,
+            "qwen4.ssm.output_gate": "silu",
+        }) else { unreachable!() };
+        let (keys, ple, layers) = translated(&m, "qwen4", "qwen35").unwrap();
+        assert_eq!((ple, layers), (Vec::<usize>::new(), 4));
+        let get = |k: &str| keys.iter().find(|(n, _)| n == &format!("qwen35.{k}")).map(|(_, v)| v.clone());
+        assert_eq!(get("hc.count"), Some(json!(4)));
+        assert_eq!(get("hc.lowrank"), Some(json!(16)));
+        assert_eq!(get("delta.gate_sigmoid"), Some(json!(false)));
+
+        let mut default_gate = m;
+        default_gate.remove("qwen4.ssm.output_gate");
+        let (keys_default, _, _) = translated(&default_gate, "qwen4", "qwen35").unwrap();
+        assert_eq!(
+            keys_default.iter().find(|(n, _)| n == "qwen35.delta.gate_sigmoid").map(|(_, v)| v.clone()),
+            Some(json!(true))
+        );
+    }
+
+    #[test]
     fn a_draft_block_is_not_a_trunk_layer() {
         let mut m = meta();
         m.insert("qwen4exp.block_count".into(), json!(9));
         m.insert("qwen4exp.nextn_predict_layers".into(), json!(1));
-        assert_eq!(translated(&m).unwrap().2, 8);
+        assert_eq!(translated(&m, "qwen4exp", "qwen35moe").unwrap().2, 8);
     }
 
     #[test]
     fn inconsistent_files_are_refused() {
         let mut m = meta();
         m.insert("qwen4exp.attention.indexer.top_k".into(), json!(63));
-        assert!(translated(&m).is_err());
+        assert!(translated(&m, "qwen4exp", "qwen35moe").is_err());
         let mut m = meta();
         m.insert("qwen4exp.ple.layers".into(), json!([1, 2]));
-        assert!(translated(&m).is_err());
+        assert!(translated(&m, "qwen4exp", "qwen35moe").is_err());
         let mut m = meta();
         m.insert("qwen4exp.attention.compress_ratios".into(), json!([0, 0, 0, 4, 0, 0, 0, 8]));
-        assert!(translated(&m).is_err());
+        assert!(translated(&m, "qwen4exp", "qwen35moe").is_err());
     }
 }

@@ -1049,6 +1049,68 @@ pub fn gpu_capabilities() -> String {
     }
 }
 
+/// Instantiates a backend for an explicit device specification (`cuda:0`, `vulkan:0`, `hip:0`, `metal:0`, `wgpu-vulkan:0`, `cpu`).
+pub fn create_backend(spec: &str) -> Result<std::sync::Arc<dyn crate::backend::Backend>, String> {
+    let parsed = parse_spec(spec)?;
+    let index = parsed.index.unwrap_or(0);
+    let kind = parsed.kind.as_str();
+    if kind == "cpu" {
+        return Ok(std::sync::Arc::new(crate::backend::cpu::CpuBackend::new()));
+    }
+    let wgpu_only = kind.strip_prefix("wgpu-");
+    if wgpu_only.is_none() {
+        if let Some(backend) = crate::backend::create_native_backend(kind, index)? {
+            return Ok(backend);
+        }
+    }
+    #[cfg(feature = "cuda")]
+    if kind == "cuda" {
+        return crate::backend::cuda::CudaBackend::new(index)
+            .map(|b| std::sync::Arc::new(b) as std::sync::Arc<dyn crate::backend::Backend>)
+            .map_err(|e| e.to_string());
+    }
+    let api = wgpu_only.unwrap_or(kind);
+    #[cfg(feature = "rust-gpu")]
+    if matches!(api, "vulkan" | "metal" | "dx12" | "opengl" | "gl" | "gpu" | "wgpu") {
+        return crate::backend::wgpu_backend::WgpuBackend::new(api, index)
+            .map(|b| std::sync::Arc::new(b) as std::sync::Arc<dyn crate::backend::Backend>)
+            .map_err(|e| e.to_string());
+    }
+    let _ = api;
+    Err(format!(
+        "the {kind} backend is not compiled into this binary (compiled: {})",
+        compiled_backends().join(", ")
+    ))
+}
+
+/// Labelled accelerator handle returned by [`create_accelerator`].
+pub type AcceleratorBackend = (String, std::sync::Arc<dyn crate::backend::Backend>);
+
+/// Resolves `--device` (`auto`, `cuda`, `vulkan`, `hip`, `metal`, `cpu`, ...) and returns the first working
+/// non-CPU accelerator `(spec, Backend)` if present, or `Ok(None)` when running on the host CPU.
+pub fn create_accelerator(spec: &str) -> Result<Option<AcceleratorBackend>, String> {
+    let automatic = is_auto(spec);
+    let mut last_err = None;
+    for (backend, index) in device_candidates(spec)? {
+        if backend == "cpu" {
+            return Ok(None);
+        }
+        let dev_spec = format!("{backend}:{index}");
+        match create_backend(&dev_spec) {
+            Ok(b) => return Ok(Some((dev_spec, b))),
+            Err(e) if automatic => {
+                last_err = Some(e);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    if automatic {
+        Ok(None)
+    } else {
+        Err(last_err.unwrap_or_else(|| format!("no accelerator matching '{spec}'")))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

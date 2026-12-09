@@ -62,26 +62,7 @@ impl Verdict {
 
 /// Creates the backend a `--device` value names, the way the decoder does (native first, then CUDA, then wgpu).
 fn create(spec: &str) -> Result<Arc<dyn Backend>, String> {
-    let parsed = crate::devices::parse_spec(spec)?;
-    let index = parsed.index.unwrap_or(0);
-    let kind = parsed.kind.as_str();
-    let wgpu_only = kind.strip_prefix("wgpu-");
-    if wgpu_only.is_none() {
-        if let Some(backend) = crate::backend::create_native_backend(kind, index)? {
-            return Ok(backend);
-        }
-    }
-    #[cfg(feature = "cuda")]
-    if kind == "cuda" {
-        return crate::backend::cuda::CudaBackend::new(index).map(|b| Arc::new(b) as Arc<dyn Backend>).map_err(|e| e.to_string());
-    }
-    let api = wgpu_only.unwrap_or(kind);
-    #[cfg(feature = "rust-gpu")]
-    if matches!(api, "vulkan" | "metal" | "dx12" | "opengl" | "gl" | "gpu" | "wgpu") {
-        return crate::backend::wgpu_backend::WgpuBackend::new(api, index).map(|b| Arc::new(b) as Arc<dyn Backend>).map_err(|e| e.to_string());
-    }
-    let _ = api;
-    Err(format!("the {kind} backend is not compiled into this binary (compiled: {})", crate::devices::compiled_backends().join(", ")))
+    crate::devices::create_backend(spec)
 }
 
 fn f32_bytes(values: &[f32]) -> Vec<u8> {

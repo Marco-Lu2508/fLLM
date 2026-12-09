@@ -468,6 +468,13 @@ GGUFs (Nemotron 3 Nano), and Qwen3.8 27B GGUF checks.
 | unsloth Nemotron-3-Nano-30B-A3B-Q4_0 | Loads after the `nemotron_h_moe` / per-layer-array fixes; first tokens equal llama.cpp on peaked prompts. |
 | IFM K2-Horizon-MoVA-36B-A4B-Q4_K_M | 24 greedy tokens identical to llama.cpp on three prompts (counting, chemistry facts, numpy code). Exercises MoE, value experts, softplus gate and grouped norms. |
 
+## Recent updates (2026-12)
+
+* **Qwen 4 (`qwen4`, `qwen4_moe`)**: checkpoint conversion, GGUF metadata translation (`rust/engine/src/qwen4_gguf.rs`, `rust/checkpoint/src/qwen4_exp.rs`), experimental host/device decoder (`rust/engine/src/rust_decoder/qwen4.rs`), single-layer NextN MTP support (`blk.40` / trunk field stripping in `rust/engine/src/rust_decoder.rs`), WebUI/engine `reasoning_effort` (`xhigh`) controls, and `qwen4`/`qwen4_moe` fixtures in `scripts/hf_golden.py`.
+* **Late-2026 HF & Artificial Analysis models**: `lfm3` (`LiquidAI/LFM3-1.7B`, `LiquidAI/LFM3-VL-2B` with SWA RoPE & gated projections in `rust/checkpoint/src/plan.rs`), `minicpm5_moe` (`openbmb/MiniCPM5-15B-A2.5B` with gated Q projections & 160-expert MoE), `nanbeige4.3` (`Nanbeige/Nanbeige4.3-33B`), `bailing_moe_v3_vl` (`inclusionAI/Ling-3.2-air` / `Ling-3.2-flash` in `rust/checkpoint/src/kimi_linear.rs`), `nemotron3-nano` / `nemotron3.5`, and `inkling2:mini`, all registered in `rust/engine/src/catalog.toml`.
+* **Pure-Rust Image & Video Generation + Studio Pro**: flow-matching DiT + 3D Axial RoPE image (PNG) and video (GIF + RIFF AVI MJPG) pipeline in `rust/engine/src/diffusion.rs`, HTTP endpoints (`/v1/images/generations`, `/v1/videos/generations`, `/api/studio/media`, `/api/studio/tune/recipe`) in `rust/engine/src/server/api/media.rs`, plus native (`desktop/native/src/create.rs`) and WebUI (`rust/engine/src/webui/create.js`) Create Studio surfaces.
+* **Colab verification & benchmarks**: `scripts/colab/verify_all.py` and `scripts/colab/compare.py` updated for the new checkpoints and media generation smoke checks.
+
 ## How the checks were done
 
 * `scripts/hf_golden.py` builds tiny random checkpoints (new fixtures: `muse_glimmer`, `nemotron_h_latent`,

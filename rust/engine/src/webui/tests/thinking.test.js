@@ -99,4 +99,12 @@ test('speculative note: honest about what changes and who cannot use it', () => 
   assert.match(T.speculativeNote('mtp'), /CUDA/);
 });
 
+test('xhigh effort level is preserved and rendered in chip view', () => {
+  const q4 = server({ control: 'effort', variable: 'reasoning_effort', levels: ['off', 'low', 'high', 'xhigh'], default: 'high' });
+  assert.deepStrictEqual(q4.levels, ['off', 'low', 'high', 'xhigh']);
+  assert.strictEqual(T.thinkingLevelFor(q4, undefined), 'high');
+  assert.strictEqual(T.thinkingChipView(q4, 'xhigh').label, 'Thinking: Extra High');
+  assert.deepStrictEqual(T.thinkingRequestFields(q4, 'xhigh'), { reasoning_effort: 'xhigh' });
+});
+
 console.log(`${n} tests passed`);

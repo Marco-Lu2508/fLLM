@@ -1152,6 +1152,55 @@ def step_multigpu():
     raise StepSkipped("this binary has no multi-GPU self test (selftest-comm/selftest-parallel)")
 
 
+def step_media():
+    reason = gpu_steps_reason()
+    cpu_fallback = reason is not None and MODE == "cpu-only"
+    if reason and not cpu_fallback:
+        raise StepSkipped(reason)
+    model = download("https://huggingface.co/%s/resolve/main/%s"
+                     % (MODELS["dense"]["repo"], MODELS["dense"]["file"]),
+                     os.path.join(WORK, "models", MODELS["dense"]["file"]))
+    device = "cpu" if cpu_fallback else "cuda"
+    start_server(model, device=device, tag="media", timeout=MODEL_TIMEOUT)
+    img = http_post("/v1/images/generations", {
+        "prompt": "sunlit mountain lake",
+        "size": "128x128",
+        "steps": 4,
+        "seed": 7,
+    }, timeout=300)
+    vid = http_post("/v1/videos/generations", {
+        "prompt": "ocean waves at dusk",
+        "size": "128x128",
+        "frames": 4,
+        "fps": 4,
+        "steps": 4,
+        "seed": 7,
+    }, timeout=300)
+    recipe = http_post("/api/studio/tune/recipe", {
+        "format": "chatml",
+        "examples": [{"user": "Hi", "assistant": "Hello"}],
+    }, timeout=60)
+    stop_servers()
+    img_b64 = ((img.get("data") or [{}])[0]).get("b64_json", "")
+    raw_png = base64.b64decode(img_b64) if img_b64 else b""
+    if not raw_png.startswith(b"\x89PNG"):
+        raise StepFailed("image generation did not return PNG bytes")
+    vid_item = (vid.get("data") or [{}])[0]
+    gif_url = vid_item.get("url") or vid_item.get("gif_url")
+    if not gif_url or not vid_item.get("avi_url"):
+        raise StepFailed("video generation did not produce GIF and AVI artifacts: %s" % json.dumps(vid)[:200])
+    img_dev = ((img.get("data") or [{}])[0]).get("device", "cpu")
+    if MODE == "gpu" and img_dev == "cpu":
+        raise StepFailed("image generation fell back to CPU in GPU mode (device=%r)" % img_dev)
+    if recipe.get("examples") != 1 or not recipe.get("jsonl"):
+        raise StepFailed("tune recipe endpoint did not return ChatML jsonl")
+    return {
+        "detail": "generated 128x128 PNG (%d B on %s), %s-frame GIF+AVI, and ChatML recipe" % (
+            len(raw_png), img_dev, vid_item.get("frames", 4)),
+        "data": {"png_bytes": len(raw_png), "device": img_dev, "video_frames": vid_item.get("frames"), "recipe_examples": recipe.get("examples")},
+    }
+
+
 def step_selftest_cpu():
     if MODE != "cpu-only":
         raise StepSkipped("GPU mode: CPU tiers are not the target here; use --cpu-only")
@@ -1186,6 +1235,7 @@ STEPS = [
     ("actdtype", "FP16 activations", step_actdtype, MODEL_TIMEOUT),
     ("vision", "Vision model", step_vision, MODEL_TIMEOUT + 600),
     ("embed", "Embeddings", step_embed, MODEL_TIMEOUT),
+    ("media", "Image & Video generation", step_media, MODEL_TIMEOUT),
     ("multigpu", "Multi-GPU", step_multigpu, SELFTEST_TIMEOUT),
 ]
 

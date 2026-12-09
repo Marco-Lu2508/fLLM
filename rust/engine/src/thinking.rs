@@ -123,6 +123,19 @@ impl ThinkingCaps {
         let harmony = family == Family::GptOss || matches!(arch.as_str(), "gpt-oss" | "gptoss" | "gpt_oss");
         // the template may use `enable_thinking` for a switch and `reasoning_effort` for a level; the switch decides
         if harmony || (has_effort && !has_toggle && !has_thinking) {
+            if !harmony {
+                let has_xhigh = chat_template.contains("xhigh");
+                let has_medium = chat_template.contains("medium");
+                let has_off = chat_template.contains("'off'") || chat_template.contains("\"off\"") || chat_template.contains("'none'") || chat_template.contains("\"none\"");
+                if has_xhigh && !has_medium {
+                    let levels = if has_off { vec!["off", "low", "high", "xhigh"] } else { vec!["low", "high", "xhigh"] };
+                    return Self { control: Control::Effort, variable: "reasoning_effort", levels, default: "high" };
+                }
+                if has_xhigh {
+                    let levels = if has_off { vec!["off", "low", "medium", "high", "xhigh"] } else { vec!["low", "medium", "high", "xhigh"] };
+                    return Self { control: Control::Effort, variable: "reasoning_effort", levels, default: "medium" };
+                }
+            }
             return Self { control: Control::Effort, variable: "reasoning_effort", levels: vec!["low", "medium", "high"], default: "medium" };
         }
         if has_toggle || has_thinking {
@@ -308,6 +321,10 @@ mod tests {
         assert_eq!(c.levels, ["low", "medium", "high"]);
         // the architecture alone is enough when the template is unusual
         assert_eq!(caps("{{ x }}", Family::None, "gpt-oss").control, Control::Effort);
+        let qwen4 = "{% if reasoning_effort == 'xhigh' %}xh{% elif reasoning_effort == 'off' %}off{% endif %}";
+        let c4 = caps(qwen4, Family::Think, "qwen35moe");
+        assert_eq!((c4.control, c4.variable, c4.default), (Control::Effort, "reasoning_effort", "high"));
+        assert_eq!(c4.levels, ["off", "low", "high", "xhigh"]);
     }
 
     #[test]

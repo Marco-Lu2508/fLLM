@@ -99,7 +99,7 @@ pub fn load_from_model(
     )
     .map_err(|e| format!("invalid fllm.vision.config: {e}"))?;
     match family {
-        "qwen2_vl" | "qwen2_5_vl" | "qwen3_vl" => Ok(Some(std::sync::Arc::new(qwen_vl::QwenVlEncoder::load(
+        "qwen2_vl" | "qwen2_5_vl" | "qwen3_vl" | "qwen4_vl" => Ok(Some(std::sync::Arc::new(qwen_vl::QwenVlEncoder::load(
             mapping, family, &config, threads, device,
         )?))),
         "paligemma" | "gemma3" | "mllama" | "llava" => Ok(Some(std::sync::Arc::new(siglip::SiglipEncoder::load(

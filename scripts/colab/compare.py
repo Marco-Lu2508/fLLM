@@ -70,6 +70,13 @@ MODELS = {
     "qwen15-moe-gptq": ("Qwen1.5-MoE-A2.7B-Chat GPTQ-Int4 (MoE)", "Qwen/Qwen1.5-MoE-A2.7B-Chat-GPTQ-Int4", 9500),
     "olmoe": ("OLMoE-1B-7B-0924-Instruct bf16 (MoE)", "allenai/OLMoE-1B-7B-0924-Instruct", 16000),
     "qwen3-30b-a3b-gptq": ("Qwen3-30B-A3B GPTQ-Int4 (MoE)", "Qwen/Qwen3-30B-A3B-GPTQ-Int4", 20000),
+    # Late-2026 HF models runnable on fLLM (`fllm-rs convert`), vLLM, and SGLang
+    "qwen4-35b-a3b": ("Qwen4-35B-A3B (MoE + PLE)", "Qwen/Qwen4-35B-A3B", 24000),
+    "qwen4-27b": ("Qwen4-27B Dense (HC + PLE)", "Qwen/Qwen4-27B", 20000),
+    "lfm3-1.7b": ("LFM3-1.7B Hybrid", "LiquidAI/LFM3-1.7B", 4500),
+    "minicpm5-15b": ("MiniCPM5-15B-A2.5B (MoE)", "openbmb/MiniCPM5-15B-A2.5B", 12000),
+    "nanbeige4.3-33b": ("Nanbeige4.3-33B", "Nanbeige/Nanbeige4.3-33B", 24000),
+    "nemotron3-nano-4b": ("NVIDIA-Nemotron-3-Nano-4B", "nvidia/NVIDIA-Nemotron-3-Nano-4B", 6000),
 }
 GGUF_ENGINES = ("fllm", "llama.cpp", "ik_llama.cpp", "ollama")
 HF_ENGINES = ("fllm", "vllm", "sglang")

@@ -1,6 +1,7 @@
-//! Qwen3.8-Flash-Next (`qwen4_exp`, text part of `Qwen4ExpForConditionalGeneration`). The layers are those of Qwen3.5 MoE (gated delta
-//! layers and gated softmax attention with grouped queries, a softmax-routed MoE with a gated shared expert), so the plan is the Qwen3.5
-//! plan of a normalised configuration with the GGUF architecture `qwen3next`; what is new is carried by extra metadata and tensors:
+//! Qwen4 (`qwen4`, `qwen4_moe`) and Qwen3.8-Flash-Next (`qwen4_exp`). The layers are those of Qwen3.5 / Qwen3.5 MoE (gated delta
+//! layers and gated softmax attention with grouped queries, dense SwiGLU or a softmax-routed MoE with a gated shared expert), so the
+//! plan is the Qwen3.5 plan of a normalised configuration with the GGUF architecture `qwen3next`; what is new is carried by extra
+//! metadata and tensors:
 //!
 //! * several residual streams per token (`hc.count`) with learned gating instead of input norms: `blk.N.hc_{attn,ffn}_{norm,down,up,inject}`
 //!   and the collapse before the output norm `output_hc_{norm,down,up}`;
@@ -17,10 +18,20 @@ fn num(cfg: &Value, key: &str) -> Option<u64> {
     cfg.get(key).and_then(Value::as_u64)
 }
 
-/// Is this the configuration of a Qwen3.8-Flash-Next text model?
+fn is_moe(cfg: &Value) -> bool {
+    num(cfg, "num_experts").or_else(|| num(cfg, "num_local_experts")).unwrap_or(0) > 0
+}
+
+/// Is this the configuration of a Qwen4 or Qwen3.8-Flash-Next text model?
 pub(crate) fn is_qwen4(cfg: &Value) -> bool {
     // the normalised configuration (`config`) has the Qwen3.5 model type but keeps the stream keys
-    cfg.get("model_type").and_then(Value::as_str).is_some_and(|t| t.starts_with("qwen4_exp")) || cfg.get("hc_count").is_some_and(|v| !v.is_null())
+    cfg.get("model_type")
+        .and_then(Value::as_str)
+        .is_some_and(|t| {
+            let t = t.to_ascii_lowercase();
+            t.starts_with("qwen4_exp") || matches!(t.as_str(), "qwen4" | "qwen4_text" | "qwen4_moe" | "qwen4_moe_text")
+        })
+        || cfg.get("hc_count").is_some_and(|v| !v.is_null())
 }
 
 fn need_hidden(cfg: &Value) -> Result<usize, String> {
@@ -53,14 +64,15 @@ pub(crate) fn ple_layers(cfg: &Value) -> Result<Vec<bool>, String> {
     Ok((0..n).map(|i| ids.contains(&(i as u64 + 1))).collect())
 }
 
-/// The configuration of a Qwen3.5 MoE text model with the same layers.
+/// The configuration of a Qwen3.5 (dense or MoE) text model with the same layers.
 pub(crate) fn config(cfg: &Value) -> Result<Value, String> {
     let mut out = cfg.clone();
-    out["model_type"] = "qwen3_5_moe_text".into();
+    let moe = is_moe(cfg);
+    out["model_type"] = if moe { "qwen3_5_moe_text" } else { "qwen3_5_text" }.into();
     let types: Vec<Value> = delta_layers(cfg)?.into_iter().map(|d| if d { "linear_attention" } else { "full_attention" }.into()).collect();
     out["layer_types"] = Value::Array(types);
-    // every layer is a MoE layer: the dense width only has to be valid
-    if num(cfg, "intermediate_size").is_none() {
+    if moe && num(cfg, "intermediate_size").is_none() {
+        // every layer is a MoE layer: the dense width only has to be valid
         out["intermediate_size"] = num(cfg, "shared_expert_intermediate_size").or_else(|| num(cfg, "moe_intermediate_size")).unwrap_or(1).into();
     }
     if let Some(kind) = cfg.get("output_gate_type").and_then(Value::as_str) {
@@ -70,7 +82,7 @@ pub(crate) fn config(cfg: &Value) -> Result<Value, String> {
     }
     if let Some(act) = cfg.get("hidden_act").and_then(Value::as_str) {
         if act != "silu" {
-            return Err(format!("unsupported activation {act:?}; qwen4_exp uses silu"));
+            return Err(format!("unsupported activation {act:?}; qwen4 uses silu"));
         }
     }
     Ok(out)
@@ -86,7 +98,7 @@ pub(crate) fn plan(cfg: &Value) -> Result<Plan, String> {
     let u = |k: &str, v: u64| (format!("{arch}.{k}"), Meta::U32(v as u32));
     let hc = num(cfg, "hc_count").unwrap_or(4);
     if hc < 2 {
-        return Err("qwen4_exp needs hc_count of at least 2".into());
+        return Err("qwen4 needs hc_count of at least 2".into());
     }
     // the gate of the delta output norm: `sigmoid(z)` when the checkpoint says so (the released model does), `silu(z)` otherwise
     if cfg.get("output_gate_type").and_then(Value::as_str) == Some("sigmoid") {
@@ -97,7 +109,7 @@ pub(crate) fn plan(cfg: &Value) -> Result<Plan, String> {
     let fields = ["indexer_n_heads", "indexer_kv_heads", "indexer_head_dim", "indexer_budget", "indexer_compress_ratio"];
     if fields.iter().any(|f| cfg.get(*f).is_some_and(|v| !v.is_null())) {
         if num(cfg, "indexer_kv_heads") != Some(1) {
-            return Err("qwen4_exp token indexer needs indexer_kv_heads = 1".into());
+            return Err("qwen4 token indexer needs indexer_kv_heads = 1".into());
         }
         let (budget, ratio) = (need("indexer_budget")?, need("indexer_compress_ratio")?);
         if !budget.is_multiple_of(ratio) {
@@ -208,7 +220,11 @@ pub(crate) fn requirements(cfg: &Value, i: u64) -> Option<Vec<String>> {
     if *ple_layers(cfg).ok()?.get(i as usize)? {
         need.extend(["ple_embd.weight", "ple_key.weight", "ple_value.weight", "ple_norm_key.weight", "ple_norm_query.weight", "ple_norm_conv.weight", "ple_conv.weight"]);
     }
-    need.extend(["ffn_gate_inp.weight", "ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"]);
+    if is_moe(cfg) {
+        need.extend(["ffn_gate_inp.weight", "ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"]);
+    } else {
+        need.extend(["ffn_gate.weight", "ffn_up.weight", "ffn_down.weight"]);
+    }
     Some(need.into_iter().map(|n| format!("blk.{i}.{n}")).collect())
 }
 
@@ -239,6 +255,32 @@ mod tests {
         assert!(matches!(get("indexer.compress_ratio"), Some(Meta::U32(4))));
         assert!(matches!(get("ple.layer_flags"), Some(Meta::Bools(f)) if f == [false, true, false, false]));
         assert!(matches!(get("ple.eos"), Some(Meta::U32(2))));
+    }
+
+    #[test]
+    fn qwen4_moe_and_dense_qwen4_plans_are_supported() {
+        let mut moe = tiny();
+        moe["model_type"] = "qwen4_moe_text".into();
+        moe["output_gate_type"] = "sigmoid".into();
+        let moe_plan = Plan::from_config(&moe).unwrap();
+        assert!(moe_plan.moe);
+        assert_eq!(moe_plan.arch, "qwen3next");
+        assert!(requirements(&moe, 0).unwrap().contains(&"blk.0.ffn_gate_exps.weight".to_owned()));
+
+        let dense = json!({
+            "model_type": "qwen4_text", "hidden_size": 32, "num_hidden_layers": 4, "num_attention_heads": 4, "num_key_value_heads": 2, "head_dim": 8,
+            "vocab_size": 64, "eos_token_id": 2, "intermediate_size": 64,
+            "linear_conv_kernel_dim": 4, "linear_key_head_dim": 8, "linear_value_head_dim": 8, "linear_num_key_heads": 2, "linear_num_value_heads": 4,
+            "layer_types": ["linear_attention", "linear_attention", "linear_attention", "full_attention"],
+            "hc_count": 4, "hc_lowrank": 16,
+            "indexer_n_heads": 2, "indexer_kv_heads": 1, "indexer_head_dim": 8, "indexer_budget": 8, "indexer_compress_ratio": 4,
+            "rope_parameters": {"rope_theta": 10000.0, "partial_rotary_factor": 0.5, "mrope_section": [1, 1, 0]}, "max_position_embeddings": 256
+        });
+        let dense_plan = Plan::from_config(&dense).unwrap();
+        assert!(!dense_plan.moe);
+        assert_eq!(dense_plan.arch, "qwen3next");
+        let req0 = requirements(&dense, 0).unwrap();
+        assert!(req0.contains(&"blk.0.ffn_gate.weight".to_owned()) && !req0.iter().any(|n| n.contains("_exps")));
     }
 
     #[test]

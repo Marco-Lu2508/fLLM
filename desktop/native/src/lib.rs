@@ -10,6 +10,7 @@ pub mod assistants;
 pub mod artifacts;
 pub mod chatlist;
 pub mod code;
+pub mod create;
 pub mod engine_settings;
 pub mod gpucheck;
 pub mod hero;

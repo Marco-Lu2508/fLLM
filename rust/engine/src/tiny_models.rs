@@ -1166,6 +1166,11 @@ mod tests {
     }
 
     #[test]
+    fn qwen4_fixture_runs_on_the_host() {
+        host_only("qwen4-f32", Arch::Qwen4, Encoding::F32);
+    }
+
+    #[test]
     fn deepseek_fixture_runs_on_the_host() {
         host_only("deepseek-f32", Arch::Deepseek, Encoding::F32);
     }

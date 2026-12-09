@@ -50,6 +50,12 @@ const FAMILIES: &[Family] = &[
         prefixes: &["model.visual.", "visual."],
     },
     Family {
+        model_types: &["qwen4", "qwen4_moe", "qwen4_exp"],
+        name: "qwen4_vl",
+        interleaved_mrope: true,
+        prefixes: &["model.visual.", "visual."],
+    },
+    Family {
         model_types: &["paligemma", "paligemma2"],
         name: "paligemma",
         interleaved_mrope: false,

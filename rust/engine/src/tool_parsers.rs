@@ -1922,7 +1922,7 @@ const NAMES: &[(&str, &[&str])] = &[
         "glm",
         &["glm4", "glm45", "glm-4.5", "glm-4.6", "glm-4.7", "laguna"],
     ),
-    ("minicpm", &["minicpm5"]),
+    ("minicpm", &["minicpm5", "minicpm5_moe", "minicpm5-moe"]),
     (
         "llama3",
         &[
@@ -1961,7 +1961,7 @@ const NAMES: &[(&str, &[&str])] = &[
         "phi4",
         &["phi4_mini", "phi-4-mini", "functools", "firefunction"],
     ),
-    ("lfm2", &["lfm", "lfm2.5", "liquid"]),
+    ("lfm2", &["lfm", "lfm2.5", "lfm3", "liquid"]),
     ("k2horizon", &["k2-horizon", "ifm"]),
     ("none", &["off", "disabled"]),
 ];

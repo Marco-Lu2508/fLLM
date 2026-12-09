@@ -1131,7 +1131,7 @@ impl ModelConfig {
         } else {
             None
         };
-        let qwen4 = if matches!(a, "qwen3next" | "qwen35moe") && uint(meta, a, "hc.count").is_some() {
+        let qwen4 = if matches!(a, "qwen3next" | "qwen35" | "qwen35moe") && uint(meta, a, "hc.count").is_some() {
             let need = |name: &str| uint(meta, a, name).ok_or_else(|| format!("Qwen3.8-Flash-Next needs {a}.{name}"));
             let indexer = match uint(meta, a, "indexer.heads") {
                 Some(heads) => Some((heads, need("indexer.head_dim")?, need("indexer.budget")?, need("indexer.compress_ratio")?)),

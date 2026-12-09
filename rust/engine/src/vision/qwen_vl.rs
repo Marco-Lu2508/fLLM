@@ -98,7 +98,7 @@ impl QwenVlConfig {
         let (v25, v3) = match family {
             "qwen2_vl" => (false, false),
             "qwen2_5_vl" => (true, false),
-            "qwen3_vl" => (false, true),
+            "qwen3_vl" | "qwen4_vl" => (false, true),
             other => return Err(format!("not a Qwen-VL family: {other}")),
         };
         let vision = config.get("vision").ok_or("fllm.vision.config has no vision section")?;

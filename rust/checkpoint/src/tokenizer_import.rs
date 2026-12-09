@@ -593,6 +593,7 @@ fn qwen1_specials(base: usize) -> Vec<(u32, String)> {
 }
 
 const FAMILIES: &[Family] = &[
+    Family { name: "qwen4", pattern: PATTERN_QWEN1, specials: no_specials, reserved: 0 },
     Family { name: "kimi", pattern: PATTERN_KIMI, specials: no_specials, reserved: 256 },
     Family { name: "qwen1", pattern: PATTERN_QWEN1, specials: qwen1_specials, reserved: 0 },
     Family { name: "glm", pattern: PATTERN_CL100K, specials: no_specials, reserved: 0 },
@@ -620,6 +621,9 @@ fn detect_family(dir: &Path, config: &Value, tc: &Value, file: &str) -> Option<&
         .unwrap_or_default();
     let class = tc.get("tokenizer_class").and_then(Value::as_str).unwrap_or_default();
     let auto_map = tc.get("auto_map").map(Value::to_string).unwrap_or_default();
+    if model_type.starts_with("qwen4") || arch.starts_with("Qwen4") || auto_map.contains("tokenization_qwen4") || auto_map.contains("encoding_qwen4") {
+        return family_by_name("qwen4");
+    }
     if model_type == "kimi_k2" || arch.starts_with("KimiK2") || auto_map.contains("tokenization_kimi") || (class == "TikTokenTokenizer" && file == "tiktoken.model") {
         return family_by_name("kimi");
     }

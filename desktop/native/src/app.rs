@@ -17,6 +17,7 @@ use crate::chatlist::{self, ChatList, ListMsg};
 use crate::md;
 use crate::prompts;
 use crate::code::{self, CodeState};
+use crate::create::{self, CreateState};
 use crate::engine_settings::{self, EngineState};
 use crate::sessions;
 use crate::modeldetails;
@@ -45,6 +46,7 @@ const ICON_PLUS: &[u8] = include_bytes!("../icons/plus.svg");
 const ICON_SEND: &[u8] = include_bytes!("../icons/arrow-up.svg");
 const ICON_STOP: &[u8] = include_bytes!("../icons/stop.svg");
 const ICON_CHAT: &[u8] = include_bytes!("../icons/chat.svg");
+const ICON_CREATE: &[u8] = include_bytes!("../icons/spark.svg");
 const ICON_CUBE: &[u8] = include_bytes!("../icons/cube.svg");
 const ICON_SETTINGS: &[u8] = include_bytes!("../icons/settings.svg");
 /// How many of the newest messages a chat draws before "Show earlier messages" asks for more.
@@ -146,6 +148,7 @@ pub enum Server {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum View {
     Chat,
+    Create,
     Models,
     Settings,
     Code,
@@ -252,6 +255,7 @@ pub struct App {
     /// The chat row under the pointer (shows its delete button).
     hover: Option<u64>,
     page: View,
+    create: CreateState,
     models: ModelsState,
     /// The text box of the custom system prompt, and the text of the "longest answer" box.
     system_editor: Content,
@@ -1474,6 +1478,7 @@ pub enum Message {
     PaletteActive(i32),
     /// The row `i` runs (`run` of `palette.js`: the window closes and the row does its work).
     PaletteRun(usize),
+    Create(create::CreateMsg),
     Code(code::CodeMsg),
 }
 
@@ -1558,6 +1563,7 @@ impl App {
             error: None,
             hover: None,
             page: View::Chat,
+            create: CreateState::default(),
             models: ModelsState::default(),
             system_editor: Content::new(),
             spec_editor: Content::new(),
@@ -2199,6 +2205,7 @@ impl App {
                 self.switching = false;
                 Task::none()
             }
+            Message::Create(msg) => create::update(&mut self.create, &self.base, msg),
             Message::Code(msg) => {
                 if let code::CodeMsg::Opened(Ok(w)) = &msg {
                     self.store.prefs.remember_folder(&w.root);
@@ -7108,6 +7115,10 @@ impl App {
                 if page == View::Settings {
                     self.refresh_past_info();
                 }
+                if page == View::Create {
+                    let tab = self.create.tab;
+                    return create::update(&mut self.create, &self.base, create::CreateMsg::Tab(tab));
+                }
                 if page == View::Models {
                     return self.refresh_models();
                 }
@@ -8473,6 +8484,7 @@ impl App {
 
         let nav = column![
             nav_item(t, ICON_CHAT, "Chat", self.page == View::Chat, Some(Message::Go(View::Chat))),
+            nav_item(t, ICON_CREATE, "Create", self.page == View::Create, Some(Message::Go(View::Create))),
             nav_item(t, ICON_CODE, "Code", self.page == View::Code, Some(Message::Go(View::Code))),
             nav_item(t, ICON_CUBE, "Models", self.page == View::Models, Some(Message::Go(View::Models))),
             nav_item(t, ICON_SETTINGS, "Settings", self.page == View::Settings, Some(Message::Go(View::Settings))),
@@ -8511,6 +8523,9 @@ impl App {
     fn main(&self, t: Tokens) -> Element<'_, Message> {
         if self.page == View::Models && !matches!(self.server, Server::Down(_)) {
             return models::page(&self.models, t, matches!(self.server, Server::NoModel));
+        }
+        if self.page == View::Create && !matches!(self.server, Server::Down(_)) {
+            return create::page(&self.create, t);
         }
         if self.page == View::Code && !matches!(self.server, Server::Down(_)) {
             return code::page(

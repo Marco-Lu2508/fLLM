@@ -17,7 +17,7 @@ const STYLE: [&str; 5] = [
     include_str!("webui/refine.css"),
 ];
 /// The script parts, joined in this order inside one function scope.
-const SCRIPT: [&str; 43] = [
+const SCRIPT: [&str; 44] = [
     include_str!("webui/core.js"),
     include_str!("webui/prompts.js"),
     include_str!("webui/markdown.js"),
@@ -53,6 +53,7 @@ const SCRIPT: [&str; 43] = [
     include_str!("webui/models.js"),
     include_str!("webui/modelpicker.js"),
     include_str!("webui/engine.js"),
+    include_str!("webui/create.js"),
     include_str!("webui/listeners-panels.js"),
     include_str!("webui/settingssearch.js"),
     include_str!("webui/desktop.js"),
@@ -89,7 +90,7 @@ fn dev_page(dir: &std::path::Path) -> Option<String> {
     for name in [
         "core.js", "prompts.js", "markdown.js", "sampler.js", "chat.js", "artifacts.js", "rag.js",
         "projects.js", "research.js", "tools.js", "codeprompts.js", "code.js", "computer.js", "panels.js", "mcp.js",
-        "hooks.js", "agents.js", "usage.js", "plugins.js", "inbox.js", "runtime.js", "browser.js", "searchengines.js", "skilllibrary.js", "providers.js", "skills.js", "learn.js", "sessions.js", "npu.js", "amdnpu.js", "gpucheck.js", "connect.js", "models.js", "modelpicker.js", "engine.js", "listeners-panels.js",
+        "hooks.js", "agents.js", "usage.js", "plugins.js", "inbox.js", "runtime.js", "browser.js", "searchengines.js", "skilllibrary.js", "providers.js", "skills.js", "learn.js", "sessions.js", "npu.js", "amdnpu.js", "gpucheck.js", "connect.js", "models.js", "modelpicker.js", "engine.js", "create.js", "listeners-panels.js",
         "settingssearch.js", "desktop.js", "voice.js", "widgets.js", "palette.js", "dialogs.js", "boot.js",
     ] {
         script.push_str(&dev_file(dir, name)?);

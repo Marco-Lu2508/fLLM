@@ -343,12 +343,16 @@ pub fn prepare_checkpoint(
         meta.extend(tokenmeta);
     }
     let native_layout = crate::mistral_native::is_native(root);
+    let gated_q = cfg.get("use_gated_attention").and_then(Value::as_bool) == Some(true)
+        || cfg.get("model_type").and_then(Value::as_str) == Some("minicpm5_moe");
     let rowperm = |name: &str| -> Result<Option<Vec<usize>>, String> {
         if name.ends_with("attn_q_b.weight") && !name.contains(".indexer.") && cfg.get("gated_norm_rank").is_some() {
             return Ok(crate::axk2::q_gate_order(&cfg));
         }
         if native_layout {
             crate::mistral_native::native_row_permutation(arch, name, heads, kv_heads, head_dim)
+        } else if gated_q && name.ends_with("attn_q.weight") {
+            row_permutation("qwen3next", name, heads, kv_heads, head_dim)
         } else {
             row_permutation(arch, name, heads, kv_heads, head_dim)
         }
@@ -450,6 +454,9 @@ pub fn prepare_checkpoint(
         ) && name.contains(".attn_")
         {
             return Ok(None);
+        }
+        if gated_q && name.ends_with(".attn_q.weight") {
+            return Ok(Some(vec![2 * heads * head_dim, hidden]));
         }
         expected_shape(name, hidden, inter, heads, kv_heads, head_dim, vocab)
     };
@@ -1260,6 +1267,11 @@ pub fn prepare_checkpoint(
         }
         if matches!(arch, "lfm2" | "lfm2moe") {
             required.extend(["attn_norm.weight", "ffn_norm.weight"]);
+            if cfg.get("model_type").and_then(Value::as_str) == Some("lfm3")
+                && cfg.get("use_sandwich_norm").and_then(Value::as_bool) != Some(false)
+            {
+                required.extend(["post_attention_norm.weight", "post_ffw_norm.weight"]);
+            }
             if plan.kinds.get(i as usize) == Some(&b'C') {
                 required.retain(|&name| name != "attn_output.weight");
                 required.extend([
@@ -1276,6 +1288,11 @@ pub fn prepare_checkpoint(
                 }
             } else {
                 required.extend(["attn_q_norm.weight", "attn_k_norm.weight"]);
+                if cfg.get("model_type").and_then(Value::as_str) == Some("lfm3")
+                    && cfg.get("use_attention_gate").and_then(Value::as_bool) != Some(false)
+                {
+                    required.push("attn_gate.weight");
+                }
             }
         }
         let shortconv_layer =
@@ -2759,6 +2776,7 @@ fn flatten_text_config(cfg: Value) -> Value {
         return cfg;
     };
     for key in [
+        "model_type",
         "tie_word_embeddings",
         "bos_token_id",
         "eos_token_id",
@@ -2888,9 +2906,13 @@ pub(crate) fn tokenizer(
         return Ok(found);
     }
     let p = dir.join("tokenizer.json");
+    let compat_dir = dir.join("tokenizer-compat");
+    let compat_p = compat_dir.join("tokenizer.json");
     let mut imported = None;
     let raw = if p.is_file() {
         fs::read(p).map_err(|e| format!("read tokenizer.json: {e}"))?
+    } else if compat_p.is_file() {
+        fs::read(compat_p).map_err(|e| format!("read tokenizer-compat/tokenizer.json: {e}"))?
     } else {
         let config_tc = {
             let cfgp = dir.join("tokenizer_config.json");
@@ -2974,7 +2996,11 @@ pub(crate) fn tokenizer(
         return Err("Unigram tokenizer scores do not match vocabulary".into());
     }
     let mut types = vec![1u32; pieces.len()];
-    let cfgp = dir.join("tokenizer_config.json");
+    let cfgp = if dir.join("tokenizer_config.json").exists() {
+        dir.join("tokenizer_config.json")
+    } else {
+        compat_dir.join("tokenizer_config.json")
+    };
     let mut tc: Value = if cfgp.exists() {
         serde_json::from_slice(
             &fs::read(cfgp).map_err(|e| format!("read tokenizer_config.json: {e}"))?,
@@ -3194,7 +3220,11 @@ pub(crate) fn chat_template_meta(dir: &Path, tc: &Value) -> Result<Vec<(String, 
             found.push((name.to_owned(), text.to_owned()));
         }
     };
-    let jinja = dir.join("chat_template.jinja");
+    let jinja = if dir.join("chat_template.jinja").is_file() {
+        dir.join("chat_template.jinja")
+    } else {
+        dir.join("tokenizer-compat").join("chat_template.jinja")
+    };
     if jinja.is_file() {
         let text = fs::read_to_string(&jinja).map_err(|e| format!("read chat_template.jinja: {e}"))?;
         add("default", &text);

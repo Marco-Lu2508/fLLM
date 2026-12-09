@@ -2212,7 +2212,7 @@ impl RustDecoder {
 
     /// Hybrid architectures whose NextN block is a plain attention layer (no recurrent state of its own).
     pub(crate) fn mtp_supports_stateful(arch: &str) -> bool {
-        matches!(arch, "qwen35" | "qwen35moe")
+        matches!(arch, "qwen35" | "qwen35moe" | "qwen3next")
     }
 
     /// The prefix of the NextN block's layer tensors. DeepSeek / GLM files keep them under the NextN prefix
@@ -2232,9 +2232,9 @@ impl RustDecoder {
                 "MTP speculative decoding is unavailable for stateful DeltaNet/Mamba models".into(),
             );
         }
-        if !matches!(arch, "deepseek2" | "glm4moe" | "qwen35" | "qwen35moe") {
+        if !matches!(arch, "deepseek2" | "glm4moe" | "qwen35" | "qwen35moe" | "qwen3next") {
             return Err(format!(
-                "MTP is supported only for DeepSeek-V2/V3, GLM-4 MoE and Qwen3.5, got {}",
+                "MTP is supported only for DeepSeek-V2/V3, GLM-4 MoE, Qwen3-Next and Qwen3.5, got {}",
                 model.config().arch
             ));
         }
@@ -2295,6 +2295,7 @@ impl RustDecoder {
             // the NextN block is the decoder's only layer (index 0) and has the model's attention geometry, whatever the per-layer
             // geometry of the trunk says about its layer 0 (a DeltaNet layer without KV heads in Qwen3.5)
             cfg.layer_geoms = None;
+            cfg.qwen4 = None;
         }
         let meta = &mapping.index().metadata;
         let hidden = cfg.hidden;

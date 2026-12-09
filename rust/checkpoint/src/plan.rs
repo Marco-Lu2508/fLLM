@@ -247,7 +247,7 @@ fn family_for(model_type: &str) -> Option<(Family, &'static str)> {
         "qwen2_5_omni_text" => (Family::Qwen, "qwen2"),
         "qwen3_omni_moe_text" => (Family::Qwen, "qwen3moe"),
         "qwen3_5" | "qwen3_5_text" | "qwen3_5_moe" | "qwen3_5_moe_text" => (Family::Qwen3Next, "qwen3next"),
-        "glm4_moe" => (Family::Qwen, "glm4moe"),
+        "glm4_moe" | "minicpm5_moe" => (Family::Qwen, "glm4moe"),
         "dots1" => (Family::Qwen, "dots1"),
         "minimax_m2" => (Family::Qwen, "minimax-m2"),
         "ernie4_5_moe" => (Family::Llama, "ernie4_5moe"),
@@ -331,8 +331,10 @@ pub(crate) fn lfm2_config(cfg: &Value) -> Result<Value, String> {
         .and_then(Value::as_u64)
         .ok_or("LFM2 requires intermediate_size")?;
     let mut width = width;
-    if cfg.get("model_type").and_then(Value::as_str) != Some("lfm2_moe")
-        && cfg.get("block_auto_adjust_ff_dim").and_then(Value::as_bool) != Some(false)
+    if !matches!(
+        cfg.get("model_type").and_then(Value::as_str),
+        Some("lfm2_moe" | "lfm3")
+    ) && cfg.get("block_auto_adjust_ff_dim").and_then(Value::as_bool) != Some(false)
     {
         width = width.checked_mul(2).ok_or("LFM2 FFN width overflow")? / 3;
         let multiplier = cfg.get("block_ffn_dim_multiplier");
@@ -374,6 +376,7 @@ impl Plan {
     fn from_lfm2(cfg: &Value) -> Result<Self, String> {
         let mut normalized = lfm2_config(cfg)?;
         let moe = cfg.get("model_type").and_then(Value::as_str) == Some("lfm2_moe");
+        let is_lfm3 = cfg.get("model_type").and_then(Value::as_str) == Some("lfm3");
         let (family_arch, arch) = if moe {
             ("qwen3moe", "lfm2moe")
         } else {
@@ -405,6 +408,7 @@ impl Plan {
                 .iter()
                 .map(|kind| match kind.as_str() {
                     Some("full_attention") => Ok(b'A'),
+                    Some("sliding_attention") => Ok(b'S'),
                     Some("conv") => Ok(b'C'),
                     _ => Err(format!("unsupported LFM2 layer type {kind}")),
                 })
@@ -429,6 +433,33 @@ impl Plan {
                 })
                 .collect()
         };
+        if let (Some(window), true) = (num(cfg, "sliding_window").filter(|&w| w > 0), kinds.contains(&b'S')) {
+            let swa_flags: Vec<bool> = kinds.iter().map(|&k| k == b'S').collect();
+            set_meta(&mut plan.meta, &format!("{arch}.attention.sliding_window"), Meta::U32(window as u32));
+            set_meta(&mut plan.meta, &format!("{arch}.attention.sliding_window_pattern"), Meta::Bools(swa_flags));
+        }
+        if is_lfm3 {
+            let hidden = num(cfg, "hidden_size").unwrap_or(0);
+            let heads = num(cfg, "num_attention_heads").unwrap_or(1).max(1);
+            let head_dim = num(cfg, "head_dim").unwrap_or(hidden / heads);
+            let global = rope_params(cfg, Some("full_attention"));
+            let local = rope_params(cfg, Some("sliding_attention"));
+            if let Some(theta) = local.theta {
+                set_meta(&mut plan.meta, &format!("{arch}.rope.freq_base_swa"), Meta::F32(theta as f32));
+                let local_dims = (head_dim as f64 * flt(&local.raw, "partial_rotary_factor").unwrap_or(1.0)).round() as u64;
+                set_meta(&mut plan.meta, &format!("{arch}.rope.dimension_count_swa"), Meta::U32(local_dims as u32));
+            }
+            if let Some(p) = flt(&global.raw, "partial_rotary_factor").filter(|p| *p > 0.0 && (*p - 1.0).abs() > 1e-9) {
+                let angles = ((head_dim as f64 * p) / 2.0).round() as usize;
+                let half = (head_dim / 2) as usize;
+                if angles > 0 && angles < half {
+                    set_meta(&mut plan.meta, &format!("{arch}.rope.dimension_count"), Meta::U32(head_dim as u32));
+                    let mut divisors = vec![1.0f32; angles];
+                    divisors.resize(half, 1.0e30);
+                    plan.synthesized.push(("rope_freqs.weight".to_owned(), divisors));
+                }
+            }
+        }
         let kernel = num(cfg, "conv_L_cache").unwrap_or(3);
         if kernel == 0 || kernel > u32::MAX as u64 {
             return Err("LFM2 conv_L_cache must be a positive u32".into());
@@ -887,7 +918,7 @@ impl Plan {
             .and_then(Value::as_str)
             .ok_or("config.json requires model_type")?
             .to_ascii_lowercase();
-        if matches!(raw.as_str(), "lfm2" | "lfm2_moe") {
+        if matches!(raw.as_str(), "lfm2" | "lfm2_moe" | "lfm3") {
             return Self::from_lfm2(cfg);
         }
         if raw == "recurrent_gemma" {
@@ -963,7 +994,7 @@ impl Plan {
         if raw == "longcat_flash" || raw == "longcat_flash_ngram" {
             return crate::longcat::plan(cfg);
         }
-        if raw.starts_with("qwen4_exp") {
+        if raw.starts_with("qwen4_exp") || matches!(raw.as_str(), "qwen4" | "qwen4_text" | "qwen4_moe" | "qwen4_moe_text") {
             return crate::qwen4_exp::plan(cfg);
         }
         if matches!(raw.as_str(), "minimax_m3_vl_text" | "minimax_m3_text" | "minimax_m3") {
@@ -974,7 +1005,7 @@ impl Plan {
         }
         let glm5next = matches!(raw.as_str(), "glm5_next" | "glm5_next_text");
         let ling_hybrid = glm5next || raw == "bailing_hybrid" && cfg.get("layer_types").and_then(Value::as_array).is_some_and(|t| t.iter().any(|v| v.as_str() == Some("linear_attention")));
-        if ling_hybrid || matches!(raw.as_str(), "kimi_linear" | "kimi_k3" | "bailing_moe_v3" | "bailingmoev3" | "ling3" | "ling" | "glm5_flash" | "glm_5_3_flash" | "glm5_next") {
+        if ling_hybrid || matches!(raw.as_str(), "kimi_linear" | "kimi_k3" | "bailing_moe_v3" | "bailingmoev3" | "bailing_moe_v3_vl" | "ling3" | "ling" | "glm5_flash" | "glm_5_3_flash" | "glm5_next") {
             return crate::kimi_linear::plan(cfg);
         }
         if matches!(raw.as_str(), "step3p5" | "step3p7_text") {
@@ -1036,6 +1067,7 @@ impl Plan {
                         | "sarvam_moe"
                         | "trinity"
                         | "glm4_moe"
+                        | "minicpm5_moe"
                         | "dots1"
                         | "minimax_m2"
                         | "ernie4_5_moe"
@@ -1630,7 +1662,7 @@ impl Plan {
                 || arch == "bailing_moe"
                 || matches!(
                     raw.as_str(),
-                    "glm4_moe" | "dots1" | "solar_open" | "exaone_moe" | "g9v3" | "deepseek" | "xverse_moe" | "xverse"
+                    "glm4_moe" | "minicpm5_moe" | "dots1" | "solar_open" | "exaone_moe" | "g9v3" | "deepseek" | "xverse_moe" | "xverse"
                 )
             {
                 let per = num(cfg, "moe_intermediate_size").unwrap_or(inter);
@@ -2135,7 +2167,7 @@ impl Plan {
                 .map(|i| match raw.as_str() {
                     "deepseek_v2" | "deepseek_v3" | "kimi_k2" | "glm4_moe" | "dots1"
                     | "mistral4" | "g9v3" | "deepseek" | "bailing_moe" | "bailing_hybrid" => i >= num(cfg, "first_k_dense_replace").unwrap_or(0),
-                    "hy_v3" | "exaone_moe" | "glm4_moe_lite" | "deepseek_v32" | "glm_moe_dsa" | "mellum" | "laguna" | "mimo_v2_flash" => cfg
+                    "hy_v3" | "exaone_moe" | "glm4_moe_lite" | "minicpm5_moe" | "deepseek_v32" | "glm_moe_dsa" | "mellum" | "laguna" | "mimo_v2_flash" => cfg
                         .get("mlp_layer_types")
                         .and_then(Value::as_array)
                         .and_then(|a| a.get(i as usize))
@@ -2701,6 +2733,8 @@ impl Plan {
             || n.starts_with("model.vision_tower.")
             || n.starts_with("multi_modal_projector.")
             || n.starts_with("model.multi_modal_projector.")
+            || n.starts_with("linear_proj.")
+            || n.starts_with("model.linear_proj.")
             || n.starts_with("model.vision_")
             || n.starts_with("vision_model.")
             || n.starts_with("vit_large_projector.")
@@ -2978,9 +3012,12 @@ impl Plan {
                     "feed_forward.gate.weight" if self.arch == "lfm2moe" => "ffn_gate_inp.weight",
                     "feed_forward.expert_bias" if self.arch == "lfm2moe" => "exp_probs_b.bias",
                     "operator_norm.weight" => "attn_norm.weight",
+                    "post_operator_norm.weight" => "post_attention_norm.weight",
                     "ffn_norm.weight" => "ffn_norm.weight",
+                    "post_ffn_norm.weight" => "post_ffw_norm.weight",
                     "self_attn.q_layernorm.weight" => "attn_q_norm.weight",
                     "self_attn.k_layernorm.weight" => "attn_k_norm.weight",
+                    "self_attn.gate_proj.weight" => "attn_gate.weight",
                     "self_attn.out_proj.weight" => "attn_output.weight",
                     "conv.in_proj.weight" => "shortconv_in.weight",
                     "conv.in_proj.bias" => "shortconv_in.bias",
@@ -3768,5 +3805,107 @@ mod tests {
         assert_eq!(dp.map("fc.weight").unwrap(), Mapped::Tensor { name: "dspine.fc.weight".into(), add: 0.0 });
         assert_eq!(dp.map("selected_prefix_bridge.codebook").unwrap(), Mapped::Tensor { name: "dspine.bridge.codebook".into(), add: 0.0 });
         assert_eq!(dp.map("draft_block_causal_version").unwrap(), Mapped::Skip);
+    }
+
+    #[test]
+    fn lfm3_minicpm5_nanbeige_and_nemotron35_plans_are_supported() {
+        let lfm3 = json!({
+            "model_type": "lfm3",
+            "hidden_size": 128,
+            "intermediate_size": 384,
+            "num_hidden_layers": 4,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "head_dim": 32,
+            "vocab_size": 1000,
+            "conv_L_cache": 7,
+            "conv_bias": false,
+            "sliding_window": 256,
+            "use_sandwich_norm": true,
+            "layer_types": ["conv", "full_attention", "sliding_attention", "conv"],
+            "rope_parameters": {
+                "full_attention": {"rope_type": "default", "rope_theta": 1_000_000.0, "partial_rotary_factor": 0.5},
+                "sliding_attention": {"rope_type": "default", "rope_theta": 10_000.0}
+            }
+        });
+        let p_lfm3 = Plan::from_config(&lfm3).unwrap();
+        assert_eq!(p_lfm3.arch, "lfm2");
+        assert_eq!(p_lfm3.kinds, b"CASC");
+        let meta_lfm3 = |k: &str| p_lfm3.meta.iter().find(|(n, _)| n == k).map(|(_, v)| v);
+        assert!(matches!(meta_lfm3("lfm2.feed_forward_length"), Some(Meta::U32(384))));
+        assert!(matches!(meta_lfm3("lfm2.shortconv.kernel"), Some(Meta::U32(7))));
+        assert!(matches!(meta_lfm3("lfm2.attention.sliding_window"), Some(Meta::U32(256))));
+        assert!(matches!(meta_lfm3("lfm2.rope.freq_base_swa"), Some(Meta::F32(v)) if (*v - 10_000.0).abs() < 1e-3));
+        assert!(matches!(meta_lfm3("lfm2.rope.dimension_count"), Some(Meta::U32(32))));
+        assert!(matches!(meta_lfm3("lfm2.rope.dimension_count_swa"), Some(Meta::U32(32))));
+        assert!(p_lfm3.synthesized.iter().any(|(n, v)| n == "rope_freqs.weight" && v.len() == 16 && v[0] == 1.0 && v[8] > 1e20));
+        assert_eq!(p_lfm3.map("model.layers.1.post_operator_norm.weight").unwrap(), Mapped::Tensor { name: "blk.1.post_attention_norm.weight".into(), add: 0.0 });
+        assert_eq!(p_lfm3.map("model.layers.1.post_ffn_norm.weight").unwrap(), Mapped::Tensor { name: "blk.1.post_ffw_norm.weight".into(), add: 0.0 });
+        assert_eq!(p_lfm3.map("model.layers.1.self_attn.gate_proj.weight").unwrap(), Mapped::Tensor { name: "blk.1.attn_gate.weight".into(), add: 0.0 });
+
+        let minicpm5 = json!({
+            "model_type": "minicpm5_moe",
+            "hidden_size": 128,
+            "intermediate_size": 512,
+            "moe_intermediate_size": 64,
+            "num_hidden_layers": 3,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "head_dim": 32,
+            "vocab_size": 1000,
+            "n_routed_experts": 8,
+            "n_shared_experts": 1,
+            "num_experts_per_tok": 2,
+            "first_k_dense_replace": 1,
+            "routed_scaling_factor": 3.66,
+            "norm_topk_prob": true,
+            "use_gated_attention": true,
+            "rope_theta": 5_000_000.0,
+            "tie_word_embeddings": false
+        });
+        let p_mcpm5 = Plan::from_config(&minicpm5).unwrap();
+        assert_eq!(p_mcpm5.arch, "glm4moe");
+        assert_eq!(p_mcpm5.moe_layers, vec![false, true, true]);
+        assert!(p_mcpm5.meta.iter().any(|(n, v)| n == "glm4moe.expert_gating_func" && matches!(v, Meta::U32(2))));
+        assert!(p_mcpm5.meta.iter().any(|(n, v)| n == "glm4moe.expert_shared_count" && matches!(v, Meta::U32(1))));
+        assert_eq!(p_mcpm5.map("model.layers.0.mlp.gate_proj.weight").unwrap(), Mapped::Tensor { name: "blk.0.ffn_gate.weight".into(), add: 0.0 });
+        assert_eq!(p_mcpm5.map("model.layers.1.mlp.gate.e_score_correction_bias").unwrap(), Mapped::Tensor { name: "blk.1.exp_probs_b.bias".into(), add: 0.0 });
+
+        let nanbeige = json!({
+            "model_type": "llama",
+            "hidden_size": 256,
+            "intermediate_size": 512,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "kv_channels": 64,
+            "vocab_size": 1000,
+            "max_position_embeddings": 524288
+        });
+        let p_nb = Plan::from_config(&nanbeige).unwrap();
+        assert_eq!(p_nb.arch, "llama");
+
+        let nemotron35 = json!({
+            "model_type": "nemotron_h",
+            "hidden_size": 128,
+            "intermediate_size": 256,
+            "moe_intermediate_size": 64,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "head_dim": 32,
+            "mamba_num_heads": 4,
+            "mamba_head_dim": 32,
+            "ssm_state_size": 16,
+            "n_routed_experts": 8,
+            "num_experts_per_tok": 2,
+            "moe_shared_expert_intermediate_size": 64,
+            "num_nextn_predict_layers": 1,
+            "vocab_size": 1000,
+            "layers_block_type": ["mamba", "moe", "attention", "moe"],
+            "mtp_layers_block_type": ["attention"]
+        });
+        let p_nem = Plan::from_config(&nemotron35).unwrap();
+        assert_eq!(p_nem.arch, "nemotron_h_moe");
+        assert_eq!(p_nem.kinds, b"ME*E");
     }
 }

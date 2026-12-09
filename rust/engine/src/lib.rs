@@ -246,5 +246,6 @@ pub mod import;
 pub mod kv_format;
 pub mod kv_geometry;
 pub mod catalog;
+pub mod diffusion;
 pub mod ppl;
 pub use rust_decoder::{LayerStateSnapshot, RecurrentState, SequenceSnapshot};

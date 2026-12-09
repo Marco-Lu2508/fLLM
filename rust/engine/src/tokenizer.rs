@@ -626,13 +626,13 @@ fn pre_patterns(pre_type: &str) -> Option<&'static [&'static str]> {
         r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
     ];
     match pre_type {
-        "llama-bpe" | "llama3" | "dbrx" | "smaug-bpe" | "llama-v3" | "falcon3" | "falcon-h1" | "pixtral" | "midm-2.0" | "lfm2" | "jina-v5-nano" | "chatglm-bpe" | "glm4" | "glm5" => Some(&[LLAMA3]),
-        "qwen2" | "qwen35" | "qwen3" | "deepseek-r1-qwen" | "kormo" | "f2llmv2" | "stablelm2" | "megrez" | "hunyuan" | "grok-2" | "solar-open" => Some(&[QWEN2]),
+        "llama-bpe" | "llama3" | "dbrx" | "smaug-bpe" | "llama-v3" | "falcon3" | "falcon-h1" | "pixtral" | "midm-2.0" | "lfm2" | "lfm3" | "jina-v5-nano" | "chatglm-bpe" | "glm4" | "glm5" => Some(&[LLAMA3]),
+        "qwen2" | "qwen35" | "qwen3" | "qwen4" | "deepseek-r1-qwen" | "kormo" | "f2llmv2" | "stablelm2" | "megrez" | "hunyuan" | "grok-2" | "solar-open" => Some(&[QWEN2]),
         "k2-horizon" | "k2_horizon" => Some(&[K2]),
         "gpt-4o" | "llama4" | "kimi-k2" | "minimax-m2" | "kanana2" | "talkie" | "inkling2" => Some(&[GPT4O]),
         "deepseek-v3" | "hunyuan-dense" | "hy_v4" | "joyai-llm" => Some(&DEEPSEEK3),
         "default" => Some(&DEFAULT),
-        "minicpm5" => Some(&MINICPM5),
+        "minicpm5" | "minicpm5_moe" | "minicpm5-moe" => Some(&MINICPM5),
         "deepseek-llm" => Some(&DEEPSEEK_LLM),
         "deepseek-coder" => Some(&DEEPSEEK_CODER),
         "spark2_5" => Some(&SPARK2_5),
@@ -730,9 +730,13 @@ fn build_legacy_bpe(
                 .then(|| (left.to_owned(), right.to_owned()))
         })
         .collect::<Vec<_>>();
+    let ignore_merges = metadata
+        .get("tokenizer.ggml.ignore_merges")
+        .and_then(Value::as_bool)
+        .unwrap_or(pre_type == "qwen4");
     let model = BPE::builder()
         .vocab_and_merges(vocab, merges)
-        .ignore_merges(false)
+        .ignore_merges(ignore_merges)
         .build()
         .map_err(|error| format!("cannot build GGUF BPE tokenizer: {error}"))?;
     let mut tokenizer = Tokenizer::new(model);
@@ -1294,7 +1298,7 @@ fn default_add_bos(model: Option<&str>, pre: Option<&str>, has_bos: bool) -> boo
         || matches!(
             pre,
             Some(
-                "llama3" | "llama-v3" | "llama-bpe" | "falcon3" | "falcon-h1" | "pixtral" | "midm-2.0" | "lfm2"
+                "llama3" | "llama-v3" | "llama-bpe" | "falcon3" | "falcon-h1" | "pixtral" | "midm-2.0" | "lfm2" | "lfm3"
                     | "jina-v5-nano" | "tekken" | "chameleon"
             )
         );

@@ -24,7 +24,11 @@ fn first<'a>(cfg: &'a Value, keys: &[&str]) -> Option<&'a Value> {
 /// Ling-3.0 (`bailing_hybrid`): the same layer mix, but rotary latent attention with a head-wise output gate and direct (not low-rank)
 /// forget and output gate projections of the linear-attention layers.
 pub(crate) fn is_ling(cfg: &Value) -> bool {
-    cfg.get("model_type").and_then(Value::as_str) == Some("bailing_hybrid") || cfg.get("_ling").and_then(Value::as_bool) == Some(true)
+    matches!(
+        cfg.get("model_type").and_then(Value::as_str),
+        Some("bailing_hybrid" | "bailing_moe_v3" | "bailingmoev3" | "bailing_moe_v3_vl" | "ling3")
+    ) || cfg.get("_ling").and_then(Value::as_bool) == Some(true)
+        || cfg.get("layer_group_size").is_some_and(|v| !v.is_null())
 }
 
 /// GLM-5-Next text model (`glm5_next`): the same layer mix with NoPE latent attention, the k-pool indexer and manifold-constrained
@@ -77,6 +81,10 @@ pub(crate) fn kda_layers(cfg: &Value) -> Result<Vec<bool>, String> {
                 }
             }
             flags.into_iter().map(|f| f.ok_or_else(|| "linear_attn_config leaves a layer without a type".to_owned())).collect()
+        }
+        _ if num(cfg, "layer_group_size").is_some_and(|g| g >= 2) => {
+            let group = num(cfg, "layer_group_size").unwrap() as usize;
+            Ok((0..layers).map(|i| (i + 1) % group != 0).collect())
         }
         // the default of the configuration class: every fourth layer after the first is full attention
         _ => Ok((0..layers).map(|i| !(i > 0 && i % 4 == 0)).collect()),
@@ -149,8 +157,18 @@ pub(crate) fn plan(cfg: &Value) -> Result<Plan, String> {
         }
     }
     let attn = attn_config(cfg);
-    let pick = |hub: &str, hf: &str, default: u64| attn.get(hub).and_then(Value::as_u64).or_else(|| num(cfg, hf)).unwrap_or(default);
-    let (heads, head_dim, kernel) = (pick("num_heads", "linear_num_heads", 32), pick("head_dim", "linear_head_dim", 128), pick("short_conv_kernel_size", "linear_conv_kernel_dim", 4));
+    let pick = |hub: &str, hf: &str, ling_key: Option<&str>, default: u64| {
+        attn.get(hub)
+            .and_then(Value::as_u64)
+            .or_else(|| num(cfg, hf))
+            .or_else(|| ling_key.filter(|_| is_ling(cfg)).and_then(|k| num(cfg, k)))
+            .unwrap_or(default)
+    };
+    let (heads, head_dim, kernel) = (
+        pick("num_heads", "linear_num_heads", Some("num_attention_heads"), 32),
+        pick("head_dim", "linear_head_dim", Some("head_dim"), 128),
+        pick("short_conv_kernel_size", "linear_conv_kernel_dim", Some("short_conv_kernel_size"), 4),
+    );
     if kernel < 2 {
         return Err("the KDA short convolution needs at least two taps".into());
     }
@@ -464,5 +482,43 @@ mod tests {
         let mut c = hub();
         c["mla_use_nope"] = false.into();
         assert!(config(&c).is_err());
+    }
+
+    #[test]
+    fn ling32_vl_uses_layer_group_size_and_head_defaults() {
+        let cfg = json!({
+            "model_type": "bailing_moe_v3_vl",
+            "hidden_size": 64,
+            "intermediate_size": 128,
+            "moe_intermediate_size": 32,
+            "num_hidden_layers": 16,
+            "num_attention_heads": 8,
+            "num_key_value_heads": 8,
+            "head_dim": 16,
+            "kv_lora_rank": 16,
+            "q_lora_rank": 24,
+            "qk_nope_head_dim": 8,
+            "qk_rope_head_dim": 4,
+            "v_head_dim": 8,
+            "num_experts": 8,
+            "num_experts_per_tok": 2,
+            "moe_shared_expert_intermediate_size": 32,
+            "first_k_dense_replace": 2,
+            "layer_group_size": 8,
+            "short_conv_kernel_size": 4,
+            "routed_scaling_factor": 2.5,
+            "norm_topk_prob": true,
+            "vocab_size": 1000
+        });
+        assert!(is_ling(&cfg));
+        let p = plan(&cfg).unwrap();
+        assert_eq!(p.arch, "kimi-linear");
+        assert_eq!(p.kinds, b"KKKKKKKAKKKKKKKA");
+        let get = |k: &str| p.meta.iter().find(|(n, _)| n == &format!("kimi-linear.{k}")).map(|(_, v)| v.clone());
+        assert!(matches!(get("kda.head_count"), Some(Meta::U32(8))));
+        assert!(matches!(get("kda.head_dim"), Some(Meta::U32(16))));
+        assert!(matches!(get("ssm.conv_kernel"), Some(Meta::U32(4))));
+        assert!(matches!(get("attention.mla_no_rope"), Some(Meta::Bool(false))));
+        assert_eq!(p.map("linear_proj.weight").unwrap(), Mapped::Skip);
     }
 }

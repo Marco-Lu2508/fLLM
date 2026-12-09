@@ -11,6 +11,7 @@ pub(super) mod batches;
 pub(super) mod extract;
 pub(super) mod llamacpp;
 pub(super) mod learn;
+pub(super) mod media;
 pub(super) mod memory;
 pub(super) mod npu;
 pub mod amd_npu;

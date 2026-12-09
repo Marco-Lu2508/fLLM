@@ -64,7 +64,7 @@
 
     // --- Thinking chip: what the loaded model can do, and the level chosen for this chat ---
     // @pure-begin
-    const THINKING_LEVELS = { off: 'Off', low: 'Low', medium: 'Medium', high: 'High' };
+    const THINKING_LEVELS = { off: 'Off', low: 'Low', medium: 'Medium', high: 'High', xhigh: 'Extra High' };
     const THINKING_NO_CAPS = { supported: false, control: 'none', variable: '', levels: [], default: 'off' };
 
     /** What the server says about thinking, as the page uses it. `remote`: a model of another provider (nothing is known about it). */

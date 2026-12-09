@@ -127,6 +127,8 @@ struct AppState {
     tracer: Arc<crate::telemetry::Tracer>,
     /// Identical requests that are in flight at the same time share one computation.
     coalesce: Arc<crate::cache::coalescer::Coalescer>,
+    /// Cached GPU backend & DiT projections shared across image/video generation requests.
+    pub(in crate::server) diffusion_cache: Arc<std::sync::Mutex<crate::diffusion::DeviceDiffusionCache>>,
 }
 
 enum WorkerCommand {
@@ -578,6 +580,9 @@ fn build(runtime: &InferenceRuntime, tokenizer: TokenizerBundle, config: ServerC
         draining: Arc::new(AtomicBool::new(false)),
         tracer: Arc::new(crate::telemetry::Tracer::from_env()),
         coalesce: crate::cache::coalescer::Coalescer::new(),
+        diffusion_cache: Arc::new(std::sync::Mutex::new(
+            crate::diffusion::DeviceDiffusionCache::from_runtime_backend(runtime.accelerator_backend()),
+        )),
     });
     let upload_limit = api::batches::max_upload_bytes();
     // the provider list follows the model FastFlowLM runs on an AMD NPU
@@ -735,6 +740,14 @@ fn build(runtime: &InferenceRuntime, tokenizer: TokenizerBundle, config: ServerC
         .route("/v1/batches/{id}", get(api::batches::get_batch))
         .route("/v1/batches/{id}/cancel", post(api::batches::cancel_batch))
         .route("/v1/images/embeddings", post(image_embeddings))
+        .route("/v1/images/generations", post(api::media::images_generations))
+        .route("/v1/videos/generations", post(api::media::videos_generations))
+        .route("/api/studio/media", get(api::media::list_media))
+        .route(
+            "/api/studio/media/file/{name}",
+            get(api::media::get_media_file).delete(api::media::delete_media_file),
+        )
+        .route("/api/studio/tune/recipe", post(api::media::tune_data_recipe))
         .route(
             "/v1/audio/transcriptions",
             post(audio_transcriptions).layer(DefaultBodyLimit::max(25 * 1024 * 1024)),

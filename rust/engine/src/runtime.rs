@@ -476,6 +476,10 @@ impl InferenceRuntime {
             && self.mtp.is_none()
             && self.dspine.is_none()
     }
+
+    pub fn accelerator_backend(&self) -> Option<std::sync::Arc<dyn crate::backend::Backend>> {
+        self.decoder.as_ref().and_then(|d| d.accelerator_backend())
+    }
     /// Starts a beam search (`use_beam_search`): `params.width` beams that share the prompt's KV blocks, pruned after every token
     /// by the summed log-probability (see `beam.rs` for the exact scoring). The finished hypotheses come out as token events
     /// through `take_beam_events` (`choice_index` = rank, best first), all at once when the search ends.
