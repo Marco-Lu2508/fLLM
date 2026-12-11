@@ -13,6 +13,8 @@
 #include "fp8_gemm.h"
 #include "hopper_util.h"
 int fllm_cublaslt_gemm_try(cudaStream_t s, const void *W, int kind, const float *X, float *Y, const float *bias, int rows, int cols, int batch);
+int fllm_cublaslt_gemm_try_strided(cudaStream_t s, const void *W, int kind, const float *X, float *Y, const float *bias, int rows, int cols, int batch, int c_ld);
+void *fllm_cublaslt_w16_buffer(cudaStream_t s, size_t bytes);
 #endif
 
 // ---------------------------------------------------------------------------------------------
@@ -202,21 +204,36 @@ gemv_dense_kernel(const uint8_t *__restrict__ W, const float *__restrict__ X, fl
         for (int u = 0; u < U; u++) {
             const int run = base + u * FLLM_WARP;
             if (run < runs) {
-                float w[16];
                 const uint32_t words[8] = {raw[u][0].x, raw[u][0].y, raw[u][0].z, raw[u][0].w, raw[u][1].x, raw[u][1].y, raw[u][1].z, raw[u][1].w};
-#pragma unroll
-                for (int i = 0; i < 8; i++) dense16_unpack(words[i], bf16, w[2 * i], w[2 * i + 1]);
-#pragma unroll
-                for (int b = 0; b < NB; b++) {
-                    const float4 *q = reinterpret_cast<const float4 *>(X + (size_t)(b0 + b) * cols + (size_t)run * 16);
-                    float x[16];
+                if constexpr (NB == 1) {
+                    const float4 *q = reinterpret_cast<const float4 *>(X + (size_t)b0 * cols + (size_t)run * 16);
 #pragma unroll
                     for (int i = 0; i < 4; i++) {
                         const float4 v = __ldg(q + i);
-                        x[4 * i] = v.x; x[4 * i + 1] = v.y; x[4 * i + 2] = v.z; x[4 * i + 3] = v.w;
+                        float w0, w1, w2, w3;
+                        dense16_unpack(words[2 * i], bf16, w0, w1);
+                        dense16_unpack(words[2 * i + 1], bf16, w2, w3);
+                        acc[0] = fmaf(w0, v.x, acc[0]);
+                        acc[0] = fmaf(w1, v.y, acc[0]);
+                        acc[0] = fmaf(w2, v.z, acc[0]);
+                        acc[0] = fmaf(w3, v.w, acc[0]);
                     }
+                } else {
+                    float w[16];
 #pragma unroll
-                    for (int i = 0; i < 16; i++) acc[b] = fmaf(w[i], x[i], acc[b]);
+                    for (int i = 0; i < 8; i++) dense16_unpack(words[i], bf16, w[2 * i], w[2 * i + 1]);
+#pragma unroll
+                    for (int b = 0; b < NB; b++) {
+                        const float4 *q = reinterpret_cast<const float4 *>(X + (size_t)(b0 + b) * cols + (size_t)run * 16);
+                        float x[16];
+#pragma unroll
+                        for (int i = 0; i < 4; i++) {
+                            const float4 v = __ldg(q + i);
+                            x[4 * i] = v.x; x[4 * i + 1] = v.y; x[4 * i + 2] = v.z; x[4 * i + 3] = v.w;
+                        }
+#pragma unroll
+                        for (int i = 0; i < 16; i++) acc[b] = fmaf(w[i], x[i], acc[b]);
+                    }
                 }
             }
         }
@@ -413,18 +430,18 @@ dense_skinny_kernel(const uint8_t *__restrict__ W, const void *__restrict__ X, v
 // are 16 blocks each) run in the last wave of the big one instead of after it.
 struct DenseSegs {
     const uint8_t *W[3];
-    float *Y[3];
+    void *Y[3];
     const float *bias[3];
     int rows[3];
     int end[3];  // first block after the segment
     int n;
 };
-template <bool BF16, int NT, int WARPS, int MT>
-__global__ void __launch_bounds__(WARPS * 32) dense_skinny_group_kernel(DenseSegs sg, const float *__restrict__ X, int cols, int batch) {
+template <bool BF16, int NT, int WARPS, int MT, bool XN = false, bool YN = false>
+__global__ void __launch_bounds__(WARPS * 32) dense_skinny_group_kernel(DenseSegs sg, const void *__restrict__ X, int cols, int batch) {
     int s = 0;
     while (s + 1 < sg.n && (int)blockIdx.x >= sg.end[s]) s++;
     const int begin = s ? sg.end[s - 1] : 0;
-    dense_skinny_core<BF16, NT, WARPS, MT>(sg.W[s], X, sg.Y[s], sg.bias[s], sg.rows[s], cols, batch, (int)blockIdx.x - begin, 0, cols >> 5);
+    dense_skinny_core<BF16, NT, WARPS, MT, dense_uf(MT), XN, YN>(sg.W[s], X, sg.Y[s], sg.bias[s], sg.rows[s], cols, batch, (int)blockIdx.x - begin, 0, cols >> 5);
 }
 
 // Split along the columns: block (x, y) sums the slabs of part y of the row tile x into its own slice of `part` (splits x batch x rows values), and
@@ -489,10 +506,78 @@ int fllm_dense_skinny_variant(int rows, int cols, int batch) {
     return variant;
 }
 
+// Single-token native narrow F16/BF16 GEMV: eliminates widen+narrow conversion kernels when tensor-core skinny declines (sm_75).
+template <bool BF16>
+__global__ void __launch_bounds__(128)
+gemv_dense_narrow_kernel(const uint8_t *__restrict__ W, const void *__restrict__ X, void *__restrict__ Y,
+                         const float *__restrict__ bias, int rows, int cols) {
+    const int tid = (int)threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int row = (int)blockIdx.x * 4 + warp;
+    if (row >= rows) return;
+    const uint4 *wr = reinterpret_cast<const uint4 *>(W + (size_t)row * cols * 2);
+    const uint4 *xr = reinterpret_cast<const uint4 *>(X);
+    const int vecs = cols >> 3;
+    float acc = 0.f;
+    int k = lane;
+    for (; k + 96 < vecs; k += 128) {
+        const uint4 w0 = __ldcs(wr + k);
+        const uint4 w1 = __ldcs(wr + k + 32);
+        const uint4 w2 = __ldcs(wr + k + 64);
+        const uint4 w3 = __ldcs(wr + k + 96);
+        const uint4 x0 = __ldg(xr + k);
+        const uint4 x1 = __ldg(xr + k + 32);
+        const uint4 x2 = __ldg(xr + k + 64);
+        const uint4 x3 = __ldg(xr + k + 96);
+        const uint4 wv[4] = {w0, w1, w2, w3};
+        const uint4 xv[4] = {x0, x1, x2, x3};
+#pragma unroll
+        for (int u = 0; u < 4; u++) {
+            const uint32_t wu[4] = {wv[u].x, wv[u].y, wv[u].z, wv[u].w};
+            const uint32_t xu[4] = {xv[u].x, xv[u].y, xv[u].z, xv[u].w};
+#pragma unroll
+            for (int p = 0; p < 4; p++) {
+                float wl, wh, xl, xh;
+                dense16_unpack(wu[p], BF16, wl, wh);
+                dense16_unpack(xu[p], BF16, xl, xh);
+                acc = fmaf(wl, xl, acc);
+                acc = fmaf(wh, xh, acc);
+            }
+        }
+    }
+    for (; k < vecs; k += 32) {
+        const uint4 w0 = __ldcs(wr + k);
+        const uint4 x0 = __ldg(xr + k);
+        const uint32_t wu[4] = {w0.x, w0.y, w0.z, w0.w};
+        const uint32_t xu[4] = {x0.x, x0.y, x0.z, x0.w};
+#pragma unroll
+        for (int p = 0; p < 4; p++) {
+            float wl, wh, xl, xh;
+            dense16_unpack(wu[p], BF16, wl, wh);
+            dense16_unpack(xu[p], BF16, xl, xh);
+            acc = fmaf(wl, xl, acc);
+            acc = fmaf(wh, xh, acc);
+        }
+    }
+    acc = warp_sum(acc);
+    if (lane == 0) {
+        const float sum = acc + (bias ? bias[row] : 0.f);
+        if constexpr (BF16) static_cast<__nv_bfloat16 *>(Y)[row] = __float2bfloat16(sum);
+        else static_cast<__half *>(Y)[row] = __float2half(sum);
+    }
+}
+
 template <bool bf16, bool XN, bool YN>
 static bool dense_skinny_launch(cudaStream_t s, const uint8_t *W, const void *X, void *Y, const float *bias, int rows, int cols, int batch) {
     if (bf16 && fllm_cc() < 80) return false;  // no BF16 tensor cores before Ampere
     const int variant = fllm_dense_skinny_variant(rows, cols, batch);
+    if (XN && YN && batch == 1 && variant == 0 && !fllm_exact_math() && (cols & 7) == 0 && rows > 0 &&
+        (reinterpret_cast<uintptr_t>(W) & 15) == 0 && (reinterpret_cast<uintptr_t>(X) & 15) == 0) {
+        static const bool no_narrow_gemv = getenv("FLLM_CUDA_NO_NARROW_GEMV") != nullptr;
+        if (!no_narrow_gemv) {
+            gemv_dense_narrow_kernel<bf16><<<dim3((rows + 3) / 4), 128, 0, s>>>(W, X, Y, bias, rows, cols);
+            return true;
+        }
+    }
     if (variant == 0) return false;
     if ((reinterpret_cast<uintptr_t>(W) & 15) != 0 || (reinterpret_cast<uintptr_t>(X) & 15) != 0) return false;
     if (batch > 16) {
@@ -521,7 +606,11 @@ static bool dense_skinny_launch(cudaStream_t s, const uint8_t *W, const void *X,
     // Turing (40 SMs on a T4) is about 5 % faster without the column split for 4 to 16 tokens (Qwen2.5-0.5B FP16: 1187 -> 1248 tokens/s at 8 parallel requests)
     static const bool no_split = getenv("FLLM_CUDA_NO_SKINNY_SPLIT") != nullptr || (fllm_cc() < 80 && getenv("FLLM_CUDA_SKINNY_SPLIT") == nullptr);
     int splits = 1;
-    if (!no_split && tiles < 512 && fllm_skinny_part != nullptr) {
+    if (fllm_cc() < 80 && batch > 8 && batch <= 20 && variant == 2 && tiles <= 80 && cols >= 4096 && fllm_skinny_part != nullptr &&
+        getenv("FLLM_CUDA_NO_SKINNY_SPLIT") == nullptr) {
+        splits = 5;
+        while (splits > 1 && (size_t)splits * batch * rows * sizeof(float) > fllm_skinny_part_bytes) splits--;
+    } else if (!no_split && tiles < 512 && fllm_skinny_part != nullptr) {
         splits = 1024 / tiles;
         if (splits > 8) splits = 8;
         if (splits > (cols >> 5) / 4) splits = (cols >> 5) / 4;
@@ -530,7 +619,8 @@ static bool dense_skinny_launch(cudaStream_t s, const uint8_t *W, const void *X,
     }
     if (splits > 1) {
         const dim3 grid(tiles, splits);
-        if (batch > 8 && variant == 2) dense_skinny_split_kernel<bf16, 2, 16, 2, XN><<<grid, 512, 0, s>>>(W, X, fllm_skinny_part, rows, cols, batch, splits);
+        if (batch > 8 && variant == 2 && fllm_cc() < 80) dense_skinny_split_kernel<bf16, 2, 4, 2, XN><<<grid, 128, 0, s>>>(W, X, fllm_skinny_part, rows, cols, batch, splits);
+        else if (batch > 8 && variant == 2) dense_skinny_split_kernel<bf16, 2, 16, 2, XN><<<grid, 512, 0, s>>>(W, X, fllm_skinny_part, rows, cols, batch, splits);
         else if (batch <= 8) dense_skinny_split_kernel<bf16, 1, 8, 1, XN><<<grid, 256, 0, s>>>(W, X, fllm_skinny_part, rows, cols, batch, splits);
         else dense_skinny_split_kernel<bf16, 2, 8, 1, XN><<<grid, 256, 0, s>>>(W, X, fllm_skinny_part, rows, cols, batch, splits);
         const size_t total = (size_t)batch * rows;
@@ -577,8 +667,8 @@ bool fllm_dense_skinny_narrow_try(cudaStream_t s, bool bf16, const void *W, cons
 // false (nothing launched) otherwise. All segments run with the tile of the smallest variant any of them asked for (the results are those of the separate
 // launches up to the order of the sums over the columns).
 bool fllm_dense_skinny_group_try(cudaStream_t s, uint32_t kind, int n, const void *const *W, void *const *Y, const void *const *bias, const int *rows, int cols,
-                                 int batch, const float *X) {
-    if (n < 2 || n > 3 || (kind != KIND_BF16 && kind != KIND_F16) || (reinterpret_cast<uintptr_t>(X) & 15) != 0 || batch > 16) return false;
+                                 int batch, const void *X, bool x_narrow, bool y_narrow) {
+    if (n < 2 || n > 3 || (kind != KIND_BF16 && kind != KIND_F16) || (reinterpret_cast<uintptr_t>(X) & 15) != 0 || batch > 16 || x_narrow != y_narrow) return false;
     if (kind == KIND_BF16 && fllm_cc() < 80) return false;
     int variant = 2;
     for (int i = 0; i < n; i++) {
@@ -592,14 +682,25 @@ bool fllm_dense_skinny_group_try(cudaStream_t s, uint32_t kind, int n, const voi
     int blocks = 0;
     for (int i = 0; i < n; i++) {
         sg.W[i] = static_cast<const uint8_t *>(W[i]);
-        sg.Y[i] = static_cast<float *>(Y[i]);
+        sg.Y[i] = Y[i];
         sg.bias[i] = static_cast<const float *>(bias[i]);
         sg.rows[i] = rows[i];
         blocks += big ? (rows[i] + 31) / 32 : (rows[i] + 15) / 16;
         sg.end[i] = blocks;
     }
     const bool bf16 = kind == KIND_BF16;
-    if (big) {
+    if (x_narrow) {
+        if (big) {
+            if (bf16) dense_skinny_group_kernel<true, 2, 16, 2, true, true><<<dim3(blocks), 512, 0, s>>>(sg, X, cols, batch);
+            else dense_skinny_group_kernel<false, 2, 16, 2, true, true><<<dim3(blocks), 512, 0, s>>>(sg, X, cols, batch);
+        } else if (batch <= 8) {
+            if (bf16) dense_skinny_group_kernel<true, 1, 8, 1, true, true><<<dim3(blocks), 256, 0, s>>>(sg, X, cols, batch);
+            else dense_skinny_group_kernel<false, 1, 8, 1, true, true><<<dim3(blocks), 256, 0, s>>>(sg, X, cols, batch);
+        } else {
+            if (bf16) dense_skinny_group_kernel<true, 2, 8, 1, true, true><<<dim3(blocks), 256, 0, s>>>(sg, X, cols, batch);
+            else dense_skinny_group_kernel<false, 2, 8, 1, true, true><<<dim3(blocks), 256, 0, s>>>(sg, X, cols, batch);
+        }
+    } else if (big) {
         if (bf16) dense_skinny_group_kernel<true, 2, 16, 2><<<dim3(blocks), 512, 0, s>>>(sg, X, cols, batch);
         else dense_skinny_group_kernel<false, 2, 16, 2><<<dim3(blocks), 512, 0, s>>>(sg, X, cols, batch);
     } else if (batch <= 8) {
@@ -722,6 +823,76 @@ gemv_f32_small_kernel(const float *__restrict__ W, const float *__restrict__ X, 
     }
 }
 
+#if !defined(__HIPCC__)
+static constexpr bool kind_is_qdequant_lt(int kind) {
+    return kind == KIND_Q4_K || kind == KIND_Q5_K || kind == KIND_Q6_K || kind == KIND_Q2_K || kind == KIND_Q3_K ||
+           kind == KIND_IQ2_XXS || kind == KIND_IQ2_XS || kind == KIND_IQ2_S || kind == KIND_IQ3_XXS ||
+           kind == KIND_IQ3_S || kind == KIND_IQ1_S || kind == KIND_IQ4_NL || kind == KIND_Q4_0 ||
+           kind == KIND_Q4_1 || kind == KIND_Q5_0 || kind == KIND_Q5_1 || kind == KIND_Q8_0;
+}
+
+template <int KIND>
+__global__ void dequant_to_f16_kernel(const uint8_t *__restrict__ W, __half2 *__restrict__ out, int r0, int nr, int cols) {
+    const int runs_per_row = cols >> 4;
+    const size_t total_runs = (size_t)nr * runs_per_row;
+    const size_t rb = kind_row_bytes(KIND, cols);
+    for (size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x; idx < total_runs; idx += (size_t)gridDim.x * blockDim.x) {
+        const int lr = (int)(idx / runs_per_row);
+        const int run = (int)(idx % runs_per_row);
+        float v[16];
+        decode16<KIND>(W + (size_t)(r0 + lr) * rb, run, cols, v);
+        __half2 *dst = out + ((size_t)lr * runs_per_row + run) * 8;
+        union { uint4 u; __half2 h[4]; } p0, p1;
+#pragma unroll
+        for (int i = 0; i < 4; i++) {
+            p0.h[i] = __floats2half2_rn(v[2 * i], v[2 * i + 1]);
+            p1.h[i] = __floats2half2_rn(v[8 + 2 * i], v[8 + 2 * i + 1]);
+        }
+        uint4 *dst4 = reinterpret_cast<uint4 *>(dst);
+        dst4[0] = p0.u;
+        dst4[1] = p1.u;
+    }
+}
+
+template <int KIND>
+static int qdequant_cublaslt_try(cudaStream_t s, const uint8_t *W, const float *&X, float *Y, const float *bias,
+                                 int rows, int cols, int batch) {
+    if constexpr (!kind_is_qdequant_lt(KIND)) {
+        return -1;
+    } else {
+        static const bool disabled = getenv("FLLM_CUDA_NO_QDEQUANT_LT") != nullptr;
+        if (disabled || fllm_exact_math() || fllm_cc() < 75 || batch < 96) return -1;
+        if (rows <= 0 || cols <= 0 || (rows & 7) != 0 || (cols & 15) != 0 || (cols % kind_block_elems(KIND)) != 0) return -1;
+        if ((reinterpret_cast<uintptr_t>(X) & 15) != 0 || (reinterpret_cast<uintptr_t>(Y) & 15) != 0) return -1;
+        constexpr size_t kMaxW16 = (size_t)64 << 20;
+        size_t chunk_rows = kMaxW16 / ((size_t)cols * 2);
+        chunk_rows &= ~size_t(7);
+        if (chunk_rows < 64) return -1;
+        if (chunk_rows > (size_t)rows) chunk_rows = (size_t)rows;
+        const bool multi = chunk_rows < (size_t)rows;
+        if (multi) {
+            const char *y_lo = reinterpret_cast<const char *>(Y), *y_hi = y_lo + (size_t)batch * rows * sizeof(float);
+            const char *x_lo = reinterpret_cast<const char *>(X), *x_hi = x_lo + (size_t)batch * cols * sizeof(float);
+            if (y_lo < x_hi && x_lo < y_hi) return -1;
+            if (fllm_glu_up != nullptr) X = glu_recover(s, X, batch, cols);
+        }
+        const size_t w_bytes = chunk_rows * (size_t)cols * 2;
+        void *w16 = fllm_cublaslt_w16_buffer(s, w_bytes);
+        if (!w16) return -1;
+        for (int r0 = 0; r0 < rows; r0 += (int)chunk_rows) {
+            const int nr = (rows - r0 < (int)chunk_rows) ? (rows - r0) : (int)chunk_rows;
+            const size_t total_runs = (size_t)nr * (cols >> 4);
+            const unsigned grid = (unsigned)((total_runs + 255) / 256 > 4096 ? 4096 : (total_runs + 255) / 256);
+            dequant_to_f16_kernel<KIND><<<grid, 256, 0, s>>>(W, static_cast<__half2 *>(w16), r0, nr, cols);
+            const float *b_ptr = bias ? (bias + r0) : nullptr;
+            const int rc = fllm_cublaslt_gemm_try_strided(s, w16, KIND_F16, X, Y + r0, b_ptr, nr, cols, batch, rows);
+            if (rc != 0) return rc;
+        }
+        return 0;
+    }
+}
+#endif
+
 template <int KIND>
 static int launch_kind(cudaStream_t s, const uint8_t *W, const float *X, float *Y, const float *bias,
                        int rows, int cols, int batch, void *x16, size_t x16_bytes) {
@@ -745,7 +916,7 @@ static int launch_kind(cudaStream_t s, const uint8_t *W, const float *X, float *
     // single tokens and a few concurrent users on the 32-value formats: integer dot products with int8 activations
     static const bool no_mmvq_leg = getenv("FLLM_CUDA_NO_MMVQ") != nullptr || getenv("FLLM_CUDA_NO_MMVQ_LEG") != nullptr;
     if (!no_mmvq_leg && (KIND == KIND_Q4_0 || KIND == KIND_Q4_1 || KIND == KIND_Q5_0 || KIND == KIND_Q5_1 || FLLM_LUT_KIND(KIND) ||
-                         KIND == KIND_Q8_0) &&
+                         KIND == KIND_Q8_0 || KIND == KIND_Q2_0) &&
         batch <= 4 && !fllm_exact_math() && fllm_mmvq_leg_try(s, W, KIND, X, Y, bias, rows, cols, batch, x16, x16_bytes))
         return fllm_check_launch("linear");
     if (kind_is_iq_or_kextra(KIND) && KIND != KIND_IQ1_M && batch <= fllm_mmvq_x_maxb() && !fllm_exact_math() &&
@@ -787,6 +958,10 @@ static int launch_kind(cudaStream_t s, const uint8_t *W, const float *X, float *
     // Q8_0 prompts on the int8 tensor cores (int8_gemm.cu, FLLM_INT8_GEMM=1)
     if (KIND == KIND_Q8_0 && batch >= 16) {
         const int rc = fllm_int8_q8_try(s, W, X, Y, bias, rows, cols, batch);
+        if (rc >= 0) return rc;
+    }
+    if (batch >= 96) {
+        const int rc = qdequant_cublaslt_try<KIND>(s, W, X, Y, bias, rows, cols, batch);
         if (rc >= 0) return rc;
     }
 #endif

@@ -28,7 +28,8 @@ __device__ __forceinline__ void x_entry8_3(uint32_t *q, uint32_t g0, uint32_t g1
 }
 
 template <int KIND>
-__device__ __forceinline__ void x_run(const uint8_t *rp, int run, uint32_t *q, float &scale, float &off) {
+__device__ __forceinline__ void x_run(const uint8_t *rp, int run, uint32_t *q, float &scale, float &off,
+                                      const uint64_t *grid2 = kIq2xxsGrid, const uint8_t *signs = kIqSigns) {
     const uint8_t *b = rp + (size_t)(run >> 4) * kind_block_bytes(KIND);
     const int local = (run & 15) * 16;
     off = 0.f;
@@ -66,7 +67,7 @@ __device__ __forceinline__ void x_run(const uint8_t *rp, int run, uint32_t *q, f
 #pragma unroll
         for (int e = 0; e < 2; e++) {
             const int l = l0 + e;
-            x_entry8(q + 2 * e, kIq2xxsGrid[(lo >> (8 * l)) & 0xffu], kIqSigns[(hi >> (7 * l)) & 0x7fu]);
+            x_entry8(q + 2 * e, grid2[(lo >> (8 * l)) & 0xffu], signs[(hi >> (7 * l)) & 0x7fu]);
         }
         return;
     }
@@ -135,6 +136,16 @@ mmvq_x_kernel(const uint8_t *__restrict__ W, const int8_t *__restrict__ Xq, cons
               float *__restrict__ Y, const float *__restrict__ bias, int rows, int cols, int batch,
               const uint8_t *const *wtab = nullptr, const int32_t *ids = nullptr, int xdiv = 1,
               const float *const *btab = nullptr, const float *w_scales = nullptr) {
+    __shared__ uint64_t s_grid[KIND == KIND_IQ2_XXS ? 256 : 1];
+    __shared__ uint8_t s_signs[KIND == KIND_IQ2_XXS ? 128 : 1];
+    if constexpr (KIND == KIND_IQ2_XXS) {
+        s_grid[threadIdx.x] = kIq2xxsGrid[threadIdx.x];
+        s_grid[threadIdx.x + 128] = kIq2xxsGrid[threadIdx.x + 128];
+        s_signs[threadIdx.x] = kIqSigns[threadIdx.x];
+        __syncthreads();
+    }
+    const uint64_t *grid2 = KIND == KIND_IQ2_XXS ? s_grid : kIq2xxsGrid;
+    const uint8_t *signs = KIND == KIND_IQ2_XXS ? s_signs : kIqSigns;
     float ws = 1.f;
     if (wtab) {
         const int slot = blockIdx.y;
@@ -157,7 +168,7 @@ mmvq_x_kernel(const uint8_t *__restrict__ W, const int8_t *__restrict__ Xq, cons
     for (int run = lane; run < runs; run += 32) {
         uint32_t q[4];
         float scale, off;
-        x_run<KIND>(rp, run, q, scale, off);
+        x_run<KIND>(rp, run, q, scale, off, grid2, signs);
 #pragma unroll
         for (int b = 0; b < NB; b++) {
             if (b >= batch) break;
@@ -261,5 +272,97 @@ static int fllm_moe_linear_x_launch(cudaStream_t s, const void *const *tab, int 
         default: return fllm_set_error("moe_linear: unsupported weight type %d", kind);
     }
     return fllm_check_launch("moe_linear_x");
+}
+
+template <int KIND>
+__global__ void __launch_bounds__(128)
+mmvq_x_glu_kernel(const uint8_t *const *wtab_g, const uint8_t *const *wtab_u, const float *const *btab_g,
+                  const float *const *btab_u, const int8_t *__restrict__ Xq, const float2 *__restrict__ Xs,
+                  float *__restrict__ Y, const int32_t *__restrict__ ids, int rows, int cols, int xdiv, int glu_mode,
+                  float alpha, float limit, const float *w_scales) {
+    __shared__ uint64_t s_grid[KIND == KIND_IQ2_XXS ? 256 : 1];
+    __shared__ uint8_t s_signs[KIND == KIND_IQ2_XXS ? 128 : 1];
+    if constexpr (KIND == KIND_IQ2_XXS) {
+        s_grid[threadIdx.x] = kIq2xxsGrid[threadIdx.x];
+        s_grid[threadIdx.x + 128] = kIq2xxsGrid[threadIdx.x + 128];
+        s_signs[threadIdx.x] = kIqSigns[threadIdx.x];
+        __syncthreads();
+    }
+    const uint64_t *grid2 = KIND == KIND_IQ2_XXS ? s_grid : kIq2xxsGrid;
+    const uint8_t *signs = KIND == KIND_IQ2_XXS ? s_signs : kIqSigns;
+    const int slot = blockIdx.y;
+    const int e = ids[slot];
+    const uint8_t *Wg = wtab_g[e], *Wu = wtab_u[e];
+    const float *bg = btab_g ? btab_g[e] : nullptr;
+    const float *bu = btab_u ? btab_u[e] : nullptr;
+    const float ws = w_scales ? w_scales[e] : 1.f;
+    Xq += (size_t)(slot / xdiv) * cols;
+    Xs += (size_t)(slot / xdiv) * (cols >> 5);
+    Y += (size_t)slot * rows;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int row = blockIdx.x * 4 + warp;
+    if (row >= rows) return;
+    const size_t rb = kind_row_bytes(KIND, cols);
+    const uint8_t *rpg = Wg + (size_t)row * rb;
+    const uint8_t *rpu = Wu + (size_t)row * rb;
+    const int runs = cols >> 4;
+    float accg = 0.f, accu = 0.f;
+    for (int run = lane; run < runs; run += 32) {
+        const uint4 xv = __ldg(reinterpret_cast<const uint4 *>(Xq + (size_t)run * 16));
+        const float dx = __ldg(&Xs[run >> 1].x);
+        const int xsum = __dp4a(0x01010101, (int)xv.x, __dp4a(0x01010101, (int)xv.y,
+                          __dp4a(0x01010101, (int)xv.z, __dp4a(0x01010101, (int)xv.w, 0))));
+        uint32_t qg[4], qu[4];
+        float sg, og, su, ou;
+        x_run<KIND>(rpg, run, qg, sg, og, grid2, signs);
+        x_run<KIND>(rpu, run, qu, su, ou, grid2, signs);
+        int dg = __dp4a((int)qg[0], (int)xv.x, __dp4a((int)qg[1], (int)xv.y,
+                 __dp4a((int)qg[2], (int)xv.z, __dp4a((int)qg[3], (int)xv.w, 0))));
+        int du = __dp4a((int)qu[0], (int)xv.x, __dp4a((int)qu[1], (int)xv.y,
+                 __dp4a((int)qu[2], (int)xv.z, __dp4a((int)qu[3], (int)xv.w, 0))));
+        accg += dx * (sg * (float)dg - (og != 0.f ? og * (float)xsum : 0.f));
+        accu += dx * (su * (float)du - (ou != 0.f ? ou * (float)xsum : 0.f));
+    }
+    accg = warp_sum(accg);
+    accu = warp_sum(accu);
+    if (lane == 0) {
+        const float g = accg * ws + (bg ? bg[row] : 0.f);
+        const float u = accu * ws + (bu ? bu[row] : 0.f);
+        float val;
+        if (glu_mode == 2) {
+            const float gc = fminf(g, limit);
+            const float uc = fminf(fmaxf(u, -limit), limit);
+            val = (uc + 1.f) * gc / (1.f + expf(-alpha * gc));
+        } else if (glu_mode == 3) {
+            const float ub = limit > 0.f ? limit * tanhf(u / limit) : u;
+            val = alpha * tanhf(g / alpha) / (1.f + expf(-g)) * ub;
+        } else {
+            val = fllm_glu(g, u, glu_mode);
+        }
+        Y[row] = val;
+    }
+}
+
+static int fllm_moe_linear_glu_x_launch(cudaStream_t s, const void *const *wtab_gate, const void *const *wtab_up,
+                                        const void *const *btab_gate, const void *const *btab_up, int kind, const int32_t *ids,
+                                        const int8_t *xq, const float2 *xs, float *Y, int rows, int cols, int slots, int xdiv,
+                                        int glu_mode, float alpha, float limit, const float *w_scales) {
+    const dim3 block(128), grid((rows + 3) / 4, slots);
+    const uint8_t *const *wtg = reinterpret_cast<const uint8_t *const *>(wtab_gate);
+    const uint8_t *const *wtu = reinterpret_cast<const uint8_t *const *>(wtab_up);
+    const float *const *btg = reinterpret_cast<const float *const *>(btab_gate);
+    const float *const *btu = reinterpret_cast<const float *const *>(btab_up);
+    switch (kind) {
+        case KIND_Q2_K: mmvq_x_glu_kernel<KIND_Q2_K><<<grid, block, 0, s>>>(wtg, wtu, btg, btu, xq, xs, Y, ids, rows, cols, xdiv, glu_mode, alpha, limit, w_scales); break;
+        case KIND_Q3_K: mmvq_x_glu_kernel<KIND_Q3_K><<<grid, block, 0, s>>>(wtg, wtu, btg, btu, xq, xs, Y, ids, rows, cols, xdiv, glu_mode, alpha, limit, w_scales); break;
+        case KIND_IQ2_XXS: mmvq_x_glu_kernel<KIND_IQ2_XXS><<<grid, block, 0, s>>>(wtg, wtu, btg, btu, xq, xs, Y, ids, rows, cols, xdiv, glu_mode, alpha, limit, w_scales); break;
+        case KIND_IQ2_XS: mmvq_x_glu_kernel<KIND_IQ2_XS><<<grid, block, 0, s>>>(wtg, wtu, btg, btu, xq, xs, Y, ids, rows, cols, xdiv, glu_mode, alpha, limit, w_scales); break;
+        case KIND_IQ2_S: mmvq_x_glu_kernel<KIND_IQ2_S><<<grid, block, 0, s>>>(wtg, wtu, btg, btu, xq, xs, Y, ids, rows, cols, xdiv, glu_mode, alpha, limit, w_scales); break;
+        case KIND_IQ3_XXS: mmvq_x_glu_kernel<KIND_IQ3_XXS><<<grid, block, 0, s>>>(wtg, wtu, btg, btu, xq, xs, Y, ids, rows, cols, xdiv, glu_mode, alpha, limit, w_scales); break;
+        case KIND_IQ3_S: mmvq_x_glu_kernel<KIND_IQ3_S><<<grid, block, 0, s>>>(wtg, wtu, btg, btu, xq, xs, Y, ids, rows, cols, xdiv, glu_mode, alpha, limit, w_scales); break;
+        case KIND_IQ1_S: mmvq_x_glu_kernel<KIND_IQ1_S><<<grid, block, 0, s>>>(wtg, wtu, btg, btu, xq, xs, Y, ids, rows, cols, xdiv, glu_mode, alpha, limit, w_scales); break;
+        default: return fllm_set_error("moe_linear_glu: unsupported weight type %d", kind);
+    }
+    return fllm_check_launch("moe_linear_glu_x");
 }
 

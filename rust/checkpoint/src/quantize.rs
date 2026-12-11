@@ -83,12 +83,46 @@ impl QType {
     }
 }
 
+#[inline(always)]
 fn nearest_int(x: f32) -> i32 {
     x.round_ties_even() as i32
 }
 
+#[inline(always)]
 fn push_f16(out: &mut Vec<u8>, v: f32) {
     out.extend_from_slice(&f16::from_f32(v).to_bits().to_le_bytes());
+}
+
+#[inline(always)]
+fn quantize_row_inner<const AVX2: bool>(kind: QType, x: &[f32], out: &mut Vec<u8>) {
+    for block in x.chunks_exact(kind.block_elements()) {
+        match kind {
+            QType::Q4_0 => q4_0(block, out),
+            QType::Q4_1 => q4_1(block, out),
+            QType::Q5_0 => q5_0(block, out),
+            QType::Q5_1 => q5_1(block, out),
+            QType::Q8_0 => q8_0(block, out),
+            QType::Q2K => q2_k::<AVX2>(block, out),
+            QType::Q3K => q3_k::<AVX2>(block, out),
+            QType::Q4K => q45_k::<AVX2>(block, out, false),
+            QType::Q5K => q45_k::<AVX2>(block, out, true),
+            QType::Q6K => q6_k::<AVX2>(block, out),
+            QType::Mxfp4 => mxfp4(block, out),
+            QType::Nvfp4 => nvfp4(block, out),
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn quantize_row_avx2(kind: QType, x: &[f32], out: &mut Vec<u8>) {
+    quantize_row_inner::<true>(kind, x, out);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.1")]
+unsafe fn quantize_row_sse41(kind: QType, x: &[f32], out: &mut Vec<u8>) {
+    quantize_row_inner::<false>(kind, x, out);
 }
 
 /// Quantize `x` (a multiple of the block size) and append the blocks to `out`.
@@ -97,24 +131,22 @@ pub fn quantize_row(kind: QType, x: &[f32], out: &mut Vec<u8>) {
         x.len().is_multiple_of(kind.block_elements()),
         "row length is not a multiple of the block size"
     );
-    for block in x.chunks_exact(kind.block_elements()) {
-        match kind {
-            QType::Q4_0 => q4_0(block, out),
-            QType::Q4_1 => q4_1(block, out),
-            QType::Q5_0 => q5_0(block, out),
-            QType::Q5_1 => q5_1(block, out),
-            QType::Q8_0 => q8_0(block, out),
-            QType::Q2K => q2_k(block, out),
-            QType::Q3K => q3_k(block, out),
-            QType::Q4K => q45_k(block, out, false),
-            QType::Q5K => q45_k(block, out, true),
-            QType::Q6K => q6_k(block, out),
-            QType::Mxfp4 => mxfp4(block, out),
-            QType::Nvfp4 => nvfp4(block, out),
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
+        {
+            unsafe { quantize_row_avx2(kind, x, out) };
+            return;
+        }
+        if std::arch::is_x86_feature_detected!("sse4.1") {
+            unsafe { quantize_row_sse41(kind, x, out) };
+            return;
         }
     }
+    quantize_row_inner::<false>(kind, x, out);
 }
 
+#[inline(always)]
 fn q8_0(x: &[f32], out: &mut Vec<u8>) {
     let amax = x.iter().fold(0.0f32, |m, v| m.max(v.abs()));
     let d = amax / 127.0;
@@ -124,6 +156,7 @@ fn q8_0(x: &[f32], out: &mut Vec<u8>) {
 }
 
 /// Value with the largest magnitude, sign kept.
+#[inline(always)]
 fn signed_max(x: &[f32]) -> f32 {
     let mut amax = 0.0f32;
     let mut max = 0.0f32;
@@ -136,6 +169,7 @@ fn signed_max(x: &[f32]) -> f32 {
     max
 }
 
+#[inline(always)]
 fn q4_0(x: &[f32], out: &mut Vec<u8>) {
     let max = signed_max(x);
     let d = max / -8.0;
@@ -145,11 +179,13 @@ fn q4_0(x: &[f32], out: &mut Vec<u8>) {
     out.extend((0..16).map(|j| q(x[j]) | (q(x[j + 16]) << 4)));
 }
 
+#[inline(always)]
 fn min_max(x: &[f32]) -> (f32, f32) {
     x.iter()
         .fold((f32::MAX, f32::MIN), |(lo, hi), &v| (lo.min(v), hi.max(v)))
 }
 
+#[inline(always)]
 fn q4_1(x: &[f32], out: &mut Vec<u8>) {
     let (min, max) = min_max(x);
     let d = (max - min) / 15.0;
@@ -160,6 +196,7 @@ fn q4_1(x: &[f32], out: &mut Vec<u8>) {
     out.extend((0..16).map(|j| q(x[j]) | (q(x[j + 16]) << 4)));
 }
 
+#[inline(always)]
 fn q5_0(x: &[f32], out: &mut Vec<u8>) {
     let max = signed_max(x);
     let d = max / -16.0;
@@ -178,6 +215,7 @@ fn q5_0(x: &[f32], out: &mut Vec<u8>) {
     out.extend_from_slice(&qs);
 }
 
+#[inline(always)]
 fn q5_1(x: &[f32], out: &mut Vec<u8>) {
     let (min, max) = min_max(x);
     let d = (max - min) / 31.0;
@@ -197,9 +235,335 @@ fn q5_1(x: &[f32], out: &mut Vec<u8>) {
     out.extend_from_slice(&qs);
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[inline]
+unsafe fn hsum256_ps(v: std::arch::x86_64::__m256) -> f32 {
+    use std::arch::x86_64::*;
+    let hi = _mm256_extractf128_ps::<1>(v);
+    let lo = _mm256_castps256_ps128(v);
+    let s4 = _mm_add_ps(lo, hi);
+    let s2 = _mm_add_ps(s4, _mm_movehl_ps(s4, s4));
+    let s1 = _mm_add_ss(s2, _mm_shuffle_ps::<0x55>(s2, s2));
+    _mm_cvtss_f32(s1)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[inline]
+unsafe fn hmin256_ps(v: std::arch::x86_64::__m256) -> f32 {
+    use std::arch::x86_64::*;
+    let hi = _mm256_extractf128_ps::<1>(v);
+    let lo = _mm256_castps256_ps128(v);
+    let s4 = _mm_min_ps(lo, hi);
+    let s2 = _mm_min_ps(s4, _mm_movehl_ps(s4, s4));
+    let s1 = _mm_min_ss(s2, _mm_shuffle_ps::<0x55>(s2, s2));
+    _mm_cvtss_f32(s1)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[inline]
+unsafe fn hmax256_ps(v: std::arch::x86_64::__m256) -> f32 {
+    use std::arch::x86_64::*;
+    let hi = _mm256_extractf128_ps::<1>(v);
+    let lo = _mm256_castps256_ps128(v);
+    let s4 = _mm_max_ps(lo, hi);
+    let s2 = _mm_max_ps(s4, _mm_movehl_ps(s4, s4));
+    let s1 = _mm_max_ss(s2, _mm_shuffle_ps::<0x55>(s2, s2));
+    _mm_cvtss_f32(s1)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn make_qx_quants_16_avx2(nmax: i32, x: &[f32], l: &mut [u8]) -> f32 {
+    use std::arch::x86_64::*;
+    let (mut amax, mut max) = (0.0f32, 0.0f32);
+    for &v in x {
+        if v.abs() > amax {
+            amax = v.abs();
+            max = v;
+        }
+    }
+    if amax < 1e-15 {
+        l.fill(0);
+        return 0.0;
+    }
+    let xp = x.as_ptr();
+    let x0 = _mm256_loadu_ps(xp);
+    let x1 = _mm256_loadu_ps(xp.add(8));
+    let w0 = _mm256_mul_ps(x0, x0);
+    let w1 = _mm256_mul_ps(x1, x1);
+    let wx0 = _mm256_mul_ps(w0, x0);
+    let wx1 = _mm256_mul_ps(w1, x1);
+
+    let nm = nmax as f32;
+    let vmin_c = _mm256_set1_ps(-nm);
+    let vmax_c = _mm256_set1_ps((nmax - 1) as f32);
+    const RMODE: i32 = _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC;
+
+    let mut iscale = -nm / max;
+    let viscale = _mm256_set1_ps(iscale);
+    let mut bq0 = _mm256_min_ps(
+        _mm256_max_ps(_mm256_round_ps::<RMODE>(_mm256_mul_ps(viscale, x0)), vmin_c),
+        vmax_c,
+    );
+    let mut bq1 = _mm256_min_ps(
+        _mm256_max_ps(_mm256_round_ps::<RMODE>(_mm256_mul_ps(viscale, x1)), vmin_c),
+        vmax_c,
+    );
+    let sumlx = hsum256_ps(_mm256_fmadd_ps(wx0, bq0, _mm256_mul_ps(wx1, bq1)));
+    let suml2 = hsum256_ps(_mm256_fmadd_ps(
+        w0,
+        _mm256_mul_ps(bq0, bq0),
+        _mm256_mul_ps(w1, _mm256_mul_ps(bq1, bq1)),
+    ));
+    let mut scale = if suml2 != 0.0 { sumlx / suml2 } else { 0.0 };
+    let mut best = scale * sumlx;
+
+    for is in -9..=9 {
+        if is == 0 {
+            continue;
+        }
+        iscale = -(nm + 0.1 * is as f32) / max;
+        let vis = _mm256_set1_ps(iscale);
+        let q0 = _mm256_min_ps(
+            _mm256_max_ps(_mm256_round_ps::<RMODE>(_mm256_mul_ps(vis, x0)), vmin_c),
+            vmax_c,
+        );
+        let q1 = _mm256_min_ps(
+            _mm256_max_ps(_mm256_round_ps::<RMODE>(_mm256_mul_ps(vis, x1)), vmin_c),
+            vmax_c,
+        );
+        let sumlx = hsum256_ps(_mm256_fmadd_ps(wx0, q0, _mm256_mul_ps(wx1, q1)));
+        let suml2 = hsum256_ps(_mm256_fmadd_ps(
+            w0,
+            _mm256_mul_ps(q0, q0),
+            _mm256_mul_ps(w1, _mm256_mul_ps(q1, q1)),
+        ));
+        if suml2 > 0.0 && sumlx * sumlx > best * suml2 {
+            bq0 = q0;
+            bq1 = q1;
+            scale = sumlx / suml2;
+            best = scale * sumlx;
+        }
+    }
+
+    let vnm = _mm256_set1_ps(nm);
+    let i0 = _mm256_cvttps_epi32(_mm256_add_ps(bq0, vnm));
+    let i1 = _mm256_cvttps_epi32(_mm256_add_ps(bq1, vnm));
+    let p = _mm256_packus_epi32(i0, i1);
+    let p = _mm256_permute4x64_epi64::<0xD8>(p);
+    let lo = _mm256_castsi256_si128(p);
+    let hi = _mm256_extracti128_si256::<1>(p);
+    let packed = _mm_packus_epi16(lo, hi);
+    _mm_storeu_si128(l.as_mut_ptr() as *mut __m128i, packed);
+    scale
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn make_qkx2_quants_32_avx2(
+    nmax: i32,
+    x: &[f32],
+    weights: &[f32],
+    l: &mut [u8],
+    rmin: f32,
+    rdelta: f32,
+    nstep: i32,
+) -> (f32, f32) {
+    use std::arch::x86_64::*;
+    let xp = x.as_ptr();
+    let wp = weights.as_ptr();
+    let x0 = _mm256_loadu_ps(xp);
+    let x1 = _mm256_loadu_ps(xp.add(8));
+    let x2 = _mm256_loadu_ps(xp.add(16));
+    let x3 = _mm256_loadu_ps(xp.add(24));
+    let w0 = _mm256_loadu_ps(wp);
+    let w1 = _mm256_loadu_ps(wp.add(8));
+    let w2 = _mm256_loadu_ps(wp.add(16));
+    let w3 = _mm256_loadu_ps(wp.add(24));
+
+    let mut min = hmin256_ps(_mm256_min_ps(_mm256_min_ps(x0, x1), _mm256_min_ps(x2, x3)));
+    let max = hmax256_ps(_mm256_max_ps(_mm256_max_ps(x0, x1), _mm256_max_ps(x2, x3)));
+    let sum_w = hsum256_ps(_mm256_add_ps(_mm256_add_ps(w0, w1), _mm256_add_ps(w2, w3)));
+    let sum_x = hsum256_ps(_mm256_fmadd_ps(
+        w0,
+        x0,
+        _mm256_fmadd_ps(w1, x1, _mm256_fmadd_ps(w2, x2, _mm256_mul_ps(w3, x3))),
+    ));
+    if min > 0.0 {
+        min = 0.0;
+    }
+    if max == min {
+        l.fill(0);
+        return (0.0, -min);
+    }
+
+    let span = max - min;
+    let zero = _mm256_setzero_ps();
+    let vnmax = _mm256_set1_ps(nmax as f32);
+    const RMODE: i32 = _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC;
+
+    let mut iscale = nmax as f32 / span;
+    let mut scale = 1.0 / iscale;
+    let mut vmin = _mm256_set1_ps(min);
+    let viscale = _mm256_set1_ps(iscale);
+    let vscale = _mm256_set1_ps(scale);
+
+    let mut bq0 = _mm256_min_ps(
+        _mm256_max_ps(
+            _mm256_round_ps::<RMODE>(_mm256_mul_ps(viscale, _mm256_sub_ps(x0, vmin))),
+            zero,
+        ),
+        vnmax,
+    );
+    let mut bq1 = _mm256_min_ps(
+        _mm256_max_ps(
+            _mm256_round_ps::<RMODE>(_mm256_mul_ps(viscale, _mm256_sub_ps(x1, vmin))),
+            zero,
+        ),
+        vnmax,
+    );
+    let mut bq2 = _mm256_min_ps(
+        _mm256_max_ps(
+            _mm256_round_ps::<RMODE>(_mm256_mul_ps(viscale, _mm256_sub_ps(x2, vmin))),
+            zero,
+        ),
+        vnmax,
+    );
+    let mut bq3 = _mm256_min_ps(
+        _mm256_max_ps(
+            _mm256_round_ps::<RMODE>(_mm256_mul_ps(viscale, _mm256_sub_ps(x3, vmin))),
+            zero,
+        ),
+        vnmax,
+    );
+
+    let d0 = _mm256_sub_ps(_mm256_fmadd_ps(vscale, bq0, vmin), x0);
+    let d1 = _mm256_sub_ps(_mm256_fmadd_ps(vscale, bq1, vmin), x1);
+    let d2 = _mm256_sub_ps(_mm256_fmadd_ps(vscale, bq2, vmin), x2);
+    let d3 = _mm256_sub_ps(_mm256_fmadd_ps(vscale, bq3, vmin), x3);
+    let mut best_error = hsum256_ps(_mm256_fmadd_ps(
+        w0,
+        _mm256_mul_ps(d0, d0),
+        _mm256_fmadd_ps(
+            w1,
+            _mm256_mul_ps(d1, d1),
+            _mm256_fmadd_ps(w2, _mm256_mul_ps(d2, d2), _mm256_mul_ps(w3, _mm256_mul_ps(d3, d3))),
+        ),
+    ));
+
+    for is in 0..=nstep {
+        iscale = (rmin + rdelta * is as f32 + nmax as f32) / span;
+        let vis = _mm256_set1_ps(iscale);
+        let q0 = _mm256_min_ps(
+            _mm256_max_ps(
+                _mm256_round_ps::<RMODE>(_mm256_mul_ps(vis, _mm256_sub_ps(x0, vmin))),
+                zero,
+            ),
+            vnmax,
+        );
+        let q1 = _mm256_min_ps(
+            _mm256_max_ps(
+                _mm256_round_ps::<RMODE>(_mm256_mul_ps(vis, _mm256_sub_ps(x1, vmin))),
+                zero,
+            ),
+            vnmax,
+        );
+        let q2 = _mm256_min_ps(
+            _mm256_max_ps(
+                _mm256_round_ps::<RMODE>(_mm256_mul_ps(vis, _mm256_sub_ps(x2, vmin))),
+                zero,
+            ),
+            vnmax,
+        );
+        let q3 = _mm256_min_ps(
+            _mm256_max_ps(
+                _mm256_round_ps::<RMODE>(_mm256_mul_ps(vis, _mm256_sub_ps(x3, vmin))),
+                zero,
+            ),
+            vnmax,
+        );
+
+        let wq0 = _mm256_mul_ps(w0, q0);
+        let wq1 = _mm256_mul_ps(w1, q1);
+        let wq2 = _mm256_mul_ps(w2, q2);
+        let wq3 = _mm256_mul_ps(w3, q3);
+        let sum_l = hsum256_ps(_mm256_add_ps(_mm256_add_ps(wq0, wq1), _mm256_add_ps(wq2, wq3)));
+        let sum_l2 = hsum256_ps(_mm256_fmadd_ps(
+            wq0,
+            q0,
+            _mm256_fmadd_ps(wq1, q1, _mm256_fmadd_ps(wq2, q2, _mm256_mul_ps(wq3, q3))),
+        ));
+        let sum_xl = hsum256_ps(_mm256_fmadd_ps(
+            wq0,
+            x0,
+            _mm256_fmadd_ps(wq1, x1, _mm256_fmadd_ps(wq2, x2, _mm256_mul_ps(wq3, x3))),
+        ));
+
+        let d = sum_w * sum_l2 - sum_l * sum_l;
+        if d > 0.0 {
+            let mut this_scale = (sum_w * sum_xl - sum_x * sum_l) / d;
+            let mut this_min = (sum_l2 * sum_x - sum_l * sum_xl) / d;
+            if this_min > 0.0 {
+                this_min = 0.0;
+                this_scale = sum_xl / sum_l2;
+            }
+            let vs = _mm256_set1_ps(this_scale);
+            let vm = _mm256_set1_ps(this_min);
+            let ed0 = _mm256_sub_ps(_mm256_fmadd_ps(vs, q0, vm), x0);
+            let ed1 = _mm256_sub_ps(_mm256_fmadd_ps(vs, q1, vm), x1);
+            let ed2 = _mm256_sub_ps(_mm256_fmadd_ps(vs, q2, vm), x2);
+            let ed3 = _mm256_sub_ps(_mm256_fmadd_ps(vs, q3, vm), x3);
+            let cur_error = hsum256_ps(_mm256_fmadd_ps(
+                w0,
+                _mm256_mul_ps(ed0, ed0),
+                _mm256_fmadd_ps(
+                    w1,
+                    _mm256_mul_ps(ed1, ed1),
+                    _mm256_fmadd_ps(
+                        w2,
+                        _mm256_mul_ps(ed2, ed2),
+                        _mm256_mul_ps(w3, _mm256_mul_ps(ed3, ed3)),
+                    ),
+                ),
+            ));
+            if cur_error < best_error {
+                bq0 = q0;
+                bq1 = q1;
+                bq2 = q2;
+                bq3 = q3;
+                best_error = cur_error;
+                scale = this_scale;
+                min = this_min;
+                vmin = vm;
+            }
+        }
+    }
+
+    let i0 = _mm256_cvttps_epi32(bq0);
+    let i1 = _mm256_cvttps_epi32(bq1);
+    let i2 = _mm256_cvttps_epi32(bq2);
+    let i3 = _mm256_cvttps_epi32(bq3);
+    let p01 = _mm256_packus_epi32(i0, i1);
+    let p23 = _mm256_packus_epi32(i2, i3);
+    let p = _mm256_packus_epi16(p01, p23);
+    let perm = _mm256_permutevar8x32_epi32(p, _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7));
+    _mm256_storeu_si256(l.as_mut_ptr() as *mut __m256i, perm);
+    (scale, -min)
+}
+
 /// Symmetric search for the best scale (ggml `make_qx_quants`, RMSE type 1). Returns the scale and
 /// fills `l` with values in `0..2*nmax`.
-fn make_qx_quants(nmax: i32, x: &[f32], l: &mut [u8]) -> f32 {
+#[inline(always)]
+fn make_qx_quants<const AVX2: bool>(nmax: i32, x: &[f32], l: &mut [u8]) -> f32 {
+    if AVX2 && x.len() == 16 && l.len() == 16 {
+        #[cfg(target_arch = "x86_64")]
+        {
+            return unsafe { make_qx_quants_16_avx2(nmax, x, l) };
+        }
+    }
     let (mut amax, mut max) = (0.0f32, 0.0f32);
     for &v in x {
         if v.abs() > amax {
@@ -249,8 +613,9 @@ fn make_qx_quants(nmax: i32, x: &[f32], l: &mut [u8]) -> f32 {
 
 /// Affine search `x ~ scale * l + min` (ggml `make_qkx2_quants`, squared error). Returns
 /// `(scale, -min)`.
+#[inline(always)]
 #[allow(clippy::too_many_arguments)]
-fn make_qkx2_quants(
+fn make_qkx2_quants<const AVX2: bool>(
     nmax: i32,
     x: &[f32],
     weights: &[f32],
@@ -260,6 +625,12 @@ fn make_qkx2_quants(
     rdelta: f32,
     nstep: i32,
 ) -> (f32, f32) {
+    if AVX2 && x.len() == 32 && weights.len() == 32 && l.len() == 32 {
+        #[cfg(target_arch = "x86_64")]
+        {
+            return unsafe { make_qkx2_quants_32_avx2(nmax, x, weights, l, rmin, rdelta, nstep) };
+        }
+    }
     let n = x.len();
     let mut min = x[0];
     let mut max = x[0];
@@ -322,7 +693,8 @@ fn make_qkx2_quants(
     (scale, -min)
 }
 
-fn q45_k(x: &[f32], out: &mut Vec<u8>, five: bool) {
+#[inline(always)]
+fn q45_k<const AVX2: bool>(x: &[f32], out: &mut Vec<u8>, five: bool) {
     let nmax = if five { 31 } else { 15 };
     let (rmin, nstep) = if five { (-0.5, 15) } else { (-1.0, 20) };
     let mut l = [0u8; 256];
@@ -336,7 +708,7 @@ fn q45_k(x: &[f32], out: &mut Vec<u8>, five: bool) {
         for (w, v) in weights.iter_mut().zip(part) {
             *w = av + v.abs();
         }
-        let (s, m) = make_qkx2_quants(
+        let (s, m) = make_qkx2_quants::<AVX2>(
             nmax,
             part,
             &weights,
@@ -418,6 +790,7 @@ fn q45_k(x: &[f32], out: &mut Vec<u8>, five: bool) {
     }
 }
 
+#[inline(always)]
 fn scale_min_k4(j: usize, q: &[u8; 12]) -> (u8, u8) {
     if j < 4 {
         (q[j] & 63, q[j + 4] & 63)
@@ -429,12 +802,13 @@ fn scale_min_k4(j: usize, q: &[u8; 12]) -> (u8, u8) {
     }
 }
 
-fn q6_k(x: &[f32], out: &mut Vec<u8>) {
+#[inline(always)]
+fn q6_k<const AVX2: bool>(x: &[f32], out: &mut Vec<u8>) {
     let mut l = [0u8; 256];
     let mut scales = [0.0f32; 16];
     let (mut max_scale, mut max_abs) = (0.0f32, 0.0f32);
     for ib in 0..16 {
-        let s = make_qx_quants(32, &x[16 * ib..16 * ib + 16], &mut l[16 * ib..16 * ib + 16]);
+        let s = make_qx_quants::<AVX2>(32, &x[16 * ib..16 * ib + 16], &mut l[16 * ib..16 * ib + 16]);
         scales[ib] = s;
         if s.abs() > max_abs {
             max_abs = s.abs();
@@ -483,7 +857,8 @@ fn q6_k(x: &[f32], out: &mut Vec<u8>) {
 }
 
 
-fn q2_k(x: &[f32], out: &mut Vec<u8>) {
+#[inline(always)]
+fn q2_k<const AVX2: bool>(x: &[f32], out: &mut Vec<u8>) {
     let mut l = [0u8; 256];
     let mut laux = [0u8; 16];
     let mut weights = [0.0f32; 16];
@@ -495,7 +870,7 @@ fn q2_k(x: &[f32], out: &mut Vec<u8>) {
         for (w, v) in weights.iter_mut().zip(part) {
             *w = av + v.abs();
         }
-        let (s, m) = make_qkx2_quants(
+        let (s, m) = make_qkx2_quants::<AVX2>(
             3,
             part,
             &weights,
@@ -560,12 +935,13 @@ fn q2_k(x: &[f32], out: &mut Vec<u8>) {
     out.extend_from_slice(&dmin_h.to_bits().to_le_bytes());
 }
 
-fn q3_k(x: &[f32], out: &mut Vec<u8>) {
+#[inline(always)]
+fn q3_k<const AVX2: bool>(x: &[f32], out: &mut Vec<u8>) {
     let mut l = [0u8; 256];
     let mut scales = [0.0f32; 16];
     let (mut max_scale, mut max_abs) = (0.0f32, 0.0f32);
     for ib in 0..16 {
-        let s = make_qx_quants(4, &x[16 * ib..16 * ib + 16], &mut l[16 * ib..16 * ib + 16]);
+        let s = make_qx_quants::<AVX2>(4, &x[16 * ib..16 * ib + 16], &mut l[16 * ib..16 * ib + 16]);
         scales[ib] = s;
         if s.abs() > max_abs {
             max_abs = s.abs();
@@ -971,6 +1347,44 @@ mod tests {
             let mut bytes = Vec::new();
             quantize_row(kind, &vec![0.0; 256], &mut bytes);
             assert!(dequant(kind, &bytes).iter().all(|v| *v == 0.0), "{kind:?}");
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn avx2_matches_scalar_kquants() {
+        if !(std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("fma"))
+        {
+            return;
+        }
+        let x = sample(4096);
+        let weights = [1.0f32; 32];
+        let mut l_s = [0u8; 32];
+        let mut l_a = [0u8; 32];
+        let mut laux = [0u8; 32];
+        let (ss, ms) = make_qkx2_quants::<false>(31, &x[..32], &weights, &mut l_s, &mut laux, -0.5, 0.1, 15);
+        let (sa, ma) = make_qkx2_quants::<true>(31, &x[..32], &weights, &mut l_a, &mut laux, -0.5, 0.1, 15);
+        assert!((ss - sa).abs() < 1e-5 && (ms - ma).abs() < 1e-5 && l_s == l_a, "subblock mismatch: s=({ss},{ms}) vs a=({sa},{ma}), l_s={l_s:?} l_a={l_a:?}");
+        for kind in [
+            QType::Q4K,
+            QType::Q5K,
+            QType::Q6K,
+            QType::Q2K,
+            QType::Q3K,
+        ] {
+            let mut scalar = Vec::new();
+            let mut avx2 = Vec::new();
+            quantize_row_inner::<false>(kind, &x, &mut scalar);
+            unsafe { quantize_row_avx2(kind, &x, &mut avx2) };
+            let ys = dequant(kind, &scalar);
+            let ya = dequant(kind, &avx2);
+            let es: f32 = x.iter().zip(&ys).map(|(a, b)| (a - b).powi(2)).sum();
+            let ea: f32 = x.iter().zip(&ya).map(|(a, b)| (a - b).powi(2)).sum();
+            assert!(
+                ea <= es * 1.01 + 1e-6 && (es - ea).abs() <= es * 0.03 + 1e-6,
+                "{kind:?}: scalar err {es} vs avx2 err {ea}"
+            );
         }
     }
 }

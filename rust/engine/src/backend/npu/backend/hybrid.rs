@@ -367,7 +367,7 @@ impl<E: LinearOffload> Stream for NpuStream<E> {
     fn graph_begin(
         &mut self,
         id: usize,
-        sizes: [usize; 4],
+        sizes: [usize; 5],
         max_len: usize,
     ) -> Result<(), BackendError> {
         self.cpu.graph_begin(id, sizes, max_len)

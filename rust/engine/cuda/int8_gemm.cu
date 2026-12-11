@@ -208,6 +208,7 @@ static int int8_mode() {
     static const int env = fllm_env_tri("FLLM_INT8_GEMM");
     return env;
 }
+int fllm_int8_gemm_mode() { return int8_mode(); }
 
 int fllm_int8_q8_try(cudaStream_t s, const void *w, const float *x, float *y, const float *bias, int rows, int cols, int batch) {
     // auto (-1) keeps the FP16 tensor-core kernels until the int8 GEMM has been measured; FLLM_INT8_GEMM=1 turns it on for prompts

@@ -114,15 +114,22 @@ pub(crate) fn quantize_rows(kind: QType, type_id: u32, cols: usize, src: &[u8], 
 pub(crate) fn quantize_tensor_into(kind: QType, type_id: u32, dims: &[u64], src: &[u8], dst: &mut [u8]) {
     let cols = dims[0] as usize;
     let width = element_size(type_id).unwrap_or(2);
-    let rows = src.len() / (cols * width);
-    let mut at = 0;
-    for first in (0..rows).step_by(BATCH_ROWS) {
-        for block in quantize_rows(kind, type_id, cols, src, first, (first + BATCH_ROWS).min(rows)) {
-            dst[at..at + block.len()].copy_from_slice(&block);
-            at += block.len();
-        }
+    let in_row_bytes = cols * width;
+    let out_row_bytes = kind.row_bytes(cols);
+    if in_row_bytes == 0 || out_row_bytes == 0 {
+        return;
     }
-    debug_assert_eq!(at, dst.len());
+    src.par_chunks_exact(in_row_bytes)
+        .zip(dst.par_chunks_exact_mut(out_row_bytes))
+        .for_each_init(
+            || (Vec::<f32>::with_capacity(cols), Vec::<u8>::with_capacity(out_row_bytes)),
+            |(values, bytes), (in_row, out_row)| {
+                row_to_f32(type_id, in_row, values);
+                bytes.clear();
+                quantize_row(kind, values, bytes);
+                out_row.copy_from_slice(bytes);
+            },
+        );
 }
 
 /// RWKV tensors other than the big projections (mixing vectors, low-rank adapters, bonus terms): they stay in full precision.
@@ -281,6 +288,32 @@ fn stored_bytes(type_id: u32, elements: u64) -> Result<u64, String> {
     Ok(elements / block * bytes)
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn bf16_to_f32_avx2(raw: &[u8], out: &mut Vec<f32>) {
+    use std::arch::x86_64::*;
+    let n = raw.len() / 2;
+    out.reserve(n);
+    let mut dst = out.as_mut_ptr().add(out.len()) as *mut __m256i;
+    let mut src = raw.as_ptr();
+    let mut i = 0;
+    while i + 8 <= n {
+        let v16 = _mm_loadu_si128(src as *const __m128i);
+        let v32 = _mm256_slli_epi32::<16>(_mm256_cvtepu16_epi32(v16));
+        _mm256_storeu_si256(dst, v32);
+        src = src.add(16);
+        dst = dst.add(1);
+        i += 8;
+    }
+    out.set_len(out.len() + i);
+    while i < n {
+        let bits = u16::from_le_bytes([*src, *src.add(1)]);
+        out.push(f32::from_bits((bits as u32) << 16));
+        src = src.add(2);
+        i += 1;
+    }
+}
+
 fn row_to_f32(type_id: u32, raw: &[u8], out: &mut Vec<f32>) {
     out.clear();
     match type_id {
@@ -296,12 +329,19 @@ fn row_to_f32(type_id: u32, raw: &[u8], out: &mut Vec<f32>) {
                 .iter()
                 .map(|c| f16::from_bits(u16::from_le_bytes(*c)).to_f32()),
         ),
-        _ => out.extend(
-            raw.as_chunks::<2>()
-                .0
-                .iter()
-                .map(|c| bf16::from_bits(u16::from_le_bytes(*c)).to_f32()),
-        ),
+        _ => {
+            #[cfg(target_arch = "x86_64")]
+            if raw.len() >= 16 && std::arch::is_x86_feature_detected!("avx2") {
+                unsafe { bf16_to_f32_avx2(raw, out) };
+                return;
+            }
+            out.extend(
+                raw.as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|c| bf16::from_bits(u16::from_le_bytes(*c)).to_f32()),
+            );
+        }
     }
 }
 

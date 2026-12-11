@@ -534,15 +534,117 @@ static int mmvq_leg_run(cudaStream_t s, const uint8_t *W, const int8_t *xq, cons
     return 1;
 }
 
+__device__ __forceinline__ int q2_unpack4(uint32_t c) {
+    const uint32_t u = ((c | (c << 12)) & 0x00030003u) | (((c << 6) | (c << 18)) & 0x03000300u);
+    return (int)((u + 0x7f7f7f7fu) ^ 0x80808080u);
+}
+
+template <int NB, int R>
+__global__ void __launch_bounds__(128)
+mmvq_q2_0_kernel(const uint8_t *W_, const int8_t *Xq_, const float2 *Xs_, float *Y_, const float *bias_,
+                 int rows, int cols, int batch, const uint8_t *const *wtab = nullptr, const int32_t *ids = nullptr,
+                 int xdiv = 1, const float *const *btab = nullptr, const float *w_scales = nullptr) {
+    const uint8_t *W = W_;
+    const int8_t *Xq = Xq_;
+    const float2 *Xs = Xs_;
+    float *Y = Y_;
+    const float *bias = bias_;
+    float ws = 1.f;
+    if (wtab) {
+        const int slot = blockIdx.y;
+        const int e = ids[slot];
+        W = wtab[e];
+        Xq += (size_t)(slot / xdiv) * cols;
+        Xs += (size_t)(slot / xdiv) * (cols >> 5);
+        Y += (size_t)slot * rows;
+        if (btab) bias = btab[e];
+        if (w_scales) ws = w_scales[e];
+    }
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int row0 = (blockIdx.x * 4 + warp) * R;
+    if (row0 >= rows) return;
+    const int nb = cols >> 6, sg = cols >> 5;
+    const size_t rowb = (size_t)nb * 18;
+    const uint8_t *rp[R];
+#pragma unroll
+    for (int r = 0; r < R; r++) rp[r] = W + (size_t)min(row0 + r, rows - 1) * rowb;
+    float acc[R][NB];
+#pragma unroll
+    for (int r = 0; r < R; r++)
+#pragma unroll
+        for (int b = 0; b < NB; b++) acc[r][b] = 0.f;
+
+    for (int blk = lane; blk < nb; blk += 32) {
+        uint32_t q_words[R][4];
+        float d[R];
+#pragma unroll
+        for (int r = 0; r < R; r++) {
+            const uint8_t *bp = rp[r] + (size_t)blk * 18;
+            d[r] = h2f_bits(ld16(bp));
+            q_words[r][0] = ld32_a1(bp + 2);
+            q_words[r][1] = ld32_a1(bp + 6);
+            q_words[r][2] = ld32_a1(bp + 10);
+            q_words[r][3] = ld32_a1(bp + 14);
+        }
+#pragma unroll
+        for (int b = 0; b < NB; b++) {
+            if (b >= batch) break;
+            const int8_t *xp = Xq + (size_t)b * cols + (size_t)blk * 64;
+            const uint4 x0 = __ldg(reinterpret_cast<const uint4 *>(xp));
+            const uint4 x1 = __ldg(reinterpret_cast<const uint4 *>(xp + 16));
+            const uint4 x2 = __ldg(reinterpret_cast<const uint4 *>(xp + 32));
+            const uint4 x3 = __ldg(reinterpret_cast<const uint4 *>(xp + 48));
+            const float dx0 = __ldg(&Xs[(size_t)b * sg + blk * 2].x);
+            const float dx1 = __ldg(&Xs[(size_t)b * sg + blk * 2 + 1].x);
+#pragma unroll
+            for (int r = 0; r < R; r++) {
+                int dot0 = 0, dot1 = 0;
+                const uint32_t w0 = q_words[r][0], w1 = q_words[r][1], w2 = q_words[r][2], w3 = q_words[r][3];
+                dot0 = __dp4a(q2_unpack4(w0 & 0xffu), (int)x0.x, dot0);
+                dot0 = __dp4a(q2_unpack4((w0 >> 8) & 0xffu), (int)x0.y, dot0);
+                dot0 = __dp4a(q2_unpack4((w0 >> 16) & 0xffu), (int)x0.z, dot0);
+                dot0 = __dp4a(q2_unpack4(w0 >> 24), (int)x0.w, dot0);
+                dot0 = __dp4a(q2_unpack4(w1 & 0xffu), (int)x1.x, dot0);
+                dot0 = __dp4a(q2_unpack4((w1 >> 8) & 0xffu), (int)x1.y, dot0);
+                dot0 = __dp4a(q2_unpack4((w1 >> 16) & 0xffu), (int)x1.z, dot0);
+                dot0 = __dp4a(q2_unpack4(w1 >> 24), (int)x1.w, dot0);
+                dot1 = __dp4a(q2_unpack4(w2 & 0xffu), (int)x2.x, dot1);
+                dot1 = __dp4a(q2_unpack4((w2 >> 8) & 0xffu), (int)x2.y, dot1);
+                dot1 = __dp4a(q2_unpack4((w2 >> 16) & 0xffu), (int)x2.z, dot1);
+                dot1 = __dp4a(q2_unpack4(w2 >> 24), (int)x2.w, dot1);
+                dot1 = __dp4a(q2_unpack4(w3 & 0xffu), (int)x3.x, dot1);
+                dot1 = __dp4a(q2_unpack4((w3 >> 8) & 0xffu), (int)x3.y, dot1);
+                dot1 = __dp4a(q2_unpack4((w3 >> 16) & 0xffu), (int)x3.z, dot1);
+                dot1 = __dp4a(q2_unpack4(w3 >> 24), (int)x3.w, dot1);
+                acc[r][b] += d[r] * (dx0 * (float)dot0 + dx1 * (float)dot1);
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < R; r++)
+#pragma unroll
+        for (int b = 0; b < NB; b++) acc[r][b] = warp_sum(acc[r][b]);
+    if (lane == 0) {
+#pragma unroll
+        for (int r = 0; r < R; r++) {
+            if (row0 + r >= rows) break;
+            const float bv = bias ? bias[row0 + r] : 0.f;
+#pragma unroll
+            for (int b = 0; b < NB; b++)
+                if (b < batch) Y[(size_t)b * rows + row0 + r] = acc[r][b] * ws + bv;
+        }
+    }
+}
+
 int fllm_mmvq_leg_try(cudaStream_t s, const void *W, int kind, const float *X, float *Y, const float *bias, int rows,
                       int cols, int batch, void *scratch, size_t scratch_bytes) {
-    if (batch < 1 || batch > 4 || (cols & 31) != 0) return 0;
+    if (batch < 1 || batch > 4 || (cols & (kind == KIND_Q2_0 ? 63 : 31)) != 0) return 0;
     const size_t xq_bytes = ((size_t)batch * cols + 255) & ~size_t(255);
     const size_t need = xq_bytes + (size_t)batch * (cols / 32) * sizeof(float2);
     if ((reinterpret_cast<uintptr_t>(X) & 15) != 0 || (reinterpret_cast<uintptr_t>(W) & 15) != 0 || need > scratch_bytes)
         return 0;
     switch (kind) {
-        case KIND_Q4_0: case KIND_Q4_1: case KIND_Q5_0: case KIND_Q5_1: case KIND_IQ4_NL: case KIND_MXFP4: case KIND_Q8_0: break;
+        case KIND_Q4_0: case KIND_Q4_1: case KIND_Q5_0: case KIND_Q5_1: case KIND_IQ4_NL: case KIND_MXFP4: case KIND_Q8_0: case KIND_Q2_0: break;
         default: return 0;
     }
     fllm_x16_filled = false;
@@ -561,6 +663,16 @@ int fllm_mmvq_leg_try(cudaStream_t s, const void *W, int kind, const float *X, f
         case KIND_Q5_1: return mmvq_leg_run<KIND_Q5_1>(s, w, xq, xs, Y, bias, rows, cols, batch);
         case KIND_IQ4_NL: return mmvq_leg_run<KIND_IQ4_NL>(s, w, xq, xs, Y, bias, rows, cols, batch);
         case KIND_MXFP4: return mmvq_leg_run<KIND_MXFP4>(s, w, xq, xs, Y, bias, rows, cols, batch);
+        case KIND_Q2_0: {
+            const dim3 block(128);
+            switch (batch) {
+                case 1: mmvq_q2_0_kernel<1, 2><<<(rows + 7) / 8, block, 0, s>>>(w, xq, xs, Y, bias, rows, cols, batch); break;
+                case 2: mmvq_q2_0_kernel<2, 1><<<(rows + 3) / 4, block, 0, s>>>(w, xq, xs, Y, bias, rows, cols, batch); break;
+                case 3: mmvq_q2_0_kernel<3, 1><<<(rows + 3) / 4, block, 0, s>>>(w, xq, xs, Y, bias, rows, cols, batch); break;
+                default: mmvq_q2_0_kernel<4, 1><<<(rows + 3) / 4, block, 0, s>>>(w, xq, xs, Y, bias, rows, cols, batch); break;
+            }
+            return 1;
+        }
         default: return mmvq_leg_run<KIND_Q8_0>(s, w, xq, xs, Y, bias, rows, cols, batch);
     }
 }
@@ -735,12 +847,16 @@ moe_nvfp4_gemv_kernel(const uint8_t *const *__restrict__ wtab, const int8_t *__r
 static int fllm_moe_linear_x_launch(cudaStream_t s, const void *const *tab, int kind, const int32_t *ids, const int8_t *xq,
                                     const float2 *xs, float *Y, int rows, int cols, int slots, int xdiv, const void *const *btab,
                                     const float *w_scales);
+static int fllm_moe_linear_glu_x_launch(cudaStream_t s, const void *const *wtab_gate, const void *const *wtab_up,
+                                        const void *const *btab_gate, const void *const *btab_up, int kind, const int32_t *ids,
+                                        const int8_t *xq, const float2 *xs, float *Y, int rows, int cols, int slots, int xdiv,
+                                        int glu_mode, float alpha, float limit, const float *w_scales);
 
 int fllm_moe_linear_launch(cudaStream_t s, const void *const *tab, int kind, const int32_t *ids, const float *X, float *Y,
                            int rows, int cols, int slots, int xdiv, const void *const *btab, void *scratch, size_t scratch_bytes,
                            const float *w_scales) {
     const bool k_quant = kind == KIND_Q4_K || kind == KIND_Q5_K || kind == KIND_Q6_K || kind_is_iq_or_kextra(kind);
-    const int align = k_quant ? 256 : (kind == KIND_Q4Z128 || kind == KIND_Q8Z128) ? 128 : (kind == KIND_Q4Z64 || kind == KIND_Q8Z64 || kind == KIND_NVFP4) ? 64 : 32;
+    const int align = k_quant ? 256 : (kind == KIND_Q4Z128 || kind == KIND_Q8Z128) ? 128 : (kind == KIND_Q4Z64 || kind == KIND_Q8Z64 || kind == KIND_NVFP4 || kind == KIND_Q2_0) ? 64 : 32;
     if ((cols & (align - 1)) != 0 || slots <= 0 || xdiv <= 0) return fllm_set_error("moe_linear: unsupported shape");
     if ((reinterpret_cast<uintptr_t>(X) & 15) != 0)
         return fllm_set_error("moe_linear: activations unaligned");
@@ -776,6 +892,9 @@ int fllm_moe_linear_launch(cudaStream_t s, const void *const *tab, int kind, con
     } else if (kind == KIND_NVFP4) {
         const dim3 lgrid((rows + 7) / 8, slots);
         moe_nvfp4_gemv_kernel<2><<<lgrid, block, 0, s>>>(wt, xq, xs, Y, ids, rows, cols, xdiv, bt, w_scales);
+    } else if (kind == KIND_Q2_0) {
+        const dim3 lgrid((rows + 7) / 8, slots);
+        mmvq_q2_0_kernel<1, 2><<<lgrid, block, 0, s>>>(nullptr, xq, xs, Y, nullptr, rows, cols, 1, wt, ids, xdiv, bt, w_scales);
     } else if (kind_is_iq_or_kextra(kind) && kind != KIND_IQ1_M) {
         return fllm_moe_linear_x_launch(s, tab, kind, ids, xq, xs, Y, rows, cols, slots, xdiv, btab, w_scales);
     } else {
@@ -910,7 +1029,8 @@ int fllm_moe_linear_glu_launch(cudaStream_t s, const void *const *wtab_gate, con
                                const void *const *btab_gate, const void *const *btab_up, int kind, const int32_t *ids,
                                const float *X, float *Y, int rows, int cols, int slots, int xdiv, int glu_mode, float alpha,
                                float limit, void *scratch, size_t scratch_bytes, const float *w_scales) {
-    if (kind != KIND_Q4_K || (cols & 255) != 0 || slots <= 0 || xdiv <= 0 || !wtab_gate || !wtab_up)
+    const bool is_x = kind_is_iq_or_kextra(kind) && kind != KIND_IQ1_M;
+    if ((kind != KIND_Q4_K && !is_x) || (cols & 255) != 0 || slots <= 0 || xdiv <= 0 || !wtab_gate || !wtab_up)
         return fllm_set_error("moe_linear_glu: unsupported shape or weight type");
     if ((reinterpret_cast<uintptr_t>(X) & 15) != 0)
         return fllm_set_error("moe_linear_glu: activations unaligned");
@@ -925,6 +1045,10 @@ int fllm_moe_linear_glu_launch(cudaStream_t s, const void *const *wtab_gate, con
     float2 *xs = reinterpret_cast<float2 *>(static_cast<char *>(scratch) + xq_bytes);
     const size_t groups = (size_t)inputs * cols / 32;
     quantize_x8_kernel<<<(unsigned)((groups * 32 + 255) / 256), 256, 0, s>>>(X, xq, xs, groups);
+    if (is_x) {
+        return fllm_moe_linear_glu_x_launch(s, wtab_gate, wtab_up, btab_gate, btab_up, kind, ids, xq, xs, Y, rows, cols, slots, xdiv,
+                                            glu_mode, alpha, limit, w_scales);
+    }
     const dim3 block(128), grid((rows + 7) / 8, slots);
     mmvq_q4k_glu_kernel<2><<<grid, block, 0, s>>>(reinterpret_cast<const uint8_t *const *>(wtab_gate),
                                                   reinterpret_cast<const uint8_t *const *>(wtab_up),

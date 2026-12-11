@@ -149,7 +149,7 @@ int fllm_argmax_launch(cudaStream_t s, const float *logits, int rows, int vocab,
 // x = scale * embedding rows of the device ids (first `real_rows` rows; token 0 for the rest of `rows` and for ids outside the table); table kind 0 (F32),
 // 1 (F16) or 30 (BF16); x in out_mode 0 (F32), 1 (F16) or 2 (BF16)
 bool fllm_dense_skinny_group_try(cudaStream_t s, uint32_t kind, int n, const void *const *W, void *const *Y, const void *const *bias, const int *rows, int cols,
-                                 int batch, const float *X);
+                                 int batch, const void *X, bool x_narrow = false, bool y_narrow = false);
 int fllm_embed_gather_launch(cudaStream_t s, const void *table, int kind, int table_rows, const int32_t *ids, void *x, int out_mode, int real_rows, int rows,
                              int hidden, float scale);
 int fllm_rope_kv_f16_launch(cudaStream_t s, const uint16_t *q16, const uint16_t *k16, const uint16_t *v16, const float *qb,
@@ -439,6 +439,9 @@ int fllm_mamba2_supported(int inner, int state, int heads, int groups, int ksz, 
 int fllm_mamba2_launch(cudaStream_t s, const void *runs, int nruns, const void *rec_runs, int nrec, int inner, int state, int heads, int groups, int ksz,
                        int norm_groups, size_t state_off, size_t rec_bytes, float step_min, const float *proj, const float *convw, const float *convb,
                        const float *dt_bias, const float *decay, const float *skip, float *mixed, float *out);
+int fllm_mamba2_launch_n(cudaStream_t s, const void *runs, int nruns, const void *rec_runs, int nrec, int inner, int state, int heads, int groups, int ksz,
+                         int norm_groups, size_t state_off, size_t rec_bytes, float step_min, const float *proj, const float *convw, const float *convb,
+                         const float *dt_bias, const float *decay, const float *skip, float *mixed, float *out, int max_n);
 int fllm_mamba2_norm_launch(cudaStream_t s, int rows, int inner, int heads, int norm_groups, int norm_mode, float eps, int conv_dim, const float *proj,
                             const float *norm, float *out);
 int fllm_scan_mamba2_supported(int inner, int state, int heads, int groups);
@@ -450,6 +453,8 @@ int fllm_scan_mamba2_launch(cudaStream_t s, float *ws, const FllmRun *h_runs, co
 int fllm_shortconv_supported(int hidden, int ksz);
 int fllm_shortconv_launch(cudaStream_t s, const void *runs, int nruns, int hidden, int ksz, size_t state_off, const float *proj,
                           const float *convw, const float *convb, float *out);
+int fllm_shortconv_launch_dt(cudaStream_t s, const void *runs, int nruns, int hidden, int ksz, size_t state_off, const void *proj,
+                             const float *convw, const float *convb, void *out, int dt, int max_n);
 int fllm_softplus_mul_launch(cudaStream_t s, float *x, const float *g, size_t n, float beta);
 int fllm_head_gate_launch(cudaStream_t s, float *x, const float *g, size_t n, size_t dv, float beta);
 int fllm_scale_launch(cudaStream_t s, float *x, size_t n, float factor);
@@ -516,6 +521,8 @@ int fllm_q4_gate_mix_launch(cudaStream_t s, float *out, const float *normed, con
 int fllm_q4_ple_gate_launch(cudaStream_t s, float *out, const float *key, const float *query, const float *value, int rows, int hc, int hidden);
 int fllm_q4_ple_conv_launch(cudaStream_t s, const void *runs, int nruns, int width, int kernel, int dilation, size_t state_off, const float *gated,
                             const float *normed, const float *convw, float *out);
+int fllm_q4_ple_conv_launch_n(cudaStream_t s, const void *runs, int nruns, int width, int kernel, int dilation, size_t state_off, const float *gated,
+                              const float *normed, const float *convw, float *out, int max_n);
 int fllm_q4_pool_keys_launch(cudaStream_t s, float *out, const float *k, const float *store, const float *norm, const float *cs, const float *sn,
                              const int32_t *meta, int rows, int dim, int width, int ratio, int rope_half, int neox, float eps);
 // Native EXL2 / EXL3 projections (exl.cu); `kind` is the GGUF type id (0x80000030 / 0x80000031), `w` the blob of rust/gguf-probe/src/exl.rs. EXL3 needs
@@ -526,9 +533,13 @@ int fllm_exl_launch(cudaStream_t s, int kind, const void *w, const float *x, flo
 // Mamba-1 selective state space layer (mamba1.cu); `runs` points to device memory
 int fllm_ssm_conv_launch(cudaStream_t s, const void *runs, int nruns, const float *proj, int width, int off, const float *convw, const float *convb,
                          float *mixed, int channels, int ksz, size_t state_off, size_t rec_bytes);
+int fllm_ssm_conv_launch_n(cudaStream_t s, const void *runs, int nruns, const float *proj, int width, int off, const float *convw, const float *convb,
+                           float *mixed, int channels, int ksz, size_t state_off, size_t rec_bytes, int max_n);
 int fllm_mamba1_supported(int inner, int state, int rank, int ksz);
 int fllm_mamba1_conv_launch(cudaStream_t s, const void *runs, int nruns, int inner, int ksz, size_t state_off, size_t rec_bytes, const float *proj,
                             const float *convw, const float *convb, float *mixed);
+int fllm_mamba1_conv_launch_n(cudaStream_t s, const void *runs, int nruns, int inner, int ksz, size_t state_off, size_t rec_bytes, const float *proj,
+                              const float *convw, const float *convb, float *mixed, int max_n);
 int fllm_mamba1_prep_launch(cudaStream_t s, float *split, float *dt_in, int rows, int rank, int state, float eps, const float *w_dt, const float *w_b,
                             const float *w_c);
 int fllm_mamba1_scan_launch(cudaStream_t s, const void *runs, int nruns, int inner, int state, int rank, size_t state_off, const float *split,
@@ -561,6 +572,7 @@ int fllm_na_rope_kv_strided_launch(cudaStream_t s, int dt, void *q_dst, const vo
 int fllm_na_split3_launch(cudaStream_t s, int dt, const void *src, void *d0, void *d1, void *d2, int rows, int n0, int n1, int n2);
 int fllm_na_glu_merged_launch(cudaStream_t s, int dt, const void *gu, void *out, int rows, int ff, int mode);
 int fllm_na_quantize_x8_launch(cudaStream_t s, int dt, const void *x, int8_t *xq, float2 *xs, size_t groups);
+int fllm_na_head_gate_launch(cudaStream_t s, int dt, void *x, const void *g, size_t n, size_t dv, float beta);
 int fllm_na_check_launch(cudaStream_t s, int dt, const void *x, size_t count, int *out);
 // Marlin GEMM with FP16 (bf16 = 0) or BF16 activations, scales and result (marlin_vllm/marlin_vllm.cu); -1 when no kernel of that type was built
 extern "C" int fllm_vllm_marlin_gemm_t(const void *A, const void *B, void *C, void *C_tmp, const void *scales, const void *zeros, const void *bias,

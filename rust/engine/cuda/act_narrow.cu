@@ -425,6 +425,23 @@ __global__ void check_act_kernel(const typename Elem<DT>::T *x, size_t count, in
     }
 }
 
+template <int DT>
+__global__ void head_gate_act_kernel(typename Elem<DT>::T *__restrict__ x, const typename Elem<DT>::T *__restrict__ g, size_t n, size_t dv, float beta) {
+    fllm_pdl_wait();
+    fllm_pdl_trigger();
+    for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x * blockDim.x) {
+        const float gv = Elem<DT>::ld(g[i / dv]);
+        float a;
+        if (beta > 0.f) {
+            const float scaled = beta * gv;
+            a = scaled > 20.f ? gv : log1pf(expf(scaled)) / beta;
+        } else {
+            a = 1.0f / (1.0f + expf(-gv));
+        }
+        x[i] = Elem<DT>::st(Elem<DT>::ld(x[i]) * a);
+    }
+}
+
 // ---- dispatch helpers ----------------------------------------------------------------------------------------------------------------------
 #define FLLM_ACT_SWITCH(dt, CALL) \
     switch (dt) {                 \
@@ -599,6 +616,13 @@ int fllm_na_check_launch(cudaStream_t s, int dt, const void *x, size_t count, in
     }
     FLLM_ACT_SWITCH(dt, (check_act_kernel<DT><<<grid_for(count, 256), 256, 0, s>>>(static_cast<const typename Elem<DT>::T *>(x), count, out)));
     return fllm_check_launch("act check");
+}
+
+int fllm_na_head_gate_launch(cudaStream_t s, int dt, void *x, const void *g, size_t n, size_t dv, float beta) {
+    if (n == 0) return 0;
+    FLLM_ACT_SWITCH(dt, (fllm_launch_pdl(head_gate_act_kernel<DT>, dim3(grid_for(n, 256)), dim3(256), 0, s,
+                                         static_cast<typename Elem<DT>::T *>(x), static_cast<const typename Elem<DT>::T *>(g), n, dv, beta)));
+    return fllm_check_launch("act head gate");
 }
 
 // selftest-gpu: FLLM_PDL on (1), off (0) or back to the environment (negative) for the launches of this file and of the small-M GEMV

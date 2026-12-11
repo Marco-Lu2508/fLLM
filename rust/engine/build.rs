@@ -464,6 +464,7 @@ fn cuda_kernels() {
     println!("cargo:rerun-if-env-changed=FLLM_CUDA_CCBIN");
     println!("cargo:rerun-if-env-changed=FLLM_MSVC_BIN");
     println!("cargo:rerun-if-env-changed=FLLM_LIB_EXE");
+    println!("cargo:rerun-if-env-changed=FLLM_CUDA_INCREMENTAL");
     if std::env::var_os("CARGO_FEATURE_CUDA").is_none() {
         return;
     }
@@ -576,7 +577,7 @@ fn cuda_kernels() {
             .arg("-o")
             .arg(&object)
             .arg(PathBuf::from("cuda").join(source));
-        jobs.push(NvccJob::new(command, source.to_string(), &PathBuf::from("cuda").join(source), flashinfer_build || fp4));
+        jobs.push(NvccJob::new(command, source.to_string(), PathBuf::from("cuda").join(source), object.clone(), flashinfer_build || fp4));
         objects.push(object);
     }
     // Kernel files of the Hopper / Blackwell work (EXTRA_SOURCES), compiled when the file exists. Their targets and headers follow from the
@@ -650,7 +651,7 @@ fn cuda_kernels() {
         }
         command.args(&target_flags).args(&defines).args(&extra).arg("-o").arg(&object).arg(&path);
         let heavy = with_cutlass || *flavor != Flavor::Generic;
-        jobs.push(NvccJob::new(command, source.to_string(), &path, heavy));
+        jobs.push(NvccJob::new(command, source.to_string(), path, object.clone(), heavy));
         // a file built as a stub (no headers / architecture) does not count as a feature of this binary
         let stub = defines.iter().any(|d| d.starts_with("-DFLLM_NO_")) || (*flavor == Flavor::FlashInfer && flashinfer.is_none());
         if !stub {
@@ -681,7 +682,7 @@ fn cuda_kernels() {
             .arg("-o")
             .arg(&object)
             .arg(PathBuf::from("cuda").join(source));
-        jobs.push(NvccJob::new(command, source.to_string(), &PathBuf::from("cuda").join(source), false));
+        jobs.push(NvccJob::new(command, source.to_string(), PathBuf::from("cuda").join(source), object.clone(), false));
         objects.push(object);
     }
     // vLLM's Marlin GEMM for 4-bit AWQ / GPTQ weights (cuda/marlin_vllm): many template instantiations, so compiled in parallel,
@@ -732,7 +733,7 @@ fn cuda_kernels() {
             .arg("-o")
             .arg(object)
             .arg(source);
-        jobs.push(NvccJob::new(cmd, source.display().to_string(), source, false));
+        jobs.push(NvccJob::new(cmd, source.display().to_string(), source.clone(), object.clone(), false));
     }
     run_nvcc_jobs(jobs, &host_flags, &nvcc);
     objects.extend(marlin_objects);
@@ -760,15 +761,52 @@ struct NvccJob {
     command: Command,
     /// What is compiled, for the error text.
     source: String,
+    source_path: PathBuf,
+    object: PathBuf,
     /// Scheduling weight: bigger and template heavy files start first, so that the longest one does not start last.
     weight: u64,
 }
 
 impl NvccJob {
-    fn new(command: Command, source: String, path: &Path, heavy: bool) -> Self {
-        let size = std::fs::metadata(path).map_or(0, |m| m.len());
-        NvccJob { command, source, weight: size.saturating_mul(if heavy { 40 } else { 1 }) }
+    fn new(command: Command, source: String, source_path: PathBuf, object: PathBuf, heavy: bool) -> Self {
+        let size = std::fs::metadata(&source_path).map_or(0, |m| m.len());
+        NvccJob { command, source, source_path, object, weight: size.saturating_mul(if heavy { 40 } else { 1 }) }
     }
+}
+
+fn latest_non_cu_mtime(dir: &Path) -> Option<std::time::SystemTime> {
+    let mut best = std::fs::metadata("build.rs").and_then(|m| m.modified()).ok();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(cur) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&cur) else { continue };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.extension().is_none_or(|ext| ext != "cu" && ext != "md") {
+                if let Ok(m) = entry.metadata().and_then(|m| m.modified()) {
+                    if best.is_none_or(|b| m > b) {
+                        best = Some(m);
+                    }
+                }
+            }
+        }
+    }
+    best
+}
+
+fn nvcc_job_is_fresh(job: &NvccJob, header_mtime: Option<std::time::SystemTime>, sig: &str) -> bool {
+    let Ok(obj_meta) = std::fs::metadata(&job.object) else { return false };
+    if obj_meta.len() == 0 {
+        return false;
+    }
+    let Ok(obj_mtime) = obj_meta.modified() else { return false };
+    let Ok(src_mtime) = std::fs::metadata(&job.source_path).and_then(|m| m.modified()) else { return false };
+    if obj_mtime < src_mtime || header_mtime.is_some_and(|h| obj_mtime < h) {
+        return false;
+    }
+    let stamp = job.object.with_extension("fllm_stamp");
+    std::fs::read_to_string(stamp).ok().as_deref() == Some(sig)
 }
 
 /// How many nvcc calls run at once: `FLLM_CUDA_JOBS`, else one per core (at most 16), fewer when the free memory is short
@@ -790,9 +828,27 @@ fn nvcc_parallelism() -> usize {
 /// Runs the nvcc calls on `nvcc_parallelism()` threads, the heaviest first. The first failure stops the queue and panics with the
 /// output of the call that failed (the other running calls finish first).
 fn run_nvcc_jobs(mut jobs: Vec<NvccJob>, host_flags: &str, nvcc: &Path) {
+    let incremental = std::env::var_os("FLLM_CUDA_INCREMENTAL").is_some_and(|v| v != "0" && !v.is_empty());
+    let header_mtime = incremental.then(|| latest_non_cu_mtime(Path::new("cuda"))).flatten();
+    let total = jobs.len();
+    if incremental {
+        jobs.retain(|job| {
+            let sig = format!("{:?}", job.command);
+            !nvcc_job_is_fresh(job, header_mtime, &sig)
+        });
+    }
+    let skipped = total.saturating_sub(jobs.len());
+    if jobs.is_empty() {
+        println!("cargo:warning=fllmcuda: all {total} objects up to date (incremental)");
+        return;
+    }
     jobs.sort_by_key(|j| j.weight); // `pop` takes from the end: the heaviest
     let threads = nvcc_parallelism().min(jobs.len().max(1));
-    println!("cargo:warning=fllmcuda: {} nvcc calls on {} threads", jobs.len(), threads);
+    if skipped > 0 {
+        println!("cargo:warning=fllmcuda: {} nvcc calls on {} threads ({} incremental hits)", jobs.len(), threads, skipped);
+    } else {
+        println!("cargo:warning=fllmcuda: {} nvcc calls on {} threads", jobs.len(), threads);
+    }
     let queue = std::sync::Mutex::new(jobs);
     let failure: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
     std::thread::scope(|scope| {
@@ -802,9 +858,15 @@ fn run_nvcc_jobs(mut jobs: Vec<NvccJob>, host_flags: &str, nvcc: &Path) {
                     return;
                 }
                 let Some(mut job) = queue.lock().expect("queue").pop() else { return };
+                let sig = incremental.then(|| format!("{:?}", job.command));
                 let message = match job.command.output() {
                     Err(e) => Some(format!("cannot run {}: {e} (set CUDA_HOME)", nvcc.display())),
-                    Ok(out) if out.status.success() => None,
+                    Ok(out) if out.status.success() => {
+                        if let Some(sig) = sig {
+                            let _ = std::fs::write(job.object.with_extension("fllm_stamp"), sig);
+                        }
+                        None
+                    }
                     Ok(out) => Some(format!(
                         "nvcc failed on {} (host_flags={host_flags}):\ncommand: {:?}\nstdout:\n{}\nstderr:\n{}",
                         job.source,

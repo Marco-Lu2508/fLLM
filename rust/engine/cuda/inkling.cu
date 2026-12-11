@@ -246,7 +246,8 @@ __global__ void rel_attn2_kernel(const float *__restrict__ q, const float *__res
     __shared__ float s_q[HD_MAX];
     __shared__ float s_r[32];
     __shared__ float s_z[32];
-    __shared__ __half s_k[32 * HD_MAX];
+    __shared__ float s_w[32];
+    __shared__ float s_alpha;
     __shared__ __half s_v[32 * HD_MAX];
     __shared__ int64_t s_koff[32];
 
@@ -279,9 +280,8 @@ __global__ void rel_attn2_kernel(const float *__restrict__ q, const float *__res
             for (int d = lane; d < hd; d += 32) {
                 const uint16_t kb = kpool[off + d];
                 const uint16_t vb = vpool[off + d];
-                s_k[j * hd + d] = *reinterpret_cast<const __half *>(&kb);
                 s_v[j * hd + d] = *reinterpret_cast<const __half *>(&vb);
-                dot += s_q[d] * __half2float(s_k[j * hd + d]);
+                dot += s_q[d] * __half2float(*reinterpret_cast<const __half *>(&kb));
             }
             const int dist = pos_q - kp;
             float rb = 0.f;
@@ -298,32 +298,47 @@ __global__ void rel_attn2_kernel(const float *__restrict__ q, const float *__res
             }
         }
         __syncthreads();
-        float mt = m;
-        for (int j = 0; j < cnt; ++j) mt = fmaxf(mt, s_z[j]);
-        const float alpha = (l > 0.f) ? expf(m - mt) : 0.f;
-        l *= alpha;
-        float wsum = 0.f;
-        for (int j = 0; j < cnt; ++j) wsum += expf(s_z[j] - mt);
-        l += wsum;
+        if (warp == 0) {
+            const float zv = (lane < cnt) ? s_z[lane] : -INFINITY;
+            float mt = zv;
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) mt = fmaxf(mt, __shfl_xor_sync(0xffffffffu, mt, o));
+            mt = fmaxf(mt, m);
+            const float wj = (lane < cnt) ? expf(zv - mt) : 0.f;
+            if (lane < cnt) s_w[lane] = wj;
+            float wsum = wj;
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) wsum += __shfl_xor_sync(0xffffffffu, wsum, o);
+            if (lane == 0) {
+                const float alpha = (l > 0.f) ? expf(m - mt) : 0.f;
+                l = l * alpha + wsum;
+                m = mt;
+                s_alpha = alpha;
+            }
+        }
+        __syncthreads();
+        const float alpha = s_alpha;
 #pragma unroll
         for (int i = 0; i < HD_MAX / INK_THREADS; ++i) {
             const int d = t + i * INK_THREADS;
             if (d < hd) {
                 float a = acc[i] * alpha;
                 for (int j = 0; j < cnt; ++j) {
-                    const float wj = expf(s_z[j] - mt);
-                    a += wj * __half2float(s_v[j * hd + d]);
+                    a += s_w[j] * __half2float(s_v[j * hd + d]);
                 }
                 acc[i] = a;
             }
         }
-        m = mt;
         __syncthreads();
     }
+    const float inv_l = (warp == 0 && lane == 0) ? (l > 0.f ? (1.f / l) : 0.f) : 0.f;
+    if (warp == 0 && lane == 0) s_alpha = inv_l;
+    __syncthreads();
+    const float out_scale = s_alpha;
 #pragma unroll
     for (int i = 0; i < HD_MAX / INK_THREADS; ++i) {
         const int d = t + i * INK_THREADS;
-        if (d < hd) out[((size_t)r * heads + h) * hd + d] = l > 0.f ? (acc[i] / l) : 0.f;
+        if (d < hd) out[((size_t)r * heads + h) * hd + d] = acc[i] * out_scale;
     }
 }
 

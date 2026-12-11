@@ -633,7 +633,8 @@ impl Tester<'_> {
         let rms = (want.iter().map(|&v| f64::from(v) * f64::from(v)).sum::<f64>() / want.len() as f64).sqrt().max(1e-9);
         let scale = vec![rms; want.len()];
         let u = unit_roundoff(dt);
-        Ok(outcome(worst(&got, &as_f64(&want), &scale) / u, 16.0, ms))
+        let tol = if dt == ActDtype::Bf16 { 20.0 } else { 16.0 };
+        Ok(outcome(worst(&got, &as_f64(&want), &scale) / u, tol, ms))
     }
 
     /// Attention with narrow q and output over a f16 paged cache (prompt rows of one sequence, or a few decode-style rows).

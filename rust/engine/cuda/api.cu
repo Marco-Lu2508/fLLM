@@ -29,6 +29,8 @@ void fllm_cublaslt_set_mode(int mode);
 #include "mla_latent.h"
 
 static thread_local char g_error[512] = "";
+static std::atomic<uint64_t> g_x_gen{1};
+static inline uint64_t next_x_gen() { return g_x_gen.fetch_add(1, std::memory_order_relaxed) + 1; }
 
 // state of the NVFP4 / Marlin FP16 paths (declared in fllm_cuda_internal.h; defined outside of extern "C" like fllm_glu_up)
 thread_local bool fllm_fp4_acc = false;
@@ -282,7 +284,7 @@ struct GraphSlot {
 };
 struct FllmGraph {
     void *exec = nullptr;  // cudaGraphExec_t
-    GraphSlot slot[4];
+    GraphSlot slot[5];
     int max_len = 0;       // attention sizes its splits for this context length instead of the one in the batch
     unsigned epoch = 0;
 };
@@ -314,7 +316,7 @@ struct FllmStream {
     const float *x16_x = nullptr;
     int x16_batch = 0, x16_cols = 0;
     bool x16_ready = false;
-    uint64_t x_gen = 1;  // counts the operations that may change the activations a linear reads (every place that clears x16_ready): see fllm_x_gen
+    uint64_t x_gen = next_x_gen();  // counts the operations that may change the activations a linear reads (every place that clears x16_ready): see fllm_x_gen
     const float *x8_x = nullptr;
     int x8_batch = 0, x8_cols = 0;
     bool x8_ready = false;  // the scratch holds the int8 activations of x8_x (mmvq.cu)
@@ -515,8 +517,8 @@ int fllm_cuda_stream_wait_stream(FllmStream *waiter, FllmStream *target) {
 // have finished before a later copy overwrites their metadata.
 static int stage(FllmStream *st, int kind, const void *host, size_t bytes, void **dev) {
     if (st->capture) {
-        // while a graph is captured the data goes through the fixed buffers of the graph (kind: 0 positions, 1 slots, 2 tables, 3 lengths)
-        if (kind < 0 || kind > 3) return fllm_set_error("graph capture: this operation stages data that is not part of a decode step");
+        // while a graph is captured the data goes through the fixed buffers of the graph (kind: 0 positions, 1 slots, 2 tables, 3 lengths, 4 conv runs)
+        if (kind < 0 || kind > 4) return fllm_set_error("graph capture: this operation stages data that is not part of a decode step");
         GraphSlot &sl = st->capture->slot[kind];
         if (!sl.dev || bytes > sl.cap) return fllm_set_error("graph capture: staged data of kind %d does not fit its buffer", kind);
         if (!sl.staged) {
@@ -607,7 +609,7 @@ static void step_runs(FllmStream *st, const int64_t *tables, const int64_t *leng
         (st)->fp4_ready = false; \
         (st)->q4z_ready = false; \
         (st)->x16_ready = false; \
-        (st)->x_gen++; \
+        (st)->x_gen = next_x_gen(); \
         (st)->x8_ready = false; \
         CHECK(cudaSetDevice((st)->dev), "cudaSetDevice"); \
     } while (0)
@@ -716,7 +718,7 @@ int fllm_cuda_linear(FllmStream *st, const void *w, int kind, const float *x, fl
         st->x16_bytes = (need * 2 + 255) & ~size_t(255);
         CHECK(cudaMalloc(&st->x16, st->x16_bytes), "cudaMalloc(activation scratch)");
         st->x16_ready = false;
-        st->x_gen++;
+        st->x_gen = next_x_gen();
         st->x8_ready = false;
     }
     static const bool no_reuse = getenv("FLLM_CUDA_NO_X16_REUSE") != nullptr;
@@ -754,13 +756,15 @@ int fllm_cuda_linear(FllmStream *st, const void *w, int kind, const float *x, fl
 
 // Two or three projections of the same activations (q, k, v; gate, up) in one launch of the tensor-core GEMV (linear.cu). 1: launched, 0: the shapes or the
 // alignment are not the ones that kernel takes (nothing was launched, the caller runs the projections one by one), negative: error.
-int fllm_cuda_linear_group(FllmStream *st, int kind, int n, const void *const *w, void *const *y, const void *const *bias, const int *rows, int cols, int batch,
-                           const float *x) {
+int fllm_cuda_linear_group(FllmStream *st, int dt, int kind, int n, const void *const *w, void *const *y, const void *const *bias, const int *rows, int cols,
+                           int batch, const void *x) {
     CHECK(cudaSetDevice(st->dev), "cudaSetDevice");
     if ((kind != (int)KIND_BF16 && kind != (int)KIND_F16) || n < 2 || n > 3 || batch < 1 || batch > 16 || fllm_exact_math()) return 0;
+    const bool narrow = dt != 0;
+    if (narrow && !((dt == 1 && kind == (int)KIND_F16) || (dt == 2 && kind == (int)KIND_BF16))) return 0;
     if (int e = flush_add(st)) return e;
     if (int e = flush_glu(st)) return e;
-    if (!fllm_dense_skinny_group_try(st->s, (uint32_t)kind, n, w, y, bias, rows, cols, batch, x)) return 0;
+    if (!fllm_dense_skinny_group_try(st->s, (uint32_t)kind, n, w, y, bias, rows, cols, batch, x, narrow, narrow)) return 0;
     if (int e = fllm_check_launch("linear group")) return e;
     st->q4z_ready = false;
     st->fp4_ready = false;
@@ -777,7 +781,7 @@ int fllm_cuda_linear_exl(FllmStream *st, const void *w, int kind, const float *x
     st->q4z_ready = false;
     st->fp4_ready = false;
     st->x16_ready = false;
-    st->x_gen++;
+    st->x_gen = next_x_gen();
     st->x8_ready = false;
     const size_t need = kind == (int)0x80000031 ? fllm_exl3_scratch_bytes(rows, cols, batch) : 0;
     if (need > st->x16_bytes) {
@@ -816,7 +820,7 @@ int fllm_cuda_linear_q4z(FllmStream *st, const void *w, int group, const float *
     }
     st->fp4_ready = false;
     st->x16_ready = false;
-    st->x_gen++;
+    st->x_gen = next_x_gen();
     st->x8_ready = false;
     if (!fllm_q4z_supported(rows, cols, group))
         return fllm_set_error("Marlin 4-bit GEMM unsupported for %d x %d (group %d)", rows, cols, group);
@@ -898,7 +902,7 @@ int fllm_cuda_linear_fp8_marlin(FllmStream *st, const void *w, const float *x, f
     }
     st->fp4_ready = false;
     st->x16_ready = false;
-    st->x_gen++;
+    st->x_gen = next_x_gen();
     st->x8_ready = false;
     if (!fllm_fp8_marlin_supported(rows, cols))
         return fllm_set_error("Marlin FP8 GEMM unsupported for %d x %d", rows, cols);
@@ -975,6 +979,13 @@ int fllm_cuda_int8_gemm_set_mode(int mode) {
     (void)mode;
 #endif
     return 0;
+}
+int fllm_cuda_int8_gemm_mode() {
+#if !defined(__HIPCC__)
+    return fllm_int8_gemm_mode();
+#else
+    return 0;
+#endif
 }
 int fllm_cuda_cublaslt_set_mode(int mode) {
 #if !defined(__HIPCC__)
@@ -1069,7 +1080,7 @@ int fllm_cuda_linear_nvfp4(FllmStream *st, const void *w, const float *x, float 
         st->fp4_ready = false;
     }
     st->x16_ready = false;
-    st->x_gen++;
+    st->x_gen = next_x_gen();
     st->x8_ready = false;
     const bool reuse = !fuse && st->fp4_ready && st->fp4_x == x && st->fp4_batch == batch && st->fp4_cols == cols;
     if (fuse) {
@@ -1121,9 +1132,9 @@ int fllm_cuda_graph_supported(FllmStream *st) {
     return cudaDriverGetVersion(&v) == cudaSuccess && v >= 12000 ? 1 : 0;
 #endif
 }
-// Start recording the work of the stream into graph `id`. `sizes` are the byte sizes of the four staged arrays; `max_len` is the
+// Start recording the work of the stream into graph `id`. `sizes` are the byte sizes of the five staged arrays; `max_len` is the
 // context length the attention kernels are sized for.
-int fllm_cuda_graph_begin(FllmStream *st, int id, size_t pos_bytes, size_t slot_bytes, size_t table_bytes, size_t len_bytes, int max_len) {
+int fllm_cuda_graph_begin(FllmStream *st, int id, size_t pos_bytes, size_t slot_bytes, size_t table_bytes, size_t len_bytes, size_t conv_bytes, int max_len) {
     CHECK(cudaSetDevice(st->dev), "cudaSetDevice");
     if (st->capture) return fllm_set_error("a graph capture is already running");
     if (id < 0) return fllm_set_error("invalid graph id");
@@ -1133,8 +1144,8 @@ int fllm_cuda_graph_begin(FllmStream *st, int id, size_t pos_bytes, size_t slot_
     if (!st->graphs[id]) st->graphs[id] = new FllmGraph();
     FllmGraph *g = st->graphs[id];
     graph_free(g);
-    const size_t sizes[4] = {pos_bytes, slot_bytes, table_bytes, len_bytes};
-    for (int k = 0; k < 4; k++) {
+    const size_t sizes[5] = {pos_bytes, slot_bytes, table_bytes, len_bytes, conv_bytes};
+    for (int k = 0; k < 5; k++) {
         const size_t n = sizes[k] > 16 ? sizes[k] : 16;
         CHECK(cudaMalloc(&g->slot[k].dev, n), "cudaMalloc(graph slot)");
         CHECK(cudaHostAlloc(&g->slot[k].pinned[0], n, cudaHostAllocDefault), "cudaHostAlloc(graph slot)");
@@ -1144,7 +1155,7 @@ int fllm_cuda_graph_begin(FllmStream *st, int id, size_t pos_bytes, size_t slot_
     g->max_len = max_len;
     // nothing cached from earlier calls may be baked into the graph
     st->fp4_ready = st->x16_ready = st->x8_ready = st->q4z_ready = false;
-    st->x_gen++;
+    st->x_gen = next_x_gen();
     cudaError_t e = cudaStreamBeginCapture(st->s, cudaStreamCaptureModeThreadLocal);
     if (e != cudaSuccess) {
         graph_free(g);
@@ -1163,7 +1174,7 @@ int fllm_cuda_graph_end(FllmStream *st, int id, int abort) {
     cudaError_t e = cudaStreamEndCapture(st->s, &graph);
     st->capture = nullptr;
     st->fp4_ready = st->x16_ready = st->x8_ready = st->q4z_ready = false;
-    st->x_gen++;
+    st->x_gen = next_x_gen();
     if (abort || rc != 0 || e != cudaSuccess) {
         if (graph) cudaGraphDestroy(graph);
         graph_free(g);
@@ -1184,7 +1195,7 @@ int fllm_cuda_graph_end(FllmStream *st, int id, int abort) {
 }
 // New contents of one staged array for the next launch (same size as during the capture).
 int fllm_cuda_graph_set(FllmStream *st, int id, int kind, const void *data, size_t bytes) {
-    if (id < 0 || (size_t)id >= st->graphs.size() || !st->graphs[id] || !st->graphs[id]->exec || kind < 0 || kind > 3)
+    if (id < 0 || (size_t)id >= st->graphs.size() || !st->graphs[id] || !st->graphs[id]->exec || kind < 0 || kind > 4)
         return fllm_set_error("graph %d is not ready", id);
     GraphSlot &sl = st->graphs[id]->slot[kind];
     if (bytes != sl.bytes) return fllm_set_error("graph %d: array %d has %zu bytes, %zu were captured", id, kind, bytes, sl.bytes);
@@ -1199,7 +1210,7 @@ int fllm_cuda_graph_launch(FllmStream *st, int id) {
     if (g->epoch != st->epoch) return 2;
     if (int e = flush_glu(st)) return e;
     st->fp4_ready = st->x16_ready = st->x8_ready = st->q4z_ready = false;
-    st->x_gen++;
+    st->x_gen = next_x_gen();
     // the staged arrays (positions, slots, block tables, lengths) go up in front of the graph, from the buffer the host filled last
     for (auto &sl : g->slot) {
         if (sl.staged && sl.bytes > 0) CHECK(cudaMemcpyAsync(sl.dev, sl.pinned[sl.cur], sl.bytes, cudaMemcpyHostToDevice, st->s), "cudaMemcpyAsync(graph stage)");
@@ -1817,8 +1828,8 @@ int fllm_cuda_moe_linear_glu_scaled(FllmStream *st, const void *const *wtab_gate
                                     float alpha, float limit, int act_dt) {
     PREP(st);
     const uint32_t uk = (uint32_t)kind;
-    if (uk == KIND_Q4_K) {
-        if (act_dt != 0) return fllm_set_error("moe_linear_glu: Q4_K requires F32 activations");
+    if (uk == KIND_Q4_K || (kind_is_iq_or_kextra(uk) && uk != KIND_IQ1_M)) {
+        if (act_dt != 0) return fllm_set_error("moe_linear_glu: quantized DP4A requires F32 activations");
         const int inputs = (slots + xdiv - 1) / xdiv;
         const size_t need = (((size_t)inputs * cols + 255) & ~size_t(255)) + (size_t)inputs * (cols / 32) * 8 + ((size_t)4 << 20);
         if (need > st->x16_bytes) {
@@ -1834,7 +1845,7 @@ int fllm_cuda_moe_linear_glu_scaled(FllmStream *st, const void *const *wtab_gate
         }
         st->x16_ready = false;
         st->x8_ready = false;
-        st->x_gen++;
+        st->x_gen = next_x_gen();
         return fllm_moe_linear_glu_launch(st->s, wtab_gate, wtab_up, btab_gate, btab_up, kind, ids, x, y, rows, cols, slots, xdiv, glu_mode, alpha, limit, st->x16, st->x16_bytes, w_scales);
     }
     if (w_scales) return fllm_set_error("moe_linear_glu: Q4ZM Marlin does not support per-expert tensor scales");
@@ -1901,7 +1912,7 @@ int fllm_cuda_moe_grouped(FllmStream *st, int kind, int glu, const void *const *
         }
         st->x16_ready = false;
         st->x8_ready = false;
-        st->x_gen++;
+        st->x_gen = next_x_gen();
     }
 #endif
     return fllm_moe_grouped_launch(st->s, (uint32_t)kind, glu, wtab, wtab2, btab, btab2, w_scales, x, pw, y, sorted, block_expert, num_post,
@@ -2397,9 +2408,14 @@ int fllm_cuda_softplus_mul(FllmStream *st, float *x, const float *g, size_t n, f
     PREP(st);
     return fllm_softplus_mul_launch(st->s, x, g, n, beta);
 }
-int fllm_cuda_head_gate_mul(FllmStream *st, float *x, const float *g, size_t n, size_t dv, float beta) {
+int fllm_cuda_head_gate_mul(FllmStream *st, int dt, void *x, const void *g, size_t n, size_t dv, float beta) {
     PREP(st);
-    return fllm_head_gate_launch(st->s, x, g, n, dv, beta);
+    if (dt == 0) return fllm_head_gate_launch(st->s, static_cast<float *>(x), static_cast<const float *>(g), n, dv, beta);
+#if !defined(__HIPCC__)
+    return fllm_na_head_gate_launch(st->s, dt, x, g, n, dv, beta);
+#else
+    return fllm_set_error("narrow head gate requires CUDA");
+#endif
 }
 int fllm_cuda_glu_ext(FllmStream *st, const float *gate, const float *up, float *out, size_t n, int kind, float p0, float p1) {
     PREP(st);
@@ -2548,8 +2564,8 @@ int fllm_cuda_rel_attention2(FllmStream *st, const float *q, const float *rel, c
                              int extent, int window, int log_floor, float log_alpha, float scale, int stride, int block_size) {
     PREP(st);
     void *dt = nullptr, *dl = nullptr;
-    if (int e = stage(st, -1, tables_host, tables_len * sizeof(int64_t), &dt)) return e;
-    if (int e = stage(st, -1, lengths_host, (size_t)rows * sizeof(int64_t), &dl)) return e;
+    if (int e = stage(st, 2, tables_host, tables_len * sizeof(int64_t), &dt)) return e;
+    if (int e = stage(st, 3, lengths_host, (size_t)rows * sizeof(int64_t), &dl)) return e;
     return fllm_rel_attention2_launch(st->s, q, rel, profile, sinks, kpool, vpool, out, static_cast<const int64_t *>(dt),
                                       static_cast<const int64_t *>(dl), rows, heads, kv_heads, hd, d_rel, extent, window,
                                       log_floor, log_alpha, scale, stride, block_size);
@@ -2590,9 +2606,13 @@ int fllm_cuda_q4_ple_gate(FllmStream *st, float *out, const float *key, const fl
 int fllm_cuda_q4_ple_conv(FllmStream *st, const void *runs, int nruns, int width, int kernel, int dilation, size_t state_off, const float *gated,
                           const float *normed, const float *convw, float *out) {
     PREP(st);
+    const FllmRun *hr = static_cast<const FllmRun *>(runs);
+    int max_n = 1;
+    for (int i = 0; i < nruns; i++)
+        if (hr[i].n > max_n) max_n = hr[i].n;
     void *d = nullptr;
     if (int e = stage(st, 4, runs, (size_t)nruns * 24, &d)) return e;
-    return fllm_q4_ple_conv_launch(st->s, d, nruns, width, kernel, dilation, state_off, gated, normed, convw, out);
+    return fllm_q4_ple_conv_launch_n(st->s, d, nruns, width, kernel, dilation, state_off, gated, normed, convw, out, max_n);
 }
 int fllm_cuda_q4_pool_keys(FllmStream *st, float *out, const float *k, const float *store, const float *norm, const float *cs, const float *sn,
                            const int32_t *meta_host, int rows, int dim, int width, int ratio, int rope_half, int neox, float eps) {
@@ -2624,6 +2644,9 @@ int fllm_cuda_mamba2_layer(FllmStream *st, const void *runs, int nruns, int rows
                            const float *norm, float *mixed, float *out) {
     PREP(st);
     const FllmRun *hr = static_cast<const FllmRun *>(runs);
+    int max_n = 1;
+    for (int i = 0; i < nruns; i++)
+        if (hr[i].n > max_n) max_n = hr[i].n;
     int min_rows = fllm_scan_mamba2_supported(inner, state, heads, groups) ? scan_min_rows(st) : 0;
     ScanChoice pick;
     if (min_rows > 0) {
@@ -2647,8 +2670,8 @@ int fllm_cuda_mamba2_layer(FllmStream *st, const void *runs, int nruns, int rows
     } else if (!shortr.empty()) {
         if (int e = stage(st, 4, shortr.data(), shortr.size() * sizeof(FllmRun), &ds)) return e;
     }
-    if (int e = fllm_mamba2_launch(st->s, d, nruns, ds, (int)shortr.size(), inner, state, heads, groups, ksz, norm_groups, state_off, rec_bytes, step_min, proj,
-                                   convw, convb, dt_bias, decay, skip, mixed, out))
+    if (int e = fllm_mamba2_launch_n(st->s, d, nruns, ds, (int)shortr.size(), inner, state, heads, groups, ksz, norm_groups, state_off, rec_bytes, step_min, proj,
+                                     convw, convb, dt_bias, decay, skip, mixed, out, max_n))
         return e;
     const int conv_dim = inner + 2 * groups * state, width = inner + conv_dim + heads;
     if (int e = scan_windows(
@@ -2663,21 +2686,25 @@ int fllm_cuda_mamba2_layer(FllmStream *st, const void *runs, int nruns, int rows
 }
 int fllm_cuda_shortconv_supported(int hidden, int ksz) { return !ssm_kernels_off() && fllm_shortconv_supported(hidden, ksz); }
 // ShortConv layer: `runs` is nruns ConvRun records (24 bytes each, see shortconv.cu) in host memory.
-int fllm_cuda_shortconv_layer(FllmStream *st, const void *runs, int nruns, int hidden, int ksz, size_t state_off, const float *proj,
-                              const float *convw, const float *convb, float *out) {
+int fllm_cuda_shortconv_layer(FllmStream *st, const void *runs, int nruns, int hidden, int ksz, size_t state_off, const void *proj,
+                              const float *convw, const float *convb, void *out, int dt, int max_n) {
     PREP(st);
     void *d = nullptr;
     if (int e = stage(st, 4, runs, (size_t)nruns * 24, &d)) return e;
-    return fllm_shortconv_launch(st->s, d, nruns, hidden, ksz, state_off, proj, convw, convb, out);
+    return fllm_shortconv_launch_dt(st->s, d, nruns, hidden, ksz, state_off, proj, convw, convb, out, dt, max_n);
 }
 int fllm_cuda_mamba1_supported(int inner, int state, int rank, int ksz) { return !ssm_kernels_off() && fllm_mamba1_supported(inner, state, rank, ksz); }
 // Mamba-1 layer, three launches around the GEMMs of x_proj and dt_proj; `runs` is nruns SsmRun records (24 bytes each) in host memory.
 int fllm_cuda_mamba1_conv(FllmStream *st, const void *runs, int nruns, int inner, int ksz, size_t state_off, size_t rec_bytes, const float *proj,
                           const float *convw, const float *convb, float *mixed) {
     PREP(st);
+    const FllmRun *hr = static_cast<const FllmRun *>(runs);
+    int max_n = 1;
+    for (int i = 0; i < nruns; i++)
+        if (hr[i].n > max_n) max_n = hr[i].n;
     void *d = nullptr;
     if (int e = stage(st, 4, runs, (size_t)nruns * 24, &d)) return e;
-    return fllm_mamba1_conv_launch(st->s, d, nruns, inner, ksz, state_off, rec_bytes, proj, convw, convb, mixed);
+    return fllm_mamba1_conv_launch_n(st->s, d, nruns, inner, ksz, state_off, rec_bytes, proj, convw, convb, mixed, max_n);
 }
 int fllm_cuda_mamba1_prep(FllmStream *st, float *split, float *dt_in, int rows, int rank, int state, float eps, const float *w_dt, const float *w_b,
                           const float *w_c) {

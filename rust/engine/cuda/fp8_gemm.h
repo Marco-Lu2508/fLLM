@@ -25,6 +25,7 @@ int fllm_fp8_w8a8_gemm(cudaStream_t s, const void *w, const float *wscale, int w
 // ---- int8 weights x int8 activations, int32 accumulation (mma.sync m16n8k32 s8, Turing and newer) ----
 // FLLM_INT8_GEMM = auto | 0 | 1; fllm_int8_gemm_set_mode overrides it (-1 environment, 0 off, 1 on). auto is off until measured.
 void fllm_int8_gemm_set_mode(int mode);
+int fllm_int8_gemm_mode();
 // Q8_0 weights (device layout per row [FP16 scales][int8 values], see backend/cuda.rs): the activations are quantized per token and 32 values in the usual Q8_0 activation format.
 // Returns 0 when the kernel ran, -1 when not covered (switch off, batch < min_batch, cc < 75, alignment).
 int fllm_int8_q8_try(cudaStream_t s, const void *w, const float *x, float *y, const float *bias, int rows, int cols, int batch);

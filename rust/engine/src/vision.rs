@@ -206,18 +206,19 @@ impl VisionEncoder {
             return Err("unsupported patch convolution dimensions".into());
         }
         patch.shape = vec![patch_size * patch_size * 3, hidden];
-        let patch = Linear::from_parts(
+        let mut patch = Linear::from_parts(
             patch,
             hidden,
             patch_size * patch_size * 3,
             Some(Tensor::load(&mapping, "v.patch_embd.bias")?.data),
         )?;
+        patch.enable_fast_cpu();
         let position = Tensor::load(&mapping, "v.position_embd.weight")?;
         position.matrix(patches, hidden, "vision positions")?;
         let mut layers = Vec::new();
         for i in 0..blocks {
             let p = format!("v.blk.{i}");
-            layers.push(VisionLayer {
+            let mut layer = VisionLayer {
                 q: Linear::load(&mapping, &format!("{p}.attn_q"), hidden, hidden)?,
                 k: Linear::load(&mapping, &format!("{p}.attn_k"), hidden, hidden)?,
                 v: Linear::load(&mapping, &format!("{p}.attn_v"), hidden, hidden)?,
@@ -227,17 +228,27 @@ impl VisionEncoder {
                 // The GGUF CLIP converter names SigLIP fc1 down and fc2 up.
                 up: Linear::load(&mapping, &format!("{p}.ffn_down"), intermediate, hidden)?,
                 down: Linear::load(&mapping, &format!("{p}.ffn_up"), hidden, intermediate)?,
-            });
+            };
+            for linear in [&mut layer.q, &mut layer.k, &mut layer.v, &mut layer.out, &mut layer.up, &mut layer.down] {
+                linear.enable_fast_cpu();
+            }
+            layers.push(layer);
         }
         let final_norm = LayerNorm::load(&mapping, "v.post_ln", hidden, eps)?;
-        let projector = Linear::load(
+        let mut projector = Linear::load(
             &mapping,
             "mm.model.fc",
             output_hidden,
             hidden * scale * scale,
         )?;
+        projector.enable_fast_cpu();
+        let cpu_threads = if !crate::encoder::helper_model_uses_gpu(device) && threads <= 1 {
+            std::thread::available_parallelism().map_or(threads, usize::from).min(16)
+        } else {
+            threads
+        };
         let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(threads.clamp(1, 256))
+            .num_threads(cpu_threads.clamp(1, 256))
             .build()
             .map_err(|e| e.to_string())?;
         let mut vision = Self {

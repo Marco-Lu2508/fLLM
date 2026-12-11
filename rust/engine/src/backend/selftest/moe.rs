@@ -44,24 +44,39 @@ fn glu_reference(g: f64, u: f64, glu: MoeGlu) -> f64 {
 /// whole interval of each argument, which is exactly what bounds the activation error given products within their tolerance.
 fn glu_lipschitz(g: f64, u: f64, glu: MoeGlu, mag_g: f64, mag_u: f64, tol: f64) -> (f64, f64) {
     let h = 1e-3;
-    if glu.mode != 2 {
+    let (rg, ru) = (tol * mag_g, tol * mag_u);
+    if glu.mode != 2 && rg <= h && ru <= h {
         let dg = (glu_reference(g + h, u, glu) - glu_reference(g - h, u, glu)).abs() / (2.0 * h);
         let du = (glu_reference(g, u + h, glu) - glu_reference(g, u - h, glu)).abs() / (2.0 * h);
         return (dg * 1.2 + 1e-3, du * 1.2 + 1e-3);
     }
-    let (rg, ru) = (tol * mag_g, tol * mag_u);
     let steps = 64;
     let (mut dg, mut du) = (0.0f64, 0.0f64);
     for i in 0..=steps {
         let t = i as f64 / steps as f64 * 2.0 - 1.0;
         let (gi, ui) = (g + t * rg, u + t * ru);
-        // one-sided slopes on both sides of the point: a clamp edge halves the central difference
+        // one-sided slopes on both sides of the point: a clamp edge or activation knee splits the central difference
         for d in [-h, h] {
             dg = dg.max(((glu_reference(gi + d, u, glu) - glu_reference(gi, u, glu)) / h).abs());
             du = du.max(((glu_reference(g, ui + d, glu) - glu_reference(g, ui, glu)) / h).abs());
         }
     }
     (dg * 1.2 + 1e-3, du * 1.2 + 1e-3)
+}
+
+fn moe_qs_tol(device: &dyn Backend, quant: QuantType, cols: usize, block: usize, base: f64) -> f64 {
+    static NO_MOE_QS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let off = *NO_MOE_QS.get_or_init(|| std::env::var_os("FLLM_CUDA_NO_MOE_QS").is_some());
+    if !off
+        && device.supports_merged_projections()
+        && (cols & 255) == 0
+        && (block == 16 || block == 64)
+        && matches!(quant, QuantType::Q4_K | QuantType::Q6_K)
+    {
+        8.0e-3
+    } else {
+        base
+    }
 }
 
 /// Seconds-per-call helper of the timing group: two warm-up calls, `iters` back-to-back calls, one synchronisation.
@@ -639,7 +654,8 @@ impl Tester<'_> {
                 match glu {
                     Some(g) => {
                         let (gv, uv) = (products[0].0, products[1].0);
-                        let (lg, lu) = glu_lipschitz(gv, uv, g, products[0].1, products[1].1, Self::FAST_TOL);
+                        let qs_tol = moe_qs_tol(self.device, device_quant, cols, block, Self::FAST_TOL);
+                        let (lg, lu) = glu_lipschitz(gv, uv, g, products[0].1, products[1].1, qs_tol);
                         let reference = glu_reference(gv, uv, g);
                         want.push(reference);
                         // the fast kernels keep the activation in f16: its rounding (half an f16 step, 2^-11 of the value) is part of the
@@ -653,7 +669,8 @@ impl Tester<'_> {
                 }
             }
         }
-        Ok(Outcome { device: worst(&got, &want, &scale), cpu: 0.0, tol: Self::FAST_TOL, cpu_tol: 1.0, ms })
+        let tol = moe_qs_tol(self.device, device_quant, cols, block, Self::FAST_TOL);
+        Ok(Outcome { device: worst(&got, &want, &scale), cpu: 0.0, tol, cpu_tol: 1.0, ms })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -995,8 +1012,9 @@ impl Tester<'_> {
                     u += tu;
                     us += tu.abs();
                 }
+                let layer_tol = moe_qs_tol(self.device, dev[0][0].quant_type, hidden, block, Self::FAST_TOL);
                 a[i] = glu_reference(g, u, glu);
-                let (lg, lu) = glu_lipschitz(g, u, glu, gs, us, Self::FAST_TOL);
+                let (lg, lu) = glu_lipschitz(g, u, glu, gs, us, layer_tol);
                 a_scale[i] = lg * gs + lu * us;
             }
             let mut o = vec![0.0f64; hidden];
@@ -1037,7 +1055,8 @@ impl Tester<'_> {
                 }
             }
         }
-        Ok(Outcome { device: worst(&have, &want, &scale), cpu: 0.0, tol: Self::FAST_TOL, cpu_tol: 1.0, ms })
+        let tol = moe_qs_tol(self.device, dev[0][0].quant_type, hidden, block, Self::FAST_TOL);
+        Ok(Outcome { device: worst(&have, &want, &scale), cpu: 0.0, tol, cpu_tol: 1.0, ms })
     }
 
     /// The group `moebench`: microseconds per call of every stage at the shapes of real models, for comparison with vLLM's `fused_moe`

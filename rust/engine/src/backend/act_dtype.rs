@@ -100,7 +100,7 @@ pub fn overflow_prone(arch: &str) -> bool {
 
 /// Families whose dense 16-bit checkpoints run narrow by default (Qwen2.5 7B, Qwen3 1.7B and Llama 3.2 1B were compared with the FP32 pipeline on an A100).
 pub fn dense_default_family(arch: &str) -> bool {
-    matches!(arch.to_ascii_lowercase().as_str(), "qwen2" | "qwen3" | "llama")
+    matches!(arch.to_ascii_lowercase().as_str(), "qwen2" | "qwen3" | "llama" | "lfm2" | "lfm3")
 }
 
 /// The type `auto` picks: BF16 when the file's float tensors are BF16 (the config dtype of the checkpoint was bfloat16) or the family is

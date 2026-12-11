@@ -1959,8 +1959,11 @@ pub trait Stream: Send {
     ) -> Result<bool, BackendError> {
         Ok(false)
     }
-    fn graph_begin(&mut self, _id: usize, _sizes: [usize; 4], _max_len: usize) -> Result<(), BackendError> {
+    fn graph_begin(&mut self, _id: usize, _sizes: [usize; 5], _max_len: usize) -> Result<(), BackendError> {
         Err(BackendError::UnsupportedOperation("graph_begin".into()))
+    }
+    fn buffer_device_addr(&self, _buf: &DeviceBuffer) -> Option<u64> {
+        None
     }
     fn graph_capturing(&self) -> bool {
         false

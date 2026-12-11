@@ -114,7 +114,9 @@ struct Context {
     void *workspace = nullptr;
     void *x16 = nullptr;
     size_t x16_bytes = 0;
-    std::map<std::tuple<int, int, int, int, int>, Plan> plans;  // (rows, cols, batch, kind, with bias)
+    void *w16 = nullptr;
+    size_t w16_bytes = 0;
+    std::map<std::tuple<int, int, int, int, int, int>, Plan> plans;  // (rows, cols, batch, kind, with bias, c_ld)
     // what x16 holds: the conversion of this input (pointer, count, kind) as of this generation of the activations (fllm_x_gen); 0: nothing usable
     const float *tag_x = nullptr;
     size_t tag_n = 0;
@@ -149,8 +151,11 @@ __global__ void glu_to16_kernel(const float4 *__restrict__ gate, const float4 *_
     }
 }
 
-__global__ void add_bias_kernel(float *__restrict__ y, const float *__restrict__ bias, size_t n, int rows) {
-    for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x * blockDim.x) y[i] += bias[i % rows];
+__global__ void add_bias_kernel(float *__restrict__ y, const float *__restrict__ bias, size_t n, int rows, int ld) {
+    for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x * blockDim.x) {
+        const size_t b = i / rows, r = i % rows;
+        y[b * ld + r] += bias[r];
+    }
 }
 
 std::atomic_int g_mode{-2};
@@ -174,7 +179,8 @@ Context &context_for(int dev) {
 }
 
 bool make_plan(const Api &api, Context &ctx, Plan &p, int rows, int cols, int batch, cudaDataType in, bool biased, bool narrow_out = false,
-               cudaStream_t s = nullptr, const void *W = nullptr, const void *X_buf = nullptr, void *Y = nullptr, const float *bias = nullptr) {
+               cudaStream_t s = nullptr, const void *W = nullptr, const void *X_buf = nullptr, void *Y = nullptr, const float *bias = nullptr, int c_ld = 0) {
+    if (c_ld <= 0) c_ld = rows;
     if (api.desc_create(&p.desc, CUBLAS_COMPUTE_32F, CUDA_R_32F) != CUBLAS_STATUS_SUCCESS) return false;
     const cublasOperation_t trans = CUBLAS_OP_T, none = CUBLAS_OP_N;
     if (api.desc_set(p.desc, CUBLASLT_MATMUL_DESC_TRANSA, &trans, sizeof trans) != CUBLAS_STATUS_SUCCESS ||
@@ -189,9 +195,9 @@ bool make_plan(const Api &api, Context &ctx, Plan &p, int rows, int cols, int ba
             return false;
         p.biased = true;
     }
-    // column-major view of the row-major operands: A = W^T is cols x rows (ld cols), B = X^T is cols x batch (ld cols), D = Y^T is rows x batch (ld rows)
+    // column-major view of the row-major operands: A = W^T is cols x rows (ld cols), B = X^T is cols x batch (ld cols), D = Y^T is rows x batch (ld c_ld)
     if (api.layout_create(&p.a, in, cols, rows, cols) != CUBLAS_STATUS_SUCCESS || api.layout_create(&p.b, in, cols, batch, cols) != CUBLAS_STATUS_SUCCESS ||
-        api.layout_create(&p.c, narrow_out ? in : CUDA_R_32F, rows, batch, rows) != CUBLAS_STATUS_SUCCESS)
+        api.layout_create(&p.c, narrow_out ? in : CUDA_R_32F, rows, batch, c_ld) != CUBLAS_STATUS_SUCCESS)
         return false;
     cublasLtMatmulPreference_t pref = nullptr;
     if (api.pref_create(&pref) != CUBLAS_STATUS_SUCCESS) return false;
@@ -267,6 +273,28 @@ void *fllm_cublaslt_x16_buffer(cudaStream_t s, size_t bytes) {
     return p;
 }
 
+void *fllm_cublaslt_w16_buffer(cudaStream_t s, size_t bytes) {
+    if (mode() == 0 || g_failed.load() || fllm_exact_math() || fllm_cc() < 75) return nullptr;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) return nullptr;
+    Context &ctx = context_for(dev);
+    if (ctx.w16 && ctx.w16_bytes >= bytes) return ctx.w16;
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(s, &cap) != cudaSuccess || cap != cudaStreamCaptureStatusNone) {
+        cudaGetLastError();
+        return nullptr;
+    }
+    void *p = nullptr;
+    if (cudaMalloc(&p, bytes) != cudaSuccess) {
+        cudaGetLastError();
+        return nullptr;
+    }
+    if (ctx.w16) cudaFree(ctx.w16);
+    ctx.w16 = p;
+    ctx.w16_bytes = bytes;
+    return p;
+}
+
 void fllm_cublaslt_x16_tag(const void *x, size_t n, int kind, uint64_t gen) {
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) return;
@@ -311,17 +339,17 @@ int fllm_cublaslt_gemm_narrow_try(cudaStream_t s, const void *W, int kind, const
     const char *x_lo = reinterpret_cast<const char *>(X), *x_hi = x_lo + (size_t)batch * cols * 2;
     const char *y_lo = reinterpret_cast<const char *>(Y), *y_hi = y_lo + (size_t)batch * rows * 2;
     const void *x_bench = (y_lo >= x_hi || x_lo >= y_hi) ? X : nullptr;
-    const auto key = std::make_tuple(rows, cols, batch, kind, 2 | (want_bias ? 1 : 0));
+    const auto key = std::make_tuple(rows, cols, batch, kind, 2 | (want_bias ? 1 : 0), rows);
     auto it = ctx.plans.find(key);
     if (it == ctx.plans.end()) {
         if (capturing) return -1;
         Plan p;
         const cudaDataType in = kind == KIND_F16 ? CUDA_R_16F : CUDA_R_16BF;
-        if (!make_plan(lt, ctx, p, rows, cols, batch, in, want_bias, true, s, W, x_bench, Y, bias)) {
+        if (!make_plan(lt, ctx, p, rows, cols, batch, in, want_bias, true, s, W, x_bench, Y, bias, rows)) {
             if (want_bias) {
                 if (p.desc) lt.desc_destroy(p.desc);
                 p = Plan();
-                if (!make_plan(lt, ctx, p, rows, cols, batch, in, false, true, s, W, x_bench, Y, nullptr)) p.desc = nullptr;
+                if (!make_plan(lt, ctx, p, rows, cols, batch, in, false, true, s, W, x_bench, Y, nullptr, rows)) p.desc = nullptr;
             } else {
                 p.desc = nullptr;
             }
@@ -350,10 +378,11 @@ int fllm_cublaslt_gemm_narrow_try(cudaStream_t s, const void *W, int kind, const
 void fllm_cublaslt_set_mode(int mode_value) { g_mode.store(mode_value < -1 || mode_value > 1 ? -1 : mode_value); }
 
 // Returns 0 when the product was computed, -1 when the caller has to use another kernel, > 0 on a launch error.
-int fllm_cublaslt_gemm_try(cudaStream_t s, const void *W, int kind, const float *X, float *Y, const float *bias, int rows, int cols, int batch) {
+int fllm_cublaslt_gemm_try_strided(cudaStream_t s, const void *W, int kind, const float *X, float *Y, const float *bias, int rows, int cols, int batch, int c_ld) {
+    if (c_ld <= 0) c_ld = rows;
     const int m = mode();
     if (m == 0 || g_failed.load() || (kind != KIND_F16 && kind != KIND_BF16) || fllm_exact_math() || fllm_cc() < 75 || (fllm_cc() < 80 && kind == KIND_BF16)) return -1;
-    if (batch < 9 || rows <= 0 || cols <= 0 || (cols & 7) != 0 || (rows & 3) != 0) return -1;
+    if (batch < 9 || rows <= 0 || cols <= 0 || (cols & 7) != 0 || (rows & 3) != 0 || c_ld < rows) return -1;
     // a pending gated activation (X = gate, fllm_glu_up = up) is folded into the conversion of the activations; the caller computes it itself when this
     // function declines or fails (the pending state stays set until the product has been launched)
     const bool glu = fllm_glu_up != nullptr;
@@ -396,7 +425,7 @@ int fllm_cublaslt_gemm_try(cudaStream_t s, const void *W, int kind, const float 
     // (the epilogue needs a 16-byte aligned bias; FLLM_CUBLASLT_NO_BIAS_EPILOGUE keeps the separate kernel)
     static const bool no_epilogue = getenv("FLLM_CUBLASLT_NO_BIAS_EPILOGUE") != nullptr;
     const bool want_bias = bias != nullptr && !no_epilogue && (reinterpret_cast<uintptr_t>(bias) & 15) == 0;
-    const auto key = std::make_tuple(rows, cols, batch, kind, want_bias ? 1 : 0);
+    const auto key = std::make_tuple(rows, cols, batch, kind, want_bias ? 1 : 0, c_ld);
     auto it = ctx.plans.find(key);
     if (it == ctx.plans.end() && capturing) return -1;
     const size_t n = (size_t)batch * cols;
@@ -404,7 +433,7 @@ int fllm_cublaslt_gemm_try(cudaStream_t s, const void *W, int kind, const float 
     // the projections of one input follow each other (q, k, v; gate, up): the conversion of the first one serves the others while nothing ran in between
     static const bool no_reuse = getenv("FLLM_CUDA_NO_X16_REUSE") != nullptr;
     // (a product that writes into the input of the conversion makes it stale)
-    const char *y_lo = reinterpret_cast<const char *>(Y), *y_hi = y_lo + (size_t)batch * rows * sizeof(float);
+    const char *y_lo = reinterpret_cast<const char *>(Y), *y_hi = y_lo + (size_t)batch * c_ld * sizeof(float);
     const char *x_lo = reinterpret_cast<const char *>(X), *x_hi = x_lo + n * sizeof(float);
     const bool overlap = y_lo < x_hi && x_lo < y_hi;
     const bool tracked = fllm_x_gen != 0;  // set by fllm_cuda_linear only
@@ -430,12 +459,12 @@ int fllm_cublaslt_gemm_try(cudaStream_t s, const void *W, int kind, const float 
     if (it == ctx.plans.end()) {
         Plan p;
         const cudaDataType in = kind == KIND_F16 ? CUDA_R_16F : CUDA_R_16BF;
-        if (!make_plan(lt, ctx, p, rows, cols, batch, in, want_bias, false, s, W, ctx.x16, Y, bias)) {
+        if (!make_plan(lt, ctx, p, rows, cols, batch, in, want_bias, false, s, W, ctx.x16, Y, bias, c_ld)) {
             // no algorithm with the epilogue: the plan without it and the separate bias kernel; no algorithm at all: remember that with an empty plan
             if (want_bias) {
                 if (p.desc) lt.desc_destroy(p.desc);
                 p = Plan();
-                if (!make_plan(lt, ctx, p, rows, cols, batch, in, false, false, s, W, ctx.x16, Y, nullptr)) p.desc = nullptr;
+                if (!make_plan(lt, ctx, p, rows, cols, batch, in, false, false, s, W, ctx.x16, Y, nullptr, c_ld)) p.desc = nullptr;
             } else {
                 p.desc = nullptr;
             }
@@ -459,7 +488,11 @@ int fllm_cublaslt_gemm_try(cudaStream_t s, const void *W, int kind, const float 
     if (glu) fllm_glu_up = nullptr;
     if (bias && !p.biased) {
         const size_t total = (size_t)batch * rows;
-        add_bias_kernel<<<(unsigned)((total + 255) / 256 > 4096 ? 4096 : (total + 255) / 256), 256, 0, s>>>(Y, bias, total, rows);
+        add_bias_kernel<<<(unsigned)((total + 255) / 256 > 4096 ? 4096 : (total + 255) / 256), 256, 0, s>>>(Y, bias, total, rows, c_ld);
     }
     return fllm_check_launch("cublasLt gemm");
+}
+
+int fllm_cublaslt_gemm_try(cudaStream_t s, const void *W, int kind, const float *X, float *Y, const float *bias, int rows, int cols, int batch) {
+    return fllm_cublaslt_gemm_try_strided(s, W, kind, X, Y, bias, rows, cols, batch, rows);
 }

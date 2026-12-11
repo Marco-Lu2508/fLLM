@@ -260,10 +260,14 @@ struct Merger {
 
 impl Merger {
     fn load(mapping: &MappedGguf, base: &str, names: [&str; 3], norm_dim: usize, merged: usize, out: usize, rms: bool) -> Result<Self, String> {
+        let mut fc1 = Linear::load(mapping, &format!("{base}.{}", names[1]), merged, merged)?;
+        let mut fc2 = Linear::load(mapping, &format!("{base}.{}", names[2]), out, merged)?;
+        fc1.enable_fast_cpu();
+        fc2.enable_fast_cpu();
         Ok(Self {
             norm: VisionNorm::load(mapping, &format!("{base}.{}", names[0]), norm_dim, rms)?,
-            fc1: Linear::load(mapping, &format!("{base}.{}", names[1]), merged, merged)?,
-            fc2: Linear::load(mapping, &format!("{base}.{}", names[2]), out, merged)?,
+            fc1,
+            fc2,
         })
     }
 
@@ -303,11 +307,12 @@ impl QwenVlEncoder {
         let n = |name: &str| format!("{PREFIX}{name}");
         let dim = cfg.dim;
         let patch_in = 3 * cfg.temporal * cfg.patch * cfg.patch;
-        let patch_embed = Linear::load(mapping, &n("patch_embed.proj"), dim, patch_in)?;
+        let mut patch_embed = Linear::load(mapping, &n("patch_embed.proj"), dim, patch_in)?;
+        patch_embed.enable_fast_cpu();
         let mut blocks = Vec::with_capacity(cfg.depth);
         for i in 0..cfg.depth {
             let b = |name: &str| n(&format!("blocks.{i}.{name}"));
-            let mlp = if cfg.v25 {
+            let mut mlp = if cfg.v25 {
                 Mlp::Gated {
                     gate: Linear::load(mapping, &b("mlp.gate_proj"), cfg.mlp_hidden, dim)?,
                     up: Linear::load(mapping, &b("mlp.up_proj"), cfg.mlp_hidden, dim)?,
@@ -320,11 +325,26 @@ impl QwenVlEncoder {
                     fc2: Linear::load(mapping, &b(second), dim, cfg.mlp_hidden)?,
                 }
             };
+            match &mut mlp {
+                Mlp::Gated { gate, up, down } => {
+                    gate.enable_fast_cpu();
+                    up.enable_fast_cpu();
+                    down.enable_fast_cpu();
+                }
+                Mlp::Plain { fc1, fc2 } => {
+                    fc1.enable_fast_cpu();
+                    fc2.enable_fast_cpu();
+                }
+            }
+            let mut qkv = Linear::load(mapping, &b("attn.qkv"), 3 * dim, dim)?;
+            let mut proj = Linear::load(mapping, &b("attn.proj"), dim, dim)?;
+            qkv.enable_fast_cpu();
+            proj.enable_fast_cpu();
             blocks.push(Block {
                 norm1: VisionNorm::load(mapping, &b("norm1"), dim, cfg.v25)?,
                 norm2: VisionNorm::load(mapping, &b("norm2"), dim, cfg.v25)?,
-                qkv: Linear::load(mapping, &b("attn.qkv"), 3 * dim, dim)?,
-                proj: Linear::load(mapping, &b("attn.proj"), dim, dim)?,
+                qkv,
+                proj,
                 mlp,
             });
         }
@@ -346,8 +366,13 @@ impl QwenVlEncoder {
         } else {
             None
         };
+        let cpu_threads = if !crate::encoder::helper_model_uses_gpu(device) && threads <= 1 {
+            std::thread::available_parallelism().map_or(threads, usize::from).min(16)
+        } else {
+            threads
+        };
         let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(threads.clamp(1, 256))
+            .num_threads(cpu_threads.clamp(1, 256))
             .build()
             .map_err(|e| e.to_string())?;
         let family = if cfg.v3 {

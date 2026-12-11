@@ -1177,8 +1177,7 @@ def step_media():
         "seed": 7,
     }, timeout=300)
     recipe = http_post("/api/studio/tune/recipe", {
-        "format": "chatml",
-        "examples": [{"user": "Hi", "assistant": "Hello"}],
+        "text": "Q: Hi\nA: Hello",
     }, timeout=60)
     stop_servers()
     img_b64 = ((img.get("data") or [{}])[0]).get("b64_json", "")

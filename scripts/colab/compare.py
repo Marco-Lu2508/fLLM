@@ -567,17 +567,22 @@ def main(argv=None):
             log(f"skip {label}: the GPU has less than {need} MiB")
             continue
         hf = not url.startswith("http")
-        if hf:
-            # vLLM and SGLang read the checkpoint, fLLM a GGUF converted from it
-            hf_dir = hf_download(url, os.path.join(args.work, url.split("/")[1]))
-            path = hf_dir + ".gguf"
-            if engines.get("fllm") and not os.path.exists(path):
-                log(f"converting {url} for fLLM")
-                rc, out = sh(f"{engines['fllm']} convert {hf_dir} {path} 2>&1 | tail -3", timeout=3600)
-                if not os.path.exists(path):
-                    log("conversion failed: " + out[-300:])
-        else:
-            path = download(url, os.path.join(args.work, os.path.basename(url)))
+        try:
+            if hf:
+                # vLLM and SGLang read the checkpoint, fLLM a GGUF converted from it
+                hf_dir = hf_download(url, os.path.join(args.work, url.split("/")[1]))
+                path = hf_dir + ".gguf"
+                if engines.get("fllm") and not os.path.exists(path):
+                    log(f"converting {url} for fLLM")
+                    rc, out = sh(f"{engines['fllm']} convert {hf_dir} {path} 2>&1 | tail -3", timeout=3600)
+                    if not os.path.exists(path):
+                        log("conversion failed: " + out[-300:])
+            else:
+                path = download(url, os.path.join(args.work, os.path.basename(url)))
+        except Exception as ex:
+            log(f"skip {label}: download failed: {ex}")
+            result["models"][label] = {"error": f"download failed: {ex}"}
+            continue
         per = {}
         no_think = {"chat_template_kwargs": {"enable_thinking": False}}
         for name, binary in engines.items():
@@ -618,8 +623,9 @@ def main(argv=None):
                                 logfile=f"vllm-{key}.log")
                 extra = no_think
             elif name == "sglang":
+                has_auto_map = os.path.isfile(os.path.join(hf_dir, "config.json")) and '"auto_map"' in open(os.path.join(hf_dir, "config.json"), encoding="utf-8", errors="ignore").read()
                 server = Server([binary, "-m", "sglang.launch_server", "--model-path", hf_dir, "--port", str(port), "--host", "127.0.0.1", "--context-length", str(ctx_one),
-                                 "--max-running-requests", str(maxu), "--mem-fraction-static", "0.8", "--served-model-name", "m"] + ([] if args.rival_prefix_cache else ["--disable-radix-cache"]),
+                                 "--max-running-requests", str(maxu), "--mem-fraction-static", "0.8", "--served-model-name", "m"] + (["--trust-remote-code"] if has_auto_map else []) + ([] if args.rival_prefix_cache else ["--disable-radix-cache"]),
                                 f"http://127.0.0.1:{port}/health", "m", env={"CUDA_HOME": "/usr/local/cuda", "PATH": f"{args.work}/sglang_env/bin:/usr/local/cuda/bin:" + os.environ["PATH"]},
                                 logfile=f"sglang-{key}.log")
                 extra = no_think

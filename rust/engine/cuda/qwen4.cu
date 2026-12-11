@@ -98,6 +98,59 @@ __global__ void __launch_bounds__(128) q4_ple_conv_kernel(float *__restrict__ ou
     for (int i = 0; i < H; i++) hist[i] = h[i];
 }
 
+#define Q4_CONV_BLOCK_T 32
+
+__global__ void __launch_bounds__(128) q4_ple_conv_tiled_kernel(float *__restrict__ out, const float *__restrict__ gated, const float *__restrict__ normed,
+                                                                 const float *__restrict__ convw, const Q4Run *__restrict__ runs, int width, int kernel,
+                                                                 int dilation, size_t state_off) {
+    const Q4Run run = runs[blockIdx.y];
+    const int t0 = (int)blockIdx.z * Q4_CONV_BLOCK_T;
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= width || t0 >= run.n) return;
+    const int H = (kernel - 1) * dilation;
+    const float *hist = reinterpret_cast<const float *>(reinterpret_cast<const char *>(run.state) + state_off) + (size_t)c * H;
+    float h[Q4_HIST_MAX];
+    for (int i = 0; i < H; i++) {
+        const int src_t = t0 - H + i;
+        if (src_t < 0) {
+            h[i] = run.reset ? 0.f : hist[src_t + H];
+        } else {
+            h[i] = normed[(size_t)(run.row0 + src_t) * width + c];
+        }
+    }
+    const int t_end = t0 + Q4_CONV_BLOCK_T < run.n ? t0 + Q4_CONV_BLOCK_T : run.n;
+    for (int t = t0; t < t_end; t++) {
+        const size_t at = (size_t)(run.row0 + t) * width + c;
+        const float cur = normed[at];
+        float value = 0.f;
+        for (int j = 0; j < kernel - 1; j++) value += convw[(size_t)c * kernel + j] * h[j * dilation];
+        value += convw[(size_t)c * kernel + kernel - 1] * cur;
+        out[at] = gated[at] + value / (1.0f + expf(-value));
+        for (int i = 0; i + 1 < H; i++) h[i] = h[i + 1];
+        if (H > 0) h[H - 1] = cur;
+    }
+}
+
+__global__ void __launch_bounds__(128) q4_ple_conv_hist_kernel(const float *__restrict__ normed, const Q4Run *__restrict__ runs, int width, int kernel,
+                                                                int dilation, size_t state_off) {
+    const Q4Run run = runs[blockIdx.y];
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= width) return;
+    const int H = (kernel - 1) * dilation;
+    if (H <= 0) return;
+    float *hist = reinterpret_cast<float *>(reinterpret_cast<char *>(run.state) + state_off) + (size_t)c * H;
+    float new_h[Q4_HIST_MAX];
+    for (int i = 0; i < H; i++) {
+        const int pos = run.n - H + i;
+        if (pos < 0) {
+            new_h[i] = run.reset ? 0.f : hist[pos + H];
+        } else {
+            new_h[i] = normed[(size_t)(run.row0 + pos) * width + c];
+        }
+    }
+    for (int i = 0; i < H; i++) hist[i] = new_h[i];
+}
+
 // One block per row, blockDim.x a power of two >= dim. meta (ratio + 1 ints per row): the rotary position of the first token of the block the row
 // completes, or -1 (the row keeps its key), then the source of each of the `ratio` keys of the block: >= 0 a row of `k`, < 0 the store slot -1 - value.
 __global__ void q4_pool_keys_kernel(float *__restrict__ out, const float *__restrict__ k, const float *__restrict__ store, const float *__restrict__ norm,
@@ -178,13 +231,27 @@ int fllm_q4_ple_gate_launch(cudaStream_t s, float *out, const float *key, const 
     return fllm_check_launch("q4_ple_gate");
 }
 
-int fllm_q4_ple_conv_launch(cudaStream_t s, const void *runs, int nruns, int width, int kernel, int dilation, size_t state_off, const float *gated,
-                            const float *normed, const float *convw, float *out) {
+int fllm_q4_ple_conv_launch_n(cudaStream_t s, const void *runs, int nruns, int width, int kernel, int dilation, size_t state_off, const float *gated,
+                              const float *normed, const float *convw, float *out, int max_n) {
     if (!fllm_q4_supported(1, kernel, dilation)) return fllm_set_error("q4_ple_conv: unsupported kernel %d dilation %d", kernel, dilation);
     if (nruns <= 0) return 0;
-    q4_ple_conv_kernel<<<dim3((width + 127) / 128, nruns), 128, 0, s>>>(out, gated, normed, convw, static_cast<const Q4Run *>(runs), width, kernel, dilation,
-                                                                        state_off);
-    return fllm_check_launch("q4_ple_conv");
+    const dim3 grid_ch((width + 127) / 128, nruns);
+    if (max_n <= 1) {
+        q4_ple_conv_kernel<<<grid_ch, 128, 0, s>>>(out, gated, normed, convw, static_cast<const Q4Run *>(runs), width, kernel, dilation, state_off);
+        return fllm_check_launch("q4_ple_conv");
+    }
+    const int z = (max_n + Q4_CONV_BLOCK_T - 1) / Q4_CONV_BLOCK_T;
+    const dim3 grid_tiled((width + 127) / 128, nruns, z);
+    q4_ple_conv_tiled_kernel<<<grid_tiled, 128, 0, s>>>(out, gated, normed, convw, static_cast<const Q4Run *>(runs), width, kernel, dilation,
+                                                      state_off);
+    if (int e = fllm_check_launch("q4_ple_conv tiled")) return e;
+    q4_ple_conv_hist_kernel<<<grid_ch, 128, 0, s>>>(normed, static_cast<const Q4Run *>(runs), width, kernel, dilation, state_off);
+    return fllm_check_launch("q4_ple_conv hist");
+}
+
+int fllm_q4_ple_conv_launch(cudaStream_t s, const void *runs, int nruns, int width, int kernel, int dilation, size_t state_off, const float *gated,
+                            const float *normed, const float *convw, float *out) {
+    return fllm_q4_ple_conv_launch_n(s, runs, nruns, width, kernel, dilation, state_off, gated, normed, convw, out, 1);
 }
 
 int fllm_q4_pool_keys_launch(cudaStream_t s, float *out, const float *k, const float *store, const float *norm, const float *cs, const float *sn,

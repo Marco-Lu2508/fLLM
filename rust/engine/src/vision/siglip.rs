@@ -110,7 +110,7 @@ impl SiglipEncoder {
         family: &str,
         config: &Value,
         threads: usize,
-        _device: &str,
+        device: &str,
     ) -> Result<Self, String> {
         let cfg = SiglipConfig::from_json(family, config)?;
         let hidden = cfg.hidden;
@@ -127,7 +127,8 @@ impl SiglipEncoder {
         } else {
             n("embeddings.patch_embedding")
         };
-        let patch = Linear::load(mapping, &patch_base, hidden, patch_dim)?;
+        let mut patch = Linear::load(mapping, &patch_base, hidden, patch_dim)?;
+        patch.enable_fast_cpu();
 
         // Position embedding: shape [num_patches, hidden]
         let pos_name = if has_tensor(mapping, &n("embeddings.position_embedding.weight")) {
@@ -144,7 +145,7 @@ impl SiglipEncoder {
             } else {
                 n(&format!("layers.{i}"))
             };
-            layers.push(SiglipLayer {
+            let mut layer = SiglipLayer {
                 norm1: LayerNorm::load(mapping, &format!("{base}.layer_norm1"), hidden, 1e-6)?,
                 q: Linear::load(mapping, &format!("{base}.self_attn.q_proj"), hidden, hidden)?,
                 k: Linear::load(mapping, &format!("{base}.self_attn.k_proj"), hidden, hidden)?,
@@ -153,7 +154,11 @@ impl SiglipEncoder {
                 norm2: LayerNorm::load(mapping, &format!("{base}.layer_norm2"), hidden, 1e-6)?,
                 fc1: Linear::load(mapping, &format!("{base}.mlp.fc1"), intermediate, hidden)?,
                 fc2: Linear::load(mapping, &format!("{base}.mlp.fc2"), hidden, intermediate)?,
-            });
+            };
+            for linear in [&mut layer.q, &mut layer.k, &mut layer.v, &mut layer.out, &mut layer.fc1, &mut layer.fc2] {
+                linear.enable_fast_cpu();
+            }
+            layers.push(layer);
         }
 
         let post_norm_base = if has_tensor(mapping, &n("post_layernorm.weight")) {
@@ -175,10 +180,16 @@ impl SiglipEncoder {
         } else {
             hidden
         };
-        let projector = Linear::load(mapping, &proj_base, cfg.out_dim, proj_in)?;
+        let mut projector = Linear::load(mapping, &proj_base, cfg.out_dim, proj_in)?;
+        projector.enable_fast_cpu();
 
+        let cpu_threads = if !crate::encoder::helper_model_uses_gpu(device) && threads <= 1 {
+            std::thread::available_parallelism().map_or(threads, usize::from).min(16)
+        } else {
+            threads
+        };
         let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(threads.clamp(1, 256))
+            .num_threads(cpu_threads.clamp(1, 256))
             .build()
             .map_err(|e| e.to_string())?;
 

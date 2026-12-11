@@ -93,10 +93,15 @@ __global__ void __launch_bounds__(128) mamba1_scan_kernel(const float *__restric
     for (int k = 0; k < N; k++) rec[k] = s[k];
 }
 
+int fllm_mamba1_conv_launch_n(cudaStream_t s, const void *runs, int nruns, int inner, int ksz, size_t state_off, size_t rec_bytes, const float *proj,
+                              const float *convw, const float *convb, float *mixed, int max_n) {
+    if (nruns <= 0) return 0;
+    return fllm_ssm_conv_launch_n(s, runs, nruns, proj, 2 * inner, 0, convw, convb, mixed, inner, ksz, state_off, rec_bytes, max_n);
+}
+
 int fllm_mamba1_conv_launch(cudaStream_t s, const void *runs, int nruns, int inner, int ksz, size_t state_off, size_t rec_bytes, const float *proj,
                             const float *convw, const float *convb, float *mixed) {
-    if (nruns <= 0) return 0;
-    return fllm_ssm_conv_launch(s, runs, nruns, proj, 2 * inner, 0, convw, convb, mixed, inner, ksz, state_off, rec_bytes);
+    return fllm_mamba1_conv_launch_n(s, runs, nruns, inner, ksz, state_off, rec_bytes, proj, convw, convb, mixed, 1);
 }
 
 int fllm_mamba1_prep_launch(cudaStream_t s, float *split, float *dt_in, int rows, int rank, int state, float eps, const float *w_dt, const float *w_b,

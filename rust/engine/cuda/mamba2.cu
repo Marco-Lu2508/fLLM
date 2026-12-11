@@ -131,25 +131,93 @@ __global__ void __launch_bounds__(256) mamba_norm_kernel(const float *__restrict
     }
 }
 
+#define SSM_CONV_BLOCK_T 32
+
+// Prefill conv over 32-token time tiles (`grid.z`); reads `hist` only so all time tiles run concurrently across SMs.
+__global__ void __launch_bounds__(128) mamba_conv_tiled_kernel(const float *__restrict__ proj, int width, int xbc_off,
+                                                                const float *__restrict__ convw, const float *__restrict__ convb,
+                                                                const SsmRun *__restrict__ runs, float *__restrict__ mixed,
+                                                                int conv_dim, int ksz, size_t state_off, size_t rec_bytes) {
+    const SsmRun run = runs[blockIdx.y];
+    const int t0 = (int)blockIdx.z * SSM_CONV_BLOCK_T;
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= conv_dim || t0 >= run.n) return;
+    const float *hist = reinterpret_cast<const float *>(reinterpret_cast<const char *>(run.state) + state_off + rec_bytes) + (size_t)c * (ksz - 1);
+    float w[SSM_MAX_KERNEL], h[SSM_MAX_KERNEL - 1];
+    for (int k = 0; k < ksz; k++) w[k] = convw[(size_t)c * ksz + k];
+    const float bias = convb ? convb[c] : 0.f;
+    for (int j = 0; j < ksz - 1; j++) {
+        const int src_t = t0 - (ksz - 1) + j;
+        if (src_t < 0) {
+            h[j] = run.reset ? 0.f : hist[src_t + (ksz - 1)];
+        } else {
+            h[j] = proj[(size_t)(run.row0 + src_t) * width + xbc_off + c];
+        }
+    }
+    const int t_end = t0 + SSM_CONV_BLOCK_T < run.n ? t0 + SSM_CONV_BLOCK_T : run.n;
+    for (int t = t0; t < t_end; t++) {
+        const float x = proj[(size_t)(run.row0 + t) * width + xbc_off + c];
+        float acc = w[ksz - 1] * x + bias;
+        for (int j = 0; j < ksz - 1; j++) acc += w[j] * h[j];
+        for (int j = 0; j + 1 < ksz - 1; j++) h[j] = h[j + 1];
+        h[ksz - 2] = x;
+        mixed[(size_t)(run.row0 + t) * conv_dim + c] = acc / (1.0f + expf(-acc));
+    }
+}
+
+__global__ void __launch_bounds__(128) mamba_conv_hist_kernel(const float *__restrict__ proj, int width, int xbc_off,
+                                                               const SsmRun *__restrict__ runs, int conv_dim, int ksz,
+                                                               size_t state_off, size_t rec_bytes) {
+    const SsmRun run = runs[blockIdx.y];
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= conv_dim) return;
+    float *hist = reinterpret_cast<float *>(reinterpret_cast<char *>(run.state) + state_off + rec_bytes) + (size_t)c * (ksz - 1);
+    float new_h[SSM_MAX_KERNEL - 1];
+    for (int j = 0; j < ksz - 1; j++) {
+        const int pos = run.n - (ksz - 1) + j;
+        if (pos < 0) {
+            new_h[j] = run.reset ? 0.f : hist[pos + (ksz - 1)];
+        } else {
+            new_h[j] = proj[(size_t)(run.row0 + pos) * width + xbc_off + c];
+        }
+    }
+    for (int j = 0; j < ksz - 1; j++) hist[j] = new_h[j];
+}
+
 // depthwise causal convolution + SiLU over `channels` channels of rows of `width` floats starting at column `off` (shared with mamba1.cu)
+int fllm_ssm_conv_launch_n(cudaStream_t s, const void *runs, int nruns, const float *proj, int width, int off, const float *convw, const float *convb,
+                           float *mixed, int channels, int ksz, size_t state_off, size_t rec_bytes, int max_n) {
+    if (nruns <= 0) return 0;
+    const dim3 grid_ch((channels + 127) / 128, nruns);
+    if (max_n <= 1) {
+        mamba_conv_kernel<<<grid_ch, 128, 0, s>>>(proj, width, off, convw, convb, static_cast<const SsmRun *>(runs), mixed, channels, ksz,
+                                                  state_off, rec_bytes);
+        return fllm_check_launch("ssm_conv");
+    }
+    const int z = (max_n + SSM_CONV_BLOCK_T - 1) / SSM_CONV_BLOCK_T;
+    const dim3 grid_tiled((channels + 127) / 128, nruns, z);
+    mamba_conv_tiled_kernel<<<grid_tiled, 128, 0, s>>>(proj, width, off, convw, convb, static_cast<const SsmRun *>(runs), mixed, channels, ksz,
+                                                       state_off, rec_bytes);
+    if (int e = fllm_check_launch("ssm_conv tiled")) return e;
+    mamba_conv_hist_kernel<<<grid_ch, 128, 0, s>>>(proj, width, off, static_cast<const SsmRun *>(runs), channels, ksz, state_off, rec_bytes);
+    return fllm_check_launch("ssm_conv hist");
+}
+
 int fllm_ssm_conv_launch(cudaStream_t s, const void *runs, int nruns, const float *proj, int width, int off, const float *convw, const float *convb,
                          float *mixed, int channels, int ksz, size_t state_off, size_t rec_bytes) {
-    if (nruns <= 0) return 0;
-    mamba_conv_kernel<<<dim3((channels + 127) / 128, nruns), 128, 0, s>>>(proj, width, off, convw, convb, static_cast<const SsmRun *>(runs), mixed,
-                                                                         channels, ksz, state_off, rec_bytes);
-    return fllm_check_launch("ssm_conv");
+    return fllm_ssm_conv_launch_n(s, runs, nruns, proj, width, off, convw, convb, mixed, channels, ksz, state_off, rec_bytes, 1);
 }
 
 // Convolution of every run and the serial scan of `rec_runs` (the runs the chunked scan of scan.cu does not take). The norm follows in fllm_mamba2_norm_launch.
-int fllm_mamba2_launch(cudaStream_t s, const void *runs, int nruns, const void *rec_runs, int nrec, int inner, int state, int heads, int groups, int ksz,
-                       int norm_groups, size_t state_off, size_t rec_bytes, float step_min, const float *proj, const float *convw, const float *convb,
-                       const float *dt_bias, const float *decay, const float *skip, float *mixed, float *out) {
+int fllm_mamba2_launch_n(cudaStream_t s, const void *runs, int nruns, const void *rec_runs, int nrec, int inner, int state, int heads, int groups, int ksz,
+                         int norm_groups, size_t state_off, size_t rec_bytes, float step_min, const float *proj, const float *convw, const float *convb,
+                         const float *dt_bias, const float *decay, const float *skip, float *mixed, float *out, int max_n) {
     if (!fllm_mamba2_supported(inner, state, heads, groups, ksz, norm_groups)) return fllm_set_error("mamba2: unsupported shape");
     if (nruns <= 0) return 0;
     const int conv_dim = inner + 2 * groups * state;
     const int width = inner + conv_dim + heads;
     const int head_dim = inner / heads;
-    if (int e = fllm_ssm_conv_launch(s, runs, nruns, proj, width, inner, convw, convb, mixed, conv_dim, ksz, state_off, rec_bytes)) return e;
+    if (int e = fllm_ssm_conv_launch_n(s, runs, nruns, proj, width, inner, convw, convb, mixed, conv_dim, ksz, state_off, rec_bytes, max_n)) return e;
     if (nrec <= 0) return 0;
     const SsmRun *r = static_cast<const SsmRun *>(rec_runs);
     const dim3 grid(heads, nrec);
@@ -168,6 +236,13 @@ int fllm_mamba2_launch(cudaStream_t s, const void *runs, int nruns, const void *
             break;
     }
     return fllm_check_launch("mamba_scan");
+}
+
+int fllm_mamba2_launch(cudaStream_t s, const void *runs, int nruns, const void *rec_runs, int nrec, int inner, int state, int heads, int groups, int ksz,
+                       int norm_groups, size_t state_off, size_t rec_bytes, float step_min, const float *proj, const float *convw, const float *convb,
+                       const float *dt_bias, const float *decay, const float *skip, float *mixed, float *out) {
+    return fllm_mamba2_launch_n(s, runs, nruns, rec_runs, nrec, inner, state, heads, groups, ksz, norm_groups, state_off, rec_bytes, step_min, proj,
+                                convw, convb, dt_bias, decay, skip, mixed, out, 1);
 }
 
 int fllm_mamba2_norm_launch(cudaStream_t s, int rows, int inner, int heads, int norm_groups, int norm_mode, float eps, int conv_dim, const float *proj,

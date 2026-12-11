@@ -15,6 +15,7 @@ extern "C" {
     fn fllm_cuda_fp8_gemm_enabled(dev: c_int, rows: c_int, cols: c_int) -> c_int;
     fn fllm_cuda_fp8_gemm_set_mode(mode: c_int) -> c_int;
     fn fllm_cuda_int8_gemm_set_mode(mode: c_int) -> c_int;
+    fn fllm_cuda_int8_gemm_mode() -> c_int;
     fn fllm_cuda_linear_fp8_w8a8(
         st: *mut RawStream,
         w: *const c_void,
@@ -64,6 +65,12 @@ pub fn set_fp8_gemm_mode(mode: i32) {
 pub fn set_int8_gemm_mode(mode: i32) {
     // SAFETY: plain setter of a process-wide flag.
     unsafe { fllm_cuda_int8_gemm_set_mode(mode) };
+}
+
+/// Active `FLLM_INT8_GEMM` mode (-1 environment default, 0 off, 1 on).
+pub fn int8_gemm_mode() -> i32 {
+    // SAFETY: plain query of a process-wide flag.
+    unsafe { fllm_cuda_int8_gemm_mode() }
 }
 
 /// Compute capability times ten (89 = sm_89) of CUDA device `device`; 0 when it cannot be found (or is a ROCm device).

@@ -289,16 +289,18 @@ impl MemoryPlan {
         // Check if Q4_K Marlin dual-weight layout can be enabled without starving the KV cache or forcing layer offload.
         // Marlin layout adds 160 bytes per 256 weights (= 5/8 bytes/element) for 64x256-aligned Q4_K tensors.
         let marlin_q4k_extra = marlin_q4k_extra_bytes(&model.mapping().index().tensors);
-
-        let min_kv_needed = min_blocks * kv_block_bytes;
         // Dual layout is enabled when:
         // 1. All layers are on device (offload_layers == total_layers).
         // 2. The model has Q4_K weights (marlin_q4k_extra > 0).
         // 3. Free VRAM has room for weights, dual Marlin layout, scratchpad, driver overhead (384 MB), and at least min_blocks KV cache.
         // (the same reserve as without it: the utilization budget, the backend overhead and the recurrent states; the KV pool used to get
         // everything up to the card's free memory here, and a busy step then ran out of memory)
-        let needed_with_marlin = reserved_bytes + marlin_q4k_extra + min_kv_needed;
+        let marlin_env_disabled = std::env::var_os("FLLM_CUDA_NO_MARLIN_Q4K").is_some()
+            || std::env::var_os("FLLM_CUDA_NO_MARLIN").is_some();
+        let min_dual_kv_blocks = (model.pool_blocks() / 2).max(min_blocks as usize) as u64;
+        let needed_with_marlin = reserved_bytes + marlin_q4k_extra + min_dual_kv_blocks * kv_block_bytes;
         let marlin_q4k_dual = marlin_q4k_allowed
+            && !marlin_env_disabled
             && offload_layers == total_layers
             && marlin_q4k_extra > 0
             && budget_bytes >= needed_with_marlin;

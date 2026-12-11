@@ -1473,6 +1473,7 @@ struct DecodeGraph {
     /// Gemma per-layer inputs: the token-identity part (`rows x layers x width`), filled before every launch like `x_in`.
     ple_in: Option<crate::backend::DeviceBuffer>,
     head_out: crate::backend::DeviceBuffer,
+    has_shortconv: bool,
 }
 /// What `forward_backend_inner` takes from / hands to a graph capture.
 struct GraphIo {
@@ -1597,6 +1598,16 @@ fn same_blocks((stride, block_size): (usize, usize), lengths: &[i64], a: &[i64],
     })
 }
 
+struct ConvRollbackEntry {
+    first: i64,
+    buf: crate::backend::DeviceBuffer,
+    lens: Vec<usize>,
+}
+struct ConvRollback {
+    conv_count: usize,
+    entries: Vec<ConvRollbackEntry>,
+}
+
 /// A decode step that was launched before the runtime asked for it, on the assumption that every sequence goes on with the token the previous step sampled.
 struct AheadStep {
     bucket: usize,
@@ -1608,6 +1619,8 @@ struct AheadStep {
     slot: usize,
     /// The token ids the step was fed with: the ids the step before returned (known once the host collected them).
     ids: Option<Vec<i64>>,
+    /// Pre-step shortconv state backup when this step ran with `has_shortconv`.
+    conv_rollback: Option<ConvRollback>,
 }
 impl AheadStep {
     /// Does the call of the runtime ask for exactly what this step computed? The request it carries is the one this step was launched with, with the
@@ -1627,6 +1640,7 @@ impl AheadStep {
 #[derive(Default)]
 struct AheadState {
     step: Option<AheadStep>,
+    conv_pool: Vec<crate::backend::DeviceBuffer>,
 }
 /// The token embedding on the device: the next step reads it with the ids the sampler just produced.
 struct AheadEmbed {
@@ -2187,6 +2201,14 @@ fn cast_f32_to_u8(slice: &[f32]) -> &[u8] {
 
 fn cast_f32_to_u8_mut(slice: &mut [f32]) -> &mut [u8] {
     unsafe { std::slice::from_raw_parts_mut(slice.as_mut_ptr().cast::<u8>(), slice.len() * 4) }
+}
+
+fn cast_i32_to_u8(slice: &[i32]) -> &[u8] {
+    unsafe { std::slice::from_raw_parts(slice.as_ptr().cast::<u8>(), slice.len() * 4) }
+}
+
+fn cast_i64_to_u8(slice: &[i64]) -> &[u8] {
+    unsafe { std::slice::from_raw_parts(slice.as_ptr().cast::<u8>(), slice.len() * 8) }
 }
 
 /// Batches of at least this many rows run on the larger prefill pool when there is one.
@@ -4039,13 +4061,13 @@ impl RustDecoder {
                 _ => true,
             });
         let shape = ModelShape {
-            all_layers_standard_attention: self.layers.iter().all(|l| matches!(l.attn, Attn::Std { .. })),
+            all_layers_standard_attention: self.layers.iter().all(|l| matches!(l.attn, Attn::Std { .. } | Attn::ShortConv(_))),
             host_layers: layer_reasons.iter().any(Option::is_some)
                 || self.layers.iter().enumerate().any(|(i, l)| l.value_moe.is_some() || self.ffn_host_reason(i, l, true, true).is_some())
                 || FFN_HOST_FROM.lock().ok().and_then(|slot| *slot).is_some_and(|(layers, _)| layers == self.layers.len()),
             moe: self.layers.iter().any(|l| matches!(l.ffn, Ffn::Moe(_))) && !moe_ok,
             mla: cfg.mla.is_some(),
-            gated_attention: self.layers.iter().any(|l| l.output_gate || l.attn_gate.is_some()),
+            gated_attention: self.layers.iter().any(|l| l.output_gate || (l.attn_gate.is_some() && !l.gate_per_head)),
             qkv_clip: cfg.qkv_clip.is_some(),
             parallel_residual: cfg.parallel_residual,
             layer_norm: !matches!(cfg.norm, NormKind::Rms) || self.layers.iter().any(|l| l.q_norm_bias.is_some() || l.k_norm_bias.is_some()),
@@ -4070,11 +4092,17 @@ impl RustDecoder {
                     || (supports_q8_marlin && (qt == crate::backend::QuantType::Q8_0 || qt.q8z_group().is_some()))
             }))
         });
-        // dense 16-bit projections of one type in every standard-attention layer
+        // dense 16-bit projections of one type in every attention/shortconv layer
         let mut dense_kinds = std::collections::HashSet::new();
         for layer in &self.layers {
-            if let Attn::Std { q, .. } = &layer.attn {
-                dense_kinds.insert(q.packed_weights().map(|(kind, _)| kind));
+            match &layer.attn {
+                Attn::Std { q, .. } => {
+                    dense_kinds.insert(q.packed_weights().map(|(kind, _)| kind));
+                }
+                Attn::ShortConv(c) => {
+                    dense_kinds.insert(c.input.packed_weights().map(|(kind, _)| kind));
+                }
+                _ => {}
             }
         }
         let dense_dtype = match (dense_kinds.len(), dense_kinds.iter().next().copied().flatten()) {
@@ -4411,7 +4439,8 @@ impl RustDecoder {
                 || (quant.q8z_group().is_some() && !quant.is_q8zp())
                 || quant == crate::backend::QuantType::NvFp4
                 || quant == crate::backend::QuantType::Nvfp4Marlin
-                || matches!(quant, crate::backend::QuantType::Q4_K | crate::backend::QuantType::Q5_K | crate::backend::QuantType::Q6_K | crate::backend::QuantType::Q8_0);
+                || matches!(quant, crate::backend::QuantType::Q4_K | crate::backend::QuantType::Q5_K | crate::backend::QuantType::Q6_K | crate::backend::QuantType::Q8_0)
+                || (act_dtype.is_narrow() && matches!(quant, crate::backend::QuantType::F16 | crate::backend::QuantType::BF16));
             if !is_supported {
                 return Ok(None);
             }
@@ -5551,8 +5580,9 @@ impl RustDecoder {
         }
 
         let mut pool = crate::backend::BufferPool::new(Arc::clone(&backend));
-        // FLLM_WORKSPACE_ROWS=N (default 0 = off): the buffer pool and the library scratch are sized once for batches of N rows
-        let reserve_rows = std::env::var("FLLM_WORKSPACE_ROWS").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(0).min(16384);
+        // FLLM_WORKSPACE_ROWS=N: sizes the buffer pool and CUDA stream scratch upfront so later prefills do not reallocate scratch and invalidate decode graphs
+        let env_reserve = std::env::var("FLLM_WORKSPACE_ROWS").ok().and_then(|v| v.trim().parse::<usize>().ok());
+        let reserve_rows = env_reserve.unwrap_or(0).min(16384);
         let max_tokens = reserve_rows.max(512);
         let hidden_bytes = max_tokens * self.cfg.hidden * 4;
         let ffn_bytes = max_tokens * self.cfg.ff * 4;
@@ -5571,6 +5601,11 @@ impl RustDecoder {
             let wide = self.cfg.hidden.max(self.cfg.ff);
             stream.reserve_workspace(reserve_rows, wide, 2 * wide).map_err(|e| e.to_string())?;
             eprintln!("[fllm-rs] workspace reserved for batches of {reserve_rows} rows (FLLM_WORKSPACE_ROWS)");
+        } else if backend.name() == "CUDA" {
+            let wide = self.cfg.hidden.max(self.cfg.ff);
+            let _ = stream
+                .reserve_workspace(2048, wide, wide)
+                .or_else(|_| stream.reserve_workspace(512, wide, wide));
         }
         let stream2 = backend.create_stream().ok();
         self.backend = Some(backend);
@@ -12122,23 +12157,32 @@ impl RustDecoder {
             && self.ngram.is_none()
             // the block selection stages host arrays (slots, tables, lengths) that a recorded step cannot take
             && !self.m3_device
-            && self.layers.len() == weights.layers.len()
-            && self.layers.iter().zip(&weights.layers).all(|(layer, dev)| {
-                matches!(layer.attn, Attn::Std { .. })
-                    // ZAYA stages the recurrent state of the convolutions from host tables each step, a mixture of attention heads keeps its routing in pool buffers
-                    && layer.zaya.is_none()
-                    && layer.moa.is_none()
-                    && layer.q_low.is_none()
-                    && ((dev.q.is_some() && dev.k.is_some() && dev.v.is_some())
-                        || dev.qkv.is_some()
-                        // Gemma 4: the values are the keys (global layers), or the layer reads the cache of an earlier one (only q)
-                        || (dev.q.is_some() && dev.k.is_some() && layer.k_eq_v && !dev.host_values)
-                        || (dev.q.is_some() && layer.kv_shared))
-                    && (dev.moe.is_some()
-                        || matches!(layer.ffn, Ffn::None)
-                        || (dev.ffn_gate.is_some() && dev.ffn_up.is_some() && dev.ffn_down.is_some())
-                        || (dev.gate_up.is_some() && dev.ffn_down.is_some()))
-            })
+            && ((self.ink2_device
+                && weights.ink2.is_some()
+                && std::env::var_os("FLLM_INK2_GRAPH").is_some())
+                || (self.layers.len() == weights.layers.len()
+                    && self.layers.iter().zip(&weights.layers).all(|(layer, dev)| {
+                        matches!(layer.attn, Attn::Std { .. } | Attn::ShortConv(_))
+                            // ZAYA stages the recurrent state of the convolutions from host tables each step, a mixture of attention heads keeps its routing in pool buffers
+                            && layer.zaya.is_none()
+                            && layer.moa.is_none()
+                            && layer.q_low.is_none()
+                            && (match &layer.attn {
+                                Attn::ShortConv(_) => dev.shortconv.is_some() && dev.out.is_some(),
+                                Attn::Std { .. } => {
+                                    (dev.q.is_some() && dev.k.is_some() && dev.v.is_some())
+                                        || dev.qkv.is_some()
+                                        // Gemma 4: the values are the keys (global layers), or the layer reads the cache of an earlier one (only q)
+                                        || (dev.q.is_some() && dev.k.is_some() && layer.k_eq_v && !dev.host_values)
+                                        || (dev.q.is_some() && layer.kv_shared)
+                                }
+                                _ => false,
+                            })
+                            && (dev.moe.is_some()
+                                || matches!(layer.ffn, Ffn::None)
+                                || (dev.ffn_gate.is_some() && dev.ffn_up.is_some() && dev.ffn_down.is_some())
+                                || (dev.gate_up.is_some() && dev.ffn_down.is_some()))
+                    })))
     }
 
     /// Can the Gemma per-layer input path run completely on this stream (projection, norm, token part, the slice of every layer)?
@@ -12430,18 +12474,49 @@ impl RustDecoder {
             let mut buf = ple_in.clone();
             stream.upload(&mut buf, cast_f32_to_u8(&host)).map_err(err)?;
         }
-        let pos32: Vec<u8> = positions.iter().flat_map(|&p| (p as i32).to_ne_bytes()).collect();
-        let slot32: Vec<u8> = slots.iter().flat_map(|&p| (p as i32).to_ne_bytes()).collect();
-        let table64: Vec<u8> = tables_p.iter().flat_map(|v| v.to_ne_bytes()).collect();
-        let len64: Vec<u8> = lengths_p.iter().flat_map(|v| v.to_ne_bytes()).collect();
-        for (array, data) in [&pos32, &slot32, &table64, &len64].into_iter().enumerate() {
+        let conv_prep = if graph.has_shortconv {
+            self.shortconv_graph_prep(&**stream, &tables_p, &lengths_p)?
+        } else {
+            None
+        };
+        let mut pos_stack = [0i32; 256];
+        let mut slot_stack = [0i32; 256];
+        let (pos32_heap, slot32_heap);
+        let (pos_i32, slot_i32): (&[i32], &[i32]) = if positions.len() <= pos_stack.len() {
+            for (dst, &p) in pos_stack.iter_mut().zip(&positions) {
+                *dst = p as i32;
+            }
+            for (dst, &s) in slot_stack.iter_mut().zip(&slots) {
+                *dst = s as i32;
+            }
+            (&pos_stack[..positions.len()], &slot_stack[..slots.len()])
+        } else {
+            pos32_heap = positions.iter().map(|&p| p as i32).collect::<Vec<_>>();
+            slot32_heap = slots.iter().map(|&p| p as i32).collect::<Vec<_>>();
+            (&pos32_heap, &slot32_heap)
+        };
+        for (array, data) in [
+            cast_i32_to_u8(pos_i32),
+            cast_i32_to_u8(slot_i32),
+            cast_i64_to_u8(&tables_p),
+            cast_i64_to_u8(&lengths_p),
+        ]
+        .into_iter()
+        .enumerate()
+        {
             stream.graph_set(graph.id, array, data).map_err(err)?;
+        }
+        if let Some((_, ref conv_bytes)) = conv_prep {
+            stream.graph_set(graph.id, 4, conv_bytes).map_err(err)?;
         }
         if !stream.graph_launch(graph.id).map_err(err)? {
             // a scratch buffer was reallocated since the capture: record this size again on the next step
             drop(stream);
             graphs.remove(&bucket);
             return Ok(None);
+        }
+        if let Some((conv_count, _)) = conv_prep {
+            self.shortconv_graph_commit(conv_count, &tables_p, &lengths_p)?;
         }
         if sample_ok && run_device_sample(&mut **stream, &graph.head_out, cfg.vocab, rows) {
             GREEDY_IDS_REQUEST.store(false, Relaxed);
@@ -12497,21 +12572,46 @@ impl RustDecoder {
     /// The step launched ahead of time, if there is one and it answers this call; otherwise it is waited for and dropped. The token embedding for the
     /// device (the ids of the previous step feed the next one there), if this model and device allow it.
     fn take_ahead_match(&self, bucket: usize, ids: &[i64], lengths: &[i64], tables: &[i64], kind: Option<&AheadKind>) -> Result<Option<AheadStep>, String> {
-        let step = self.ahead.lock().map_err(|_| "ahead lock poisoned")?.step.take();
-        let Some(step) = step else { return Ok(None) };
+        let mut ahead = self.ahead.lock().map_err(|_| "ahead lock poisoned")?;
+        let Some(mut step) = ahead.step.take() else { return Ok(None) };
         if step.answers((self.stride, self.block_size, self.cfg.vocab), bucket, ids, lengths, tables, kind) {
+            if let Some(rb) = step.conv_rollback.take() {
+                for entry in rb.entries {
+                    ahead.conv_pool.push(entry.buf);
+                }
+            }
             return Ok(Some(step));
         }
+        drop(ahead);
         self.discard_ahead(step)?;
         Ok(None)
     }
 
     /// Wait for a step launched ahead of time and drop its result. Its writes to the KV cache are harmless: they go to the slot after the last token of
     /// the sequences, which is not read before the sequence's own next step writes it again, and stream order puts them before everything launched later.
-    fn discard_ahead(&self, step: AheadStep) -> Result<(), String> {
+    fn discard_ahead(&self, mut step: AheadStep) -> Result<(), String> {
         AHEAD_DISCARDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let Some(stream) = self.backend_stream.as_ref() else { return Ok(()) };
-        stream.lock().map_err(|_| "accelerator stream lock poisoned")?.async_discard(step.slot).map_err(|e| e.to_string())
+        let rb = step.conv_rollback.take();
+        let Some(stream_arc) = self.backend_stream.as_ref() else { return Ok(()) };
+        let mut stream = stream_arc.lock().map_err(|_| "accelerator stream lock poisoned")?;
+        stream.async_discard(step.slot).map_err(|e| e.to_string())?;
+        if let Some(mut rb) = rb {
+            {
+                let mut store = self.device_states.lock().map_err(|_| "recurrent state lock poisoned")?;
+                for entry in &rb.entries {
+                    if let Some(seq) = store.map.get_mut(&entry.first) {
+                        stream.copy_buffer(&mut seq.buf, &entry.buf).map_err(|e| e.to_string())?;
+                        let n = rb.conv_count.min(seq.lens.len()).min(entry.lens.len());
+                        seq.lens[..n].copy_from_slice(&entry.lens[..n]);
+                    }
+                }
+            }
+            let mut ahead = self.ahead.lock().map_err(|_| "ahead lock poisoned")?;
+            for entry in rb.entries.drain(..) {
+                ahead.conv_pool.push(entry.buf);
+            }
+        }
+        Ok(())
     }
 
     fn drain_ahead(&self) -> Result<(), String> {
@@ -12572,8 +12672,26 @@ impl RustDecoder {
             .as_ref()
     }
 
+    fn restore_conv_rollback(&self, stream: &mut dyn crate::backend::Stream, rb: &mut ConvRollback) -> Result<(), String> {
+        {
+            let mut store = self.device_states.lock().map_err(|_| "recurrent state lock poisoned")?;
+            for entry in &rb.entries {
+                if let Some(seq) = store.map.get_mut(&entry.first) {
+                    stream.copy_buffer(&mut seq.buf, &entry.buf).map_err(|e| e.to_string())?;
+                    let n = rb.conv_count.min(seq.lens.len()).min(entry.lens.len());
+                    seq.lens[..n].copy_from_slice(&entry.lens[..n]);
+                }
+            }
+        }
+        let mut ahead = self.ahead.lock().map_err(|_| "ahead lock poisoned")?;
+        for entry in rb.entries.drain(..) {
+            ahead.conv_pool.push(entry.buf);
+        }
+        Ok(())
+    }
+
     /// Enqueue one recorded decode step and the answer to the request: the staged arrays, the input (host embedding rows, or the embedding of the ids
-    /// the last launch sampled), the graph, and the argmax / sampler with the copy of its result to pinned slot `slot`. `Ok(false)`: a scratch buffer
+    /// the last launch sampled), the graph, and the argmax / sampler with the copy of its result to pinned slot `slot`. `Ok((false, None))`: a scratch buffer
     /// was reallocated since the capture and the graph has to be recorded again (nothing was launched).
     #[allow(clippy::too_many_arguments)]
     fn launch_decode_step(
@@ -12588,9 +12706,63 @@ impl RustDecoder {
         kind: &AheadKind,
         slot: usize,
         ahead: bool,
-    ) -> Result<bool, String> {
+    ) -> Result<(bool, Option<ConvRollback>), String> {
         let err = |e: crate::backend::BackendError| e.to_string();
         let (positions, slots) = self.step_meta(lengths_p, tables_p)?;
+        let conv_prep = if graph.has_shortconv {
+            self.shortconv_graph_prep(stream, tables_p, lengths_p)?
+        } else {
+            None
+        };
+        let mut conv_rollback = if ahead {
+            if let Some((conv_count, _)) = &conv_prep {
+                let conv_count = *conv_count;
+                let mut pool_reuse = std::mem::take(&mut self.ahead.lock().map_err(|_| "ahead lock poisoned")?.conv_pool);
+                let mut entries = Vec::with_capacity(rows);
+                let mut snap_err = None;
+                {
+                    let store = self.device_states.lock().map_err(|_| "recurrent state lock poisoned")?;
+                    for r in 0..rows {
+                        let first = tables_p[r * self.stride];
+                        if let Some(seq) = store.map.get(&first) {
+                            let need = seq.buf.size;
+                            let pos = pool_reuse.iter().rposition(|b| b.size >= need);
+                            let mut buf = match pos {
+                                Some(idx) => pool_reuse.swap_remove(idx),
+                                None => match self.backend.as_ref().ok_or("no backend")?.allocate_buffer(need) {
+                                    Ok(b) => b,
+                                    Err(e) => {
+                                        snap_err = Some(e.to_string());
+                                        break;
+                                    }
+                                },
+                            };
+                            if let Err(e) = stream.copy_buffer(&mut buf, &seq.buf) {
+                                pool_reuse.push(buf);
+                                snap_err = Some(e.to_string());
+                                break;
+                            }
+                            entries.push(ConvRollbackEntry { first, buf, lens: seq.lens[..conv_count].to_vec() });
+                        }
+                    }
+                }
+                if !pool_reuse.is_empty() {
+                    self.ahead.lock().map_err(|_| "ahead lock poisoned")?.conv_pool.extend(pool_reuse);
+                }
+                if let Some(e) = snap_err {
+                    let mut ahead_guard = self.ahead.lock().map_err(|_| "ahead lock poisoned")?;
+                    for entry in entries {
+                        ahead_guard.conv_pool.push(entry.buf);
+                    }
+                    return Err(e);
+                }
+                Some(ConvRollback { conv_count, entries })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let mut x_in = graph.x_in.clone();
         match input {
             StepInput::Host(x) => stream.upload_activations(&mut x_in, x).map_err(err)?,
@@ -12598,15 +12770,47 @@ impl RustDecoder {
                 .embed_gather_sampled(&embed.table, embed.kind, &mut x_in, rows, bucket, self.cfg.hidden, embed.scale)
                 .map_err(err)?,
         }
-        let pos32: Vec<u8> = positions.iter().flat_map(|&p| (p as i32).to_ne_bytes()).collect();
-        let slot32: Vec<u8> = slots.iter().flat_map(|&p| (p as i32).to_ne_bytes()).collect();
-        let table64: Vec<u8> = tables_p.iter().flat_map(|v| v.to_ne_bytes()).collect();
-        let len64: Vec<u8> = lengths_p.iter().flat_map(|v| v.to_ne_bytes()).collect();
-        for (array, data) in [&pos32, &slot32, &table64, &len64].into_iter().enumerate() {
+        let mut pos_stack = [0i32; 256];
+        let mut slot_stack = [0i32; 256];
+        let (pos32_heap, slot32_heap);
+        let (pos_i32, slot_i32): (&[i32], &[i32]) = if positions.len() <= pos_stack.len() {
+            for (dst, &p) in pos_stack.iter_mut().zip(&positions) {
+                *dst = p as i32;
+            }
+            for (dst, &s) in slot_stack.iter_mut().zip(&slots) {
+                *dst = s as i32;
+            }
+            (&pos_stack[..positions.len()], &slot_stack[..slots.len()])
+        } else {
+            pos32_heap = positions.iter().map(|&p| p as i32).collect::<Vec<_>>();
+            slot32_heap = slots.iter().map(|&p| p as i32).collect::<Vec<_>>();
+            (&pos32_heap, &slot32_heap)
+        };
+        for (array, data) in [
+            cast_i32_to_u8(pos_i32),
+            cast_i32_to_u8(slot_i32),
+            cast_i64_to_u8(tables_p),
+            cast_i64_to_u8(lengths_p),
+        ]
+        .into_iter()
+        .enumerate()
+        {
             stream.graph_set(graph.id, array, data).map_err(err)?;
         }
+        if let Some((_, ref conv_bytes)) = conv_prep {
+            stream.graph_set(graph.id, 4, conv_bytes).map_err(err)?;
+        }
         if !stream.graph_launch(graph.id).map_err(err)? {
-            return Ok(false);
+            if let Some(mut rb) = conv_rollback.take() {
+                let mut ahead_guard = self.ahead.lock().map_err(|_| "ahead lock poisoned")?;
+                for entry in rb.entries.drain(..) {
+                    ahead_guard.conv_pool.push(entry.buf);
+                }
+            }
+            return Ok((false, None));
+        }
+        if let Some((conv_count, _)) = conv_prep {
+            self.shortconv_graph_commit(conv_count, tables_p, lengths_p)?;
         }
         // a launch ahead of time must not grow the sampler's buffers (that waits for the stream and frees the buffer the ids it reads are in)
         let launched = match kind {
@@ -12614,7 +12818,13 @@ impl RustDecoder {
             AheadKind::Sample(job) => stream.sample_rows_async(&graph.head_out, self.cfg.vocab, &job.batch(), slot, !ahead, ahead && job.append_last),
         }
         .map_err(err)?;
-        Ok(launched)
+        if !launched {
+            if let Some(mut rb) = conv_rollback.take() {
+                self.restore_conv_rollback(stream, &mut rb)?;
+            }
+            return Ok((false, None));
+        }
+        Ok((true, conv_rollback))
     }
 
     /// A decode step with the answer produced on the device and the next step already queued behind it: the step of this call is the one launched ahead
@@ -12639,7 +12849,7 @@ impl RustDecoder {
             step.slot
         } else {
             let host_x = self.embed_host(launch.ids_p, launch.positions)?;
-            if !self.launch_decode_step(stream, graph, StepInput::Host(&host_x), bucket, rows, lengths_p, tables_p, &kind, 0, false)? {
+            if !self.launch_decode_step(stream, graph, StepInput::Host(&host_x), bucket, rows, lengths_p, tables_p, &kind, 0, false)?.0 {
                 return Ok(None);
             }
             0
@@ -12698,11 +12908,11 @@ impl RustDecoder {
         }
         self.step_meta(&next_p, tables_p).ok()?;
         match self.launch_decode_step(stream, graph, StepInput::Device(embed), bucket, rows, &next_p, tables_p, &kind, slot, true) {
-            Ok(true) => {
+            Ok((true, conv_rollback)) => {
                 AHEAD_LAUNCHED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                Some(AheadStep { bucket, lengths: next_p[..rows].to_vec(), tables: tables.to_vec(), kind, slot, ids: None })
+                Some(AheadStep { bucket, lengths: next_p[..rows].to_vec(), tables: tables.to_vec(), kind, slot, ids: None, conv_rollback })
             }
-            Ok(false) => None,
+            Ok((false, _)) => None,
             Err(e) => {
                 eprintln!("[fllm-rs] asynchronous decode scheduling stopped, steps run one after the other from here: {e}");
                 AHEAD_BROKEN.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -12716,6 +12926,22 @@ impl RustDecoder {
     fn capture_graph(&self, bucket: usize, ids: &[i64], lengths: &[i64], tables: &[i64]) -> Result<DecodeGraph, String> {
         use std::sync::atomic::Ordering::Relaxed;
         let err = |e: crate::backend::BackendError| e.to_string();
+        let conv_count = if self.ink2_device {
+            self.cfg.layers
+        } else {
+            self.layers.iter().filter(|l| matches!(l.attn, Attn::ShortConv(_))).count()
+        };
+        let has_shortconv = (conv_count > 0 && self.cfg.shortconv.is_some()) || self.ink2_device;
+        let null_block = (self.pool_blocks - 1) as i64;
+        let cap_lengths_vec;
+        let cap_tables_vec;
+        let (cap_lengths, cap_tables) = if has_shortconv {
+            cap_lengths_vec = vec![1i64; bucket];
+            cap_tables_vec = vec![null_block; bucket * self.stride];
+            (&cap_lengths_vec[..], &cap_tables_vec[..])
+        } else {
+            (lengths, tables)
+        };
         let hidden = self.cfg.hidden;
         let x_in = self
             .backend_scratch
@@ -12743,26 +12969,93 @@ impl RustDecoder {
         // so does the device sampling job
         let sample_job = SAMPLE_JOB.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
         let result = (|| {
-            self.forward_backend_inner(ids, lengths, tables, &mut [], &mut [], &logit_rows, false, &[], None, GraphMode::Off)?;
+            self.forward_backend_inner(ids, cap_lengths, cap_tables, &mut [], &mut [], &logit_rows, false, &[], None, GraphMode::Off)?;
             let id = bucket;
-            let sizes = [bucket * 4, bucket * 4, bucket * self.stride * 8, bucket * 8];
+            let conv_bytes = if has_shortconv { bucket * 24 } else { 0 };
+            let sizes = [bucket * 4, bucket * 4, bucket * self.stride * 8, bucket * 8, conv_bytes];
             {
                 let mut stream = self.backend_stream.as_ref().ok_or("no stream")?.lock().map_err(|_| "stream lock poisoned")?;
                 stream.graph_begin(id, sizes, self.stride * self.block_size).map_err(|e| e.to_string())?;
             }
             let mut io = GraphIo { x_in: x_in.clone(), ple_in: ple_in.clone(), head_out: None };
-            let run = self.forward_backend_inner(ids, lengths, tables, &mut [], &mut [], &logit_rows, false, &[], None, GraphMode::Capture(&mut io));
+            let run = self.forward_backend_inner(ids, cap_lengths, cap_tables, &mut [], &mut [], &logit_rows, false, &[], None, GraphMode::Capture(&mut io));
             {
                 let mut stream = self.backend_stream.as_ref().ok_or("no stream")?.lock().map_err(|_| "stream lock poisoned")?;
                 stream.graph_end(id, run.is_err()).map_err(|e| e.to_string())?;
             }
             run?;
             let head_out = io.head_out.ok_or("the recorded step produced no logits")?;
-            Ok::<DecodeGraph, String>(DecodeGraph { id, x_in: x_in.clone(), ple_in: ple_in.clone(), head_out })
+            Ok::<DecodeGraph, String>(DecodeGraph { id, x_in: x_in.clone(), ple_in: ple_in.clone(), head_out, has_shortconv })
         })();
         GREEDY_IDS_REQUEST.store(requested, Relaxed);
         *SAMPLE_JOB.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = sample_job;
         result
+    }
+
+    fn shortconv_graph_prep(
+        &self,
+        stream: &dyn crate::backend::Stream,
+        tables: &[i64],
+        lengths: &[i64],
+    ) -> Result<Option<(usize, Vec<u8>)>, String> {
+        let (conv_count, layer_bytes) = if self.ink2_device {
+            (self.cfg.layers, self.ink2_layer_bytes())
+        } else {
+            let Some(sc) = self.cfg.shortconv.as_ref() else {
+                return Ok(None);
+            };
+            let conv_count = self.layers.iter().filter(|l| matches!(l.attn, Attn::ShortConv(_))).count();
+            if conv_count == 0 {
+                return Ok(None);
+            }
+            (conv_count, (self.cfg.hidden * (sc.kernel - 1) * 4).next_multiple_of(256))
+        };
+        let plan = self.state_plan(conv_count, layer_bytes, tables, lengths)?;
+        if plan.len() != lengths.len() || plan.iter().any(|p| p.n != 1) {
+            return Err("shortconv CUDA graph requires one-token steps".into());
+        }
+        let store = self.device_states.lock().map_err(|_| "recurrent state lock poisoned")?;
+        let mut bytes = Vec::with_capacity(plan.len() * 24);
+        for p in &plan {
+            let seq = store.map.get(&p.first).ok_or("recurrent state vanished")?;
+            let reset = p.position == 0;
+            if !reset {
+                for &len in &seq.lens[..conv_count] {
+                    if len != p.position {
+                        return Err(format!(
+                            "recurrent state out of sync (holds {} tokens, got position {})",
+                            len, p.position
+                        ));
+                    }
+                }
+            }
+            let addr = stream.buffer_device_addr(&p.buf).ok_or("backend missing buffer device address")?;
+            bytes.extend_from_slice(&addr.to_ne_bytes());
+            bytes.extend_from_slice(&(p.start as i32).to_ne_bytes());
+            bytes.extend_from_slice(&(p.n as i32).to_ne_bytes());
+            bytes.extend_from_slice(&i32::from(reset).to_ne_bytes());
+            bytes.extend_from_slice(&0i32.to_ne_bytes());
+        }
+        Ok(Some((conv_count, bytes)))
+    }
+
+    fn shortconv_graph_commit(&self, conv_count: usize, tables: &[i64], lengths: &[i64]) -> Result<(), String> {
+        let mut store = self.device_states.lock().map_err(|_| "recurrent state lock poisoned")?;
+        for (r, &len) in lengths.iter().enumerate() {
+            let first = tables[r * self.stride];
+            if let Some(seq) = store.map.get_mut(&first) {
+                if len == 1 {
+                    for l in &mut seq.lens[..conv_count] {
+                        *l = 1;
+                    }
+                } else {
+                    for l in &mut seq.lens[..conv_count] {
+                        *l += 1;
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -12891,6 +13184,7 @@ mod graph_switch_tests {
             kind: AheadKind::Sample(job(8)),
             slot: 1,
             ids: Some(vec![100, 200]),
+            conv_rollback: None,
         };
         let (ids, lengths, tables) = ([100i64, 200], [10i64, 20], [1i64, 2, -1, 3, 4, -1]);
         let same = AheadKind::Sample(job(8));

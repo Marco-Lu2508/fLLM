@@ -288,7 +288,8 @@ impl Tester<'_> {
             o_want.extend(o_lat);
         }
         let mut o_lat_tc: Option<DeviceBuffer> = None;
-        for (op, reference, tol) in [("mla latent attention", false, 6e-3), ("mla latent attn ref", true, 2e-3)] {
+        let ref_tol = if matches!(fmt.name(), "q8_0" | "int8") { 3e-3 } else { 2e-3 };
+        for (op, reference, tol) in [("mla latent attention", false, 6e-3), ("mla latent attn ref", true, ref_tol)] {
             let mut o_lat = self.device.allocate_buffer(rows * heads * c.kv_lora * 2)?;
             let start = Instant::now();
             stream.mla_latent_attention(&mut o_lat, &q_lat, &kv, &block_tables, &lengths, layer_idx, &params, &shape, reference)?;

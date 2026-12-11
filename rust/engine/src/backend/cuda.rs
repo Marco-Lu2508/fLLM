@@ -341,6 +341,7 @@ extern "C" {
     #[allow(clippy::too_many_arguments)]
     fn fllm_cuda_linear_group(
         st: *mut RawStream,
+        dt: c_int,
         kind: c_int,
         n: c_int,
         w: *const *const c_void,
@@ -349,14 +350,14 @@ extern "C" {
         rows: *const c_int,
         cols: c_int,
         batch: c_int,
-        x: *const f32,
+        x: *const c_void,
     ) -> c_int;
     fn fllm_cuda_step_begin(st: *mut RawStream) -> c_int;
     fn fllm_cuda_step_end(st: *mut RawStream) -> c_int;
     fn fllm_cuda_get_opt(id: c_int) -> c_int;
     fn fllm_cuda_set_opt(id: c_int, value: c_int) -> c_int;
     fn fllm_cuda_graph_supported(st: *mut RawStream) -> c_int;
-    fn fllm_cuda_graph_begin(st: *mut RawStream, id: c_int, pos: usize, slot: usize, table: usize, len: usize, max_len: c_int) -> c_int;
+    fn fllm_cuda_graph_begin(st: *mut RawStream, id: c_int, pos: usize, slot: usize, table: usize, len: usize, conv: usize, max_len: c_int) -> c_int;
     fn fllm_cuda_graph_end(st: *mut RawStream, id: c_int, abort: c_int) -> c_int;
     fn fllm_cuda_graph_set(st: *mut RawStream, id: c_int, kind: c_int, data: *const c_void, bytes: usize) -> c_int;
     fn fllm_cuda_graph_launch(st: *mut RawStream, id: c_int) -> c_int;
@@ -497,10 +498,12 @@ extern "C" {
         hidden: c_int,
         ksz: c_int,
         state_off: usize,
-        proj: *const f32,
+        proj: *const c_void,
         convw: *const f32,
         convb: *const f32,
-        out: *mut f32,
+        out: *mut c_void,
+        dt: c_int,
+        max_n: c_int,
     ) -> c_int;
     fn fllm_cuda_mamba1_supported(inner: c_int, state: c_int, rank: c_int, ksz: c_int) -> c_int;
     fn fllm_cuda_xlstm_supported(heads: c_int, dqk: c_int, dv: c_int) -> c_int;
@@ -657,7 +660,7 @@ extern "C" {
     fn fllm_cuda_diff_attn_mix(st: *mut RawStream, out: *mut f32, attn: *const f32, rows: usize, heads: c_int, width: c_int, lambda: f32, scale: f32, eps: f32) -> c_int;
     fn fllm_cuda_act_glu(st: *mut RawStream, gate: *const f32, up: *const f32, out: *mut f32, n: usize, mode: c_int) -> c_int;
     fn fllm_cuda_softplus_mul(st: *mut RawStream, x: *mut f32, g: *const f32, n: usize, beta: f32) -> c_int;
-    fn fllm_cuda_head_gate_mul(st: *mut RawStream, x: *mut f32, g: *const f32, n: usize, dv: usize, beta: f32) -> c_int;
+    fn fllm_cuda_head_gate_mul(st: *mut RawStream, dt: c_int, x: *mut c_void, g: *const c_void, n: usize, dv: usize, beta: f32) -> c_int;
     fn fllm_cuda_scale(st: *mut RawStream, x: *mut f32, n: usize, factor: f32) -> c_int;
     fn fllm_cuda_logit_cap(st: *mut RawStream, x: *mut f32, n: usize, scale: f32, cap: f32) -> c_int;
     fn fllm_cuda_glu_ext(st: *mut RawStream, gate: *const f32, up: *const f32, out: *mut f32, n: usize, kind: c_int, p0: f32, p1: f32) -> c_int;
@@ -2207,6 +2210,7 @@ impl Backend for CudaBackend {
             && self.cc >= 75
             && self.act() != ActDtype::Bf16
             && !is_exact_math()
+            && hopper_fp8::int8_gemm_mode() != 1
             && !std::env::var("FLLM_Q8_0_MARLIN").is_ok_and(|v| v.trim() == "0")
         {
             // SAFETY: plain shape check.
@@ -2815,7 +2819,7 @@ impl Backend for CudaBackend {
         if let Some(group) = quant_type.q8z_group() {
             return !quant_type.is_q8zp() && cols.is_multiple_of(group);
         }
-        if kind == 40 {
+        if kind == 40 || kind == 42 {
             return cols.is_multiple_of(64);
         }
         (k_quant || matches!(kind, 2 | 3 | 6 | 7 | 8 | 20 | 39)) && cols.is_multiple_of(if k_quant { 256 } else { 32 })
@@ -4234,7 +4238,10 @@ impl Stream for CudaStream {
     ) -> Result<bool, BackendError> {
         let kind = quant_type.to_gguf_type_id();
         let is_marlin = matches!(kind, 0x8000_0110..=0x8000_0112) && rows.is_multiple_of(64) && cols.is_multiple_of(128) && w_scales.is_none() && glu.mode != 3;
-        let is_q4k = kind == 12 && self.act == ActDtype::F32 && cols.is_multiple_of(256) && !is_exact_math();
+        let is_q4k = matches!(kind, 10 | 11 | 12 | 16 | 17 | 18 | 19 | 23 | 24)
+            && self.act == ActDtype::F32
+            && cols.is_multiple_of(256)
+            && !is_exact_math();
         if self.cc < 75 || (!is_marlin && !is_q4k) || x_div == 0 {
             return Ok(false);
         }
@@ -5069,13 +5076,19 @@ impl Stream for CudaStream {
         unsafe { fllm_cuda_graph_supported(self.raw) != 0 }
     }
 
-    fn graph_begin(&mut self, id: usize, sizes: [usize; 4], max_len: usize) -> Result<(), BackendError> {
+    fn graph_begin(&mut self, id: usize, sizes: [usize; 5], max_len: usize) -> Result<(), BackendError> {
         // SAFETY: plain call on a live stream.
-        let r = check(unsafe { fllm_cuda_graph_begin(self.raw, to_c(id, "graph id")?, sizes[0], sizes[1], sizes[2], sizes[3], to_c(max_len, "context")?) });
+        let r = check(unsafe {
+            fllm_cuda_graph_begin(self.raw, to_c(id, "graph id")?, sizes[0], sizes[1], sizes[2], sizes[3], sizes[4], to_c(max_len, "context")?)
+        });
         if r.is_ok() {
             self.capturing = true;
         }
         r
+    }
+
+    fn buffer_device_addr(&self, buf: &DeviceBuffer) -> Option<u64> {
+        dev_ptr(buf).ok().map(|p| p as u64)
     }
 
     fn graph_capturing(&self) -> bool {
@@ -5318,12 +5331,17 @@ impl Stream for CudaStream {
         biases: &[Option<&DeviceBuffer>],
     ) -> Result<bool, BackendError> {
         let n = outs.len();
-        if self.act.is_narrow() || !(2..=3).contains(&n) || weights.len() != n || biases.len() != n {
+        if !(2..=3).contains(&n) || weights.len() != n || biases.len() != n {
             return Ok(false);
         }
+        let quant_ok = match self.act {
+            ActDtype::F32 => matches!(weights[0].quant_type, QuantType::BF16 | QuantType::F16),
+            ActDtype::F16 => weights[0].quant_type == QuantType::F16,
+            ActDtype::Bf16 => weights[0].quant_type == QuantType::BF16,
+        };
         let kind = weights[0].quant_type.to_gguf_type_id();
         let cols = weights[0].cols;
-        if !matches!(weights[0].quant_type, QuantType::BF16 | QuantType::F16)
+        if !quant_ok
             || weights.iter().any(|w| w.quant_type != weights[0].quant_type || w.cols != cols || w.rows == 0 || w.perm.is_some())
             || cols == 0
             || !x.size.is_multiple_of(cols * 4)
@@ -5355,6 +5373,7 @@ impl Stream for CudaStream {
         let rc = unsafe {
             fllm_cuda_linear_group(
                 self.raw,
+                self.act.code(),
                 to_c(kind as usize, "kind")?,
                 to_c(n, "n")?,
                 w_ptrs.as_ptr(),
@@ -5737,6 +5756,7 @@ impl Stream for CudaStream {
             Some(b) => dev_ptr(b)? as *const f32,
             None => std::ptr::null(),
         };
+        let max_n = runs.iter().map(|r| r.rows).max().unwrap_or(0);
         // SAFETY: sizes checked above; `list` outlives the call (the C side copies it before returning).
         check(unsafe {
             fllm_cuda_shortconv_layer(
@@ -5750,6 +5770,8 @@ impl Stream for CudaStream {
                 dev_ptr(conv)?.cast(),
                 bias_ptr,
                 dev_ptr(out)?.cast(),
+                self.act.code(),
+                to_c(max_n, "max run")?,
             )
         })
     }
@@ -6329,7 +6351,7 @@ impl Stream for CudaStream {
             return Err(invalid("per-head attention gate does not fit its target"));
         }
         // SAFETY: the gate holds one float per `dv` values of x (checked above).
-        check(unsafe { fllm_cuda_head_gate_mul(self.raw, dev_ptr(x)?.cast(), dev_ptr(gate)?.cast(), x.size / 4, dv, beta) })
+        check(unsafe { fllm_cuda_head_gate_mul(self.raw, self.act.code(), dev_ptr(x)?.cast(), dev_ptr(gate)?.cast(), x.size / 4, dv, beta) })
     }
 
     fn scale_inplace(&mut self, x: &mut DeviceBuffer, factor: f32) -> Result<(), BackendError> {
