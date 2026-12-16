@@ -59,6 +59,13 @@ pub struct SequenceSnapshot {
     pub(super) qwen4: Option<qwen4::Q4Snapshot>,
 }
 
+/// Short-lived recurrent state snapshot used across a single speculative verification pass: keeps device state on-device.
+pub struct VerifySnapshot {
+    host: Vec<Option<LayerStateSnapshot>>,
+    device: Option<(crate::backend::DeviceBuffer, Vec<usize>)>,
+    qwen4: Option<qwen4::Q4Snapshot>,
+}
+
 /// Copies of one wanted point: one entry per layer, with the generation (request) it was taken in.
 type PointCopies = Vec<Option<(u64, LayerStateSnapshot)>>;
 
@@ -308,6 +315,116 @@ impl RustDecoder {
             seq.used = clock;
         }
         Ok(())
+    }
+
+    /// Copies the recurrent state for speculative verification, keeping device state in a pooled GPU buffer without synchronizing.
+    pub fn snapshot_verify_state(&self, first: i64) -> Result<Option<VerifySnapshot>, String> {
+        let host = {
+            let store = self.states.lock().map_err(|_| "recurrent state lock poisoned")?;
+            store
+                .map
+                .get(&first)
+                .map(|seq| seq.layers.iter().map(|l| l.as_ref().map(RecurrentState::snapshot)).collect::<Vec<_>>())
+        };
+        let device = {
+            let mut store = self.device_states.lock().map_err(|_| "recurrent state lock poisoned")?;
+            match (store.map.get(&first).map(|s| (s.buf.clone(), s.lens.clone())), &self.backend, &self.backend_stream) {
+                (Some((src_buf, lens)), Some(backend), Some(stream)) => {
+                    let mut snap_buf = if let Some(idx) = store.free.iter().position(|b| b.size == src_buf.size) {
+                        store.free.swap_remove(idx)
+                    } else {
+                        backend.allocate_buffer(src_buf.size).map_err(|e| e.to_string())?
+                    };
+                    let mut stream = stream.lock().map_err(|_| "device stream lock poisoned")?;
+                    stream.copy_buffer(&mut snap_buf, &src_buf).map_err(|e| e.to_string())?;
+                    Some((snap_buf, lens))
+                }
+                _ => None,
+            }
+        };
+        let qwen4 = match &self.qwen4 {
+            Some(model) => model.snapshot(first)?,
+            None => None,
+        };
+        if host.is_none() && device.is_none() && qwen4.is_none() {
+            return Ok(None);
+        }
+        Ok(Some(VerifySnapshot { host: host.unwrap_or_default(), device, qwen4 }))
+    }
+
+    /// Restores a verification snapshot without host-device transfers or stream synchronization for pure device state.
+    pub fn restore_verify_state(&self, first: i64, snapshot: &VerifySnapshot) -> Result<(), String> {
+        if !snapshot.host.is_empty() {
+            if snapshot.host.len() != self.layers.len() {
+                return Err(format!("snapshot has {} layers, the model {}", snapshot.host.len(), self.layers.len()));
+            }
+            let mut store = self.states.lock().map_err(|_| "recurrent state lock poisoned")?;
+            store.clock += 1;
+            let clock = store.clock;
+            if !store.map.contains_key(&first) && store.map.len() >= self.state_capacity {
+                if let Some(oldest) = store.map.iter().min_by_key(|(_, s)| s.used).map(|(k, _)| *k) {
+                    store.map.remove(&oldest);
+                }
+            }
+            let layers = self.layers.len();
+            let seq = store
+                .map
+                .entry(first)
+                .or_insert_with(|| SeqState { used: clock, layers: (0..layers).map(|_| None).collect() });
+            seq.used = clock;
+            for (slot, saved) in seq.layers.iter_mut().zip(&snapshot.host) {
+                match (slot.as_mut(), saved) {
+                    (Some(state), Some(saved)) => state.restore(saved),
+                    (_, Some(saved)) => {
+                        *slot = Some(LayerState { len: saved.tokens, conv: saved.conv.clone(), rec: saved.rec.clone() })
+                    }
+                    (_, None) => *slot = None,
+                }
+            }
+        }
+        if let Some(model) = &self.qwen4 {
+            model.restore(first, snapshot.qwen4.as_ref(), self.state_capacity)?;
+        }
+        if let Some((snap_buf, lens)) = &snapshot.device {
+            let (Some(backend), Some(stream)) = (&self.backend, &self.backend_stream) else {
+                return Err("snapshot holds device state but the decoder has no accelerator".into());
+            };
+            let mut store = self.device_states.lock().map_err(|_| "recurrent state lock poisoned")?;
+            store.clock += 1;
+            let clock = store.clock;
+            if !store.map.contains_key(&first) {
+                if store.map.len() >= self.state_capacity {
+                    if let Some(key) = store.map.iter().min_by_key(|(_, s)| s.used).map(|(k, _)| *k) {
+                        if let Some(old) = store.map.remove(&key) {
+                            store.free.push(old.buf);
+                        }
+                    }
+                }
+                let buf = match store.free.iter().position(|b| b.size == snap_buf.size).map(|i| store.free.swap_remove(i)) {
+                    Some(buf) => buf,
+                    None => backend.allocate_buffer(snap_buf.size).map_err(|e| e.to_string())?,
+                };
+                store.map.insert(first, DeviceSeq { used: clock, buf, lens: lens.clone() });
+            }
+            let seq = store.map.get_mut(&first).ok_or("recurrent state vanished")?;
+            if seq.buf.size != snap_buf.size {
+                return Err("snapshot size differs from the device state buffer".into());
+            }
+            let mut stream = stream.lock().map_err(|_| "device stream lock poisoned")?;
+            stream.copy_buffer(&mut seq.buf, snap_buf).map_err(|e| e.to_string())?;
+            seq.lens.clone_from(lens);
+            seq.used = clock;
+        }
+        Ok(())
+    }
+
+    /// Returns a verification snapshot's temporary device buffer to the pool for reuse.
+    pub fn release_verify_state(&self, mut snapshot: VerifySnapshot) {
+        if let Some((buf, _)) = snapshot.device.take() {
+            if let Ok(mut store) = self.device_states.lock() {
+                store.free.push(buf);
+            }
+        }
     }
 
     /// Forgets the recurrent state of a finished sequence.

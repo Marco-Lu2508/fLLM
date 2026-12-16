@@ -33,7 +33,7 @@ mod minimax3;
 mod qwen4;
 mod state_api;
 mod zamba;
-pub use state_api::{LayerStateSnapshot, RecurrentState, SequenceSnapshot};
+pub use state_api::{LayerStateSnapshot, RecurrentState, SequenceSnapshot, VerifySnapshot};
 
 /// Learned scale (and, for LayerNorm, shift) of one normalisation.
 struct Norm {
@@ -12495,6 +12495,7 @@ impl RustDecoder {
             slot32_heap = slots.iter().map(|&p| p as i32).collect::<Vec<_>>();
             (&pos32_heap, &slot32_heap)
         };
+        let ink2 = self.ink2_device && self.backend_weights.as_ref().is_some_and(|w| w.ink2.is_some());
         for (array, data) in [
             cast_i32_to_u8(pos_i32),
             cast_i32_to_u8(slot_i32),
@@ -12504,6 +12505,9 @@ impl RustDecoder {
         .into_iter()
         .enumerate()
         {
+            if ink2 && array == 0 {
+                continue;
+            }
             stream.graph_set(graph.id, array, data).map_err(err)?;
         }
         if let Some((_, ref conv_bytes)) = conv_prep {
@@ -12786,6 +12790,7 @@ impl RustDecoder {
             slot32_heap = slots.iter().map(|&p| p as i32).collect::<Vec<_>>();
             (&pos32_heap, &slot32_heap)
         };
+        let ink2 = self.ink2_device && self.backend_weights.as_ref().is_some_and(|w| w.ink2.is_some());
         for (array, data) in [
             cast_i32_to_u8(pos_i32),
             cast_i32_to_u8(slot_i32),
@@ -12795,6 +12800,9 @@ impl RustDecoder {
         .into_iter()
         .enumerate()
         {
+            if ink2 && array == 0 {
+                continue;
+            }
             stream.graph_set(graph.id, array, data).map_err(err)?;
         }
         if let Some((_, ref conv_bytes)) = conv_prep {

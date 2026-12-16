@@ -2510,7 +2510,7 @@ impl InferenceRuntime {
             token_id: i64,
             position: usize,
             table: std::sync::Arc<Vec<i64>>,
-            state_snapshot: Option<crate::rust_decoder::SequenceSnapshot>,
+            state_snapshot: Option<crate::rust_decoder::VerifySnapshot>,
             /// the pass copies the recurrent state at every possible accepted length (`RustDecoder::want_step_checkpoints`)
             step_ckpt: bool,
             first_block: Option<i64>,
@@ -2642,7 +2642,7 @@ impl InferenceRuntime {
             let state_snapshot = match (&self.decoder, first_block) {
                 (Some(decoder), Some(first)) if decoder.has_recurrent_state() && !step_ckpt => Some(
                     decoder
-                        .snapshot_state(first)?
+                        .snapshot_verify_state(first)?
                         .ok_or_else(|| format!("sequence {sid} has no recurrent state to roll back to"))?,
                 ),
                 _ => None,
@@ -2819,7 +2819,11 @@ impl InferenceRuntime {
             decoder.set_row_positions3(positions3);
             decoder.set_row_deepstack((!levels.is_empty()).then_some(levels));
             decoder.set_row_visible_lengths(visible_lengths);
-            if let Some(d) = &self.dspine {
+            let crowded_decode_only = step.prefill.is_empty()
+                && step.verify.is_empty()
+                && self.scheduler.cfg.speculative_max_running > 0
+                && self.scheduler.running.len() > self.scheduler.cfg.speculative_max_running;
+            if let Some(d) = self.dspine.as_ref().filter(|_| !crowded_decode_only) {
                 decoder.set_layer_tap(d.target_layer_ids());
             } else {
                 decoder.clear_layer_tap();
@@ -2842,8 +2846,10 @@ impl InferenceRuntime {
             decoder.set_row_positions3(None);
             decoder.set_row_deepstack(None);
             decoder.set_row_visible_lengths(None);
-            dspine_tapped = if self.dspine.is_some() {
-                Some(decoder.take_layer_tap())
+            dspine_tapped = if self.dspine.is_some() && !crowded_decode_only {
+                let tapped = decoder.take_layer_tap();
+                decoder.clear_layer_tap();
+                Some(tapped)
             } else {
                 decoder.clear_layer_tap();
                 None
@@ -3100,7 +3106,7 @@ impl InferenceRuntime {
 
         self.drive_beams();
         let had_verify = !verify_candidates.is_empty();
-        for cand in verify_candidates {
+        for mut cand in verify_candidates {
             let sid = cand.sid;
             let (sampling, mut sstate, history, generated, request_id, choice_index) = {
                 let s = self
@@ -3248,7 +3254,7 @@ impl InferenceRuntime {
             } else if accepted < cand.draft.len() {
                 if let (Some(snap), Some(first)) = (&cand.state_snapshot, cand.first_block) {
                     if let Some(decoder) = &self.decoder {
-                        decoder.restore_state(first, snap)?;
+                        decoder.restore_verify_state(first, snap)?;
                         let _invariant = crate::speculative::exact_verification().then(crate::cpu_kernels::BatchInvariant::enter);
                         let mut adv_ids = Vec::with_capacity(1 + accepted);
                         let mut adv_lens = Vec::with_capacity(1 + accepted);
@@ -3272,6 +3278,11 @@ impl InferenceRuntime {
                             None,
                         )?;
                     }
+                }
+            }
+            if let Some(snap) = cand.state_snapshot.take() {
+                if let Some(decoder) = &self.decoder {
+                    decoder.release_verify_state(snap);
                 }
             }
             self.scheduler

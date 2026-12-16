@@ -2038,6 +2038,7 @@ fn dspark_sample_device(
                 let mut raw_bytes = vec![0u8; (draft_len + 1) * 4];
                 stream.download(&mut raw_bytes, &tokens_dev).map_err(err)?;
                 let mut out_tokens = Vec::with_capacity(draft_len);
+                #[allow(clippy::chunks_exact_to_as_chunks)]
                 for chunk in raw_bytes[4..].chunks_exact(4) {
                     out_tokens.push(i64::from(i32::from_ne_bytes(chunk.try_into().unwrap())));
                 }
