@@ -4183,12 +4183,12 @@ impl Stream for CudaStream {
         let q8z_group = quant_type.q8z_group().filter(|_| !quant_type.is_q8zp());
         let align = if q4zm {
             128
-        } else if kind == 40 {
+        } else if kind == 40 || kind == 42 {
             64
         } else {
             k_quant.then_some(256).or(q4z_group).or(q8z_group).unwrap_or(32)
         };
-        if !(q4zm || k_quant || q4z_group.is_some() || q8z_group.is_some() || kind == 40 || matches!(kind, 2 | 3 | 6 | 7 | 8 | 20 | 39))
+        if !(q4zm || k_quant || q4z_group.is_some() || q8z_group.is_some() || kind == 40 || kind == 42 || matches!(kind, 2 | 3 | 6 | 7 | 8 | 20 | 39))
             || !cols.is_multiple_of(align)
             || (q4zm && !rows.is_multiple_of(64))
             || x_div == 0
@@ -4267,7 +4267,7 @@ impl Stream for CudaStream {
     ) -> Result<bool, BackendError> {
         let kind = quant_type.to_gguf_type_id();
         let is_marlin = matches!(kind, 0x8000_0110..=0x8000_0112) && rows.is_multiple_of(64) && cols.is_multiple_of(128) && w_scales.is_none() && glu.mode != 3;
-        let is_q4k = matches!(kind, 10 | 11 | 12 | 16 | 17 | 18 | 19 | 23 | 24)
+        let is_q4k = matches!(kind, 10 | 11 | 12 | 16 | 17 | 18 | 19 | 21 | 22)
             && self.act == ActDtype::F32
             && cols.is_multiple_of(256)
             && !is_exact_math();
