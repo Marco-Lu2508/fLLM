@@ -2745,6 +2745,47 @@ pub trait Stream: Send {
         Err(BackendError::UnsupportedOperation("ink2_blend".into()))
     }
 
+    fn supports_dspark_device(&self) -> bool {
+        false
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dspark_prep(
+        &mut self,
+        _state: &DeviceBuffer,
+        _w1: &DeviceWeight,
+        _tok_dev: &DeviceBuffer,
+        _tok_offset_bytes: usize,
+        _tail_row: &DeviceBuffer,
+        _f_rnn: &DeviceBuffer,
+        _jp_in: &mut DeviceBuffer,
+        _rank: usize,
+        _hidden: usize,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::UnsupportedOperation("dspark_prep".into()))
+    }
+
+    fn dspark_gru_step(
+        &mut self,
+        _jp_out: &DeviceBuffer,
+        _state: &mut DeviceBuffer,
+        _markov: &mut DeviceBuffer,
+        _rank: usize,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::UnsupportedOperation("dspark_gru_step".into()))
+    }
+
+    fn dspark_pick_token(
+        &mut self,
+        _w2_logits: &DeviceBuffer,
+        _base_logits: Option<&DeviceBuffer>,
+        _vocab: usize,
+        _out_tok_dev: &mut DeviceBuffer,
+        _out_offset_bytes: usize,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::UnsupportedOperation("dspark_pick_token".into()))
+    }
+
     /// The scoring and the top-k selection of [`Stream::dsa_select`] over keys that are already in `store` (`params.block_size` keys of `dim` floats per
     /// block of the table; the keys of the indexer of DeepSeek-V4 are written by [`Stream::v4_compress`]). `block_tables` and `lengths` are as there.
     #[allow(clippy::too_many_arguments)]

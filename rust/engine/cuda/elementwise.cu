@@ -377,6 +377,77 @@ int fllm_argmax_launch(cudaStream_t s, const float *logits, int rows, int vocab,
     return fllm_check_launch("argmax");
 }
 
+__global__ void dspark_gru_step_kernel(const float *__restrict__ jp_out, float *__restrict__ state, float *__restrict__ markov, int rank) {
+    for (int i = (int)blockIdx.x * blockDim.x + threadIdx.x; i < rank; i += (int)gridDim.x * blockDim.x) {
+        const float cand = tanhf(jp_out[rank + i]);
+        const float gate = 1.f / (1.f + expf(-jp_out[i]));
+        state[i] = cand + gate * (state[i] - cand);
+        markov[i] = tanhf(jp_out[2 * rank + i]);
+    }
+}
+
+int fllm_dspark_gru_launch(cudaStream_t s, const float *jp_out, float *state, float *markov, int rank) {
+    if (rank <= 0) return 0;
+    const int block = rank <= 256 ? 256 : 512;
+    const unsigned grid = (unsigned)((rank + block - 1) / block);
+    dspark_gru_step_kernel<<<grid, block, 0, s>>>(jp_out, state, markov, rank);
+    return fllm_check_launch("dspark_gru");
+}
+
+__global__ void argmax_sum_rows_kernel(const float *__restrict__ a, const float *__restrict__ b, int vocab, int *__restrict__ out) {
+    __shared__ float sval[1024];
+    __shared__ int sidx[1024];
+    const float *ra = a + (size_t)blockIdx.x * vocab;
+    const float *rb = b + (size_t)blockIdx.x * vocab;
+    float best = -INFINITY;
+    int besti = 0;
+    if ((vocab & 3) == 0 && (reinterpret_cast<uintptr_t>(ra) & 15) == 0 && (reinterpret_cast<uintptr_t>(rb) & 15) == 0) {
+        const float4 *a4 = reinterpret_cast<const float4 *>(ra);
+        const float4 *b4 = reinterpret_cast<const float4 *>(rb);
+        for (int i = threadIdx.x; i < (vocab >> 2); i += blockDim.x) {
+            const float4 va = a4[i];
+            const float4 vb = b4[i];
+            const int base = i << 2;
+            const float s0 = va.x + vb.x, s1 = va.y + vb.y, s2 = va.z + vb.z, s3 = va.w + vb.w;
+            if (s0 > best) { best = s0; besti = base; }
+            if (s1 > best) { best = s1; besti = base + 1; }
+            if (s2 > best) { best = s2; besti = base + 2; }
+            if (s3 > best) { best = s3; besti = base + 3; }
+        }
+    } else {
+        for (int i = threadIdx.x; i < vocab; i += blockDim.x) {
+            const float v = ra[i] + rb[i];
+            if (v > best) {
+                best = v;
+                besti = i;
+            }
+        }
+    }
+    sval[threadIdx.x] = best;
+    sidx[threadIdx.x] = besti;
+    __syncthreads();
+    for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+        if (threadIdx.x < stride) {
+            const float ov = sval[threadIdx.x + stride];
+            const int oi = sidx[threadIdx.x + stride];
+            if (ov > sval[threadIdx.x] || (ov == sval[threadIdx.x] && oi < sidx[threadIdx.x])) {
+                sval[threadIdx.x] = ov;
+                sidx[threadIdx.x] = oi;
+            }
+        }
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) out[blockIdx.x] = sidx[0];
+}
+
+int fllm_dspark_argmax_add_launch(cudaStream_t s, const float *a, const float *b, int vocab, int32_t *out_dev) {
+    if (b) {
+        argmax_sum_rows_kernel<<<1, 1024, 0, s>>>(a, b, vocab, out_dev);
+        return fllm_check_launch("dspark_argmax_add");
+    }
+    return fllm_argmax_launch(s, a, 1, vocab, out_dev);
+}
+
 // x[r] = scale * embedding[ids[r]] for the first `real_rows` rows, token 0 for the rest (the rows that pad a decode step to its graph size). The table holds
 // `table_rows` rows of `hidden` values in F32 (kind 0), F16 (kind 1) or BF16 (kind 30); the ids are on the device (the output of the sampler of the step
 // before) and an id outside the table (the sampler returns -1 when its controls leave no token) reads row 0. `out_mode` is the format of the activations:

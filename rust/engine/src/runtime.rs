@@ -2292,6 +2292,8 @@ impl InferenceRuntime {
             .retain(|sid, _| self.scheduler.sequences.contains_key(sid));
         self.draft_q.clear();
         let adaptive = self.scheduler.cfg.speculative_adaptive;
+        let crowded = self.scheduler.cfg.speculative_max_running > 0
+            && self.scheduler.running.len() > self.scheduler.cfg.speculative_max_running;
         self.mrope_positions
             .retain(|sid, _| self.scheduler.sequences.contains_key(sid));
         self.deepstack
@@ -2303,17 +2305,19 @@ impl InferenceRuntime {
             let active = self.scheduler.sequences.keys().copied().collect();
             draft.retain(&active)?;
             self.scheduler.external_drafts.clear();
-            for &sid in &self.scheduler.running {
-                let sequence = &self.scheduler.sequences[&sid];
-                if sequence.num_computed >= sequence.prefill_target
-                    && sequence.can_speculate()
-                    && !self.pending_logits.contains_key(&sid)
-                {
-                    let limit = if adaptive { sequence.adaptive.length() } else { usize::MAX };
-                    let (tokens, q) = draft.propose(sid, &sequence.tokens, sequence.remaining_max(), limit, &sequence.sampling)?;
-                    if !tokens.is_empty() {
-                        self.scheduler.external_drafts.insert(sid, tokens);
-                        self.draft_q.insert(sid, q);
+            if !crowded {
+                for &sid in &self.scheduler.running {
+                    let sequence = &self.scheduler.sequences[&sid];
+                    if sequence.num_computed >= sequence.prefill_target
+                        && sequence.can_speculate()
+                        && !self.pending_logits.contains_key(&sid)
+                    {
+                        let limit = if adaptive { sequence.adaptive.length() } else { usize::MAX };
+                        let (tokens, q) = draft.propose(sid, &sequence.tokens, sequence.remaining_max(), limit, &sequence.sampling)?;
+                        if !tokens.is_empty() {
+                            self.scheduler.external_drafts.insert(sid, tokens);
+                            self.draft_q.insert(sid, q);
+                        }
                     }
                 }
             }
@@ -2327,7 +2331,8 @@ impl InferenceRuntime {
             for &sid in &self.scheduler.running {
                 let sequence = &self.scheduler.sequences[&sid];
                 suffix.observe_salted(sid, sequence.prefix_salt, &sequence.tokens);
-                if sequence.num_computed >= sequence.prefill_target
+                if !crowded
+                    && sequence.num_computed >= sequence.prefill_target
                     && sequence.can_speculate()
                     && !self.pending_logits.contains_key(&sid)
                 {
@@ -2346,15 +2351,17 @@ impl InferenceRuntime {
             let active = self.scheduler.sequences.keys().copied().collect();
             mtp.retain(&active)?;
             self.scheduler.external_drafts.clear();
-            for &sid in &self.scheduler.running {
-                let sequence = &self.scheduler.sequences[&sid];
-                if sequence.num_computed >= sequence.prefill_target
-                    && sequence.can_speculate()
-                    && !self.pending_logits.contains_key(&sid)
-                {
-                    let tokens = mtp.propose(sid, &sequence.tokens, sequence.remaining_max());
-                    if !tokens.is_empty() {
-                        self.scheduler.external_drafts.insert(sid, tokens);
+            if !crowded {
+                for &sid in &self.scheduler.running {
+                    let sequence = &self.scheduler.sequences[&sid];
+                    if sequence.num_computed >= sequence.prefill_target
+                        && sequence.can_speculate()
+                        && !self.pending_logits.contains_key(&sid)
+                    {
+                        let tokens = mtp.propose(sid, &sequence.tokens, sequence.remaining_max());
+                        if !tokens.is_empty() {
+                            self.scheduler.external_drafts.insert(sid, tokens);
+                        }
                     }
                 }
             }
@@ -2364,17 +2371,19 @@ impl InferenceRuntime {
             let active = self.scheduler.sequences.keys().copied().collect();
             spec_head.retain(&active)?;
             self.scheduler.external_drafts.clear();
-            for &sid in &self.scheduler.running {
-                let sequence = &self.scheduler.sequences[&sid];
-                if sequence.num_computed >= sequence.prefill_target
-                    && sequence.can_speculate()
-                    && !self.pending_logits.contains_key(&sid)
-                {
-                    let limit = if adaptive { sequence.adaptive.length() } else { usize::MAX };
-                    let count = self.spec_tokens.min(limit).min(sequence.remaining_max().saturating_sub(1));
-                    let tokens = spec_head.propose(sid, count);
-                    if !tokens.is_empty() {
-                        self.scheduler.external_drafts.insert(sid, tokens);
+            if !crowded {
+                for &sid in &self.scheduler.running {
+                    let sequence = &self.scheduler.sequences[&sid];
+                    if sequence.num_computed >= sequence.prefill_target
+                        && sequence.can_speculate()
+                        && !self.pending_logits.contains_key(&sid)
+                    {
+                        let limit = if adaptive { sequence.adaptive.length() } else { usize::MAX };
+                        let count = self.spec_tokens.min(limit).min(sequence.remaining_max().saturating_sub(1));
+                        let tokens = spec_head.propose(sid, count);
+                        if !tokens.is_empty() {
+                            self.scheduler.external_drafts.insert(sid, tokens);
+                        }
                     }
                 }
             }
@@ -2388,41 +2397,43 @@ impl InferenceRuntime {
                     self.scheduler.sequences.keys().map(|&id| id as u64).collect();
                 dspine.retain(&active);
                 self.scheduler.external_drafts.clear();
-                let running = self.scheduler.running.clone();
-                for sid in running {
-                    let pending = self.pending_logits.contains_key(&sid);
-                    let Some(sequence) = self.scheduler.sequences.get(&sid) else {
-                        continue;
-                    };
-                    if sequence.num_computed >= sequence.prefill_target
-                        && sequence.can_speculate()
-                        && !pending
-                    {
-                        if let Some(&anchor) = sequence.tokens.last() {
-                            let limit = if adaptive { sequence.adaptive.length() } else { usize::MAX };
-                            let count = self
-                                .spec_tokens
-                                .min(limit)
-                                .min(sequence.remaining_max().saturating_sub(1));
-                            let remaining = sequence.remaining_max().saturating_sub(1);
-                            let sampling = sequence.sampling.clone();
-                            let mut proposed_sampling = sequence.sampling_state.clone();
-                            let history = sequence.tokens.clone();
-                            let snap = dspine.snapshot_seq(sid as u64);
-                            let (tokens, q) = dspine.propose(
-                                sid as u64,
-                                anchor,
-                                count,
-                                remaining,
-                                &sampling,
-                                &mut proposed_sampling,
-                                &history,
-                                target_decoder,
-                            )?;
-                            dspine_pending.push((sid, snap, proposed_sampling));
-                            if !tokens.is_empty() {
-                                self.scheduler.external_drafts.insert(sid, tokens);
-                                self.draft_q.insert(sid, q);
+                if !crowded {
+                    let running = self.scheduler.running.clone();
+                    for sid in running {
+                        let pending = self.pending_logits.contains_key(&sid);
+                        let Some(sequence) = self.scheduler.sequences.get(&sid) else {
+                            continue;
+                        };
+                        if sequence.num_computed >= sequence.prefill_target
+                            && sequence.can_speculate()
+                            && !pending
+                        {
+                            if let Some(&anchor) = sequence.tokens.last() {
+                                let limit = if adaptive { sequence.adaptive.length() } else { usize::MAX };
+                                let count = self
+                                    .spec_tokens
+                                    .min(limit)
+                                    .min(sequence.remaining_max().saturating_sub(1));
+                                let remaining = sequence.remaining_max().saturating_sub(1);
+                                let sampling = sequence.sampling.clone();
+                                let mut proposed_sampling = sequence.sampling_state.clone();
+                                let history = sequence.tokens.clone();
+                                let snap = dspine.snapshot_seq(sid as u64);
+                                let (tokens, q) = dspine.propose(
+                                    sid as u64,
+                                    anchor,
+                                    count,
+                                    remaining,
+                                    &sampling,
+                                    &mut proposed_sampling,
+                                    &history,
+                                    target_decoder,
+                                )?;
+                                dspine_pending.push((sid, snap, proposed_sampling));
+                                if !tokens.is_empty() {
+                                    self.scheduler.external_drafts.insert(sid, tokens);
+                                    self.draft_q.insert(sid, q);
+                                }
                             }
                         }
                     }

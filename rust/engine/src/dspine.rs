@@ -224,6 +224,7 @@ struct DeviceDraftCompute {
     hidden_norm: Option<DeviceBuffer>,
     output_norm: DeviceBuffer,
     joint_proj: Option<DeviceWeight>,
+    markov_w1: Option<DeviceWeight>,
     markov_w2: Option<DeviceWeight>,
     layers: Vec<DeviceDraftLayer>,
     kv: DeviceKvCache,
@@ -792,6 +793,12 @@ impl DSpineEngine {
                 .and_then(|d| d.joint_proj.as_ref())
                 .map(|w| upload_draft_linear(&*backend, "joint_proj", w))
                 .transpose()?;
+            let markov_w1 = self
+                .dspark
+                .as_ref()
+                .and_then(|d| d.markov_w1.as_ref())
+                .map(|w| upload_draft_linear(&*backend, "markov_w1", w))
+                .transpose()?;
             let markov_w2 = self
                 .dspark
                 .as_ref()
@@ -875,6 +882,7 @@ impl DSpineEngine {
                 hidden_norm,
                 output_norm,
                 joint_proj,
+                markov_w1,
                 markov_w2,
                 layers: dev_layers,
                 kv,
@@ -1528,18 +1536,16 @@ impl DSpineEngine {
                 if self.cfg.has_markov_context {
                     let f_rnn = f_rnn_anchor.as_deref().ok_or("missing f_rnn anchor context")?;
                     let ds = self.dspark.as_ref().ok_or("missing DSpark weights")?;
-                    let mut cur_tail = vec![0.0f32; draft_len * h];
-                    stream.download(f32_slice_as_bytes_mut(&mut cur_tail), &tail_buf).map_err(err)?;
                     let base_head = target.head_logits_device(&mut **stream, &mut scratch, &tail_buf, draft_len)?;
-                    scratch.recycle(x_in_buf);
                     let out = dspark_sample_device(
                         &mut **stream,
                         &mut scratch,
                         ds,
                         dev.joint_proj.as_ref(),
+                        dev.markov_w1.as_ref(),
                         dev.markov_w2.as_ref(),
                         &self.cfg,
-                        &cur_tail,
+                        &tail_buf,
                         f_rnn,
                         base_head,
                         anchor,
@@ -1547,8 +1553,9 @@ impl DSpineEngine {
                         params,
                         sampler,
                         history,
-                    )?;
-                    return Ok((None, None, last_stash, Some(out)));
+                    );
+                    scratch.recycle(x_in_buf);
+                    return Ok((None, None, last_stash, Some(out?)));
                 }
 
                 let greedy_dflash = !self.cfg.has_bridge && params.argmax_only();
@@ -1929,9 +1936,10 @@ fn dspark_sample_device(
     scratch: &mut BufferPool,
     ds: &DSparkWeights,
     dev_jp: Option<&DeviceWeight>,
+    dev_w1: Option<&DeviceWeight>,
     dev_w2: Option<&DeviceWeight>,
     cfg: &DSpineConfig,
-    cur_tail: &[f32],
+    tail_buf: &DeviceBuffer,
     f_rnn: &[f32],
     base_head: Result<DeviceBuffer, Vec<f32>>,
     anchor: i64,
@@ -1940,24 +1948,28 @@ fn dspark_sample_device(
     sampler: &mut SamplingState,
     history: &[i64],
 ) -> Result<(Vec<i64>, Vec<Option<Dist>>), String> {
+    let err = |e: crate::backend::BackendError| e.to_string();
+    let r = cfg.markov_rank;
+    let h = cfg.hidden;
+    let download_tail = |stream: &mut dyn Stream| -> Result<Vec<f32>, String> {
+        let mut cur_tail = vec![0.0f32; draft_len * h];
+        stream.download(f32_slice_as_bytes_mut(&mut cur_tail), tail_buf).map_err(err)?;
+        Ok(cur_tail)
+    };
     let (Some(base_buf), Some(w2_dev)) = (base_head.as_ref().ok(), dev_w2) else {
+        let cur_tail = download_tail(stream)?;
         let host_base = match base_head {
             Ok(buf) => {
                 let mut v = vec![0.0f32; buf.size / 4];
-                stream.download(f32_slice_as_bytes_mut(&mut v), &buf).map_err(|e| e.to_string())?;
+                stream.download(f32_slice_as_bytes_mut(&mut v), &buf).map_err(err)?;
                 scratch.recycle(buf);
                 v
             }
             Err(v) => v,
         };
-        return dspark_sample_host(ds, cfg, cur_tail, f_rnn, &host_base, anchor, draft_len, params, sampler, history);
+        return dspark_sample_host(ds, cfg, &cur_tail, f_rnn, &host_base, anchor, draft_len, params, sampler, history);
     };
 
-    let err = |e: crate::backend::BackendError| e.to_string();
-    let jp_host = ds.joint_proj.as_ref().ok_or("missing joint_proj")?;
-    let w1 = ds.markov_w1.as_ref().ok_or("missing markov_w1")?;
-    let r = cfg.markov_rank;
-    let h = cfg.hidden;
     let vocab = base_buf.size / (draft_len * 4);
     if vocab == 0 {
         scratch.recycle(base_head.unwrap());
@@ -1965,6 +1977,91 @@ fn dspark_sample_device(
     }
 
     let greedy = params.argmax_only();
+    let w2_rows = w2_dev.rows.min(vocab);
+
+    if greedy && stream.supports_dspark_device() {
+        if let (Some(jp_w), Some(w1_w)) = (dev_jp, dev_w1) {
+            let anchor32 = i32::try_from(anchor).map_err(|_| format!("token id {anchor} out of i32 range"))?;
+            let mut state_buf = scratch.acquire(r * 4).map_err(err)?;
+            let mut f_rnn_buf = scratch.acquire(h * 4).map_err(err)?;
+            let mut jp_in_buf = scratch.acquire((2 * r + 2 * h) * 4).map_err(err)?;
+            let mut jp_out_buf = scratch.acquire(3 * r * 4).map_err(err)?;
+            let mut markov_buf = scratch.acquire(r * 4).map_err(err)?;
+            let mut row_logits_buf = scratch.acquire(vocab * 4).map_err(err)?;
+            let mut tokens_dev = scratch.acquire((draft_len + 1) * 4).map_err(err)?;
+            let mut w2_buf = if w2_dev.rows != vocab {
+                Some(scratch.acquire(w2_dev.rows * 4).map_err(err)?)
+            } else {
+                None
+            };
+
+            let res = (|| -> Result<Vec<i64>, String> {
+                stream.zero_buffer(&mut state_buf).map_err(err)?;
+                stream.upload(&mut f_rnn_buf, f32_slice_as_bytes(f_rnn)).map_err(err)?;
+                let mut anchor_slot = tokens_dev.slice(0, 4).map_err(err)?;
+                stream.upload(&mut anchor_slot, &anchor32.to_ne_bytes()).map_err(err)?;
+
+                for i in 0..draft_len {
+                    let tail_row = tail_buf.slice(i * h * 4, h * 4).map_err(err)?;
+                    stream
+                        .dspark_prep(&state_buf, w1_w, &tokens_dev, i * 4, &tail_row, &f_rnn_buf, &mut jp_in_buf, r, h)
+                        .map_err(err)?;
+                    stream
+                        .quantized_linear(&mut jp_out_buf, &jp_in_buf, jp_w, jp_w.bias.as_ref())
+                        .map_err(err)?;
+                    stream
+                        .dspark_gru_step(&jp_out_buf, &mut state_buf, &mut markov_buf, r)
+                        .map_err(err)?;
+
+                    let base_row = base_buf.slice(i * vocab * 4, vocab * 4).map_err(err)?;
+                    if let Some(w2_out) = w2_buf.as_mut() {
+                        stream.copy_buffer(&mut row_logits_buf, &base_row).map_err(err)?;
+                        stream
+                            .quantized_linear_wide(w2_out, &markov_buf, w2_dev, w2_dev.bias.as_ref())
+                            .map_err(err)?;
+                        let mut prefix = row_logits_buf.slice(0, w2_rows * 4).map_err(err)?;
+                        let w2_prefix = w2_out.slice(0, w2_rows * 4).map_err(err)?;
+                        stream.residual_add(&mut prefix, &w2_prefix, 1.0).map_err(err)?;
+                        stream
+                            .dspark_pick_token(&row_logits_buf, None, vocab, &mut tokens_dev, (i + 1) * 4)
+                            .map_err(err)?;
+                    } else {
+                        stream
+                            .quantized_linear_wide(&mut row_logits_buf, &markov_buf, w2_dev, w2_dev.bias.as_ref())
+                            .map_err(err)?;
+                        stream
+                            .dspark_pick_token(&row_logits_buf, Some(&base_row), vocab, &mut tokens_dev, (i + 1) * 4)
+                            .map_err(err)?;
+                    }
+                }
+
+                let mut raw_bytes = vec![0u8; (draft_len + 1) * 4];
+                stream.download(&mut raw_bytes, &tokens_dev).map_err(err)?;
+                let mut out_tokens = Vec::with_capacity(draft_len);
+                for chunk in raw_bytes[4..].chunks_exact(4) {
+                    out_tokens.push(i64::from(i32::from_ne_bytes(chunk.try_into().unwrap())));
+                }
+                Ok(out_tokens)
+            })();
+
+            scratch.recycle(state_buf);
+            scratch.recycle(f_rnn_buf);
+            scratch.recycle(jp_in_buf);
+            scratch.recycle(jp_out_buf);
+            scratch.recycle(markov_buf);
+            scratch.recycle(row_logits_buf);
+            scratch.recycle(tokens_dev);
+            if let Some(b) = w2_buf {
+                scratch.recycle(b);
+            }
+            scratch.recycle(base_head.unwrap());
+            return res.map(|toks| (toks, vec![None; draft_len]));
+        }
+    }
+
+    let cur_tail = download_tail(stream)?;
+    let jp_host = ds.joint_proj.as_ref().ok_or("missing joint_proj")?;
+    let w1 = ds.markov_w1.as_ref().ok_or("missing markov_w1")?;
     let mut state = vec![0.0f32; r];
     let mut w1_prev = vec![0.0f32; r];
     let mut joint_in = vec![0.0f32; 2 * r + 2 * h];
@@ -1974,7 +2071,6 @@ fn dspark_sample_device(
     let mut tokens = Vec::with_capacity(draft_len);
     let mut dists = Vec::with_capacity(draft_len);
 
-    let w2_rows = w2_dev.rows.min(vocab);
     let mut jp_in_buf = scratch.acquire(joint_in.len() * 4).map_err(err)?;
     let mut jp_out_buf = scratch.acquire(3 * r * 4).map_err(err)?;
     let mut markov_buf = scratch.acquire(r * 4).map_err(err)?;

@@ -146,6 +146,11 @@ int fllm_glu_launch(cudaStream_t s, const float *gate, const float *up, float *o
 // the same for FP16 gate and up (count even)
 int fllm_glu_launch_f16(cudaStream_t s, const void *gate16, const void *up16, float *out, size_t count, int mode);
 int fllm_argmax_launch(cudaStream_t s, const float *logits, int rows, int vocab, int *out);
+int fllm_dspark_prep_launch(cudaStream_t s, const float *state, const void *w1, int w1_kind, int w1_rows, float w1_scale,
+                            const int32_t *tok_dev, const float *tail_row, const float *f_rnn, float *jp_in,
+                            int rank, int hidden);
+int fllm_dspark_gru_launch(cudaStream_t s, const float *jp_out, float *state, float *markov, int rank);
+int fllm_dspark_argmax_add_launch(cudaStream_t s, const float *a, const float *b, int vocab, int32_t *out_dev);
 // x = scale * embedding rows of the device ids (first `real_rows` rows; token 0 for the rest of `rows` and for ids outside the table); table kind 0 (F32),
 // 1 (F16) or 30 (BF16); x in out_mode 0 (F32), 1 (F16) or 2 (BF16)
 bool fllm_dense_skinny_group_try(cudaStream_t s, uint32_t kind, int n, const void *const *W, void *const *Y, const void *const *bias, const int *rows, int cols,

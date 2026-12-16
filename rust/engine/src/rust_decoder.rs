@@ -13032,9 +13032,15 @@ impl RustDecoder {
             let addr = stream.buffer_device_addr(&p.buf).ok_or("backend missing buffer device address")?;
             bytes.extend_from_slice(&addr.to_ne_bytes());
             bytes.extend_from_slice(&(p.start as i32).to_ne_bytes());
-            bytes.extend_from_slice(&(p.n as i32).to_ne_bytes());
-            bytes.extend_from_slice(&i32::from(reset).to_ne_bytes());
-            bytes.extend_from_slice(&0i32.to_ne_bytes());
+            if self.ink2_device {
+                bytes.extend_from_slice(&0i32.to_ne_bytes());
+                bytes.extend_from_slice(&(p.n as i32).to_ne_bytes());
+                bytes.extend_from_slice(&i32::from(reset).to_ne_bytes());
+            } else {
+                bytes.extend_from_slice(&(p.n as i32).to_ne_bytes());
+                bytes.extend_from_slice(&i32::from(reset).to_ne_bytes());
+                bytes.extend_from_slice(&0i32.to_ne_bytes());
+            }
         }
         Ok(Some((conv_count, bytes)))
     }

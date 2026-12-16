@@ -2587,6 +2587,19 @@ int fllm_cuda_ink2_blend(FllmStream *st, float *out, const float *cur, const flo
     PREP(st);
     return fllm_ink2_blend_launch(st->s, out, cur, msg, forget, gain, count);
 }
+int fllm_cuda_dspark_prep(FllmStream *st, const float *state, const void *w1, int w1_kind, int w1_rows, float w1_scale,
+                          const int32_t *tok_dev, const float *tail_row, const float *f_rnn, float *jp_in, int rank, int hidden) {
+    PREP(st);
+    return fllm_dspark_prep_launch(st->s, state, w1, w1_kind, w1_rows, w1_scale, tok_dev, tail_row, f_rnn, jp_in, rank, hidden);
+}
+int fllm_cuda_dspark_gru(FllmStream *st, const float *jp_out, float *state, float *markov, int rank) {
+    PREP(st);
+    return fllm_dspark_gru_launch(st->s, jp_out, state, markov, rank);
+}
+int fllm_cuda_dspark_argmax_add(FllmStream *st, const float *a, const float *b, int vocab, int32_t *out_dev) {
+    PREP(st);
+    return fllm_dspark_argmax_add_launch(st->s, a, b, vocab, out_dev);
+}
 // Qwen3.8-Flash-Next (qwen4.cu)
 int fllm_cuda_q4_supported(int hc, int kernel, int dilation) { return !ssm_kernels_off() && fllm_q4_supported(hc, kernel, dilation); }
 int fllm_cuda_q4_pool_supported(int dim, int rope_half) { return fllm_q4_pool_supported(dim, rope_half); }

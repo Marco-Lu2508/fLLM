@@ -1157,3 +1157,43 @@ int fllm_embedding_launch(cudaStream_t s, const void *W, int kind, const int64_t
     embedding_kernel<<<grid, block, 0, s>>>(static_cast<const uint8_t *>(W), kind, ids_dev, out, cols, n);
     return fllm_check_launch("embedding");
 }
+
+__global__ void dspark_prep_kernel(const float *__restrict__ state, const uint8_t *__restrict__ w1, int w1_kind,
+                                   int w1_rows, float w1_scale, const int32_t *__restrict__ tok_dev,
+                                   const float *__restrict__ tail_row, const float *__restrict__ f_rnn,
+                                   float *__restrict__ jp_in, int rank, int hidden) {
+    const int total = 2 * rank + 2 * hidden;
+    const int tok = tok_dev[0];
+    const bool valid = tok >= 0 && tok < w1_rows;
+    for (int idx = (int)blockIdx.x * blockDim.x + threadIdx.x; idx < total; idx += (int)gridDim.x * blockDim.x) {
+        float v = 0.f;
+        if (idx < rank) {
+            v = state[idx];
+        } else if (idx < 2 * rank) {
+            const int c = idx - rank;
+            v = valid ? (weight_at(w1, w1_kind, (size_t)tok * rank + c, rank) * w1_scale) : 0.f;
+        } else if (idx < 2 * rank + hidden) {
+            v = tail_row[idx - 2 * rank];
+        } else {
+            v = f_rnn[idx - 2 * rank - hidden];
+        }
+        jp_in[idx] = v;
+    }
+}
+
+int fllm_dspark_prep_launch(cudaStream_t s, const float *state, const void *w1, int w1_kind, int w1_rows, float w1_scale,
+                            const int32_t *tok_dev, const float *tail_row, const float *f_rnn, float *jp_in,
+                            int rank, int hidden) {
+    const uint8_t *wp = static_cast<const uint8_t *>(w1);
+    if (w1_kind == KIND_Q4_K_MARLIN) {
+        wp -= (size_t)w1_rows * (size_t)(rank / 256) * 144;
+        w1_kind = KIND_Q4_K;
+    }
+    if (!kind_supported(w1_kind)) return fllm_set_error("dspark_prep: unsupported weight type %d", w1_kind);
+    const int total = 2 * rank + 2 * hidden;
+    if (total <= 0) return 0;
+    const int block = 256;
+    const unsigned grid = (unsigned)((total + block - 1) / block);
+    dspark_prep_kernel<<<grid, block, 0, s>>>(state, wp, w1_kind, w1_rows, w1_scale, tok_dev, tail_row, f_rnn, jp_in, rank, hidden);
+    return fllm_check_launch("dspark_prep");
+}

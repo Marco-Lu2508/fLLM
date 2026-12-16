@@ -131,6 +131,10 @@ int fllm_cuda_ink2_mix(FllmStream *st, float *out, const void *const *states_hos
                        int n_queries, int hidden, float eps);
 int fllm_cuda_ink2_pair_norm(FllmStream *st, float *out, const float *a, const float *b, int rows, int hidden, float eps);
 int fllm_cuda_ink2_blend(FllmStream *st, float *out, const float *cur, const float *msg, const float *forget, const float *gain, size_t count);
+int fllm_cuda_dspark_prep(FllmStream *st, const float *state, const void *w1, int w1_kind, int w1_rows, float w1_scale,
+                          const int32_t *tok_dev, const float *tail_row, const float *f_rnn, float *jp_in, int rank, int hidden);
+int fllm_cuda_dspark_gru(FllmStream *st, const float *jp_out, float *state, float *markov, int rank);
+int fllm_cuda_dspark_argmax_add(FllmStream *st, const float *a, const float *b, int vocab, int32_t *out_dev);
 
 #ifdef __cplusplus
 }

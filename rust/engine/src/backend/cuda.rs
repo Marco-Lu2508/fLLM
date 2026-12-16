@@ -857,6 +857,35 @@ extern "C" {
         count: usize,
     ) -> c_int;
     #[allow(clippy::too_many_arguments)]
+    fn fllm_cuda_dspark_prep(
+        st: *mut RawStream,
+        state: *const f32,
+        w1: *const c_void,
+        w1_kind: c_int,
+        w1_rows: c_int,
+        w1_scale: f32,
+        tok_dev: *const i32,
+        tail_row: *const f32,
+        f_rnn: *const f32,
+        jp_in: *mut f32,
+        rank: c_int,
+        hidden: c_int,
+    ) -> c_int;
+    fn fllm_cuda_dspark_gru(
+        st: *mut RawStream,
+        jp_out: *const f32,
+        state: *mut f32,
+        markov: *mut f32,
+        rank: c_int,
+    ) -> c_int;
+    fn fllm_cuda_dspark_argmax_add(
+        st: *mut RawStream,
+        a: *const f32,
+        b: *const f32,
+        vocab: c_int,
+        out_dev: *mut i32,
+    ) -> c_int;
+    #[allow(clippy::too_many_arguments)]
     fn fllm_cuda_block_select(
         st: *mut RawStream,
         q: *const f32,
@@ -7303,6 +7332,113 @@ impl Stream for CudaStream {
                 dev_ptr(forget)?.cast(),
                 dev_ptr(gain)?.cast(),
                 count,
+            )
+        })
+    }
+
+    fn supports_dspark_device(&self) -> bool {
+        !self.act.is_narrow()
+    }
+
+    fn dspark_prep(
+        &mut self,
+        state: &DeviceBuffer,
+        w1: &DeviceWeight,
+        tok_dev: &DeviceBuffer,
+        tok_offset_bytes: usize,
+        tail_row: &DeviceBuffer,
+        f_rnn: &DeviceBuffer,
+        jp_in: &mut DeviceBuffer,
+        rank: usize,
+        hidden: usize,
+    ) -> Result<(), BackendError> {
+        if rank == 0 || hidden == 0 {
+            return Ok(());
+        }
+        if state.size < rank * 4
+            || tok_dev.size < tok_offset_bytes + 4
+            || !tok_offset_bytes.is_multiple_of(4)
+            || tail_row.size < hidden * 4
+            || f_rnn.size < hidden * 4
+            || jp_in.size < (2 * rank + 2 * hidden) * 4
+            || w1.cols != rank
+        {
+            return Err(invalid("dspark_prep: buffers do not match shape"));
+        }
+        let kind = w1.quant_type.to_gguf_type_id();
+        check(unsafe {
+            let tok_ptr = dev_ptr(tok_dev)?.cast::<u8>().add(tok_offset_bytes).cast::<i32>();
+            fllm_cuda_dspark_prep(
+                self.raw,
+                dev_ptr(state)?.cast(),
+                dev_ptr(&w1.buffer)?,
+                to_c(kind as usize, "w1_kind")?,
+                to_c(w1.rows, "w1_rows")?,
+                w1.scale,
+                tok_ptr,
+                dev_ptr(tail_row)?.cast(),
+                dev_ptr(f_rnn)?.cast(),
+                dev_ptr(jp_in)?.cast(),
+                to_c(rank, "rank")?,
+                to_c(hidden, "hidden")?,
+            )
+        })
+    }
+
+    fn dspark_gru_step(
+        &mut self,
+        jp_out: &DeviceBuffer,
+        state: &mut DeviceBuffer,
+        markov: &mut DeviceBuffer,
+        rank: usize,
+    ) -> Result<(), BackendError> {
+        if rank == 0 {
+            return Ok(());
+        }
+        if jp_out.size < 3 * rank * 4 || state.size < rank * 4 || markov.size < rank * 4 {
+            return Err(invalid("dspark_gru_step: buffers too small"));
+        }
+        check(unsafe {
+            fllm_cuda_dspark_gru(
+                self.raw,
+                dev_ptr(jp_out)?.cast(),
+                dev_ptr(state)?.cast(),
+                dev_ptr(markov)?.cast(),
+                to_c(rank, "rank")?,
+            )
+        })
+    }
+
+    fn dspark_pick_token(
+        &mut self,
+        w2_logits: &DeviceBuffer,
+        base_logits: Option<&DeviceBuffer>,
+        vocab: usize,
+        out_tok_dev: &mut DeviceBuffer,
+        out_offset_bytes: usize,
+    ) -> Result<(), BackendError> {
+        if vocab == 0 {
+            return Err(invalid("dspark_pick_token: empty vocab"));
+        }
+        if w2_logits.size < vocab * 4
+            || base_logits.is_some_and(|b| b.size < vocab * 4)
+            || out_tok_dev.size < out_offset_bytes + 4
+            || !out_offset_bytes.is_multiple_of(4)
+        {
+            return Err(invalid("dspark_pick_token: buffers too small"));
+        }
+        let b_ptr = match base_logits {
+            Some(b) => dev_ptr(b)?.cast(),
+            None => std::ptr::null(),
+        };
+        check(unsafe {
+            let out_ptr = dev_ptr(out_tok_dev)?.cast::<u8>().add(out_offset_bytes).cast::<i32>();
+            fllm_cuda_dspark_argmax_add(
+                self.raw,
+                dev_ptr(w2_logits)?.cast(),
+                b_ptr,
+                to_c(vocab, "vocab")?,
+                out_ptr,
             )
         })
     }
