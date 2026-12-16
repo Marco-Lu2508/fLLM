@@ -7371,7 +7371,7 @@ impl Stream for CudaStream {
             fllm_cuda_dspark_prep(
                 self.raw,
                 dev_ptr(state)?.cast(),
-                dev_ptr(&w1.buffer)?,
+                dev_ptr(&w1.buffer)?.cast(),
                 to_c(kind as usize, "w1_kind")?,
                 to_c(w1.rows, "w1_rows")?,
                 w1.scale,
