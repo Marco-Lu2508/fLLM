@@ -319,7 +319,7 @@ fn start_job(state: Arc<AppState>, job: Job) -> Result<(), String> {
             body["stream"] = json!(false);
             handle.block_on(async {
                 match tokio::time::timeout(Duration::from_secs(JOB_SECONDS), async {
-                    let response = chat_completions(State(state.clone()), Json(body)).await;
+                    let response = chat_completions(State(state.clone()), axum::http::HeaderMap::new(), Json(body)).await;
                     read_json(response).await.map_err(|(_, message)| message)
                 })
                 .await

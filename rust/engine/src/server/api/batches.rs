@@ -699,8 +699,8 @@ pub(in crate::server) async fn cancel_batch(
 async fn run_line(state: Arc<AppState>, line: &BatchLine, index: usize) -> Value {
     let body = Json(line.body.clone());
     let response = match endpoint_of(&line.url).unwrap_or("chat") {
-        "chat" => chat_completions(State(state), body).await,
-        "completions" => completions(State(state), body).await,
+        "chat" => chat_completions(State(state), HeaderMap::new(), body).await,
+        "completions" => completions(State(state), HeaderMap::new(), body).await,
         _ => embeddings(State(state), body).await,
     };
     let status = response.status();

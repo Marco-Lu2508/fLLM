@@ -363,6 +363,29 @@ pub(crate) fn split_chunked(
                     ));
                 }
             }
+            "experts_up_t" => {
+                // input-major `[E, H, F]` -> output rows `[E, F, H]`
+                let (e, h, f) = (
+                    t.shape[0] as usize,
+                    t.shape[1] as usize,
+                    t.shape[2] as usize,
+                );
+                let mut bytes = Vec::with_capacity(e * f * h * w);
+                for expert in 0..e {
+                    for row in 0..f {
+                        for col in 0..h {
+                            let v = at(&t, w, (expert * h + col) * f + row)?;
+                            append_converted(&mut bytes, &dtype, v).map_err(|e| e.to_string())?;
+                        }
+                    }
+                }
+                result.push(out(
+                    name("ffn_up_exps.weight"),
+                    vec![h as u64, f as u64, e as u64],
+                    &dtype,
+                    bytes,
+                ));
+            }
             "experts_output_t" => {
                 // input-major `[E, F, H]` -> output rows `[E, H, F]`
                 let (e, f, h) = (

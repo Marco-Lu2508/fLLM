@@ -35,10 +35,10 @@ and [model-coverage.md](model-coverage.md).
 
 | Item | State | Notes |
 | --- | --- | --- |
-| Speculative decoding for sampled (non-greedy) requests with exact distribution | planned | Greedy requests only today |
+| Speculative decoding for sampled (non-greedy) requests with exact distribution | done | Rejection/residual tree verification (`speculative::verify_chain`) preserves the exact target sampling distribution across draft/MTP/suffix/n-gram proposers |
 | Runtime LoRA switching per request | planned | Adapters are merged at load time |
 | Embedding adapters and activated LoRA | planned | |
-| Request-level scheduling policies (priorities, fairness limits) | planned | |
+| Request-level scheduling policies (priorities, fairness limits) | in progress | `--scheduling-policy priority` (preemption + wait-queue ordering via request `priority` or `X-Vllm-Priority` header) is done; tenant fairness quotas remain planned |
 
 ## Agent and gateway
 

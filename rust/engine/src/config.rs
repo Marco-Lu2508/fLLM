@@ -583,6 +583,8 @@ pub struct ModelConfig {
     pub post_norms: bool,
     /// Attention scale; `None` means `1 / sqrt(head_dim)`.
     pub attention_scale: Option<f32>,
+    /// Multiplier applied to non-windowed (global) attention scores over `1 / sqrt(head_dim)`.
+    pub global_attention_scale: Option<f32>,
     pub attention_softcap: Option<f32>,
     pub logit_softcap: Option<f32>,
     pub sliding_window: Option<usize>,
@@ -1291,7 +1293,7 @@ impl ModelConfig {
                 "falcon" | "mpt" | "zamba2" => Activation::GeluErf,
                 "opt" => Activation::Relu,
                 "arcee" | "bitnet" | "nemotron" | "nemotron_h" | "nemotron_h_moe" | "jais2" | "nanochat"
-                | "persimmon" => Activation::ReluSquared,
+                | "persimmon" | "ergo" => Activation::ReluSquared,
                 "gptneox" => Activation::GeluErf,
                 _ => Activation::Silu,
             },
@@ -1301,6 +1303,8 @@ impl ModelConfig {
                 .unwrap_or(matches!(a, "command-r" | "cohere" | "cohere2" | "cohere2_moe")),
             post_norms,
             attention_scale,
+            global_attention_scale: float(meta, a, "attention.global_scale")
+                .filter(|s| s.is_finite() && *s > 0.0),
             attention_softcap: float(meta, a, "attn_logit_softcapping"),
             logit_softcap: float(meta, a, "final_logit_softcapping"),
             sliding_window,
@@ -1543,6 +1547,16 @@ impl ModelConfig {
                 _ => true,
             },
         }
+    }
+
+    /// Attention scale for `layer`; applies `global_attention_scale` on non-windowed/NoPE global layers when set.
+    pub fn layer_attention_scale(&self, layer: usize) -> Option<f32> {
+        if let Some(scale) = self.global_attention_scale {
+            if self.layer_window(layer).is_none() && (self.window_flags.is_some() || !self.layer_rotates(layer)) {
+                return Some(scale / (self.layer_head_dim(layer) as f32).sqrt());
+            }
+        }
+        self.attention_scale
     }
 
     /// Whether `layer` attends only to the last `sliding_window` positions.
@@ -1983,6 +1997,7 @@ pub(crate) mod tests_support {
             parallel_residual: false,
             post_norms: false,
             attention_scale: None,
+            global_attention_scale: None,
             attention_softcap: None,
             logit_softcap: None,
             sliding_window: None,

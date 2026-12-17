@@ -92,7 +92,7 @@ pub fn parse_sampling(
             _ => return Err("logprobs_mode must be raw_logprobs or processed_logprobs".into()),
         };
     }
-    p.priority = integer("priority", i64::from(p.priority), -1_000_000, 1_000_000)? as i32;
+    p.priority = integer("priority", i64::from(p.priority), i64::from(i32::MIN), i64::from(i32::MAX))? as i32;
     if let Some(value) = body.get("timeout") {
         p.timeout_secs = match value {
             Value::Null => None,

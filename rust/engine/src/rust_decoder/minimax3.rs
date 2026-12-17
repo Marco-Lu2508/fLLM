@@ -68,6 +68,8 @@ pub(super) fn patch_layer(model: &GgufModel, cfg: &ModelConfig, i: usize, layer:
             latent: None,
             latent_norm: None,
             tid2eid: None,
+            post_expert_norm: None,
+            shared_norm: None,
         }));
     }
     Ok(())

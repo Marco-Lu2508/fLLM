@@ -249,7 +249,7 @@ async fn run_completion(
 ) -> Response {
     let stream = chat["stream"] == true;
     let stops = has_stop_words(body);
-    let response = completions(State(state), Json(chat)).await;
+    let response = completions(State(state), HeaderMap::new(), Json(chat)).await;
     if !response.status().is_success() {
         return convert_error(response).await;
     }

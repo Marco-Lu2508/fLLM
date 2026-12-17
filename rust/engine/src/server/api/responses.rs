@@ -505,6 +505,7 @@ fn stream_events(
 
 pub(in crate::server) async fn create(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
     let mut history: Vec<Value> = Vec::new();
@@ -528,7 +529,7 @@ pub(in crate::server) async fn create(
     full_history.extend(input_messages);
     let id = new_id("resp");
     let created = unix_now();
-    let response = chat_completions(State(state), Json(chat)).await;
+    let response = chat_completions(State(state), headers, Json(chat)).await;
     if !response.status().is_success() {
         let (status, message) = error_message(response).await;
         return error(status, &message);

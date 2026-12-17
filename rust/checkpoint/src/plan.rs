@@ -237,10 +237,12 @@ fn family_for(model_type: &str) -> Option<(Family, &'static str)> {
         "phi" => (Family::Llama, "phi"),
         "exaone_moe" => (Family::Qwen, "exaone_moe"),
         "afmoe" => (Family::Llama, "afmoe"),
+        "kolibri1" => (Family::Llama, "kolibri1"),
+        "ergo" => (Family::Llama, "ergo"),
         "hyperclovax" => (Family::Llama, "hyperclovax"),
         "flex_olmo" => (Family::Olmo2, "flex_olmo"),
         "nanochat" => (Family::Llama, "nanochat"),
-        "youtu" => (Family::Deepseek, "deepseek2"),
+        "youtu" | "youtu_llm" => (Family::Deepseek, "deepseek2"),
         "mistral4" => (Family::Deepseek, "deepseek2"),
         "qwen2_vl_text" | "qwen2_5_vl_text" => (Family::Qwen, "qwen2"),
         "qwen3_vl_text" => (Family::Qwen, "qwen3"),
@@ -1093,6 +1095,8 @@ impl Plan {
                         | "hy_v3"
                         | "exaone_moe"
                         | "afmoe"
+                        | "kolibri1"
+                        | "ergo"
                         | "flex_olmo"
                         | "llama4_text"
                         | "llama4"
@@ -1141,6 +1145,8 @@ impl Plan {
             num(cfg, "num_hidden_layers").or_else(|| num(cfg, "num_layers")).ok_or("config.json requires valid num_hidden_layers")?;
         let inter = num(cfg, "intermediate_size")
             .or_else(|| num(cfg, "ffn_hidden_size"))
+            .or_else(|| num(cfg, "first_dense_intermediate_size"))
+            .or_else(|| moe.then(|| num(cfg, "moe_intermediate_size")).flatten())
             .ok_or("config.json requires valid intermediate_size")?;
         let inter = if arch == "qwen" { inter / 2 } else { inter };
         // Persimmon is multi-head only: the HF reference ignores `num_key_value_heads`.
@@ -1207,7 +1213,7 @@ impl Plan {
             .unwrap_or(match family {
                 _ if matches!(arch, "arcee" | "bitnet") => "relu2",
                 _ if matches!(arch, "jais2" | "nanochat" | "nemotron") => "relu2",
-                _ if arch == "persimmon" => "relu2",
+                _ if matches!(arch, "persimmon" | "ergo") => "relu2",
                 _ if arch == "apertus" => "xielu",
                 _ if arch == "phi" => "gelu_new",
                 _ if arch == "muse-glimmer" => "silu",
@@ -1217,7 +1223,7 @@ impl Plan {
             })
             .to_ascii_lowercase();
         let wanted: &[&str] = match family {
-            _ if matches!(arch, "arcee" | "bitnet" | "jais2" | "nanochat" | "nemotron" | "persimmon") => {
+            _ if matches!(arch, "arcee" | "bitnet" | "jais2" | "nanochat" | "nemotron" | "persimmon" | "ergo") => {
                 &["relu2"]
             }
             _ if arch == "apertus" => &["xielu"],
@@ -1316,7 +1322,11 @@ impl Plan {
                     .collect()
             })
             .unwrap_or_default();
-        let window = num(cfg, "sliding_window").filter(|&w| w > 0);
+        let window = num(cfg, "sliding_window")
+            .or_else(|| {
+                (raw == "ergo").then(|| num(cfg, "local_attention_window").unwrap_or(512))
+            })
+            .filter(|&w| w > 0);
         let use_window = cfg.get("use_sliding_window").and_then(Value::as_bool) != Some(false)
             // Solar-pro carries a `sliding_window` key for compatibility but attends
             // densely, so the window pattern must not be applied.
@@ -1343,6 +1353,11 @@ impl Plan {
                         .or_else(|| num(cfg, "_sliding_window_pattern"))
                         .unwrap_or(6);
                     (0..layers).map(|i| i % pattern < pattern - 1).collect()
+                } else if raw == "kolibri1" {
+                    (0..layers).map(|i| (i + 1) % 5 != 0).collect()
+                } else if raw == "ergo" {
+                    let global_every = num(cfg, "global_attention_every_n_layers").unwrap_or(4).max(1);
+                    (0..layers).map(|i| (i + 1) % global_every != 0).collect()
                 } else {
                     vec![true; layers as usize]
                 };
@@ -1377,10 +1392,30 @@ impl Plan {
                 .or_else(|| sliding_layers.clone()),
             "llama4" => Some(llama4_rope_flags(cfg, layers)),
             "afmoe" => sliding_layers.clone(),
+            "kolibri1" => Some(sliding_layers.clone().unwrap_or_else(|| {
+                if layer_types.len() == layers as usize {
+                    layer_types.iter().map(|t| t == "sliding_attention").collect()
+                } else {
+                    (0..layers).map(|i| (i + 1) % 5 != 0).collect()
+                }
+            })),
+            "ergo" => Some(sliding_layers.clone().unwrap_or_else(|| {
+                if layer_types.len() == layers as usize {
+                    layer_types.iter().map(|t| t == "sliding_attention").collect()
+                } else {
+                    let global_every = num(cfg, "global_attention_every_n_layers").unwrap_or(4).max(1);
+                    (0..layers).map(|i| (i + 1) % global_every != 0).collect()
+                }
+            })),
             _ => None,
         };
         if let Some(flags) = rope_flags.filter(|f| f.len() == layers as usize) {
             meta.push((format!("{arch}.rope.layer_flags"), Meta::Bools(flags)));
+        }
+        if raw == "ergo" {
+            if let Some(scale) = flt(cfg, "global_attention_scale") {
+                f!("attention.global_scale", scale);
+            }
         }
         if matches!(arch, "hunyuan-dense" | "hunyuan-moe") {
             meta.push((
@@ -1394,7 +1429,7 @@ impl Plan {
         let local = rope_params(cfg, Some("sliding_attention"));
         let default_theta = if matches!(
             raw.as_str(),
-            "llama" | "mistral" | "granite" | "phi3" | "gpt_neox" | "xverse" | "xverse_moe" | "minicpm"
+            "llama" | "mistral" | "granite" | "phi3" | "gpt_neox" | "xverse" | "xverse_moe" | "minicpm" | "kolibri1"
         ) {
             10_000.0
         } else if raw == "chatglm" {
@@ -1633,8 +1668,40 @@ impl Plan {
                 "expert_feed_forward_length",
                 num(cfg, "moe_intermediate_size").unwrap_or(inter)
             );
-            if let Some(shared) = num(cfg, "shared_expert_intermediate_size").or_else(|| num(cfg, "moe_shared_expert_intermediate_size")).filter(|&s| s > 0) {
+            if let Some(shared) = num(cfg, "shared_expert_intermediate_size")
+                .or_else(|| num(cfg, "moe_shared_expert_intermediate_size"))
+                .or_else(|| (raw == "ergo").then(|| num(cfg, "shared_intermediate_size")).flatten())
+                .filter(|&s| s > 0)
+            {
                 u!("expert_shared_feed_forward_length", shared);
+            }
+            if raw == "ergo" {
+                u!("expert_gating_func", 2);
+                f!(
+                    "expert_weights_scale",
+                    flt(cfg, "moe_routed_scaling_factor").unwrap_or((used as f64).sqrt())
+                );
+                let dense_ff = num(cfg, "first_dense_intermediate_size").unwrap_or(inter);
+                let moe_ff = num(cfg, "moe_intermediate_size").unwrap_or(inter);
+                let is_sparse = |i: u64| {
+                    cfg.get("mlp_layer_types")
+                        .and_then(Value::as_array)
+                        .and_then(|a| a.get(i as usize))
+                        .and_then(Value::as_str)
+                        .map_or(i >= num(cfg, "num_dense_blocks").unwrap_or(1), |t| t == "sparse")
+                };
+                let ff_per_layer: Vec<u32> = (0..layers)
+                    .map(|i| if is_sparse(i) { moe_ff } else { dense_ff } as u32)
+                    .collect();
+                set_meta(
+                    &mut meta,
+                    &format!("{arch}.feed_forward_length"),
+                    Meta::U32s(ff_per_layer),
+                );
+                let leading_dense = (0..layers).take_while(|&i| !is_sparse(i)).count() as u64;
+                if leading_dense > 0 {
+                    u!("leading_dense_block_count", leading_dense);
+                }
             }
             if matches!(raw.as_str(), "minimax_m2") {
                 u!("expert_gating_func", 2);
@@ -1656,7 +1723,7 @@ impl Plan {
                     flt(cfg, "swiglu_limit").unwrap_or(7.0)
                 );
             }
-            if matches!(raw.as_str(), "hy_v3" | "afmoe") {
+            if matches!(raw.as_str(), "hy_v3" | "afmoe" | "kolibri1") {
                 // sigmoid router with selection bias, renormalised and scaled
                 u!("expert_gating_func", 2);
                 f!(
@@ -1756,6 +1823,7 @@ impl Plan {
                         | "cohere2_moe"
                         | "xverse_moe"
                         | "xverse"
+                        | "ergo"
                 ) || (arch == "bailing_moe"
                     && cfg.get("scoring_func").and_then(Value::as_str) == Some("sigmoid")),
             };
@@ -2178,7 +2246,7 @@ impl Plan {
             gated: !matches!(
                 family,
                 Family::Starcoder2 | Family::Neox | Family::Phi3 | Family::Glm
-            ) && !matches!(arch, "arcee" | "jais2" | "nanochat" | "nemotron" | "apertus" | "phi" | "persimmon"),
+            ) && !matches!(arch, "arcee" | "jais2" | "nanochat" | "nemotron" | "apertus" | "phi" | "persimmon" | "ergo"),
             moe_layers: (0..layers)
                 .map(|i| match raw.as_str() {
                     "deepseek_v2" | "deepseek_v3" | "kimi_k2" | "glm4_moe" | "dots1"
@@ -2189,6 +2257,14 @@ impl Plan {
                         .and_then(|a| a.get(i as usize))
                         .and_then(Value::as_str)
                         .map_or(i >= num(cfg, "first_k_dense_replace").unwrap_or(u64::from(matches!(raw.as_str(), "laguna" | "mimo_v2_flash"))), |t| {
+                            t == "sparse"
+                        }),
+                    "ergo" => cfg
+                        .get("mlp_layer_types")
+                        .and_then(Value::as_array)
+                        .and_then(|a| a.get(i as usize))
+                        .and_then(Value::as_str)
+                        .map_or(i >= num(cfg, "num_dense_blocks").unwrap_or(1), |t| {
                             t == "sparse"
                         }),
                     "afmoe" => i >= num(cfg, "num_dense_layers").unwrap_or(1),
@@ -2253,6 +2329,16 @@ impl Plan {
                 part: part.to_owned(),
             })
         };
+        if self.arch == "ergo" {
+            match suf {
+                "mlp.gate.linear.weight" => return plain("ffn_gate_inp.weight"),
+                "mlp.experts.up_proj" | "mlp.experts.up_proj.weight" => return fused("experts_up_t"),
+                "mlp.experts.down_proj" | "mlp.experts.down_proj.weight" => return fused("experts_output_t"),
+                "mlp.experts.post_expert_norm.weight" => return plain("ffn_post_exp_norm.weight"),
+                "mlp.shared_experts.norm.weight" => return plain("ffn_shexp_norm.weight"),
+                _ => {}
+            }
+        }
         // Step-3.5 Hub files: stacked experts `moe.{gate,up,down}_proj.weight` ([E, F, H], [E, F, H], [E, H, F]) and `share_expert.*`
         if self.arch == "laguna" {
             match suf {
@@ -2294,6 +2380,8 @@ impl Plan {
             "mlp.shared_experts.down_proj.weight" => plain("ffn_down_shexp.weight"),
             "mlp.gate.e_score_correction_bias"
             | "mlp.gate.expert_bias"
+            | "mlp.router.expert_bias"
+            | "mlp.moe.router.expert_bias"
             | "mlp.expert_bias"
             | "mlp.e_score_correction_bias"
             | "mlp.experts.e_score_correction_bias"
@@ -3061,7 +3149,7 @@ impl Plan {
                 }
             }
             let sandwich = matches!(self.family, Family::Gemma) && self.arch != "gemma" && self.arch != "vaultgemma";
-            let post_norm_family = sandwich || self.family == Family::Olmo2 || self.arch == "afmoe";
+            let post_norm_family = sandwich || self.family == Family::Olmo2 || matches!(self.arch.as_str(), "afmoe" | "ergo");
             if matches!(
                 self.arch.as_str(),
                 "granitehybrid" | "bamba" | "llama4" | "granitemoe" | "falcon-h1" | "jamba"
@@ -3171,13 +3259,18 @@ impl Plan {
                 "self_attn.key_layernorm.weight" | "attention.key_layernorm.weight" => {
                     Some(("attn_k_norm.weight", false))
                 }
-                "post_self_attn_layernorm.weight" => Some(("post_attention_norm.weight", false)),
+                "post_self_attn_layernorm.weight" | "post_attn_norm.weight" => {
+                    Some(("post_attention_norm.weight", true))
+                }
                 "pre_mlp_layernorm.weight" => Some(("ffn_norm.weight", false)),
                 "attention_layernorm.weight" => Some(("attn_norm.weight", true)),
                 "feedforward_layernorm.weight" => Some(("ffn_norm.weight", true)),
                 "post_mlp_layernorm.weight" if self.arch == "afmoe" => {
                     Some(("post_ffw_norm.weight", false))
                 }
+                "post_ffn_norm.weight" => Some(("post_ffw_norm.weight", true)),
+                "attention_residual_gate.weight" => Some(("attn_res_gate.weight", false)),
+                "feedforward_residual_gate.weight" => Some(("ffn_res_gate.weight", false)),
                 "self_attn.attn_sub_norm.weight" => Some(("attn_sub_norm.weight", false)),
                 "mlp.ffn_sub_norm.weight" => Some(("ffn_sub_norm.weight", false)),
                 "self_attn.gate_proj.weight" | "self_attn.g_proj.weight" => Some(("attn_gate.weight", false)),
@@ -3975,5 +4068,150 @@ mod tests {
         });
         let p_v41 = Plan::from_config(&v41).unwrap();
         assert_eq!(p_v41.arch, "deepseek4");
+    }
+
+    #[test]
+    fn kolibri1_and_youtu_llm_plans_and_tensors() {
+        let youtu = json!({
+            "model_type": "youtu_llm",
+            "hidden_size": 32,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 4,
+            "num_hidden_layers": 2,
+            "intermediate_size": 64,
+            "kv_lora_rank": 8,
+            "qk_nope_head_dim": 8,
+            "qk_rope_head_dim": 4,
+            "v_head_dim": 8,
+            "vocab_size": 1000
+        });
+        let p_youtu = Plan::from_config(&youtu).unwrap();
+        assert_eq!(p_youtu.arch, "deepseek2");
+        assert_eq!(
+            p_youtu.map("model.layers.0.self_attn.kv_a_proj_with_mqa.weight").unwrap(),
+            Mapped::Tensor { name: "blk.0.attn_kv_a_mqa.weight".into(), add: 0.0 }
+        );
+
+        let kolibri = json!({
+            "architectures": ["Kolibri1ForCausalLM"],
+            "model_type": "kolibri1",
+            "hidden_size": 64,
+            "num_hidden_layers": 5,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "head_dim": 16,
+            "rms_norm_eps": 1e-6,
+            "vocab_size": 1000,
+            "rope_theta": 10000.0,
+            "num_experts": 8,
+            "num_experts_per_tok": 2,
+            "moe_intermediate_size": 32,
+            "shared_expert_intermediate_size": 32,
+            "norm_topk_prob": false,
+            "sliding_window": 513,
+            "layer_types": ["sliding_attention", "sliding_attention", "sliding_attention", "sliding_attention", "full_attention"],
+            "tie_word_embeddings": false
+        });
+        let p_k = Plan::from_config(&kolibri).unwrap();
+        assert_eq!(p_k.arch, "kolibri1");
+        let meta = |key: &str| p_k.meta.iter().find(|(k, _)| k == key).map(|(_, v)| v);
+        assert!(matches!(meta("kolibri1.attention.sliding_window"), Some(Meta::U32(513))));
+        assert!(matches!(meta("kolibri1.expert_gating_func"), Some(Meta::U32(2))));
+        assert!(matches!(meta("kolibri1.expert_weights_norm"), Some(Meta::Bool(false))));
+        assert!(matches!(
+            meta("kolibri1.rope.layer_flags"),
+            Some(Meta::Bools(flags)) if flags == &[true, true, true, true, false]
+        ));
+        assert_eq!(
+            p_k.map("model.layers.0.post_attn_norm.weight").unwrap(),
+            Mapped::Tensor { name: "blk.0.post_attention_norm.weight".into(), add: 0.0 }
+        );
+        assert_eq!(
+            p_k.map("model.layers.0.post_attention_layernorm.weight").unwrap(),
+            Mapped::Tensor { name: "blk.0.ffn_norm.weight".into(), add: 0.0 }
+        );
+        assert_eq!(
+            p_k.map("model.layers.0.post_ffn_norm.weight").unwrap(),
+            Mapped::Tensor { name: "blk.0.post_ffw_norm.weight".into(), add: 0.0 }
+        );
+        assert_eq!(
+            p_k.map("model.layers.0.mlp.expert_bias").unwrap(),
+            Mapped::Tensor { name: "blk.0.exp_probs_b.bias".into(), add: 0.0 }
+        );
+        assert_eq!(
+            p_k.map("model.layers.0.mlp.shared_experts.up_proj.weight").unwrap(),
+            Mapped::Tensor { name: "blk.0.ffn_up_shexp.weight".into(), add: 0.0 }
+        );
+    }
+
+    #[test]
+    fn ergo_plan_and_tensors() {
+        let ergo = json!({
+            "architectures": ["ErgoForCausalLM"],
+            "model_type": "ergo",
+            "hidden_size": 32,
+            "num_hidden_layers": 4,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "head_dim": 8,
+            "first_dense_intermediate_size": 48,
+            "num_dense_blocks": 1,
+            "moe_intermediate_size": 16,
+            "shared_intermediate_size": 24,
+            "num_experts": 8,
+            "num_experts_per_tok": 2,
+            "moe_routed_scaling_factor": 2.5,
+            "rms_norm_eps": 1e-12,
+            "rope_theta": 1_000_000.0,
+            "sliding_window": 512,
+            "global_attention_every_n_layers": 4,
+            "global_attention_scale": 1.5,
+            "vocab_size": 1000
+        });
+        let p = Plan::from_config(&ergo).unwrap();
+        assert_eq!(p.arch, "ergo");
+        assert!(!p.gated);
+        assert_eq!(p.moe_layers, vec![false, true, true, true]);
+        let meta = |key: &str| p.meta.iter().find(|(k, _)| k == key).map(|(_, v)| v);
+        assert!(matches!(
+            meta("ergo.feed_forward_length"),
+            Some(Meta::U32s(v)) if v == &[48, 16, 16, 16]
+        ));
+        assert!(matches!(
+            meta("ergo.rope.layer_flags"),
+            Some(Meta::Bools(flags)) if flags == &[true, true, true, false]
+        ));
+        assert!(matches!(
+            meta("ergo.attention.sliding_window_pattern"),
+            Some(Meta::Bools(flags)) if flags == &[true, true, true, false]
+        ));
+        assert!(matches!(meta("ergo.attention.global_scale"), Some(Meta::F32(s)) if (*s - 1.5).abs() < 1e-6));
+        assert!(matches!(meta("ergo.expert_gating_func"), Some(Meta::U32(2))));
+        assert!(matches!(meta("ergo.expert_weights_norm"), Some(Meta::Bool(true))));
+        assert!(matches!(meta("ergo.expert_weights_scale"), Some(Meta::F32(s)) if (*s - 2.5).abs() < 1e-6));
+        assert!(matches!(meta("ergo.expert_shared_feed_forward_length"), Some(Meta::U32(24))));
+
+        for (src, dst) in [
+            ("model.layers.0.self_attn.qkv_proj.weight", "blk.0.attn_qkv.weight"),
+            ("model.layers.0.post_attention_layernorm.weight", "blk.0.post_attention_norm.weight"),
+            ("model.layers.0.pre_feedforward_layernorm.weight", "blk.0.ffn_norm.weight"),
+            ("model.layers.0.post_feedforward_layernorm.weight", "blk.0.post_ffw_norm.weight"),
+            ("model.layers.0.attention_residual_gate.weight", "blk.0.attn_res_gate.weight"),
+            ("model.layers.0.feedforward_residual_gate.weight", "blk.0.ffn_res_gate.weight"),
+            ("model.layers.1.mlp.gate.linear.weight", "blk.1.ffn_gate_inp.weight"),
+            ("model.layers.1.mlp.gate.e_score_correction_bias", "blk.1.exp_probs_b.bias"),
+            ("model.layers.1.mlp.experts.post_expert_norm.weight", "blk.1.ffn_post_exp_norm.weight"),
+            ("model.layers.1.mlp.shared_experts.norm.weight", "blk.1.ffn_shexp_norm.weight"),
+        ] {
+            assert_eq!(p.map(src).unwrap(), Mapped::Tensor { name: dst.into(), add: 0.0 }, "{src}");
+        }
+        assert_eq!(
+            p.map("model.layers.1.mlp.experts.up_proj").unwrap(),
+            Mapped::Fused { layer: 1, part: "experts_up_t".into() }
+        );
+        assert_eq!(
+            p.map("model.layers.1.mlp.experts.down_proj").unwrap(),
+            Mapped::Fused { layer: 1, part: "experts_output_t".into() }
+        );
     }
 }

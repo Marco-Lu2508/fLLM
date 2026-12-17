@@ -57,6 +57,8 @@ const SUPPORTED_ARCHITECTURES: &[&str] = &[
     "hy_v3",
     "exaone_moe",
     "afmoe",
+    "kolibri1",
+    "ergo",
     "cwm",
     "nanbeige",
     "hyperclovax",

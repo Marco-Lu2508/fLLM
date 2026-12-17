@@ -410,6 +410,7 @@ fn prompt_token_count(state: &AppState, chat: &Value) -> Result<usize, String> {
 
 pub(in crate::server) async fn messages(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
     let mut chat = match to_chat_body(&body) {
@@ -425,7 +426,7 @@ pub(in crate::server) async fn messages(
     // `message_start` reports the prompt size before any token exists; images cannot be counted by the template
     // renderer, so such prompts report 0 there and the real count arrives with `message_delta`
     let input_tokens = if stream { prompt_token_count(&state, &chat).unwrap_or(0) } else { 0 };
-    let response = chat_completions(State(state), Json(chat)).await;
+    let response = chat_completions(State(state), headers, Json(chat)).await;
     if !response.status().is_success() {
         return convert_error(response).await;
     }

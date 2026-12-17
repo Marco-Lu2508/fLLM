@@ -661,7 +661,7 @@ fn run_with_server(task: &Task) -> Result<String, String> {
         body["model"] = json!(state.model_name);
         body["stream"] = json!(false);
         ctx.handle.block_on(async {
-            let response = chat_completions(State(state.clone()), Json(body)).await;
+            let response = chat_completions(State(state.clone()), axum::http::HeaderMap::new(), Json(body)).await;
             read_json(response).await.map_err(|(_, message)| message)
         })
     };

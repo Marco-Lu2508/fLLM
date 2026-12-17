@@ -234,6 +234,230 @@ impl SequenceSnapshot {
     }
 }
 
+/// Default channel width for StateTier ("Run Exact, Rest Compressed", arXiv:2612.07603v1)
+/// per-channel symmetric INT8 quantization of resting recurrent state snapshots.
+const STATE_TIER_CHANNEL: usize = 128;
+
+/// Whether StateTier resting checkpoint compression is enabled (`FLLM_STATE_TIER=0` disables it).
+pub fn state_tier_enabled() -> bool {
+    !matches!(
+        std::env::var("FLLM_STATE_TIER")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str(),
+        "0" | "off" | "no" | "false"
+    )
+}
+
+fn quantize_f32_per_channel(data: &[f32], channel_width: usize) -> (Vec<i8>, Vec<f32>) {
+    let width = channel_width.max(1);
+    let num_channels = data.len().div_ceil(width);
+    let mut q = Vec::with_capacity(data.len());
+    let mut scales = Vec::with_capacity(num_channels);
+    for chunk in data.chunks(width) {
+        let max_abs = chunk
+            .iter()
+            .copied()
+            .filter(|v| v.is_finite())
+            .map(f32::abs)
+            .fold(0.0f32, f32::max);
+        let scale = if max_abs == 0.0 { 1.0 } else { max_abs / 127.0 };
+        let inv = 1.0 / scale;
+        scales.push(scale);
+        for &v in chunk {
+            let scaled = if v.is_finite() { v * inv } else { 0.0 };
+            q.push(scaled.round().clamp(-127.0, 127.0) as i8);
+        }
+    }
+    (q, scales)
+}
+
+fn dequantize_i8_per_channel(q: &[i8], scales: &[f32], channel_width: usize) -> Vec<f32> {
+    let width = channel_width.max(1);
+    let mut out = Vec::with_capacity(q.len());
+    for (chunk, &scale) in q.chunks(width).zip(scales.iter()) {
+        for &v in chunk {
+            out.push(f32::from(v) * scale);
+        }
+    }
+    out
+}
+
+/// Per-channel INT8 compressed representation of a single recurrent layer's resting snapshot.
+#[derive(Clone, Debug)]
+pub struct CompressedLayerStateSnapshot {
+    pub tokens: usize,
+    pub conv: Vec<f32>,
+    pub rec_q: Vec<i8>,
+    pub rec_scales: Vec<f32>,
+    pub channel_width: usize,
+}
+
+impl CompressedLayerStateSnapshot {
+    fn from_exact(exact: LayerStateSnapshot) -> Self {
+        let rec_q_width = STATE_TIER_CHANNEL;
+        let (rec_q, rec_scales) = quantize_f32_per_channel(&exact.rec, rec_q_width);
+        Self {
+            tokens: exact.tokens,
+            conv: exact.conv,
+            rec_q,
+            rec_scales,
+            channel_width: rec_q_width,
+        }
+    }
+
+    fn to_exact(&self) -> LayerStateSnapshot {
+        LayerStateSnapshot {
+            tokens: self.tokens,
+            conv: self.conv.clone(),
+            rec: dequantize_i8_per_channel(&self.rec_q, &self.rec_scales, self.channel_width),
+        }
+    }
+
+    fn bytes(&self) -> usize {
+        self.conv.len() * 4 + self.rec_q.len() + self.rec_scales.len() * 4
+    }
+}
+
+/// Per-channel INT8 compressed device recurrent state payload stored in host RAM while resting.
+#[derive(Clone, Debug)]
+pub struct CompressedDeviceState {
+    q: Vec<i8>,
+    scales: Vec<f32>,
+    channel_width: usize,
+    lens: Vec<usize>,
+}
+
+impl CompressedDeviceState {
+    fn from_raw(bytes: &[u8], lens: &[usize]) -> Option<Self> {
+        if bytes.len() < 1024 || !bytes.len().is_multiple_of(4) {
+            return None;
+        }
+        let words: Vec<f32> = bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_ne_bytes(*c))
+            .collect();
+        if words.iter().any(|v| !v.is_finite()) {
+            return None;
+        }
+        let (q, scales) = quantize_f32_per_channel(&words, STATE_TIER_CHANNEL);
+        Some(Self {
+            q,
+            scales,
+            channel_width: STATE_TIER_CHANNEL,
+            lens: lens.to_vec(),
+        })
+    }
+
+    fn to_raw(&self) -> (Vec<u8>, Vec<usize>) {
+        let words = dequantize_i8_per_channel(&self.q, &self.scales, self.channel_width);
+        let mut bytes = Vec::with_capacity(words.len() * 4);
+        for w in words {
+            bytes.extend_from_slice(&w.to_ne_bytes());
+        }
+        (bytes, self.lens.clone())
+    }
+
+    fn bytes(&self) -> usize {
+        self.q.len() + self.scales.len() * 4
+    }
+}
+
+/// Compressed payload of a resting `SequenceSnapshot` under StateTier.
+#[derive(Clone, Debug)]
+pub struct CompressedSequenceSnapshot {
+    host: Vec<Option<CompressedLayerStateSnapshot>>,
+    device_compressed: Option<CompressedDeviceState>,
+    device_raw: Option<(Vec<u8>, Vec<usize>)>,
+    pub(super) qwen4: Option<qwen4::Q4Snapshot>,
+    raw_bytes: usize,
+}
+
+/// Resting recurrent checkpoint in host prefix cache: either exact `f32` or StateTier INT8-compressed.
+#[derive(Clone, Debug)]
+pub enum CachedSequenceSnapshot {
+    Exact(SequenceSnapshot),
+    Compressed(CompressedSequenceSnapshot),
+}
+
+impl CachedSequenceSnapshot {
+    /// Converts an exact `SequenceSnapshot` into a resting prefix-cache entry, compressing
+    /// recurrent state matrices to per-channel INT8 + `f32` scales when `compress` is enabled.
+    pub fn compress_resting(snap: SequenceSnapshot, compress: bool) -> Self {
+        if !compress {
+            return Self::Exact(snap);
+        }
+        let raw_bytes = snap.bytes();
+        let has_compressible_host = snap.host.iter().flatten().any(|l| l.rec.len() >= 128);
+        let device_compressed = snap
+            .device
+            .as_ref()
+            .and_then(|(bytes, lens)| CompressedDeviceState::from_raw(bytes, lens));
+        if !has_compressible_host && device_compressed.is_none() {
+            return Self::Exact(snap);
+        }
+        let host = snap
+            .host
+            .into_iter()
+            .map(|opt| opt.map(CompressedLayerStateSnapshot::from_exact))
+            .collect();
+        let device_raw = if device_compressed.is_some() { None } else { snap.device };
+        Self::Compressed(CompressedSequenceSnapshot {
+            host,
+            device_compressed,
+            device_raw,
+            qwen4: snap.qwen4,
+            raw_bytes,
+        })
+    }
+
+    /// Reconstructs the `SequenceSnapshot` for active execution (`f32`).
+    pub fn restore_exact(&self) -> SequenceSnapshot {
+        match self {
+            Self::Exact(s) => s.clone(),
+            Self::Compressed(c) => SequenceSnapshot {
+                host: c
+                    .host
+                    .iter()
+                    .map(|opt| opt.as_ref().map(CompressedLayerStateSnapshot::to_exact))
+                    .collect(),
+                device: c
+                    .device_compressed
+                    .as_ref()
+                    .map(CompressedDeviceState::to_raw)
+                    .or_else(|| c.device_raw.clone()),
+                qwen4: c.qwen4.clone(),
+            },
+        }
+    }
+
+    /// Actual host bytes held by the resting snapshot.
+    pub fn bytes(&self) -> usize {
+        match self {
+            Self::Exact(s) => s.bytes(),
+            Self::Compressed(c) => {
+                let host_bytes: usize = c.host.iter().flatten().map(CompressedLayerStateSnapshot::bytes).sum();
+                let dev_bytes = c
+                    .device_compressed
+                    .as_ref()
+                    .map_or_else(|| c.device_raw.as_ref().map_or(0, |(b, _)| b.len()), CompressedDeviceState::bytes);
+                host_bytes + dev_bytes + c.qwen4.as_ref().map_or(0, qwen4::Q4Snapshot::bytes)
+            }
+        }
+    }
+
+    /// Original uncompressed `f32` byte size of the snapshot.
+    pub fn raw_bytes(&self) -> usize {
+        match self {
+            Self::Exact(s) => s.bytes(),
+            Self::Compressed(c) => c.raw_bytes,
+        }
+    }
+}
+
 impl RustDecoder {
     /// Whether every recurrent layer of this decoder can leave a copy of its state in the middle of a pass
     /// (`want_step_checkpoints`): host DeltaNet layers and device Inkling2 layers can.
@@ -631,5 +855,46 @@ mod tests {
         assert_eq!(snap.tokens(), Some(4));
         assert_eq!(snap.bytes(), 2 * 8 * 4 + 16);
         assert_eq!(SequenceSnapshot::default().tokens(), None);
+    }
+
+    #[test]
+    fn state_tier_compresses_resting_recurrent_state_nearly_4x_with_bounded_error() {
+        let n = 4096usize;
+        let rec: Vec<f32> = (0..n).map(|i| ((i as f32 * 0.037).sin()) * if i < 128 { 10.0 } else { 0.25 }).collect();
+        let conv = vec![1.25f32, -0.75, 0.5];
+        let dev_words: Vec<f32> = (0..512).map(|i| (i as f32 * 0.11).cos() * 2.5).collect();
+        let mut dev_bytes = Vec::with_capacity(dev_words.len() * 4);
+        for w in &dev_words {
+            dev_bytes.extend_from_slice(&w.to_ne_bytes());
+        }
+        let exact = SequenceSnapshot {
+            host: vec![Some(LayerStateSnapshot { tokens: 32, conv: conv.clone(), rec: rec.clone() }), None],
+            device: Some((dev_bytes.clone(), vec![32])),
+            qwen4: None,
+        };
+        let raw_bytes = exact.bytes();
+        let cached = CachedSequenceSnapshot::compress_resting(exact.clone(), true);
+        let comp_bytes = cached.bytes();
+        assert_eq!(cached.raw_bytes(), raw_bytes);
+        // 4096+512 floats * 4 = 18432 + 12 = 18444 -> int8 + scales (~4764 bytes), > 3.7x compression
+        assert!(raw_bytes as f64 / comp_bytes as f64 > 3.7, "raw={raw_bytes} comp={comp_bytes}");
+
+        let restored = cached.restore_exact();
+        assert_eq!(restored.tokens(), Some(32));
+        let rlayer = restored.host[0].as_ref().unwrap();
+        assert_eq!(rlayer.conv, conv);
+        for (ch_idx, (orig_ch, rest_ch)) in rec.chunks(STATE_TIER_CHANNEL).zip(rlayer.rec.chunks(STATE_TIER_CHANNEL)).enumerate() {
+            let max_abs = orig_ch.iter().copied().map(f32::abs).fold(0.0f32, f32::max);
+            let tol = max_abs / 254.0 + 1e-5;
+            for (&o, &r) in orig_ch.iter().zip(rest_ch) {
+                assert!((o - r).abs() <= tol, "ch {ch_idx}: orig={o} rest={r} tol={tol}");
+            }
+        }
+        let (rdev_bytes, rdev_lens) = restored.device.as_ref().unwrap();
+        assert_eq!(rdev_lens, &vec![32]);
+        assert_eq!(rdev_bytes.len(), dev_bytes.len());
+
+        let exact_opt_out = CachedSequenceSnapshot::compress_resting(exact, false);
+        assert_eq!(exact_opt_out.bytes(), raw_bytes);
     }
 }

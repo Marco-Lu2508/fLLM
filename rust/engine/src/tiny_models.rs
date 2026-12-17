@@ -1196,6 +1196,561 @@ mod tests {
     }
 
     #[test]
+    fn ergo_end_to_end_matches_hf_reference() {
+        // Tiny Ergo fixture matching Amazon-FMR/Ergo (`modular_ergo.py`):
+        // layer 0: sliding_attention (SWA=3, RoPE) + 2-matrix ReLU^2 dense MLP (width DENSE_FF=48)
+        // layer 1: full_attention (NoPE, global_attention_scale=1.75) + 2-matrix ReLU^2 MoE (3D transposed experts,
+        //          post_expert_norm, sigmoid router with bias + normalized scaling, shared_experts + shared_experts.norm)
+        // both layers: fused qkv_proj, Q/K RMSNorm, 4 sandwich RMSNorms, attention & feedforward ErgoResidualGate.
+        const H: usize = 32;
+        const HEADS: usize = 4;
+        const KV_HEADS: usize = 2;
+        const HD: usize = 8;
+        const DENSE_FF: usize = 48;
+        const EXP: usize = 4;
+        const TOPK: usize = 2;
+        const MOE_FF: usize = 16;
+        const SH_FF: usize = 24;
+        const SW: usize = 3;
+        const EPS: f32 = 1e-12;
+        const ROPE_THETA: f32 = 1_000_000.0;
+        const GLOBAL_SCALE: f32 = 1.75;
+        const ROUTED_SCALE: f32 = 2.0;
+
+        let dir = scratch("ergo_tiny");
+        let cfg = json!({
+            "architectures": ["ErgoForCausalLM"],
+            "model_type": "ergo",
+            "hidden_size": H,
+            "num_hidden_layers": 2,
+            "num_attention_heads": HEADS,
+            "num_key_value_heads": KV_HEADS,
+            "head_dim": HD,
+            "first_dense_intermediate_size": DENSE_FF,
+            "num_dense_blocks": 1,
+            "moe_intermediate_size": MOE_FF,
+            "shared_intermediate_size": SH_FF,
+            "num_experts": EXP,
+            "num_experts_per_tok": TOPK,
+            "moe_routed_scaling_factor": ROUTED_SCALE,
+            "rms_norm_eps": EPS,
+            "rope_theta": ROPE_THETA,
+            "sliding_window": SW,
+            "global_attention_every_n_layers": 2,
+            "global_attention_scale": GLOBAL_SCALE,
+            "layer_types": ["sliding_attention", "full_attention"],
+            "mlp_layer_types": ["dense", "sparse"],
+            "vocab_size": VOCAB,
+            "tie_word_embeddings": false
+        });
+        write_support_files(&dir, &cfg);
+
+        let mut rng = Rng(0x4572_676f_3230_3236);
+        let mut entries = Vec::new();
+        entries.push(linear(&mut rng, "model.embed_tokens.weight", VOCAB, H, 1.0));
+        let qkv_rows = (HEADS + 2 * KV_HEADS) * HD;
+        for l in 0..2usize {
+            let p = format!("model.layers.{l}");
+            entries.push(norm(&mut rng, &format!("{p}.input_layernorm.weight"), H));
+            entries.push(linear(&mut rng, &format!("{p}.self_attn.qkv_proj.weight"), qkv_rows, H, 1.0));
+            entries.push(linear(&mut rng, &format!("{p}.self_attn.o_proj.weight"), H, HEADS * HD, 0.5));
+            entries.push(norm(&mut rng, &format!("{p}.self_attn.q_norm.weight"), HD));
+            entries.push(norm(&mut rng, &format!("{p}.self_attn.k_norm.weight"), HD));
+            entries.push(norm(&mut rng, &format!("{p}.post_attention_layernorm.weight"), H));
+            entries.push(Entry {
+                name: format!("{p}.attention_residual_gate.weight"),
+                shape: vec![H],
+                values: (0..H).map(|_| 0.4 * rng.unit()).collect(),
+            });
+            entries.push(norm(&mut rng, &format!("{p}.pre_feedforward_layernorm.weight"), H));
+            if l == 0 {
+                entries.push(linear(&mut rng, &format!("{p}.mlp.up_proj.weight"), DENSE_FF, H, 0.5));
+                entries.push(linear(&mut rng, &format!("{p}.mlp.down_proj.weight"), H, DENSE_FF, 0.5));
+            } else {
+                entries.push(linear(&mut rng, &format!("{p}.mlp.gate.linear.weight"), EXP, H, 1.0));
+                entries.push(Entry {
+                    name: format!("{p}.mlp.gate.e_score_correction_bias"),
+                    shape: vec![EXP],
+                    values: (0..EXP).map(|_| 0.25 * rng.unit()).collect(),
+                });
+                // 3D transposed HF parameters: up_proj [E, H, F], down_proj [E, F, H]
+                let up_amp = 0.5 * 3f32.sqrt() / (H as f32).sqrt();
+                entries.push(Entry {
+                    name: format!("{p}.mlp.experts.up_proj"),
+                    shape: vec![EXP, H, MOE_FF],
+                    values: (0..EXP * H * MOE_FF).map(|_| up_amp * rng.unit()).collect(),
+                });
+                let dn_amp = 0.5 * 3f32.sqrt() / (MOE_FF as f32).sqrt();
+                entries.push(Entry {
+                    name: format!("{p}.mlp.experts.down_proj"),
+                    shape: vec![EXP, MOE_FF, H],
+                    values: (0..EXP * MOE_FF * H).map(|_| dn_amp * rng.unit()).collect(),
+                });
+                entries.push(Entry {
+                    name: format!("{p}.mlp.experts.post_expert_norm.weight"),
+                    shape: vec![EXP, H],
+                    values: (0..EXP * H).map(|_| 1.0 + 0.1 * rng.unit()).collect(),
+                });
+                entries.push(linear(&mut rng, &format!("{p}.mlp.shared_experts.up_proj.weight"), SH_FF, H, 0.5));
+                entries.push(linear(&mut rng, &format!("{p}.mlp.shared_experts.down_proj.weight"), H, SH_FF, 0.5));
+                entries.push(norm(&mut rng, &format!("{p}.mlp.shared_experts.norm.weight"), H));
+            }
+            entries.push(norm(&mut rng, &format!("{p}.post_feedforward_layernorm.weight"), H));
+            entries.push(Entry {
+                name: format!("{p}.feedforward_residual_gate.weight"),
+                shape: vec![H],
+                values: (0..H).map(|_| 0.4 * rng.unit()).collect(),
+            });
+        }
+        entries.push(norm(&mut rng, "model.norm.weight", H));
+        entries.push(linear(&mut rng, "lm_head.weight", VOCAB, H, 1.0));
+
+        write_safetensors(&dir.join("model.safetensors"), &entries);
+        let gguf = dir.join("model.gguf");
+        convert_checkpoint(&dir, &gguf, ConvertOptions::default()).unwrap();
+
+        let model = GgufModel::load(gguf.to_str().unwrap(), 64, 1, 2).unwrap();
+        let host = RustDecoder::load(&model, "cpu").unwrap();
+        let run = decode(&host, &model, &PROMPT, 3, None).unwrap();
+        assert!(run.logits.iter().flatten().all(|v| v.is_finite()));
+
+        let again = decode(&host, &model, &PROMPT, 3, None).unwrap();
+        assert_eq!(again.tokens, run.tokens);
+        let mut dev = RustDecoder::load(&model, "cpu").unwrap();
+        let err = dev.init_backend(Arc::new(CpuBackend::new())).unwrap_err();
+        assert!(err.contains("Ergo residual gate"), "unexpected backend error: {err}");
+
+        // Exact independent reference check against modular_ergo.py equations (both prefill step 0 & decode step 1)
+        let get = |name: &str| -> &[f32] {
+            entries.iter().find(|e| e.name == name).unwrap_or_else(|| panic!("missing {name}")).values.as_slice()
+        };
+        let rms = |x: &[f32], w: &[f32]| -> Vec<f32> {
+            let ms = x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32;
+            let inv = 1.0 / (ms + EPS).sqrt();
+            x.iter().zip(w).map(|(v, g)| v * inv * g).collect()
+        };
+        let matvec = |w: &[f32], rows: usize, cols: usize, x: &[f32]| -> Vec<f32> {
+            (0..rows).map(|r| (0..cols).map(|c| w[r * cols + c] * x[c]).sum()).collect()
+        };
+        let relu2 = |v: f32| {
+            let r = v.max(0.0);
+            r * r
+        };
+        let apply_rope = |vec: &mut [f32], pos: usize| {
+            let half = HD / 2;
+            for i in 0..half {
+                let theta = pos as f32 / ROPE_THETA.powf((2 * i) as f32 / HD as f32);
+                let (s, c) = theta.sin_cos();
+                let x0 = vec[i];
+                let x1 = vec[i + half];
+                vec[i] = x0 * c - x1 * s;
+                vec[i + half] = x1 * c + x0 * s;
+            }
+        };
+        let ergo_gate = |branch: &[f32], residual: &[f32], w: &[f32]| -> Vec<f32> {
+            (0..H)
+                .map(|j| {
+                    let bg = 1.0 / (1.0 + (-w[j]).exp());
+                    let sp = if w[j] > 20.0 { w[j] } else { w[j].exp().ln_1p() };
+                    let rg = (1.0 + bg).sqrt() * (-0.5 * sp).exp();
+                    bg * branch[j] + rg * residual[j]
+                })
+                .collect()
+        };
+
+        let mut tokens_all = PROMPT.to_vec();
+        tokens_all.push(run.tokens[0]);
+        let emb = get("model.embed_tokens.weight");
+        let mut h_seq: Vec<Vec<f32>> = tokens_all
+            .iter()
+            .map(|&tok| {
+                let t = tok as usize;
+                emb[t * H..(t + 1) * H].to_vec()
+            })
+            .collect();
+
+        for l in 0..2usize {
+            let p = format!("model.layers.{l}");
+            let is_swa = l == 0;
+            let qkv_w = get(&format!("{p}.self_attn.qkv_proj.weight"));
+            let o_w = get(&format!("{p}.self_attn.o_proj.weight"));
+            let in_norm = get(&format!("{p}.input_layernorm.weight"));
+            let qn = get(&format!("{p}.self_attn.q_norm.weight"));
+            let kn = get(&format!("{p}.self_attn.k_norm.weight"));
+            let post_attn = get(&format!("{p}.post_attention_layernorm.weight"));
+            let attn_gate_w = get(&format!("{p}.attention_residual_gate.weight"));
+            let ffn_in_norm = get(&format!("{p}.pre_feedforward_layernorm.weight"));
+            let post_ffn = get(&format!("{p}.post_feedforward_layernorm.weight"));
+            let ffn_gate_w = get(&format!("{p}.feedforward_residual_gate.weight"));
+
+            let seq_len = h_seq.len();
+            let mut qs = Vec::with_capacity(seq_len);
+            let mut ks = Vec::with_capacity(seq_len);
+            let mut vs = Vec::with_capacity(seq_len);
+            for (pos, h) in h_seq.iter().enumerate() {
+                let xn = rms(h, in_norm);
+                let qkv = matvec(qkv_w, qkv_rows, H, &xn);
+                let q_len = HEADS * HD;
+                let kv_len = KV_HEADS * HD;
+                let mut q = qkv[..q_len].to_vec();
+                let mut k = qkv[q_len..q_len + kv_len].to_vec();
+                let v = qkv[q_len + kv_len..].to_vec();
+                let qk_scale = if is_swa { 1.0 } else { GLOBAL_SCALE.sqrt() };
+                for head in 0..HEADS {
+                    let s = head * HD;
+                    let normed = rms(&q[s..s + HD], qn);
+                    q[s..s + HD].copy_from_slice(&normed);
+                    if is_swa {
+                        apply_rope(&mut q[s..s + HD], pos);
+                    } else {
+                        q[s..s + HD].iter_mut().for_each(|x| *x *= qk_scale);
+                    }
+                }
+                for kv in 0..KV_HEADS {
+                    let s = kv * HD;
+                    let normed = rms(&k[s..s + HD], kn);
+                    k[s..s + HD].copy_from_slice(&normed);
+                    if is_swa {
+                        apply_rope(&mut k[s..s + HD], pos);
+                    } else {
+                        k[s..s + HD].iter_mut().for_each(|x| *x *= qk_scale);
+                    }
+                }
+                qs.push(q);
+                ks.push(k);
+                vs.push(v);
+            }
+
+            let mut next_seq = Vec::with_capacity(seq_len);
+            for pos in 0..seq_len {
+                let start = if is_swa { (pos + 1).saturating_sub(SW) } else { 0 };
+                let mut ctx = vec![0f32; HEADS * HD];
+                let scale = 1.0 / (HD as f32).sqrt();
+                for head in 0..HEADS {
+                    let kv = head / (HEADS / KV_HEADS);
+                    let qh = &qs[pos][head * HD..(head + 1) * HD];
+                    let mut scores = Vec::with_capacity(pos - start + 1);
+                    let mut max_s = f32::NEG_INFINITY;
+                    for k_row in &ks[start..=pos] {
+                        let kh = &k_row[kv * HD..(kv + 1) * HD];
+                        let s = qh.iter().zip(kh).map(|(a, b)| a * b).sum::<f32>() * scale;
+                        max_s = max_s.max(s);
+                        scores.push(s);
+                    }
+                    let exps: Vec<f32> = scores.iter().map(|s| (s - max_s).exp()).collect();
+                    let denom: f32 = exps.iter().sum();
+                    for (idx, w) in exps.iter().enumerate() {
+                        let p2 = start + idx;
+                        let prob = w / denom;
+                        let vh = &vs[p2][kv * HD..(kv + 1) * HD];
+                        for d in 0..HD {
+                            ctx[head * HD + d] += prob * vh[d];
+                        }
+                    }
+                }
+                let o = matvec(o_w, H, HEADS * HD, &ctx);
+                let o_norm = rms(&o, post_attn);
+                let res1 = ergo_gate(&o_norm, &h_seq[pos], attn_gate_w);
+
+                let ffn_in = rms(&res1, ffn_in_norm);
+                let mlp_out = if l == 0 {
+                    let up = matvec(get(&format!("{p}.mlp.up_proj.weight")), DENSE_FF, H, &ffn_in);
+                    let act: Vec<f32> = up.into_iter().map(relu2).collect();
+                    matvec(get(&format!("{p}.mlp.down_proj.weight")), H, DENSE_FF, &act)
+                } else {
+                    let r_logits = matvec(get(&format!("{p}.mlp.gate.linear.weight")), EXP, H, &ffn_in);
+                    let r_bias = get(&format!("{p}.mlp.gate.e_score_correction_bias"));
+                    let mut scored: Vec<(usize, f32, f32)> = (0..EXP)
+                        .map(|e| {
+                            let s = 1.0 / (1.0 + (-r_logits[e]).exp());
+                            (e, s + r_bias[e], s)
+                        })
+                        .collect();
+                    scored.sort_by(|a, b| b.1.total_cmp(&a.1));
+                    let sum: f32 = scored.iter().take(TOPK).map(|x| x.2).sum();
+                    let up3d = get(&format!("{p}.mlp.experts.up_proj"));
+                    let dn3d = get(&format!("{p}.mlp.experts.down_proj"));
+                    let post_exp = get(&format!("{p}.mlp.experts.post_expert_norm.weight"));
+                    let mut moe_out = vec![0f32; H];
+                    for &(e, _, raw_w) in scored.iter().take(TOPK) {
+                        let w = (raw_w / (sum + 1e-20)) * ROUTED_SCALE;
+                        let mut hid = [0f32; MOE_FF];
+                        for f in 0..MOE_FF {
+                            let s: f32 = (0..H).map(|c| ffn_in[c] * up3d[(e * H + c) * MOE_FF + f]).sum();
+                            hid[f] = relu2(s);
+                        }
+                        let mut eo = vec![0f32; H];
+                        for c in 0..H {
+                            eo[c] = (0..MOE_FF).map(|f| hid[f] * dn3d[(e * MOE_FF + f) * H + c]).sum();
+                        }
+                        let eo_norm = rms(&eo, &post_exp[e * H..(e + 1) * H]);
+                        for c in 0..H {
+                            moe_out[c] += w * eo_norm[c];
+                        }
+                    }
+                    let sh_up: Vec<f32> = matvec(get(&format!("{p}.mlp.shared_experts.up_proj.weight")), SH_FF, H, &ffn_in)
+                        .into_iter()
+                        .map(relu2)
+                        .collect();
+                    let sh_dn = matvec(get(&format!("{p}.mlp.shared_experts.down_proj.weight")), H, SH_FF, &sh_up);
+                    let sh_norm = rms(&sh_dn, get(&format!("{p}.mlp.shared_experts.norm.weight")));
+                    for c in 0..H {
+                        moe_out[c] += sh_norm[c];
+                    }
+                    moe_out
+                };
+                let post_f = rms(&mlp_out, post_ffn);
+                let out_h = ergo_gate(&post_f, &res1, ffn_gate_w);
+                next_seq.push(out_h);
+            }
+            h_seq = next_seq;
+        }
+
+        for (step, pos) in [PROMPT.len() - 1, PROMPT.len()].into_iter().enumerate() {
+            let final_h = rms(&h_seq[pos], get("model.norm.weight"));
+            let ref_logits = matvec(get("lm_head.weight"), VOCAB, H, &final_h);
+            let (diff, at) = relative_difference(&run.logits[step], &ref_logits);
+            assert!(
+                diff < 5e-4,
+                "ergo HF reference mismatch at step {step}: rel diff {diff:.3e} at {at} (got {}, want {})",
+                run.logits[step][at],
+                ref_logits[at]
+            );
+        }
+    }
+
+    #[test]
+    fn kolibri1_host_and_cpu_backend_parity() {
+        // Tiny Kolibri-1 fixture matching Aleph-Alpha/Kolibri-1:
+        // layer 0: sliding_attention (SWA=3, RoPE), layer 1: full_attention (NoPE)
+        // 4 norms per block (input_layernorm, post_attn_norm, post_attention_layernorm, post_ffn_norm)
+        // sigmoid MoE with expert_bias and norm_topk_prob=false + ungated shared_experts.
+        const H: usize = 32;
+        const HEADS: usize = 4;
+        const KV_HEADS: usize = 2;
+        const HD: usize = 8;
+        const VOCAB_K: usize = VOCAB;
+        const EXP: usize = 4;
+        const TOPK: usize = 2;
+        const MOE_FF: usize = 16;
+        const SH_FF: usize = 16;
+        const SW: usize = 3;
+        const EPS: f32 = 1e-6;
+        const ROPE_THETA: f32 = 10_000.0;
+
+        let dir = scratch("kolibri1_tiny");
+        let cfg = json!({
+            "architectures": ["Kolibri1ForCausalLM"],
+            "model_type": "kolibri1",
+            "hidden_size": H,
+            "num_hidden_layers": 2,
+            "num_attention_heads": HEADS,
+            "num_key_value_heads": KV_HEADS,
+            "head_dim": HD,
+            "rms_norm_eps": EPS,
+            "vocab_size": VOCAB_K,
+            "rope_theta": ROPE_THETA,
+            "num_experts": EXP,
+            "num_experts_per_tok": TOPK,
+            "moe_intermediate_size": MOE_FF,
+            "shared_expert_intermediate_size": SH_FF,
+            "norm_topk_prob": false,
+            "sliding_window": SW,
+            "layer_types": ["sliding_attention", "full_attention"],
+            "tie_word_embeddings": false
+        });
+        write_support_files(&dir, &cfg);
+
+        let mut rng = Rng(0x4b6f_6c69_6272_6931);
+        let mut entries = Vec::new();
+        entries.push(linear(&mut rng, "model.embed_tokens.weight", VOCAB_K, H, 1.0));
+        for l in 0..2usize {
+            let p = format!("model.layers.{l}");
+            entries.push(norm(&mut rng, &format!("{p}.input_layernorm.weight"), H));
+            entries.push(linear(&mut rng, &format!("{p}.self_attn.q_proj.weight"), HEADS * HD, H, 1.0));
+            entries.push(linear(&mut rng, &format!("{p}.self_attn.k_proj.weight"), KV_HEADS * HD, H, 1.0));
+            entries.push(linear(&mut rng, &format!("{p}.self_attn.v_proj.weight"), KV_HEADS * HD, H, 1.0));
+            entries.push(linear(&mut rng, &format!("{p}.self_attn.o_proj.weight"), H, HEADS * HD, 0.5));
+            entries.push(norm(&mut rng, &format!("{p}.self_attn.q_norm.weight"), HD));
+            entries.push(norm(&mut rng, &format!("{p}.self_attn.k_norm.weight"), HD));
+            entries.push(norm(&mut rng, &format!("{p}.post_attn_norm.weight"), H));
+            entries.push(norm(&mut rng, &format!("{p}.post_attention_layernorm.weight"), H));
+            entries.push(linear(&mut rng, &format!("{p}.mlp.gate.weight"), EXP, H, 1.0));
+            entries.push(Entry {
+                name: format!("{p}.mlp.expert_bias"),
+                shape: vec![EXP],
+                values: (0..EXP).map(|_| 0.25 * rng.unit()).collect(),
+            });
+            for e in 0..EXP {
+                entries.push(linear(&mut rng, &format!("{p}.mlp.experts.{e}.gate_proj.weight"), MOE_FF, H, 0.5));
+                entries.push(linear(&mut rng, &format!("{p}.mlp.experts.{e}.up_proj.weight"), MOE_FF, H, 0.5));
+                entries.push(linear(&mut rng, &format!("{p}.mlp.experts.{e}.down_proj.weight"), H, MOE_FF, 0.5));
+            }
+            entries.push(linear(&mut rng, &format!("{p}.mlp.shared_experts.gate_proj.weight"), SH_FF, H, 0.5));
+            entries.push(linear(&mut rng, &format!("{p}.mlp.shared_experts.up_proj.weight"), SH_FF, H, 0.5));
+            entries.push(linear(&mut rng, &format!("{p}.mlp.shared_experts.down_proj.weight"), H, SH_FF, 0.5));
+            entries.push(norm(&mut rng, &format!("{p}.post_ffn_norm.weight"), H));
+        }
+        entries.push(norm(&mut rng, "model.norm.weight", H));
+        entries.push(linear(&mut rng, "lm_head.weight", VOCAB_K, H, 1.0));
+
+        write_safetensors(&dir.join("model.safetensors"), &entries);
+        let gguf = dir.join("model.gguf");
+        convert_checkpoint(&dir, &gguf, ConvertOptions::default()).unwrap();
+
+        let summary = compare_with_host("kolibri1", &gguf, Arc::new(CpuBackend::new()), tolerance(5e-4), (0, 0)).unwrap();
+        println!("{summary}");
+
+        // Exact independent reference check against kolibri1.py equations
+        let get = |name: &str| -> &[f32] {
+            entries.iter().find(|e| e.name == name).unwrap_or_else(|| panic!("missing {name}")).values.as_slice()
+        };
+        let rms = |x: &[f32], w: &[f32]| -> Vec<f32> {
+            let ms = x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32;
+            let inv = 1.0 / (ms + EPS).sqrt();
+            x.iter().zip(w).map(|(v, g)| v * inv * g).collect()
+        };
+        let matvec = |w: &[f32], rows: usize, cols: usize, x: &[f32]| -> Vec<f32> {
+            (0..rows).map(|r| (0..cols).map(|c| w[r * cols + c] * x[c]).sum()).collect()
+        };
+        let silu = |v: f32| v / (1.0 + (-v).exp());
+        let apply_rope = |vec: &mut [f32], pos: usize| {
+            let half = HD / 2;
+            for i in 0..half {
+                let theta = pos as f32 / ROPE_THETA.powf((2 * i) as f32 / HD as f32);
+                let (s, c) = theta.sin_cos();
+                let x0 = vec[i];
+                let x1 = vec[i + half];
+                vec[i] = x0 * c - x1 * s;
+                vec[i + half] = x1 * c + x0 * s;
+            }
+        };
+
+        let emb = get("model.embed_tokens.weight");
+        let mut h_seq: Vec<Vec<f32>> = PROMPT.iter().map(|&tok| {
+            let t = tok as usize;
+            emb[t * H..(t + 1) * H].to_vec()
+        }).collect();
+
+        for l in 0..2usize {
+            let p = format!("model.layers.{l}");
+            let is_swa = l == 0;
+            let in_norm = get(&format!("{p}.input_layernorm.weight"));
+            let wq = get(&format!("{p}.self_attn.q_proj.weight"));
+            let wk = get(&format!("{p}.self_attn.k_proj.weight"));
+            let wv = get(&format!("{p}.self_attn.v_proj.weight"));
+            let wo = get(&format!("{p}.self_attn.o_proj.weight"));
+            let qn = get(&format!("{p}.self_attn.q_norm.weight"));
+            let kn = get(&format!("{p}.self_attn.k_norm.weight"));
+            let post_attn = get(&format!("{p}.post_attn_norm.weight"));
+            let ffn_norm = get(&format!("{p}.post_attention_layernorm.weight"));
+            let post_ffn = get(&format!("{p}.post_ffn_norm.weight"));
+
+            let seq_len = h_seq.len();
+            let mut ks = Vec::with_capacity(seq_len);
+            let mut vs = Vec::with_capacity(seq_len);
+            let mut qs = Vec::with_capacity(seq_len);
+            for (pos, h) in h_seq.iter().enumerate() {
+                let xn = rms(h, in_norm);
+                let mut q = matvec(wq, HEADS * HD, H, &xn);
+                let mut k = matvec(wk, KV_HEADS * HD, H, &xn);
+                let v = matvec(wv, KV_HEADS * HD, H, &xn);
+                for head in 0..HEADS {
+                    let s = head * HD;
+                    let normed = rms(&q[s..s + HD], qn);
+                    q[s..s + HD].copy_from_slice(&normed);
+                    if is_swa {
+                        apply_rope(&mut q[s..s + HD], pos);
+                    }
+                }
+                for kv in 0..KV_HEADS {
+                    let s = kv * HD;
+                    let normed = rms(&k[s..s + HD], kn);
+                    k[s..s + HD].copy_from_slice(&normed);
+                    if is_swa {
+                        apply_rope(&mut k[s..s + HD], pos);
+                    }
+                }
+                qs.push(q);
+                ks.push(k);
+                vs.push(v);
+            }
+
+            let mut next_seq = Vec::with_capacity(seq_len);
+            for pos in 0..seq_len {
+                let start = if is_swa { (pos + 1).saturating_sub(SW) } else { 0 };
+                let mut ctx = vec![0f32; HEADS * HD];
+                let scale = 1.0 / (HD as f32).sqrt();
+                for head in 0..HEADS {
+                    let kv = head / (HEADS / KV_HEADS);
+                    let qh = &qs[pos][head * HD..(head + 1) * HD];
+                    let mut scores = Vec::with_capacity(pos - start + 1);
+                    let mut max_s = f32::NEG_INFINITY;
+                    for k_row in &ks[start..=pos] {
+                        let kh = &k_row[kv * HD..(kv + 1) * HD];
+                        let s = qh.iter().zip(kh).map(|(a, b)| a * b).sum::<f32>() * scale;
+                        max_s = max_s.max(s);
+                        scores.push(s);
+                    }
+                    let exps: Vec<f32> = scores.iter().map(|s| (s - max_s).exp()).collect();
+                    let denom: f32 = exps.iter().sum();
+                    for (idx, w) in exps.iter().enumerate() {
+                        let p2 = start + idx;
+                        let prob = w / denom;
+                        let vh = &vs[p2][kv * HD..(kv + 1) * HD];
+                        for d in 0..HD {
+                            ctx[head * HD + d] += prob * vh[d];
+                        }
+                    }
+                }
+                let o = matvec(wo, H, HEADS * HD, &ctx);
+                let o_normed = rms(&o, post_attn);
+                let residual1: Vec<f32> = h_seq[pos].iter().zip(&o_normed).map(|(a, b)| a + b).collect();
+
+                let ffn_in = rms(&residual1, ffn_norm);
+                let router_logits = matvec(get(&format!("{p}.mlp.gate.weight")), EXP, H, &ffn_in);
+                let router_bias = get(&format!("{p}.mlp.expert_bias"));
+                let mut scores: Vec<(usize, f32, f32)> = (0..EXP)
+                    .map(|e| {
+                        let raw = 1.0 / (1.0 + (-router_logits[e]).exp());
+                        (e, raw + router_bias[e], raw)
+                    })
+                    .collect();
+                scores.sort_by(|a, b| b.1.total_cmp(&a.1));
+                let mut moe_out = vec![0f32; H];
+                for &(e, _, weight) in scores.iter().take(TOPK) {
+                    let eg = matvec(get(&format!("{p}.mlp.experts.{e}.gate_proj.weight")), MOE_FF, H, &ffn_in);
+                    let eu = matvec(get(&format!("{p}.mlp.experts.{e}.up_proj.weight")), MOE_FF, H, &ffn_in);
+                    let hid: Vec<f32> = eg.iter().zip(&eu).map(|(g, u)| silu(*g) * u).collect();
+                    let ed = matvec(get(&format!("{p}.mlp.experts.{e}.down_proj.weight")), H, MOE_FF, &hid);
+                    for d in 0..H {
+                        moe_out[d] += weight * ed[d];
+                    }
+                }
+                let sg = matvec(get(&format!("{p}.mlp.shared_experts.gate_proj.weight")), SH_FF, H, &ffn_in);
+                let su = matvec(get(&format!("{p}.mlp.shared_experts.up_proj.weight")), SH_FF, H, &ffn_in);
+                let sh_hid: Vec<f32> = sg.iter().zip(&su).map(|(g, u)| silu(*g) * u).collect();
+                let sd = matvec(get(&format!("{p}.mlp.shared_experts.down_proj.weight")), H, SH_FF, &sh_hid);
+                for d in 0..H {
+                    moe_out[d] += sd[d];
+                }
+                let ffn_post = rms(&moe_out, post_ffn);
+                let out_h: Vec<f32> = residual1.iter().zip(&ffn_post).map(|(a, b)| a + b).collect();
+                next_seq.push(out_h);
+            }
+            h_seq = next_seq;
+        }
+        let final_h = rms(h_seq.last().unwrap(), get("model.norm.weight"));
+        let ref_logits = matvec(get("lm_head.weight"), VOCAB_K, H, &final_h);
+
+        let model = GgufModel::load(gguf.to_str().unwrap(), 64, 1, 2).unwrap();
+        let host = RustDecoder::load(&model, "cpu").unwrap();
+        let got_logits = &decode(&host, &model, &PROMPT, 1, None).unwrap().logits[0];
+        let (diff, at) = relative_difference(got_logits, &ref_logits);
+        assert!(diff < 5e-4, "kolibri1 HF reference mismatch: rel diff {diff:.3e} at {at} (got {}, want {})", got_logits[at], ref_logits[at]);
+    }
+
+    #[test]
     fn nanbeige_looped_host_and_cpu_backend_parity() {
         let build_nanbeige = |label: &str, num_loops: usize, skip_loop_final_norm: bool| -> (PathBuf, PathBuf) {
             let dir = scratch(label);

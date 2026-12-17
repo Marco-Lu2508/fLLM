@@ -636,7 +636,7 @@ fn pre_patterns(pre_type: &str) -> Option<&'static [&'static str]> {
         "deepseek-llm" => Some(&DEEPSEEK_LLM),
         "deepseek-coder" => Some(&DEEPSEEK_CODER),
         "spark2_5" => Some(&SPARK2_5),
-        "youtu" => Some(&YOUTU),
+        "youtu" | "youtu_llm" => Some(&YOUTU),
         "falcon" => Some(&FALCON),
         "mpt" | "gpt-2" | "phi-2" | "jina-es" | "jina-de" | "gigachat" | "jina-v2-es" | "jina-v2-de" | "a.x-4.0" | "mellum" | "modern-bert" | "jina-v1-en" | "jina-v2-code" | "roberta-bpe" | "olmo" | "jais" | "exaone4" | "trillion" | "granite-docling" => Some(&GPT2),
         "starcoder" | "refact" | "command-r" | "smollm" | "codeshell" | "exaone" | "minerva-7b" | "mellum2" => Some(&STARCODER),

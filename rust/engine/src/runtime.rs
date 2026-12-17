@@ -117,7 +117,7 @@ pub struct InferenceRuntime {
     /// The disk tier for cached prefix blocks (off unless `FLLM_KV_DISK_DIR` is set).
     kv_tier: std::sync::Arc<crate::mem::kv_tier::KvTier>,
     /// Copies of the recurrent state at block boundaries of prompts read before (`mem::state_cache`); empty for a model without such layers.
-    state_ckpts: crate::mem::state_cache::StateCheckpoints<crate::rust_decoder::SequenceSnapshot>,
+    state_ckpts: crate::mem::state_cache::StateCheckpoints<crate::rust_decoder::CachedSequenceSnapshot>,
     /// Blocks the disk tier gave back to a waiting request after the prefix cache had dropped them (`reload_for_waiting`).
     kv_reloaded: u64,
     /// Writes for the disk tier, off the step path: file I/O must never delay a token.
@@ -997,7 +997,8 @@ impl InferenceRuntime {
             let bytes = self.kv_export_block(shared as usize)?;
             self.kv_import_block(own as usize, &bytes)?;
             self.scheduler.free_block(shared);
-            let (snapshot, _tokens) = self.state_ckpts.take_copy(hash).ok_or("a state checkpoint went missing")?;
+            let (cached, _tokens) = self.state_ckpts.take_copy(hash).ok_or("a state checkpoint went missing")?;
+            let snapshot = cached.restore_exact();
             Self::decoder(&self.decoder)?.restore_state(own, &snapshot)?;
             if let Some(seq) = self.scheduler.sequences.get_mut(&sid) {
                 seq.state_restore = None;
@@ -1007,11 +1008,13 @@ impl InferenceRuntime {
     }
     /// A prompt chunk ended on the block boundary that was worth keeping: copy the recurrent state of that sequence out.
     fn take_state_checkpoints(&mut self) -> Result<(), String> {
+        let compress = crate::rust_decoder::state_tier_enabled();
         for (sid, hash, tokens) in self.scheduler.take_ckpt_wanted() {
             let Some(first) = self.scheduler.sequences.get(&sid).and_then(|seq| seq.blocks.first().copied()) else { continue };
             let Some(snapshot) = Self::decoder(&self.decoder)?.snapshot_state(first as i64)? else { continue };
-            let bytes = snapshot.bytes();
-            for gone in self.state_ckpts.insert(hash, tokens, bytes, snapshot) {
+            let cached = crate::rust_decoder::CachedSequenceSnapshot::compress_resting(snapshot, compress);
+            let bytes = cached.bytes();
+            for gone in self.state_ckpts.insert(hash, tokens, bytes, cached) {
                 self.scheduler.forget_checkpoint(gone);
             }
             self.scheduler.note_checkpoint(hash, tokens);
@@ -1191,10 +1194,16 @@ impl InferenceRuntime {
     pub fn prefix_cache_report(&self) -> serde_json::Value {
         let hits = self.scheduler.prefix_cache_hits;
         // a model with recurrent layers: how many prompt starts came from a state checkpoint and what the checkpoints weigh
+        let raw_bytes: usize = self.state_ckpts.values().map(crate::rust_decoder::CachedSequenceSnapshot::raw_bytes).sum();
+        let bytes = self.state_ckpts.bytes();
+        let ratio = if bytes > 0 { raw_bytes as f64 / bytes as f64 } else { 1.0 };
         let states = serde_json::json!({
             "enabled": self.scheduler.cfg.state_checkpoints,
+            "compressed_tier": crate::rust_decoder::state_tier_enabled(),
             "entries": self.state_ckpts.len(),
-            "bytes": self.state_ckpts.bytes(),
+            "bytes": bytes,
+            "raw_bytes": raw_bytes,
+            "compression_ratio": ratio,
             "budget_bytes": self.state_ckpts.budget(),
             "hits": self.scheduler.state_cache_hits,
             "tokens_skipped": self.scheduler.state_cache_tokens,

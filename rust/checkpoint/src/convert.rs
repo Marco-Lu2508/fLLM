@@ -298,7 +298,15 @@ pub fn prepare_checkpoint(
     let heads = num(&cfg, "num_attention_heads", None)?;
     let layers = num(&cfg, "num_hidden_layers", Some(plan.layers))?;
     let inter = num(&cfg, "intermediate_size", None)
-        .or_else(|_| num(&cfg, "ffn_hidden_size", None))?;
+        .or_else(|_| num(&cfg, "ffn_hidden_size", None))
+        .or_else(|_| num(&cfg, "first_dense_intermediate_size", None))
+        .or_else(|e| {
+            if plan.moe {
+                num(&cfg, "moe_intermediate_size", None)
+            } else {
+                Err(e)
+            }
+        })?;
     let inter = if arch == "llama4" {
         num(&cfg, "intermediate_size_mlp", Some(inter))?
     } else if arch == "qwen" {
@@ -431,6 +439,9 @@ pub fn prepare_checkpoint(
             return Ok(None);
         }
         if matches!(arch, "laguna" | "mimo_v2") && name.contains(".attn_") {
+            return Ok(None);
+        }
+        if arch == "ergo" && name.contains(".ffn_") {
             return Ok(None);
         }
         if matches!(arch, "gemma4" | "gemma3n") && (name.contains(".attn_") || name.contains(".ffn_") || !matches!(name, "token_embd.weight" | "output_norm.weight" | "output.weight")) {
@@ -1348,16 +1359,20 @@ pub fn prepare_checkpoint(
             required.push("attn_q.weight");
         } else if arch == "k2_horizon" && moe_here && plan.meta.iter().any(|(k, _)| k.ends_with(".attention.value_expert_count")) {
             required.extend(["attn_q.weight", "attn_k.weight", "attn_v_exps.weight", "attn_v_gate.weight"]);
+        } else if arch == "ergo" {
+            required.push("attn_qkv.weight");
         } else {
             required.extend(["attn_q.weight", "attn_k.weight", "attn_v.weight"]);
         }
         if moe_here {
             required.extend([
                 "ffn_gate_inp.weight",
-                "ffn_gate_exps.weight",
                 "ffn_up_exps.weight",
                 "ffn_down_exps.weight",
             ]);
+            if plan.gated {
+                required.push("ffn_gate_exps.weight");
+            }
         } else {
             if plan.gated {
                 required.push("ffn_gate.weight");
@@ -1411,9 +1426,22 @@ pub fn prepare_checkpoint(
                 | "hy_v3"
                 | "exaone_moe"
                 | "afmoe"
+                | "kolibri1"
+                | "ergo"
                 | "persimmon"
         ) {
             required.extend(["attn_q_norm.weight", "attn_k_norm.weight"]);
+        }
+        if arch == "kolibri1" {
+            required.extend(["post_attention_norm.weight", "post_ffw_norm.weight"]);
+        }
+        if arch == "ergo" {
+            required.extend([
+                "post_attention_norm.weight",
+                "post_ffw_norm.weight",
+                "attn_res_gate.weight",
+                "ffn_res_gate.weight",
+            ]);
         }
         for n in required {
             let key = format!("blk.{i}.{n}");

@@ -2607,3 +2607,150 @@ async fn a_prompt_can_be_pinned_over_http_and_the_pin_is_reported() {
     assert_eq!(h.post("/admin/prefix-cache/pin", json!({"tokens": []})).await.status, StatusCode::BAD_REQUEST);
     assert_eq!(h.post("/admin/prefix-cache/pin", json!({"tokens": [4000000]})).await.status, StatusCode::BAD_REQUEST);
 }
+
+#[tokio::test]
+async fn x_vllm_priority_header_overrides_and_validates() {
+    let h = shared();
+    let ok_chat = h
+        .post_with(
+            "/v1/chat/completions",
+            json!({"messages": [{"role": "user", "content": "hello"}], "max_tokens": 2, "priority": 5}),
+            &[("X-Vllm-Priority", "-10")],
+        )
+        .await;
+    assert_eq!(ok_chat.status, StatusCode::OK, "{}", ok_chat.text());
+
+    let ok_comp = h
+        .post_with(
+            "/v1/completions",
+            json!({"prompt": "abc", "max_tokens": 2}),
+            &[("x-vllm-priority", "42")],
+        )
+        .await;
+    assert_eq!(ok_comp.status, StatusCode::OK, "{}", ok_comp.text());
+
+    let ok_resp = h
+        .post_with(
+            "/v1/responses",
+            json!({"input": "hello", "max_output_tokens": 2}),
+            &[("X-Vllm-Priority", "-5")],
+        )
+        .await;
+    assert_eq!(ok_resp.status, StatusCode::OK, "{}", ok_resp.text());
+
+    let ok_anth = h
+        .post_with(
+            "/v1/messages",
+            json!({"messages": [{"role": "user", "content": "hello"}], "max_tokens": 2}),
+            &[("X-Vllm-Priority", "0")],
+        )
+        .await;
+    assert_eq!(ok_anth.status, StatusCode::OK, "{}", ok_anth.text());
+
+    let bad_parse = h
+        .post_with(
+            "/v1/completions",
+            json!({"prompt": "abc", "max_tokens": 2}),
+            &[("X-Vllm-Priority", "high")],
+        )
+        .await;
+    assert_eq!(bad_parse.status, StatusCode::BAD_REQUEST);
+
+    let bad_range = h
+        .post_with(
+            "/v1/completions",
+            json!({"prompt": "abc", "max_tokens": 2}),
+            &[("X-Vllm-Priority", "9999999999999")],
+        )
+        .await;
+    assert_eq!(bad_range.status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn truncate_prompt_tokens_works_on_completions_and_chat() {
+    let h = shared();
+    let long_ids: Vec<i64> = (1..=24).map(|i| (i % 20) + 1).collect();
+    let left = h
+        .post(
+            "/v1/completions",
+            json!({"prompt": long_ids.clone(), "max_tokens": 2, "temperature": 0, "truncate_prompt_tokens": 6, "echo": true}),
+        )
+        .await;
+    assert_eq!(left.status, StatusCode::OK, "{}", left.text());
+    assert_eq!(left.json()["usage"]["prompt_tokens"], 6);
+
+    let right = h
+        .post(
+            "/v1/completions",
+            json!({"prompt": long_ids.clone(), "max_tokens": 2, "temperature": 0, "truncate_prompt_tokens": 5, "truncation_side": "right"}),
+        )
+        .await;
+    assert_eq!(right.status, StatusCode::OK, "{}", right.text());
+    assert_eq!(right.json()["usage"]["prompt_tokens"], 5);
+
+    let chat = h
+        .post(
+            "/v1/chat/completions",
+            json!({
+                "messages": [{"role": "user", "content": "one two three four five six seven eight nine ten"}],
+                "max_tokens": 2,
+                "temperature": 0,
+                "truncate_prompt_tokens": 4
+            }),
+        )
+        .await;
+    assert_eq!(chat.status, StatusCode::OK, "{}", chat.text());
+    assert_eq!(chat.json()["usage"]["prompt_tokens"], 4);
+
+    let auto_cap = h
+        .post(
+            "/v1/completions",
+            json!({"prompt": long_ids, "max_tokens": 2, "temperature": 0, "truncate_prompt_tokens": -1}),
+        )
+        .await;
+    assert_eq!(auto_cap.status, StatusCode::OK, "{}", auto_cap.text());
+
+    assert_eq!(
+        h.post("/v1/completions", json!({"prompt": "abc", "truncate_prompt_tokens": 0})).await.status,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        h.post("/v1/completions", json!({"prompt": "abc", "truncate_prompt_tokens": 2, "truncation_side": "middle"})).await.status,
+        StatusCode::BAD_REQUEST
+    );
+}
+
+#[tokio::test]
+async fn stream_options_continuous_usage_stats_emits_usage_per_chunk() {
+    let h = shared();
+    let reply = h
+        .post(
+            "/v1/chat/completions",
+            json!({
+                "messages": [{"role": "user", "content": "hello"}],
+                "max_tokens": 4,
+                "temperature": 0,
+                "ignore_eos": true,
+                "stream": true,
+                "stream_options": {"include_usage": true, "continuous_usage_stats": true}
+            }),
+        )
+        .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+    let chunks = reply.chunks();
+    assert!(chunks.len() >= 3, "expected multiple SSE chunks, got {}", chunks.len());
+    let delta_usages: Vec<u64> = chunks
+        .iter()
+        .filter(|c| !c["choices"].as_array().unwrap().is_empty())
+        .map(|c| c["usage"]["completion_tokens"].as_u64().expect("usage on every chunk"))
+        .collect();
+    assert!(!delta_usages.is_empty());
+    for pair in delta_usages.windows(2) {
+        assert!(pair[0] <= pair[1], "usage must be non-decreasing: {delta_usages:?}");
+    }
+    assert_eq!(delta_usages.last().copied(), Some(4));
+    let final_chunk = chunks.last().unwrap();
+    assert!(final_chunk["choices"].as_array().unwrap().is_empty());
+    assert_eq!(final_chunk["usage"]["completion_tokens"], 4);
+}
+

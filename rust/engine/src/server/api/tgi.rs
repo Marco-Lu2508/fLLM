@@ -191,7 +191,7 @@ async fn run(state: Arc<AppState>, body: &Value, stream: bool) -> Response {
         Err(message) => return error(StatusCode::BAD_REQUEST, &message),
     };
     let chat = to_completion_body(prompt.clone(), &params, body, stream);
-    let response = completions(State(state), Json(chat)).await;
+    let response = completions(State(state), HeaderMap::new(), Json(chat)).await;
     if !response.status().is_success() {
         return convert_error(response).await;
     }

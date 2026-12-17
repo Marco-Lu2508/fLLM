@@ -336,6 +336,8 @@ impl Ink2Model {
                     latent_norm: None,
                     experts,
                     shared: None,
+                    post_expert_norm: None,
+                    shared_norm: None,
                 },
             });
         }

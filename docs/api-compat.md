@@ -205,7 +205,8 @@ so its size can be N+1. Text offsets count Unicode characters, including shared
 offsets for multiple byte tokens making up one character.
 
 `stream_options.include_usage: true` emits a separate final SSE chunk with empty
-`choices`, then `[DONE]`. Otherwise no streaming usage chunk is emitted. JSON
+`choices`, then `[DONE]`; `stream_options.continuous_usage_stats: true` also
+includes running `usage` on every SSE delta chunk. Otherwise no streaming usage chunk is emitted. JSON
 usage includes `prompt_tokens_details.cached_tokens` and
 `completion_tokens_details.reasoning_tokens`. Cached tokens count only reused
 prompt KV blocks, excluding recomputation following preemption. Reasoning tokens

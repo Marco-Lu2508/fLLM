@@ -33,7 +33,7 @@ mod minimax3;
 mod qwen4;
 mod state_api;
 mod zamba;
-pub use state_api::{LayerStateSnapshot, RecurrentState, SequenceSnapshot, VerifySnapshot};
+pub use state_api::{CachedSequenceSnapshot, LayerStateSnapshot, RecurrentState, SequenceSnapshot, VerifySnapshot, state_tier_enabled};
 
 /// Learned scale (and, for LayerNorm, shift) of one normalisation.
 struct Norm {
@@ -125,6 +125,10 @@ struct Moe {
     /// Hash routing (DeepSeek-V4's first layers): the experts of token id `t` are `table[t * used .. (t + 1) * used]`; the router scores only
     /// weight them.
     tid2eid: Option<Vec<u32>>,
+    /// Per-expert RMS norm applied to each selected routed expert output (`[experts * hidden]`, Ergo).
+    post_expert_norm: Option<Vec<f32>>,
+    /// RMS norm applied to the shared expert output before adding (`[hidden]`, Ergo).
+    shared_norm: Option<Vec<f32>>,
 }
 
 /// Recurrent state of one Gated DeltaNet layer of one sequence.
@@ -479,6 +483,20 @@ fn zaya_residual(x: &mut [f32], branch: &[f32], p: &[Vec<f32>; 4]) {
     }
 }
 
+/// Ergo residual gate: `branch_gate = sigmoid(w)`, `residual_gate = sqrt(1 + branch_gate) * exp(-0.5 * softplus(w))`.
+fn ergo_residual_add(x: &mut [f32], branch: &[f32], weight: &[f32]) {
+    let width = weight.len();
+    for (row, b) in x.chunks_exact_mut(width).zip(branch.chunks_exact(width)) {
+        for c in 0..width {
+            let w = weight[c];
+            let branch_gate = 1.0 / (1.0 + (-w).exp());
+            let softplus_w = if w > 20.0 { w } else { w.exp().ln_1p() };
+            let residual_gate = (1.0 + branch_gate).sqrt() * (-0.5 * softplus_w).exp();
+            row[c] = branch_gate * b[c] + residual_gate * row[c];
+        }
+    }
+}
+
 /// Doge: dynamic-mask attention (`a`, `dt`: `kv_heads x kv_heads * value_dim`), the two residual-stream vectors, and the product-key experts of the
 /// cross-domain mixture (`router`: `2 * keys x hidden`, `down` / `up`: `experts x hidden`; empty without a mixture).
 struct DogeLayer {
@@ -730,6 +748,9 @@ struct Layer {
     ffn_norm: Option<Norm>,
     post_attn_norm: Option<Norm>,
     post_ffn_norm: Option<Norm>,
+    /// Learned per-channel residual gate weights after post-attention / post-FFN norms (Ergo).
+    attn_res_gate: Option<Vec<f32>>,
+    ffn_res_gate: Option<Vec<f32>>,
     q_norm: Option<Vec<f32>>,
     k_norm: Option<Vec<f32>>,
     /// LayerNorm biases of the per-head query / key norms (Persimmon).
@@ -2741,6 +2762,16 @@ impl RustDecoder {
                         Some(n) if has_tensor(mapping, &format!("{p}.ffn_latent_norm.weight")) => Some(vector(mapping, &format!("{p}.ffn_latent_norm.weight"), n)?),
                         _ => None,
                     },
+                    post_expert_norm: if has_tensor(mapping, &format!("{p}.ffn_post_exp_norm.weight")) {
+                        Some(vector(mapping, &format!("{p}.ffn_post_exp_norm.weight"), moe.experts * hidden)?)
+                    } else {
+                        None
+                    },
+                    shared_norm: if has_tensor(mapping, &format!("{p}.ffn_shexp_norm.weight")) {
+                        Some(vector(mapping, &format!("{p}.ffn_shexp_norm.weight"), hidden)?)
+                    } else {
+                        None
+                    },
                 }))
             } else if has_tensor(mapping, &format!("{p}.ffn_gate.weight")) {
                 Ffn::Gated {
@@ -2971,6 +3002,16 @@ impl RustDecoder {
             let mut ffn_norm = load_norm(mapping, &format!("{p}.ffn_norm"), hidden)?;
             let mut post_attn_norm = load_norm(mapping, &format!("{p}.post_attention_norm"), hidden)?;
             let post_ffn_norm = load_norm(mapping, &format!("{p}.post_ffw_norm"), hidden)?;
+            let attn_res_gate = if has_tensor(mapping, &format!("{p}.attn_res_gate.weight")) {
+                Some(vector(mapping, &format!("{p}.attn_res_gate.weight"), hidden)?)
+            } else {
+                None
+            };
+            let ffn_res_gate = if has_tensor(mapping, &format!("{p}.ffn_res_gate.weight")) {
+                Some(vector(mapping, &format!("{p}.ffn_res_gate.weight"), hidden)?)
+            } else {
+                None
+            };
             if ffn_norm.is_none() && post_ffn_norm.is_none() && post_attn_norm.is_some() {
                 ffn_norm = post_attn_norm.take();
             }
@@ -3020,6 +3061,8 @@ impl RustDecoder {
                     latent: None,
                     latent_norm: None,
                     tid2eid: None,
+                    post_expert_norm: None,
+                    shared_norm: None,
                 }))
             } else {
                 None
@@ -3082,6 +3125,8 @@ impl RustDecoder {
                 ffn_norm,
                 post_attn_norm,
                 post_ffn_norm,
+                attn_res_gate,
+                ffn_res_gate,
                 q_norm: qk("attn_q_norm", q_width)?,
                 k_norm: qk("attn_k_norm", k_width)?,
                 q_norm_bias: qk_bias("attn_q_norm", q_width)?,
@@ -3870,6 +3915,9 @@ impl RustDecoder {
         if layer.zamba.is_some() && !zamba_ok {
             return Some("a shared transformer block in front of the Mamba-2 mixer");
         }
+        if layer.attn_res_gate.is_some() || layer.ffn_res_gate.is_some() {
+            return Some("Ergo residual gate (branch/residual weighting runs on the host)");
+        }
         match &layer.attn {
             Attn::Std { .. } if layer.diff.is_some() && !self.diff_device => Some("differential attention (no device kernel for this backend, or FLLM_DIFF_HOST=1)"),
             Attn::Std { .. } if layer.moa.as_ref().is_some_and(|m| !self.moa_device || !Self::moa_experts_ok(m, self.cfg.hidden)) => {
@@ -3955,6 +4003,9 @@ impl RustDecoder {
     /// Why the feed-forward of `layer` has to use the host reference code although the mixer runs on the device.
     fn ffn_host_reason(&self, layer_idx: usize, layer: &Layer, arch_ok: bool, clamp_ok: bool) -> Option<&'static str> {
         let cfg = &self.cfg;
+        if layer.ffn_res_gate.is_some() {
+            return Some("Ergo feed-forward residual gate");
+        }
         if layer.ffn_bias.is_some() && !(self.moa_device && self.cfg.moe.is_some()) {
             return Some("a bias behind the sum of the experts");
         }
@@ -3973,7 +4024,9 @@ impl RustDecoder {
                 Some("all-to-all expert dispatch of a tensor-parallel group")
             }
             Ffn::Moe(moe) => {
-                if (moe.latent.is_some() || cfg.moe.as_ref().is_some_and(|m| m.latent.is_some())) && !self.latent_device {
+                if moe.post_expert_norm.is_some() || moe.shared_norm.is_some() {
+                    Some("per-expert or shared-expert output RMS norm (Ergo)")
+                } else if (moe.latent.is_some() || cfg.moe.as_ref().is_some_and(|m| m.latent.is_some())) && !self.latent_device {
                     Some("latent-space expert projections")
                 } else {
                     None
@@ -6580,7 +6633,7 @@ impl RustDecoder {
                     value_dim: dv,
                     stride,
                     block_size: self.block_size,
-                    scale: cfg.attention_scale.unwrap_or(1.0 / (dk as f32).sqrt()),
+                    scale: cfg.layer_attention_scale(i).unwrap_or(1.0 / (dk as f32).sqrt()),
                     softcap: cfg.attention_softcap,
                     window: layer.window,
                     chunk: layer.chunk,
@@ -7608,7 +7661,7 @@ impl RustDecoder {
         let cfg = &self.cfg;
         let (dk, dv, heads, kv_heads) = (cfg.layer_head_dim(layer), cfg.layer_value_dim(layer), cfg.layer_heads(layer), cfg.layer_kv_heads(layer));
         let group = heads / kv_heads;
-        let scale = cfg.attention_scale.unwrap_or(1.0 / (dk as f32).sqrt());
+        let scale = cfg.layer_attention_scale(layer).unwrap_or(1.0 / (dk as f32).sqrt());
         let (fmt_k, fmt_v) = self.kv_formats();
         let (key_region, value_region) = (self.key_region(layer), self.value_region(layer));
         let window = self.layers[layer].window;
@@ -9749,6 +9802,8 @@ impl RustDecoder {
                 // zero experts (LongCat-Flash) fold into the combination's shared slot: a router with both, or with scaled inputs, keeps the other paths
                 && (cfg.zero_experts == 0 || (moe.shared.is_none() && !cfg.input_scaled && cfg.experts > cfg.zero_experts))
                 && moe.tid2eid.is_none()
+                && moe.post_expert_norm.is_none()
+                && moe.shared_norm.is_none()
                 && matches!(cfg.gating, Gating::Softmax | Gating::Sigmoid)
                 && cfg.weight_norm_p.is_none()
                 && (1..=32).contains(&cfg.used)
@@ -10690,6 +10745,7 @@ impl RustDecoder {
         let mut out = vec![0.0f32; tokens * width];
         let fused = tokens == 1
             && moe.latent.is_none()
+            && moe.post_expert_norm.is_none()
             && !cfg.input_scaled
             && self.fused_experts(layer_idx, moe, &routed, expert_input, &mut out, workspace);
         // A prompt batch keeps every expert's rows and combines them per token afterwards, in
@@ -10707,7 +10763,10 @@ impl RustDecoder {
             let active: Vec<usize> = (0..routed.len()).filter(|&e| !routed[e].is_empty()).collect();
             match self.moe_prompt_experts(layer_idx, moe, &routed, &active, expert_input) {
                 Some(all) => {
-                    for (slot, (&expert, result)) in active.iter().zip(all).enumerate() {
+                    for (slot, (&expert, mut result)) in active.iter().zip(all).enumerate() {
+                        if let Some(norms) = &moe.post_expert_norm {
+                            rms(&mut result, &norms[expert * width..(expert + 1) * width], self.cfg.eps);
+                        }
                         for (i, &(t, w)) in routed[expert].iter().enumerate() {
                             pending[t].push((slot, i, if cfg.input_scaled { 1.0 } else { w }));
                         }
@@ -10718,7 +10777,7 @@ impl RustDecoder {
                 None => false,
             }
         };
-        for (expert, assigned) in moe.experts.iter().zip(&routed) {
+        for (expert_idx, (expert, assigned)) in moe.experts.iter().zip(&routed).enumerate() {
             if fused || done || assigned.is_empty() {
                 continue;
             }
@@ -10741,7 +10800,10 @@ impl RustDecoder {
             } else {
                 gathered.chunks_mut(width).zip(assigned.iter()).for_each(fill);
             }
-            let result = self.expert_forward_clamped(expert, &gathered, workspace, routed_clamp)?;
+            let mut result = self.expert_forward_clamped(expert, &gathered, workspace, routed_clamp)?;
+            if let Some(norms) = &moe.post_expert_norm {
+                rms(&mut result, &norms[expert_idx * width..(expert_idx + 1) * width], self.cfg.eps);
+            }
             if batched {
                 for (i, &(t, w)) in assigned.iter().enumerate() {
                     pending[t].push((results.len(), i, if cfg.input_scaled { 1.0 } else { w }));
@@ -10777,7 +10839,10 @@ impl RustDecoder {
         drop(experts_span);
         let _shared_span = crate::cpu_profile::ops::span(crate::cpu_profile::ops::SHARED);
         if let Some((shared, gate)) = &moe.shared {
-            let result = self.expert_forward_clamped(shared, input, workspace, shared_clamp)?;
+            let mut result = self.expert_forward_clamped(shared, input, workspace, shared_clamp)?;
+            if let Some(norm) = &moe.shared_norm {
+                rms(&mut result, norm, self.cfg.eps);
+            }
             for t in 0..tokens {
                 let x = &input[t * hidden..(t + 1) * hidden];
                 let scale = gate.as_ref().map_or(1.0, |g| {
@@ -11862,7 +11927,7 @@ impl RustDecoder {
                             heads,
                             self.block_size,
                             self.stride,
-                            &crate::cpu_attention::Options { scale: cfg.attention_scale, window: layer.window },
+                            &crate::cpu_attention::Options { scale: cfg.layer_attention_scale(i), window: layer.window },
                         )
                     } else {
                         None
@@ -11969,7 +12034,9 @@ impl RustDecoder {
                                 row.iter_mut().zip(&d.input_res).for_each(|(v, s)| *v *= s);
                             }
                         }
-                        if let Some(z) = &layer.zaya {
+                        if let Some(gate_w) = &layer.attn_res_gate {
+                            ergo_residual_add(&mut x, &branch, gate_w);
+                        } else if let Some(z) = &layer.zaya {
                             zaya_residual(&mut x, &branch, &z.res_attn);
                         } else {
                             add_scaled(&mut x, &branch, residual);
@@ -12013,7 +12080,9 @@ impl RustDecoder {
                             row.iter_mut().zip(&d.post_res).for_each(|(v, s)| *v *= s);
                         }
                     }
-                    if let Some(z) = &layer.zaya {
+                    if let Some(gate_w) = &layer.ffn_res_gate {
+                        ergo_residual_add(&mut x, &ffn, gate_w);
+                    } else if let Some(z) = &layer.zaya {
                         zaya_residual(&mut x, &ffn, &z.res_mlp);
                     } else {
                         add_scaled(&mut x, &ffn, residual);

@@ -2125,7 +2125,11 @@ async fn ollama_version() -> Json<Value> {
     Json(json!({"version":"0.4.1-rust", "fllm_version": env!("CARGO_PKG_VERSION"), "build": crate::version::long_version()}))
 }
 
-async fn completions(State(state): State<Arc<AppState>>, Json(body): Json<Value>) -> Response {
+async fn completions(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
     if let Err(response) = state.resolve_model(&body) {
         return response;
     }
@@ -2166,10 +2170,14 @@ async fn completions(State(state): State<Arc<AppState>>, Json(body): Json<Value>
             )
         }
     };
-    openai_generate(state, body, prompt_ids, false, None, ImageOverrides::default(), 0).await
+    openai_generate(state, headers, body, prompt_ids, false, None, ImageOverrides::default(), 0).await
 }
 
-async fn chat_completions(State(state): State<Arc<AppState>>, Json(body): Json<Value>) -> Response {
+async fn chat_completions(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
     if let Err(response) = state.resolve_model(&body) {
         return response;
     }
@@ -2195,7 +2203,7 @@ async fn chat_completions(State(state): State<Arc<AppState>>, Json(body): Json<V
             Err(e) => return api_error(StatusCode::BAD_REQUEST, &e),
         };
         let reasoning = ReasoningSpec::for_request(&state, &prompt, &vision_tools);
-        return openai_generate(state, body, ids, true, Some(reasoning), images, 0).await;
+        return openai_generate(state, headers, body, ids, true, Some(reasoning), images, 0).await;
     }
     let tools = body.get("tools");
     if tools.is_some_and(|v| !v.is_array()) {
@@ -2278,6 +2286,7 @@ async fn chat_completions(State(state): State<Arc<AppState>>, Json(body): Json<V
     let share_prefix = shared_head_tokens(&state, messages, head_tools, head_kwargs, &prompt_ids);
     openai_generate(
         state,
+        headers,
         body,
         prompt_ids,
         true,
@@ -2726,8 +2735,11 @@ fn openai_sampling_controls(
             .collect::<Result<_, _>>()?;
     }
     if let Some(v) = body.get("stream_options") {
-        if !v.is_object() || v.get("include_usage").is_some_and(|v| !v.is_boolean()) {
-            return Err("stream_options must be an object with boolean include_usage".into());
+        if !v.is_object()
+            || v.get("include_usage").is_some_and(|v| !v.is_boolean())
+            || v.get("continuous_usage_stats").is_some_and(|v| !v.is_boolean())
+        {
+            return Err("stream_options must be an object with boolean include_usage and continuous_usage_stats".into());
         }
     }
     Ok(())
@@ -2880,19 +2892,88 @@ impl OpenaiChoice {
     }
 }
 
+fn priority_from_headers(headers: &HeaderMap) -> Result<Option<i32>, String> {
+    let Some(val) = headers.get("x-vllm-priority") else {
+        return Ok(None);
+    };
+    let text = val
+        .to_str()
+        .map_err(|_| "X-Vllm-Priority header must be a valid integer".to_owned())?
+        .trim();
+    let n: i64 = text
+        .parse()
+        .map_err(|_| "X-Vllm-Priority header must be a valid integer".to_owned())?;
+    if !(i64::from(i32::MIN)..=i64::from(i32::MAX)).contains(&n) {
+        return Err("X-Vllm-Priority header is outside the 32-bit signed integer range".into());
+    }
+    Ok(Some(n as i32))
+}
+
+fn truncate_prompt(
+    prompt: &mut Vec<i64>,
+    share_prefix: &mut usize,
+    body: &Value,
+    max_context: usize,
+) -> Result<bool, String> {
+    let Some(raw_limit) = body.get("truncate_prompt_tokens") else {
+        return Ok(false);
+    };
+    if raw_limit.is_null() {
+        return Ok(false);
+    }
+    let limit_i64 = raw_limit
+        .as_i64()
+        .ok_or("truncate_prompt_tokens must be an integer")?;
+    if limit_i64 == 0 || limit_i64 < -1 {
+        return Err("truncate_prompt_tokens must be -1 or positive".into());
+    }
+    let side = match body.get("truncation_side") {
+        None | Some(Value::Null) => "left",
+        Some(Value::String(s)) if s == "left" || s == "right" => s.as_str(),
+        Some(_) => return Err("truncation_side must be \"left\" or \"right\"".into()),
+    };
+    let limit = if limit_i64 == -1 {
+        max_context
+    } else {
+        usize::try_from(limit_i64).unwrap_or(max_context).min(max_context)
+    };
+    if prompt.len() <= limit {
+        return Ok(false);
+    }
+    if side == "right" {
+        prompt.truncate(limit);
+        *share_prefix = (*share_prefix).min(prompt.len());
+    } else {
+        let drop_n = prompt.len() - limit;
+        prompt.drain(..drop_n);
+        *share_prefix = 0;
+    }
+    Ok(true)
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn openai_generate(
     state: Arc<AppState>,
+    headers: HeaderMap,
     mut body: Value,
-    prompt: Vec<i64>,
+    mut prompt: Vec<i64>,
     is_chat: bool,
     reasoning: Option<ReasoningSpec>,
     images: ImageOverrides,
-    share_prefix: usize,
+    mut share_prefix: usize,
 ) -> Response {
     // a draining server takes no new inference work, on any route
     if let Some(refusal) = state.draining_response() {
         return refusal;
     }
+    let header_priority = match priority_from_headers(&headers) {
+        Ok(p) => p,
+        Err(error) => return api_error(StatusCode::BAD_REQUEST, &error),
+    };
+    let prompt_truncated = match truncate_prompt(&mut prompt, &mut share_prefix, &body, state.max_context) {
+        Ok(t) => t,
+        Err(error) => return api_error(StatusCode::BAD_REQUEST, &error),
+    };
     let empty_tool_request = json!({});
     let tool_spec = match tool_spec_for(&state, if is_chat {
         &body
@@ -3046,6 +3127,9 @@ async fn openai_generate(
         Ok(params) => params,
         Err(error) => return api_error(StatusCode::BAD_REQUEST, &error),
     };
+    if let Some(priority) = header_priority {
+        sampling.priority = priority;
+    }
     sampling.share_prefix_tokens = share_prefix;
     if let Err(error) =
         openai_sampling_controls(&body, is_chat, state.tokenizer.vocab_size(), &mut sampling)
@@ -3084,9 +3168,12 @@ async fn openai_generate(
     let include_usage = body["stream_options"]["include_usage"]
         .as_bool()
         .unwrap_or(false);
+    let continuous_usage_stats = body["stream_options"]["continuous_usage_stats"]
+        .as_bool()
+        .unwrap_or(false);
     let echo = !is_chat && body["echo"].as_bool().unwrap_or(false);
     let echo_text = if echo {
-        if let Some(text) = body["prompt"].as_str() {
+        if let Some(text) = body["prompt"].as_str().filter(|_| !prompt_truncated) {
             text.to_owned()
         } else {
             match state.tokenizer.decode(
@@ -3266,54 +3353,69 @@ async fn openai_generate(
     if stream {
         let state2 = state.clone();
         let reasoning = reasoning.clone();
+        let prompt_len = prompt.len();
         let stream_body = async_stream::stream! {
             let mut choice_states = (0..n).map(|_| OpenaiChoice::new(&stop_strings)).collect::<Vec<_>>();
+            let chunk_usage = |states: &[OpenaiChoice]| -> Value {
+                if continuous_usage_stats {
+                    let completion: usize = states.iter().map(|c| c.ids.len()).sum();
+                    let cached = states.iter().map(|c| c.cached_tokens).max().unwrap_or(0);
+                    let reasoning_count = states.iter().map(|c| c.reasoning_tokens).sum();
+                    openai_usage(prompt_len, completion, cached, reasoning_count)
+                } else {
+                    Value::Null
+                }
+            };
             if echo {
+              let u = chunk_usage(&choice_states);
               for choice_index in 0..n {
                 let mut choice = json!({"index":choice_index,"text":echo_text,"finish_reason":null,"logprobs":null});
                 if logprobs_requested { choice["logprobs"] = empty_completion_logprobs(); }
-                yield Ok::<Event, Infallible>(Event::default().data(json!({"id":request_id,"object":"text_completion","created":created,"model":model,"choices":[choice],"usage":null}).to_string()));
+                yield Ok::<Event, Infallible>(Event::default().data(json!({"id":request_id,"object":"text_completion","created":created,"model":model,"choices":[choice],"usage":u}).to_string()));
               }
             }
             while let Some(message) = rx.recv().await {
                 match message {
                     Ok(event) => {
                         let choice_index = event.choice_index;
-                        let Some(current) = choice_states.get_mut(choice_index) else {
+                        if choice_index >= choice_states.len() {
                             yield Ok::<Event, Infallible>(Event::default().event("error").data(json!({"error":"invalid runtime choice index"}).to_string())); return;
-                        };
-                        if current.done { continue; }
-                        current.cached_tokens = current.cached_tokens.max(event.cached_prompt_tokens);
-                        if logprobs_requested { current.probabilities.push(&state2, &event); }
-                        current.ids.push(event.token_id as u32);
+                        }
+                        if choice_states[choice_index].done { continue; }
+                        choice_states[choice_index].cached_tokens = choice_states[choice_index].cached_tokens.max(event.cached_prompt_tokens);
+                        if logprobs_requested { choice_states[choice_index].probabilities.push(&state2, &event); }
+                        choice_states[choice_index].ids.push(event.token_id as u32);
                         if !replayed {
                             state2.metrics.generated_tokens.fetch_add(1, Ordering::Relaxed);
                         }
-                        let full = match decode_chat_text(&state2.tokenizer, &current.ids, reasoning.as_ref()) {
+                        let full = match decode_chat_text(&state2.tokenizer, &choice_states[choice_index].ids, reasoning.as_ref()) {
                             Ok(full) => full,
                             Err(error) => {
                                 yield Ok::<Event, Infallible>(Event::default().event("error").data(json!({"error":error}).to_string()));
                                 return;
                             }
                         };
-                        let update = current.filter.update_with_minimum(&full, event.finished, current.ids.len() >= min_tokens);
-                        let held_text = hold_incomplete_utf8(current.filter.text(), update.matched || event.finished);
-                        let tool_text = reasoning.as_ref().map(|spec| spec.split_views(held_text, update.matched || event.finished).content).unwrap_or_else(|| held_text.to_string());
+                        let finished_min = choice_states[choice_index].ids.len() >= min_tokens;
+                        let update = choice_states[choice_index].filter.update_with_minimum(&full, event.finished, finished_min);
+                        let held_owned = hold_incomplete_utf8(choice_states[choice_index].filter.text(), update.matched || event.finished).to_owned();
+                        let tool_text = reasoning.as_ref().map(|spec| spec.split_views(&held_owned, update.matched || event.finished).content).unwrap_or_else(|| held_owned.clone());
                         let (visible_content, tool_calls) = match tool_spec.parse_reply(&tool_text, update.matched || event.finished, &format!("{request_id}_{choice_index}")) {
                             Ok(parts) => parts,
                             Err(error) => { yield Ok::<Event,Infallible>(Event::default().event("error").data(json!({"error":error}).to_string())); return; }
                         };
                         if let Some(spec) = reasoning.as_ref() {
-                            let parts = spec.split_views(held_text, update.matched || event.finished);
-                            current.reasoning_tokens = count_reasoning_tokens(&state2, &current.ids, &parts.reasoning);
+                            let parts = spec.split_views(&held_owned, update.matched || event.finished);
+                            choice_states[choice_index].reasoning_tokens = count_reasoning_tokens(&state2, &choice_states[choice_index].ids, &parts.reasoning);
                         }
+                        let u = chunk_usage(&choice_states);
+                        let current = &mut choice_states[choice_index];
                         if let (true, Some(spec)) = (is_chat, reasoning.as_ref()) {
-                            let parts = spec.split_views(held_text, update.matched || event.finished);
+                            let parts = spec.split_views(&held_owned, update.matched || event.finished);
                             if parts.reasoning.len() > current.sent_reasoning {
                                 let delta = parts.reasoning.get(current.sent_reasoning..).unwrap_or("").to_owned();
                                 current.sent_reasoning = parts.reasoning.len();
                                 let choice = json!({"index":choice_index,"delta":{"reasoning_content":delta},"finish_reason":null,"logprobs":null});
-                                let obj = json!({"id":request_id,"object":"chat.completion.chunk","created":created,"model":model,"choices":[choice],"usage":null});
+                                let obj = json!({"id":request_id,"object":"chat.completion.chunk","created":created,"model":model,"choices":[choice],"usage":u});
                                 yield Ok::<Event, Infallible>(Event::default().data(obj.to_string()));
                             }
                             if visible_content.len() > current.sent_content {
@@ -3321,7 +3423,7 @@ async fn openai_generate(
                                 current.sent_content = visible_content.len();
                                 let mut choice = json!({"index":choice_index,"delta":{"content":delta},"finish_reason":null,"logprobs":null});
                                 if logprobs_requested { choice["logprobs"] = current.probabilities.take(&visible_content, true, echo_text.chars().count()); }
-                                let obj = json!({"id":request_id,"object":"chat.completion.chunk","created":created,"model":model,"choices":[choice],"usage":null});
+                                let obj = json!({"id":request_id,"object":"chat.completion.chunk","created":created,"model":model,"choices":[choice],"usage":u});
                                 yield Ok::<Event, Infallible>(Event::default().data(obj.to_string()));
                             }
                         } else if !is_chat && !update.delta.is_empty() || is_chat && visible_content.len() > current.sent_content {
@@ -3331,13 +3433,13 @@ async fn openai_generate(
                             } else {
                                 json!({"index":choice_index,"text":update.delta,"finish_reason":null,"logprobs":null})
                             };
-                            if logprobs_requested { choice["logprobs"] = current.probabilities.take(if is_chat { &visible_content } else { held_text }, is_chat, echo_text.chars().count()); }
-                            let obj = json!({"id":request_id,"object":if is_chat {"chat.completion.chunk"} else {"text_completion"},"created":created,"model":model,"choices":[choice],"usage":null});
+                            if logprobs_requested { choice["logprobs"] = current.probabilities.take(if is_chat { &visible_content } else { &held_owned }, is_chat, echo_text.chars().count()); }
+                            let obj = json!({"id":request_id,"object":if is_chat {"chat.completion.chunk"} else {"text_completion"},"created":created,"model":model,"choices":[choice],"usage":u});
                             yield Ok::<Event, Infallible>(Event::default().data(obj.to_string()));
                         }
                         for (index, call) in tool_calls.iter().enumerate().skip(current.sent_tools) {
                             let mut call = call.clone(); call["index"] = json!(index);
-                            let obj = json!({"id":request_id,"object":"chat.completion.chunk","created":created,"model":model,"choices":[{"index":choice_index,"delta":{"tool_calls":[call]},"finish_reason":null,"logprobs":null}],"usage":null});
+                            let obj = json!({"id":request_id,"object":"chat.completion.chunk","created":created,"model":model,"choices":[{"index":choice_index,"delta":{"tool_calls":[call]},"finish_reason":null,"logprobs":null}],"usage":u});
                             yield Ok::<Event,Infallible>(Event::default().data(obj.to_string()));
                         }
                         current.sent_tools = current.sent_tools.max(tool_calls.len());
@@ -3348,7 +3450,7 @@ async fn openai_generate(
                             } else {
                                 json!({"index":choice_index,"text":"","finish_reason":reason,"logprobs":null})
                             };
-                            let final_obj = json!({"id":request_id,"object":if is_chat {"chat.completion.chunk"} else {"text_completion"},"created":created,"model":model,"service_tier":service_tier,"choices":[choice],"usage":null,"timings":rx.timings(prompt.len())});
+                            let final_obj = json!({"id":request_id,"object":if is_chat {"chat.completion.chunk"} else {"text_completion"},"created":created,"model":model,"service_tier":service_tier,"choices":[choice],"usage":u,"timings":rx.timings(prompt.len())});
                             yield Ok::<Event, Infallible>(Event::default().data(final_obj.to_string()));
                             current.done = true;
                             current.reason = reason;

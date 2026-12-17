@@ -148,6 +148,10 @@ impl<S: Clone> StateCheckpoints<S> {
         Some((entry.snapshot.clone(), entry.tokens))
     }
 
+    pub fn values(&self) -> impl Iterator<Item = &S> {
+        self.map.values().map(|e| &e.snapshot)
+    }
+
     pub fn clear(&mut self) -> usize {
         let n = self.map.len();
         self.map.clear();

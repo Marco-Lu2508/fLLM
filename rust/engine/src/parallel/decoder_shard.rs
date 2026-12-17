@@ -51,6 +51,8 @@ pub(super) fn placeholder_layer() -> Layer {
         ffn_norm: None,
         post_attn_norm: None,
         post_ffn_norm: None,
+        attn_res_gate: None,
+        ffn_res_gate: None,
         q_norm: None,
         k_norm: None,
         q_norm_bias: None,

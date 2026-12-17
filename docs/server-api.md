@@ -280,7 +280,9 @@ Request fields:
 | `stop` | String or array of strings |
 | `n` | Integer `1..16`; see shared-prompt limits in [api-compat.md](api-compat.md) |
 | `logprobs`, `top_logprobs` | Boolean and integer `0..20` (top_logprobs requires logprobs:true) |
-| `stream_options.include_usage` | Boolean; final usage-only chunk, default false |
+| `stream_options.include_usage`, `stream_options.continuous_usage_stats` | Booleans (default `false`); final usage-only chunk (`include_usage`) and running `usage` on every SSE delta chunk (`continuous_usage_stats`) |
+| `priority` | Integer `i32` (default `0`; smaller served first under `--scheduling-policy priority`); can also be supplied via the `X-Vllm-Priority` HTTP header (also honored on `/v1/completions`, `/v1/responses`, `/v1/messages`) |
+| `truncate_prompt_tokens`, `truncation_side` | Integer `-1` (keep full prompt) or `>= 1` to trim encoded prompt tokens on `/v1/chat/completions` and `/v1/completions`; `truncation_side` is `"left"` (default, keeps the tail) or `"right"` (keeps the head) |
 | `min_tokens`, `ignore_eos`, `stop_token_ids` | Minimum generation length, EOS suppression, explicit vocabulary stop IDs |
 | `reasoning_effort` | Passed through to chat_template_kwargs.reasoning_effort. On a model with a thinking switch (`capabilities.thinking.control` is `toggle`) it also switches thinking on, `none` switches it off, and `low` / `medium` set a thinking budget of 512 / 2048 tokens (`high` is unlimited); see [Thinking](#thinking) |
 | `thinking_budget` | Integer, at least 1: the most tokens the reasoning block may use before the server ends it itself, see [Thinking](#thinking). Not with `n > 1` |
@@ -361,7 +363,8 @@ curl -s http://127.0.0.1:8000/v1/chat/completions \
 Streaming (`stream: true`) emits server-sent events: one `data:` line per chunk,
 a finish chunk per choice with `timings`, then `data: [DONE]`. With
 `stream_options.include_usage: true`, a separate final chunk has `choices: []`
-and aggregate `usage`. Chunk objects are
+and aggregate `usage`; `stream_options.continuous_usage_stats: true` also attaches
+running `usage` to every delta chunk. Chunk objects are
 `chat.completion.chunk` with `choices[0].delta` holding `content`, `reasoning_content` or
 `tool_calls`; the closing chunk has `"delta":{}` plus `finish_reason`. Generation errors
 arrive as an `event: error` whose `data` is `{"error": "…"}`.
@@ -542,7 +545,8 @@ K2-Horizon, QwQ or DeepSeek-R1 end the prompt with an open tag).
 
 Request fields: `prompt` (required — a string, or a non-empty array of integer token ids),
 `model`, `max_tokens` / `max_completion_tokens` (default `128`), `stream` (default `false`),
-`stop`, `temperature`, `top_p`, `top_k`, the shared sampling fields, `n` (`1..16` under the shared-prompt limits) and the
+`stop`, `temperature`, `top_p`, `top_k`, the shared sampling fields, `n` (`1..16` under the shared-prompt limits),
+`priority` (or `X-Vllm-Priority` header), `truncate_prompt_tokens` / `truncation_side`, and the
 structured-output fields (`response_format`, `grammar`, `grammar_type`). `tools` is ignored on
 this route.
 
@@ -558,7 +562,8 @@ Response uses `object: "text_completion"` and `choices[0].text`:
 
 Streaming chunks are `text_completion` objects with indexed choices carrying `text`.
 Finish chunks contain `timings`; `stream_options.include_usage: true` adds a separate
-usage-only chunk with empty choices. The stream ends with `data: [DONE]`.
+usage-only chunk with empty choices, and `stream_options.continuous_usage_stats: true`
+attaches running `usage` to every SSE delta chunk. The stream ends with `data: [DONE]`.
 Completions also accepts integer `logprobs: 0..5` and `echo: true`. Echoed prompt text
 has no probabilities because the prefill LM head retains only the last position.
 All non-streaming usage includes cached prompt and reasoning token details; see
