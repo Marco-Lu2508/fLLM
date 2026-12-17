@@ -2677,6 +2677,28 @@ pub trait Stream: Send {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn conv_resid2_ckpt(
+        &mut self,
+        channels: usize,
+        taps: usize,
+        weights: &DeviceBuffer,
+        dyn_weights: Option<&DeviceBuffer>,
+        dyn_heads: usize,
+        out_scale: f32,
+        runs: &[DeltaRun<'_>],
+        state_offset: usize,
+        x: &DeviceBuffer,
+        out: &mut DeviceBuffer,
+        ckpt_ptrs: &[u64],
+        ckpt_stride: usize,
+    ) -> Result<(), BackendError> {
+        if ckpt_stride == 0 || ckpt_ptrs.is_empty() {
+            return self.conv_resid2(channels, taps, weights, dyn_weights, dyn_heads, out_scale, runs, state_offset, x, out);
+        }
+        Err(BackendError::UnsupportedOperation("conv_resid2_ckpt".into()))
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn rel_attention2(
         &mut self,
         _out: &mut DeviceBuffer,

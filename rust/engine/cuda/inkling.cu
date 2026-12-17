@@ -175,7 +175,8 @@ struct Ink2Run {
 
 __global__ void conv_resid2_kernel(const Ink2Run *__restrict__ runs, int nruns, int channels, int taps, size_t state_off,
                                    const float *__restrict__ x, const float *__restrict__ convw, const float *__restrict__ dyn,
-                                   int dyn_heads, float out_scale, float *__restrict__ out) {
+                                   int dyn_heads, float out_scale, float *__restrict__ out,
+                                   const uint64_t *__restrict__ ckpt_ptrs, int ckpt_stride) {
     const int c = (int)blockIdx.x * blockDim.x + threadIdx.x;
     const int r = (int)blockIdx.y;
     if (r >= nruns || c >= channels) return;
@@ -200,6 +201,13 @@ __global__ void conv_resid2_kernel(const Ink2Run *__restrict__ runs, int nruns, 
         }
         for (int d = taps - 2; d >= 1; --d) h[d] = h[d - 1];
         if (taps > 1) h[0] = xi;
+        if (ckpt_ptrs && i < ckpt_stride) {
+            const uint64_t dst_addr = ckpt_ptrs[(size_t)r * ckpt_stride + i];
+            if (dst_addr != 0) {
+                float *dhist = reinterpret_cast<float *>(reinterpret_cast<char *>(static_cast<uintptr_t>(dst_addr)) + state_off) + (size_t)c * (taps - 1);
+                for (int d = 0; d < taps - 1; ++d) dhist[d] = h[d];
+            }
+        }
         out[(size_t)row * channels + c] = (xi + acc) * out_scale;
     }
     for (int d = 0; d < taps - 1; ++d) {
@@ -208,13 +216,15 @@ __global__ void conv_resid2_kernel(const Ink2Run *__restrict__ runs, int nruns, 
 }
 
 int fllm_conv_resid2_launch(cudaStream_t s, const void *runs, int nruns, int channels, int taps, size_t state_off,
-                            const float *x, const float *convw, const float *dyn, int dyn_heads, float out_scale, float *out) {
+                            const float *x, const float *convw, const float *dyn, int dyn_heads, float out_scale, float *out,
+                            const uint64_t *ckpt_ptrs, int ckpt_stride) {
     if (nruns <= 0 || channels <= 0) return 0;
     if (taps < 2 || taps > 64) return fllm_set_error("conv_resid2: taps %d out of range", taps);
     if (dyn && (dyn_heads <= 0 || (channels % dyn_heads) != 0))
         return fllm_set_error("conv_resid2: invalid dyn_heads %d for %d channels", dyn_heads, channels);
     const dim3 grid((channels + 255) / 256, nruns);
-    conv_resid2_kernel<<<grid, 256, 0, s>>>(static_cast<const Ink2Run *>(runs), nruns, channels, taps, state_off, x, convw, dyn, dyn_heads, out_scale, out);
+    conv_resid2_kernel<<<grid, 256, 0, s>>>(static_cast<const Ink2Run *>(runs), nruns, channels, taps, state_off, x, convw, dyn, dyn_heads, out_scale, out,
+                                            ckpt_ptrs, ckpt_stride);
     return fllm_check_launch("conv_resid2");
 }
 

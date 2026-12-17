@@ -83,6 +83,18 @@ pub fn exact_verification() -> bool {
     *ON.get_or_init(|| !matches!(std::env::var("FLLM_SPEC_EXACT").as_deref(), Ok("0") | Ok("off")))
 }
 
+/// Whether `FLLM_SPEC_EXACT` was explicitly enabled (`1`/`on`/`true`), used on GPU backends where
+/// `BatchInvariant` disables fast batched GEMM/Marlin/MMVQ kernels for speculative verification.
+pub fn exact_verification_explicit() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        matches!(
+            std::env::var("FLLM_SPEC_EXACT").as_deref(),
+            Ok("1") | Ok("on") | Ok("true")
+        )
+    })
+}
+
 #[cfg(test)]
 thread_local! {
     static TEST_EXACT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };

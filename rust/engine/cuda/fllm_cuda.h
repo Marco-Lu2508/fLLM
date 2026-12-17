@@ -122,6 +122,9 @@ int fllm_cuda_spec_verify(FllmStream *st, const int32_t *draft, const int32_t *t
 
 int fllm_cuda_conv_resid2(FllmStream *st, const void *runs, int nruns, int channels, int taps, size_t state_off,
                           const float *x, const float *convw, const float *dyn, int dyn_heads, float out_scale, float *out);
+int fllm_cuda_conv_resid2_ckpt(FllmStream *st, const void *runs, int nruns, int channels, int taps, size_t state_off,
+                               const float *x, const float *convw, const float *dyn, int dyn_heads, float out_scale, float *out,
+                               const uint64_t *ckpt_ptrs, int ckpt_stride);
 int fllm_cuda_rel_attention2(FllmStream *st, const float *q, const float *rel, const float *profile, const float *sinks,
                              const uint16_t *kpool, const uint16_t *vpool, float *out, const int64_t *tables_host,
                              size_t tables_len, const int64_t *lengths_host, int rows, int heads, int kv_heads, int hd, int d_rel,

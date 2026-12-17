@@ -715,7 +715,8 @@ int fllm_cuda_linear(FllmStream *st, const void *w, int kind, const float *x, fl
         cudaFree(st->x16);
         st->epoch++;
         st->x16 = nullptr;
-        st->x16_bytes = (need * 2 + 255) & ~size_t(255);
+        const size_t grown = (need * 2 + 255) & ~size_t(255);
+        st->x16_bytes = grown < (size_t(32) << 20) ? (size_t(32) << 20) : grown;
         CHECK(cudaMalloc(&st->x16, st->x16_bytes), "cudaMalloc(activation scratch)");
         st->x16_ready = false;
         st->x_gen = next_x_gen();
@@ -1792,7 +1793,8 @@ int fllm_cuda_moe_linear_scaled(FllmStream *st, const void *const *tab, const vo
         cudaFree(st->x16);
         st->epoch++;
         st->x16 = nullptr;
-        st->x16_bytes = (need * 2 + 255) & ~size_t(255);
+        const size_t grown = (need * 2 + 255) & ~size_t(255);
+        st->x16_bytes = grown < (size_t(32) << 20) ? (size_t(32) << 20) : grown;
         CHECK(cudaMalloc(&st->x16, st->x16_bytes), "cudaMalloc(activation scratch)");
     }
     return fllm_moe_linear_launch(st->s, tab, kind, ids, x, y, rows, cols, slots, xdiv, btab, st->x16, st->x16_bytes, w_scales);
@@ -1840,7 +1842,8 @@ int fllm_cuda_moe_linear_glu_scaled(FllmStream *st, const void *const *wtab_gate
             cudaFree(st->x16);
             st->epoch++;
             st->x16 = nullptr;
-            st->x16_bytes = (need * 2 + 255) & ~size_t(255);
+            const size_t grown_g = (need * 2 + 255) & ~size_t(255);
+            st->x16_bytes = grown_g < (size_t(32) << 20) ? (size_t(32) << 20) : grown_g;
             CHECK(cudaMalloc(&st->x16, st->x16_bytes), "cudaMalloc(activation scratch)");
         }
         st->x16_ready = false;
@@ -1907,7 +1910,8 @@ int fllm_cuda_moe_grouped(FllmStream *st, int kind, int glu, const void *const *
             cudaFree(st->x16);
             st->epoch++;
             st->x16 = nullptr;
-            st->x16_bytes = (need * 2 + 255) & ~size_t(255);
+            const size_t grown_gr = (need * 2 + 255) & ~size_t(255);
+            st->x16_bytes = grown_gr < (size_t(32) << 20) ? (size_t(32) << 20) : grown_gr;
             CHECK(cudaMalloc(&st->x16, st->x16_bytes), "cudaMalloc(activation scratch)");
         }
         st->x16_ready = false;
@@ -2551,12 +2555,23 @@ int fllm_cuda_rel_attention(FllmStream *st, const float *q, const float *rel, co
     return fllm_rel_attention_launch(st->s, q, rel, profile, kpool, vpool, out, static_cast<const int64_t *>(dt), static_cast<const int64_t *>(dl), rows, heads, kv_heads,
                                      hd, d_rel, extent, window, log_floor, log_alpha, scale, stride, block_size);
 }
-int fllm_cuda_conv_resid2(FllmStream *st, const void *runs, int nruns, int channels, int taps, size_t state_off,
-                          const float *x, const float *convw, const float *dyn, int dyn_heads, float out_scale, float *out) {
+int fllm_cuda_conv_resid2_ckpt(FllmStream *st, const void *runs, int nruns, int channels, int taps, size_t state_off,
+                               const float *x, const float *convw, const float *dyn, int dyn_heads, float out_scale, float *out,
+                               const uint64_t *ckpt_ptrs_host, int ckpt_stride) {
     PREP(st);
     void *d = nullptr;
     if (int e = stage(st, 4, runs, (size_t)nruns * 24, &d)) return e;
-    return fllm_conv_resid2_launch(st->s, d, nruns, channels, taps, state_off, x, convw, dyn, dyn_heads, out_scale, out);
+    const uint64_t *dc = nullptr;
+    if (ckpt_ptrs_host && ckpt_stride > 0) {
+        void *cp = nullptr;
+        if (int e = stage(st, -1, ckpt_ptrs_host, (size_t)nruns * ckpt_stride * sizeof(uint64_t), &cp)) return e;
+        dc = static_cast<const uint64_t *>(cp);
+    }
+    return fllm_conv_resid2_launch(st->s, d, nruns, channels, taps, state_off, x, convw, dyn, dyn_heads, out_scale, out, dc, ckpt_stride);
+}
+int fllm_cuda_conv_resid2(FllmStream *st, const void *runs, int nruns, int channels, int taps, size_t state_off,
+                          const float *x, const float *convw, const float *dyn, int dyn_heads, float out_scale, float *out) {
+    return fllm_cuda_conv_resid2_ckpt(st, runs, nruns, channels, taps, state_off, x, convw, dyn, dyn_heads, out_scale, out, nullptr, 0);
 }
 int fllm_cuda_rel_attention2(FllmStream *st, const float *q, const float *rel, const float *profile, const float *sinks,
                              const uint16_t *kpool, const uint16_t *vpool, float *out, const int64_t *tables_host,

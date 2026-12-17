@@ -10,6 +10,7 @@
 //! when some of them are rejected and the verified prefix is decoded again; a prefix cache stores one snapshot per cached prefix
 //! and restores it into the key of the new sequence.
 use super::*;
+use crate::backend::DeviceBuffer;
 use std::collections::HashMap;
 
 /// A state that can be copied out and put back.
@@ -68,6 +69,8 @@ pub struct VerifySnapshot {
 
 /// Copies of one wanted point: one entry per layer, with the generation (request) it was taken in.
 type PointCopies = Vec<Option<(u64, LayerStateSnapshot)>>;
+/// Pooled device checkpoint slots per sequence: `(generation, folded_tokens, buffer)`.
+type DevicePointCopies = Vec<Option<(u64, usize, DeviceBuffer)>>;
 
 /// Copies of the recurrent state taken in the middle of a pass, at token counts a caller asked for (see
 /// `RustDecoder::want_step_checkpoints`). The buffers of a sequence are kept and overwritten by the next pass, so a verification
@@ -78,6 +81,8 @@ pub struct StepCheckpoints {
     want: HashMap<i64, (u64, Vec<usize>)>,
     /// Per sequence: for every wanted point, one copy per layer with the generation it was taken in.
     taken: HashMap<i64, Vec<PointCopies>>,
+    /// Per sequence (device Ink2): pooled state buffers holding conv snapshots after specific tokens.
+    device_taken: HashMap<i64, DevicePointCopies>,
     generation: u64,
 }
 
@@ -122,6 +127,66 @@ impl StepCheckpoints {
         }
     }
 
+    /// Ensure pooled device buffers exist for every wanted checkpoint inside `(start, start + rows)` and return `(row_idx, dev_addr)` pairs.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn prepare_device(
+        &mut self,
+        backend: &dyn crate::backend::Backend,
+        stream: &dyn crate::backend::Stream,
+        free_pool: &mut Vec<DeviceBuffer>,
+        first: i64,
+        start: usize,
+        rows: usize,
+        buf_size: usize,
+    ) -> Result<Vec<(usize, u64)>, String> {
+        let Some((generation, points)) = self.want.get(&first) else {
+            return Ok(Vec::new());
+        };
+        let generation = *generation;
+        let mut inside: Vec<usize> = points.iter().copied().filter(|&c| c > start && c < start + rows).collect();
+        if inside.is_empty() {
+            return Ok(Vec::new());
+        }
+        inside.sort_unstable();
+        inside.dedup();
+        let slots = self.device_taken.entry(first).or_default();
+        if slots.len() < inside.len() {
+            slots.resize_with(inside.len(), || None);
+        }
+        let mut out = Vec::with_capacity(inside.len());
+        for (idx, tokens) in inside.into_iter().enumerate() {
+            let reuse_ok = matches!(&slots[idx], Some((_, _, b)) if b.size == buf_size);
+            if !reuse_ok {
+                if let Some((_, _, old)) = slots[idx].take() {
+                    free_pool.push(old);
+                }
+                let buf = match free_pool.iter().position(|b| b.size == buf_size) {
+                    Some(i) => free_pool.swap_remove(i),
+                    None => backend.allocate_buffer(buf_size).map_err(|e| e.to_string())?,
+                };
+                slots[idx] = Some((generation, tokens, buf));
+            }
+            if let Some((g, t, b)) = slots[idx].as_mut() {
+                *g = generation;
+                *t = tokens;
+                let addr = stream.buffer_device_addr(b).ok_or("backend missing buffer device address for step checkpoint")?;
+                out.push((tokens - start - 1, addr));
+            }
+        }
+        Ok(out)
+    }
+
+    pub(super) fn has_wants(&self) -> bool {
+        !self.want.is_empty()
+    }
+
+    /// The device checkpoint buffer of the current request at `tokens` folded tokens.
+    pub(super) fn device_copy(&self, first: i64, tokens: usize) -> Option<&DeviceBuffer> {
+        let (generation, _) = self.want.get(&first)?;
+        let slots = self.device_taken.get(&first)?;
+        slots.iter().flatten().find(|(g, t, _)| *g == *generation && *t == tokens).map(|(_, _, b)| b)
+    }
+
     /// The copies of the current request at `tokens`, one entry per layer (`None`: the layer left none).
     pub(super) fn copies(&self, first: i64, tokens: usize) -> Option<Vec<Option<&LayerStateSnapshot>>> {
         let (generation, points) = self.want.get(&first)?;
@@ -135,10 +200,22 @@ impl StepCheckpoints {
         self.want.remove(&first);
     }
 
-    /// Drops everything kept for a sequence.
+    #[cfg(test)]
     pub(super) fn forget(&mut self, first: i64) {
+        self.forget_with_pool(first, None);
+    }
+
+    /// Drops everything kept for a sequence, returning any pooled device buffers to `free_pool`.
+    pub(super) fn forget_with_pool(&mut self, first: i64, free_pool: Option<&mut Vec<DeviceBuffer>>) {
         self.want.remove(&first);
         self.taken.remove(&first);
+        if let Some(slots) = self.device_taken.remove(&first) {
+            if let Some(pool) = free_pool {
+                for (_, _, buf) in slots.into_iter().flatten() {
+                    pool.push(buf);
+                }
+            }
+        }
     }
 }
 
@@ -159,15 +236,16 @@ impl SequenceSnapshot {
 
 impl RustDecoder {
     /// Whether every recurrent layer of this decoder can leave a copy of its state in the middle of a pass
-    /// (`want_step_checkpoints`): host DeltaNet layers can, other recurrent kinds and device states cannot.
+    /// (`want_step_checkpoints`): host DeltaNet layers and device Inkling2 layers can.
     pub fn step_checkpoints_supported(&self) -> bool {
-        self.backend.is_none()
+        (self.backend.is_none()
             && self.v4.is_none()
             && self.inkling.is_none()
             && self.inkling2.is_none()
             && self.minimax3.is_none()
             && self.qwen4.is_none()
-            && self.layers.iter().all(|l| matches!(l.attn, Attn::Std { .. } | Attn::Mla(_) | Attn::None | Attn::Linear(_)) && l.parallel.is_none() && l.zaya.is_none())
+            && self.layers.iter().all(|l| matches!(l.attn, Attn::Std { .. } | Attn::Mla(_) | Attn::None | Attn::Linear(_)) && l.parallel.is_none() && l.zaya.is_none()))
+            || (self.ink2_device && self.par.is_none() && self.backend.is_some() && self.backend_stream.is_some())
     }
 
     /// Ask the next pass of the sequence whose first KV block is `first` to copy its recurrent state when `points` tokens are folded
@@ -182,6 +260,30 @@ impl RustDecoder {
     /// Puts back the state the last pass left at `tokens` folded tokens. `false` when no complete copy exists (the caller then
     /// has to roll back another way). The checkpoints of the sequence are dropped either way.
     pub fn restore_step_checkpoint(&self, first: i64, tokens: usize) -> Result<bool, String> {
+        if self.ink2_device {
+            let Some(stream_arc) = self.backend_stream.as_ref() else {
+                return Ok(false);
+            };
+            let mut store = self.device_states.lock().map_err(|_| "recurrent state lock poisoned")?;
+            let mut ckpts = self.step_ckpts.lock().map_err(|_| "step checkpoint lock poisoned")?;
+            let restored = (|| -> Result<bool, String> {
+                let Some(saved) = ckpts.device_copy(first, tokens) else {
+                    return Ok(false);
+                };
+                let Some(seq) = store.map.get_mut(&first) else {
+                    return Ok(false);
+                };
+                if seq.buf.size != saved.size {
+                    return Ok(false);
+                }
+                let mut stream = stream_arc.lock().map_err(|_| "device stream lock poisoned")?;
+                stream.copy_buffer(&mut seq.buf, saved).map_err(|e| e.to_string())?;
+                seq.lens.fill(tokens);
+                Ok(true)
+            })();
+            ckpts.clear(first);
+            return restored;
+        }
         // the lock order of `delta_forward`: the states, then the copies
         let mut store = self.states.lock().map_err(|_| "recurrent state lock poisoned")?;
         let mut ckpts = self.step_ckpts.lock().map_err(|_| "step checkpoint lock poisoned")?;
@@ -427,11 +529,43 @@ impl RustDecoder {
         }
     }
 
+    /// Prepare pooled device step-checkpoint buffers for every Inkling2 run that asked for checkpoints.
+    pub(super) fn prepare_ink2_step_checkpoints(
+        &self,
+        stream: &dyn crate::backend::Stream,
+        plan: &[super::DeltaPlanRun],
+    ) -> Result<(Vec<u64>, usize), String> {
+        let Some(backend) = self.backend.as_ref() else {
+            return Ok((Vec::new(), 0));
+        };
+        let mut store = self.device_states.lock().map_err(|_| "recurrent state lock poisoned")?;
+        let mut ckpts = self.step_ckpts.lock().map_err(|_| "step checkpoint lock poisoned")?;
+        if !ckpts.has_wants() {
+            return Ok((Vec::new(), 0));
+        }
+        let mut per_run = Vec::with_capacity(plan.len());
+        let mut stride = 0usize;
+        for run in plan {
+            let entries = ckpts.prepare_device(&**backend, stream, &mut store.free, run.first, run.position, run.n, run.buf.size)?;
+            if let Some(mx) = entries.iter().map(|&(i, _)| i + 1).max() {
+                stride = stride.max(mx);
+            }
+            per_run.push(entries);
+        }
+        if stride == 0 {
+            return Ok((Vec::new(), 0));
+        }
+        let mut ptrs = vec![0u64; plan.len() * stride];
+        for (r, entries) in per_run.into_iter().enumerate() {
+            for (i, addr) in entries {
+                ptrs[r * stride + i] = addr;
+            }
+        }
+        Ok((ptrs, stride))
+    }
+
     /// Forgets the recurrent state of a finished sequence.
     pub fn forget_state(&self, first: i64) {
-        if let Ok(mut c) = self.step_ckpts.lock() {
-            c.forget(first);
-        }
         if let Some(model) = &self.qwen4 {
             model.forget(first);
         }
@@ -442,6 +576,11 @@ impl RustDecoder {
             if let Some(old) = store.map.remove(&first) {
                 store.free.push(old.buf);
             }
+            if let Ok(mut c) = self.step_ckpts.lock() {
+                c.forget_with_pool(first, Some(&mut store.free));
+            }
+        } else if let Ok(mut c) = self.step_ckpts.lock() {
+            c.forget_with_pool(first, None);
         }
     }
 }

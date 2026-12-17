@@ -508,7 +508,8 @@ int fllm_rel_attention_launch(cudaStream_t s, const float *q, const float *rel, 
                               const int64_t *tables, const int64_t *lengths, int rows, int heads, int kv_heads, int hd, int d_rel, int extent, int window,
                               int log_floor, float log_alpha, float scale, int stride, int block_size);
 int fllm_conv_resid2_launch(cudaStream_t s, const void *runs, int nruns, int channels, int taps, size_t state_off,
-                            const float *x, const float *convw, const float *dyn, int dyn_heads, float out_scale, float *out);
+                            const float *x, const float *convw, const float *dyn, int dyn_heads, float out_scale, float *out,
+                            const uint64_t *ckpt_ptrs = nullptr, int ckpt_stride = 0);
 int fllm_rel_attention2_launch(cudaStream_t s, const float *q, const float *rel, const float *profile, const float *sinks,
                                const uint16_t *kpool, const uint16_t *vpool, float *out, const int64_t *tables,
                                const int64_t *lengths, int rows, int heads, int kv_heads, int hd, int d_rel, int extent, int window,

@@ -791,6 +791,23 @@ extern "C" {
         out: *mut f32,
     ) -> c_int;
     #[allow(clippy::too_many_arguments)]
+    fn fllm_cuda_conv_resid2_ckpt(
+        st: *mut RawStream,
+        runs: *const c_void,
+        nruns: c_int,
+        channels: c_int,
+        taps: c_int,
+        state_off: usize,
+        x: *const f32,
+        convw: *const f32,
+        dyn_w: *const f32,
+        dyn_heads: c_int,
+        out_scale: f32,
+        out: *mut f32,
+        ckpt_ptrs: *const u64,
+        ckpt_stride: c_int,
+    ) -> c_int;
+    #[allow(clippy::too_many_arguments)]
     fn fllm_cuda_rel_attention2(
         st: *mut RawStream,
         q: *const f32,
@@ -7096,6 +7113,24 @@ impl Stream for CudaStream {
         x: &DeviceBuffer,
         out: &mut DeviceBuffer,
     ) -> Result<(), BackendError> {
+        self.conv_resid2_ckpt(channels, taps, weights, dyn_weights, dyn_heads, out_scale, runs, state_offset, x, out, &[], 0)
+    }
+
+    fn conv_resid2_ckpt(
+        &mut self,
+        channels: usize,
+        taps: usize,
+        weights: &DeviceBuffer,
+        dyn_weights: Option<&DeviceBuffer>,
+        dyn_heads: usize,
+        out_scale: f32,
+        runs: &[DeltaRun<'_>],
+        state_offset: usize,
+        x: &DeviceBuffer,
+        out: &mut DeviceBuffer,
+        ckpt_ptrs: &[u64],
+        ckpt_stride: usize,
+    ) -> Result<(), BackendError> {
         if runs.is_empty() || channels == 0 {
             return Ok(());
         }
@@ -7107,6 +7142,9 @@ impl Stream for CudaStream {
             if dyn_heads == 0 || !channels.is_multiple_of(dyn_heads) || d.size < rows * dyn_heads * taps * 4 {
                 return Err(invalid("conv_resid2: dynamic weights do not match channels and heads"));
             }
+        }
+        if ckpt_stride > 0 && ckpt_ptrs.len() < runs.len() * ckpt_stride {
+            return Err(invalid("conv_resid2_ckpt: checkpoint pointer table too small"));
         }
         #[repr(C)]
         struct Ink2Run {
@@ -7128,8 +7166,9 @@ impl Stream for CudaStream {
                 })
             })
             .collect::<Result<Vec<_>, BackendError>>()?;
+        let ckpt_ptr = if ckpt_stride > 0 { ckpt_ptrs.as_ptr() } else { std::ptr::null() };
         check(unsafe {
-            fllm_cuda_conv_resid2(
+            fllm_cuda_conv_resid2_ckpt(
                 self.raw,
                 packed.as_ptr().cast(),
                 to_c(packed.len(), "runs")?,
@@ -7142,6 +7181,8 @@ impl Stream for CudaStream {
                 to_c(dyn_heads, "dyn_heads")?,
                 out_scale,
                 dev_ptr(out)?.cast(),
+                ckpt_ptr,
+                to_c(ckpt_stride, "ckpt_stride")?,
             )
         })
     }

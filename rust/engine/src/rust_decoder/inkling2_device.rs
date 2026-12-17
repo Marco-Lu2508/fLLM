@@ -328,6 +328,7 @@ impl RustDecoder {
         tables: &[i64],
         lengths: &[i64],
         plan: &[DeltaPlanRun],
+        ckpt: (&[u64], usize),
         dev_kv: &DeviceKvCache,
     ) -> Result<(), String> {
         let err = |e: crate::backend::BackendError| e.to_string();
@@ -464,7 +465,7 @@ impl RustDecoder {
             None => None,
         };
         stream
-            .conv_resid2(kv_dim, ic.conv_taps, &dl.k_conv, k_dyn.as_ref(), if k_dyn.is_some() { kv_heads } else { 0 }, if k_dyn.is_some() { dyn_scale } else { static_scale }, &runs, off_k, &k_pre, &mut k_conv)
+            .conv_resid2_ckpt(kv_dim, ic.conv_taps, &dl.k_conv, k_dyn.as_ref(), if k_dyn.is_some() { kv_heads } else { 0 }, if k_dyn.is_some() { dyn_scale } else { static_scale }, &runs, off_k, &k_pre, &mut k_conv, ckpt.0, ckpt.1)
             .map_err(err)?;
         if let Some(kd) = k_dyn {
             scratch.recycle(kd);
@@ -486,7 +487,7 @@ impl RustDecoder {
             None => None,
         };
         stream
-            .conv_resid2(kv_dim, ic.conv_taps, &dl.v_conv, v_dyn.as_ref(), if v_dyn.is_some() { kv_heads } else { 0 }, if v_dyn.is_some() { dyn_scale } else { static_scale }, &runs, off_v, &v_pre, &mut v_conv)
+            .conv_resid2_ckpt(kv_dim, ic.conv_taps, &dl.v_conv, v_dyn.as_ref(), if v_dyn.is_some() { kv_heads } else { 0 }, if v_dyn.is_some() { dyn_scale } else { static_scale }, &runs, off_v, &v_pre, &mut v_conv, ckpt.0, ckpt.1)
             .map_err(err)?;
         if let Some(vd) = v_dyn {
             scratch.recycle(vd);
@@ -532,7 +533,7 @@ impl RustDecoder {
         stream.quantized_linear(&mut o_out, &attn_out, &dl.o, dl.o.bias.as_ref()).map_err(err)?;
         scratch.recycle(attn_out);
         stream
-            .conv_resid2(hidden, ic.conv_taps, &dl.attn_post_conv, None, 0, static_scale, &runs, off_a, &o_out, &mut attn_delta)
+            .conv_resid2_ckpt(hidden, ic.conv_taps, &dl.attn_post_conv, None, 0, static_scale, &runs, off_a, &o_out, &mut attn_delta, ckpt.0, ckpt.1)
             .map_err(err)?;
         scratch.recycle(o_out);
 
@@ -572,7 +573,7 @@ impl RustDecoder {
 
         let mut ffn_delta = scratch.acquire(rows * hidden * 4).map_err(err)?;
         stream
-            .conv_resid2(hidden, ic.conv_taps, &dl.ffn_post_conv, None, 0, static_scale, &runs, off_f, &moe_out, &mut ffn_delta)
+            .conv_resid2_ckpt(hidden, ic.conv_taps, &dl.ffn_post_conv, None, 0, static_scale, &runs, off_f, &moe_out, &mut ffn_delta, ckpt.0, ckpt.1)
             .map_err(err)?;
         scratch.recycle(moe_out);
 
@@ -603,6 +604,12 @@ impl RustDecoder {
         let ic = cfg.inkling2.as_ref().ok_or("Inkling2 config missing")?;
         let (rows, hidden) = (positions.len(), cfg.hidden);
         let plan = self.state_plan(cfg.layers, self.ink2_layer_bytes(), tables, lengths)?;
+        let (ckpt_ptrs, ckpt_stride) = if !recording {
+            self.prepare_ink2_step_checkpoints(stream, &plan)?
+        } else {
+            (Vec::new(), 0)
+        };
+        let ckpt = (ckpt_ptrs.as_slice(), ckpt_stride);
         let mut blocks: Vec<DeviceBuffer> = Vec::new();
         let mut visit = 0usize;
 
@@ -612,7 +619,7 @@ impl RustDecoder {
                     self.record_layer_tap_device(visit, stream, scratch, cur, rows)?;
                 }
                 visit += 1;
-                self.ink2_visit_device(stream, scratch, di, il, il, cur, &mut blocks, None, None, slots, tables, lengths, &plan, dev_kv)?;
+                self.ink2_visit_device(stream, scratch, di, il, il, cur, &mut blocks, None, None, slots, tables, lengths, &plan, ckpt, dev_kv)?;
             }
             let mut prelude = scratch.acquire(rows * hidden * 4).map_err(err)?;
             stream.copy_buffer(&mut prelude, cur).map_err(err)?;
@@ -660,7 +667,7 @@ impl RustDecoder {
                     }
                     visit += 1;
                     if pass == 0 {
-                        self.ink2_visit_device(stream, scratch, di, il, ip, cur, &mut blocks, None, None, slots, tables, lengths, &plan, dev_kv)?;
+                        self.ink2_visit_device(stream, scratch, di, il, ip, cur, &mut blocks, None, None, slots, tables, lengths, &plan, ckpt, dev_kv)?;
                     } else {
                         let ll = &di.loop_layers[ip - ic.loop_start];
                         let bo = bank_out.as_ref().ok_or("missing bank_out")?;
@@ -668,7 +675,7 @@ impl RustDecoder {
                         states.push(bo);
                         let mut msgs = scratch.acquire(4 * rows * hidden * 4).map_err(err)?;
                         stream.ink2_mix(&mut msgs, &states, &ll.msg_query, rows, 4, hidden, 1e-6).map_err(err)?;
-                        self.ink2_visit_device(stream, scratch, di, il, ip, cur, &mut blocks, Some(&msgs), Some(ll), slots, tables, lengths, &plan, dev_kv)?;
+                        self.ink2_visit_device(stream, scratch, di, il, ip, cur, &mut blocks, Some(&msgs), Some(ll), slots, tables, lengths, &plan, ckpt, dev_kv)?;
                         scratch.recycle(msgs);
                     }
                 }
@@ -689,7 +696,7 @@ impl RustDecoder {
                     self.record_layer_tap_device(visit, stream, scratch, cur, rows)?;
                 }
                 visit += 1;
-                self.ink2_visit_device(stream, scratch, di, il, il, cur, &mut blocks, None, None, slots, tables, lengths, &plan, dev_kv)?;
+                self.ink2_visit_device(stream, scratch, di, il, il, cur, &mut blocks, None, None, slots, tables, lengths, &plan, ckpt, dev_kv)?;
             }
         } else {
             for il in 0..ic.phys_layers {
@@ -697,7 +704,7 @@ impl RustDecoder {
                     self.record_layer_tap_device(visit, stream, scratch, cur, rows)?;
                 }
                 visit += 1;
-                self.ink2_visit_device(stream, scratch, di, il, il, cur, &mut blocks, None, None, slots, tables, lengths, &plan, dev_kv)?;
+                self.ink2_visit_device(stream, scratch, di, il, il, cur, &mut blocks, None, None, slots, tables, lengths, &plan, ckpt, dev_kv)?;
             }
         }
 
