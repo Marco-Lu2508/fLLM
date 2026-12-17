@@ -1,0 +1,513 @@
+{
+  "schema": 1,
+  "script": "scripts/colab/verify_all.py",
+  "generated": "2026-12-17T14:27:08Z",
+  "mode": "gpu",
+  "binary": {
+    "source": "--binary",
+    "sha256": "24d5c90bb1b2ac2ac484ebe59cbe726c724a220fc7e5390c2922ea502433f10f"
+  },
+  "hardware": {
+    "gpus": [
+      {
+        "name": "Tesla T4",
+        "driver": "580.82.07",
+        "memory": "15360 MiB",
+        "compute_cap": "7.5"
+      }
+    ],
+    "compute_capability": 75,
+    "gates": {
+      "cuda_graphs": true,
+      "fp8_kv": false,
+      "fa3_hopper": false,
+      "nvfp4": false
+    }
+  },
+  "steps": [
+    {
+      "key": "acquire",
+      "name": "Acquire binary",
+      "status": "PASS",
+      "detail": "--binary",
+      "seconds": 0.0,
+      "warnings": [],
+      "data": {
+        "path": "/content/fllm-rs"
+      }
+    },
+    {
+      "key": "hw",
+      "name": "Hardware",
+      "status": "PASS",
+      "detail": "1 GPU(s): Tesla T4 (driver 580.82.07, 15360 MiB, CC 7.5)",
+      "seconds": 0.0,
+      "warnings": [
+        "gated checks: FP8 KV off (needs sm_89+), Hopper/FA3 paths off (needs sm_90), NVFP4 off (needs sm_120)"
+      ],
+      "data": {
+        "gpus": [
+          {
+            "name": "Tesla T4",
+            "driver": "580.82.07",
+            "memory": "15360 MiB",
+            "compute_cap": "7.5"
+          }
+        ],
+        "cc": 75,
+        "gates": {
+          "cuda_graphs": true,
+          "fp8_kv": false,
+          "fa3_hopper": false,
+          "nvfp4": false
+        }
+      }
+    },
+    {
+      "key": "binary",
+      "name": "Binary",
+      "status": "PASS",
+      "detail": "--binary (249 MB, sha256 24d5c90bb1b2ac2a...)",
+      "seconds": 0.9,
+      "warnings": [],
+      "data": {
+        "path": "/content/fllm-rs",
+        "sha256": "24d5c90bb1b2ac2ac484ebe59cbe726c724a220fc7e5390c2922ea502433f10f",
+        "size_bytes": 260807352,
+        "source": "--binary"
+      }
+    },
+    {
+      "key": "devices",
+      "name": "Devices",
+      "status": "PASS",
+      "detail": "compiled backends: cpu, vulkan, metal, dx12, opengl, wgpu, cuda, npu",
+      "seconds": 1.1,
+      "warnings": [],
+      "data": {
+        "backends": [
+          "cpu",
+          "vulkan",
+          "metal",
+          "dx12",
+          "opengl",
+          "wgpu",
+          "cuda",
+          "npu"
+        ]
+      }
+    },
+    {
+      "key": "selftest",
+      "name": "selftest-gpu",
+      "status": "PASS",
+      "detail": "3027 checks, 0 failed, 132 skipped (unsupported), 2895 ok; e.g. fp8blk/fp8b w8a8 256x128 batch 17: the FP8 tensor cores start at sm_89 | fp8blk/fp8b w8a8 256x128 batch 33 +bias: the FP8 tensor cores start at sm_89 | fp8blk/fp8b w8a8 256x128 batch 64: the FP8 tensor cores start at sm_89",
+      "seconds": 415.0,
+      "warnings": [],
+      "data": {
+        "json": "/content/fllm_verify/logs/selftest-gpu.json",
+        "checks": 3027,
+        "failed": 0,
+        "skipped": 132,
+        "ok_count": 2895,
+        "backend": "cuda",
+        "device": "Tesla T4",
+        "error": null,
+        "groups": {
+          "delta": {
+            "checks": 9,
+            "ok": 9,
+            "failed": 0,
+            "skipped": 0
+          },
+          "kda": {
+            "checks": 5,
+            "ok": 5,
+            "failed": 0,
+            "skipped": 0
+          },
+          "rwkv": {
+            "checks": 8,
+            "ok": 8,
+            "failed": 0,
+            "skipped": 0
+          },
+          "arch": {
+            "checks": 143,
+            "ok": 143,
+            "failed": 0,
+            "skipped": 0
+          },
+          "linear": {
+            "checks": 884,
+            "ok": 864,
+            "failed": 0,
+            "skipped": 20
+          },
+          "embedding": {
+            "checks": 18,
+            "ok": 18,
+            "failed": 0,
+            "skipped": 0
+          },
+          "norm": {
+            "checks": 39,
+            "ok": 39,
+            "failed": 0,
+            "skipped": 0
+          },
+          "rope": {
+            "checks": 4,
+            "ok": 4,
+            "failed": 0,
+            "skipped": 0
+          },
+          "activation": {
+            "checks": 12,
+            "ok": 12,
+            "failed": 0,
+            "skipped": 0
+          },
+          "kv": {
+            "checks": 30,
+            "ok": 30,
+            "failed": 0,
+            "skipped": 0
+          },
+          "attention": {
+            "checks": 429,
+            "ok": 429,
+            "failed": 0,
+            "skipped": 0
+          },
+          "sampling": {
+            "checks": 24,
+            "ok": 21,
+            "failed": 0,
+            "skipped": 3
+          },
+          "host": {
+            "checks": 12,
+            "ok": 12,
+            "failed": 0,
+            "skipped": 0
+          },
+          "moe": {
+            "checks": 230,
+            "ok": 224,
+            "failed": 0,
+            "skipped": 6
+          },
+          "fuse": {
+            "checks": 114,
+            "ok": 114,
+            "failed": 0,
+            "skipped": 0
+          },
+          "encoder": {
+            "checks": 8,
+            "ok": 8,
+            "failed": 0,
+            "skipped": 0
+          },
+          "prefill": {
+            "checks": 39,
+            "ok": 39,
+            "failed": 0,
+            "skipped": 0
+          },
+          "actdtype": {
+            "checks": 118,
+            "ok": 117,
+            "failed": 0,
+            "skipped": 1
+          },
+          "smallm": {
+            "checks": 56,
+            "ok": 44,
+            "failed": 0,
+            "skipped": 12
+          },
+          "w8a8": {
+            "checks": 48,
+            "ok": 12,
+            "failed": 0,
+            "skipped": 36
+          },
+          "fp8blk": {
+            "checks": 304,
+            "ok": 264,
+            "failed": 0,
+            "skipped": 40
+          },
+          "hattn": {
+            "checks": 28,
+            "ok": 21,
+            "failed": 0,
+            "skipped": 7
+          },
+          "hmla": {
+            "checks": 96,
+            "ok": 96,
+            "failed": 0,
+            "skipped": 0
+          },
+          "mlx": {
+            "checks": 264,
+            "ok": 264,
+            "failed": 0,
+            "skipped": 0
+          },
+          "hgemm": {
+            "checks": 98,
+            "ok": 98,
+            "failed": 0,
+            "skipped": 0
+          },
+          "fp4sm100": {
+            "checks": 7,
+            "ok": 0,
+            "failed": 0,
+            "skipped": 7
+          }
+        },
+        "failed_lines": [
+          "fp8blk/fp8b w8a8 256x128 batch 17: the FP8 tensor cores start at sm_89",
+          "fp8blk/fp8b w8a8 256x128 batch 33 +bias: the FP8 tensor cores start at sm_89",
+          "fp8blk/fp8b w8a8 256x128 batch 64: the FP8 tensor cores start at sm_89",
+          "fp8blk/fp8b w8a8 256x128 batch 129 +bias: the FP8 tensor cores start at sm_89",
+          "fp8blk/fp8b w8a8 256x128 batch 300: the FP8 tensor cores start at sm_89",
+          "fp8blk/fp8b w8a8 384x1024 batch 17: the FP8 tensor cores start at sm_89",
+          "fp8blk/fp8b w8a8 384x1024 batch 33 +bias: the FP8 tensor cores start at sm_89",
+          "fp8blk/fp8b w8a8 384x1024 batch 64: the FP8 tensor cores start at sm_89",
+          "fp8blk/fp8b w8a8 384x1024 batch 129 +bias: the FP8 tensor cores start at sm_89",
+          "fp8blk/fp8b w8a8 384x1024 batch 300: the FP8 tensor cores start at sm_89"
+        ]
+      }
+    },
+    {
+      "key": "selftestcpu",
+      "name": "selftest-cpu",
+      "status": "SKIP",
+      "detail": "GPU mode: CPU tiers are not the target here; use --cpu-only",
+      "seconds": 0.0,
+      "warnings": [],
+      "data": {}
+    },
+    {
+      "key": "dense",
+      "name": "Dense Q4_K_M",
+      "status": "PASS",
+      "detail": "identical greedy text on cuda and cpu (32 tokens): ' Paris. The capital of Italy is Rome. The capital of Spain i'",
+      "seconds": 38.2,
+      "warnings": [],
+      "data": {
+        "text": " Paris. The capital of Italy is Rome. The capital of Spain is Madrid. The capital of Portugal is Lisbon. The capital of Germany is Berlin. The capital",
+        "text_cpu": " Paris. The capital of Italy is Rome. The capital of Spain is Madrid. The capital of Portugal is Lisbon. The capital of Germany is Berlin. The capital"
+      }
+    },
+    {
+      "key": "moe",
+      "name": "MoE Q4_K_M",
+      "status": "PASS",
+      "detail": "greedy text differs at a near tie (token 3: ' The' on one device, ' Hydro' on the other, 0.017 and 0.166 nats apart on the two devices (limit 0.25): a near tie, not a defect); cuda: ' oxygen atoms. The hydrogen atoms bond with oxygen atoms to ', cpu: ' oxygen atoms. Hydrogen is the lightest and most abundant el'",
+      "seconds": 39.3,
+      "warnings": [],
+      "data": {
+        "text": " oxygen atoms. The hydrogen atoms bond with oxygen atoms to form water molecules. The bonds between the atoms are called chemical bonds.\n\nWater molecules are attracted to",
+        "near_tie": "token 3: ' The' on one device, ' Hydro' on the other, 0.017 and 0.166 nats apart on the two devices (limit 0.25): a near tie, not a defect"
+      }
+    },
+    {
+      "key": "import",
+      "name": "GPTQ import",
+      "status": "PASS",
+      "detail": "imported Qwen2.5-1.5B-Instruct-GPTQ-Int4, identical greedy text on cuda and cpu (24 tokens)",
+      "seconds": 65.2,
+      "warnings": [],
+      "data": {
+        "text": " Paris, and the largest city in France is also Paris. Is this statement correct? To determine whether the statement \"the",
+        "converted_lines": [
+          "2026-12-17T14:06:42.537610Z  INFO fllm_rs: Rust decoder forward pass enabled (packed quantized weights, paged f16 KV)"
+        ]
+      }
+    },
+    {
+      "key": "nvfp4",
+      "name": "NVFP4 import",
+      "status": "SKIP",
+      "detail": "no small public NVFP4 test checkpoint configured; set FLLM_VERIFY_NVFP4_MODEL=<hf repo> to enable this check",
+      "seconds": 0.0,
+      "warnings": [],
+      "data": {}
+    },
+    {
+      "key": "speed",
+      "name": "Speed vs reference",
+      "status": "PASS",
+      "detail": "decode 322.0/335.4/226.9 tok/s, prefill 2614/2860/2591 tok/s at 355/1863/8000",
+      "seconds": 24.3,
+      "warnings": [],
+      "data": {
+        "measurements": {
+          "355": {
+            "prompt_tokens": 352,
+            "prefill_seconds": 0.135,
+            "prefill_tps": 2614.4,
+            "decode_tps": 322.0,
+            "generated_tokens": 65
+          },
+          "1863": {
+            "prompt_tokens": 1837,
+            "prefill_seconds": 0.642,
+            "prefill_tps": 2860.4,
+            "decode_tps": 335.4,
+            "generated_tokens": 65
+          },
+          "8000": {
+            "prompt_tokens": 7801,
+            "prefill_seconds": 3.011,
+            "prefill_tps": 2591.0,
+            "decode_tps": 226.9,
+            "generated_tokens": 65
+          }
+        },
+        "graph_state_lines": [
+          "[fllm-rs] CUDA graphs for decode steps: on (FLLM_CUDA_GRAPH=0 switches them off)"
+        ],
+        "reference_card": [
+          "T4"
+        ],
+        "reference_model": null
+      }
+    },
+    {
+      "key": "cudagraph",
+      "name": "CUDA graphs",
+      "status": "PASS",
+      "detail": "texts identical with graphs off/on; [fllm-rs] CUDA graphs for decode steps: on (FLLM_CUDA_GRAPH=0 switches them off)",
+      "seconds": 24.4,
+      "warnings": [
+        "no 'CUDA graphs' line seen with FLLM_CUDA_GRAPH=0",
+        "graph-off text differs from the CPU text recorded in the dense step (prompt/length differ, so this is informational)"
+      ],
+      "data": {
+        "state_lines": {
+          "0": [],
+          "1": [
+            "[fllm-rs] CUDA graphs for decode steps: on (FLLM_CUDA_GRAPH=0 switches them off)",
+            "[fllm-rs] CUDA graph recorded for 1 rows",
+            "[fllm-rs] CUDA graph recorded for 1 rows"
+          ]
+        },
+        "text": " Paris. The capital of Italy is Rome. The capital of Spain is Madrid."
+      }
+    },
+    {
+      "key": "spec",
+      "name": "Spec decoding",
+      "status": "PASS",
+      "detail": "greedy text identical with and without --speculative-lookup 4",
+      "seconds": 26.1,
+      "warnings": [],
+      "data": {
+        "text": " (I think I need to take a break from this exercise. My brain is starting to hurt!) \n\nI hope you enjoyed this exercise in repetition. I certainly did not. I think I need to go find a quiet place to sit and"
+      }
+    },
+    {
+      "key": "dspine",
+      "name": "DSpine speculative",
+      "status": "PASS",
+      "detail": "Qwen/Qwen3-8B + tencent/Qwen3-8B-DSpine-b16: greedy exact match",
+      "seconds": 1031.5,
+      "warnings": [],
+      "data": {
+        "target": "Qwen/Qwen3-8B",
+        "draft": "tencent/Qwen3-8B-DSpine-b16",
+        "quant": [
+          "--quant",
+          "q4_k_m"
+        ],
+        "text": " Paris. The capital of Italy is Rome. The capital of Spain is Madrid. The capital of Germany is Berlin. The capital of Belgium is Brussels. The capital"
+      }
+    },
+    {
+      "key": "fp8kv",
+      "name": "FP8 KV cache",
+      "status": "SKIP",
+      "detail": "FP8 KV cache needs sm_89+ (this GPU is sm_75)",
+      "seconds": 0.0,
+      "warnings": [],
+      "data": {}
+    },
+    {
+      "key": "actdtype",
+      "name": "FP16 activations",
+      "status": "PASS",
+      "detail": "generated with FLLM_ACT_DTYPE=f16: ' Paris. The capital of Italy is Rome. Th'",
+      "seconds": 18.6,
+      "warnings": [],
+      "data": {
+        "text": " Paris. The capital of Italy is Rome. The capital of Spain is Madrid."
+      }
+    },
+    {
+      "key": "vision",
+      "name": "Vision model",
+      "status": "PASS",
+      "detail": "image embeddings endpoint answered (models); chat answer: ' Blue, green, yellow, orange, red, purple.'",
+      "seconds": 61.2,
+      "warnings": [],
+      "data": {
+        "chat_ok": true,
+        "diagnostics_keys": [
+          "data",
+          "dimensions",
+          "engine",
+          "model",
+          "tokens"
+        ]
+      }
+    },
+    {
+      "key": "embed",
+      "name": "Embeddings",
+      "status": "PASS",
+      "detail": "two embeddings, length 384, cosine 0.600",
+      "seconds": 1.3,
+      "warnings": [],
+      "data": {
+        "dim": 384,
+        "cosine": 0.5997
+      }
+    },
+    {
+      "key": "media",
+      "name": "Image & Video generation",
+      "status": "PASS",
+      "detail": "generated 128x128 PNG (24060 B on Tesla T4:0), 4-frame GIF+AVI, and ChatML recipe",
+      "seconds": 12.6,
+      "warnings": [],
+      "data": {
+        "png_bytes": 24060,
+        "device": "Tesla T4:0",
+        "video_frames": 4,
+        "recipe_examples": 1
+      }
+    },
+    {
+      "key": "multigpu",
+      "name": "Multi-GPU",
+      "status": "SKIP",
+      "detail": "single GPU (Colab has one); multi-GPU self test needs 2+ devices",
+      "seconds": 0.0,
+      "warnings": [],
+      "data": {}
+    }
+  ],
+  "summary": {
+    "pass": 16,
+    "fail": 0,
+    "skip": 4
+  }
+}

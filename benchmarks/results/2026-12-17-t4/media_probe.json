@@ -1,0 +1,40 @@
+{
+  "image": {
+    "elapsed_s": 0.016,
+    "device": "Tesla T4:0",
+    "keys": [
+      "b64_json",
+      "device",
+      "elapsed_ms",
+      "family",
+      "revised_prompt",
+      "seed",
+      "url",
+      "weight_source"
+    ]
+  },
+  "video": {
+    "elapsed_s": 0.06,
+    "device": "Tesla T4:0",
+    "frames": 4,
+    "gif_url": "/api/studio/media/file/vid_gen_0f249446aed00001.gif",
+    "avi_url": "/api/studio/media/file/vid_gen_0f249446aed00001.avi",
+    "keys": [
+      "avi_url",
+      "b64_gif",
+      "b64_preview_png",
+      "device",
+      "elapsed_ms",
+      "family",
+      "fps",
+      "frames",
+      "height",
+      "id",
+      "preview_url",
+      "seed",
+      "url",
+      "weight_source",
+      "width"
+    ]
+  }
+}

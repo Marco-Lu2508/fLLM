@@ -1,0 +1,56 @@
+[
+  {
+    "name": "fllm_nodraft",
+    "probe_sample": "The user asks: \"Run 7: count the words of this text and then count to twenty. The quick brown fox jumps over the lazy do",
+    "cells": {
+      "u1": {
+        "total_tok_s": 32.66,
+        "each_tok_s": 32.67,
+        "first_s": 0.503,
+        "comp_toks": 64
+      },
+      "u4": {
+        "total_tok_s": 54.38,
+        "each_tok_s": 13.63,
+        "first_s": 1.269,
+        "comp_toks": 256
+      }
+    }
+  },
+  {
+    "name": "fllm_dspark",
+    "probe_sample": "The user asks: \"Run 7: count the words of this text and then count to twenty. The quick brown fox jumps over the lazy do",
+    "cells": {
+      "u1": {
+        "total_tok_s": 44.59,
+        "each_tok_s": 44.6,
+        "first_s": 0.542,
+        "comp_toks": 64
+      },
+      "u4": {
+        "total_tok_s": 73.65,
+        "each_tok_s": 18.7,
+        "first_s": 1.396,
+        "comp_toks": 256
+      }
+    }
+  },
+  {
+    "name": "llama_server",
+    "probe_sample": "The user asks: \"Run 7: count the words of this text and then count to twenty. The quick brown fox jumps over the lazy do",
+    "cells": {
+      "u1": {
+        "total_tok_s": 30.86,
+        "each_tok_s": 30.87,
+        "first_s": 0.571,
+        "comp_toks": 64
+      },
+      "u4": {
+        "total_tok_s": 47.23,
+        "each_tok_s": 11.86,
+        "first_s": 1.822,
+        "comp_toks": 256
+      }
+    }
+  }
+]

@@ -51,3 +51,7 @@ python3 scripts/bench.py --target fllm=http://127.0.0.1:8099 --model tiny \
 Those numbers describe a random tiny model on a CPU and say nothing about how fast fLLM is with a real model. What they do
 show is that the client speaks the same streaming protocol a real run uses, measures TTFT from the first byte of the stream,
 and writes a JSON file. Replace the target with your model and the numbers become meaningful.
+
+## Saved results
+
+- [2026-12-17 Tesla T4](results/2026-12-17-t4/README.md) ([full report](../docs/colab-t4-2026-12.md)) — `verify_all.py` (16 PASS, 0 FAIL, 4 SKIP), `/v1/images|videos/generations` on `Tesla T4:0`, `Inkling-2-Mini-UD-IQ2_XXS` + DSpark vs. `llama.cpp`, HF vs. vLLM/SGLang (`27/27`), GGUF vs. `llama.cpp` (`27/27`).

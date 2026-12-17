@@ -38,7 +38,7 @@ Start with the [README](../README.md) for what fLLM is and its current status. T
 * [AMD GPUs (ROCm / HIP): supported families, generic targets, overrides, how to report a result](hip.md)
 * [CPU kernels](cpu-kernels.md), [Arm](cpu-arm.md), [AVX-512 and AMX](cpu-avx512-amx.md)
 * [CUDA Q4_K prompt GEMM](cuda-qgemm4k.md), [performance notes](performance-notes.md)
-* [Benchmarking](benchmarking.md)
+* [Benchmarking](benchmarking.md) and [Tesla T4 verification & benchmarks (2026-12-17)](colab-t4-2026-12.md)
 
 ## Verification and test levels
 

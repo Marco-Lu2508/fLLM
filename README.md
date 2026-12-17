@@ -202,6 +202,7 @@ Details: [docs/quantization.md](docs/quantization.md), [docs/user/quants-and-for
 
 ### Hardware and performance
 
+Tesla T4 GPU verification (`16 PASS, 0 FAIL, 4 SKIP`) and comparison vs. vLLM `0.35.0`, SGLang `1.0.0`, and `llama.cpp` (including `Inkling-2-Mini-UD-IQ2_XXS` + DSpark): [Tesla T4 benchmarks (2026-12-17)](docs/colab-t4-2026-12.md) ([raw JSONs](benchmarks/results/2026-12-17-t4/README.md)).
 Paired CUDA follow-up measurements (L4 Q2_K concurrency, exact server token counts,
 cache/speculation controls, numerical limits): [Colab kernel follow-up](docs/colab-kernel-fixes-2026-11.md).
 fLLM against vLLM and SGLang on one A100 (Qwen2.5-7B bf16 and AWQ INT4, 1 and 16 users): [GPU against vLLM and SGLang](docs/gpu-vs-vllm-sglang-2026-11.md). fLLM is behind the best engine in all eight cells there (0.14x to 0.88x).
