@@ -732,7 +732,11 @@ fn body_minimax_m2(payload: &str) -> Result<Vec<RawCall>, String> {
 }
 
 fn body_dsml(payload: &str) -> Result<Vec<RawCall>, String> {
-    invoke_calls(payload, "｜DSML｜")
+    if payload.contains("<｜ DSML ｜invoke") {
+        invoke_calls(payload, "｜ DSML ｜")
+    } else {
+        invoke_calls(payload, "｜DSML｜")
+    }
 }
 
 /// MiniCPM5: ` name="F"><param name="K">V</param>…` after the `<function` token. A value
@@ -1356,7 +1360,10 @@ const DSML_V32_PAIRS: &[MarkerPair] = &[(
     "<｜DSML｜function_calls>",
     Some("</｜DSML｜function_calls>"),
 )];
-const DSML_V4_PAIRS: &[MarkerPair] = &[("<｜DSML｜tool_calls>", Some("</｜DSML｜tool_calls>"))];
+const DSML_V4_PAIRS: &[MarkerPair] = &[
+    ("<｜DSML｜tool_calls>", Some("</｜DSML｜tool_calls>")),
+    ("<｜ DSML ｜tool_calls>", Some("</｜ DSML ｜tool_calls>")),
+];
 const K2HORIZON_PAIRS: &[MarkerPair] = &[
     ("<ifm|tool_calls>", Some("</ifm|tool_calls>")),
     ("<ifm|tool_call>", Some("</ifm|tool_call>")),
@@ -1940,7 +1947,7 @@ const NAMES: &[(&str, &[&str])] = &[
         &["deepseek_v3", "deepseek_v31", "deepseek-r1", "r1"],
     ),
     ("deepseek_v32", &["deepseek_v3.2", "dsml"]),
-    ("deepseek_v4", &["deepseek-v4"]),
+    ("deepseek_v4", &["deepseek-v4", "deepseek_v41", "deepseek-v4.1", "deepseek_v4.1"]),
     ("kimi", &["kimi_k2", "kimi-k2", "k2"]),
     ("gpt_oss", &["gpt-oss", "gptoss", "harmony", "openai"]),
     ("gemma4", &["gemma", "gemma-4"]),
@@ -2047,7 +2054,9 @@ pub fn select(
     const BY_TEMPLATE: &[(&str, &str)] = &[
         ("<ifm|tool_calls>", "k2horizon"),
         ("<param name=", "minicpm"),
+        ("<｜tool_calls_section_begin｜>", "kimi"),
         ("<|tool_calls_section_begin|>", "kimi"),
+        ("DSML ｜tool_calls", "deepseek_v4"),
         ("DSML｜tool_calls", "deepseek_v4"),
         ("DSML｜function_calls", "deepseek_v32"),
         ("<｜tool▁calls▁begin｜>", "deepseek"),
@@ -2086,6 +2095,8 @@ pub fn select(
     }
     let arch = arch.to_ascii_lowercase();
     const BY_ARCH: &[(&str, &str)] = &[
+        ("deepseek_v41", "deepseek_v4"),
+        ("deepseek4", "deepseek_v4"),
         ("gpt-oss", "gpt_oss"),
         ("gptoss", "gpt_oss"),
         ("minicpm", "minicpm"),
@@ -2856,5 +2867,22 @@ mod tests {
         let out = extract_filtered(p.as_ref(), text, true, &|c| c.name == "weather");
         assert!(out.calls.is_empty());
         assert_eq!(out.content, text);
+    }
+
+    #[test]
+    fn deepseek_v41_spaced_dsml_and_aliases() {
+        for name in ["deepseek_v4", "deepseek_v41", "deepseek-v4.1", "deepseek_v4.1"] {
+            assert_eq!(by_name(name).unwrap().id(), "deepseek_v4");
+        }
+        assert_eq!(
+            select("deepseek_v41_text", "<｜ DSML ｜tool_calls>", None).unwrap().id(),
+            "deepseek_v4"
+        );
+        assert_eq!(select("deepseek_v41", "", None).unwrap().id(), "deepseek_v4");
+        let text = "Let me check.<｜ DSML ｜tool_calls>\n<｜ DSML ｜invoke name=\"get_weather\">\n<｜ DSML ｜parameter name=\"city\" string=\"true\">Berlin</｜ DSML ｜parameter>\n</｜ DSML ｜invoke>\n</｜ DSML ｜tool_calls>";
+        let out = run(parser("deepseek_v41").as_ref(), text);
+        assert_eq!(out.content, "Let me check.");
+        assert_eq!(names(&out), ["get_weather"]);
+        assert_eq!(args(&out.calls[0]), json!({"city": "Berlin"}));
     }
 }

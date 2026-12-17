@@ -14,8 +14,10 @@ What the headless agent did in the last N days (default 30), from the sessions i
 tool, edited files, folders and a rough token count (characters / 4, not the model's own count). `fllm-rs usage` is the same.";
 
 pub const SESSIONS_HELP: &str = "usage: fllm-rs sessions list [--profile NAME]
+       fllm-rs sessions fork SRC [DEST] [--profile NAME]
        fllm-rs sessions search QUERY [--url URL] [--api-key KEY] [--limit N]
-list shows the saved agent sessions (resume one with `fllm-rs agent --resume NAME`). search asks the running server for the
+list shows the saved agent sessions (resume one with `fllm-rs agent --resume NAME`). fork duplicates SRC into a new session
+without modifying SRC (leaving it ready for `fllm-rs agent --resume DEST`). search asks the running server for the
 best matches over all stored chats and code sessions (the same index the agent tool `session_search` uses).";
 
 fn arg(args: &[String], name: &str) -> Option<String> {
@@ -299,6 +301,28 @@ pub fn sessions(args: &[String]) -> Result<i32, String> {
             }
             Ok(0)
         }
+        Some("fork") => {
+            let positional: Vec<&str> = args[1..]
+                .iter()
+                .filter(|a| !a.starts_with("--"))
+                .map(String::as_str)
+                .collect();
+            let src = positional
+                .first()
+                .copied()
+                .ok_or("sessions fork needs SRC [DEST]")?;
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs() as i64);
+            let dest = positional
+                .get(1)
+                .map(|s| (*s).to_owned())
+                .unwrap_or_else(|| crate::agent_extras::fresh_session_name(now));
+            let base = crate::agent_cli::profile_base(arg(args, "--profile").as_deref())?;
+            fork_session_in(&base, src, &dest, now)?;
+            println!("{dest}");
+            Ok(0)
+        }
         Some("search") => {
             let query: Vec<&str> = args[1..].iter().take_while(|a| !a.starts_with("--")).map(String::as_str).collect();
             if query.is_empty() {
@@ -322,6 +346,30 @@ pub fn sessions(args: &[String]) -> Result<i32, String> {
             Ok(i32::from(!args.is_empty() && args[0] != "--help" && args[0] != "-h"))
         }
     }
+}
+
+pub(crate) fn fork_session_in(base: &std::path::Path, src: &str, dest: &str, now: i64) -> Result<(), String> {
+    if !crate::agent_cli::valid_session_name(src) {
+        return Err("invalid source session name".into());
+    }
+    if !crate::agent_cli::valid_session_name(dest) {
+        return Err("invalid destination session name".into());
+    }
+    if src == dest {
+        return Err("destination session name must differ from source".into());
+    }
+    let src_path = crate::agent_cli::session_file(base, src);
+    let raw = std::fs::read_to_string(&src_path).map_err(|e| format!("cannot read session '{src}': {e}"))?;
+    let mut doc: Value = serde_json::from_str(&raw).map_err(|e| format!("session '{src}' is damaged: {e}"))?;
+    let messages = doc["messages"]
+        .as_array()
+        .cloned()
+        .ok_or_else(|| format!("session '{src}' has no messages"))?;
+    if let Some(obj) = doc.as_object_mut() {
+        obj.insert("forked_from".into(), json!(src));
+        obj.insert("updated".into(), json!(now));
+    }
+    crate::agent_cli::save_session_with(base, dest, &messages, doc)
 }
 
 #[cfg(test)]
@@ -379,6 +427,39 @@ mod tests {
         std::fs::write(dir.join("proj/.fllm/permissions.json"), "{no").unwrap();
         let bad = local_checks(&dir.join("studio"), &dir.join("proj"));
         assert!(bad.iter().any(|c| c.level == "fail" && c.text.contains("not valid JSON")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sessions_fork_copies_messages_without_modifying_source() {
+        let dir = std::env::temp_dir().join(format!("fllm-sessions-fork-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let original = vec![
+            json!({"role": "user", "content": "first"}),
+            json!({"role": "assistant", "content": "reply"}),
+        ];
+        crate::agent_cli::save_session_with(
+            &dir,
+            "run-src",
+            &original,
+            json!({"folder": "/work", "updated": 100}),
+        )
+        .unwrap();
+
+        fork_session_in(&dir, "run-src", "run-branch", 200).unwrap();
+
+        let src_loaded = crate::agent_cli::load_session_in(&dir, "run-src").unwrap();
+        let forked_raw: Value = serde_json::from_str(
+            &std::fs::read_to_string(crate::agent_cli::session_file(&dir, "run-branch")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(src_loaded, original);
+        assert_eq!(forked_raw["messages"], json!(original));
+        assert_eq!(forked_raw["forked_from"], "run-src");
+        assert_eq!(forked_raw["updated"], 200);
+        assert!(fork_session_in(&dir, "missing", "run-branch2", 200).is_err());
+        assert!(fork_session_in(&dir, "run-src", "run-src", 200).is_err());
+        assert!(fork_session_in(&dir, "../bad", "run-branch2", 200).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

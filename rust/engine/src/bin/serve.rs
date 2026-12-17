@@ -1734,7 +1734,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     if preemption_swap {
         let c = runtime.model.config();
         let (key_fmt, value_fmt) = runtime.model.kv_formats();
-        let block_bytes = c.layers * runtime.model.block_size() * (key_fmt.bytes_per_slot(c.kv_heads, c.head_dim) + value_fmt.bytes_per_slot(c.kv_heads, c.value_dim)) as usize;
+        let block_bytes = c.kv_layers() * runtime.model.block_size() * (key_fmt.bytes_per_slot(c.kv_heads, c.head_dim) + value_fmt.bytes_per_slot(c.kv_heads, c.value_dim)) as usize;
         let blocks = ((swap_space_gib * (1u64 << 30) as f64) / block_bytes.max(1) as f64) as usize;
         if !runtime.kv_block_ops_available() {
             eprintln!("[fllm-rs] --preemption-mode swap: this backend cannot copy KV blocks (the device self check failed or the operation is missing); preempted sequences are recomputed");

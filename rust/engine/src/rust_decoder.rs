@@ -4325,7 +4325,7 @@ impl RustDecoder {
             // the cache of this stage's layers only, numbered from 0 (`kv_base`)
             (stage.len(), self.kvl.stage(stage.clone()), self.cfg.layer_geoms.as_ref().map(|g| g[stage.clone()].to_vec()))
         } else {
-            (self.layers.len(), self.kvl.clone(), self.cfg.layer_geoms.clone())
+            (self.cfg.kv_layers(), self.kvl.clone(), self.cfg.layer_geoms.clone())
         };
         let kv = backend
             .allocate_kv_cache_layered(
@@ -5961,6 +5961,10 @@ impl RustDecoder {
         if !recording {
             self.prepare_layer_tap(rows);
         }
+        let loop_count = cfg.num_loops.max(1);
+        if loop_count > 1 && self.par.as_ref().is_some_and(|p| p.pp_size() > 1) {
+            return Err("looped transformers (num_loops > 1) are unsupported with pipeline parallelism".into());
+        }
         if self.v4_device {
             let streams = hc_streams.as_mut().ok_or("DeepSeek-V4 needs the residual streams on the device")?;
             self.v4_device_layers(&mut **stream, &mut scratch, dev_weights, streams, &mut x_buf, ids, &positions, tables, lengths)?;
@@ -5969,11 +5973,13 @@ impl RustDecoder {
             let di = dev_weights.ink2.as_ref().ok_or("Inkling2 device weights missing")?;
             self.ink2_device_layers(&mut **stream, &mut scratch, di, &dev_weights.final_norm, &mut x_buf, &positions, &slots, tables, lengths, dev_kv, recording)?;
         }
+        for loop_idx in 0..loop_count {
+            let kv_offset = loop_idx * self.layers.len();
         for (i, layer) in self.layers.iter().enumerate().filter(|_| !self.v4_device && !self.ink2_device) {
             if !stage.contains(&i) {
                 continue;
             }
-            let kvi = i - kv_base;
+            let kvi = kv_offset + i - kv_base;
             let dev_layer = &dev_weights.layers[i];
             let layer_heads = cfg.layer_heads(i);
             let layer_kv_heads = cfg.layer_kv_heads(i);
@@ -5984,7 +5990,7 @@ impl RustDecoder {
                 let mut host_x = vec![0.0f32; rows * hidden];
                 stream.download(cast_f32_to_u8_mut(&mut host_x), &x_buf).map_err(err)?;
                 let mut trace = crate::cpu_profile::Trace::new(false, rows);
-                self.host_layers(i..i + 1, &mut host_x, &positions, tables, lengths, key, value, &mut trace, ple_host.as_deref(), &mut Vec::new())?;
+                self.host_layers(i..i + 1, kv_offset, &mut host_x, &positions, tables, lengths, key, value, &mut trace, ple_host.as_deref(), &mut Vec::new())?;
                 if !recording {
                     self.record_layer_tap_host(i, &host_x, rows);
                 }
@@ -6007,7 +6013,7 @@ impl RustDecoder {
                 let plan = delta_plan.as_deref().unwrap_or(&[]);
                 self.inkling_layer_device(&mut **stream, &mut scratch, i, kvi, dev_layer, ink, &mut x_buf, (&slots, tables, lengths), plan, dev_kv)?;
                 if let Some(host_in) = check_in {
-                    self.layer_check(&mut **stream, (i, i), &x_buf, host_in, &positions, tables, lengths, key, value)?;
+                    self.layer_check(&mut **stream, (i, i), kv_offset, &x_buf, host_in, &positions, tables, lengths, key, value)?;
                 }
                 if !recording {
                     self.record_layer_tap_device(i, &mut **stream, &mut scratch, &x_buf, rows)?;
@@ -6582,7 +6588,7 @@ impl RustDecoder {
                     alibi_slopes: dev_weights.alibi.clone(),
                 };
                 if !lat {
-                    let read_layer = crate::kv_geometry::KvPoolLayout::owner(cfg, i) - kv_base;
+                    let read_layer = kv_offset + crate::kv_geometry::KvPoolLayout::owner(cfg, i) - kv_base;
                     if let Some(m3) = &dev_layer.m3 {
                         self.minimax3_sparse_attention(&mut **stream, &mut scratch, m3, dev_weights, layer.rope_table, &normed_buf, &q_buf, &mut attn_buf, dev_kv, read_layer, &positions, &slots, tables, lengths, &attn_params)?;
                     } else if self.dsa_device && (dev_layer.dsa.is_some() || layer.dsa_shared) {
@@ -6907,7 +6913,7 @@ impl RustDecoder {
                     scratch.recycle(branch);
                 }
                 if let Some(host_in) = check_in {
-                    self.layer_check(&mut **stream, (i, i), &x_buf, host_in, &positions, tables, lengths, key, value)?;
+                    self.layer_check(&mut **stream, (i, i), kv_offset, &x_buf, host_in, &positions, tables, lengths, key, value)?;
                 }
                 scratch.recycle(normed_buf);
                 if !recording {
@@ -7081,7 +7087,9 @@ impl RustDecoder {
                             (w, first)
                         }),
                         Some(_) => None,
-                        None if dev_weights.final_norm_b.is_none() => Some((&dev_weights.final_norm, head_direct.then_some(&dev_weights.head))),
+                        None if loop_idx + 1 == loop_count && dev_weights.final_norm_b.is_none() => {
+                            Some((&dev_weights.final_norm, head_direct.then_some(&dev_weights.head)))
+                        }
                         None => None,
                     }
                 } else {
@@ -7367,13 +7375,32 @@ impl RustDecoder {
                 if layer.shortcut.is_some() {
                     check_pair = Some(host_in.clone());
                 }
-                self.layer_check(&mut **stream, (first, i), &x_buf, host_in, &positions, tables, lengths, key, value)?;
+                self.layer_check(&mut **stream, (first, i), kv_offset, &x_buf, host_in, &positions, tables, lengths, key, value)?;
             }
             scratch.recycle(ffn_normed);
             scratch.recycle(normed_buf);
             if !recording {
                 self.record_layer_tap_device(i, &mut **stream, &mut scratch, &x_buf, rows)?;
             }
+        }
+        if loop_idx + 1 < loop_count && !cfg.skip_loop_final_norm {
+            if let Some(carried) = carried_norm.take() {
+                scratch.recycle(carried);
+            }
+            let mut loop_normed = scratch.acquire(rows * hidden * 4).map_err(err)?;
+            device_norm(
+                &mut **stream,
+                cfg.norm,
+                &mut loop_normed,
+                &x_buf,
+                &dev_weights.final_norm,
+                dev_weights.final_norm_b.as_ref(),
+                cfg.eps,
+                self.groups,
+            )?;
+            stream.copy_buffer(&mut x_buf, &loop_normed).map_err(err)?;
+            scratch.recycle(loop_normed);
+        }
         }
         if act_check {
             report_act_check(&mut **stream, rows, &act_stats);
@@ -8018,6 +8045,7 @@ impl RustDecoder {
         &self,
         stream: &mut dyn crate::backend::Stream,
         (first, i): (usize, usize),
+        kv_offset: usize,
         x: &crate::backend::DeviceBuffer,
         mut host_x: Vec<f32>,
         positions: &[usize],
@@ -8036,7 +8064,7 @@ impl RustDecoder {
             // the host pass of this model has its own layer loop (and keeps its own per-sequence state, which the check feeds step by step like a host run would)
             host_x = self.minimax3_layers(&host_x, positions, tables, lengths, first..i + 1)?;
         } else {
-            self.host_layers(first..i + 1, &mut host_x, positions, tables, lengths, key, value, &mut trace, None, &mut Vec::new())?;
+            self.host_layers(first..i + 1, kv_offset, &mut host_x, positions, tables, lengths, key, value, &mut trace, None, &mut Vec::new())?;
         }
         let mut dev = vec![0.0f32; host_x.len()];
         stream.download(cast_f32_to_u8_mut(&mut dev), x).map_err(|e| e.to_string())?;
@@ -11387,6 +11415,10 @@ impl RustDecoder {
             let ple_inputs = self.ple_inputs(ids, &x)?;
             let mut streams = self.altup_expand(&x)?;
             self.stash_embeddings(&x);
+            let loop_count = cfg.num_loops.max(1);
+            if loop_count > 1 && self.par.as_ref().is_some_and(|p| p.pp_size() > 1) {
+                return Err("looped transformers (num_loops > 1) are unsupported with pipeline parallelism".into());
+            }
             let stage_layers = self.par.as_ref().map_or(0..self.layers.len(), |p| p.layer_range(self.layers.len()));
             if cfg.v4.is_some() {
                 x = self.v4_layers(&x, ids, &positions, tables, lengths)?;
@@ -11401,7 +11433,12 @@ impl RustDecoder {
             } else if cfg.hc.is_some() {
                 x = self.hc_layers(&x, &positions, tables, lengths, key, value)?;
             } else {
-                self.host_layers(stage_layers, &mut x, &positions, tables, lengths, key, value, &mut trace, ple_inputs.as_deref(), &mut streams)?;
+                for loop_idx in 0..loop_count {
+                    self.host_layers(stage_layers.clone(), loop_idx * self.layers.len(), &mut x, &positions, tables, lengths, key, value, &mut trace, ple_inputs.as_deref(), &mut streams)?;
+                    if loop_idx + 1 < loop_count && !cfg.skip_loop_final_norm {
+                        self.norm(&mut x, &self.final_norm);
+                    }
+                }
             }
             if !last_stage {
                 self.par_send_activations(&x)?;
@@ -11453,6 +11490,7 @@ impl RustDecoder {
     fn host_layers(
         &self,
         range: std::ops::Range<usize>,
+        kv_offset: usize,
         x_io: &mut Vec<f32>,
         positions: &[usize],
         tables: &[i64],
@@ -11777,7 +11815,8 @@ impl RustDecoder {
                     } else {
                         v
                     };
-                    let (key_region, value_region) = (self.key_region(i), self.value_region(i));
+                    let kv_layer = kv_offset + i;
+                    let (key_region, value_region) = (self.key_region(kv_layer), self.value_region(kv_layer));
                     if !layer.kv_shared {
                         for (r, &position) in positions.iter().enumerate() {
                             // the cache slot of a row is its sequence index (`lengths - 1`); an MTP block rotates with the next position
@@ -11804,14 +11843,14 @@ impl RustDecoder {
                         && self.row_visible_lengths().is_none();
                     let attn = if tiled {
                         let key_cache = crate::cpu_attention::Cache {
-                            data: &key[key_region.0..key_region.0 + self.kvl.key_words[crate::kv_geometry::KvPoolLayout::owner(cfg, i)]],
+                            data: &key[key_region.0..key_region.0 + self.kvl.key_words[crate::kv_geometry::KvPoolLayout::owner(cfg, kv_layer)]],
                             slots: self.pool_blocks * self.block_size,
                             kv_heads,
                             dim: dk,
                             q8: self.kv_kind == 2,
                         };
                         let value_cache = crate::cpu_attention::Cache {
-                            data: &value[value_region.0..value_region.0 + self.kvl.value_words[crate::kv_geometry::KvPoolLayout::owner(cfg, i)]],
+                            data: &value[value_region.0..value_region.0 + self.kvl.value_words[crate::kv_geometry::KvPoolLayout::owner(cfg, kv_layer)]],
                             ..key_cache
                         };
                         crate::cpu_attention::attention_with(
@@ -11830,7 +11869,7 @@ impl RustDecoder {
                     };
                     let mut attn = match attn {
                         Some(out) => out,
-                        None => self.attention_selected(i, q, key, value, tables, lengths, dsa_rows.as_deref()),
+                        None => self.attention_selected(kv_layer, q, key, value, tables, lengths, dsa_rows.as_deref()),
                     };
                     if let Some((lambda, scale)) = layer.diff {
                         // head p minus lambda times head p + heads / 2, an RMS norm over the 2 * head width, times (1 - lambda_init)

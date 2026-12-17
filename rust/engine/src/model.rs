@@ -58,6 +58,7 @@ const SUPPORTED_ARCHITECTURES: &[&str] = &[
     "exaone_moe",
     "afmoe",
     "cwm",
+    "nanbeige",
     "hyperclovax",
     "flex_olmo",
     "nanochat",
@@ -718,13 +719,14 @@ impl GgufModel {
     }
     fn kv_pool_layout_checked(&self) -> Result<crate::kv_geometry::KvPoolLayout, String> {
         let slots = self.pool_blocks.checked_mul(self.block_size).ok_or("KV cache allocation size overflow")?;
-        let widest = (0..self.config.layers)
+        let kv_layers = self.config.kv_layers();
+        let widest = (0..kv_layers)
             .map(|l| self.config.layer_kv_heads(l) * self.config.layer_head_dim(l).max(self.config.layer_value_dim(l)))
             .max()
             .unwrap_or(0);
         slots
             .checked_mul(widest)
-            .and_then(|n| n.checked_mul(self.config.layers))
+            .and_then(|n| n.checked_mul(kv_layers))
             .ok_or("KV cache allocation size overflow")?;
         Ok(self.kv_pool_layout())
     }

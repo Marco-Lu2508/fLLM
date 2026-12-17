@@ -30,7 +30,7 @@ const MAX_SESSION_MESSAGES: usize = 120;
 pub const HELP: &str = "usage: fllm-rs agent -p \"TASK\" [--folder DIR] [--url http://127.0.0.1:8000] [--model ID] [--api-key KEY]
                   [--allow-edit] [--allow-command] [--allow-network] [--allow-memory] [--yes]
                   [--max-steps N] [--max-tokens N] [--temperature T] [--system TEXT]
-                  [--session NAME] [--continue] [--resume NAME] [--profile NAME] [--ask] [--trajectory FILE] [--json] [--quiet]
+                  [--session NAME] [--continue] [--resume NAME] [--fork] [--profile NAME] [--ask] [--trajectory FILE] [--json] [--quiet]
                   [--output-format text|json|stream-json] [--plan] [--allow-rule RULE] [--deny-rule RULE] [--ask-rule RULE]
                   [--review] [--review-rounds N] [--verify COMMAND] [--propose-skills] [--auto-skills] [--image FILE]...
                   [--no-learn] [--ask-first] [--skills] [--nudge-every N] [--steering NAME]... [--auto]
@@ -48,7 +48,7 @@ Studio folder (agent-sessions/NAME.json) and continues it next time. --profile N
 (time, folder, model, status, tool calls and the whole conversation) for later analysis or training data. --json prints one JSON object (answer, status,
 steps, tool calls) instead of the plain answer. Progress goes to standard error unless --quiet.
 --output-format json is --json; stream-json prints one event per line while the run goes on (system init, assistant, user tool results, result).
---continue continues the newest session, --resume NAME a named one (every run is saved as run-<time> unless --session names it).
+--continue continues the newest session, --resume NAME a named one, --fork starts a new session from that history (leaving the original unchanged).
 --plan: read-only planning; the answer is a plan, and on a terminal you are asked whether to run it with the allowed actions.
 Rules (allow / deny / ask, `bash: npm test*`, `edit: src/**`, or `Bash(npm test:*)`) come from permissions.json in the Studio folder, then
 .fllm/permissions.json, then .fllm/permissions.local.json of the folder, then these flags. A deny rule always wins.
@@ -88,6 +88,7 @@ pub struct Options {
     pub quiet: bool,
     pub format: OutputFormat,
     pub continue_last: bool,
+    pub fork: bool,
     pub plan: bool,
     pub rule_flags: Vec<(&'static str, String)>,
     pub review: bool,
@@ -152,6 +153,7 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
         quiet: false,
         format: OutputFormat::Text,
         continue_last: false,
+        fork: false,
         plan: false,
         rule_flags: Vec::new(),
         review: false,
@@ -232,6 +234,7 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
                 }
                 o.session = Some(name);
             }
+            "--fork" => o.fork = true,
             "--plan" => o.plan = true,
             "--allow-rule" => o.rule_flags.push(("allow", value(args, &mut i, flag)?.clone())),
             "--deny-rule" => o.rule_flags.push(("deny", value(args, &mut i, flag)?.clone())),
@@ -277,6 +280,9 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
     }
     if o.prompt.is_empty() && !loose.is_empty() {
         o.prompt = loose.join(" ");
+    }
+    if o.fork && o.session.is_none() && !o.continue_last {
+        return Err("--fork needs --resume NAME or --continue".into());
     }
     if o.prompt.trim().is_empty() {
         return Err("the task is missing: fllm-rs agent -p \"what to do\"".into());
@@ -1192,16 +1198,28 @@ pub fn run(args: &[String]) -> Result<i32, String> {
     let base = profile_base(options.profile.as_deref())?;
     let started = std::time::Instant::now();
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
-    if options.continue_last && options.session.is_none() {
-        options.session = agent_extras::latest_session(&base);
-        if options.session.is_none() {
+    let source_session = if options.continue_last && options.session.is_none() {
+        let latest = agent_extras::latest_session(&base);
+        if latest.is_none() {
             return Err("--continue: there is no earlier session to continue".into());
         }
-    }
-    let session_id = options.session.clone().unwrap_or_else(|| agent_extras::fresh_session_name(now));
-    let mut history = match &options.session {
-        Some(name) => trim_history(load_session_in(&base, name)?, MAX_SESSION_MESSAGES),
+        latest
+    } else {
+        options.session.clone()
+    };
+    let mut history = match &source_session {
+        Some(name) => {
+            if options.fork && !session_file(&base, name).exists() {
+                return Err(format!("--fork: session '{name}' does not exist"));
+            }
+            trim_history(load_session_in(&base, name)?, MAX_SESSION_MESSAGES)
+        }
         None => Vec::new(),
+    };
+    let session_id = if options.fork {
+        agent_extras::fresh_session_name(now)
+    } else {
+        source_session.clone().unwrap_or_else(|| agent_extras::fresh_session_name(now))
     };
     let pictures: Vec<Value> = options.images.iter().map(|p| agent_extras::image_part(p)).collect::<Result<_, _>>()?;
     // hooks on the task itself: one may refuse it, others add notes
@@ -1409,8 +1427,12 @@ pub fn run(args: &[String]) -> Result<i32, String> {
 
     // every run is kept (sessions of the same name continue), so `--resume`, `--continue` and the search can find it again
     if !outcome.messages.is_empty() {
-        save_session_with(&base, &session_id, &agent_extras::strip_images(&outcome.messages), json!({"folder": folder_text, "model": cfg.model, "updated": now, "steps": outcome.steps, "edited": outcome.edited}))?;
-        if options.session.is_none() {
+        let mut meta = json!({"folder": folder_text, "model": cfg.model, "updated": now, "steps": outcome.steps, "edited": outcome.edited});
+        if options.fork {
+            meta["forked_from"] = json!(source_session);
+        }
+        save_session_with(&base, &session_id, &agent_extras::strip_images(&outcome.messages), meta)?;
+        if options.fork || source_session.is_none() {
             agent_extras::prune_auto_sessions(&base, 200);
         }
         index_session(lb.http(), &session_id, &outcome.messages, now);
@@ -2036,6 +2058,10 @@ mod tests {
         assert_eq!(o.verify.as_deref(), Some("cargo test"));
         assert_eq!(o.rule_flags, vec![("allow", "bash: ls*".to_owned()), ("deny", "Read(.env)".to_owned())]);
         assert_eq!(parse_args(&s(&["-p", "x", "--resume", "my-run"])).unwrap().session.as_deref(), Some("my-run"));
+        let forked = parse_args(&s(&["-p", "x", "--resume", "my-run", "--fork"])).unwrap();
+        assert!(forked.fork && forked.session.as_deref() == Some("my-run"));
+        assert!(parse_args(&s(&["-p", "x", "--continue", "--fork"])).unwrap().fork);
+        assert!(parse_args(&s(&["-p", "x", "--fork"])).is_err());
         assert!(parse_args(&s(&["-p", "x", "--output-format", "xml"])).is_err());
         assert!(parse_args(&s(&["-p", "x", "--resume", "../x"])).is_err());
         assert!(parse_args(&s(&["-p", "x", "--review-rounds", "9"])).is_err());

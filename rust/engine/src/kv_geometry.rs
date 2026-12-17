@@ -27,7 +27,7 @@ pub struct KvPoolLayout {
 impl KvPoolLayout {
     /// Layout for `slots` cache slots (`pool_blocks * block_size`).
     pub fn new(cfg: &ModelConfig, key: KvFormat, value: KvFormat, slots: usize) -> Self {
-        let layers = cfg.layers;
+        let layers = cfg.kv_layers();
         let mut layout = Self {
             key_offsets: Vec::with_capacity(layers),
             value_offsets: Vec::with_capacity(layers),
@@ -81,7 +81,7 @@ impl KvPoolLayout {
     /// Classify model layers into distinct geometry groups (vLLM hybrid KV manager style).
     pub fn geometry_groups(cfg: &ModelConfig) -> Vec<GeometryGroup> {
         let mut groups: Vec<GeometryGroup> = Vec::new();
-        for l in 0..cfg.layers {
+        for l in 0..cfg.kv_layers() {
             if cfg.layer_kv_source(l).is_some() {
                 continue; // Shared KV layer borrows another layer's cache
             }
@@ -134,7 +134,7 @@ pub fn bytes_per_token_layer(cfg: &ModelConfig, layer: usize, key: KvFormat, val
 
 /// Bytes of cache one token takes in all layers together (what the memory planner budgets per slot).
 pub fn bytes_per_token(cfg: &ModelConfig, key: KvFormat, value: KvFormat) -> u64 {
-    (0..cfg.layers).map(|l| bytes_per_token_layer(cfg, l, key, value)).sum()
+    (0..cfg.kv_layers()).map(|l| bytes_per_token_layer(cfg, l, key, value)).sum()
 }
 
 #[cfg(test)]

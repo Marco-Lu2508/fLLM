@@ -653,6 +653,7 @@ pub struct ModelConfig {
     pub attn_gate: AttnGate,
     pub gate_per_element: bool,
     pub num_loops: usize,
+    pub skip_loop_final_norm: bool,
     pub value_experts: Option<ValueExperts>,
     /// Shared transformer blocks (Zamba2), Kimi Delta Attention layers and other hybrid-family settings.
     pub hybrid: crate::hybrid_config::HybridConfig,
@@ -1266,7 +1267,7 @@ impl ModelConfig {
             }
             attention_scale = Some(mscale * mscale / (head_dim as f32).sqrt());
         }
-        Ok(Self {
+        let cfg = Self {
             arch,
             hidden,
             layers,
@@ -1423,6 +1424,9 @@ impl ModelConfig {
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
             num_loops: uint(meta, a, "num_loops").unwrap_or(1).max(1),
+            skip_loop_final_norm: key(meta, a, "skip_loop_final_norm")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
             hybrid: crate::hybrid_config::parse(meta, a, layers)?,
             value_experts: uint(meta, a, "attention.value_expert_count")
                 .filter(|&n| n > 0)
@@ -1440,7 +1444,34 @@ impl ModelConfig {
             value_norm: matches!(a, "gemma4" | "gemma3n"),
             value_scale: float(meta, a, "attention.value_scale").unwrap_or(1.0),
             gemma: gemma_cfg,
-        })
+        };
+        if cfg.num_loops > 1 {
+            if !cfg.uniform_geometry() {
+                return Err("looped transformers (num_loops > 1) do not support per-layer KV geometries".into());
+            }
+            if cfg.v4.is_some()
+                || cfg.inkling.is_some()
+                || cfg.inkling2.is_some()
+                || cfg.minimax3.is_some()
+                || cfg.qwen4.is_some()
+                || cfg.hc.is_some()
+                || cfg.hybrid.stateful()
+                || cfg.delta.is_some()
+                || cfg.mamba.is_some()
+                || cfg.mamba1.is_some()
+                || cfg.rwkv.is_some()
+                || cfg.shortconv.is_some()
+                || cfg.rglru.is_some()
+                || cfg.doge.is_some()
+                || cfg.zaya.is_some()
+                || cfg.xlstm.is_some()
+                || cfg.attn_res.is_some()
+                || cfg.gemma.is_some()
+            {
+                return Err("looped transformers (num_loops > 1) only support standard transformer layers".into());
+            }
+        }
+        Ok(cfg)
     }
 
     /// Query heads of `layer`.
@@ -1484,6 +1515,11 @@ impl ModelConfig {
     /// Every layer has the same attention geometry and owns its cache (the original single-geometry layout).
     pub fn uniform_geometry(&self) -> bool {
         self.layer_geoms.is_none()
+    }
+
+    /// Total virtual KV-cache layers (`layers * num_loops`), giving each loop pass its own KV slots.
+    pub fn kv_layers(&self) -> usize {
+        self.layers.saturating_mul(self.num_loops.max(1))
     }
 
     /// Chunked attention applies to the layers that rotate.
@@ -1994,6 +2030,7 @@ pub(crate) mod tests_support {
             attn_gate: AttnGate::Sigmoid,
             gate_per_element: false,
             num_loops: 1,
+            skip_loop_final_norm: false,
             value_experts: None,
             layer_geoms: None,
             value_norm: false,
@@ -2125,5 +2162,29 @@ mod tests {
         assert!(!moe.swiglu_clamp_shared);
         assert_eq!(moe.routed_clamp(0), Some(10.0));
         assert_eq!(moe.shared_clamp(0), None);
+    }
+
+    #[test]
+    fn looped_nanbeige_config_and_guards() {
+        let emb = vec![0.0f32; 32 * 16];
+        let mut meta = base_meta("nanbeige");
+        meta.extend([
+            ("nanbeige.num_loops".into(), Meta::U32(2)),
+            ("nanbeige.skip_loop_final_norm".into(), Meta::Bool(false)),
+        ]);
+        let mapped = write_test_gguf(meta, vec![f32_tensor("token_embd.weight", vec![32, 16], &emb)]);
+        let cfg = ModelConfig::from_gguf(&mapped).unwrap();
+        assert_eq!(cfg.num_loops, 2);
+        assert!(!cfg.skip_loop_final_norm);
+        assert_eq!(cfg.kv_layers(), 4);
+
+        let mut bad_meta = base_meta("nanbeige");
+        bad_meta.retain(|(k, _)| k != "nanbeige.attention.head_count_kv");
+        bad_meta.extend([
+            ("nanbeige.num_loops".into(), Meta::U32(2)),
+            ("nanbeige.attention.head_count_kv".into(), Meta::U32s(vec![2, 1])),
+        ]);
+        let bad = write_test_gguf(bad_meta, vec![f32_tensor("token_embd.weight", vec![32, 16], &emb)]);
+        assert!(ModelConfig::from_gguf(&bad).is_err());
     }
 }

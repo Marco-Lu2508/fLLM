@@ -51,7 +51,7 @@ proposals) it is off by default and the good default for a small model is named 
 | Memory | agent-curated, user model (Honcho) | `/memory`, auto memory | no | **works**: `memory` tool, `/remember`, `/memory`; (*new*) a reflective step saves entries after a run and every 12 tool steps, deduped and with the source session, and keeps an editable profile of the user (on by default, see [Self-improvement](#self-improvement-learning-from-use)). A Honcho-style dialectic model is **missing** | done |
 | Context compression | `/compress` | `/compact`, auto | auto | **works**: `/compact`, automatic at 70% of the context | done |
 | Cross-session search | FTS5 with model summaries | `/resume` search | `resume` picker | **works** (*new* for the agent): `session_search` tool, `/search`, `fllm-rs sessions search`; every headless run is indexed. Ranking is BM25 (no SQLite); the "summary" is the start and end of the session, not a model summary | high |
-| Resume, continue, fork | yes | `-c`, `-r`, `/resume` | `resume`, `fork` | **works**: Studio `/resume`, `/fork`; headless (*new*) `--continue`, `--resume NAME`, `--session NAME`. Forking a headless session is **missing** (copy the file) | medium |
+| Resume, continue, fork | yes | `-c`, `-r`, `/resume` | `resume`, `fork` | **works**: Studio `/resume`, `/fork`; headless `--continue`, `--resume NAME`, `--session NAME`, `--fork` and `fllm-rs sessions fork SRC [DEST]` | medium |
 | Checkpoints and rewind | yes | `/rewind` | no | **works** in the Studio (`/rewind`, `/undo`, `/revert`, `/retry`); **missing** headless | medium |
 | @-file mentions | yes | yes (fuzzy) | `@` | **works** in the Studio (fuzzy over the folder); headless: write the path | done |
 | Output style / personality | `/personality`, `SOUL.md` | output styles | no | **works**: `SOUL.md` and profiles (headless); Studio (*new*) five styles, `/personality` | medium |
@@ -130,7 +130,7 @@ page's change (**built**), what stays out and why (**skip**), or what is left fo
 | Steering files with inclusion modes (always, fileMatch, manual, auto), user and workspace level | Kiro | before: `AGENTS.md`, `FLLM.md`, `CLAUDE.md` only. Now `.fllm/steering/*.md` and `steering/` of the Studio folder (`steering.rs`) | high | **built**; no `#[[file:...]]` references |
 | `AGENTS.md` in sub folders | Kiro, Codex, Claude Code | nearest first up to the repository root (`agent_mem.rs`) | done | exists |
 | Hooks on file events (save, create, delete) with a prompt or a command | Kiro, Claude Code (`FileChanged`) | before: `on_file_edit` for the agent's own edits only. Now `file_changed` and `fllm-rs agent --watch` (`agent_watch.rs`) | high | **built** (polling, no OS watcher) |
-| Hook events for prompt submit, stop, sub-agent stop, notification, pre-compact | Claude Code, Kiro (`Stop`), Hermes (`pre_llm_call`) | before: five events. Now eleven (`hooks.rs`); headless and RPC fire `user_prompt_submit` and `stop`, the Studio fires those plus `notification` and `pre_compact` | medium | **built**; `subagent_stop` is declared but nothing fires it yet (**later**) |
+| Hook events for prompt submit, stop, sub-agent stop, notification, pre-compact | Claude Code, Kiro (`Stop`), Hermes (`pre_llm_call`) | before: five events. Now eleven (`hooks.rs`); headless and RPC fire `user_prompt_submit` and `stop`, the Studio fires those plus `subagent_stop`, `notification` and `pre_compact` | medium | **built** |
 | Hook kinds beyond a command: HTTP, MCP tool, model-judged, sub-agent | Claude Code | a command, or a prompt text for the agent | low | **skip**: a command can call curl; a judged hook costs a model call per event |
 | Hooks rewriting tool input or output (`updatedInput`) | Claude Code | no | low | **skip** |
 | Autopilot and supervised modes | Kiro | Plan, ask, auto-edit, Turbo in the Studio; flags and rules headless | done | exists |
@@ -203,8 +203,8 @@ Amp are the two ideas that may be worth a later look.
 * **Script tools, remote access from a phone, a board of background agents, a semantic code index.** Judged in the second matrix as worth doing and left for
   later: a script tool type needs its own permission design (MCP servers cover tools in any language meanwhile), phone access needs a pairing design with read-only
   first, the board is a Studio feature of its own, and `#codebase` needs an embeddings index.
-* **Per-skill tool limits, `subagent_stop` firing, HTTP and model-judged hook kinds, rewriting tool input in a hook.** Small, and each adds more surface than it
-  saves for a local model; the event name `subagent_stop` is reserved so that hook files written now keep working.
+* **Per-skill tool limits, HTTP and model-judged hook kinds, rewriting tool input in a hook.** Small, and each adds more surface than it
+  saves for a local model.
 * **Honcho-style dialectic user modelling.** The profile file is derived from the same reflective step and is fully visible; a separate
   model that reasons about the user over many turns would cost another call per message and hide state, which this design avoids.
 * **Model-written session summaries.** They need a call per stored session; the search keeps ranking the text itself.

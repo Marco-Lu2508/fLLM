@@ -2093,12 +2093,20 @@
       let report = '';
       try {
         report = await runLoop(ctx, (text) => { item.progress = text; paintSoon(item); });
+        if (!parent.isStopped()) {
+          const stopHook = await fireHook('subagent_stop', 'task', { description: args.description, agent: type, status: 'ok', output: report });
+          if (stopHook.blocked) {
+            ctx.messages.push({ role: 'user', content: `A subagent_stop hook asks you to continue before you finish: ${stopHook.reason}` });
+            report = await runLoop(ctx, (text) => { item.progress = text; paintSoon(item); });
+          }
+        }
         item.status = parent.isStopped() ? 'denied' : 'ok';
         item.output = report || '(the sub-agent wrote no report)';
         item.progress = '';
       } catch (e) {
         item.status = e.name === 'AbortError' ? 'denied' : 'error';
         item.output = e.name === 'AbortError' ? 'Stopped.' : e.message;
+        await fireHook('subagent_stop', 'task', { description: args.description, agent: type, status: item.status, output: item.output });
       }
       paintItem(item);
       return clipOutput(item.status === 'ok' ? `Sub-agent report (${args.description}):\n${item.output}` : `Sub-agent failed: ${item.output}`);

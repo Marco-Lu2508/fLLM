@@ -501,6 +501,16 @@ repo = "Nanbeige/Nanbeige4.3-33B"
 default = "Q4_K_M"
 
 [[models]]
+name = "nanbeige4.3:3b"
+repo = "Nanbeige/Nanbeige4.3-3B"
+default = "Q4_K_M"
+
+[[models]]
+name = "deepseek4.1:flash"
+repo = "deepseek-ai/DeepSeek-V4.1-Flash-1214"
+default = "Q4_K_M"
+
+[[models]]
 name = "ling3.2:air"
 repo = "inclusionAI/Ling-3.2-air"
 default = "Q4_K_M"

@@ -143,6 +143,7 @@ fn set_meta(meta: &mut Vec<(String, Meta)>, key: &str, value: Meta) {
 fn family_for(model_type: &str) -> Option<(Family, &'static str)> {
     Some(match model_type {
         "llama" => (Family::Llama, "llama"),
+        "nanbeige" => (Family::Llama, "nanbeige"),
         "mistral" => (Family::Llama, "mistral"),
         // Ministral 8B: Mistral with a sliding/full attention pattern per layer (`layer_types`)
         "ministral" => (Family::Llama, "mistral"),
@@ -985,7 +986,7 @@ impl Plan {
         if raw == "zamba2" {
             return crate::zamba2::plan(cfg);
         }
-        if raw == "deepseek_v4" {
+        if matches!(raw.as_str(), "deepseek_v4" | "deepseek_v41" | "deepseek_v41_text") {
             return crate::deepseek4::plan(cfg);
         }
         if raw == "hy_v4" {
@@ -1023,6 +1024,13 @@ impl Plan {
         }
         if matches!(raw.as_str(), "gemma3n" | "gemma3n_text") {
             return crate::gemma3n::plan(cfg);
+        }
+        if raw == "nanbeige" {
+            for flag in ["enable_double_loop_split", "loop_share_kv", "enable_depth_attention"] {
+                if cfg.get(flag).and_then(Value::as_bool) == Some(true) {
+                    return Err(format!("nanbeige {flag}=true is not yet supported"));
+                }
+            }
         }
         let (family, arch) = if matches!(raw.as_str(), "bailing_moe" | "bailing_hybrid" | "ling" | "ling_moe" | "bailing" | "bailing_v2") && num(cfg, "kv_lora_rank").is_none() {
             (Family::Qwen, "bailing_moe")
@@ -2110,8 +2118,16 @@ impl Plan {
                 set_meta(&mut meta, &format!("{arch}.attention.head_count"), Meta::U32s(heads_l));
             }
         }
-        if let Some(nl) = num(cfg, "num_loops") {
+        let loop_loss_len = cfg
+            .get("loop_loss_weights")
+            .and_then(Value::as_array)
+            .filter(|a| !a.is_empty())
+            .map(|a| a.len() as u64 + 1);
+        if let Some(nl) = loop_loss_len.or_else(|| num(cfg, "num_loops")) {
             meta.push((format!("{arch}.num_loops"), Meta::U32(nl as u32)));
+        }
+        if let Some(skip) = cfg.get("skip_loop_final_norm").and_then(Value::as_bool) {
+            meta.push((format!("{arch}.skip_loop_final_norm"), Meta::Bool(skip)));
         }
         if let Some(bs) = num(cfg, "blocksparse_block_size") {
             meta.push((format!("{arch}.blocksparse_block_size"), Meta::U32(bs as u32)));
@@ -3907,5 +3923,57 @@ mod tests {
         let p_nem = Plan::from_config(&nemotron35).unwrap();
         assert_eq!(p_nem.arch, "nemotron_h_moe");
         assert_eq!(p_nem.kinds, b"ME*E");
+    }
+
+    #[test]
+    fn nanbeige43_3b_looped_and_deepseek_v41_plans_are_supported() {
+        let nb3b = json!({
+            "architectures": ["NanbeigeForCausalLM"],
+            "model_type": "nanbeige",
+            "hidden_size": 256,
+            "intermediate_size": 512,
+            "num_hidden_layers": 22,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "head_dim": 64,
+            "vocab_size": 1000,
+            "max_position_embeddings": 524288,
+            "num_loops": 2,
+            "skip_loop_final_norm": false,
+            "loop_loss_weights": []
+        });
+        let p_nb = Plan::from_config(&nb3b).unwrap();
+        assert_eq!(p_nb.arch, "nanbeige");
+        assert!(p_nb.meta.iter().any(|(k, v)| k == "nanbeige.num_loops" && matches!(v, Meta::U32(2))));
+        assert!(p_nb.meta.iter().any(|(k, v)| k == "nanbeige.skip_loop_final_norm" && matches!(v, Meta::Bool(false))));
+
+        let unsupported = json!({
+            "model_type": "nanbeige",
+            "hidden_size": 256,
+            "intermediate_size": 512,
+            "num_hidden_layers": 22,
+            "num_attention_heads": 4,
+            "loop_share_kv": true,
+            "vocab_size": 1000
+        });
+        assert!(Plan::from_config(&unsupported).is_err());
+
+        let v41 = json!({
+            "model_type": "deepseek_v41_text",
+            "hidden_size": 32,
+            "num_attention_heads": 4,
+            "num_hidden_layers": 3,
+            "head_dim": 16,
+            "vocab_size": 1000,
+            "moe_intermediate_size": 16,
+            "n_routed_experts": 4,
+            "num_experts_per_tok": 2,
+            "scoring_func": "sqrtsoftplus",
+            "hc_mult": 4,
+            "engram_layer_ids": [1],
+            "compress_ratios": [128, 4, 128]
+        });
+        let p_v41 = Plan::from_config(&v41).unwrap();
+        assert_eq!(p_v41.arch, "deepseek4");
     }
 }

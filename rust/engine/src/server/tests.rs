@@ -1081,6 +1081,12 @@ async fn vllm_routes_and_tokenizer_endpoints() {
     let h = shared();
     assert_eq!(h.get("/version").await.json()["version"], env!("CARGO_PKG_VERSION"));
     assert_eq!(h.get("/is_sleeping").await.json(), json!({"is_sleeping": false}));
+    let hg = h.get("/health_generate").await;
+    assert_eq!(hg.status, StatusCode::OK, "{}", hg.text());
+    let hg_json = hg.json();
+    assert_eq!(hg_json["status"], "ok");
+    assert_eq!(hg_json["model"], "tiny");
+    assert!(hg_json["latency_ms"].is_u64());
     let tokens = h.post("/tokenize", json!({"prompt": "abc"})).await.json();
     assert_eq!(tokens["tokens"].as_array().unwrap().len(), 3);
     assert_eq!(tokens["count"], 3);

@@ -604,6 +604,7 @@ fn build(runtime: &InferenceRuntime, tokenizer: TokenizerBundle, config: ServerC
         .route("/admin/disagg/import", post(admin_disagg_import).layer(DefaultBodyLimit::max(DISAGG_MAX_BODY.min(usize::MAX as u64) as usize)))
         .route("/version", get(api::vllm::version))
         .route("/is_sleeping", get(api::vllm::is_sleeping))
+        .route("/health_generate", get(health_generate))
         .route("/api/studio/status", get(api::studio::status))
         .route("/api/studio/config", post(api::studio::update_config))
         .route("/api/studio/hardware", get(api::studio::hardware))
@@ -1676,6 +1677,68 @@ async fn ready_check(State(state): State<Arc<AppState>>) -> Response {
             "worker_idle_ms": idle_ms,
             "worker_panics": state.metrics.worker_panics.load(Ordering::Relaxed),
         })),
+    )
+        .into_response()
+}
+
+/// Active health check (vLLM v0.35 parity): runs a 1-token generation probe against the scheduler.
+async fn health_generate(State(state): State<Arc<AppState>>) -> Response {
+    if !state.ready.load(Ordering::Relaxed) || state.draining.load(Ordering::Relaxed) {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"status": "not_ready"})),
+        )
+            .into_response();
+    }
+    let prompt = state
+        .tokenizer
+        .encode_plain("hi")
+        .ok()
+        .filter(|ids| !ids.is_empty())
+        .map(|ids| vec![i64::from(ids[0])])
+        .unwrap_or_else(|| vec![1]);
+    let started = Instant::now();
+    let seq = state.next_request.fetch_add(1, Ordering::Relaxed);
+    let req_id = format!("health-{seq}");
+    let mut rx = match submit_request(
+        &state,
+        &req_id,
+        prompt,
+        1,
+        crate::sampling::SamplingParams::default(),
+        None,
+        ImageOverrides::default(),
+        0,
+        None,
+    ) {
+        Ok(rx) => rx,
+        Err(response) => return response,
+    };
+    if let Some(msg) = rx.recv().await {
+        match msg {
+            Ok(_) => {
+                return (
+                    StatusCode::OK,
+                    Json(json!({
+                        "status": "ok",
+                        "model": state.model_name,
+                        "latency_ms": started.elapsed().as_millis(),
+                    })),
+                )
+                    .into_response();
+            }
+            Err(err) => {
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(json!({"status": "error", "error": err})),
+                )
+                    .into_response();
+            }
+        }
+    }
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(json!({"status": "error", "error": "generation stream closed without output"})),
     )
         .into_response()
 }

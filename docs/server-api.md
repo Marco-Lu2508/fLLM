@@ -18,6 +18,7 @@ Decoder server (`serve --model …gguf`):
 | --- | --- | --- | --- |
 | GET | `/` | fLLM | Self-contained browser chat page (static, no build step); `HEAD /` answers for Ollama clients |
 | GET | `/health` | fLLM | Liveness probe |
+| GET | `/health_generate` | vLLM | Active 1-token generation probe |
 | GET | `/metrics` | fLLM | Prometheus text metrics |
 | GET | `/v1/models`, `/v1/models/{id}` | OpenAI | The loaded model id |
 | POST | `/v1/completions` | OpenAI | Text completion |
@@ -459,7 +460,7 @@ Only `/v1/chat/completions` reads the field.
 | `llama3` (`llama`, `python_tag`) | `{"name":…,"parameters":…}` as the whole reply, or after `<\|python_tag\|>`; several calls separated by `;` | derived from the Llama 3.1/3.3 templates. UNVERIFIED: the built-in tool syntax `brave_search.call(query=…)` is not parsed (it stays content) |
 | `mistral` (`ministral`, `devstral`) | `[TOOL_CALLS][{…}]` (v0.3, Nemo) and `[TOOL_CALLS]NAME[CALL_ID]id[ARGS]{…}` (Small 3.x, Devstral, Ministral) | derived from the Nemo, Small-3.2 and Devstral templates |
 | `deepseek` (`r1`) | `<｜tool▁calls▁begin｜><｜tool▁call▁begin｜>NAME<｜tool▁sep｜>{json}<｜tool▁call▁end｜>…`; R1 and V3 write `function<｜tool▁sep｜>NAME` + a ```` ```json ```` block | derived from the V3.1 and R1-Distill templates |
-| `deepseek_v32`, `deepseek_v4` | `<｜DSML｜function_calls>` (V3.2) / `<｜DSML｜tool_calls>` (V4) with `<｜DSML｜invoke name>` and `<｜DSML｜parameter name string="true\|false">` | derived from the V3.2/V4 templates. UNVERIFIED: whether the DSML tags are single tokens in the vocabulary |
+| `deepseek_v32`, `deepseek_v4` (`deepseek_v41`) | `<｜DSML｜function_calls>` (V3.2) / `<｜DSML｜tool_calls>` (V4) and spaced `<｜ DSML ｜tool_calls>` (V4.1) with `invoke name` and `parameter name string="true\|false"` | derived from the V3.2/V4/V4.1 templates. UNVERIFIED: whether the DSML tags are single tokens in the vocabulary |
 | `kimi` (`k2`) | `<\|tool_calls_section_begin\|><\|tool_call_begin\|>functions.NAME:N<\|tool_call_argument_begin\|>{json}<\|tool_call_end\|>…` | derived from the Kimi-K2 templates |
 | `gpt_oss` (`harmony`) | Harmony: `<\|channel\|>commentary to=functions.NAME <\|constrain\|>json<\|message\|>{json}<\|call\|>`; with the default reasoning parser the channels are split first | derived from the gpt-oss template |
 | `gemma4` | `<\|tool_call>call:NAME{key:<\|"\|>text<\|"\|>,n:3}<tool_call\|>` | derived from the Gemma 4 template |

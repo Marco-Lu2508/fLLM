@@ -908,7 +908,7 @@ impl InferenceRuntime {
                 let slots = self.model.pool_blocks() * self.model.block_size();
                 let layer_words = fmt.layer_words(slots, cfg.kv_heads, dim);
                 let pool_blocks = self.model.pool_blocks();
-                copy_cache_regions(cache, src, dst, pool_blocks, cfg.layers, layer_words, &region_sets[index])?;
+                copy_cache_regions(cache, src, dst, pool_blocks, cfg.kv_layers(), layer_words, &region_sets[index])?;
                 continue;
             }
             let scales = if self.model.kv_kind() == 2 {
@@ -922,7 +922,7 @@ impl InferenceRuntime {
                 src,
                 dst,
                 self.model.pool_blocks(),
-                cfg.layers,
+                cfg.kv_layers(),
                 self.model.block_size() * kv,
                 scales,
             )?;
@@ -939,7 +939,7 @@ impl InferenceRuntime {
         let slots = self.model.pool_blocks() * self.model.block_size();
         let layout = self.model.kv_pool_layout_for(cfg);
         let mut out = crate::kv_blocks::BlockPieces { keys: Vec::new(), values: Vec::new() };
-        for layer in 0..cfg.layers {
+        for layer in 0..cfg.kv_layers() {
             if layout.key_words.get(layer).copied().unwrap_or(0) == 0 {
                 continue;
             }

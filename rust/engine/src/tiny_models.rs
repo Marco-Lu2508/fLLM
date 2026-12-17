@@ -1194,4 +1194,51 @@ mod tests {
         let (config, specs) = crate::hybrid_tests::zamba2_specs();
         crate::hybrid_tests::exercise_state(config, &specs, 0x5eed_0003);
     }
+
+    #[test]
+    fn nanbeige_looped_host_and_cpu_backend_parity() {
+        let build_nanbeige = |label: &str, num_loops: usize, skip_loop_final_norm: bool| -> (PathBuf, PathBuf) {
+            let dir = scratch(label);
+            let ckpt = dir.join("ckpt");
+            fs::create_dir_all(&ckpt).unwrap();
+            write_checkpoint(&ckpt, Arch::Llama, 0x4e42_3433_0000_0001);
+            let mut cfg: Value = serde_json::from_str(&fs::read_to_string(ckpt.join("config.json")).unwrap()).unwrap();
+            cfg["model_type"] = "nanbeige".into();
+            cfg["architectures"] = json!(["NanbeigeForCausalLM"]);
+            cfg["num_loops"] = num_loops.into();
+            cfg["skip_loop_final_norm"] = skip_loop_final_norm.into();
+            cfg["loop_loss_weights"] = json!([]);
+            fs::write(ckpt.join("config.json"), cfg.to_string()).unwrap();
+            let gguf = dir.join("model.gguf");
+            convert_checkpoint(&ckpt, &gguf, ConvertOptions { output_dtype: OutputDType::F32, overwrite: false, spec_head: None }).unwrap();
+            (dir, gguf)
+        };
+
+        let (dir_norm, gguf_norm) = build_nanbeige("nanbeige-loop-norm", 2, false);
+        let model_norm = GgufModel::load(gguf_norm.to_str().unwrap(), 64, 1, 2).unwrap();
+        assert_eq!(model_norm.config().arch, "nanbeige");
+        assert_eq!(model_norm.config().layers, LAYERS);
+        assert_eq!(model_norm.config().num_loops, 2);
+        assert!(!model_norm.config().skip_loop_final_norm);
+        assert_eq!(model_norm.config().kv_layers(), LAYERS * 2);
+        let backend: Arc<dyn Backend> = Arc::new(CpuBackend::new());
+        compare_with_host("nanbeige-loop-norm", &gguf_norm, Arc::clone(&backend), tolerance(1e-3), (0, 0)).unwrap();
+
+        let (dir_skip, gguf_skip) = build_nanbeige("nanbeige-loop-skip", 2, true);
+        compare_with_host("nanbeige-loop-skip", &gguf_skip, Arc::clone(&backend), tolerance(1e-3), (0, 0)).unwrap();
+        let model_skip = GgufModel::load(gguf_skip.to_str().unwrap(), 64, 1, 2).unwrap();
+
+        let (dir_single, gguf_single) = build_nanbeige("nanbeige-loop-1", 1, false);
+        let model_single = GgufModel::load(gguf_single.to_str().unwrap(), 64, 1, 2).unwrap();
+
+        let run_norm = decode(&RustDecoder::load(&model_norm, "cpu").unwrap(), &model_norm, &PROMPT, 4, None).unwrap();
+        let run_skip = decode(&RustDecoder::load(&model_skip, "cpu").unwrap(), &model_skip, &PROMPT, 4, None).unwrap();
+        let run_single = decode(&RustDecoder::load(&model_single, "cpu").unwrap(), &model_single, &PROMPT, 4, None).unwrap();
+        assert_ne!(run_norm.logits, run_skip.logits, "inter-loop final_norm should affect looped output");
+        assert_ne!(run_norm.logits, run_single.logits, "second loop should affect output");
+
+        let _ = fs::remove_dir_all(&dir_norm);
+        let _ = fs::remove_dir_all(&dir_skip);
+        let _ = fs::remove_dir_all(&dir_single);
+    }
 }
