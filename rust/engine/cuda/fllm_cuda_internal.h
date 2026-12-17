@@ -519,6 +519,8 @@ int fllm_ink2_mix_launch(cudaStream_t s, float *out, const float *const *states_
                          int n_queries, int hidden, float eps);
 int fllm_ink2_pair_norm_launch(cudaStream_t s, float *out, const float *a, const float *b, int rows, int hidden, float eps);
 int fllm_ink2_blend_launch(cudaStream_t s, float *out, const float *cur, const float *msg, const float *forget, const float *gain, size_t n);
+int fllm_ink2_loop_ctrl_launch(cudaStream_t s, float *out, const float *cur, const float *msg, const float *w_down, const float *w_gain,
+                               const float *w_forget, float *work, int rows, int hidden, int rank, float eps);
 // Qwen3.8-Flash-Next (qwen4.cu)
 int fllm_q4_supported(int hc, int kernel, int dilation);
 int fllm_q4_pool_supported(int dim, int rope_half);

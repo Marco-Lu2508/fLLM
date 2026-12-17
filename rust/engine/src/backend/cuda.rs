@@ -775,7 +775,7 @@ extern "C" {
         stride: c_int,
         block_size: c_int,
     ) -> c_int;
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, dead_code)]
     fn fllm_cuda_conv_resid2(
         st: *mut RawStream,
         runs: *const c_void,
@@ -872,6 +872,21 @@ extern "C" {
         forget: *const f32,
         gain: *const f32,
         count: usize,
+    ) -> c_int;
+    #[allow(clippy::too_many_arguments)]
+    fn fllm_cuda_ink2_loop_ctrl(
+        st: *mut RawStream,
+        out: *mut f32,
+        cur: *const f32,
+        msg: *const f32,
+        w_down: *const f32,
+        w_gain: *const f32,
+        w_forget: *const f32,
+        work: *mut f32,
+        rows: c_int,
+        hidden: c_int,
+        rank: c_int,
+        eps: f32,
     ) -> c_int;
     #[allow(clippy::too_many_arguments)]
     fn fllm_cuda_dspark_prep(
@@ -7373,6 +7388,64 @@ impl Stream for CudaStream {
                 dev_ptr(forget)?.cast(),
                 dev_ptr(gain)?.cast(),
                 count,
+            )
+        })
+    }
+
+    fn supports_ink2_loop_ctrl(&self) -> bool {
+        !cfg!(feature = "hip") && !self.act.is_narrow()
+    }
+
+    fn ink2_loop_ctrl(
+        &mut self,
+        out: &mut DeviceBuffer,
+        cur: &DeviceBuffer,
+        msg: &DeviceBuffer,
+        w_down: &DeviceWeight,
+        w_gain: &DeviceWeight,
+        w_forget: &DeviceWeight,
+        work: &mut DeviceBuffer,
+        rows: usize,
+        hidden: usize,
+        rank: usize,
+        eps: f32,
+    ) -> Result<(), BackendError> {
+        if rows == 0 || hidden == 0 || rank == 0 {
+            return Ok(());
+        }
+        if out.size < rows * hidden * 4
+            || cur.size < rows * hidden * 4
+            || msg.size < rows * hidden * 4
+            || work.size < rows * (rank + 2) * 4
+            || w_down.quant_type != QuantType::F32
+            || w_gain.quant_type != QuantType::F32
+            || w_forget.quant_type != QuantType::F32
+            || w_down.rows != rank
+            || w_down.cols != 2 * hidden
+            || w_gain.rows != hidden
+            || w_gain.cols != rank
+            || w_forget.rows != hidden
+            || w_forget.cols != rank
+            || w_down.buffer.size < rank * 2 * hidden * 4
+            || w_gain.buffer.size < hidden * rank * 4
+            || w_forget.buffer.size < hidden * rank * 4
+        {
+            return Err(invalid("ink2_loop_ctrl: buffers or weight shapes do not match"));
+        }
+        check(unsafe {
+            fllm_cuda_ink2_loop_ctrl(
+                self.raw,
+                dev_ptr(out)?.cast(),
+                dev_ptr(cur)?.cast(),
+                dev_ptr(msg)?.cast(),
+                dev_ptr(&w_down.buffer)?.cast(),
+                dev_ptr(&w_gain.buffer)?.cast(),
+                dev_ptr(&w_forget.buffer)?.cast(),
+                dev_ptr(work)?.cast(),
+                to_c(rows, "rows")?,
+                to_c(hidden, "hidden")?,
+                to_c(rank, "rank")?,
+                eps,
             )
         })
     }

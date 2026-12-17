@@ -1648,6 +1648,9 @@ impl InferenceRuntime {
         } else {
             crate::speculative::SpeculativeMethod::Dflash
         };
+        if std::env::var_os("FLLM_SPEC_MAX_RUNNING").is_none() && engine.is_dspark() {
+            self.scheduler.cfg.speculative_max_running = self.scheduler.cfg.speculative_max_running.max(4);
+        }
         self.spec_tokens = spec_tokens;
         // Main-model prefix hits would skip computing target hidden states needed by the draft context KV.
         self.scheduler.cfg.prefix_cache = false;

@@ -2767,6 +2767,28 @@ pub trait Stream: Send {
         Err(BackendError::UnsupportedOperation("ink2_blend".into()))
     }
 
+    fn supports_ink2_loop_ctrl(&self) -> bool {
+        false
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ink2_loop_ctrl(
+        &mut self,
+        _out: &mut DeviceBuffer,
+        _cur: &DeviceBuffer,
+        _msg: &DeviceBuffer,
+        _w_down: &DeviceWeight,
+        _w_gain: &DeviceWeight,
+        _w_forget: &DeviceWeight,
+        _work: &mut DeviceBuffer,
+        _rows: usize,
+        _hidden: usize,
+        _rank: usize,
+        _eps: f32,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::UnsupportedOperation("ink2_loop_ctrl".into()))
+    }
+
     fn supports_dspark_device(&self) -> bool {
         false
     }

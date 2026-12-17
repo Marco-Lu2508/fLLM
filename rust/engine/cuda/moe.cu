@@ -341,6 +341,169 @@ __device__ __forceinline__ void moe_decode16_q8_0_h2(const uint8_t *rp, int run,
     }
 }
 
+__device__ __forceinline__ uint32_t moe_x_vsub4(uint32_t a, uint32_t b) {
+    return ((a | 0x80808080u) - (b & 0x7f7f7f7fu)) ^ ((a ^ ~b) & 0x80808080u);
+}
+__device__ __forceinline__ uint32_t moe_x_sign_mask(uint32_t bits) { return ((bits * 0x00204081u) & 0x01010101u) * 0xffu; }
+__device__ __forceinline__ uint32_t moe_x_negate(uint32_t g, uint32_t mask) { return moe_x_vsub4(g ^ mask, mask); }
+
+__device__ __forceinline__ void moe_s8_4_to_h2(uint32_t w4, __half2 hm1152, __half2 *out) {
+    const uint32_t x = w4 ^ 0x80808080u;
+    const __half2 q0 = __hadd2(__halves2half2(__ushort_as_half((uint16_t)(0x6400u | (x & 0xffu))),
+                                              __ushort_as_half((uint16_t)(0x6400u | ((x >> 8) & 0xffu)))),
+                               hm1152);
+    const __half2 q1 = __hadd2(__halves2half2(__ushort_as_half((uint16_t)(0x6400u | ((x >> 16) & 0xffu))),
+                                              __ushort_as_half((uint16_t)(0x6400u | (x >> 24)))),
+                               hm1152);
+    out[0] = q0;
+    out[1] = q1;
+}
+
+template <int KIND>
+struct MoeIqSmem {
+    static constexpr int N = KIND == KIND_IQ2_XXS ? 256 : (KIND == KIND_IQ2_XS ? 512 : (KIND == KIND_IQ2_S ? 1024 : 1));
+    static constexpr int IQ1N = KIND == KIND_IQ1_S ? 2048 : 1;
+    static constexpr bool NEED_SIGNS = (KIND == KIND_IQ2_XXS || KIND == KIND_IQ2_XS);
+    uint32_t lo[N];
+    uint32_t hi[N];
+    uint16_t iq1s[IQ1N];
+    uint8_t signs[NEED_SIGNS ? 128 : 1];
+};
+
+template <int KIND>
+__device__ __forceinline__ void moe_iq_load_smem(MoeIqSmem<KIND> &sm) {
+    if constexpr (KIND == KIND_IQ2_XXS) {
+        for (int i = threadIdx.x; i < 256; i += blockDim.x) {
+            const uint64_t g = kIq2xxsGrid[i];
+            sm.lo[i] = (uint32_t)g;
+            sm.hi[i] = (uint32_t)(g >> 32);
+        }
+    } else if constexpr (KIND == KIND_IQ2_XS) {
+        for (int i = threadIdx.x; i < 512; i += blockDim.x) {
+            const uint64_t g = kIq2xsGrid[i];
+            sm.lo[i] = (uint32_t)g;
+            sm.hi[i] = (uint32_t)(g >> 32);
+        }
+    } else if constexpr (KIND == KIND_IQ2_S) {
+        for (int i = threadIdx.x; i < 1024; i += blockDim.x) {
+            const uint64_t g = kIq2sGrid[i];
+            sm.lo[i] = (uint32_t)g;
+            sm.hi[i] = (uint32_t)(g >> 32);
+        }
+    } else if constexpr (KIND == KIND_IQ1_S) {
+        for (int i = threadIdx.x; i < 2048; i += blockDim.x) {
+            const uint64_t v = kIq1sGrid[i];
+            uint32_t packed = 0;
+#pragma unroll
+            for (int j = 0; j < 8; j++) packed |= ((uint32_t)(v >> (8 * j)) & 3u) << (2 * j);
+            sm.iq1s[i] = (uint16_t)packed;
+        }
+    }
+    if constexpr (MoeIqSmem<KIND>::NEED_SIGNS) {
+        if (threadIdx.x < 128) sm.signs[threadIdx.x] = kIqSigns[threadIdx.x];
+    }
+}
+
+__device__ __forceinline__ void moe_decode16_q2_0_h2(const uint8_t *rp, int run, __half2 *out) {
+    const uint8_t *b = rp + (size_t)(run >> 2) * 18;
+    const __half2 hd = __half2half2(__ushort_as_half(ld16(b)));
+    const __half2 hm1025 = __half2half2(__ushort_as_half(0xE401u));
+    const uint32_t qword = iq_ld32(b + 2 + (run & 3) * 4);
+#pragma unroll
+    for (int i = 0; i < 4; i++) {
+        const uint32_t qb = (qword >> (8 * i)) & 0xffu;
+        const __half2 q0 = __hadd2(__halves2half2(__ushort_as_half((uint16_t)(0x6400u | (qb & 3u))),
+                                                  __ushort_as_half((uint16_t)(0x6400u | ((qb >> 2) & 3u)))),
+                                   hm1025);
+        const __half2 q1 = __hadd2(__halves2half2(__ushort_as_half((uint16_t)(0x6400u | ((qb >> 4) & 3u))),
+                                                  __ushort_as_half((uint16_t)(0x6400u | ((qb >> 6) & 3u)))),
+                                   hm1025);
+        out[2 * i] = __hmul2(q0, hd);
+        out[2 * i + 1] = __hmul2(q1, hd);
+    }
+}
+
+template <uint32_t KIND>
+__device__ __forceinline__ void moe_decode16_iq_h2(const uint8_t *rp, int run, const MoeIqSmem<KIND> &sm, __half2 *out) {
+    const uint8_t *b = rp + (size_t)(run >> 4) * kind_iq_block_bytes(KIND);
+    const int local = (run & 15) * 16;
+    const float d = h2f_bits(ld16(b));
+    const int ib32 = local >> 5, l0 = (local >> 3) & 3;
+    const __half2 hm1152 = __half2half2(__ushort_as_half(0xE480u));
+    if constexpr (KIND == KIND_IQ2_XXS) {
+        const uint32_t lo = iq_ld32(b + 2 + ib32 * 8), hi = iq_ld32(b + 2 + ib32 * 8 + 4);
+        const __half2 hsc = __float2half2_rn(d * (0.5f + (float)(hi >> 28)) * 0.25f);
+#pragma unroll
+        for (int e = 0; e < 2; e++) {
+            const int l = l0 + e;
+            const uint32_t gidx = (lo >> (8 * l)) & 0xffu;
+            const uint32_t sg = sm.signs[(hi >> (7 * l)) & 0x7fu];
+            const uint32_t w0 = moe_x_negate(sm.lo[gidx], moe_x_sign_mask(sg & 15u));
+            const uint32_t w1 = moe_x_negate(sm.hi[gidx], moe_x_sign_mask((sg >> 4) & 15u));
+            moe_s8_4_to_h2(w0, hm1152, out + 4 * e);
+            moe_s8_4_to_h2(w1, hm1152, out + 4 * e + 2);
+        }
+#pragma unroll
+        for (int j = 0; j < 8; j++) out[j] = __hmul2(out[j], hsc);
+    } else if constexpr (KIND == KIND_IQ2_XS) {
+        const uint32_t sc = b[66 + ib32];
+        const __half2 hsc = __float2half2_rn(d * (0.5f + (float)(l0 >= 2 ? sc >> 4 : sc & 15u)) * 0.25f);
+        const uint32_t v2 = iq_ld32(b + 2 + ib32 * 8 + l0 * 2);
+#pragma unroll
+        for (int e = 0; e < 2; e++) {
+            const uint32_t v = (v2 >> (16 * e)) & 0xffffu;
+            const uint32_t gidx = v & 0x1ffu;
+            const uint32_t sg = sm.signs[v >> 9];
+            const uint32_t w0 = moe_x_negate(sm.lo[gidx], moe_x_sign_mask(sg & 15u));
+            const uint32_t w1 = moe_x_negate(sm.hi[gidx], moe_x_sign_mask((sg >> 4) & 15u));
+            moe_s8_4_to_h2(w0, hm1152, out + 4 * e);
+            moe_s8_4_to_h2(w1, hm1152, out + 4 * e + 2);
+        }
+#pragma unroll
+        for (int j = 0; j < 8; j++) out[j] = __hmul2(out[j], hsc);
+    } else if constexpr (KIND == KIND_IQ2_S) {
+        const uint32_t sc = b[74 + ib32], qh = b[66 + ib32];
+        const __half2 hsc = __float2half2_rn(d * (0.5f + (float)(l0 >= 2 ? sc >> 4 : sc & 15u)) * 0.25f);
+        const uint32_t qs2 = ld16(b + 2 + ib32 * 4 + l0);
+        const uint32_t sg2 = ld16(b + 34 + ib32 * 4 + l0);
+#pragma unroll
+        for (int e = 0; e < 2; e++) {
+            const int l = l0 + e;
+            const uint32_t gidx = ((qs2 >> (8 * e)) & 0xffu) | (((qh >> (2 * l)) & 3u) << 8);
+            const uint32_t sg = (sg2 >> (8 * e)) & 0xffu;
+            const uint32_t w0 = moe_x_negate(sm.lo[gidx], moe_x_sign_mask(sg & 15u));
+            const uint32_t w1 = moe_x_negate(sm.hi[gidx], moe_x_sign_mask((sg >> 4) & 15u));
+            moe_s8_4_to_h2(w0, hm1152, out + 4 * e);
+            moe_s8_4_to_h2(w1, hm1152, out + 4 * e + 2);
+        }
+#pragma unroll
+        for (int j = 0; j < 8; j++) out[j] = __hmul2(out[j], hsc);
+    } else if constexpr (KIND == KIND_IQ1_S) {
+        const uint32_t qh = ld16(b + 34 + ib32 * 2);
+        const float sc = d * (float)(2 * ((qh >> 12) & 7u) + 1);
+        const float delta = (qh & 0x8000u) ? -0.125f : 0.125f;
+        const __half2 hsc = __float2half2_rn(sc);
+        const __half2 hdm = __float2half2_rn(sc * delta);
+        const uint32_t qs2 = ld16(b + 2 + ib32 * 4 + l0);
+#pragma unroll
+        for (int e = 0; e < 2; e++) {
+            const int l = l0 + e;
+            const uint32_t gidx = ((qs2 >> (8 * e)) & 0xffu) | (((qh >> (3 * l)) & 7u) << 8);
+            const uint16_t packed = sm.iq1s[gidx];
+            const uint32_t b0 = packed & 0xffu;
+            const uint32_t m0 = (b0 & 0x03u) | ((b0 & 0x0Cu) << 6) | ((b0 & 0x30u) << 12) | ((b0 & 0xC0u) << 18);
+            const uint32_t w0 = m0 | (((m0 & 0x02020202u) >> 1) * 0xfeu);
+            const uint32_t b1 = packed >> 8;
+            const uint32_t m1 = (b1 & 0x03u) | ((b1 & 0x0Cu) << 6) | ((b1 & 0x30u) << 12) | ((b1 & 0xC0u) << 18);
+            const uint32_t w1 = m1 | (((m1 & 0x02020202u) >> 1) * 0xfeu);
+            moe_s8_4_to_h2(w0, hm1152, out + 4 * e);
+            moe_s8_4_to_h2(w1, hm1152, out + 4 * e + 2);
+        }
+#pragma unroll
+        for (int j = 0; j < 8; j++) out[j] = __hfma2(out[j], hsc, hdm);
+    }
+}
+
 __device__ __forceinline__ void moe_store16_h2(__half *dst, const __half2 *v) {
     const uint4 *src = reinterpret_cast<const uint4 *>(v);
     uint4 *d = reinterpret_cast<uint4 *>(dst);
@@ -374,6 +537,11 @@ moe_tc_kernel(const uint8_t *const *__restrict__ wtab, const uint8_t *const *__r
     if ((int)blockIdx.y * BN >= num_post[0]) return;
     const int e = block_expert[blockIdx.y];
     if (e < 0) return;
+    __shared__ MoeIqSmem<(int)KIND> iq_sm;
+    if constexpr (KIND == KIND_IQ2_XXS || KIND == KIND_IQ2_XS || KIND == KIND_IQ2_S || KIND == KIND_IQ1_S) {
+        moe_iq_load_smem<(int)KIND>(iq_sm);
+        __syncthreads();
+    }
     extern __shared__ __align__(16) unsigned char moe_tc_smem[];
     __half *As = reinterpret_cast<__half *>(moe_tc_smem);       // [BM][LD]
     __half *Bs = As + (size_t)T::BM * T::LD;                    // [BN][LD]
@@ -444,6 +612,10 @@ moe_tc_kernel(const uint8_t *const *__restrict__ wtab, const uint8_t *const *__r
                     moe_decode16_q4k_h2(wrow[i], k >> 4, wv[i]);
                 } else if constexpr (KIND == KIND_Q8_0) {
                     moe_decode16_q8_0_h2(wrow[i], k >> 4, cols, wv[i]);
+                } else if constexpr (KIND == KIND_Q2_0) {
+                    moe_decode16_q2_0_h2(wrow[i], k >> 4, wv[i]);
+                } else if constexpr (KIND == KIND_IQ2_XXS || KIND == KIND_IQ2_XS || KIND == KIND_IQ2_S || KIND == KIND_IQ1_S) {
+                    moe_decode16_iq_h2<KIND>(wrow[i], k >> 4, iq_sm, wv[i]);
                 } else {
                     float tmp[16];
                     decode16<KIND>(wrow[i], k >> 4, cols, tmp);

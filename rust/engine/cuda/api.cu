@@ -2602,6 +2602,11 @@ int fllm_cuda_ink2_blend(FllmStream *st, float *out, const float *cur, const flo
     PREP(st);
     return fllm_ink2_blend_launch(st->s, out, cur, msg, forget, gain, count);
 }
+int fllm_cuda_ink2_loop_ctrl(FllmStream *st, float *out, const float *cur, const float *msg, const float *w_down, const float *w_gain,
+                             const float *w_forget, float *work, int rows, int hidden, int rank, float eps) {
+    PREP(st);
+    return fllm_ink2_loop_ctrl_launch(st->s, out, cur, msg, w_down, w_gain, w_forget, work, rows, hidden, rank, eps);
+}
 int fllm_cuda_dspark_prep(FllmStream *st, const float *state, const void *w1, int w1_kind, int w1_rows, float w1_scale,
                           const int32_t *tok_dev, const float *tail_row, const float *f_rnn, float *jp_in, int rank, int hidden) {
     PREP(st);

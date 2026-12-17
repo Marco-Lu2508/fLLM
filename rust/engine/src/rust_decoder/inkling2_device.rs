@@ -292,6 +292,25 @@ impl RustDecoder {
         let err = |e: crate::backend::BackendError| e.to_string();
         let hidden = self.cfg.hidden;
         let rank = ctrl.down.rows;
+        let fused_ok = stream.supports_ink2_loop_ctrl()
+            && ctrl.down.quant_type == QuantType::F32
+            && ctrl.gain.quant_type == QuantType::F32
+            && ctrl.forget.quant_type == QuantType::F32
+            && ctrl.down.bias.is_none()
+            && ctrl.gain.bias.is_none()
+            && ctrl.forget.bias.is_none()
+            && ctrl.down.scale == 1.0
+            && ctrl.gain.scale == 1.0
+            && ctrl.forget.scale == 1.0;
+        if fused_ok {
+            let mut work = scratch.acquire(rows * (rank + 2) * 4).map_err(err)?;
+            let mut out = scratch.acquire(rows * hidden * 4).map_err(err)?;
+            stream
+                .ink2_loop_ctrl(&mut out, cur, msg, &ctrl.down, &ctrl.gain, &ctrl.forget, &mut work, rows, hidden, rank, 1e-6)
+                .map_err(err)?;
+            scratch.recycle(work);
+            return Ok(out);
+        }
         let mut pair = scratch.acquire(rows * 2 * hidden * 4).map_err(err)?;
         stream.ink2_pair_norm(&mut pair, cur, msg, rows, hidden, 1e-6).map_err(err)?;
         let mut gate = scratch.acquire(rows * rank * 4).map_err(err)?;

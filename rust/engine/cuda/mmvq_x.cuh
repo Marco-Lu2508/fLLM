@@ -27,9 +27,19 @@ __device__ __forceinline__ void x_entry8_3(uint32_t *q, uint32_t g0, uint32_t g1
     q[1] = x_negate(g1, x_sign_mask((signs >> 4) & 15u));
 }
 
+__device__ __forceinline__ void iq1s_unpack(uint16_t packed, uint32_t &lo, uint32_t &hi) {
+    const uint32_t b0 = packed & 0xffu;
+    const uint32_t m0 = (b0 & 0x03u) | ((b0 & 0x0Cu) << 6) | ((b0 & 0x30u) << 12) | ((b0 & 0xC0u) << 18);
+    lo = m0 | (((m0 & 0x02020202u) >> 1) * 0xfeu);
+    const uint32_t b1 = packed >> 8;
+    const uint32_t m1 = (b1 & 0x03u) | ((b1 & 0x0Cu) << 6) | ((b1 & 0x30u) << 12) | ((b1 & 0xC0u) << 18);
+    hi = m1 | (((m1 & 0x02020202u) >> 1) * 0xfeu);
+}
+
 template <int KIND>
 __device__ __forceinline__ void x_run(const uint8_t *rp, int run, uint32_t *q, float &scale, float &off,
-                                      const uint64_t *grid2 = kIq2xxsGrid, const uint8_t *signs = kIqSigns) {
+                                      const uint32_t *grid_lo = nullptr, const uint32_t *grid_hi = nullptr,
+                                      const uint8_t *signs = kIqSigns, const uint16_t *iq1s_lut = nullptr) {
     const uint8_t *b = rp + (size_t)(run >> 4) * kind_block_bytes(KIND);
     const int local = (run & 15) * 16;
     off = 0.f;
@@ -67,27 +77,46 @@ __device__ __forceinline__ void x_run(const uint8_t *rp, int run, uint32_t *q, f
 #pragma unroll
         for (int e = 0; e < 2; e++) {
             const int l = l0 + e;
-            x_entry8(q + 2 * e, grid2[(lo >> (8 * l)) & 0xffu], signs[(hi >> (7 * l)) & 0x7fu]);
+            const uint32_t gidx = (lo >> (8 * l)) & 0xffu;
+            if (grid_lo) {
+                x_entry8_3(q + 2 * e, grid_lo[gidx], grid_hi[gidx], signs[(hi >> (7 * l)) & 0x7fu]);
+            } else {
+                x_entry8(q + 2 * e, kIq2xxsGrid[gidx], signs[(hi >> (7 * l)) & 0x7fu]);
+            }
         }
         return;
     }
     if (KIND == KIND_IQ2_XS) {
         const uint32_t sc = b[66 + ib32];
         scale = d * (0.5f + (float)(l0 >= 2 ? sc >> 4 : sc & 15u)) * 0.25f;
+        const uint32_t v2 = iq_ld32(b + 2 + ib32 * 8 + l0 * 2);
 #pragma unroll
         for (int e = 0; e < 2; e++) {
-            const uint32_t v = ld16(b + 2 + ib32 * 8 + (l0 + e) * 2);
-            x_entry8(q + 2 * e, kIq2xsGrid[v & 0x1ffu], kIqSigns[v >> 9]);
+            const uint32_t v = (v2 >> (16 * e)) & 0xffffu;
+            const uint32_t gidx = v & 0x1ffu;
+            if (grid_lo) {
+                x_entry8_3(q + 2 * e, grid_lo[gidx], grid_hi[gidx], signs[v >> 9]);
+            } else {
+                x_entry8(q + 2 * e, kIq2xsGrid[gidx], signs[v >> 9]);
+            }
         }
         return;
     }
     if (KIND == KIND_IQ2_S) {
         const uint32_t sc = b[74 + ib32], qh = b[66 + ib32];
         scale = d * (0.5f + (float)(l0 >= 2 ? sc >> 4 : sc & 15u)) * 0.25f;
+        const uint32_t qs2 = ld16(b + 2 + ib32 * 4 + l0);
+        const uint32_t sg2 = ld16(b + 34 + ib32 * 4 + l0);
 #pragma unroll
         for (int e = 0; e < 2; e++) {
             const int l = l0 + e;
-            x_entry8(q + 2 * e, kIq2sGrid[b[2 + ib32 * 4 + l] | (((qh >> (2 * l)) & 3u) << 8)], b[34 + ib32 * 4 + l]);
+            const uint32_t gidx = ((qs2 >> (8 * e)) & 0xffu) | (((qh >> (2 * l)) & 3u) << 8);
+            const uint32_t sgn = (sg2 >> (8 * e)) & 0xffu;
+            if (grid_lo) {
+                x_entry8_3(q + 2 * e, grid_lo[gidx], grid_hi[gidx], sgn);
+            } else {
+                x_entry8(q + 2 * e, kIq2sGrid[gidx], sgn);
+            }
         }
         return;
     }
@@ -98,7 +127,7 @@ __device__ __forceinline__ void x_run(const uint8_t *rp, int run, uint32_t *q, f
         for (int e = 0; e < 2; e++) {
             const int l = l0 + e;
             x_entry8_3(q + 2 * e, kIq3xxsGrid[b[2 + ib32 * 8 + l * 2]], kIq3xxsGrid[b[2 + ib32 * 8 + l * 2 + 1]],
-                       kIqSigns[(ss >> (7 * l)) & 0x7fu]);
+                       signs[(ss >> (7 * l)) & 0x7fu]);
         }
         return;
     }
@@ -119,14 +148,68 @@ __device__ __forceinline__ void x_run(const uint8_t *rp, int run, uint32_t *q, f
         scale = d * (float)(2 * ((qh >> 12) & 7u) + 1);
         const float delta = (qh & 0x8000u) ? -0.125f : 0.125f;
         off = -scale * delta;  // value = scale * (grid + delta)
+        const uint32_t qs2 = ld16(b + 2 + ib32 * 4 + l0);
 #pragma unroll
         for (int e = 0; e < 2; e++) {
             const int l = l0 + e;
-            const uint64_t g = kIq1sGrid[b[2 + ib32 * 4 + l] | (((qh >> (3 * l)) & 7u) << 8)];
-            q[2 * e] = (uint32_t)g;
-            q[2 * e + 1] = (uint32_t)(g >> 32);
+            const uint32_t gidx = ((qs2 >> (8 * e)) & 0xffu) | (((qh >> (3 * l)) & 7u) << 8);
+            if (iq1s_lut) {
+                iq1s_unpack(iq1s_lut[gidx], q[2 * e], q[2 * e + 1]);
+            } else {
+                const uint64_t g = kIq1sGrid[gidx];
+                q[2 * e] = (uint32_t)g;
+                q[2 * e + 1] = (uint32_t)(g >> 32);
+            }
         }
         return;
+    }
+}
+
+template <int KIND>
+struct XGridSmem {
+    static constexpr int N = KIND == KIND_IQ2_XXS ? 256 : (KIND == KIND_IQ2_XS ? 512 : (KIND == KIND_IQ2_S ? 1024 : 1));
+    static constexpr int IQ1N = KIND == KIND_IQ1_S ? 2048 : 1;
+    static constexpr bool NEED_SIGNS = (KIND == KIND_IQ2_XXS || KIND == KIND_IQ2_XS || KIND == KIND_IQ3_XXS);
+    uint32_t lo[N];
+    uint32_t hi[N];
+    uint16_t iq1s[IQ1N];
+    uint8_t signs[NEED_SIGNS ? 128 : 1];
+};
+
+template <int KIND>
+__device__ __forceinline__ void x_grid_load_smem(XGridSmem<KIND> &sm) {
+    if constexpr (KIND == KIND_IQ2_XXS) {
+#pragma unroll
+        for (int i = threadIdx.x; i < 256; i += blockDim.x) {
+            const uint64_t g = kIq2xxsGrid[i];
+            sm.lo[i] = (uint32_t)g;
+            sm.hi[i] = (uint32_t)(g >> 32);
+        }
+    } else if constexpr (KIND == KIND_IQ2_XS) {
+#pragma unroll
+        for (int i = threadIdx.x; i < 512; i += blockDim.x) {
+            const uint64_t g = kIq2xsGrid[i];
+            sm.lo[i] = (uint32_t)g;
+            sm.hi[i] = (uint32_t)(g >> 32);
+        }
+    } else if constexpr (KIND == KIND_IQ2_S) {
+#pragma unroll
+        for (int i = threadIdx.x; i < 1024; i += blockDim.x) {
+            const uint64_t g = kIq2sGrid[i];
+            sm.lo[i] = (uint32_t)g;
+            sm.hi[i] = (uint32_t)(g >> 32);
+        }
+    } else if constexpr (KIND == KIND_IQ1_S) {
+        for (int i = threadIdx.x; i < 2048; i += blockDim.x) {
+            const uint64_t v = kIq1sGrid[i];
+            uint32_t packed = 0;
+#pragma unroll
+            for (int j = 0; j < 8; j++) packed |= ((uint32_t)(v >> (8 * j)) & 3u) << (2 * j);
+            sm.iq1s[i] = (uint16_t)packed;
+        }
+    }
+    if constexpr (XGridSmem<KIND>::NEED_SIGNS) {
+        if (threadIdx.x < 128) sm.signs[threadIdx.x] = kIqSigns[threadIdx.x];
     }
 }
 
@@ -136,16 +219,11 @@ mmvq_x_kernel(const uint8_t *__restrict__ W, const int8_t *__restrict__ Xq, cons
               float *__restrict__ Y, const float *__restrict__ bias, int rows, int cols, int batch,
               const uint8_t *const *wtab = nullptr, const int32_t *ids = nullptr, int xdiv = 1,
               const float *const *btab = nullptr, const float *w_scales = nullptr) {
-    __shared__ uint64_t s_grid[KIND == KIND_IQ2_XXS ? 256 : 1];
-    __shared__ uint8_t s_signs[KIND == KIND_IQ2_XXS ? 128 : 1];
-    if constexpr (KIND == KIND_IQ2_XXS) {
-        s_grid[threadIdx.x] = kIq2xxsGrid[threadIdx.x];
-        s_grid[threadIdx.x + 128] = kIq2xxsGrid[threadIdx.x + 128];
-        s_signs[threadIdx.x] = kIqSigns[threadIdx.x];
-        __syncthreads();
-    }
-    const uint64_t *grid2 = KIND == KIND_IQ2_XXS ? s_grid : kIq2xxsGrid;
-    const uint8_t *signs = KIND == KIND_IQ2_XXS ? s_signs : kIqSigns;
+    __shared__ XGridSmem<KIND> sm;
+    x_grid_load_smem<KIND>(sm);
+    __shared__ uint4 s_xq[256];
+    __shared__ float s_xs[128];
+    __shared__ int s_xsum[256];
     float ws = 1.f;
     if (wtab) {
         const int slot = blockIdx.y;
@@ -157,36 +235,65 @@ mmvq_x_kernel(const uint8_t *__restrict__ W, const int8_t *__restrict__ Xq, cons
         if (btab) bias = btab[e];
         if (w_scales) ws = w_scales[e];
     }
+    const int runs = cols >> 4, sg = cols >> 5;
+    const bool cache_x = (batch == 1) && (runs <= 256);
+    if (cache_x) {
+        for (int run = threadIdx.x; run < runs; run += blockDim.x) {
+            const uint4 xv = __ldg(reinterpret_cast<const uint4 *>(Xq + (size_t)run * 16));
+            s_xq[run] = xv;
+            int xsum = __dp4a(0x01010101, (int)xv.x, 0);
+            xsum = __dp4a(0x01010101, (int)xv.y, xsum);
+            xsum = __dp4a(0x01010101, (int)xv.z, xsum);
+            s_xsum[run] = __dp4a(0x01010101, (int)xv.w, xsum);
+        }
+        for (int g = threadIdx.x; g < sg; g += blockDim.x) s_xs[g] = __ldg(&Xs[g].x);
+    }
+    __syncthreads();
+    const uint32_t *glo = XGridSmem<KIND>::N > 1 ? sm.lo : nullptr;
+    const uint32_t *ghi = XGridSmem<KIND>::N > 1 ? sm.hi : nullptr;
+    const uint8_t *signs = XGridSmem<KIND>::NEED_SIGNS ? sm.signs : kIqSigns;
+    const uint16_t *iq1s = KIND == KIND_IQ1_S ? sm.iq1s : nullptr;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int row = blockIdx.x * 4 + warp;
     if (row >= rows) return;
     const uint8_t *rp = W + (size_t)row * kind_row_bytes(KIND, cols);
-    const int runs = cols >> 4, sg = cols >> 5;
     float acc[NB];
 #pragma unroll
     for (int b = 0; b < NB; b++) acc[b] = 0.f;
     for (int run = lane; run < runs; run += 32) {
         uint32_t q[4];
         float scale, off;
-        x_run<KIND>(rp, run, q, scale, off, grid2, signs);
-#pragma unroll
-        for (int b = 0; b < NB; b++) {
-            if (b >= batch) break;
-            const uint4 xv = __ldg(reinterpret_cast<const uint4 *>(Xq + (size_t)b * cols + (size_t)run * 16));
-            const float dx = __ldg(&Xs[(size_t)b * sg + (run >> 1)].x);
+        x_run<KIND>(rp, run, q, scale, off, glo, ghi, signs, iq1s);
+        if (cache_x) {
+            const uint4 xv = s_xq[run];
+            const float dx = s_xs[run >> 1];
             int dot = __dp4a((int)q[0], (int)xv.x, 0);
             dot = __dp4a((int)q[1], (int)xv.y, dot);
             dot = __dp4a((int)q[2], (int)xv.z, dot);
             dot = __dp4a((int)q[3], (int)xv.w, dot);
             float v = scale * (float)dot;
-            if (off != 0.f) {
-                int xsum = __dp4a(0x01010101, (int)xv.x, 0);
-                xsum = __dp4a(0x01010101, (int)xv.y, xsum);
-                xsum = __dp4a(0x01010101, (int)xv.z, xsum);
-                xsum = __dp4a(0x01010101, (int)xv.w, xsum);
-                v -= off * (float)xsum;
+            if (off != 0.f) v -= off * (float)s_xsum[run];
+            acc[0] += dx * v;
+        } else {
+#pragma unroll
+            for (int b = 0; b < NB; b++) {
+                if (b >= batch) break;
+                const uint4 xv = __ldg(reinterpret_cast<const uint4 *>(Xq + (size_t)b * cols + (size_t)run * 16));
+                const float dx = __ldg(&Xs[(size_t)b * sg + (run >> 1)].x);
+                int dot = __dp4a((int)q[0], (int)xv.x, 0);
+                dot = __dp4a((int)q[1], (int)xv.y, dot);
+                dot = __dp4a((int)q[2], (int)xv.z, dot);
+                dot = __dp4a((int)q[3], (int)xv.w, dot);
+                float v = scale * (float)dot;
+                if (off != 0.f) {
+                    int xsum = __dp4a(0x01010101, (int)xv.x, 0);
+                    xsum = __dp4a(0x01010101, (int)xv.y, xsum);
+                    xsum = __dp4a(0x01010101, (int)xv.z, xsum);
+                    xsum = __dp4a(0x01010101, (int)xv.w, xsum);
+                    v -= off * (float)xsum;
+                }
+                acc[b] += dx * v;
             }
-            acc[b] += dx * v;
         }
     }
 #pragma unroll
@@ -280,16 +387,11 @@ mmvq_x_glu_kernel(const uint8_t *const *wtab_g, const uint8_t *const *wtab_u, co
                   const float *const *btab_u, const int8_t *__restrict__ Xq, const float2 *__restrict__ Xs,
                   float *__restrict__ Y, const int32_t *__restrict__ ids, int rows, int cols, int xdiv, int glu_mode,
                   float alpha, float limit, const float *w_scales) {
-    __shared__ uint64_t s_grid[KIND == KIND_IQ2_XXS ? 256 : 1];
-    __shared__ uint8_t s_signs[KIND == KIND_IQ2_XXS ? 128 : 1];
-    if constexpr (KIND == KIND_IQ2_XXS) {
-        s_grid[threadIdx.x] = kIq2xxsGrid[threadIdx.x];
-        s_grid[threadIdx.x + 128] = kIq2xxsGrid[threadIdx.x + 128];
-        s_signs[threadIdx.x] = kIqSigns[threadIdx.x];
-        __syncthreads();
-    }
-    const uint64_t *grid2 = KIND == KIND_IQ2_XXS ? s_grid : kIq2xxsGrid;
-    const uint8_t *signs = KIND == KIND_IQ2_XXS ? s_signs : kIqSigns;
+    __shared__ XGridSmem<KIND> sm;
+    x_grid_load_smem<KIND>(sm);
+    __shared__ uint4 s_xq[256];
+    __shared__ float s_xs[128];
+    __shared__ int s_xsum[256];
     const int slot = blockIdx.y;
     const int e = ids[slot];
     const uint8_t *Wg = wtab_g[e], *Wu = wtab_u[e];
@@ -299,23 +401,42 @@ mmvq_x_glu_kernel(const uint8_t *const *wtab_g, const uint8_t *const *wtab_u, co
     Xq += (size_t)(slot / xdiv) * cols;
     Xs += (size_t)(slot / xdiv) * (cols >> 5);
     Y += (size_t)slot * rows;
+    const int runs = cols >> 4, sg_cnt = cols >> 5;
+    const bool cache_x = runs <= 256;
+    if (cache_x) {
+        for (int run = threadIdx.x; run < runs; run += blockDim.x) {
+            const uint4 xv = __ldg(reinterpret_cast<const uint4 *>(Xq + (size_t)run * 16));
+            s_xq[run] = xv;
+            int xsum = __dp4a(0x01010101, (int)xv.x, 0);
+            xsum = __dp4a(0x01010101, (int)xv.y, xsum);
+            xsum = __dp4a(0x01010101, (int)xv.z, xsum);
+            s_xsum[run] = __dp4a(0x01010101, (int)xv.w, xsum);
+        }
+        for (int g = threadIdx.x; g < sg_cnt; g += blockDim.x) s_xs[g] = __ldg(&Xs[g].x);
+    }
+    __syncthreads();
+    const uint32_t *glo = XGridSmem<KIND>::N > 1 ? sm.lo : nullptr;
+    const uint32_t *ghi = XGridSmem<KIND>::N > 1 ? sm.hi : nullptr;
+    const uint8_t *signs = XGridSmem<KIND>::NEED_SIGNS ? sm.signs : kIqSigns;
+    const uint16_t *iq1s = KIND == KIND_IQ1_S ? sm.iq1s : nullptr;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int row = blockIdx.x * 4 + warp;
     if (row >= rows) return;
     const size_t rb = kind_row_bytes(KIND, cols);
     const uint8_t *rpg = Wg + (size_t)row * rb;
     const uint8_t *rpu = Wu + (size_t)row * rb;
-    const int runs = cols >> 4;
     float accg = 0.f, accu = 0.f;
     for (int run = lane; run < runs; run += 32) {
-        const uint4 xv = __ldg(reinterpret_cast<const uint4 *>(Xq + (size_t)run * 16));
-        const float dx = __ldg(&Xs[run >> 1].x);
-        const int xsum = __dp4a(0x01010101, (int)xv.x, __dp4a(0x01010101, (int)xv.y,
-                          __dp4a(0x01010101, (int)xv.z, __dp4a(0x01010101, (int)xv.w, 0))));
+        const uint4 xv = cache_x ? s_xq[run] : __ldg(reinterpret_cast<const uint4 *>(Xq + (size_t)run * 16));
+        const float dx = cache_x ? s_xs[run >> 1] : __ldg(&Xs[run >> 1].x);
+        const int xsum = cache_x
+            ? s_xsum[run]
+            : __dp4a(0x01010101, (int)xv.x, __dp4a(0x01010101, (int)xv.y,
+                     __dp4a(0x01010101, (int)xv.z, __dp4a(0x01010101, (int)xv.w, 0))));
         uint32_t qg[4], qu[4];
         float sg, og, su, ou;
-        x_run<KIND>(rpg, run, qg, sg, og, grid2, signs);
-        x_run<KIND>(rpu, run, qu, su, ou, grid2, signs);
+        x_run<KIND>(rpg, run, qg, sg, og, glo, ghi, signs, iq1s);
+        x_run<KIND>(rpu, run, qu, su, ou, glo, ghi, signs, iq1s);
         int dg = __dp4a((int)qg[0], (int)xv.x, __dp4a((int)qg[1], (int)xv.y,
                  __dp4a((int)qg[2], (int)xv.z, __dp4a((int)qg[3], (int)xv.w, 0))));
         int du = __dp4a((int)qu[0], (int)xv.x, __dp4a((int)qu[1], (int)xv.y,

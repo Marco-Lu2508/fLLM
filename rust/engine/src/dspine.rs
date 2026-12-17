@@ -775,6 +775,10 @@ impl DSpineEngine {
         self.dev.is_some()
     }
 
+    pub(crate) fn is_dspark(&self) -> bool {
+        self.dspark.is_some()
+    }
+
     /// Upload `fc`, norm vectors, draft transformer projections, and KV cache onto `backend`.
     pub fn init_backend(&mut self, backend: Arc<dyn Backend>) -> Result<(), String> {
         let mut stream = backend.create_stream().map_err(|e| e.to_string())?;
