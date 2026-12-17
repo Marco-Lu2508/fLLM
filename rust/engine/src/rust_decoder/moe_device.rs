@@ -25,8 +25,11 @@ fn moe_decode_max_rows(experts: usize, used: usize, kinds: &[crate::backend::Qua
     if kinds.iter().all(|q| matches!(q.to_gguf_type_id(), 0x8000_0110..=0x8000_0112)) {
         return 1;
     }
-    if kinds.iter().any(|q| matches!(q.to_gguf_type_id(), 10 | 11 | 16 | 17 | 18 | 19 | 23 | 24)) {
-        return 8;
+    if kinds
+        .iter()
+        .any(|q| matches!(q.to_gguf_type_id(), 10 | 11 | 16 | 17 | 18 | 19 | 20 | 21 | 22 | 23 | 24 | 40 | 42))
+    {
+        return 16;
     }
     // Measured on a T4 (OLMoE, 64 experts, top-8): capping the dense decode path
     // at 4 rows beats 8 at 8 concurrent streams (363-397 vs 256-304 tok/s) and

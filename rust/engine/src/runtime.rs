@@ -2694,21 +2694,36 @@ impl InferenceRuntime {
                         .get(sid)
                         .is_some_and(|s| s.remaining_max() > 0))
         });
+        let crowded_decode_only = step.prefill.is_empty()
+            && step.verify.is_empty()
+            && self.scheduler.cfg.speculative_max_running > 0
+            && self.scheduler.running.len() > self.scheduler.cfg.speculative_max_running;
+        let verify_logit_rows: usize = verify_candidates.iter().map(|c| 1 + c.draft_rows.len()).sum();
+        let verify_greedy_ok = verify_candidates.iter().all(|c| {
+            !self.pending_logits.contains_key(&c.sid)
+                && !self.beam_seq.contains_key(&c.sid)
+                && !self.constraints.contains_key(&c.sid)
+                && self.scheduler.sequences.get(&c.sid).is_some_and(|s| {
+                    s.sampling.argmax_only()
+                        && s.sampling.logprobs.is_none()
+                        && s.output_len >= s.sampling.min_tokens
+                })
+        });
+        let decode_greedy_ok = logit_sids.iter().all(|sid| {
+            !self.pending_logits.contains_key(sid)
+                && !self.beam_seq.contains_key(sid)
+                && !self.constraints.contains_key(sid)
+                && self.scheduler.sequences.get(sid).is_some_and(|s| {
+                    s.sampling.argmax_only() && s.sampling.logprobs.is_none() && s.output_len >= s.sampling.min_tokens
+                })
+        });
         let use_greedy_ids = !rows.is_empty()
             && !logit_rows.is_empty()
-            && verify_candidates.is_empty()
             && self.mtp.is_none()
-            && self.dspine.is_none()
-            && logit_rows.len() == logit_sids.len()
+            && logit_rows.len() == logit_sids.len() + verify_logit_rows
             && prefill_finals_to_decode
-            && logit_sids.iter().all(|sid| {
-                !self.pending_logits.contains_key(sid)
-                    && !self.beam_seq.contains_key(sid)
-                    && !self.constraints.contains_key(sid)
-                    && self.scheduler.sequences.get(sid).is_some_and(|s| {
-                        s.sampling.argmax_only() && s.sampling.logprobs.is_none() && s.output_len >= s.sampling.min_tokens
-                    })
-            });
+            && decode_greedy_ok
+            && verify_greedy_ok;
         // Sampled rows (decode and completed-prompt immediate decode) can be sampled on the device as well (FLLM_DEVICE_SAMPLING=1, CUDA):
         // the same eligibility as above, but any sampler setting except mirostat / DRY is allowed.
         let device_job = if !use_greedy_ids
@@ -2717,7 +2732,7 @@ impl InferenceRuntime {
             && !logit_rows.is_empty()
             && verify_candidates.is_empty()
             && self.mtp.is_none()
-            && self.dspine.is_none()
+            && (self.dspine.is_none() || crowded_decode_only)
             && logit_rows.len() == logit_sids.len()
             && prefill_finals_to_decode
             && logit_sids.iter().all(|sid| {
@@ -2732,7 +2747,7 @@ impl InferenceRuntime {
         let plain_decode = step.prefill.is_empty()
             && verify_candidates.is_empty()
             && self.mtp.is_none()
-            && self.dspine.is_none()
+            && (self.dspine.is_none() || crowded_decode_only)
             && self.mrope_positions.is_empty()
             && self.deepstack.is_empty()
             && self.visible_lengths.is_empty()
@@ -3140,55 +3155,85 @@ impl InferenceRuntime {
             let mut hist = history;
             let mut matcher = self.constraints.get_mut(&sid);
             let eos_ids = &self.eos_ids;
-            let outcome = crate::speculative::verify_chain(
-                &cand.draft,
-                &cand.q,
-                |i| {
-                    if i > 0 {
-                        let token = cand.draft[i - 1];
-                        hist.push(token);
-                        if let Some(m) = matcher.as_mut() {
-                            if !eos_ids.contains(&token) {
-                                if let Err(e) = m.consume_token(token as u32) {
-                                    failure.get_or_insert(format!("grammar token rejected: {e}"));
-                                }
-                            }
-                        }
+            let outcome = if let Some(ids) = greedy_ids.as_ref().filter(|_| {
+                sampling.argmax_only()
+                    && sampling.logprobs.is_none()
+                    && generated >= sampling.min_tokens
+                    && matcher.is_none()
+            }) {
+                let mut accepted = 0usize;
+                let mut next = None;
+                for i in 0..=cand.draft.len() {
+                    let row = if i == 0 { cand.base_row } else { cand.draft_rows[i - 1] };
+                    let compact = logit_rows
+                        .binary_search(&row)
+                        .map_err(|_| format!("missing verify LM-head result for {sid}"))?;
+                    let target = *ids
+                        .get(compact)
+                        .ok_or_else(|| format!("missing verify greedy result for {sid}"))?;
+                    let target = i64::from(target);
+                    if i < cand.draft.len() && cand.draft[i] == target {
+                        accepted += 1;
+                    } else {
+                        next = Some(target);
+                        break;
                     }
-                    let mut logits = match logits_at(i) {
-                        Ok(row) => row.to_vec(),
-                        Err(e) => {
-                            failure.get_or_insert(e);
-                            return vec![(0, 1.0)];
-                        }
-                    };
-                    crate::sampling::apply_generation_controls(&mut logits, &sampling, eos_ids, generated + i, &hist);
-                    if let Some(m) = matcher.as_mut() {
-                        match m.compute_mask_or_eos() {
-                            Ok(mask) => {
-                                for (id, logit) in logits.iter_mut().enumerate() {
-                                    if !mask.is_allowed(id as u32) {
-                                        *logit = f32::NEG_INFINITY;
+                }
+                crate::speculative::ChainOutcome {
+                    accepted,
+                    next: next.ok_or_else(|| format!("missing verify next token for {sid}"))?,
+                }
+            } else {
+                crate::speculative::verify_chain(
+                    &cand.draft,
+                    &cand.q,
+                    |i| {
+                        if i > 0 {
+                            let token = cand.draft[i - 1];
+                            hist.push(token);
+                            if let Some(m) = matcher.as_mut() {
+                                if !eos_ids.contains(&token) {
+                                    if let Err(e) = m.consume_token(token as u32) {
+                                        failure.get_or_insert(format!("grammar token rejected: {e}"));
                                     }
                                 }
                             }
+                        }
+                        let mut logits = match logits_at(i) {
+                            Ok(row) => row.to_vec(),
                             Err(e) => {
-                                failure.get_or_insert(format!("grammar mask failed: {e}"));
+                                failure.get_or_insert(e);
+                                return vec![(0, 1.0)];
+                            }
+                        };
+                        crate::sampling::apply_generation_controls(&mut logits, &sampling, eos_ids, generated + i, &hist);
+                        if let Some(m) = matcher.as_mut() {
+                            match m.compute_mask_or_eos() {
+                                Ok(mask) => {
+                                    for (id, logit) in logits.iter_mut().enumerate() {
+                                        if !mask.is_allowed(id as u32) {
+                                            *logit = f32::NEG_INFINITY;
+                                        }
+                                    }
+                                }
+                                Err(e) => {
+                                    failure.get_or_insert(format!("grammar mask failed: {e}"));
+                                }
                             }
                         }
-                    }
-                    if !logits.iter().any(|v| v.is_finite()) {
-                        failure.get_or_insert("generation controls leave no valid next token".to_owned());
-                        return vec![(0, 1.0)];
-                    }
-                    let dist = crate::sampling::processed_distribution(&logits, &hist, &sampling, 0.0);
-                    if capture {
-                        captured.push(dist.clone());
-                    }
-                    dist
-                },
-                || sstate.next_uniform(),
-            );
+                        if !logits.iter().any(|v| v.is_finite()) {
+                            failure.get_or_insert("generation controls leave no valid next token".to_owned());
+                            return vec![(0, 1.0)];
+                        }
+                        let dist = crate::sampling::processed_distribution(&logits, &hist, &sampling, 0.0);
+                        if capture {
+                            captured.push(dist.clone());
+                        }
+                        dist
+                    },
+                    || sstate.next_uniform(),
+                )
+            };
             if let Some(e) = failure {
                 return Err(e);
             }
