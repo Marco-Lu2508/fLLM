@@ -463,14 +463,31 @@
       if (use) use.addEventListener('click', () => { $('loadAdvanced').open = true; $('optSpeculative').value = 'mtp'; syncSpeculative(); $('optSpeculative').focus(); });
     }
 
+    /** Re-computes the memory estimate under the load options whenever one of them changes. */
+    let loadFactsNow = null;
+    function refreshEstimate() {
+      const box = $('optVramEstimate');
+      if (!box) return;
+      const opts = {};
+      for (const [name, id] of Object.entries(optionFields)) opts[name] = $(id) ? $(id).value : '';
+      const text = estimateText(loadEstimate(loadFactsNow, opts, state.modelsHub?.available_memory_bytes));
+      box.textContent = text;
+      box.style.display = text ? '' : 'none';
+    }
+    for (const id of ['optContext', 'optKv', 'optSeqs', 'optDevice', 'optGpuLayers']) {
+      if ($(id)) { $(id).addEventListener('input', refreshEstimate); $(id).addEventListener('change', refreshEstimate); }
+    }
+
     /** Asks how to load the model (with the advanced options), then restarts the server with it. `key` finds the options saved for the model. */
     async function loadModel(reference, label, key) {
       const saved = state.modelsHub?.model_options?.[key] || {};
       const facts = await modelFactsFor(reference);
+      loadFactsNow = facts;
       fillDraftChoices(saved.draft_model);
       for (const [name, id] of Object.entries(optionFields)) {
         if ($(id)) $(id).value = saved[name] ?? '';
       }
+      refreshEstimate();
       if ($('autoTuneReason')) { $('autoTuneReason').style.display = 'none'; $('autoTuneReason').textContent = ''; }
       if ($('btnAutoTuneLoad')) {
         $('btnAutoTuneLoad').onclick = async () => {

@@ -26,6 +26,9 @@ pub struct Inspection {
     pub architecture: Option<String>,
     pub quantization: Option<String>,
     pub context_length: Option<u64>,
+    /// Key plus value elements the attention layers store per token (all layers); times the bytes of the cache type, tokens and sequences this is the
+    /// size of the conversation memory. `None` when the file does not say (or for checkpoints).
+    pub kv_elems_per_token: Option<u64>,
     /// `Some(true)`: the model has multi-token prediction heads; `Some(false)`: it has none; `None`: not known without downloading.
     pub mtp: Option<bool>,
     /// Why multi-token prediction with the heads of the model cannot work for this architecture (prompt lookup and a draft model can).
@@ -43,7 +46,7 @@ impl Inspection {
         json!({
             "kind": self.kind, "ok": self.ok, "path": self.path, "title": self.title, "format": self.format,
             "size_bytes": self.size_bytes, "files": self.files, "architecture": self.architecture,
-            "quantization": self.quantization, "context_length": self.context_length, "mtp": self.mtp,
+            "quantization": self.quantization, "context_length": self.context_length, "kv_elems_per_token": self.kv_elems_per_token, "mtp": self.mtp,
             "speculation_blocked": self.speculation_blocked, "fits": self.fits, "notes": self.notes,
             "problem": self.problem, "fix": self.fix,
             "candidates": self.candidates.iter().map(|(path, label)| json!({"path": path, "label": label})).collect::<Vec<_>>(),
@@ -177,6 +180,7 @@ fn inspect_gguf(path: &Path) -> Inspection {
     let text = |key: &str| index.metadata.get(key).and_then(Value::as_str).map(str::to_owned);
     let architecture = text("general.architecture");
     let context_length = architecture.as_deref().and_then(|a| index.metadata.get(&format!("{a}.context_length"))).and_then(Value::as_u64);
+    let kv_elems_per_token = architecture.as_deref().and_then(|a| gguf_kv_elems_per_token(&index.metadata, a));
     let mtp = index.tensors.iter().any(|t| t.name.contains(".nextn."));
     let usable = crate::tokenizer::TokenizerBundle::from_gguf(&mapping).map(|_| ());
     let mut out = Inspection {
@@ -189,6 +193,7 @@ fn inspect_gguf(path: &Path) -> Inspection {
         files: shards.len(),
         quantization: gguf_quantization(index.metadata.get("general.file_type").and_then(Value::as_u64), &file),
         context_length,
+        kv_elems_per_token,
         mtp: Some(mtp),
         speculation_blocked: architecture.as_deref().and_then(blocked_text),
         fits: fits(size),
@@ -202,6 +207,24 @@ fn inspect_gguf(path: &Path) -> Inspection {
         out.fix = Some("Try another quantization or another build of the same model; the supported architectures are listed in docs/architectures.md.".into());
     }
     out
+}
+
+/// Key plus value elements per token over all attention layers, from the GGUF metadata. Layers without a cache (the recurrent layers of hybrid
+/// models: `full_attention_interval`) are left out. An estimate for the load dialog, not a promise.
+fn gguf_kv_elems_per_token(metadata: &serde_json::Map<String, Value>, arch: &str) -> Option<u64> {
+    let number = |key: &str| metadata.get(&format!("{arch}.{key}")).and_then(Value::as_u64);
+    let layers = number("block_count")?;
+    let heads = number("attention.head_count");
+    let interval = number("full_attention_interval").filter(|&i| i > 1);
+    // a list has one entry per layer (0 for layers without a cache); a single number counts for every layer that has attention
+    let kv_heads: u64 = match metadata.get(&format!("{arch}.attention.head_count_kv")) {
+        Some(Value::Array(per_layer)) => per_layer.iter().filter_map(Value::as_u64).sum::<u64>(),
+        Some(value) => value.as_u64()? * (layers / interval.unwrap_or(1)),
+        None => heads? * (layers / interval.unwrap_or(1)),
+    };
+    let head_dim = number("attention.key_length").or_else(|| Some(number("embedding_length")? / heads?.max(1)))?;
+    let value_dim = number("attention.value_length").unwrap_or(head_dim);
+    Some(kv_heads * (head_dim + value_dim))
 }
 
 fn is_weight_file(name: &str) -> bool {
@@ -605,6 +628,18 @@ pub fn browse(requested: &str) -> Result<Value, String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn kv_elements_per_token_follow_the_metadata() {
+        let meta = |v: serde_json::Value| v.as_object().unwrap().clone();
+        let dense = meta(json!({"llama.block_count": 32, "llama.attention.head_count": 32, "llama.attention.head_count_kv": 8, "llama.embedding_length": 4096}));
+        assert_eq!(gguf_kv_elems_per_token(&dense, "llama"), Some(8 * 32 * 2 * 128));
+        let hybrid = meta(json!({"qwen35.block_count": 32, "qwen35.attention.head_count": 16, "qwen35.attention.head_count_kv": 4, "qwen35.attention.key_length": 256, "qwen35.full_attention_interval": 4}));
+        assert_eq!(gguf_kv_elems_per_token(&hybrid, "qwen35"), Some(4 * 8 * 2 * 256));
+        let listed = meta(json!({"x.block_count": 4, "x.attention.head_count": 8, "x.attention.head_count_kv": [0, 2, 0, 2], "x.embedding_length": 512}));
+        assert_eq!(gguf_kv_elems_per_token(&listed, "x"), Some(4 * 2 * 64));
+        assert_eq!(gguf_kv_elems_per_token(&meta(json!({})), "llama"), None);
+    }
+
     use super::*;
 
     fn temp(name: &str) -> PathBuf {

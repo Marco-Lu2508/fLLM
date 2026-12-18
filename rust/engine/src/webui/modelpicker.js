@@ -32,6 +32,41 @@
     function cleanPathText(text) {
       return String(text || '').trim().replace(/^["']+|["']+$/g, '').trim();
     }
+
+    /** Bits per element of a conversation memory type (block formats include their scales). `auto` and unknown names count as f16. */
+    function kvBitsPerElement(type) {
+      return ({ q8_0: 8.5, q5_1: 6, q5_0: 5.5, q4_1: 5, q4_0: 4.5, fp8_e4m3: 8, fp8_e5m2: 8, bf16: 16, f16: 16, f32: 32 })[String(type || '').toLowerCase()] || 16;
+    }
+
+    /**
+     * What a load will roughly need: the model files plus the conversation memory (context x chats x key/value elements per token x type)
+     * plus a working margin, against the memory that is free. `opts` are the texts of the load dialog (empty = auto: a context of at most
+     * 8192 tokens, one chat). Returns null when the model facts are not known.
+     */
+    function loadEstimate(facts, opts, availableBytes) {
+      if (!facts || !facts.ok || !Number(facts.size_bytes)) return null;
+      const weights = Number(facts.size_bytes);
+      const asked = parseInt(opts?.context, 10);
+      const maxContext = Number(facts.context_length) || 0;
+      const context = asked > 0 ? asked : Math.min(maxContext || 8192, 8192);
+      const seqs = Math.max(1, parseInt(opts?.max_seqs, 10) || 1);
+      const elems = Number(facts.kv_elems_per_token) || 0;
+      const kv = elems ? Math.ceil(elems * kvBitsPerElement(opts?.kv_cache_type) / 8 * context * seqs) : null;
+      const margin = Math.max(512 * 1048576, Math.round(weights * 0.05));
+      const total = weights + (kv || 0) + margin;
+      const free = Number(availableBytes) || 0;
+      const status = !free ? 'unknown' : total <= free * 0.92 ? 'fits' : total <= free ? 'tight' : 'too_big';
+      return { weights, kv, margin, total, context, seqs, free, status, overTrained: maxContext > 0 && context > maxContext };
+    }
+
+    /** The line under the load options for an estimate (empty for null). */
+    function estimateText(e) {
+      if (!e) return '';
+      const gb = (n) => `${(n / 1073741824).toFixed(1)} GB`;
+      const kv = e.kv === null ? 'conversation memory unknown' : `conversation memory ${gb(e.kv)} (${e.context.toLocaleString('en-US')} tokens x ${e.seqs} chat${e.seqs > 1 ? 's' : ''})`;
+      const verdict = { fits: 'fits', tight: 'tight, may fail with other programs open', too_big: 'does not fit: lower the context, use a smaller memory type or a smaller quantization', unknown: 'free memory unknown' }[e.status];
+      return `About ${gb(e.total)} needed: model ${gb(e.weights)}, ${kv}, margin ${gb(e.margin)}. Free: ${e.free ? gb(e.free) : 'unknown'}, so it ${verdict}.${e.overTrained ? ' The context is longer than the model was trained for.' : ''}`;
+    }
     // @pure-end
 
     const mp = { facts: null, busy: false, browsing: false, dir: '' };
