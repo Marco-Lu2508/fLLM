@@ -4405,11 +4405,33 @@ impl Stream for CudaStream {
         k: usize,
         hidden: usize,
     ) -> Result<(), BackendError> {
+        if self.act == ActDtype::Bf16 {
+            let yn = tokens * k * hidden;
+            let hn = tokens * hidden;
+            let yf = self.wide_slot(0, yn * 4)?;
+            self.widen_into(&yf, y, yn)?;
+            let mut of = self.wide_slot(1, hn * 4)?;
+            let sf = if let Some(sh) = shared {
+                let b = self.wide_slot(2, hn * 4)?;
+                self.widen_into(&b, sh, hn)?;
+                Some(b)
+            } else {
+                None
+            };
+            self.bridge(|s| s.moe_combine_ex(&mut of, &yf, weights, sf.as_ref(), gate, tokens, k, hidden))?;
+            return self.narrow_into(out, &of, hn);
+        }
         let act_dt = c_int::from(self.act == ActDtype::F16);
         moe::combine_ex(self.raw, act_dt, out, y, weights, shared, gate, tokens, k, hidden)
     }
 
     fn moe_gate_scale(&mut self, gate: &mut DeviceBuffer, x: &DeviceBuffer, g: &DeviceBuffer, tokens: usize, hidden: usize) -> Result<(), BackendError> {
+        if self.act == ActDtype::Bf16 {
+            let xn = tokens * hidden;
+            let xf = self.wide_slot(0, xn * 4)?;
+            self.widen_into(&xf, x, xn)?;
+            return self.bridge(|s| s.moe_gate_scale(gate, &xf, g, tokens, hidden));
+        }
         let act_dt = c_int::from(self.act == ActDtype::F16);
         moe::gate_scale(self.raw, act_dt, gate, x, g, tokens, hidden)
     }
@@ -5524,6 +5546,16 @@ impl Stream for CudaStream {
         dk: usize,
         per_head: bool,
     ) -> Result<(), BackendError> {
+        if self.act.is_narrow() {
+            let n = rows * heads * dk;
+            let pf = self.wide_slot(0, n * 2 * 4)?;
+            self.widen_into(&pf, projected, n * 2)?;
+            let mut qf = self.wide_slot(1, n * 4)?;
+            let mut gf = self.wide_slot(2, n * 4)?;
+            self.bridge(|s| s.split_q_gate(&mut qf, &mut gf, &pf, rows, heads, dk, per_head))?;
+            self.narrow_into(q, &qf, n)?;
+            return self.narrow_into(gate, &gf, n);
+        }
         let width = rows * heads * dk * 4;
         if q.size < width || gate.size < width || projected.size < 2 * width {
             return Err(invalid("query/gate split: buffers smaller than rows x heads x head width"));
@@ -5544,6 +5576,15 @@ impl Stream for CudaStream {
     }
 
     fn sigmoid_gate_mul(&mut self, x: &mut DeviceBuffer, gate: &DeviceBuffer) -> Result<(), BackendError> {
+        if self.act.is_narrow() {
+            let n = x.size / 2;
+            let mut xf = self.wide_slot(0, n * 4)?;
+            let gf = self.wide_slot(1, n * 4)?;
+            self.widen_into(&xf, x, n)?;
+            self.widen_into(&gf, gate, n)?;
+            self.bridge(|s| s.sigmoid_gate_mul(&mut xf, &gf))?;
+            return self.narrow_into(x, &xf, n);
+        }
         if !x.size.is_multiple_of(4) || gate.size < x.size {
             return Err(invalid("attention gate shorter than its target"));
         }

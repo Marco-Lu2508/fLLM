@@ -518,7 +518,7 @@ sample_rows_kernel(const float *__restrict__ logits, float *work, int vocab, con
                 const float u = philox_uniform(p.seed, p.draw, (uint32_t)i);
                 const float g = -logf(-logf(u));
                 const float score = (w[i] - m) * inv_t + g;
-                if (score > best) {
+                if (score > best || (score == best && i < besti)) {
                     best = score;
                     besti = i;
                 }

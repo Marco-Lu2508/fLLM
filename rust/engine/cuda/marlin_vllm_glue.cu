@@ -194,11 +194,20 @@ int fllm_q4z_launch(cudaStream_t s, int dev, int sms, const void *w, int group, 
         }
         if (int e = fllm_check_launch("q4z convert")) return e;
     }
-    // fllm_q4z_f16out: the caller wants the FP16 result as it is (y points to a buffer of batch x rows halves)
-    const int rc = fllm_vllm_marlin_gemm(x16, w, fllm_q4z_f16out ? static_cast<void *>(y) : static_cast<void *>(y16), ctmp, scales, zeros,
+    // fllm_q4z_f16out: the caller wants the FP16 result as it is (y points to a buffer of batch x rows halves).
+    // When m != batch (padded to Marlin tile height), let Marlin write into the m-sized scratch y16 and
+    // copy only the live batch x rows halves back so y is never overflowed.
+    const bool direct_f16 = fllm_q4z_f16out && m == batch;
+    const int rc = fllm_vllm_marlin_gemm(x16, w, direct_f16 ? static_cast<void *>(y) : static_cast<void *>(y16), ctmp, scales, zeros,
                                          nullptr, global, m, rows, cols, cols, workspace, b8 ? 2 : (fp4 ? 3 : 0), group, dev, sms, s);
     if (rc != 0) return -2;
-    if (fllm_q4z_f16out) return fllm_check_launch("q4z");
+    if (direct_f16) return fllm_check_launch("q4z");
+    if (fllm_q4z_f16out) {
+        if (cudaMemcpyAsync(y, y16, (size_t)batch * rows * sizeof(__half), cudaMemcpyDeviceToDevice, s) != cudaSuccess) {
+            return fllm_set_error("q4z f16 copy failed");
+        }
+        return fllm_check_launch("q4z");
+    }
     if (fllm_q4z_skip_result) return fllm_check_launch("q4z");  // the FP16 result stays in y16 for a fused consumer
     const size_t count4 = (size_t)batch * rows / 4;
     if (fllm_q4z_acc) {

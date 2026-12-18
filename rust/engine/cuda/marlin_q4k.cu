@@ -627,22 +627,25 @@ const int MARLIN_THREADS = 256;
 
 #define CALL_MARLIN_Q4K(THREAD_M_BLOCKS, THREAD_N_BLOCKS, THREAD_K_BLOCKS, STAGES, SMEM) \
     else if (thread_m_blocks == THREAD_M_BLOCKS && thread_n_blocks == THREAD_N_BLOCKS && thread_k_blocks == THREAD_K_BLOCKS) { \
-        static bool configured_80 = false, configured_75 = false; \
+        static uint32_t configured_80 = 0, configured_75 = 0; \
         const int smem_bytes = SMEM; \
-        if (STAGES == 4 && !configured_80) { \
+        int cur_dev = 0; \
+        cudaGetDevice(&cur_dev); \
+        const uint32_t dev_bit = (cur_dev >= 0 && cur_dev < 32) ? (1u << cur_dev) : 0u; \
+        if (STAGES == 4 && (!dev_bit || (configured_80 & dev_bit) == 0)) { \
             cudaFuncSetAttribute( \
                 MarlinQ4K<MARLIN_THREADS, THREAD_M_BLOCKS, THREAD_N_BLOCKS, THREAD_K_BLOCKS, 4, 2>, \
                 cudaFuncAttributeMaxDynamicSharedMemorySize, \
                 smem_bytes \
             ); \
-            configured_80 = true; \
-        } else if (STAGES == 2 && !configured_75) { \
+            configured_80 |= dev_bit; \
+        } else if (STAGES == 2 && (!dev_bit || (configured_75 & dev_bit) == 0)) { \
             cudaFuncSetAttribute( \
                 MarlinQ4K<MARLIN_THREADS, THREAD_M_BLOCKS, THREAD_N_BLOCKS, THREAD_K_BLOCKS, 2, 2>, \
                 cudaFuncAttributeMaxDynamicSharedMemorySize, \
                 smem_bytes \
             ); \
-            configured_75 = true; \
+            configured_75 |= dev_bit; \
         } \
         MarlinQ4K< \
             MARLIN_THREADS, THREAD_M_BLOCKS, THREAD_N_BLOCKS, THREAD_K_BLOCKS, STAGES, 2 \

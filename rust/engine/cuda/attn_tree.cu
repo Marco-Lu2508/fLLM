@@ -89,10 +89,12 @@ __global__ void __launch_bounds__(ATT_WARPS * 32) tree_attention_kernel(TreeAttn
         float w = expf(s - max_score);
         l = l * alpha + w;
 
-        #pragma unroll
-        for (int i = 0; i < a.dv / 32; ++i) {
+        const int v_iters = (a.dv + 31) / 32;
+        for (int i = 0; i < v_iters; ++i) {
             int d = i * 32 + lane;
-            acc[i] = acc[i] * alpha + w * tree_value_at(a, slot, kh, d);
+            if (d < a.dv) {
+                acc[i] = acc[i] * alpha + w * tree_value_at(a, slot, kh, d);
+            }
         }
     }
 
@@ -100,8 +102,12 @@ __global__ void __launch_bounds__(ATT_WARPS * 32) tree_attention_kernel(TreeAttn
         wm[warp] = max_score;
         wl[warp] = l;
     }
-    for (int i = 0; i < a.dv / 32; ++i) {
-        wacc[warp][i * 32 + lane] = acc[i];
+    const int v_iters = (a.dv + 31) / 32;
+    for (int i = 0; i < v_iters; ++i) {
+        int d = i * 32 + lane;
+        if (d < a.dv) {
+            wacc[warp][d] = acc[i];
+        }
     }
     __syncthreads();
 

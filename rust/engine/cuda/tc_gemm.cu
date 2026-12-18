@@ -334,10 +334,13 @@ static int run(cudaStream_t s, const uint8_t *W, const float *X, float *Y, const
     return 0;  // no rocWMMA kernel in this build: the caller uses the FP32 kernels
 #else
     if (TC_SMEM > (size_t)fllm_smem_limit()) return 0;
-    static bool configured = false;
-    if (!configured) {
+    static uint32_t configured_devs = 0;
+    int dev = 0;
+    cudaGetDevice(&dev);
+    const uint32_t bit = (dev >= 0 && dev < 32) ? (1u << dev) : 0u;
+    if (!bit || (configured_devs & bit) == 0) {
         cudaFuncSetAttribute(tc_gemm_kernel<KIND>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)TC_SMEM);
-        configured = true;
+        configured_devs |= bit;
     }
     const dim3 grid((rows + TC_BM - 1) / TC_BM, (batch + TC_BN - 1) / TC_BN), block(TC_NT);
 #if defined(__HIPCC__)

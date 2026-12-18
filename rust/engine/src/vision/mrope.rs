@@ -18,23 +18,31 @@ pub struct MropeLayout {
 }
 
 impl MropeLayout {
-    /// Reads `fllm.rope.mrope_sections` and `fllm.rope.mrope_interleaved` written by the converter.
+    /// Reads `fllm.rope.mrope_sections` (or standard GGUF `<arch>.rope.dimension_sections`) and
+    /// `fllm.rope.mrope_interleaved`.
     pub fn from_metadata(meta: &Map<String, Value>) -> Result<Option<Self>, String> {
-        let Some(sections) = meta.get("fllm.rope.mrope_sections").and_then(Value::as_array) else {
+        let arch = meta.get("general.architecture").and_then(Value::as_str);
+        let arch_key = arch.map(|a| format!("{a}.rope.dimension_sections"));
+        let (sections, source_key) = if let Some(arr) = meta.get("fllm.rope.mrope_sections").and_then(Value::as_array) {
+            (arr, "fllm.rope.mrope_sections")
+        } else if let Some(arr) = arch_key.as_deref().and_then(|k| meta.get(k)).and_then(Value::as_array) {
+            (arr, arch_key.as_deref().unwrap_or("rope.dimension_sections"))
+        } else {
             return Ok(None);
         };
         let sections = sections
             .iter()
             .map(|v| v.as_u64().and_then(|n| usize::try_from(n).ok()))
             .collect::<Option<Vec<_>>>()
-            .ok_or("invalid fllm.rope.mrope_sections")?;
-        if sections.len() < 3 || sections.iter().sum::<usize>() == 0 {
-            return Err("fllm.rope.mrope_sections needs time, height and width entries".into());
+            .ok_or_else(|| format!("invalid {source_key}"))?;
+        if sections.len() < 3 || sections.iter().take(3).sum::<usize>() == 0 {
+            return Err(format!("{source_key} needs time, height and width entries"));
         }
+        let default_interleaved = arch.is_some_and(|a| matches!(a, "qwen3vl" | "qwen3vlmoe" | "qwen35" | "qwen35moe"));
         let interleaved = meta
             .get("fllm.rope.mrope_interleaved")
             .and_then(Value::as_bool)
-            .unwrap_or(false);
+            .unwrap_or(default_interleaved);
         Ok(Some(Self { sections, interleaved }))
     }
 
@@ -207,6 +215,11 @@ mod tests {
         let layout = MropeLayout::from_metadata(meta.as_object().unwrap()).unwrap().unwrap();
         assert_eq!(layout.sections, vec![16, 24, 24]);
         assert!(!layout.interleaved);
+        let qwen35 = json!({"general.architecture": "qwen35", "qwen35.rope.dimension_sections": [11, 11, 10, 0]});
+        let layout35 = MropeLayout::from_metadata(qwen35.as_object().unwrap()).unwrap().unwrap();
+        assert_eq!(layout35.sections, vec![11, 11, 10, 0]);
+        assert!(layout35.interleaved);
+        assert!(layout35.check(64).is_ok());
         assert!(MropeLayout::from_metadata(&Map::new()).unwrap().is_none());
         let bad = json!({"fllm.rope.mrope_sections": [1, 2]});
         assert!(MropeLayout::from_metadata(bad.as_object().unwrap()).is_err());

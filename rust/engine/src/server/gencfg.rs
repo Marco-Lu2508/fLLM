@@ -103,6 +103,35 @@ impl GenerationDefaults {
         .sanitized()
     }
 
+    /// Recommended sampling defaults for model architectures whose third-party GGUFs often
+    /// omit `general.sampling.*` and `generation_config.json`.
+    pub fn for_arch(arch: &str) -> Self {
+        match arch {
+            "qwen35" | "qwen35moe" => Self {
+                temperature: Some(0.7),
+                top_p: Some(0.95),
+                top_k: Some(20),
+                min_p: None,
+                repetition_penalty: None,
+            },
+            "qwen3" | "qwen3moe" | "qwen3next" | "qwen4" | "nanbeige" => Self {
+                temperature: Some(0.6),
+                top_p: Some(0.95),
+                top_k: Some(20),
+                min_p: None,
+                repetition_penalty: None,
+            },
+            "gemma3" | "gemma4" => Self {
+                temperature: Some(1.0),
+                top_p: Some(0.95),
+                top_k: Some(64),
+                min_p: None,
+                repetition_penalty: None,
+            },
+            _ => Self::default(),
+        }
+    }
+
     /// Resolves `--generation-config`. Returns the defaults and a short description of where they came from.
     pub fn resolve(source: &Source, metadata: &Map<String, Value>, model_file: &Path) -> Result<(Self, String), String> {
         let read_file = |file: &Path| -> Result<Self, String> {
@@ -127,6 +156,12 @@ impl GenerationDefaults {
                         if !defaults.is_empty() {
                             return Ok((defaults, file.display().to_string()));
                         }
+                    }
+                }
+                if let Some(arch) = metadata.get("general.architecture").and_then(Value::as_str) {
+                    let arch_defaults = Self::for_arch(arch);
+                    if !arch_defaults.is_empty() {
+                        return Ok((arch_defaults, format!("architecture default ({arch})")));
                     }
                 }
                 Ok((Self::default(), "none in the model".into()))
@@ -180,6 +215,10 @@ mod tests {
         let explicit = GenerationDefaults::resolve(&Source::Path(dir.clone()), &meta, &model).unwrap().0;
         assert_eq!(explicit.temperature, Some(0.3));
         assert!(GenerationDefaults::resolve(&Source::Path(dir.join("missing.json")), &meta, &model).is_err());
+        let arch_only = json!({"general.architecture": "qwen35"}).as_object().unwrap().clone();
+        let (arch_d, arch_origin) = GenerationDefaults::resolve(&Source::Auto, &arch_only, &std::env::temp_dir().join("fllm-gencfg-nonexistent-dir").join("missing.gguf")).unwrap();
+        assert_eq!((arch_d.temperature, arch_d.top_p, arch_d.top_k), (Some(0.7), Some(0.95), Some(20)));
+        assert!(arch_origin.contains("qwen35"));
         let _ = std::fs::remove_dir_all(dir);
     }
 }

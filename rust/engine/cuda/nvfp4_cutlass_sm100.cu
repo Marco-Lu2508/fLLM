@@ -245,7 +245,10 @@ struct AlphaSpec {
     const float *dev = nullptr;
 };
 
-// One GEMM of tile configuration Config with the activations already quantized into st.aq / st.asf.
+__global__ void add_scaled_bias_kernel(float *__restrict__ y, const float *__restrict__ bias, int rows, size_t total, float scale) {
+    for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < total; i += (size_t)gridDim.x * blockDim.x) y[i] += __ldg(bias + i % rows) * scale;
+}
+
 template <typename Config, bool Acc, typename Out>
 int launch_typed(cudaStream_t s, State &st, void *Y, const AlphaSpec &al, int M, int N, int K, const uint8_t *W) {
     using G = Fp4Gemm<Config, Acc, Out>;
@@ -274,7 +277,7 @@ int launch_typed(cudaStream_t s, State &st, void *Y, const AlphaSpec &al, int M,
         {{}, Acc ? reinterpret_cast<const float *>(Y) : nullptr, stride_D, reinterpret_cast<typename G::ElementD *>(Y), stride_D}};
     if (al.dev) args.epilogue.thread.alpha_ptr = al.dev;
     else args.epilogue.thread.alpha = al.host;
-    args.epilogue.thread.beta = Acc ? fllm_fp4_acc_scale : 0.f;
+    args.epilogue.thread.beta = Acc ? 1.f : 0.f;
 
     Gemm gemm;
     if (gemm.can_implement(args) != cutlass::Status::kSuccess) return 0;
@@ -491,15 +494,23 @@ int fllm_nvfp4_sm100_try(cudaStream_t s, const void *W, const float *X, float *Y
     const int amode = fllm_nvfp4_act_scale_mode();
     const Nvfp4Trailer *tr = reinterpret_cast<const Nvfp4Trailer *>(w + fllm_nvfp4_trailer_offset(rows, cols));
     if (!quantize(s, st, src_x, src_up, half_in, M, K, amode, amode == 1 ? &tr->gs : nullptr)) return 0;
+    const float acc_scale = acc ? fllm_fp4_acc_scale : 1.f;
     AlphaSpec al;
     if (amode == 0) {
-        al.host = gscale;
+        al.host = gscale * acc_scale;
     } else if (amode == 1) {
-        al.dev = &tr->alpha;
+        if (!acc || acc_scale == 1.f) {
+            al.dev = &tr->alpha;
+        } else {
+            float *sym = alpha_symbol();
+            if (!sym) return 0;
+            alpha_kernel<<<1, 1, 0, s>>>(acc_scale, &tr->alpha, 0);
+            al.dev = sym;
+        }
     } else {
         float *sym = alpha_symbol();
         if (!sym) return 0;
-        alpha_kernel<<<1, 1, 0, s>>>(gscale, &tr->alpha, 1);
+        alpha_kernel<<<1, 1, 0, s>>>(gscale * acc_scale, &tr->alpha, 1);
         al.dev = sym;
     }
 
@@ -518,9 +529,14 @@ int fllm_nvfp4_sm100_try(cudaStream_t s, const void *W, const float *X, float *Y
     if (tile < 0) tile = choose_tile(M, N);
 
     if (!launch_tile(tile, kind, s, st, Y, al, M, N, K, w)) return 0;
-    if (bias && !acc) {
+    if (bias) {
         const size_t total = (size_t)M * N;
-        add_bias_kernel<<<(unsigned)((total + 255) / 256 > 4096 ? 4096 : (total + 255) / 256), 256, 0, s>>>(Y, bias, N, total);
+        const unsigned grid = (unsigned)((total + 255) / 256 > 4096 ? 4096 : (total + 255) / 256);
+        if (acc) {
+            add_scaled_bias_kernel<<<grid, 256, 0, s>>>(Y, bias, N, total, acc_scale);
+        } else {
+            add_bias_kernel<<<grid, 256, 0, s>>>(Y, bias, N, total);
+        }
     }
     return fllm_check_launch("nvfp4 sm100") == 0 ? 1 : 0;
 #else

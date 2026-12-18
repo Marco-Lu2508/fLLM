@@ -240,12 +240,22 @@ impl TokenizerBundle {
             }
         }
         // Chat templates end a turn with a dedicated token that GGUF files often leave out of
-        // `eos_token_id` (llama.cpp calls these end-of-generation tokens).
+        // `eos_token_id` (llama.cpp calls these end-of-generation tokens). Avoid adding unrelated
+        // tokens (like `<|endoftext|>` when `<|im_end|>` is the configured chat EOS) unless no
+        // explicit EOS is configured or the token actually appears in the chat template.
+        let chat_template = metadata
+            .get("tokenizer.chat_template")
+            .or_else(|| metadata.get("tokenizer.ggml.chat_template"))
+            .and_then(Value::as_str);
+        let had_explicit_eos = !eos_ids.is_empty();
         for (id, token) in tokens.iter().enumerate() {
             if END_OF_GENERATION_TOKENS.contains(&token.as_str()) {
-                if let Ok(id) = u32::try_from(id) {
-                    if !eos_ids.contains(&id) {
-                        eos_ids.push(id);
+                let template_uses = chat_template.is_some_and(|tpl| tpl.contains(token.as_str()));
+                if !had_explicit_eos || template_uses {
+                    if let Ok(id) = u32::try_from(id) {
+                        if !eos_ids.contains(&id) {
+                            eos_ids.push(id);
+                        }
                     }
                 }
             }
@@ -270,9 +280,14 @@ impl TokenizerBundle {
             .and_then(|id| u32::try_from(id).ok())
             .into_iter()
             .collect();
-        // llama.cpp's default special tokens of byte-level BPE vocabularies: BOS is token 11 unless the file names one
-        // (Falcon3 files name only EOS = 11 and are prompted with it in front)
-        if bos_ids.is_empty() && metadata.get("tokenizer.ggml.model").and_then(Value::as_str) == Some("gpt2") && tokens.len() > 11 {
+        // Falcon3 files name only EOS = 11 and are prompted with it in front; never treat ordinary
+        // byte-level BPE tokens at ID 11 (such as `,` in Qwen/GPT-2 vocabularies) as BOS.
+        if bos_ids.is_empty()
+            && eos_ids == [11]
+            && special_ids.contains(&11)
+            && metadata.get("tokenizer.ggml.model").and_then(Value::as_str) == Some("gpt2")
+            && tokens.len() > 11
+        {
             bos_ids.push(11);
         }
         let add_bos = metadata
@@ -626,8 +641,8 @@ fn pre_patterns(pre_type: &str) -> Option<&'static [&'static str]> {
         r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
     ];
     match pre_type {
-        "llama-bpe" | "llama3" | "dbrx" | "smaug-bpe" | "llama-v3" | "falcon3" | "falcon-h1" | "pixtral" | "midm-2.0" | "lfm2" | "lfm3" | "jina-v5-nano" | "chatglm-bpe" | "glm4" | "glm5" => Some(&[LLAMA3]),
-        "qwen2" | "qwen35" | "qwen3" | "qwen4" | "deepseek-r1-qwen" | "kormo" | "f2llmv2" | "stablelm2" | "megrez" | "hunyuan" | "grok-2" | "solar-open" => Some(&[QWEN2]),
+        "llama-bpe" | "llama3" | "dbrx" | "smaug-bpe" | "llama-v3" | "falcon3" | "falcon-h1" | "pixtral" | "midm-2.0" | "lfm2" | "lfm3" | "jina-v5-nano" | "chatglm-bpe" | "glm4" | "glm5" | "nanbeige" | "smollm3" => Some(&[LLAMA3]),
+        "qwen2" | "qwen35" | "qwen3_5" | "qwen3.5" | "qwen3" | "qwen4" | "qwen" | "deepseek-r1-qwen" | "kormo" | "f2llmv2" | "stablelm2" | "megrez" | "hunyuan" | "grok-2" | "solar-open" => Some(&[QWEN2]),
         "k2-horizon" | "k2_horizon" => Some(&[K2]),
         "gpt-4o" | "llama4" | "kimi-k2" | "minimax-m2" | "kanana2" | "talkie" | "inkling2" => Some(&[GPT4O]),
         "deepseek-v3" | "hunyuan-dense" | "hy_v4" | "joyai-llm" => Some(&DEEPSEEK3),
@@ -1495,5 +1510,13 @@ mod tests {
         assert_eq!(tokenizer.encode(" \u{fb01}", false).unwrap().get_ids(), &[4]);
         let (plain, ..) = build_unigram(&unigram_metadata(&tokens, vec![0.0, -2.0, -3.0, -3.0, -1.0]), &tokens, "t5").unwrap();
         assert_ne!(plain.encode(" \u{fb01}", false).unwrap().get_ids(), &[4]);
+    }
+
+    #[test]
+    fn qwen35_nanbeige_smollm3_have_pretokenizer_patterns() {
+        assert!(pre_patterns("nanbeige").is_some());
+        assert!(pre_patterns("qwen3_5").is_some());
+        assert!(pre_patterns("qwen3.5").is_some());
+        assert!(pre_patterns("smollm3").is_some());
     }
 }

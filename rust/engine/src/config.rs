@@ -929,6 +929,7 @@ impl ModelConfig {
             neox: key(meta, a, "rope.neox").and_then(Value::as_bool).unwrap_or(!matches!(
                 a,
                 "llama"
+                    | "nanbeige"
                     | "bitnet"
                     | "muse-glimmer"
                     | "mistral"
@@ -2191,6 +2192,7 @@ mod tests {
         let cfg = ModelConfig::from_gguf(&mapped).unwrap();
         assert_eq!(cfg.num_loops, 2);
         assert!(!cfg.skip_loop_final_norm);
+        assert!(!cfg.rope.neox);
         assert_eq!(cfg.kv_layers(), 4);
 
         let mut bad_meta = base_meta("nanbeige");

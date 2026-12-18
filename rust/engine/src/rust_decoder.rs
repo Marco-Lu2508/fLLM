@@ -6204,6 +6204,7 @@ impl RustDecoder {
                 let mut fused_qkv = false;
                 let plain_kv = !layer.kv_shared && !layer.k_eq_v && layer.moa.is_none() && layer.q_low.is_none() && layer.diff.is_none() && layer.zaya.is_none() && dev_layer.v_norm.is_none() && cfg.value_scale == 1.0;
                 if plain_kv
+                    && positions3.is_none()
                     && cfg.rope.dims > 0
                     && cfg.layer_rotates(i)
                     && self.kv_kind == 1
@@ -6259,6 +6260,7 @@ impl RustDecoder {
                 if let Some(mq) = &dev_layer.qkv {
                     let (nq, nk, nv) = (mq.parts[0], mq.parts[1], mq.parts[2]);
                     let can_fuse = plain_kv
+                        && positions3.is_none()
                         && cfg.rope.dims > 0
                         && cfg.layer_rotates(i)
                         && self.kv_kind == 1
@@ -6423,6 +6425,7 @@ impl RustDecoder {
                 // QK norm, rotary embedding and cache write in one kernel (FLLM_FUSE_QK_NORM_ROPE; per-head norm weights, norm before the rotation)
                 let mut qk_fused = merged_fused;
                 if qk_norm_rope_fusion()
+                    && positions3.is_none()
                     && !qk_fused
                     && !layer.kv_shared
                     && !cfg.qk_norm_after_rope

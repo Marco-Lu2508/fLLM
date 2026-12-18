@@ -96,7 +96,9 @@ __global__ void __launch_bounds__(A3_WARPS * 32, 1) attn3_kernel(Attn3Args a) {
     if (a.sinks) {
         const float sk = a.sinks[h] * 1.4426950408889634f;
         m_a = m_b = sk;
-        l_a = l_b = 1.f;
+        // One quad reduces l_a/l_b across its four t4 lanes at the end; initialize the sink
+        // contribution on lane t4 == 0 only so it is counted once rather than 4x.
+        l_a = l_b = (t4 == 0) ? 1.f : 0.f;
     }
 
     auto issue = [&](int tile, int buf) {
@@ -280,10 +282,13 @@ template <int D, bool Q8>
 static int launch(cudaStream_t s, const Attn3Args &a) {
     constexpr size_t smem = (size_t)2 * 2 * A3_BK * D * 2;
     if (smem + 2048 > (size_t)fllm_smem_limit()) return -1;
-    static bool configured = false;
-    if (!configured) {
+    static uint32_t configured_devs = 0;
+    int dev = 0;
+    cudaGetDevice(&dev);
+    const uint32_t bit = (dev >= 0 && dev < 32) ? (1u << dev) : 0u;
+    if (!bit || (configured_devs & bit) == 0) {
         cudaFuncSetAttribute(attn3_kernel<D, Q8>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
-        configured = true;
+        configured_devs |= bit;
     }
     attn3_kernel<D, Q8><<<dim3((a.rows + A3_BQ - 1) / A3_BQ, a.heads), A3_WARPS * 32, smem, s>>>(a);
     return fllm_check_launch("attention3");
