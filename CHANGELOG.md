@@ -6,18 +6,34 @@ behaviour between versions).
 
 ## [Unreleased]
 
+## [0.2.5] - 2026-12-18
+
+Major engine, kernel, architecture, API, Web Studio, and native desktop release: late-2026 architectures (Qwen 4, Inkling 2, Nanbeige4.3, DeepSeek-V4.1/DSML, Kolibri-1, Ergo, `youtu_llm`, Bonsai 2.5 PQ2_0), pure-Rust GPU media diffusion, DSpark/DSpine/MTP speculative decoding, StateTier compression, vLLM API parity, and Unsloth-grade Studio & native desktop polish.
+
+### Highlights
+- **Late-2026 Model Coverage:** Added support for **Qwen 4** (DeltaNet + Hyper-Connections + PLE), **Inkling 2** / Inkling2-Loop (`rel_attn2`, `<|content_thinking|>` reasoning parser, GPT-4o pre-tokenizer), **Nanbeige4.3** looped execution, **DeepSeek-V4.1 / DSML**, **Kolibri-1**, **Ergo**, **`youtu_llm`**, and **Bonsai 2.5 (Prism ML)** (`PQ2_0`, `PTQ1_0`, `PQ1_0` kernels + Hadamard input rotations).
+- **CUDA & CPU Kernel Acceleration + Speculative Decoding:** Native GPTQ-Int8 (`Q8Z` + 8-bit Marlin GEMM), `Q2_0` DP4A MoE/linear kernels, 16-row `mmvq_x` for IQ/Q2_0/NVFP4 MoE, **DSpark** Markov & **DSpine** zero-sync GPU speculative decode, and **`--speculative mtp`** for Qwen3.5 / Qwen3.5-MoE.
+- **StateTier & vLLM API Parity:** `StateTier` (`FLLM_STATE_TIER`) compresses resting recurrent/hybrid states (~2.4–4× more cached conversations); added `X-Vllm-Priority`, `truncate_prompt_tokens` / `truncation_side`, `stream_options.continuous_usage_stats`, `typical_p`, `min_tokens`, `ignore_eos`, `/v1/chat/completions/render`, and `/health_generate`.
+- **Pure-Rust GPU Media & Unsloth-Grade Studio Pro + Native Desktop:** `/v1/images/generations` and `/v1/videos/generations` on GPU; Create Studio (Presets, File Picker, Blind A/B Arena with TTFT/PP/Decode metrics, Data Recipes with PDF/DOCX/XLSX/EPUB/HTML extraction and saved datasets CRUD); Models Hardware Auto-Tune & GGUF Convert/Quantize; responsive zero-overlap Web Studio & native `iced` desktop fixes.
+
 ### Added
 - **Bonsai 2.5 (Prism ML) files**: the GGML types PQ2_0 (142), PTQ1_0 (143) and PQ1_0 (144) of the PrismML-Eng llama.cpp fork are read (`quant_prism.rs`), PQ2_0 with AVX2 / AVX-VNNI kernels against the Q8_K records, and the `prism.hadamard` input rotations (sign vectors, blockwise Walsh-Hadamard, the regrouped DeltaNet value heads of `ssm_out`, the inverse rotation of the token embedding) are applied by the host projections (`hadamard.rs`; accelerators fall back to the CPU). Bonsai-2.5-27B-UNCENSORED PQ2_0 on an i9-13900H: 6.5 tokens/s.
 - **`--speculative mtp` for Qwen3.5 / Qwen3.5-MoE** files with a NextN block (7.2 tokens/s on the same Bonsai file, 82 % of the drafts accepted). The trunk of such a file now stops before the NextN block instead of running it as a 65th layer.
 - **Inkling 2 reasoning parser** (`inkling`, picked from the `<|content_thinking|>` marker of the chat template): the thinking part goes to `reasoning_content`, the text part to `content`; the `inkling2` pre-tokenizer is the GPT-4o split.
 - `FLLM_CPU_OPS` reports `proj` and `layers` for Inkling 2 as well.
+- **Qwen 4, Nanbeige4.3, DeepSeek-V4.1/DSML, Kolibri-1, Ergo & `youtu_llm`**: model loaders, tensor mappings, and attention/looped-execution paths.
+- **Pure-Rust GPU media diffusion**: `/v1/images/generations` and `/v1/videos/generations` execution on GPU devices.
+- **`StateTier` & vLLM API parity**: `FLLM_STATE_TIER` state compression, request priority (`X-Vllm-Priority`), `truncate_prompt_tokens`, `truncation_side`, `continuous_usage_stats`, `typical_p`, `min_tokens`, `ignore_eos`, `/v1/chat/completions/render`, and `/health_generate`.
+- **Studio Pro & Native Desktop parity**: `/api/studio/models/autotune`, async `/api/studio/models/convert` & `/convert/status` (GGUF convert & quantize), `/api/studio/tune/recipe` + `/datasets` CRUD, `selftest_cpu_setup` & stateless setup routes, Blind A/B + Markdown Arena, Create Studio presets/file picker/gallery, and `StateTier` UI controls in both Web Studio and `desktop/native`.
 
 ### Changed
 - **Inkling 2 on the CPU is about four times faster at decode** (Inkling-2-Mini AD-IQ3_XXS, i9-13900H: 1.9 -> 8 tokens/s with the default threads). The fused one-token expert pass now also takes IQ4_NL / MXFP4 down projections (it rejected them, and the layer fell back to one fork/join per projection of every expert); the attention projections of one input share one packing and work queue; the loop controls of a layer run in two joined passes on the decode threads; the attention heads split over the decode threads at long contexts.
 - **Speculation with host DeltaNet layers** (Qwen3.5, Qwen3-Next on the CPU) keeps a copy of the state at every possible accepted length inside the verification pass and restores the one at the accepted length, instead of copying the state before the pass and running the accepted tokens a second time.
+- **CUDA quantization & MoE dispatch**: grouped `Q2_0` expert upload, DP4A `Q2_0` MoE/linear kernels, native `Q8Z`/`Q8ZP`/`Q4Z` & 8-bit Marlin GEMM, Turing multi-tile `Q4_K`/`Q5_K`/`Q6_K`/`Q8_0` GEMM, and zero-sync GPU `DSpark`/`DSpine` verify loops.
 
 ### Fixed
 - The MTP block wrote its cache one slot past the row (the slot of the next RoPE position), off the block table at a block boundary.
+- Fixed Web Studio and `desktop/native` layout overlaps, horizontal overflows, click-through modals (`opaque(...)`), HTTP method/route mismatches (`dismiss_notes` DELETE, `/api/studio/npu`, URL-encoded media deletion, setup-mode routes), and Inkling-2/CUDA graph buffer/pointer issues.
 
 ## [0.2.4] - 2026-11-17
 
