@@ -354,24 +354,82 @@ pub(in crate::server) async fn delete_media_file(AxumPath(name): AxumPath<String
     Json(json!({"ok": true})).into_response()
 }
 
+fn format_recipe_record(format: &str, system_prompt: &str, instruction: &str, response: &str) -> Value {
+    match format {
+        "alpaca" => json!({
+            "instruction": instruction,
+            "input": "",
+            "output": response,
+            "system": system_prompt,
+        }),
+        "sharegpt" => json!({
+            "conversations": [
+                {"from": "system", "value": system_prompt},
+                {"from": "human", "value": instruction},
+                {"from": "gpt", "value": response},
+            ]
+        }),
+        _ => json!({
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": instruction},
+                {"role": "assistant", "content": response},
+            ]
+        }),
+    }
+}
+
 /// `POST /api/studio/tune/recipe`: Data Recipes converter producing ChatML/Alpaca/ShareGPT `.jsonl` training sets cleanly in pure Rust.
 pub(in crate::server) async fn tune_data_recipe(Json(body): Json<Value>) -> Response {
     let format = body["format"].as_str().unwrap_or("chatml").to_ascii_lowercase();
     let system_prompt = body["system"].as_str().unwrap_or("You are a helpful assistant.").to_owned();
     let raw_text = body["text"].as_str().map(str::to_owned);
     let source_path = body["path"].as_str().map(str::trim).filter(|p| !p.is_empty()).map(PathBuf::from);
-    let save_name = body["save_as"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
+    let save_name = body["save_as"]
+        .as_str()
+        .or_else(|| body["save_path"].as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
 
-    let text = match (raw_text, source_path) {
-        (Some(t), _) if !t.trim().is_empty() => t,
-        (_, Some(p)) => match fs::read_to_string(&p) {
-            Ok(t) => t,
-            Err(e) => return api_error(StatusCode::BAD_REQUEST, &format!("cannot read {}: {e}", p.display())),
-        },
-        _ => return api_error(StatusCode::BAD_REQUEST, "provide either text or path to build a dataset recipe"),
-    };
+    let mut records = Vec::new();
+    if let Some(items) = body["examples"].as_array() {
+        for item in items {
+            let user = item["user"]
+                .as_str()
+                .or_else(|| item["instruction"].as_str())
+                .unwrap_or_default()
+                .trim();
+            let assistant = item["assistant"]
+                .as_str()
+                .or_else(|| item["output"].as_str())
+                .unwrap_or_default()
+                .trim();
+            let sys = item["system"].as_str().unwrap_or(&system_prompt);
+            if !user.is_empty() && !assistant.is_empty() {
+                records.push(format_recipe_record(&format, sys, user, assistant));
+            }
+        }
+    }
 
-    let records = build_recipe_records(&text, &format, &system_prompt);
+    if records.is_empty() {
+        let text = match (raw_text, source_path) {
+            (Some(t), _) if !t.trim().is_empty() => t,
+            (_, Some(p)) => match fs::read(&p) {
+                Ok(bytes) => {
+                    let fname = p.file_name().and_then(|n| n.to_str()).unwrap_or("document.txt");
+                    match super::extract::extract_document(fname, &bytes) {
+                        Ok(doc) => doc.text,
+                        Err(e) => return api_error(StatusCode::BAD_REQUEST, &format!("cannot read {}: {e}", p.display())),
+                    }
+                }
+                Err(e) => return api_error(StatusCode::BAD_REQUEST, &format!("cannot read {}: {e}", p.display())),
+            },
+            _ => return api_error(StatusCode::BAD_REQUEST, "provide examples, text, or path to build a dataset recipe"),
+        };
+        records = build_recipe_records(&text, &format, &system_prompt);
+    }
+
     if records.is_empty() {
         return api_error(StatusCode::BAD_REQUEST, "input produced zero training examples");
     }
@@ -383,7 +441,11 @@ pub(in crate::server) async fn tune_data_recipe(Json(body): Json<Value>) -> Resp
         .join("\n");
 
     let saved_path = if let Some(name) = save_name {
-        let clean = match safe_filename(&name) {
+        let leaf = std::path::Path::new(&name)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&name);
+        let clean = match safe_filename(leaf) {
             Ok(c) => if c.ends_with(".jsonl") { c } else { format!("{c}.jsonl") },
             Err(msg) => return api_error(StatusCode::BAD_REQUEST, &msg),
         };
@@ -406,9 +468,92 @@ pub(in crate::server) async fn tune_data_recipe(Json(body): Json<Value>) -> Resp
     .into_response()
 }
 
+/// `GET /api/studio/tune/datasets`: lists saved `.jsonl` dataset recipes under `~/.fllm/datasets`.
+pub(in crate::server) async fn list_datasets() -> Response {
+    let dir = datasets_dir();
+    let mut files: Vec<Value> = fs::read_dir(&dir)
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if !name.ends_with(".jsonl") {
+                return None;
+            }
+            let meta = e.metadata().ok()?;
+            let examples = fs::read_to_string(e.path())
+                .ok()
+                .map(|s| s.lines().filter(|l| !l.trim().is_empty()).count())
+                .unwrap_or(0);
+            Some(json!({
+                "name": name,
+                "path": e.path().to_string_lossy().into_owned(),
+                "bytes": meta.len(),
+                "examples": examples,
+            }))
+        })
+        .collect();
+    files.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+    Json(json!({ "datasets": files })).into_response()
+}
+
+/// `GET /api/studio/tune/datasets/{name}`: downloads a saved `.jsonl` recipe file.
+pub(in crate::server) async fn get_dataset_file(AxumPath(name): AxumPath<String>) -> Response {
+    let Ok(clean) = safe_filename(&name) else {
+        return api_error(StatusCode::BAD_REQUEST, "invalid dataset filename");
+    };
+    let path = datasets_dir().join(&clean);
+    let Ok(bytes) = fs::read(&path) else {
+        return api_error(StatusCode::NOT_FOUND, "dataset not found");
+    };
+    (
+        StatusCode::OK,
+        [(axum::http::header::CONTENT_TYPE, "application/x-ndjson; charset=utf-8")],
+        bytes,
+    )
+        .into_response()
+}
+
+/// `DELETE /api/studio/tune/datasets/{name}`: removes a saved `.jsonl` dataset file.
+pub(in crate::server) async fn delete_dataset_file(AxumPath(name): AxumPath<String>) -> Response {
+    let Ok(clean) = safe_filename(&name) else {
+        return api_error(StatusCode::BAD_REQUEST, "invalid dataset filename");
+    };
+    let _ = fs::remove_file(datasets_dir().join(&clean));
+    Json(json!({"ok": true})).into_response()
+}
+
 pub fn build_recipe_records(text: &str, format: &str, system_prompt: &str) -> Vec<Value> {
     let mut records = Vec::new();
-    for block in text.split("\n\n").map(str::trim).filter(|b| !b.is_empty()) {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return records;
+    }
+    // Support TSV `user<TAB>assistant` lines when there are no Q:/A: markers and at least one tab pair
+    let has_qa_markers = trimmed.contains("\nA:") || trimmed.starts_with("Q:");
+    let tab_lines: Vec<(&str, &str)> = if !has_qa_markers {
+        trimmed
+            .lines()
+            .filter_map(|line| {
+                let line = line.trim();
+                if line.is_empty() {
+                    return None;
+                }
+                line.split_once('\t').map(|(u, a)| (u.trim(), a.trim())).filter(|(u, a)| !u.is_empty() && !a.is_empty())
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    if !tab_lines.is_empty() {
+        for (u, a) in tab_lines {
+            records.push(format_recipe_record(format, system_prompt, u, a));
+        }
+        return records;
+    }
+
+    for block in trimmed.split("\n\n").map(str::trim).filter(|b| !b.is_empty()) {
         let (instruction, response) = if let Some((q, a)) = block.split_once("\nA:") {
             (q.strip_prefix("Q:").unwrap_or(q).trim(), a.trim())
         } else if let Some((first, rest)) = block.split_once('\n') {
@@ -419,29 +564,7 @@ pub fn build_recipe_records(text: &str, format: &str, system_prompt: &str) -> Ve
         if instruction.is_empty() || response.is_empty() {
             continue;
         }
-        let item = match format {
-            "alpaca" => json!({
-                "instruction": instruction,
-                "input": "",
-                "output": response,
-                "system": system_prompt,
-            }),
-            "sharegpt" => json!({
-                "conversations": [
-                    {"from": "system", "value": system_prompt},
-                    {"from": "human", "value": instruction},
-                    {"from": "gpt", "value": response},
-                ]
-            }),
-            _ => json!({
-                "messages": [
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": instruction},
-                    {"role": "assistant", "content": response},
-                ]
-            }),
-        };
-        records.push(item);
+        records.push(format_recipe_record(format, system_prompt, instruction, response));
     }
     records
 }
@@ -464,6 +587,15 @@ mod tests {
 
         let sharegpt = build_recipe_records(sample, "sharegpt", "Sys");
         assert_eq!(sharegpt[0]["conversations"][1]["from"], "human");
+    }
+
+    #[test]
+    fn recipe_builder_supports_tab_pairs() {
+        let sample = "Prompt 1\tAnswer 1\nPrompt 2\tAnswer 2";
+        let records = build_recipe_records(sample, "chatml", "Sys");
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0]["messages"][1]["content"], "Prompt 1");
+        assert_eq!(records[1]["messages"][2]["content"], "Answer 2");
     }
 
     #[test]

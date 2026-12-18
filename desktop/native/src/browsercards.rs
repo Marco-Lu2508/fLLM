@@ -301,5 +301,11 @@ pub fn dialog_window<'a>(t: Tokens) -> Element<'a, Message> {
         .spacing(8),
     ]
     .spacing(14);
-    container(container(body).padding(16).width(460).style(theme::card(t, theme::R_LG, false))).center_x(Length::Fill).center_y(Length::Fill).into()
+    container(iced::widget::opaque(container(body).padding(16).width(460).style(theme::card(t, theme::R_LG, false))))
+        .center_x(Length::Fill)
+        .center_y(Length::Fill)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .padding(24)
+        .into()
 }

@@ -630,6 +630,9 @@ fn build(runtime: &InferenceRuntime, tokenizer: TokenizerBundle, config: ServerC
         .route("/api/studio/models/downloads", post(api::studio_ops::download_action))
         .route("/api/studio/pick-file", post(api::studio_ops::pick_file))
         .route("/api/studio/models/inspect", post(api::studio::inspect_model))
+        .route("/api/studio/models/autotune", post(api::studio_ops::auto_tune_options))
+        .route("/api/studio/models/convert", post(api::studio_ops::start_convert_job))
+        .route("/api/studio/models/convert/status", get(api::studio_ops::convert_job_status))
         .route("/api/studio/fs/browse", get(api::studio::browse_files))
         .route("/api/studio/settings", get(api::studio_ops::get_settings).post(api::studio_ops::update_settings))
         .route("/api/studio/engine", get(api::studio_ops::get_engine).post(api::studio_ops::update_engine))
@@ -749,6 +752,11 @@ fn build(runtime: &InferenceRuntime, tokenizer: TokenizerBundle, config: ServerC
             get(api::media::get_media_file).delete(api::media::delete_media_file),
         )
         .route("/api/studio/tune/recipe", post(api::media::tune_data_recipe))
+        .route("/api/studio/tune/datasets", get(api::media::list_datasets))
+        .route(
+            "/api/studio/tune/datasets/{name}",
+            get(api::media::get_dataset_file).delete(api::media::delete_dataset_file),
+        )
         .route(
             "/v1/audio/transcriptions",
             post(audio_transcriptions).layer(DefaultBodyLimit::max(25 * 1024 * 1024)),

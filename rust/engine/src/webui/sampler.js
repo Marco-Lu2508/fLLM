@@ -15,6 +15,13 @@
         constraint: $('selConstraint').value,
         constraint_spec: $('txtConstraintSpec').value.trim(),
         logprobs: $('chkLogprobs').checked,
+        priority: parseInt($('numReqPriority')?.value, 10) || 0,
+        typical_p: parseFloat($('numTypicalP')?.value ?? 1.0),
+        truncate_prompt_tokens: parseInt($('numTruncatePrompt')?.value, 10) || 0,
+        truncation_side: $('selTruncationSide')?.value || 'left',
+        min_tokens: parseInt($('numMinTokens')?.value, 10) || 0,
+        ignore_eos: Boolean($('chkIgnoreEos')?.checked),
+        continuous_usage_stats: Boolean($('chkContinuousUsage')?.checked),
         system_prompt: $('txtSystemPrompt').value.trim(),
         stop: $('inpStopWords').value.split(',').map((s) => s.trim()).filter(Boolean),
       };
@@ -40,6 +47,13 @@
       if (cfg.dry_multiplier !== undefined) $('numDryMult').value = cfg.dry_multiplier;
       if (cfg.mirostat !== undefined) $('selMirostat').value = String(cfg.mirostat);
       if (cfg.seed !== undefined) $('numSeed').value = cfg.seed === null ? -1 : cfg.seed;
+      if (cfg.priority !== undefined && $('numReqPriority')) $('numReqPriority').value = cfg.priority;
+      if (cfg.typical_p !== undefined && $('numTypicalP')) $('numTypicalP').value = cfg.typical_p;
+      if (cfg.truncate_prompt_tokens !== undefined && $('numTruncatePrompt')) $('numTruncatePrompt').value = cfg.truncate_prompt_tokens || '';
+      if (cfg.truncation_side !== undefined && $('selTruncationSide')) $('selTruncationSide').value = cfg.truncation_side;
+      if (cfg.min_tokens !== undefined && $('numMinTokens')) $('numMinTokens').value = cfg.min_tokens;
+      if (cfg.ignore_eos !== undefined && $('chkIgnoreEos')) $('chkIgnoreEos').checked = Boolean(cfg.ignore_eos);
+      if (cfg.continuous_usage_stats !== undefined && $('chkContinuousUsage')) $('chkContinuousUsage').checked = Boolean(cfg.continuous_usage_stats);
       if (cfg.system_prompt !== undefined && !$('txtSystemPrompt').value) {
         $('txtSystemPrompt').value = cfg.system_prompt;
       }
@@ -129,7 +143,12 @@
         lookup: 'Guesses the next words from the text of the conversation and lets the model check them. It helps with code edits, summaries and quoted text; in free chat the guesses are often wrong and it can make the answer a little slower (measured: 17 % slower on a story). Conversation lookup is the better choice.',
         suffix: 'Looks for the same words earlier in the conversation and in recent answers and lets the model check the guess. It costs nothing when it finds no match and roughly doubles the speed when the model repeats text: editing code, summaries, quotes, agent loops that read the same files again. The answer is the same as without it.',
         draft: 'A small model of the same family guesses ahead and this model checks the guesses. It needs extra memory and helps with every kind of text when the small model often agrees.',
+        dspine: 'D-Spine drafts token blocks in parallel using hidden states from the target backbone and verifies them in one batched pass. Requires a compatible D-Spine draft GGUF.',
+        dflash: 'D-Flash uses lightweight block-parallel drafting on GPU for fast speculative verification. Requires a compatible D-Flash draft GGUF.',
         mtp: 'Uses the prediction heads that some models carry. Only models that have them can use it, on the processor or a CUDA graphics card.',
+        eagle: 'Uses lightweight EAGLE feature-prediction speculative heads (embedded in the model or supplied as a small draft head GGUF).',
+        eagle3: 'Uses EAGLE-3 multi-layer fused speculative drafting heads for higher acceptance on reasoning/code tasks.',
+        medusa: 'Uses Medusa parallel candidate heads to verify multiple future tokens per step.',
       }[mode];
       if (!what) return mode === 'off' ? 'Every word is computed one at a time.' : '';
       return `${what} The answer is the same as without it (sampled answers keep their distribution); only the speed changes. Models with recurrent layers (for example Qwen3.5 or Mamba) cannot use it.`;

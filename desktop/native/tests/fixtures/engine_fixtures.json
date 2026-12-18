@@ -64,7 +64,7 @@
     "disabled": false
    },
    "stateStats": {
-    "text": "now: 3 copies, 300.0 MB of 1.0 GB · 6 messages continued from one, 12000 prompt tokens not read again",
+    "text": "now: 3 copies, 300.0 MB of 1.0 GB · 6 hits",
     "checked": false,
     "disabled": false
    },
@@ -134,7 +134,7 @@
     "disabled": false
    },
    "stateStats": {
-    "text": "now: 3 copies, 300.0 MB of 1.0 GB · 6 messages continued from one, 12000 prompt tokens not read again",
+    "text": "now: 3 copies, 300.0 MB of 1.0 GB · 6 hits",
     "checked": false,
     "disabled": false
    },
@@ -213,7 +213,7 @@
     "disabled": false
    },
    "stateStats": {
-    "text": "now: 3 copies, 300.0 MB of 1.0 GB · 6 messages continued from one, 12000 prompt tokens not read again",
+    "text": "now: 3 copies, 300.0 MB of 1.0 GB · 6 hits",
     "checked": false,
     "disabled": false
    },
@@ -377,7 +377,7 @@
     "disabled": false
    },
    "stateStats": {
-    "text": "",
+    "text": "now: 0 copies, 0 B · 0 hits",
     "checked": false,
     "disabled": false
    },
@@ -605,6 +605,11 @@
    "title": "Memory for those copies",
    "desc": "One copy of a 9B model takes about 100 MB. The oldest copy goes first when the limit is reached.",
    "id": "engStateMb"
+  },
+  {
+   "title": "Compress resting state (StateTier)",
+   "desc": "Keep active sequence states exact (FP32) while compressing idle snapshots to INT8 on RAM (~3-4x more cached conversations).",
+   "id": "engStateTier"
   },
   {
    "title": "Separate this installation",

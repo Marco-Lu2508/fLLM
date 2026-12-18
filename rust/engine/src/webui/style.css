@@ -144,9 +144,19 @@
 
     .app-shell.sidebar-collapsed .sidebar-outer {
       width: 0;
-      padding: 8px 0;
+      min-width: 0;
+      max-width: 0;
+      padding: 0;
+      border: 0;
       overflow: hidden;
+      visibility: hidden;
+      pointer-events: none;
       transform: translateX(-100%);
+    }
+    .app-shell.sidebar-collapsed .sidebar-floating {
+      min-width: 0;
+      border-right: 0;
+      overflow: hidden;
     }
 
     .sidebar-floating {
@@ -1374,7 +1384,7 @@
       position: fixed;
       bottom: 18px;
       right: 18px;
-      z-index: 120;
+      z-index: 200;
       display: flex;
       flex-direction: column;
       gap: 8px;
@@ -1389,12 +1399,26 @@
       color: var(--popover-foreground);
       font-size: 12.5px;
       box-shadow: 0 8px 24px rgba(0,0,0,0.3);
-      max-width: 360px;
+      max-width: min(360px, calc(100vw - 24px));
     }
 
+    /* Responsive multi-column forms, split panes & wide data tables */
+    .table-scroll { width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; }
+    .create-grid-6 { display: grid; grid-template-columns: minmax(0, 2fr) repeat(5, minmax(0, 1fr)); gap: 8px; }
+    .create-grid-5 { display: grid; grid-template-columns: minmax(0, 2fr) repeat(4, minmax(0, 1fr)); gap: 8px; }
+    .create-grid-4 { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 1fr) minmax(0, 2fr) minmax(0, 1fr); gap: 8px; }
+    .create-grid-recipe { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 2fr) auto; gap: 8px; }
+    .split-2col { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 10px; }
+    .create-grid-6 > *, .create-grid-5 > *, .create-grid-4 > *, .create-grid-recipe > *, .split-2col > * { min-width: 0; }
     @media (max-width: 900px) {
       .settings-menu { width: 170px; }
       .fim-grid { grid-template-columns: 1fr; }
+      .create-grid-6, .create-grid-5, .create-grid-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .create-grid-6 > :first-child, .create-grid-5 > :first-child { grid-column: 1 / -1; }
+      .create-grid-recipe, .split-2col { grid-template-columns: 1fr; }
+    }
+    @media (max-width: 520px) {
+      .create-grid-6, .create-grid-5, .create-grid-4 { grid-template-columns: 1fr; }
     }
 
     /* ==========================================================================

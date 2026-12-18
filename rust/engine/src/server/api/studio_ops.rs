@@ -24,13 +24,26 @@ pub(in crate::server) struct LoadOptions {
     pub device: Option<String>,
     /// `all`: the NPU computes every matrix product it can, also the single rows of the answer (default: only the long prompt blocks).
     pub npu_mode: Option<String>,
-    /// Speculative decoding, a start option of the server: `off`, `lookup` (n-gram prompt lookup), `draft` (a small model of the
-    /// same family) or `mtp` (the multi-token prediction heads of the model). `None` keeps the start options of the server.
+    /// Speculative decoding: `off`, `lookup`, `suffix`, `draft`, `dspine`, `dflash`, `mtp`, `medusa`, `eagle`, or `eagle3`.
     pub speculative: Option<String>,
-    /// The draft model (a GGUF path) for `draft`.
+    /// The draft model (a GGUF path) for `draft`, `dspine`, or `dflash`.
     pub draft_model: Option<String>,
-    /// Tokens proposed per step for `lookup` and `draft`.
+    /// Tokens proposed per step for `lookup`, `suffix`, `draft`, `dspine`, or `dflash`.
     pub speculative_tokens: Option<usize>,
+    /// Lookback window for `lookup` / `ngram`.
+    pub speculative_window: Option<usize>,
+    /// GPU VRAM utilization fraction (`0.20`..`0.98`).
+    pub gpu_memory_utilization: Option<String>,
+    /// Tensor-parallel group size (`1`..`16`).
+    pub tensor_parallel: Option<usize>,
+    /// MoE expert host RAM cache size (`auto`, `off`, or MiB number).
+    pub expert_cache_mb: Option<String>,
+    /// Safetensors direct loading (`auto`, `direct`, or `cache` -> `--direct` / `--no-direct-load`).
+    pub direct_load: Option<String>,
+    /// LoRA adapter path (`--lora PATH`).
+    pub lora: Option<String>,
+    /// Decode steps per scheduler round (`--multi-step`).
+    pub multi_step: Option<usize>,
 }
 
 use crate::model_inspect::STATEFUL_ARCHITECTURES;
@@ -42,8 +55,13 @@ const KV_FLAGS: &[&str] = &["--kv-cache-type", "--kv-cache-dtype", "--cache-type
 const SEQ_FLAGS: &[&str] = &["--max-seqs"];
 const DEVICE_FLAGS: &[&str] = &["--device"];
 const NPU_MODE_FLAGS: &[&str] = &["--npu-mode"];
+const GPU_MEM_FLAGS: &[&str] = &["--gpu-memory-utilization"];
+const TP_FLAGS: &[&str] = &["--tensor-parallel", "--tensor-parallel-size", "-tp"];
+const EXPERT_CACHE_FLAGS: &[&str] = &["--expert-cache-mb"];
+const LORA_FLAGS: &[&str] = &["--lora"];
+const MULTI_STEP_FLAGS: &[&str] = &["--multi-step", "--num-scheduler-steps"];
 const SPECULATIVE_FLAGS: &[&str] = &[
-    "--speculative", "-sp", "--speculative-lookup", "--speculative-model", "--draft-model", "--model-draft",
+    "--speculative", "-sp", "--speculative-lookup", "--speculative-window", "--speculative-model", "--draft-model", "--model-draft",
     "--num-speculative-tokens", "--draft-tokens",
 ];
 
@@ -110,6 +128,45 @@ impl LoadOptions {
             Some("all") => options.npu_mode = Some("all".to_owned()),
             Some(other) => return Err(format!("The NPU mode \"{other}\" is not known. Use prompt or all.")),
         }
+        if !is_auto(get("gpu_memory_utilization")) {
+            let util = get("gpu_memory_utilization")
+                .as_f64()
+                .or_else(|| get("gpu_memory_utilization").as_str().and_then(|s| s.trim().parse::<f64>().ok()));
+            match util {
+                Some(v) if (0.20..=0.98).contains(&v) => options.gpu_memory_utilization = Some(format!("{v:.2}")),
+                _ => return Err("GPU memory utilization must be between 0.20 and 0.98, or auto.".into()),
+            }
+        }
+        if !is_auto(get("tensor_parallel")) {
+            options.tensor_parallel = Some(whole_number(get("tensor_parallel"), "Tensor parallel GPUs", 1, 16)?);
+        }
+        if !is_auto(get("expert_cache_mb")) {
+            let val = get("expert_cache_mb");
+            options.expert_cache_mb = Some(match val.as_str().map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+                Some("off") => "off".to_owned(),
+                _ => whole_number(val, "MoE expert RAM cache (MiB)", 128, 1_048_576)?.to_string(),
+            });
+        }
+        if !is_auto(get("direct_load")) {
+            match get("direct_load").as_str().map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+                Some("direct") => options.direct_load = Some("direct".to_owned()),
+                Some("cache") => options.direct_load = Some("cache".to_owned()),
+                Some(other) => return Err(format!("The safetensors loading mode \"{other}\" is not known. Use auto, direct, or cache.")),
+                None => {}
+            }
+        }
+        if !is_auto(get("lora")) {
+            let path = get("lora").as_str().unwrap_or_default().trim();
+            if !path.is_empty() {
+                if path.chars().any(char::is_control) {
+                    return Err("LoRA adapter path contains invalid control characters.".into());
+                }
+                options.lora = Some(path.to_owned());
+            }
+        }
+        if !is_auto(get("multi_step")) {
+            options.multi_step = Some(whole_number(get("multi_step"), "Multi-step decode rounds", 1, 16)?);
+        }
         options.read_speculative(value)?;
         Ok(options)
     }
@@ -123,19 +180,33 @@ impl LoadOptions {
             Some("lookup") | Some("ngram") => "lookup",
             Some("suffix") => "suffix",
             Some("draft") => "draft",
+            Some("dspine") => "dspine",
+            Some("dflash") => "dflash",
             Some("mtp") => "mtp",
-            Some(other) => return Err(format!("The speculative decoding mode \"{other}\" is not known. Use off, lookup, suffix, draft or mtp.")),
+            Some("medusa") => "medusa",
+            Some("eagle") => "eagle",
+            Some("eagle3") => "eagle3",
+            Some(other) => return Err(format!("The speculative decoding mode \"{other}\" is not known. Use off, lookup, suffix, draft, dspine, dflash, mtp, medusa, eagle or eagle3.")),
         };
         self.speculative = Some(mode.to_owned());
-        if mode == "draft" {
+        if matches!(mode, "draft" | "dspine" | "dflash") {
             let model = get("draft_model").as_str().map(str::trim).unwrap_or_default();
             if model.is_empty() {
-                return Err("Choose the small model that drafts for speculative decoding, or pick another mode.".into());
+                return Err(format!("Choose the small model that drafts for {mode} speculative decoding, or pick another mode."));
             }
             self.draft_model = Some(model.to_owned());
+        } else if matches!(mode, "eagle" | "eagle3" | "medusa") {
+            if let Some(model) = get("draft_model").as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                self.draft_model = Some(model.to_owned());
+            }
         }
-        if matches!(mode, "lookup" | "suffix" | "draft") && !is_auto(get("speculative_tokens")) {
+        if matches!(mode, "lookup" | "suffix" | "draft" | "dspine" | "dflash" | "medusa" | "eagle" | "eagle3")
+            && !is_auto(get("speculative_tokens"))
+        {
             self.speculative_tokens = Some(whole_number(get("speculative_tokens"), "The number of tokens proposed per step", 1, 32)?);
+        }
+        if mode == "lookup" && !is_auto(get("speculative_window")) {
+            self.speculative_window = Some(whole_number(get("speculative_window"), "The lookup window size", 4, 512)?);
         }
         Ok(())
     }
@@ -158,6 +229,13 @@ impl LoadOptions {
             "speculative": self.speculative,
             "draft_model": self.draft_model,
             "speculative_tokens": self.speculative_tokens,
+            "speculative_window": self.speculative_window,
+            "gpu_memory_utilization": self.gpu_memory_utilization,
+            "tensor_parallel": self.tensor_parallel,
+            "expert_cache_mb": self.expert_cache_mb,
+            "direct_load": self.direct_load,
+            "lora": self.lora,
+            "multi_step": self.multi_step,
         })
     }
 
@@ -192,9 +270,27 @@ impl LoadOptions {
         if self.speculative.is_some() {
             all.extend(SPECULATIVE_FLAGS);
         }
+        if self.gpu_memory_utilization.is_some() {
+            all.extend(GPU_MEM_FLAGS);
+        }
+        if self.tensor_parallel.is_some() {
+            all.extend(TP_FLAGS);
+        }
+        if self.expert_cache_mb.is_some() {
+            all.extend(EXPERT_CACHE_FLAGS);
+        }
+        if self.lora.is_some() {
+            all.extend(LORA_FLAGS);
+        }
+        if self.multi_step.is_some() {
+            all.extend(MULTI_STEP_FLAGS);
+        }
         // the device is only replaced when the options name one
         let all: Vec<&str> = if self.device.is_some() { [all, DEVICE_FLAGS.to_vec()].concat() } else { all };
         let mut out = remove_flags(args, &all);
+        if self.direct_load.is_some() {
+            out.retain(|a| a != "--direct" && a != "--no-direct-load");
+        }
         if let Some(n) = self.context {
             out.extend(["--ctx".to_owned(), n.to_string()]);
         }
@@ -218,6 +314,26 @@ impl LoadOptions {
         if let (Some(mode), true) = (&self.npu_mode, self.wants_npu()) {
             out.extend(["--npu-mode".to_owned(), mode.clone()]);
         }
+        if let Some(util) = &self.gpu_memory_utilization {
+            out.extend(["--gpu-memory-utilization".to_owned(), util.clone()]);
+        }
+        if let Some(tp) = self.tensor_parallel {
+            out.extend(["--tensor-parallel".to_owned(), tp.to_string()]);
+        }
+        if let Some(exp) = &self.expert_cache_mb {
+            out.extend(["--expert-cache-mb".to_owned(), exp.clone()]);
+        }
+        match self.direct_load.as_deref() {
+            Some("direct") => out.push("--direct".to_owned()),
+            Some("cache") => out.push("--no-direct-load".to_owned()),
+            _ => {}
+        }
+        if let Some(lora) = &self.lora {
+            out.extend(["--lora".to_owned(), lora.clone()]);
+        }
+        if let Some(ms) = self.multi_step {
+            out.extend(["--multi-step".to_owned(), ms.to_string()]);
+        }
         out.extend(self.speculative_args());
         out
     }
@@ -227,13 +343,29 @@ impl LoadOptions {
         let tokens = |default: usize| self.speculative_tokens.unwrap_or(default).to_string();
         match self.speculative.as_deref() {
             Some("off") => vec!["--speculative".into(), "off".into()],
-            Some("lookup") => vec!["--speculative".into(), "ngram".into(), "--num-speculative-tokens".into(), tokens(5)],
+            Some("lookup") => {
+                let mut v = vec!["--speculative".into(), "ngram".into(), "--num-speculative-tokens".into(), tokens(5)];
+                if let Some(w) = self.speculative_window {
+                    v.extend(["--speculative-window".into(), w.to_string()]);
+                }
+                v
+            }
             Some("suffix") => vec!["--speculative".into(), "suffix".into(), "--num-speculative-tokens".into(), tokens(6)],
-            Some("draft") => {
+            Some(mode @ ("draft" | "dspine" | "dflash")) => {
                 let model = self.draft_model.clone().unwrap_or_default();
-                vec!["--speculative".into(), "draft".into(), "--speculative-model".into(), model, "--num-speculative-tokens".into(), tokens(5)]
+                vec!["--speculative".into(), mode.to_owned(), "--speculative-model".into(), model, "--num-speculative-tokens".into(), tokens(5)]
             }
             Some("mtp") => vec!["--speculative".into(), "mtp".into()],
+            Some(mode @ ("medusa" | "eagle" | "eagle3")) => {
+                let mut v = vec!["--speculative".into(), mode.to_owned()];
+                if let Some(n) = self.speculative_tokens {
+                    v.extend(["--num-speculative-tokens".into(), n.to_string()]);
+                }
+                if let Some(m) = self.draft_model.as_ref().filter(|s| !s.is_empty()) {
+                    v.extend(["--speculative-model".into(), m.clone()]);
+                }
+                v
+            }
             _ => Vec::new(),
         }
     }
@@ -339,6 +471,13 @@ pub(in crate::server) fn device_of(args: &[String]) -> String {
 /// The options this server process runs with, as the loaded-model card shows them (`auto` for what was not given).
 pub(in crate::server) fn active_options_json(args: &[String]) -> Value {
     let given = |names: &[&str]| flag_value(args, names).unwrap_or_else(|| "auto".to_owned());
+    let direct_load = if args.iter().any(|a| a == "--direct") {
+        "direct"
+    } else if args.iter().any(|a| a == "--no-direct-load") {
+        "cache"
+    } else {
+        "auto"
+    };
     json!({
         "context": given(CONTEXT_FLAGS),
         "gpu_layers": given(GPU_LAYER_FLAGS),
@@ -348,6 +487,13 @@ pub(in crate::server) fn active_options_json(args: &[String]) -> Value {
         "device": device_of(args),
         "speculative": active_speculative(args),
         "draft_model": flag_value(args, &["--draft-model", "--model-draft", "--speculative-model"]),
+        "speculative_window": flag_value(args, &["--speculative-window"]),
+        "gpu_memory_utilization": given(GPU_MEM_FLAGS),
+        "tensor_parallel": given(TP_FLAGS),
+        "expert_cache_mb": given(EXPERT_CACHE_FLAGS),
+        "direct_load": direct_load,
+        "lora": flag_value(args, LORA_FLAGS),
+        "multi_step": given(MULTI_STEP_FLAGS),
     })
 }
 
@@ -603,7 +749,7 @@ fn engine_defaults() -> Value {
     json!({
         "output_cache": "exact", "output_cache_mb": 64, "output_cache_ttl": 3600, "cache_scope": "global",
         "prefix_cache": true, "prefix_salt": "", "preemption": "recompute", "otel_endpoint": "", "otel_service": "fllm",
-        "kv_disk_dir": "", "kv_disk_mb": 8192, "kv_ram_mb": 0, "state_cache": true, "state_cache_mb": 1024,
+        "kv_disk_dir": "", "kv_disk_mb": 8192, "kv_ram_mb": 0, "state_cache": true, "state_cache_mb": 1024, "state_tier": true,
     })
 }
 
@@ -666,7 +812,7 @@ fn engine_changes(body: &Value) -> Result<Vec<(&'static str, Option<Value>)>, St
             changes.push((key, Some(v)));
         }
     }
-    for key in ["prefix_cache", "state_cache"] {
+    for key in ["prefix_cache", "state_cache", "state_tier"] {
         if let Some(on) = body.get(key).and_then(Value::as_bool) {
             changes.push((key, Some(json!(on))));
         }
@@ -1188,6 +1334,310 @@ pub(in crate::server) async fn hf_readme(Query(query): Query<HashMap<String, Str
         Ok(Err(error)) => api_error(StatusCode::BAD_GATEWAY, &error),
         Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     }
+}
+
+// ------------------------------------------------------------------------------------------------------------------------------
+// Hardware Auto-Tune & Checkpoint Convert / Quantize (GGUF Export)
+// ------------------------------------------------------------------------------------------------------------------------------
+
+/// `POST /api/studio/models/autotune` with `{model?}`: computes optimal LoadOptions (`context`, `kv_cache_type`, `gpu_layers`,
+/// `max_seqs`, `speculative`, `gpu_memory_utilization`) from live hardware memory and model inspection.
+pub(in crate::server) async fn auto_tune_options(Json(body): Json<Value>) -> Response {
+    let model = body.get("model").and_then(Value::as_str).unwrap_or_default().trim().to_owned();
+    let plan = tokio::task::spawn_blocking(move || {
+        let devices = crate::devices::inventory();
+        let gpus: Vec<_> = devices
+            .iter()
+            .filter(|d| !matches!(d.info.dev_type, crate::devices::DeviceType::Cpu))
+            .collect();
+        let best_gpu = gpus.iter().max_by_key(|d| d.info.total_memory_bytes);
+        let free_vram_gb = best_gpu
+            .map(|g| g.info.free_memory_bytes.max(g.info.total_memory_bytes / 2) as f64 / (1024.0 * 1024.0 * 1024.0))
+            .unwrap_or(0.0);
+        let total_vram_gb = best_gpu
+            .map(|g| g.info.total_memory_bytes as f64 / (1024.0 * 1024.0 * 1024.0))
+            .unwrap_or(0.0);
+        let cpu_cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+
+        let inspected = if model.is_empty() {
+            None
+        } else {
+            Some(crate::model_inspect::inspect(&model))
+        };
+        let model_gb = inspected
+            .as_ref()
+            .map(|i| i.size_bytes as f64 / (1024.0 * 1024.0 * 1024.0))
+            .unwrap_or(4.0);
+        let trained_ctx = inspected
+            .as_ref()
+            .and_then(|i| i.context_length)
+            .map(|c| c as usize)
+            .unwrap_or(32768)
+            .clamp(2048, 131_072);
+        let has_mtp = inspected.as_ref().and_then(|i| i.mtp).unwrap_or(false);
+        let is_stateful = inspected
+            .as_ref()
+            .and_then(|i| i.architecture.as_deref())
+            .is_some_and(|a| STATEFUL_ARCHITECTURES.contains(&a));
+
+        let (device, gpu_layers, kv_cache_type, context, max_seqs, gpu_util, tp, reason) = if let Some(gpu) = best_gpu {
+            let api_str = gpu.backend;
+            let headroom = (free_vram_gb - model_gb).max(0.0);
+            let is_wgpu = matches!(api_str, "vulkan" | "dx12" | "metal" | "opengl" | "gl");
+            let kv = if is_wgpu {
+                if headroom < 3.0 { "q8_0" } else { "f16" }
+            } else if headroom < 2.0 {
+                "q4_0"
+            } else if headroom < 5.0 {
+                "q8_0"
+            } else {
+                "f16"
+            };
+            let ctx_cap = if headroom >= 8.0 {
+                trained_ctx.min(32768)
+            } else if headroom >= 3.0 {
+                trained_ctx.min(16384)
+            } else if headroom >= 1.2 {
+                trained_ctx.min(8192)
+            } else {
+                trained_ctx.min(4096)
+            };
+            let seqs = if headroom >= 6.0 { 4 } else if headroom >= 2.0 { 2 } else { 1 };
+            let multi_gpu = gpus.iter().filter(|g| g.backend == gpu.backend).count();
+            let tp_val = if multi_gpu > 1 && model_gb > free_vram_gb * 0.85 {
+                Some(multi_gpu)
+            } else {
+                None
+            };
+            let ngl = if model_gb <= total_vram_gb * 0.92 || tp_val.is_some() {
+                "all".to_owned()
+            } else {
+                "auto".to_owned()
+            };
+            let note = format!(
+                "Matched {} ({:.1} GiB free VRAM) vs {:.1} GiB model -> {} KV cache, {} ctx, {} max seqs.",
+                gpu.info.name, free_vram_gb, model_gb, kv, ctx_cap, seqs
+            );
+            (gpu.spec.clone(), ngl, kv.to_owned(), ctx_cap, seqs, Some("0.92"), tp_val, note)
+        } else {
+            let ctx_cap = trained_ctx.min(8192);
+            let note = format!("CPU mode ({cpu_cores} cores) -> q8_0 KV cache, {ctx_cap} ctx, lookup speculation.");
+            ("cpu".to_owned(), "0".to_owned(), "q8_0".to_owned(), ctx_cap, 2, None, None, note)
+        };
+
+        let speculative = if has_mtp && !is_stateful && best_gpu.is_some_and(|g| matches!(g.backend, "cuda" | "cpu")) {
+            "mtp"
+        } else if !is_stateful {
+            "lookup"
+        } else {
+            "off"
+        };
+
+        json!({
+            "options": {
+                "device": device,
+                "gpu_layers": gpu_layers,
+                "kv_cache_type": kv_cache_type,
+                "context": context,
+                "max_seqs": max_seqs,
+                "threads": if best_gpu.is_none() { Value::from(cpu_cores.max(1)) } else { Value::Null },
+                "speculative": speculative,
+                "gpu_memory_utilization": gpu_util,
+                "tensor_parallel": tp,
+            },
+            "state_tier": true,
+            "reason": reason,
+        })
+    })
+    .await;
+
+    match plan {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct ConvertJobState {
+    running: bool,
+    status: String,
+    source: String,
+    output: String,
+    quant: String,
+    bytes_written: u64,
+    tensors: usize,
+    architecture: String,
+    error: Option<String>,
+}
+
+static CONVERT_JOB: std::sync::OnceLock<std::sync::Mutex<ConvertJobState>> = std::sync::OnceLock::new();
+
+fn convert_state() -> &'static std::sync::Mutex<ConvertJobState> {
+    CONVERT_JOB.get_or_init(|| {
+        std::sync::Mutex::new(ConvertJobState {
+            status: "idle".to_owned(),
+            ..ConvertJobState::default()
+        })
+    })
+}
+
+fn convert_status_json(s: &ConvertJobState) -> Value {
+    json!({
+        "running": s.running,
+        "status": s.status,
+        "source": s.source,
+        "output": s.output,
+        "quant": s.quant,
+        "bytes_written": s.bytes_written,
+        "tensors": s.tensors,
+        "architecture": s.architecture,
+        "error": s.error,
+    })
+}
+
+/// `GET /api/studio/models/convert/status`: current status of the async convert/quantize job.
+pub(in crate::server) async fn convert_job_status() -> Response {
+    let guard = convert_state().lock().unwrap_or_else(|e| e.into_inner());
+    Json(convert_status_json(&guard)).into_response()
+}
+
+/// `POST /api/studio/models/convert`: converts an HF safetensors folder to GGUF and/or requantizes a GGUF file in pure Rust.
+pub(in crate::server) async fn start_convert_job(Json(body): Json<Value>) -> Response {
+    let source_raw = body.get("source").and_then(Value::as_str).unwrap_or_default().trim().to_owned();
+    if source_raw.is_empty() {
+        return api_error(StatusCode::BAD_REQUEST, "missing source model path or folder");
+    }
+    let output_raw = body.get("output").and_then(Value::as_str).unwrap_or_default().trim().to_owned();
+    let quant_str = body.get("quant").and_then(Value::as_str).unwrap_or("q4_k_m").trim().to_ascii_lowercase();
+    let outtype_str = body.get("outtype").and_then(Value::as_str).unwrap_or("f16").trim().to_ascii_lowercase();
+    let spec_head_str = body.get("spec_head").and_then(Value::as_str).unwrap_or_default().trim().to_ascii_lowercase();
+    let overwrite = body.get("overwrite").and_then(Value::as_bool).unwrap_or(true);
+
+    let preset = if matches!(quant_str.as_str(), "" | "none" | "preserve" | "f16" | "f32") {
+        None
+    } else {
+        match fllm_checkpoint::Preset::parse(&quant_str) {
+            Some(p) => Some(p),
+            None => return api_error(StatusCode::BAD_REQUEST, &format!("unknown quant preset `{quant_str}`. Supported: {}", fllm_checkpoint::Preset::NAMES)),
+        }
+    };
+    let outtype = match outtype_str.as_str() {
+        "preserve" => fllm_checkpoint::OutputDType::Preserve,
+        "f32" => fllm_checkpoint::OutputDType::F32,
+        _ => fllm_checkpoint::OutputDType::F16,
+    };
+    let spec_head = if spec_head_str.is_empty() || spec_head_str == "none" {
+        None
+    } else {
+        match fllm_checkpoint::SpecHeadKind::parse(&spec_head_str) {
+            Some(k) => Some(k),
+            None => return api_error(StatusCode::BAD_REQUEST, "spec_head must be eagle, eagle3, or medusa"),
+        }
+    };
+
+    let source_path = crate::hub::resolve(&source_raw, None, true).unwrap_or_else(|_| PathBuf::from(&source_raw));
+    if !source_path.exists() {
+        return api_error(StatusCode::BAD_REQUEST, &format!("source does not exist: {}", source_path.display()));
+    }
+    let default_stem = source_path
+        .file_stem()
+        .or_else(|| source_path.file_name())
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "model".to_owned());
+    let suffix = if preset.is_some() { quant_str.as_str() } else { outtype_str.as_str() };
+    let models_root = crate::hub::saved_models_dir()
+        .map(PathBuf::from)
+        .unwrap_or_else(crate::hub::default_models_dir);
+    let output_path = if output_raw.is_empty() {
+        models_root.join(format!("{default_stem}-{suffix}.gguf"))
+    } else {
+        let p = PathBuf::from(&output_raw);
+        if p.is_absolute() { p } else { models_root.join(p) }
+    };
+    if let Some(parent) = output_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+
+    {
+        let mut guard = convert_state().lock().unwrap_or_else(|e| e.into_inner());
+        if guard.running {
+            return api_error(StatusCode::CONFLICT, "another conversion or quantization job is already running");
+        }
+        *guard = ConvertJobState {
+            running: true,
+            status: "running".to_owned(),
+            source: source_path.display().to_string(),
+            output: output_path.display().to_string(),
+            quant: suffix.to_owned(),
+            bytes_written: 0,
+            tensors: 0,
+            architecture: String::new(),
+            error: None,
+        };
+    }
+
+    let out_clone = output_path.clone();
+    std::thread::Builder::new()
+        .name("fllm-convert".into())
+        .spawn(move || {
+            let result: Result<(u64, usize, String), String> = (|| {
+                let is_gguf = source_path.is_file()
+                    && source_path.extension().is_some_and(|e| e.eq_ignore_ascii_case("gguf"));
+                if is_gguf {
+                    let Some(p) = preset else {
+                        return Err("choose a quantization preset (e.g. q4_k_m, q8_0) to requantize a GGUF file".into());
+                    };
+                    let rep = fllm_checkpoint::quantize_gguf(&source_path, &out_clone, p)
+                        .map_err(|e| e.to_string())?;
+                    Ok((rep.output_bytes, rep.tensors, "gguf".to_owned()))
+                } else if let Some(p) = preset {
+                    let stage = out_clone.with_extension("stage.gguf");
+                    let opts = fllm_checkpoint::ConvertOptions {
+                        output_dtype: outtype,
+                        overwrite: true,
+                        spec_head,
+                    };
+                    let conv = fllm_checkpoint::convert_checkpoint(&source_path, &stage, opts)
+                        .map_err(|e| e.to_string())?;
+                    let rep = fllm_checkpoint::quantize_gguf(&stage, &out_clone, p)
+                        .map_err(|e| {
+                            let _ = std::fs::remove_file(&stage);
+                            e.to_string()
+                        })?;
+                    let _ = std::fs::remove_file(&stage);
+                    Ok((rep.output_bytes, rep.tensors, conv.architecture))
+                } else {
+                    let opts = fllm_checkpoint::ConvertOptions {
+                        output_dtype: outtype,
+                        overwrite,
+                        spec_head,
+                    };
+                    let conv = fllm_checkpoint::convert_checkpoint(&source_path, &out_clone, opts)
+                        .map_err(|e| e.to_string())?;
+                    Ok((conv.bytes_written, conv.tensors_written, conv.architecture))
+                }
+            })();
+
+            let mut guard = convert_state().lock().unwrap_or_else(|e| e.into_inner());
+            guard.running = false;
+            match result {
+                Ok((bytes, tensors, arch)) => {
+                    guard.status = "done".to_owned();
+                    guard.bytes_written = bytes;
+                    guard.tensors = tensors;
+                    guard.architecture = arch;
+                    let _ = crate::hub::add_local_model(&out_clone.display().to_string());
+                }
+                Err(e) => {
+                    guard.status = "error".to_owned();
+                    guard.error = Some(e);
+                }
+            }
+        })
+        .ok();
+
+    let guard = convert_state().lock().unwrap_or_else(|e| e.into_inner());
+    Json(convert_status_json(&guard)).into_response()
 }
 
 #[cfg(test)]

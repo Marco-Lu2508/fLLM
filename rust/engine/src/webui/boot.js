@@ -111,7 +111,7 @@
     $('btnSaveSamplerToRust').addEventListener('click', saveConfigToRust);
     $('btnSaveSystemPromptRust').addEventListener('click', saveConfigToRust);
     $('btnResetSampler').addEventListener('click', () => {
-      setSamplerUI({ temperature: 0.7, top_p: 0.95, top_k: 20, min_p: 0, repetition_penalty: 1.0, presence_penalty: 0, frequency_penalty: 0, dry_multiplier: 0, mirostat: 0, seed: -1 });
+      setSamplerUI({ temperature: 0.7, top_p: 0.95, top_k: 20, min_p: 0, repetition_penalty: 1.0, presence_penalty: 0, frequency_penalty: 0, dry_multiplier: 0, mirostat: 0, seed: -1, priority: 0, typical_p: 1.0, truncate_prompt_tokens: 0, truncation_side: 'left', min_tokens: 0, ignore_eos: false, continuous_usage_stats: false });
     });
 
     // ---- search (Ctrl+K): the command palette is in palette.js ----

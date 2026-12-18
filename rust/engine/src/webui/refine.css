@@ -264,7 +264,7 @@ a { text-underline-offset: 3px; }
 }
 .popover-panel button, .menu button, .menu-item { border-radius: var(--r-sm); }
 .menu button:hover, .menu-item:hover, .context-menu button:hover { background: var(--primary); color: var(--on-primary); }
-.popover-panel button:hover:not(:disabled) { background: var(--fill); }
+.popover-panel button:not(.btn-primary):not(.btn-destructive):hover:not(:disabled) { background: var(--fill); }
 .popover-panel[hidden], .popover-panel:not(.open) { transition: none; }
 @keyframes ui-pop { from { opacity: 0; transform: scale(0.96) translateY(-4px); } to { opacity: 1; transform: none; } }
 @keyframes ui-sheet { from { opacity: 0; transform: scale(0.94) translateY(8px); } to { opacity: 1; transform: none; } }
@@ -471,7 +471,7 @@ html.dark .seg button.active { background: var(--surface-3); box-shadow: 0 0 0 0
 
 /* ---- pickers (model, style, sampling): one label style, rows that never wrap, a check for the current one ------------ */
 #modelDropdownMenu { min-width: 340px; }
-.popover-panel .popover-body { padding: 0; }
+.popover-panel.menu-panel .popover-body { padding: 0; }
 .popover-head { padding: 6px 10px 4px; }
 .popover-head > span:first-child, .popover-panel .app-item-desc { font-size: 12px; font-weight: 600; letter-spacing: 0.01em; color: var(--muted-fg); }
 .popover-panel .app-item-desc { padding: 10px 10px 4px !important; }

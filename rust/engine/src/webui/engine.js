@@ -38,20 +38,21 @@
         row('', 'Share the start of prompts', 'Requests that begin with the same text (a system prompt, a long document) reuse the work already done for it. Turn it off if people on this server must not share anything.', toggle('engPrefixCache')) +
         row('', 'Remember the start of a conversation (Qwen3.5, Mamba, RWKV)', 'Models with recurrent layers cannot point at old work like other models, so they read the whole conversation again on every message. With this on, the server keeps a copy of the model’s state at the end of each prompt and continues from it when the next prompt starts the same way. Automatic: on. Turn it off to save memory.', toggle('engStateCache')) +
         row('', 'Memory for those copies', 'One copy of a 9B model takes about 100 MB. The oldest copy goes first when the limit is reached.', number('engStateMb', 1) + ' <span class=\"app-item-desc\">MB</span>') +
+        row('', 'Compress resting state (StateTier)', 'Keep active sequence states exact (FP32) while compressing idle snapshots to INT8 on RAM (~3-4x more cached conversations).', toggle('engStateTier')) +
         '<div class=\"app-item-desc mono\" id=\"engStateStats\" style=\"padding:8px 4px 0;font-size:11px;\"></div>' +
-        row('', 'Separate this installation', 'A text that keeps the shared prompt blocks of this server apart from those of another server. Leave it empty unless you run several.', '<input type="text" id="engPrefixSalt" class="ui-input mono" style="width:180px;" autocomplete="off">') +
+        row('', 'Separate this installation', 'A text that keeps the shared prompt blocks of this server apart from those of another server. Leave it empty unless you run several.', '<input type="text" id="engPrefixSalt" class="ui-input mono" style="width:min(180px,100%);" autocomplete="off">') +
         row('', 'When memory runs out', '“Recompute” drops the work of a waiting request and does it again later (saves memory). “Move to RAM” keeps it in the main memory (faster to continue, needs RAM).', select('engPreemption', [['recompute', 'Recompute'], ['swap', 'Move to RAM']])) +
         '</div>' +
         '<div class="app-card" style="margin-top:12px;"><div class="app-card-title">Prompt blocks on disk</div>' +
-        row('', 'Keep shared prompt blocks on disk', 'A folder where the work done for long shared prompts (system prompts, documents) is saved, so a restart does not have to redo it. Empty means off. Use a fast disk; the folder is never read from another program.', '<input type="text" id="engKvDir" class="ui-input mono" style="width:260px;" placeholder="off (type a full folder path)" autocomplete="off">') +
+        row('', 'Keep shared prompt blocks on disk', 'A folder where the work done for long shared prompts (system prompts, documents) is saved, so a restart does not have to redo it. Empty means off. Use a fast disk; the folder is never read from another program.', '<input type="text" id="engKvDir" class="ui-input mono" style="width:min(260px,100%);flex:1 1 180px;" placeholder="off (type a full folder path)" autocomplete="off">') +
         row('', 'Disk space for them', 'The oldest blocks are removed when the folder is full.', number('engKvMb', 1) + ' <span class="app-item-desc">MB</span>') +
         row('', 'Keep the most recent ones in memory', 'Blocks that were used lately are kept in the main memory as well; reading them is much faster than reading the disk. They are gone after a restart. 0 means off. Works without the folder above.', number('engKvRam', 0) + ' <span class="app-item-desc">MB</span>') +
         '<div class="app-item-desc mono" id="engKvStats" style="padding:8px 4px 0;font-size:11px;"></div>' +
-        '<div style="display:flex;gap:8px;padding:8px 4px 0;"><button class="btn btn-ghost" id="engKvClear">Delete the blocks on disk</button><button class="btn btn-ghost" id="engPrefixClear">Forget the shared prompts in memory</button></div>' +
+        '<div style="display:flex;gap:8px;flex-wrap:wrap;padding:8px 4px 0;"><button class="btn btn-ghost" id="engKvClear">Delete the blocks on disk</button><button class="btn btn-ghost" id="engPrefixClear">Forget the shared prompts in memory</button></div>' +
         '</div>' +
         '<div class="app-card" style="margin-top:12px;"><div class="app-card-title">Telemetry</div>' +
-        row('', 'Send traces to', 'The address of an OpenTelemetry collector (for example http://127.0.0.1:4318). Nothing is sent while it is empty. Only timings and sizes are sent, never the text of a conversation.', '<input type="text" id="engOtelEndpoint" class="ui-input mono" style="width:260px;" placeholder="off" autocomplete="off">') +
-        row('', 'Name of this server', 'How the server is called in the traces.', '<input type="text" id="engOtelService" class="ui-input mono" style="width:180px;" autocomplete="off">') +
+        row('', 'Send traces to', 'The address of an OpenTelemetry collector (for example http://127.0.0.1:4318). Nothing is sent while it is empty. Only timings and sizes are sent, never the text of a conversation.', '<input type="text" id="engOtelEndpoint" class="ui-input mono" style="width:min(260px,100%);flex:1 1 180px;" placeholder="off" autocomplete="off">') +
+        row('', 'Name of this server', 'How the server is called in the traces.', '<input type="text" id="engOtelService" class="ui-input mono" style="width:min(180px,100%);" autocomplete="off">') +
         '<div class="app-item-desc mono" id="engOtelStats" style="padding:8px 4px 0;font-size:11px;"></div>' +
         '</div>' +
         '<div class="app-card" style="margin-top:12px;"><div class="app-card-title">Administration</div>' +
@@ -70,7 +71,7 @@
       const FIELDS = {
         output_cache: ['engOutputCache', 'value'], output_cache_mb: ['engCacheMb', 'value'], output_cache_ttl: ['engCacheTtl', 'value'],
         cache_scope: ['engCacheScope', 'value'], prefix_cache: ['engPrefixCache', 'checked'], prefix_salt: ['engPrefixSalt', 'value'],
-        preemption: ['engPreemption', 'value'], kv_disk_dir: ['engKvDir', 'value'], kv_disk_mb: ['engKvMb', 'value'], kv_ram_mb: ['engKvRam', 'value'], state_cache: ['engStateCache', 'checked'], state_cache_mb: ['engStateMb', 'value'], otel_endpoint: ['engOtelEndpoint', 'value'], otel_service: ['engOtelService', 'value'],
+        preemption: ['engPreemption', 'value'], kv_disk_dir: ['engKvDir', 'value'], kv_disk_mb: ['engKvMb', 'value'], kv_ram_mb: ['engKvRam', 'value'], state_cache: ['engStateCache', 'checked'], state_cache_mb: ['engStateMb', 'value'], state_tier: ['engStateTier', 'checked'], otel_endpoint: ['engOtelEndpoint', 'value'], otel_service: ['engOtelService', 'value'],
       };
       let defaults = {};
       let saved = {};
@@ -117,9 +118,12 @@
           el('engPrefixClear').disabled = false;
           try {
             const pr = await apiFetch('/admin/prefix-cache');
-            const st = pr.ok ? (await pr.json()).state_checkpoints : null;
-            el('engStateStats').textContent = !st ? '' : !st.enabled ? 'This model does not need copies of its state (or they are off).'
-              : `now: ${st.entries} copies, ${formatBytes(st.bytes || 0)} of ${formatBytes(st.budget_bytes || 0)} · ${st.hits} messages continued from one, ${st.tokens_skipped} prompt tokens not read again`;
+            const pdata = pr.ok ? await pr.json() : null;
+            const st = pdata?.state_checkpoints || pdata;
+            const tierLabel = st?.tier ? ` · tier=${st.tier}` : '';
+            const ratioLabel = Number(st?.compression_ratio) > 0 ? ` · ${Number(st.compression_ratio).toFixed(2)}× compressed` : '';
+            el('engStateStats').textContent = !st ? '' : st.enabled === false ? 'This model does not need copies of its state (or they are off).'
+              : `now: ${st.entries ?? 0} copies, ${formatBytes(st.bytes || 0)}${st.budget_bytes ? ` of ${formatBytes(st.budget_bytes)}` : ''}${ratioLabel}${tierLabel} · ${st.hits ?? 0} hits`;
           } catch { el('engStateStats').textContent = ''; }
         } catch {
           el('engKvStats').textContent = 'Load a model to see the live numbers.';

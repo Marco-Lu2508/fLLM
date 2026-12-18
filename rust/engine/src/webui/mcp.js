@@ -212,9 +212,13 @@
       let next = null;
       let found = [];
 
-      card.addEventListener('click', (e) => {
+      card.addEventListener('click', async (e) => {
         const site = e.target.closest('[data-mcp-site]');
-        if (site) { e.preventDefault(); apiFetch('/api/studio/open-url', { method: 'POST', body: { url: site.dataset.mcpSite } }); }
+        if (site) {
+          e.preventDefault();
+          const r = await apiFetch('/api/studio/open-url', { method: 'POST', body: { url: site.dataset.mcpSite } });
+          if (!r.ok) toast((await r.json().catch(() => ({}))).error?.message || 'Could not open URL.');
+        }
       });
 
       const row = (s, index) =>

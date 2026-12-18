@@ -462,12 +462,7 @@ pub(in crate::server) async fn gpu_check(body: Option<Json<Value>>) -> Response 
     }
 }
 
-pub(in crate::server) async fn selftest_cpu(
-    State(state): State<Arc<AppState>>,
-    Json(body): Json<Value>,
-) -> Response {
-    let tier = body.get("tier").and_then(Value::as_str).map(str::to_owned);
-    let saved_cap = state.studio_config.read().unwrap().cpu_tier_cap.clone();
+async fn run_selftest_cpu(tier: Option<String>, saved_cap: Option<String>) -> Response {
     let result = tokio::task::spawn_blocking(move || {
         let out = crate::cpu_selftest::run_json(tier.as_deref());
         if let Some(cap_name) = saved_cap {
@@ -484,6 +479,20 @@ pub(in crate::server) async fn selftest_cpu(
         Ok(Err(msg)) => api_error(StatusCode::BAD_REQUEST, &msg),
         Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     }
+}
+
+pub(in crate::server) async fn selftest_cpu(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<Value>,
+) -> Response {
+    let tier = body.get("tier").and_then(Value::as_str).map(str::to_owned);
+    let saved_cap = state.studio_config.read().unwrap().cpu_tier_cap.clone();
+    run_selftest_cpu(tier, saved_cap).await
+}
+
+pub(in crate::server) async fn selftest_cpu_setup(Json(body): Json<Value>) -> Response {
+    let tier = body.get("tier").and_then(Value::as_str).map(str::to_owned);
+    run_selftest_cpu(tier, None).await
 }
 
 pub(in crate::server) async fn models_hub(State(state): State<Arc<AppState>>) -> Response {
@@ -779,9 +788,16 @@ pub(in crate::server) async fn hf_login(Json(body): Json<Value>) -> Response {
 /// window of the desktop app cannot open links itself).
 pub(in crate::server) async fn open_url(Json(body): Json<Value>) -> Response {
     let url = body.get("url").and_then(Value::as_str).unwrap_or_default();
-    let allowed = ["https://huggingface.co/", "https://github.com/Marco-Lu2508/fLLM"];
+    let allowed = [
+        "https://huggingface.co/",
+        "https://github.com/Marco-Lu2508/fLLM",
+        "https://registry.modelcontextprotocol.io/",
+        "https://smithery.ai/",
+        "https://www.skills.sh/",
+        "https://skills.sh/",
+    ];
     if !allowed.iter().any(|prefix| url.starts_with(prefix)) {
-        return api_error(StatusCode::BAD_REQUEST, "only pages of Hugging Face and of the fLLM project can be opened");
+        return api_error(StatusCode::BAD_REQUEST, "only pages of Hugging Face, fLLM, or linked tool/skill directories can be opened");
     }
     super::super::open_browser(url);
     Json(json!({"status": "opened"})).into_response()

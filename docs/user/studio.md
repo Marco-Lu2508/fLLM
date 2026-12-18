@@ -497,6 +497,13 @@ take a model, the model runs on the processor and the card shows why. AMD and Qu
 *download the installer* button looks for a Windows setup program or a Linux AppImage/`.deb`, which releases since 0.2.3 no longer have (the
 desktop app became a native program), so it offers none: download the new archive from the release page, or let the desktop app update itself
 ([desktop.md](desktop.md)).
+
+## Create Studio, Conversion & Tuning
+
+- **Create Studio (`Image` / `Video` / `Arena` / `Data Recipes`):** Generate local Flow-DiT / SDXL / Flux images (`/v1/images/generations`) and animated video previews (`/v1/videos/generations`) with resolution/quality presets, file picker, and a browsable media gallery; compare any local or configured cloud models side by side in the **Arena** (supporting blind A/B mode, Markdown rendering, and TTFT/prefill/decode speed metrics); and build **Data Recipes** (ChatML, Alpaca, ShareGPT) directly from pasted Q&A, TAB pairs, or extracted `.pdf`/`.docx`/`.xlsx`/`.epub`/`.html`/text files with saved dataset preview and management under `~/.fllm/datasets/` (`/api/studio/tune/recipe`, `/api/studio/tune/datasets`).
+- **Auto-Tune & Convert/Quantize (`Models`):** Inside the load options dialog, **Auto-Tune for Hardware** (`POST /api/studio/models/autotune`) derives recommended context length, GPU layers, KV cache quantization, direct load, and speculative decoding defaults from detected VRAM/RAM/model architecture. The **Convert & Quantize** card (`POST /api/studio/models/convert`) converts Hugging Face or Safetensors checkpoints and requantizes existing GGUF models directly to quantized `.gguf` files with live progress telemetry.
+- **Engine StateTier & Sampler Controls:** **Settings > Engine** exposes `StateTier` recurrent state compression (`FLLM_STATE_TIER`) alongside live compression ratio and hit counters. The **Chat** sampler popover additionally exposes request priority (`X-Vllm-Priority`), `typical_p`, `min_tokens`, `ignore_eos`, prompt truncation (`truncate_prompt_tokens` / `truncation_side`), streaming usage stats (`continuous_usage_stats`), and `/v1/chat/completions/render` + `chat_template_kwargs` template inspection.
+
 ## Settings
 
 The search box above the list of pages finds a setting by what it says (type "speed" and the pages that mention it stay in the list,

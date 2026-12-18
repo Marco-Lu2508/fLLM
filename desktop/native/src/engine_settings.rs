@@ -44,6 +44,7 @@ pub const SPEED: &[Field] = &[
     Field { key: "prefix_cache", id: "engPrefixCache", title: "Share the start of prompts", help: "Requests that begin with the same text (a system prompt, a long document) reuse the work already done for it. Turn it off if people on this server must not share anything.", kind: Kind::Switch },
     Field { key: "state_cache", id: "engStateCache", title: "Remember the start of a conversation (Qwen3.5, Mamba, RWKV)", help: "Models with recurrent layers cannot point at old work like other models, so they read the whole conversation again on every message. With this on, the server keeps a copy of the model’s state at the end of each prompt and continues from it when the next prompt starts the same way. Automatic: on. Turn it off to save memory.", kind: Kind::Switch },
     Field { key: "state_cache_mb", id: "engStateMb", title: "Memory for those copies", help: "One copy of a 9B model takes about 100 MB. The oldest copy goes first when the limit is reached.", kind: Kind::Number("MB", 1) },
+    Field { key: "state_tier", id: "engStateTier", title: "Compress resting state (StateTier)", help: "Keep active sequence states exact (FP32) while compressing idle snapshots to INT8 on RAM (~3-4x more cached conversations).", kind: Kind::Switch },
     Field { key: "prefix_salt", id: "engPrefixSalt", title: "Separate this installation", help: "A text that keeps the shared prompt blocks of this server apart from those of another server. Leave it empty unless you run several.", kind: Kind::Text("") },
     Field { key: "preemption", id: "engPreemption", title: "When memory runs out", help: "“Recompute” drops the work of a waiting request and does it again later (saves memory). “Move to RAM” keeps it in the main memory (faster to continue, needs RAM).", kind: Kind::Choice(&[("recompute", "Recompute"), ("swap", "Move to RAM")]) },
 ];
@@ -186,10 +187,28 @@ pub fn live_texts(l: &Live) -> LiveTexts {
                 format!("now: {disk}{ram} · {} blocks read back, {} written, {} skipped", n(t, "hits"), n(t, "spills"), n(t, "drops"))
             };
             out.kv_controls = true;
-            out.state = match l.prefix.as_ref().and_then(|p| p.get("state_checkpoints")).filter(|s| !s.is_null()) {
+            let st = l.prefix.as_ref().and_then(|p| p.get("state_checkpoints").filter(|s| !s.is_null()).or(Some(p)));
+            out.state = match st {
                 None => String::new(),
-                Some(st) if !st.get("enabled").and_then(Value::as_bool).unwrap_or(false) => "This model does not need copies of its state (or they are off).".into(),
-                Some(st) => format!("now: {} copies, {} of {} · {} messages continued from one, {} prompt tokens not read again", n(st, "entries"), bytes(st, "bytes"), bytes(st, "budget_bytes"), n(st, "hits"), n(st, "tokens_skipped")),
+                Some(st) if st.get("enabled").and_then(Value::as_bool) == Some(false) => {
+                    "This model does not need copies of its state (or they are off).".into()
+                }
+                Some(st) => {
+                    let budget = if n(st, "budget_bytes") > 0 { format!(" of {}", bytes(st, "budget_bytes")) } else { String::new() };
+                    let ratio = st
+                        .get("compression_ratio")
+                        .and_then(Value::as_f64)
+                        .filter(|r| *r > 0.0)
+                        .map(|r| format!(" · {r:.2}× compressed"))
+                        .unwrap_or_default();
+                    let tier = st
+                        .get("tier")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| format!(" · tier={s}"))
+                        .unwrap_or_default();
+                    format!("now: {} copies, {}{}{}{} · {} hits", n(st, "entries"), bytes(st, "bytes"), budget, ratio, tier, n(st, "hits"))
+                }
             };
         }
         None => out.kv = "Load a model to see the live numbers.".into(),
@@ -605,7 +624,7 @@ mod tests {
     #[test]
     fn every_field_has_a_key_the_server_knows() {
         // the keys of hub::ENGINE_OPTIONS in the engine; a typo here would be an option that silently never saves
-        const KNOWN: &[&str] = &["output_cache", "output_cache_mb", "output_cache_ttl", "cache_scope", "prefix_cache", "prefix_salt", "preemption", "otel_endpoint", "otel_service", "kv_disk_dir", "kv_disk_mb", "kv_ram_mb", "state_cache", "state_cache_mb"];
+        const KNOWN: &[&str] = &["output_cache", "output_cache_mb", "output_cache_ttl", "cache_scope", "prefix_cache", "prefix_salt", "preemption", "otel_endpoint", "otel_service", "kv_disk_dir", "kv_disk_mb", "kv_ram_mb", "state_cache", "state_tier", "state_cache_mb"];
         for f in all_fields() {
             assert!(KNOWN.contains(&f.key), "{}", f.key);
         }

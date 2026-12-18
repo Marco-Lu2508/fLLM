@@ -114,6 +114,9 @@ pub struct CreateState {
     pub arena_a: Option<ArenaSide>,
     pub arena_b: Option<ArenaSide>,
     pub arena_winner: Option<String>,
+    pub arena_votes_a: u64,
+    pub arena_votes_b: u64,
+    pub arena_votes_tie: u64,
     pub recipe_format: String,
     pub recipe_save_as: String,
     pub recipe_path: String,
@@ -149,6 +152,9 @@ impl Default for CreateState {
             arena_a: None,
             arena_b: None,
             arena_winner: None,
+            arena_votes_a: 0,
+            arena_votes_b: 0,
+            arena_votes_tie: 0,
             recipe_format: "chatml".into(),
             recipe_save_as: "custom_dataset.jsonl".into(),
             recipe_path: String::new(),
@@ -246,6 +252,21 @@ pub fn update(state: &mut CreateState, base: &str, msg: CreateMsg) -> Task<Messa
             Task::none()
         }
         CreateMsg::ArenaPick(who) => {
+            if state.arena_winner.as_deref() == Some(who) {
+                return Task::none();
+            }
+            match state.arena_winner.as_deref() {
+                Some("Side A") => state.arena_votes_a = state.arena_votes_a.saturating_sub(1),
+                Some("Side B") => state.arena_votes_b = state.arena_votes_b.saturating_sub(1),
+                Some("Tie") => state.arena_votes_tie = state.arena_votes_tie.saturating_sub(1),
+                _ => {}
+            }
+            match who {
+                "Side A" => state.arena_votes_a += 1,
+                "Side B" => state.arena_votes_b += 1,
+                "Tie" => state.arena_votes_tie += 1,
+                _ => {}
+            }
             state.arena_winner = Some(who.to_owned());
             Task::none()
         }
@@ -357,10 +378,14 @@ async fn fetch_gallery(base: String) -> Result<Vec<GalleryItem>, String> {
 
 async fn delete_gallery_item(base: String, file: String) -> Result<Vec<GalleryItem>, String> {
     let client = reqwest::Client::new();
-    let _ = client
-        .delete(format!("{base}/api/studio/media/file/{file}"))
-        .send()
-        .await;
+    let url = format!("{base}/api/studio/media/file/{}", crate::modelpicker::urlencode(&file));
+    let resp = client.delete(url).send().await.map_err(|e| format!("no server at {base}: {e}"))?;
+    let status = resp.status();
+    if !status.is_success() {
+        let data: Value = resp.json().await.unwrap_or(Value::Null);
+        let msg = data.pointer("/error/message").and_then(Value::as_str).or_else(|| data.get("error").and_then(Value::as_str));
+        return Err(msg.map(str::to_string).unwrap_or_else(|| format!("the server answered {status}")));
+    }
     fetch_gallery(base).await
 }
 
@@ -369,7 +394,7 @@ async fn call_arena_one(base: String, label: String, model: String, temp: f64, p
     let mut body = json!({
         "messages": [{"role": "user", "content": prompt}],
         "temperature": temp,
-        "max_tokens": 256,
+        "max_tokens": 512,
         "stream": false
     });
     if !model.trim().is_empty() && model.trim() != "default" {
@@ -643,6 +668,20 @@ fn arena_view<'a>(state: &'a CreateState, t: Tokens) -> Element<'a, Message> {
             side_card("Side B", state.arena_b.as_ref(), "Side B"),
         ]
         .spacing(12),
+        row![
+            text(format!(
+                "Votes — Side A: {} · Tie: {} · Side B: {}",
+                state.arena_votes_a, state.arena_votes_tie, state.arena_votes_b
+            ))
+            .size(12)
+            .color(t.muted),
+            Space::new().width(Length::Fill),
+            button(text(if state.arena_winner.as_deref() == Some("Tie") { "Selected Tie" } else { "Vote Tie" }).size(12))
+                .on_press_maybe((state.arena_a.is_some() && state.arena_b.is_some()).then_some(Message::Create(CreateMsg::ArenaPick("Tie"))))
+                .padding([6, 12])
+                .style(theme::secondary_button(t)),
+        ]
+        .align_y(Alignment::Center),
     ]
     .spacing(14)
     .into()
@@ -658,10 +697,10 @@ fn recipe_view<'a>(state: &'a CreateState, t: Tokens) -> Element<'a, Message> {
                 column![text("Save JSONL Name").size(11).color(t.muted), input_field(t, "custom_dataset.jsonl", &state.recipe_save_as, CreateMsg::RecipeSaveAs)].spacing(4).width(Length::Fill),
             ]
             .spacing(10),
-            text("Optional Input File Path (leave blank to use text below)").size(11).color(t.muted),
+            text("Optional Input File Path (.pdf, .docx, .md, .txt, .json — leave blank to use text below)").size(11).color(t.muted),
             input_field(t, "/path/to/notes.md", &state.recipe_path, CreateMsg::RecipePath),
-            text("Source Q&A / Knowledge Blocks (blank line separates examples)").size(11).color(t.muted),
-            input_field(t, "Q: ...\nA: ...", &state.recipe_text, CreateMsg::RecipeText),
+            text("Source Q&A / TAB Pairs / Knowledge Blocks (blank line separates examples)").size(11).color(t.muted),
+            input_field(t, "Q: ... / A: ... or prompt<TAB>completion (blank line separates blocks)", &state.recipe_text, CreateMsg::RecipeText),
             button(text(if state.recipe_busy { "Building Dataset…" } else { "Build .jsonl Dataset Recipe" }).size(14).color(t.on_primary))
                 .on_press_maybe((!state.recipe_busy).then_some(Message::Create(CreateMsg::BuildRecipe)))
                 .padding([9, 18])

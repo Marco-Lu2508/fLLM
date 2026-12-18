@@ -46,9 +46,10 @@
       const fsay = (text) => { finder.querySelector('#skRepoStatus').textContent = text || ''; };
       const flist = finder.querySelector('#skRepoList');
 
-      finder.querySelector('#skFindWeb').addEventListener('click', (e) => {
+      finder.querySelector('#skFindWeb').addEventListener('click', async (e) => {
         e.preventDefault();
-        apiFetch('/api/studio/open-url', { method: 'POST', body: { url: 'https://www.skills.sh/' } });
+        const r = await apiFetch('/api/studio/open-url', { method: 'POST', body: { url: 'https://www.skills.sh/' } });
+        if (!r.ok) toast((await r.json().catch(() => ({}))).error?.message || 'Could not open URL.');
       });
 
       async function showRepo() {

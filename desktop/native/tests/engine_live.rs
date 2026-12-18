@@ -198,7 +198,7 @@ fn the_pane_has_every_card_and_the_buttons_wait_for_a_running_server() {
         "now: 12 saved answers, 1.0 MB · answered from the cache 5 times, computed 7 times, 900 prompt tokens saved · identical requests shared: 3",
         "sending traces · 20 batches sent, 1 dropped",
         "now: 5.0 MB of 1.0 GB on disk · 9 blocks read back, 8 written, 1 skipped",
-        "now: 3 copies, 300.0 MB of 1.0 GB · 6 messages continued from one, 12000 prompt tokens not read again",
+        "now: 3 copies, 300.0 MB of 1.0 GB · 6 hits",
     ] {
         assert!(ui.find(words).is_ok(), "{words}");
     }

@@ -556,7 +556,7 @@ h3 { font-size: var(--text-xl); }
 
 .app-shell { background: transparent; }
 
-.chat-container { padding: 0 var(--space-5); }
+.chat-container { padding: 0; }
 .messages-column, .chat-empty-hero, .chat-input-shell, .chat-messages-scroll > * {
   max-width: 900px;
   margin-inline: auto;
@@ -700,6 +700,12 @@ input[type=range]:focus-visible::-webkit-slider-thumb { box-shadow: 0 0 0 3px va
 /* The scrim behind the sidebar drawer of a phone */
 .sidebar-scrim { display: none; }
 
+@media (max-width: 960px) {
+  .app-card-item { flex-wrap: wrap; gap: 8px; }
+  .app-item-actions { flex-wrap: wrap; max-width: 100%; }
+  .app-item-actions .ui-input, .app-item-actions .ui-select { max-width: 100%; }
+}
+
 @media (max-width: 760px) {
   .app-shell:not(.sidebar-collapsed) .sidebar-scrim {
     display: block; position: fixed; inset: 0; z-index: 95; background: rgba(0, 0, 0, 0.5); backdrop-filter: blur(2px);
@@ -707,17 +713,21 @@ input[type=range]:focus-visible::-webkit-slider-thumb { box-shadow: 0 0 0 3px va
   .app-shell:not(.sidebar-collapsed) .sidebar-outer { width: min(86vw, 320px); padding: 0; z-index: 100; }
   .app-shell:not(.sidebar-collapsed) .sidebar-floating { border-radius: 0 var(--r-lg) var(--r-lg) 0; background: var(--surface); }
 
-  .header-page { gap: 6px; padding: 0 8px; }
-  .header-left { min-width: 0; flex: 1 1 auto; gap: 4px; overflow: hidden; }
-  .header-left > div { min-width: 0; }
-  .header-right { flex: none; gap: 2px; }
+  .header-page { gap: 6px; padding: 6px 8px; height: auto; min-height: 52px; flex-wrap: wrap; }
+  .header-left { min-width: 0; flex: 1 1 auto; gap: 4px; overflow: visible; }
+  #surface-code .header-left { flex-wrap: wrap; }
+  .header-left > div { min-width: 0; max-width: 100%; }
+  .header-left > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .header-right { flex: 0 1 auto; gap: 4px; flex-wrap: wrap; max-width: 100%; }
+  #surface-create .header-right, #surface-hub .header-right { width: 100%; justify-content: flex-start; }
+  #hubSearchInput { width: 100% !important; min-width: 0; }
   .header-trace, .ctx-meter .ctx-bar { display: none; }
   .model-pill { max-width: 100%; min-width: 0; }
   #activeModelLabel { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; max-width: 34vw; }
   #presetLabel { display: none; }
   .model-pill .quant-chip { display: none; }
   .popover-panel { max-width: calc(100vw - 16px); }
-  #modelDropdownMenu, #presetMenu { width: min(360px, calc(100vw - 16px)) !important; }
+  #modelDropdownMenu, #presetMenu { position: fixed; top: 56px; left: 8px; right: 8px; width: auto !important; min-width: 0 !important; max-width: calc(100vw - 16px); }
 
   .chat-messages-scroll { padding: 8px 12px 16px; overflow-x: hidden; }
   .messages-column { gap: 22px; }

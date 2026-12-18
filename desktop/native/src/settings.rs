@@ -946,7 +946,7 @@ fn appearance_card<'a>(t: Tokens, look: LookView<'a>) -> Element<'a, Message> {
                 }),
         );
     }
-    body = body.push(setting(t, "Accent color", "Colors the sidebar and the controls.", swatches.into()));
+    body = body.push(setting(t, "Accent color", "Colors the sidebar and the controls.", swatches.wrap().vertical_spacing(6).into()));
 
     // Font size: the base the whole interface draws with
     let size_now = look.font_size;

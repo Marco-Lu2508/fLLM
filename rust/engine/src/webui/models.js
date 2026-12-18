@@ -149,7 +149,7 @@
             <button class="btn btn-sm btn-ghost" data-del-local="${escapeHtml(l.path)}" title="Takes it off this list; the file stays on disk">Remove</button>
           </div>
         </div>`).join('');
-      $('cachedModelsHubList').innerHTML = local + (cached.length ? cached.map((c) => `
+      const cachedHtml = local + (cached.length ? cached.map((c) => `
         <div class="app-card-item">
           <div class="app-item-info">
             <div class="app-item-title mono">${escapeHtml(c.name)} ${fitBadge(c.size_bytes)}</div>
@@ -172,8 +172,8 @@
             <button class="btn btn-sm btn-ghost" data-add-found="${escapeHtml(f.path)}" title="Keeps it in this list; the file stays where it is">Add to my models</button>
           </div>
         </div>`).join('');
-      $('cachedModelsHubList').innerHTML += found ? `<p class="app-item-desc" style="margin-top:12px;">Found on this computer (the files stay where they are):</p>${found}` : '';
-      if (!cached.length && !local && !found) $('cachedModelsHubList').innerHTML = '<p class="app-item-desc">No models on this computer yet. Download one below or add a file you already have.</p>';
+      const foundBlock = found ? `<p class="app-item-desc" style="margin-top:12px;">Found on this computer (the files stay where they are):</p>${found}` : '';
+      $('cachedModelsHubList').innerHTML = (cachedHtml || foundBlock) ? `${cachedHtml}${foundBlock}` : '<p class="app-item-desc">No models on this computer yet. Download one below or add a file you already have.</p>';
 
       const q = ($('hubSearchInput').value || '').toLowerCase().trim();
       const all = (hub.catalog || []).filter((item) => !q || item.id.toLowerCase().includes(q) || item.architecture.toLowerCase().includes(q));
@@ -237,7 +237,7 @@
         : fits === false ? '<span class="fit fit-no" title="May not fit into the memory that is free">may not fit</span>' : '');
       box.innerHTML = (files.length ? `
         <div class="app-item-desc" id="hfCard" style="margin-bottom:10px;white-space:pre-wrap;">Reading the model card ...</div>
-        <table class="app-table"><thead><tr><th>${escapeHtml(repo)}</th><th>Quality</th><th>Size</th><th></th></tr></thead><tbody>
+        <div class="table-scroll"><table class="app-table"><thead><tr><th>${escapeHtml(repo)}</th><th>Quality</th><th>Size</th><th></th></tr></thead><tbody>
           ${files.map((f) => `<tr>
             <td class="mono">${escapeHtml(f.filename)} ${fitMark(f.fits)}</td>
             <td class="mono">${f.quant ? `<span class="quant-chip">${escapeHtml(f.quant)}</span>` : ''}</td>
@@ -246,7 +246,7 @@
               <button class="btn btn-xs btn-secondary" data-download="hf://${escapeHtml(repo)}/${escapeHtml(f.filename)}">Download</button>
               <button class="btn btn-xs btn-primary" data-download="hf://${escapeHtml(repo)}/${escapeHtml(f.filename)}" data-then-load="1">Download and load</button>
             </td></tr>`).join('')}
-        </tbody></table>` : '<div class="app-item-desc">This repository has no GGUF files.</div>');
+        </tbody></table></div>` : '<div class="app-item-desc">This repository has no GGUF files.</div>');
       if (files.length) {
         // the model card is read when the files are opened
         apiFetch(`/api/studio/hf-readme?repo=${encodeURIComponent(repo)}`).then((r) => r.json().then((d) => ({ ok: r.ok, d }))).then(({ ok, d }) => {
@@ -343,7 +343,13 @@
     window.fllmRefreshHub = refreshHub;
 
     // ---- switching the loaded model ---------------------------------------------------------------------------
-    const optionFields = { context: 'optContext', gpu_layers: 'optGpuLayers', threads: 'optThreads', kv_cache_type: 'optKv', max_seqs: 'optSeqs', device: 'optDevice', npu_mode: 'optNpuMode', speculative: 'optSpeculative', draft_model: 'optDraftModel', speculative_tokens: 'optSpecTokens' };
+    const optionFields = {
+      context: 'optContext', gpu_layers: 'optGpuLayers', threads: 'optThreads', kv_cache_type: 'optKv',
+      max_seqs: 'optSeqs', device: 'optDevice', npu_mode: 'optNpuMode', speculative: 'optSpeculative',
+      draft_model: 'optDraftModel', speculative_tokens: 'optSpecTokens', speculative_window: 'optSpecWindow',
+      gpu_memory_utilization: 'optGpuUtil', tensor_parallel: 'optTensorParallel', expert_cache_mb: 'optExpertCache',
+      direct_load: 'optDirectLoad', lora: 'optLora', multi_step: 'optMultiStep',
+    };
     // the NPU choice only matters when the model runs on the NPU
     function syncNpuMode() {
       const onNpu = /^(npu|openvino)/.test($('optDevice').value);
@@ -354,10 +360,13 @@
     // speculative decoding: the choices that go with the mode (the texts are in sampler.js)
     function syncSpeculative() {
       const mode = $('optSpeculative').value;
-      const show = (ids, on) => ids.forEach((id) => { $(id).style.display = on ? '' : 'none'; });
-      show(['optDraftModelLabel'], mode === 'draft');
-      $('optDraftRow').style.display = mode === 'draft' ? 'flex' : 'none';
-      show(['optSpecTokensLabel', 'optSpecTokens'], mode === 'lookup' || mode === 'suffix' || mode === 'draft');
+      const show = (ids, on) => ids.forEach((id) => { if ($(id)) $(id).style.display = on ? '' : 'none'; });
+      const needsDraft = mode === 'draft' || mode === 'dspine' || mode === 'dflash';
+      const optHead = mode === 'eagle' || mode === 'eagle3' || mode === 'medusa';
+      show(['optDraftModelLabel'], needsDraft || optHead);
+      if ($('optDraftRow')) $('optDraftRow').style.display = (needsDraft || optHead) ? 'flex' : 'none';
+      show(['optSpecTokensLabel', 'optSpecTokens'], mode === 'lookup' || mode === 'suffix' || needsDraft || optHead);
+      show(['optSpecWindowLabel', 'optSpecWindow'], mode === 'lookup');
       const note = speculativeNote(mode);
       $('optSpeculativeNote').textContent = note;
       show(['optSpeculativeNote'], Boolean(note));
@@ -387,11 +396,19 @@
       }
       select.value = path;
     });
+    $('btnBrowseLora')?.addEventListener('click', async () => {
+      const path = await browse('model');
+      if (path && $('optLora')) $('optLora').value = path;
+    });
 
     function readOptions() {
       const out = {};
       // a path keeps its case
-      for (const [key, id] of Object.entries(optionFields)) out[key] = (key === 'draft_model' ? $(id).value.trim() : $(id).value.trim().toLowerCase()) || null;
+      for (const [key, id] of Object.entries(optionFields)) {
+        if (!$(id)) continue;
+        const val = $(id).value.trim();
+        out[key] = ((key === 'draft_model' || key === 'lora') ? val : val.toLowerCase()) || null;
+      }
       return out;
     }
 
@@ -448,7 +465,35 @@
       const saved = state.modelsHub?.model_options?.[key] || {};
       const facts = await modelFactsFor(reference);
       fillDraftChoices(saved.draft_model);
-      for (const [name, id] of Object.entries(optionFields)) $(id).value = saved[name] ?? '';
+      for (const [name, id] of Object.entries(optionFields)) {
+        if ($(id)) $(id).value = saved[name] ?? '';
+      }
+      if ($('autoTuneReason')) { $('autoTuneReason').style.display = 'none'; $('autoTuneReason').textContent = ''; }
+      if ($('btnAutoTuneLoad')) {
+        $('btnAutoTuneLoad').onclick = async () => {
+          $('btnAutoTuneLoad').disabled = true;
+          try {
+            const res = await apiFetch('/api/studio/models/autotune', { method: 'POST', body: { model: reference } });
+            const tuned = await res.json().catch(() => ({}));
+            if (!res.ok) throw new Error(tuned.error?.message || `HTTP ${res.status}`);
+            const opts = tuned.options || {};
+            for (const [name, id] of Object.entries(optionFields)) {
+              if ($(id) && opts[name] !== undefined && opts[name] !== null) $(id).value = String(opts[name]);
+            }
+            $('loadAdvanced').open = true;
+            syncNpuMode();
+            syncSpeculative();
+            if ($('autoTuneReason') && tuned.reason) {
+              $('autoTuneReason').textContent = tuned.reason;
+              $('autoTuneReason').style.display = '';
+            }
+          } catch (err) {
+            toast(err.message || 'Auto-tune failed.');
+          } finally {
+            $('btnAutoTuneLoad').disabled = false;
+          }
+        };
+      }
       showLoadFacts(facts);
       syncSpeculative();
       $('loadAdvanced').open = Object.values(saved).some((v) => v !== null && v !== undefined);
@@ -649,11 +694,57 @@
         const device = state.status?.model?.load_options?.device || 'auto';
         const hw = state.hardware;
         const deviceName = device === 'auto' ? (hw?.devices || []).find((x) => x.id === hw.auto_choice)?.name : device;
-        const rate = (value) => (Number(value) > 0 ? `${Number(value).toFixed(1)} tokens per second` : 'too short to measure');
-        out.textContent = `Reading the prompt: ${rate(t.prompt_per_second)} (${nf(t.prompt_n)} tokens). Writing the answer: ${rate(t.predicted_per_second)} (${nf(t.predicted_n)} tokens). Device: ${deviceName || device}.`;
+        const rate = (value) => (Number(value) > 0 ? `${Number(value).toFixed(1)} tok/s` : 'n/a');
+        const ttft = Number(t.prompt_ms) > 0 ? `${Math.round(t.prompt_ms)} ms TTFT · ` : '';
+        out.textContent = `${ttft}Prompt: ${rate(t.prompt_per_second)} (${nf(t.prompt_n)} tok) · Decode: ${rate(t.predicted_per_second)} (${nf(t.predicted_n)} tok) · Device: ${deviceName || device}.`;
       } catch (e) {
         out.textContent = `The speed test failed: ${e.message}`;
       } finally { button.disabled = false; }
+    });
+    $('btnBrowseConvSrc')?.addEventListener('click', async () => {
+      const path = await browse('model');
+      if (path && $('convSourceInput')) $('convSourceInput').value = path;
+    });
+    async function pollConvertJob() {
+      const stEl = $('convStatusText');
+      for (;;) {
+        await sleep(1000);
+        try {
+          const r = await apiFetch('/api/studio/models/convert/status');
+          if (!r.ok) return;
+          const s = await r.json();
+          if (stEl) {
+            stEl.textContent = s.status === 'done'
+              ? `Done (${s.architecture || s.quant}): ${s.tensors} tensors · ${formatBytes(s.bytes_written || 0)} -> ${s.output}`
+              : s.status === 'error'
+                ? `Error: ${s.error || 'conversion failed'}`
+                : `Running (${s.quant}): ${s.source} -> ${s.output} ...`;
+          }
+          if (!s.running) {
+            if ($('btnStartConvert')) $('btnStartConvert').disabled = false;
+            if (s.status === 'done') { toast('Conversion finished'); refreshHub(); }
+            return;
+          }
+        } catch { return; }
+      }
+    }
+    $('btnStartConvert')?.addEventListener('click', async () => {
+      const source = $('convSourceInput')?.value.trim();
+      if (!source) { toast('Choose a source model folder or .gguf file first.'); return; }
+      const quant = $('convQuantSel')?.value || 'q4_k_m';
+      const output = $('convOutputInput')?.value.trim() || undefined;
+      const spec_head = $('convSpecHeadSel')?.value || undefined;
+      $('btnStartConvert').disabled = true;
+      if ($('convStatusText')) $('convStatusText').textContent = 'Starting pure-Rust conversion / quantization ...';
+      try {
+        const res = await apiFetch('/api/studio/models/convert', { method: 'POST', body: { source, quant, output, spec_head } });
+        const d = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(d.error?.message || `HTTP ${res.status}`);
+        pollConvertJob();
+      } catch (e) {
+        if ($('convStatusText')) $('convStatusText').textContent = `Error: ${e.message}`;
+        $('btnStartConvert').disabled = false;
+      }
     });
     $('localPathInput').addEventListener('keydown', (e) => { if (e.key === 'Enter') addLocal(); });
     $('btnHfSave').addEventListener('click', async () => {

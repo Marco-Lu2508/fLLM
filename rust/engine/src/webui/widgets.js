@@ -288,20 +288,46 @@
     })();
 
     /** Pop-up panels (sampling, system prompt, assistants ...) open above their button: when there is not enough room above they open below,
-     *  and they never grow beyond the window (the content scrolls instead). */
+     *  and they never grow beyond the window or clip inside overflow-x scroll containers. */
     (() => {
       function fit(panel) {
         if (panel.classList.contains('cs-list')) return;
         const anchor = panel.parentElement;
         if (!anchor) return;
+        const clippedByAncestor = (() => {
+          let p = panel.parentElement;
+          while (p && p !== document.body) {
+            const ox = getComputedStyle(p).overflowX;
+            if (ox === 'auto' || ox === 'scroll' || ox === 'hidden') return true;
+            p = p.parentElement;
+          }
+          return false;
+        })();
+        panel.style.position = clippedByAncestor ? 'fixed' : '';
         panel.style.top = '';
         panel.style.bottom = '';
         panel.style.left = '';
+        panel.style.right = '';
         panel.style.maxHeight = 'none';
-        const natural = Array.from(panel.children).reduce((sum, child) => sum + (child.scrollHeight || child.offsetHeight), 0) + 2;
+        const natural = Array.from(panel.children).reduce((sum, child) => sum + (child.scrollHeight || child.offsetHeight), 0) + 16;
         const rect = anchor.getBoundingClientRect();
         const above = rect.top - 16;
         const below = window.innerHeight - rect.bottom - 16;
+        if (clippedByAncestor) {
+          if (natural <= above || above >= below) {
+            panel.style.bottom = `${Math.round(window.innerHeight - rect.top + 8)}px`;
+            panel.style.top = 'auto';
+            panel.style.maxHeight = `${Math.max(160, Math.floor(above))}px`;
+          } else {
+            panel.style.top = `${Math.round(rect.bottom + 8)}px`;
+            panel.style.bottom = 'auto';
+            panel.style.maxHeight = `${Math.max(160, Math.floor(below))}px`;
+          }
+          const w = panel.offsetWidth || 200;
+          const x = Math.max(8, Math.min(rect.left, window.innerWidth - w - 8));
+          panel.style.left = `${Math.round(x)}px`;
+          return;
+        }
         if (natural <= above) {
           panel.style.maxHeight = '';
         } else if (below > above) {
@@ -312,8 +338,13 @@
           panel.style.maxHeight = `${Math.max(160, Math.floor(above))}px`;
         }
         const box = panel.getBoundingClientRect();
-        if (box.right > window.innerWidth - 8) panel.style.left = `${Math.round(window.innerWidth - 8 - box.right)}px`;
-        else if (box.left < 8) panel.style.left = `${Math.round(8 - box.left)}px`;
+        if (box.right > window.innerWidth - 8) {
+          panel.style.right = 'auto';
+          panel.style.left = `${Math.round(window.innerWidth - 8 - box.right + (parseFloat(getComputedStyle(panel).left) || 0))}px`;
+        } else if (box.left < 8) {
+          panel.style.right = 'auto';
+          panel.style.left = `${Math.round(8 - box.left + (parseFloat(getComputedStyle(panel).left) || 0))}px`;
+        }
       }
       const watcher = new MutationObserver((records) => {
         for (const r of records) {

@@ -218,7 +218,9 @@
         `).join('');
 
         // Provider facts in Settings > fllm.rs
-        $('providerModelFacts').innerHTML = `
+        $('providerModelFacts').innerHTML = state.setup ? `
+          <div class="app-card-item"><div class="app-item-info"><div class="app-item-title">Model</div><div class="app-item-desc">No local model loaded yet. Open Models to load one.</div></div></div>
+        ` : `
           <div class="app-card-item"><div class="app-item-info"><div class="app-item-title">Model</div><div class="app-item-desc mono">${escapeHtml(m.arch)} · ${escapeHtml(m.parameter_size)} (${Number(m.parameters || 0).toLocaleString()} parameters) · ${formatBytes(m.size_bytes)}</div></div><span class="quant-chip">${escapeHtml(m.quantization)}</span></div>
           <div class="app-card-item"><div class="app-item-info"><div class="app-item-title">Conversation length</div><div class="app-item-desc mono">${m.max_context} tokens now (the model was trained for ${m.trained_context}) · ${m.vocab_size} known word pieces</div></div></div>
         `;
@@ -263,7 +265,7 @@
           return;
         }
         $('apiKeysTableContainer').innerHTML = `
-          <table class="app-table">
+          <div class="table-scroll"><table class="app-table">
             <thead><tr><th>ID</th><th>Name</th><th>Key</th><th>Limit</th><th>Requests</th><th>Tokens</th><th>Refused</th><th></th></tr></thead>
             <tbody>
               ${keys.map((k) => `
@@ -279,7 +281,7 @@
                 </tr>
               `).join('')}
             </tbody>
-          </table>
+          </table></div>
         `;
       } catch {}
     }
@@ -352,7 +354,7 @@
           const sData = await slotsRes.json();
           const slots = Array.isArray(sData) ? sData : (sData.slots || []);
           $('hwSlotsTableWrap').innerHTML = `
-            <table class="app-table">
+            <div class="table-scroll"><table class="app-table">
               <thead><tr><th>Slot</th><th>State</th><th>Max Context</th><th>Task</th></tr></thead>
               <tbody>
                 ${slots.map((s) => `
@@ -364,7 +366,7 @@
                   </tr>
                 `).join('')}
               </tbody>
-            </table>
+            </table></div>
           `;
         }
       } catch {}
@@ -390,10 +392,23 @@
       }).join('');
     }
 
-    async function runJinjaTemplate() {
+    async function runJinjaTemplate(withTokenIds = false) {
       try {
         const messages = JSON.parse($('jinjaMessagesInput').value);
-        const res = await apiFetch('/apply-template', { method: 'POST', body: { messages } });
+        const kwargsRaw = $('jinjaKwargsInput')?.value.trim();
+        const kwargs = kwargsRaw ? JSON.parse(kwargsRaw) : undefined;
+        if (withTokenIds) {
+          const model = state.selectedModel || state.status?.model?.name || '';
+          const body = { model, messages };
+          if (kwargs) body.chat_template_kwargs = kwargs;
+          const res = await apiFetch('/v1/chat/completions/render', { method: 'POST', body });
+          const data = await res.json();
+          $('jinjaOutputPre').textContent = JSON.stringify(data, null, 2);
+          return;
+        }
+        const body = { messages };
+        if (kwargs) body.chat_template_kwargs = kwargs;
+        const res = await apiFetch('/apply-template', { method: 'POST', body });
         const data = await res.json();
         $('jinjaOutputPre').textContent = data.prompt || JSON.stringify(data, null, 2);
       } catch (e) {
@@ -407,17 +422,18 @@
       const p = getSampler();
       const origin = window.location.origin;
       const model = m.name || 'fllm-studio-demo';
+      const cliModel = (/(\.gguf|[\\/])$/i.test(model) || model.includes('/')) ? model : `${model}.gguf`;
       const key = state.apiKey || 'fllm-sk-local';
       const aliases = [model, ...(m.aliases || [])].join(',');
 
       $('genCliPre').textContent = [
-        `fllm-rs serve --model "${model}.gguf"`,
+        `fllm-rs serve --model "${cliModel}"`,
         `  --host 127.0.0.1 --port 8000`,
         `  --ctx ${m.max_context || 512} --max-seqs ${m.max_sequences || 8}`,
         `  --model-name "${aliases}"`,
       ].join(' \\\n');
 
-      $('genTomlPre').textContent = `[server]\nmodel = "${model}.gguf"\nhost = "127.0.0.1"\nport = 8000\nctx = ${m.max_context || 512}\nmax_seqs = ${m.max_sequences || 8}\n`;
+      $('genTomlPre').textContent = `[server]\nmodel = "${cliModel}"\nhost = "127.0.0.1"\nport = 8000\nctx = ${m.max_context || 512}\nmax_seqs = ${m.max_sequences || 8}\n`;
 
       const sdkMap = {
         claude: `export ANTHROPIC_BASE_URL="${origin}"\nexport ANTHROPIC_API_KEY="${key}"\n\n# Run Claude Code against your local fLLM Rust server:\nclaude --model ${model}`,
@@ -433,6 +449,7 @@
       const model = state.selectedModel || state.status?.model?.name || 'your-model';
       const map = {
         'POST:/v1/chat/completions': { model, messages: [{ role: 'user', content: 'Hello! Answer briefly.' }], max_tokens: 48 },
+        'POST:/v1/chat/completions/render': { model, messages: [{ role: 'user', content: 'Hello!' }], chat_template_kwargs: { enable_thinking: true } },
         'POST:/v1/messages': { model, max_tokens: 48, messages: [{ role: 'user', content: 'Hello via Anthropic API!' }] },
         'POST:/v1/responses': { model, input: 'Three facts about Rust.', max_output_tokens: 48 },
         'POST:/api/chat': { model, stream: false, messages: [{ role: 'user', content: 'Hello via Ollama API!' }] },

@@ -312,6 +312,42 @@
                     <span style="font-size:12px;">Show token probabilities</span>
                     <label class="ui-switch"><input type="checkbox" id="chkLogprobs"><span class="ui-switch-track"></span></label>
                   </div>
+                  <details style="padding-top:4px;">
+                    <summary style="font-size:12px;color:var(--muted-foreground);cursor:pointer;">Request &amp; Engine controls</summary>
+                    <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;padding-top:8px;">
+                      <div>
+                        <label style="font-size:11px;color:var(--muted-foreground);">Priority (-10..10)</label>
+                        <input type="number" step="1" min="-10" max="10" id="numReqPriority" class="ui-input mono" style="width:100%;" value="0">
+                      </div>
+                      <div>
+                        <label style="font-size:11px;color:var(--muted-foreground);">Typical P</label>
+                        <input type="number" step="0.05" min="0" max="1" id="numTypicalP" class="ui-input mono" style="width:100%;" value="1.0">
+                      </div>
+                      <div>
+                        <label style="font-size:11px;color:var(--muted-foreground);">Truncate prompt</label>
+                        <input type="number" step="128" min="0" id="numTruncatePrompt" class="ui-input mono" style="width:100%;" placeholder="off">
+                      </div>
+                      <div>
+                        <label style="font-size:11px;color:var(--muted-foreground);">Truncation side</label>
+                        <select id="selTruncationSide" class="ui-select mono" style="width:100%;">
+                          <option value="left" selected>left</option>
+                          <option value="right">right</option>
+                        </select>
+                      </div>
+                      <div>
+                        <label style="font-size:11px;color:var(--muted-foreground);">Min tokens</label>
+                        <input type="number" step="1" min="0" id="numMinTokens" class="ui-input mono" style="width:100%;" value="0">
+                      </div>
+                      <div style="display:flex;align-items:center;justify-content:space-between;padding-top:16px;">
+                        <span style="font-size:11.5px;">Ignore EOS</span>
+                        <label class="ui-switch"><input type="checkbox" id="chkIgnoreEos"><span class="ui-switch-track"></span></label>
+                      </div>
+                    </div>
+                    <div style="display:flex;align-items:center;justify-content:space-between;padding-top:8px;">
+                      <span style="font-size:11.5px;">Continuous usage stats (SSE)</span>
+                      <label class="ui-switch"><input type="checkbox" id="chkContinuousUsage"><span class="ui-switch-track"></span></label>
+                    </div>
+                  </details>
                 </div>
               </div>
 
@@ -535,15 +571,21 @@
                 <div style="display:flex;flex-direction:column;gap:8px;margin-top:8px;">
                   <input type="text" id="imgPrompt" class="ui-input" placeholder="Prompt: cinematic mountain lake at golden hour, volumetric mist">
                   <input type="text" id="imgNegPrompt" class="ui-input" placeholder="Negative prompt (optional): blurry, low contrast">
-                  <div style="display:grid;grid-template-columns:2fr 1fr 1fr 1fr 1fr;gap:8px;">
-                    <input type="text" id="imgCheckpoint" class="ui-input mono" placeholder="Checkpoint path (.gguf / .safetensors, optional)">
+                  <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                    <select id="imgPresetSel" class="ui-select" style="flex:1;min-width:180px;">
+                      <option value="">Built-in Flow DiT (Image)</option>
+                    </select>
+                    <input type="text" id="imgCheckpoint" class="ui-input mono" style="flex:2;min-width:200px;" placeholder="Checkpoint path (.gguf / .safetensors, optional)">
+                    <button type="button" class="btn btn-outline" id="btnBrowseImgCkpt">Choose…</button>
+                  </div>
+                  <div class="create-grid-4">
                     <select id="imgSize" class="ui-input">
                       <option value="256x256" selected>256x256</option>
                       <option value="512x512">512x512</option>
                       <option value="128x128">128x128</option>
                       <option value="768x768">768x768</option>
                     </select>
-                    <input type="number" id="imgSteps" class="ui-input" value="16" min="1" max="100" title="Denoising steps">
+                    <input type="number" id="imgSteps" class="ui-input" value="16" min="1" max="64" title="Denoising steps (1..64)">
                     <input type="number" id="imgCfg" class="ui-input" value="5.0" step="0.5" title="CFG scale">
                     <input type="number" id="imgSeed" class="ui-input" value="42" title="Seed">
                   </div>
@@ -557,13 +599,19 @@
 
             <div id="createPane-video" style="display:none;flex-direction:column;gap:12px;">
               <div class="app-card">
-                <div class="app-card-title">Pure-Rust Video Generation (3D Axial RoPE -> Animated GIF &amp; AVI)</div>
+                <div class="app-card-title">Pure-Rust Video Generation (3D Axial RoPE -&gt; Animated GIF &amp; AVI)</div>
                 <p class="app-item-desc">Generates coherent multi-frame video clips in pure Rust and exports both looping GIF previews and uncompressed RIFF AVI (MJPG).</p>
                 <div style="display:flex;flex-direction:column;gap:8px;margin-top:8px;">
                   <input type="text" id="vidPrompt" class="ui-input" placeholder="Prompt: cyberpunk neon rain street panning shot">
                   <input type="text" id="vidNegPrompt" class="ui-input" placeholder="Negative prompt (optional)">
-                  <div style="display:grid;grid-template-columns:2fr 1fr 1fr 1fr 1fr 1fr;gap:8px;">
-                    <input type="text" id="vidCheckpoint" class="ui-input mono" placeholder="DiT checkpoint path (optional)">
+                  <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                    <select id="vidPresetSel" class="ui-select" style="flex:1;min-width:180px;">
+                      <option value="">Built-in Flow DiT (Video)</option>
+                    </select>
+                    <input type="text" id="vidCheckpoint" class="ui-input mono" style="flex:2;min-width:200px;" placeholder="DiT checkpoint path (optional)">
+                    <button type="button" class="btn btn-outline" id="btnBrowseVidCkpt">Choose…</button>
+                  </div>
+                  <div class="create-grid-5">
                     <select id="vidSize" class="ui-input">
                       <option value="256x144" selected>256x144</option>
                       <option value="320x180">320x180</option>
@@ -572,8 +620,8 @@
                     <input type="number" id="vidFrames" class="ui-input" value="12" min="2" max="64" title="Frames">
                     <input type="number" id="vidFps" class="ui-input" value="8" min="1" max="30" title="FPS">
                     <input type="number" id="vidSteps" class="ui-input" value="12" min="1" max="64" title="Steps">
-                    <input type="number" id="vidCfg" class="ui-input" value="5.0" step="0.5" title="CFG">
-                    <input type="hidden" id="vidSeed" value="42">
+                    <input type="number" id="vidCfg" class="ui-input" value="5.0" step="0.5" title="CFG scale">
+                    <input type="number" id="vidSeed" class="ui-input" value="42" title="Seed">
                   </div>
                   <div>
                     <button class="btn btn-primary" id="vidGenerateBtn">Generate Video</button>
@@ -586,24 +634,28 @@
             <div id="createPane-arena" style="display:none;flex-direction:column;gap:12px;">
               <div class="app-card">
                 <div class="app-card-title">Side-by-Side Model &amp; Sampler Arena</div>
-                <p class="app-item-desc">Compare two loaded models or sampling temperatures side by side with live token speed and preference scoring.</p>
+                <p class="app-item-desc">Compare the active local model, remote provider models, or sampling temperatures side by side with live token speed and blind preference voting.</p>
                 <div style="display:flex;flex-direction:column;gap:8px;margin-top:8px;">
                   <input type="text" id="arenaPromptInput" class="ui-input" placeholder="Arena prompt: Explain speculative decoding in 3 concise bullet points.">
-                  <div style="display:grid;grid-template-columns:2fr 1fr 2fr 1fr;gap:8px;">
-                    <input type="text" id="arenaModelA" class="ui-input" placeholder="Model A (blank = active)">
-                    <input type="number" id="arenaTempA" class="ui-input" value="0.2" step="0.1" title="Temp A">
-                    <input type="text" id="arenaModelB" class="ui-input" placeholder="Model B (blank = active)">
-                    <input type="number" id="arenaTempB" class="ui-input" value="0.8" step="0.1" title="Temp B">
+                  <datalist id="arenaModelsList"></datalist>
+                  <div class="create-grid-4">
+                    <input type="text" id="arenaModelA" list="arenaModelsList" class="ui-input" placeholder="Model A (blank = active local)">
+                    <input type="number" id="arenaTempA" class="ui-input" value="0.2" step="0.1" min="0" max="2" title="Temp A">
+                    <input type="text" id="arenaModelB" list="arenaModelsList" class="ui-input" placeholder="Model B (blank = active local)">
+                    <input type="number" id="arenaTempB" class="ui-input" value="0.8" step="0.1" min="0" max="2" title="Temp B">
                   </div>
                   <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
                     <button class="btn btn-primary" id="arenaRunBtn">Run Side A vs Side B</button>
                     <button class="btn btn-sm btn-outline" data-arena-vote="A">A is better</button>
                     <button class="btn btn-sm btn-ghost" data-arena-vote="tie">Tie</button>
                     <button class="btn btn-sm btn-outline" data-arena-vote="B">B is better</button>
+                    <button class="btn btn-xs btn-ghost" id="arenaResetBtn">Reset</button>
+                    <label style="font-size:12px;display:inline-flex;align-items:center;gap:5px;"><input type="checkbox" id="chkArenaBlind"> Blind A/B</label>
+                    <label style="font-size:12px;display:inline-flex;align-items:center;gap:5px;"><input type="checkbox" id="chkArenaMarkdown" checked> Markdown</label>
                     <span class="mono" id="arenaScoreLabel" style="font-size:12px;color:var(--muted-foreground);">Votes — A: 0 · Tie: 0 · B: 0</span>
                   </div>
                 </div>
-                <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:10px;">
+                <div class="split-2col" style="margin-top:10px;">
                   <div style="border:1px solid var(--border);border-radius:var(--r-md);padding:10px;">
                     <div class="mono" id="arenaMetaA" style="font-size:11.5px;color:var(--muted-foreground);margin-bottom:6px;">Side A</div>
                     <pre id="arenaOutA" style="white-space:pre-wrap;font-size:13px;margin:0;"></pre>
@@ -619,20 +671,27 @@
             <div id="createPane-recipes" style="display:none;flex-direction:column;gap:12px;">
               <div class="app-card">
                 <div class="app-card-title">Fine-Tuning Data Recipes (.jsonl Export)</div>
-                <p class="app-item-desc">Format curated <code>user&lt;TAB&gt;assistant</code> pairs directly into Unsloth/TRL-ready ChatML, Alpaca, or ShareGPT <code>.jsonl</code> datasets.</p>
+                <p class="app-item-desc">Format curated <code>user&lt;TAB&gt;assistant</code> lines, <code>Q:/A:</code> blocks, or imported documents (PDF, DOCX, CSV, JSON, MD, TXT) into Unsloth/TRL-ready ChatML, Alpaca, or ShareGPT <code>.jsonl</code> datasets.</p>
                 <div style="display:flex;flex-direction:column;gap:8px;margin-top:8px;">
-                  <div style="display:grid;grid-template-columns:1fr 2fr auto;gap:8px;">
+                  <input type="text" id="recipeSystemPrompt" class="ui-input" value="You are a helpful assistant." placeholder="System prompt for formatted training examples">
+                  <div class="create-grid-recipe">
                     <select id="recipeFormatSel" class="ui-input">
                       <option value="chatml" selected>ChatML (messages)</option>
                       <option value="alpaca">Alpaca (instruction/output)</option>
                       <option value="sharegpt">ShareGPT (conversations)</option>
                     </select>
-                    <input type="text" id="recipeSavePath" class="ui-input mono" placeholder="Optional save filename under media/recipes (e.g. train.jsonl)">
-                    <button class="btn btn-primary" id="recipeBuildBtn">Build .jsonl</button>
+                    <input type="text" id="recipeSavePath" class="ui-input mono" placeholder="Optional save filename under datasets (e.g. train.jsonl)">
+                    <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                      <input type="file" id="recipeImportInput" style="display:none;" accept=".txt,.md,.csv,.tsv,.json,.jsonl,.pdf,.docx,.xlsx,.epub,.html,.htm">
+                      <button type="button" class="btn btn-outline" id="btnRecipeImport" title="Extract text or pairs from PDF, DOCX, CSV, JSON, or TXT">Import file…</button>
+                      <button type="button" class="btn btn-primary" id="recipeBuildBtn">Build .jsonl</button>
+                      <button type="button" class="btn btn-secondary" id="recipeDownloadBtn" style="display:none;">Download .jsonl</button>
+                    </div>
                   </div>
-                  <textarea id="recipeRawText" class="ui-input mono" rows="5" placeholder="Write one example per line separated by TAB:&#10;Summarize Qwen 4 PLE	Qwen 4 adds Per-Layer Embeddings for parameter efficiency."></textarea>
+                  <textarea id="recipeRawText" class="ui-input mono" rows="5" placeholder="Write one example per line separated by TAB, or Q:/A: blocks:&#10;Summarize Qwen 4 PLE	Qwen 4 adds Per-Layer Embeddings for parameter efficiency."></textarea>
                   <div class="mono" id="recipeMetaText" style="font-size:12px;color:var(--muted-foreground);"></div>
                   <pre id="recipeOutputPre" class="mono" style="white-space:pre-wrap;font-size:12px;max-height:220px;overflow:auto;border:1px solid var(--border);border-radius:var(--r-sm);padding:8px;margin:0;"></pre>
+                  <div id="recipeDatasetsBox" style="margin-top:4px;"></div>
                 </div>
               </div>
             </div>
@@ -738,6 +797,39 @@
             <div class="app-card">
               <div class="app-card-title">On this computer</div>
               <div id="cachedModelsHubList"></div>
+            </div>
+
+            <div class="app-card" id="convertModelCard">
+              <div class="app-card-title">Convert &amp; Quantize Model (GGUF Export)</div>
+              <p class="app-item-desc">Convert a Hugging Face safetensors folder to GGUF or requantize a GGUF file in pure Rust (supports Unsloth/TRL exports and speculative heads).</p>
+              <div style="display:flex;flex-direction:column;gap:8px;margin-top:8px;">
+                <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                  <input type="text" id="convSourceInput" class="ui-input mono" style="flex:1;min-width:220px;" placeholder="Source model folder (config.json + .safetensors) or .gguf file">
+                  <button type="button" class="btn btn-outline" id="btnBrowseConvSrc">Choose…</button>
+                </div>
+                <div class="create-grid-4">
+                  <select id="convQuantSel" class="ui-select mono" title="Target quantization preset">
+                    <option value="q4_k_m" selected>q4_k_m (balanced, recommended)</option>
+                    <option value="q5_k_m">q5_k_m (higher quality)</option>
+                    <option value="q8_0">q8_0 (near lossless)</option>
+                    <option value="q3_k">q3_k (compact)</option>
+                    <option value="q2_k">q2_k (ultra-small)</option>
+                    <option value="mxfp4">mxfp4 (MXFP4)</option>
+                    <option value="nvfp4">nvfp4 (NVFP4)</option>
+                    <option value="f16">f16 (unquantized GGUF)</option>
+                    <option value="preserve">preserve dtype</option>
+                  </select>
+                  <select id="convSpecHeadSel" class="ui-select mono" title="Optional speculative head bundle">
+                    <option value="">Spec head: none</option>
+                    <option value="eagle">Spec head: eagle</option>
+                    <option value="eagle3">Spec head: eagle3</option>
+                    <option value="medusa">Spec head: medusa</option>
+                  </select>
+                  <input type="text" id="convOutputInput" class="ui-input mono" placeholder="Output .gguf path (optional)">
+                  <button type="button" class="btn btn-primary" id="btnStartConvert">Convert / Quantize</button>
+                </div>
+                <div class="app-item-desc mono" id="convStatusText">Idle</div>
+              </div>
             </div>
 
             <div class="app-card">
@@ -1242,9 +1334,10 @@
               <!-- Live Endpoint Tester -->
               <div class="app-card">
                 <div class="app-card-title">Try the API</div>
-                <div style="display:flex;gap:8px;margin-bottom:10px;">
-                  <select id="selRouteTest" class="ui-select mono" style="flex:1;">
+                <div style="display:flex;gap:8px;margin-bottom:10px;flex-wrap:wrap;">
+                  <select id="selRouteTest" class="ui-select mono" style="flex:1;min-width:200px;">
                     <option value="POST:/v1/chat/completions">POST /v1/chat/completions (OpenAI Chat)</option>
+                    <option value="POST:/v1/chat/completions/render">POST /v1/chat/completions/render (Template &amp; Token IDs)</option>
                     <option value="POST:/v1/messages">POST /v1/messages (Anthropic Messages)</option>
                     <option value="POST:/v1/responses">POST /v1/responses (OpenAI Responses)</option>
                     <option value="POST:/api/chat">POST /api/chat (Ollama Chat)</option>
@@ -1252,12 +1345,19 @@
                     <option value="POST:/v1/rerank">POST /v1/rerank (Document Reranker)</option>
                     <option value="GET:/v1/models">GET /v1/models (Models List)</option>
                     <option value="GET:/props">GET /props (llama.cpp Server Properties)</option>
+                    <option value="GET:/admin/prefix-cache">GET /admin/prefix-cache (Prefix &amp; StateTier Stats)</option>
+                  </select>
+                  <select id="selRoutePriority" class="ui-select mono" title="X-Vllm-Priority scheduler header">
+                    <option value="">Priority: auto</option>
+                    <option value="-5">Priority: -5 (High)</option>
+                    <option value="0">Priority: 0 (Normal)</option>
+                    <option value="5">Priority: 5 (Low)</option>
                   </select>
                   <button class="btn btn-secondary" id="btnRunRouteTest">Send Request</button>
                 </div>
-                <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">
+                <div class="split-2col">
                   <textarea id="txtRouteReq" class="ui-textarea mono" rows="7" style="font-size:11.5px;"></textarea>
-                  <pre id="preRouteRes" class="ui-textarea mono" style="font-size:11.5px;overflow:auto;max-height:175px;">// Click "Send Request" to inspect response</pre>
+                  <pre id="preRouteRes" class="ui-textarea mono" style="font-size:11.5px;overflow:auto;max-height:175px;margin:0;">// Click "Send Request" to inspect response</pre>
                 </div>
               </div>
 
@@ -1425,14 +1525,16 @@
 
               <div class="app-card">
                 <div class="app-card-title">See the text the model receives for a chat</div>
-                <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">
+                <div class="split-2col">
                   <textarea id="jinjaMessagesInput" class="ui-textarea mono" rows="7" style="font-size:11.5px;">[
   {"role": "system", "content": "You are a helpful assistant."},
   {"role": "user", "content": "Explain SIMD in one sentence."}
 ]</textarea>
-                  <pre id="jinjaOutputPre" class="ui-textarea mono" style="font-size:11.5px;white-space:pre-wrap;overflow:auto;"></pre>
+                  <pre id="jinjaOutputPre" class="ui-textarea mono" style="font-size:11.5px;white-space:pre-wrap;overflow:auto;max-height:220px;margin:0;"></pre>
                 </div>
-                <div style="margin-top:10px;display:flex;justify-content:flex-end;">
+                <div style="margin-top:8px;display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+                  <input type="text" id="jinjaKwargsInput" class="ui-input mono" style="flex:1;min-width:200px;font-size:11.5px;" placeholder='Optional chat_template_kwargs JSON (e.g. {"enable_thinking":true})'>
+                  <button class="btn btn-sm btn-secondary" id="btnRenderTokens" title="Render prompt text + exact token IDs using /v1/chat/completions/render">Render IDs</button>
                   <button class="btn btn-sm btn-primary" id="btnRenderJinja">Show the text</button>
                 </div>
               </div>
@@ -1819,13 +1921,17 @@
 
   <!-- How to load a model, and the "switching" notice (models.js) -->
   <div class="modal-backdrop" id="loadOptionsModal" style="z-index:130;">
-    <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="loadOptionsTitle" style="width:min(480px,calc(100vw - 32px));">
-      <h3 id="loadOptionsTitle">Load model</h3>
+    <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="loadOptionsTitle" style="width:min(520px,calc(100vw - 32px));">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+        <h3 id="loadOptionsTitle" style="margin:0;">Load model</h3>
+        <button type="button" class="btn btn-xs btn-secondary" id="btnAutoTuneLoad" title="Pick context, KV cache, GPU layers, and speculation automatically for this hardware">Auto-tune for hardware</button>
+      </div>
       <p id="loadOptionsText" class="app-item-desc"></p>
+      <p id="autoTuneReason" class="app-item-desc mono" style="display:none;color:var(--primary);"></p>
       <div id="loadFacts" class="mp-found" style="display:none;"></div>
       <details id="loadAdvanced">
         <summary class="app-item-desc" style="cursor:pointer;">Advanced</summary>
-        <div style="display:grid;grid-template-columns:1fr 150px;gap:8px 12px;align-items:center;margin-top:10px;">
+        <div style="display:grid;grid-template-columns:minmax(0,1fr) minmax(0,170px);gap:8px 12px;align-items:center;margin-top:10px;">
           <label for="optDevice" class="app-item-desc">Run on</label>
           <select id="optDevice" class="ui-select mono" style="width:100%;"><option value="auto">Automatic (recommended)</option></select>
           <p id="optDeviceWarning" class="app-item-desc" style="display:none;grid-column:1 / -1;margin:0;"></p>
@@ -1856,19 +1962,45 @@
           <select id="optSpeculative" class="ui-select mono" style="width:100%;">
             <option value="">Server default</option>
             <option value="off">Off</option>
-            <option value="lookup">Prompt lookup (no extra model)</option>
+            <option value="lookup">Prompt lookup (n-gram, no extra model)</option>
             <option value="suffix">Conversation lookup (no extra model, best for code and summaries)</option>
             <option value="draft">Draft model (a small model of the same family)</option>
+            <option value="dspine">D-Spine (block-parallel draft spine)</option>
+            <option value="dflash">D-Flash (GPU speculative drafter)</option>
             <option value="mtp">Multi-token prediction (models with built-in heads)</option>
+            <option value="eagle">EAGLE head</option>
+            <option value="eagle3">EAGLE-3 head</option>
+            <option value="medusa">Medusa heads</option>
           </select>
-          <label for="optDraftModel" class="app-item-desc" id="optDraftModelLabel" style="display:none;">Draft model (a downloaded model, smaller than this one)</label>
+          <label for="optDraftModel" class="app-item-desc" id="optDraftModelLabel" style="display:none;">Draft / speculator model (smaller than this one)</label>
           <div id="optDraftRow" style="display:none;gap:6px;width:100%;">
             <select id="optDraftModel" class="ui-select mono" style="flex:1;min-width:0;"></select>
             <button type="button" class="btn btn-secondary btn-xs" id="btnBrowseDraft">Browse...</button>
           </div>
           <label for="optSpecTokens" class="app-item-desc" id="optSpecTokensLabel" style="display:none;">Tokens guessed per step (1 to 32)</label>
           <input type="text" id="optSpecTokens" class="ui-input mono" placeholder="5" style="display:none;">
+          <label for="optSpecWindow" class="app-item-desc" id="optSpecWindowLabel" style="display:none;">Lookup window (4 to 512)</label>
+          <input type="text" id="optSpecWindow" class="ui-input mono" placeholder="auto" style="display:none;">
           <p id="optSpeculativeNote" class="app-item-desc" style="display:none;grid-column:1 / -1;margin:0;"></p>
+          <label for="optGpuUtil" class="app-item-desc">GPU VRAM utilization (0.20 to 0.98)</label>
+          <input type="text" id="optGpuUtil" class="ui-input mono" placeholder="auto (0.90)">
+          <label for="optTensorParallel" class="app-item-desc">Tensor parallel GPUs</label>
+          <input type="text" id="optTensorParallel" class="ui-input mono" placeholder="auto">
+          <label for="optExpertCache" class="app-item-desc">MoE expert RAM cache (MiB or off)</label>
+          <input type="text" id="optExpertCache" class="ui-input mono" placeholder="auto">
+          <label for="optDirectLoad" class="app-item-desc">Safetensors loading mode</label>
+          <select id="optDirectLoad" class="ui-select mono">
+            <option value="">auto</option>
+            <option value="direct">direct (in-memory mmap)</option>
+            <option value="cache">cache GGUF on disk</option>
+          </select>
+          <label for="optLora" class="app-item-desc">LoRA adapter path (optional)</label>
+          <div style="display:flex;gap:6px;width:100%;">
+            <input type="text" id="optLora" class="ui-input mono" style="flex:1;min-width:0;" placeholder="adapter.gguf / safetensors">
+            <button type="button" class="btn btn-secondary btn-xs" id="btnBrowseLora">Browse...</button>
+          </div>
+          <label for="optMultiStep" class="app-item-desc">Multi-step scheduler rounds (1 to 16)</label>
+          <input type="text" id="optMultiStep" class="ui-input mono" placeholder="auto">
         </div>
         <p class="app-item-desc" style="margin-top:8px;">Leave a field on auto when unsure. The choice is remembered for this model.</p>
       </details>

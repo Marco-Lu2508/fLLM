@@ -414,6 +414,10 @@ pub fn view<'a>(t: Tokens, p: &'a Picker) -> Element<'a, Message> {
     .align_y(Alignment::Center);
     body = body.push(actions);
 
-    let window = container(body).padding(16).width(560).style(theme::card(t, theme::R_LG, false));
+    let window = container(scrollable(body).height(Length::Shrink))
+        .padding(16)
+        .width(560)
+        .max_height(680)
+        .style(theme::card(t, theme::R_LG, false));
     container(iced::widget::opaque(window)).center_x(Length::Fill).center_y(Length::Fill).width(Length::Fill).height(Length::Fill).padding(24).into()
 }

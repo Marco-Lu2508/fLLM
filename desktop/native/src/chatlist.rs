@@ -520,13 +520,17 @@ impl ChatList {
                             ),
                             item(if c.no_memory { "Memory: off" } else { "Memory: on" }, ListMsg::Memory(c.id), true),
                         ]
-                        .spacing(4),
+                        .spacing(4)
+                        .wrap()
+                        .vertical_spacing(4),
                         row![
                             item("Duplicate", ListMsg::Duplicate(c.id), true),
                             item("Markdown", ListMsg::Export(c.id, Format::Markdown), true),
                             item("JSON", ListMsg::Export(c.id, Format::Json), true),
                         ]
-                        .spacing(4),
+                        .spacing(4)
+                        .wrap()
+                        .vertical_spacing(4),
                         row![button(text("Delete").size(12))
                             .on_press_maybe(can_act.then_some(Message::List(ListMsg::Delete(c.id))))
                             .padding([3, 8])

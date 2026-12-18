@@ -161,6 +161,7 @@ pub enum View {
 pub enum PaletteAction {
     NewChat,
     GoChat,
+    GoCreate,
     GoCode,
     GoModels,
     GoSettings,
@@ -182,6 +183,7 @@ impl PaletteAction {
         match self {
             PaletteAction::NewChat => Message::NewChat,
             PaletteAction::GoChat => Message::Go(View::Chat),
+            PaletteAction::GoCreate => Message::Go(View::Create),
             PaletteAction::GoCode => Message::Go(View::Code),
             PaletteAction::GoModels => Message::Go(View::Models),
             PaletteAction::GoSettings => Message::Go(View::Settings),
@@ -8251,20 +8253,19 @@ impl App {
         if self.art.as_ref().is_some_and(|p| p.large) {
             // the large view of the panel: dimmed over the chat, the panel itself in the middle
             // (the fixed inset of `.art-panel.is-large`, whose `box-shadow` is this colour)
+            let card = container(self.art_panel(t))
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .max_width(1100.0)
+                .padding(24)
+                .style(move |_| iced::widget::container::Style {
+                    background: Some(iced::Background::Color(t.surface)),
+                    border: iced::Border { radius: 12.0.into(), width: 1.0, color: t.separator },
+                    ..Default::default()
+                });
             layers = layers
                 .push(backdrop(Message::ArtAction(artifacts::ArtAction::Larger)))
-                .push(
-                    container(self.art_panel(t))
-                        .width(Length::Fill)
-                        .height(Length::Fill)
-                        .max_width(1100.0)
-                        .padding(24)
-                        .style(move |_| iced::widget::container::Style {
-                            background: Some(iced::Background::Color(t.surface)),
-                            border: iced::Border { radius: 12.0.into(), width: 1.0, color: t.separator },
-                            ..Default::default()
-                        }),
-                );
+                .push(iced::widget::opaque(card));
         }
         if self.picker_open {
             layers = layers
@@ -8482,11 +8483,12 @@ impl App {
 
         let projects = self.prj_sidebar(t);
 
+        let online = !matches!(self.server, Server::Down(_));
         let nav = column![
             nav_item(t, ICON_CHAT, "Chat", self.page == View::Chat, Some(Message::Go(View::Chat))),
-            nav_item(t, ICON_CREATE, "Create", self.page == View::Create, Some(Message::Go(View::Create))),
-            nav_item(t, ICON_CODE, "Code", self.page == View::Code, Some(Message::Go(View::Code))),
-            nav_item(t, ICON_CUBE, "Models", self.page == View::Models, Some(Message::Go(View::Models))),
+            nav_item(t, ICON_CREATE, "Create", self.page == View::Create, online.then_some(Message::Go(View::Create))),
+            nav_item(t, ICON_CODE, "Code", self.page == View::Code, online.then_some(Message::Go(View::Code))),
+            nav_item(t, ICON_CUBE, "Models", self.page == View::Models, online.then_some(Message::Go(View::Models))),
             nav_item(t, ICON_SETTINGS, "Settings", self.page == View::Settings, Some(Message::Go(View::Settings))),
         ]
         .spacing(2);
@@ -8946,7 +8948,7 @@ impl App {
             .width(380)
             .style(theme::card(t, theme::R_LG, false));
         // under the model name, which is the first thing of the top bar: that is centred in the part right of the sidebar
-        self.under_the_topbar(panel.into(), 0.0)
+        self.under_the_topbar(iced::widget::opaque(panel), 0.0)
     }
 
     /// Puts a panel under the top bar, at the left edge of its column (`inset` further to the right), where the pills are.
@@ -9474,7 +9476,11 @@ impl App {
                         .into(),
                 );
             }
-            body.push(column(rows).spacing(1).into());
+            body.push(
+                container(scrollable(column(rows).spacing(1)))
+                    .max_height(380)
+                    .into(),
+            );
         }
         // the foot: how to move, and how many rows there are (the count of palette.js)
         let count = self.palette_rows.len();
@@ -9604,7 +9610,7 @@ impl App {
                 .size(13)
                 .color(t.fg_soft)
                 .into(),
-            column(rows).spacing(2).into(),
+            container(scrollable(column(rows).spacing(2))).max_height(460).into(),
         ];
         if !self.sc_message.is_empty() {
             body.push(text(self.sc_message.as_str()).size(13).color(t.fg_soft).into());
@@ -9795,7 +9801,7 @@ impl App {
         let window = container(
             column![
                 text(title).size(16).font(bold()),
-                list,
+                container(scrollable(list)).max_height(340),
                 row![
                     Space::new().width(Length::Fill),
                     button(text("Cancel").size(13)).on_press(Message::PrjPick(None)).padding([6, 12]).style(theme::ghost_button(t)),
@@ -9871,7 +9877,7 @@ impl App {
             .width(360)
             .style(theme::card(t, theme::R_LG, false));
         // under the assistant, which is the second pill of the top bar: after the model name and its gap
-        self.under_the_topbar(panel.into(), self.model_pill_width() + 10.0)
+        self.under_the_topbar(iced::widget::opaque(panel), self.model_pill_width() + 10.0)
     }
 
     /// The editor window of one assistant (the Studio's assistantModal).
@@ -10101,11 +10107,12 @@ impl App {
                 .padding([8, 0]),
             );
         }
-        container(body)
-            .width(420.0)
-            .padding(12)
-            .style(theme::card(t, theme::R_LG, true))
-            .into()
+        iced::widget::opaque(
+            container(container(scrollable(body)).max_height(460))
+                .width(420.0)
+                .padding(12)
+                .style(theme::card(t, theme::R_LG, true)),
+        )
     }
 
     /// How wide the pill with the name of the model is: padding, cube, gaps, chevron and the name in the monospace font (0.6 em a letter).
@@ -10265,11 +10272,25 @@ impl App {
                 })
                 .into()
         };
-        let inner = container(row![pill, Space::new().width(10), asst_pill, Space::new().width(10), project_badge, Space::new().width(10), chip, Space::new().width(Length::Fill), inbox_button, Space::new().width(10), meter, Space::new().width(10), temp_button].align_y(Alignment::Center)).max_width(780).width(Length::Fill);
+        let left_pills = row![pill, asst_pill, project_badge, chip]
+            .spacing(10)
+            .align_y(Alignment::Center)
+            .wrap()
+            .vertical_spacing(6);
+        let right_tools = row![inbox_button, meter, temp_button]
+            .spacing(10)
+            .align_y(Alignment::Center);
+        let inner = container(
+            row![left_pills, Space::new().width(Length::Fill), right_tools]
+                .spacing(10)
+                .align_y(Alignment::Center),
+        )
+        .max_width(780)
+        .width(Length::Fill);
         container(inner)
             .center_x(Length::Fill)
-            .padding([0, 24])
-            .height(52)
+            .padding([10, 24])
+            .height(Length::Shrink)
             .align_y(Alignment::Center)
             .style(move |_| container::Style {
                 border: iced::Border { color: t.separator, width: 0.0, radius: 0.0.into() },
@@ -11402,6 +11423,11 @@ impl App {
             PaletteItem::new("settings", Kind::Command, "Open Settings").hint(hint("openSettings")),
             PaletteAction::GoSettings,
         ));
+        items.push((
+            PaletteItem::new("create", Kind::Command, "Go to Create")
+                .keywords("image video arena recipe dataset gallery"),
+            PaletteAction::GoCreate,
+        ));
         // the title says which way it would go (the ternary of palette.js)
         let theme_title = if self.dark() {
             "Switch to the light theme"
@@ -11970,7 +11996,7 @@ impl App {
                                 }),
                         );
                     }
-                    col = col.push(container(chips).padding([4, 0]));
+                    col = col.push(container(chips.wrap().vertical_spacing(4)).padding([4, 0]));
                 }
                 if let Some(ui) = &m.research {
                     if ui.log_open {
@@ -12032,7 +12058,7 @@ impl App {
                             button(text(title).size(12).color(t.primary)).on_press(Message::OpenUrl(s.url.clone())).padding([0, 2]).style(theme::ghost_button(t)),
                         );
                     }
-                    col = col.push(sources_line);
+                    col = col.push(sources_line.wrap().vertical_spacing(4));
                 }
                 if !live && !m.content.is_empty() {
                     let mut meta = row![button(text("Copy answer").size(12)).on_press(Message::Copy(i)).padding([3, 0]).style(theme::ghost_button(t))].spacing(14).align_y(Alignment::Center);
@@ -12053,7 +12079,7 @@ impl App {
                             );
                         }
                     }
-                    col = col.push(meta);
+                    col = col.push(meta.wrap().vertical_spacing(4));
                 }
                 col.into()
             }
@@ -12322,7 +12348,19 @@ impl App {
                 })
                 .into()
         };
-        let card = container(column![banner, attachments, slash_menu, editor, style_menu, row![attach, web_chip, research_chip, style_chip, hint, Space::new().width(Length::Fill), action].align_y(Alignment::Center).padding(Padding { top: 0.0, right: 10.0, bottom: 10.0, left: 16.0 })])
+        let left_tools = container(
+            row![attach, web_chip, research_chip, style_chip, hint]
+                .spacing(6)
+                .align_y(Alignment::Center)
+                .wrap()
+                .vertical_spacing(4),
+        )
+        .width(Length::Fill);
+        let toolbar = row![left_tools, action]
+            .spacing(8)
+            .align_y(Alignment::Center)
+            .padding(Padding { top: 0.0, right: 10.0, bottom: 10.0, left: 16.0 });
+        let card = container(column![banner, attachments, slash_menu, editor, style_menu, toolbar])
             .style(theme::card(t, theme::R_XL, false))
             .max_width(780);
         container(card).width(Length::Fill).center_x(Length::Fill).padding(Padding { top: 8.0, right: 24.0, bottom: 20.0, left: 24.0 }).into()

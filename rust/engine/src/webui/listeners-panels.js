@@ -77,6 +77,8 @@
     $('btnRunRouteTest').addEventListener('click', async () => {
       const [method, path] = $('selRouteTest').value.split(':');
       const opts = { method };
+      const prio = $('selRoutePriority')?.value;
+      if (prio) opts.headers = { 'X-Vllm-Priority': prio };
       if (method === 'POST') opts.body = JSON.parse($('txtRouteReq').value || '{}');
       const res = await apiFetch(path, opts);
       const txt = await res.text();
@@ -106,7 +108,7 @@
       const okAll = data.ok && data.failed === 0;
       $('simdSelftestTitle').textContent = `Processor check: ${data.checks - data.failed} of ${data.checks} checks passed in ${Math.round(data.duration_ms)} ms, ${data.skipped} skipped (feature not supported by this processor)`;
       $('simdSelftestTableWrap').innerHTML = `
-        <table class="app-table">
+        <div class="table-scroll"><table class="app-table">
           <thead><tr><th>Feature level</th><th>Checks</th><th>Passed</th><th>Failed</th><th>Result</th></tr></thead>
           <tbody>
             ${(data.tested_tiers || []).map((c) => `
@@ -119,7 +121,7 @@
               </tr>
             `).join('')}
           </tbody>
-        </table>
+        </table></div>
         <p class="app-item-desc" style="margin-top:8px;">The calculations the model needs are checked against exact results for every processor feature level. ${okAll ? 'All correct.' : 'Some results deviate.'}</p>
       `;
     });
@@ -127,7 +129,8 @@
     // Tokenizer & Jinja events
     $('tokTextInput').addEventListener('input', runTokenize);
     $('chkTokSpecial').addEventListener('change', runTokenize);
-    $('btnRenderJinja').addEventListener('click', runJinjaTemplate);
+    $('btnRenderJinja').addEventListener('click', () => runJinjaTemplate(false));
+    $('btnRenderTokens')?.addEventListener('click', () => runJinjaTemplate(true));
 
     // Provider aliases
     $('btnAddAlias').addEventListener('click', async () => {

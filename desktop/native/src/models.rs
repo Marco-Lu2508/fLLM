@@ -513,7 +513,19 @@ pub fn parse_notes(value: &Value) -> Vec<Note> {
 
 /// Marks notes as read (`DELETE /api/studio/agent/messages` with `{ids: [...]}`).
 pub async fn dismiss_notes(base: String, ids: Vec<u64>) -> Result<Vec<u64>, String> {
-    post(&base, "/api/studio/agent/messages", json!({ "ids": ids })).await.map(|_| ids)
+    let resp = reqwest::Client::new()
+        .delete(format!("{base}/api/studio/agent/messages"))
+        .json(&json!({ "ids": ids }))
+        .send()
+        .await
+        .map_err(|e| format!("no server at {base}: {e}"))?;
+    let status = resp.status();
+    if status.is_success() {
+        return Ok(ids);
+    }
+    let data: Value = resp.json().await.unwrap_or(Value::Null);
+    let message = data.pointer("/error/message").and_then(Value::as_str).or_else(|| data.get("error").and_then(Value::as_str));
+    Err(message.map(str::to_string).unwrap_or_else(|| format!("the server answered {status}")))
 }
 
 /// What a URL takes: the chat key as the Studio writes it (`encodeURIComponent`).
@@ -602,9 +614,9 @@ pub async fn fetch_slots(base: String) -> Result<Vec<Slot>, String> {
     get_json(&base, "/slots").await.map(|v| parse_slots(&v))
 }
 
-/// The state of the NPU for the card (`GET /api/npu`); the card decides what of it shows.
+/// The state of the NPU for the card (`GET /api/studio/npu`); the card decides what of it shows.
 pub async fn fetch_npu(base: String) -> Result<Value, String> {
-    get_json(&base, "/api/npu").await
+    get_json(&base, "/api/studio/npu").await
 }
 
 /// `GET /api/studio/runtime`: the sandbox mode, the turbo switch, what the computer can do and
@@ -1188,7 +1200,13 @@ pub fn confirm_window<'a>(t: Tokens, message: String, ok: Message, cancel: Messa
             ..Default::default()
         }
     });
-    window.into()
+    iced::widget::container(iced::widget::opaque(window))
+        .center_x(Length::Fill)
+        .center_y(Length::Fill)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .padding(24)
+        .into()
 }
 
 /// `POST /api/studio/embeddings` with what the box holds; the answer is the status again. The

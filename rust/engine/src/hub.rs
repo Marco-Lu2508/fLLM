@@ -1784,7 +1784,7 @@ pub fn idle_unload_minutes() -> u64 {
 
 /// The engine options of the Studio page (`studio.json`, key `engine`) and the environment variable each one sets. The page writes
 /// them; they take effect when the server starts again.
-pub const ENGINE_OPTIONS: [(&str, &str); 14] = [
+pub const ENGINE_OPTIONS: [(&str, &str); 15] = [
     ("output_cache", "FLLM_OUTPUT_CACHE"),
     ("output_cache_mb", "FLLM_OUTPUT_CACHE_BYTES"),
     ("output_cache_ttl", "FLLM_OUTPUT_CACHE_TTL"),
@@ -1799,6 +1799,7 @@ pub const ENGINE_OPTIONS: [(&str, &str); 14] = [
     ("kv_ram_mb", "FLLM_KV_RAM_BYTES"),
     ("state_cache", "FLLM_STATE_CACHE"),
     ("state_cache_mb", "FLLM_STATE_CACHE_BYTES"),
+    ("state_tier", "FLLM_STATE_TIER"),
 ];
 
 /// The engine options saved by the page (empty when none).

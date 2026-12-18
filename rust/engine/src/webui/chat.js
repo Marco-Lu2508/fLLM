@@ -529,7 +529,7 @@
       const p = getSampler();
       const body = {
         model: state.selectedModel || state.status?.model?.name || '',
-        messages, stream: true, stream_options: { include_usage: true },
+        messages, stream: true, stream_options: { include_usage: true, ...(p.continuous_usage_stats ? { continuous_usage_stats: true } : {}) },
         temperature: p.temperature, top_p: p.top_p, top_k: p.top_k, min_p: p.min_p,
         repetition_penalty: p.repetition_penalty, presence_penalty: p.presence_penalty, frequency_penalty: p.frequency_penalty,
       };
@@ -539,6 +539,14 @@
       if (p.stop.length) body.stop = p.stop;
       if (p.dry_multiplier > 0) body.dry_multiplier = p.dry_multiplier;
       if (p.mirostat > 0) body.mirostat = p.mirostat;
+      if (p.typical_p > 0 && p.typical_p < 1) body.typical_p = p.typical_p;
+      if (p.truncate_prompt_tokens > 0) {
+        body.truncate_prompt_tokens = p.truncate_prompt_tokens;
+        body.truncation_side = p.truncation_side || 'left';
+      }
+      if (p.min_tokens > 0) body.min_tokens = p.min_tokens;
+      if (p.ignore_eos) body.ignore_eos = true;
+      if (p.priority) body.priority = p.priority;
       if (p.logprobs) { body.logprobs = true; body.top_logprobs = 5; }
       Object.assign(body, thinkingRequestFields(thinkingCaps(), thinkingLevelNow())); // thinking: only what the loaded model supports (sampler.js)
       if (p.constraint === 'json_object') body.response_format = { type: 'json_object' };
@@ -598,7 +606,9 @@
       const body = { ...requestBody(messages), ...(extra || {}) };
       // an answer with tools may think, write a search and then write the answer: it needs room for all of that
       if (extra && extra.tools) Object.assign(body, outputLimitFields(getSampler().max_tokens, Boolean(window.fllmRemoteSelected && window.fllmRemoteSelected()), true, Number(state.status?.model?.max_context) || 4096));
-      const res = await apiFetch(ep.url, { method: 'POST', body: ep.transform(body), signal });
+      const p = getSampler();
+      const headers = (!window.fllmRemoteSelected?.() && p.priority) ? { 'X-Vllm-Priority': String(p.priority) } : undefined;
+      const res = await apiFetch(ep.url, { method: 'POST', body: ep.transform(body), headers, signal });
       if (!res.ok) {
         const err = await res.json().catch(() => ({}));
         const failure = new Error(err.error?.message || `The server answered with error ${res.status}`);

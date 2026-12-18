@@ -54,8 +54,8 @@ pub const PAGES: &[Page] = &[
     },
     Page {
         id: "engine",
-        label: "Processor",
-        text: "processor feature limit faster reading long prompts engine threads cache quantisation speed features",
+        label: "Engine",
+        text: "engine cache kv prefix state state_tier compress output cache preemption otel prometheus metrics drain limits speed quantisation quantization processor features threads",
     },
     Page {
         id: "appearance",
@@ -146,6 +146,11 @@ pub const PAGES: &[Page] = &[
         id: "reading",
         label: "Reading aloud",
         text: "reading aloud text to speech voice sound play chime",
+    },
+    Page {
+        id: "desktop",
+        label: "Desktop app",
+        text: "desktop app tray menu bar autostart launch on login close button hide quit window",
     },
     Page {
         id: "alerts",

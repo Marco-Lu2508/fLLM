@@ -567,7 +567,7 @@ pub fn dialog_window<'a>(t: Tokens, d: &'a Dialog) -> Element<'a, Message> {
         body = body.push(text_input("", value).on_input(|v| Message::Lp(LpMsg::MemEditInput(v))).on_submit(Message::Lp(LpMsg::DialogOk)).size(13).padding([6, 10]));
     }
     body = body.push(row![Space::new().width(Length::Fill), button(text("Cancel").size(13)).on_press(Message::Lp(LpMsg::DialogCancel)).padding([6, 12]).style(theme::ghost_button(t)), ok_button].spacing(8));
-    container(container(body).padding(16).width(460).style(theme::card(t, theme::R_LG, false)))
+    container(iced::widget::opaque(container(body).padding(16).width(460).style(theme::card(t, theme::R_LG, false))))
         .center_x(Length::Fill)
         .center_y(Length::Fill)
         .width(Length::Fill)

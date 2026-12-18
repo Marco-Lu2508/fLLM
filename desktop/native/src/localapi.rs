@@ -589,7 +589,10 @@ fn key_table<'a>(t: Tokens, keys: &'a [Key]) -> Element<'a, Message> {
             .push(container(cells).width(Length::Fill).padding([4, 0]))
             .push(crate::models::rule(t));
     }
-    table.into()
+    scrollable(table)
+        .direction(iced::widget::scrollable::Direction::Horizontal(iced::widget::scrollable::Scrollbar::new().width(6).scroller_width(6)))
+        .width(Length::Fill)
+        .into()
 }
 
 /// The boxes of the form (`ui-input` of the Studio).
