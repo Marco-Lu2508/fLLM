@@ -44,12 +44,26 @@ pub enum CreateMsg {
     RunArena,
     ArenaDone(Result<(ArenaSide, ArenaSide), String>),
     ArenaPick(&'static str),
+    ArenaBlind(bool),
+    ApplyMediaPreset(&'static str),
     RecipeFormat(String),
     RecipeSaveAs(String),
+    RecipeSystem(String),
     RecipePath(String),
     RecipeText(String),
     BuildRecipe,
     RecipeDone(Result<RecipeOutput, String>),
+    DatasetsLoaded(Result<Vec<DatasetItem>, String>),
+    LoadDataset(String),
+    DatasetTextLoaded(Result<String, String>),
+    DeleteDataset(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct DatasetItem {
+    pub name: String,
+    pub bytes: u64,
+    pub examples: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -110,6 +124,7 @@ pub struct CreateState {
     pub arena_temp_a: String,
     pub arena_model_b: String,
     pub arena_temp_b: String,
+    pub arena_blind: bool,
     pub arena_busy: bool,
     pub arena_a: Option<ArenaSide>,
     pub arena_b: Option<ArenaSide>,
@@ -119,10 +134,12 @@ pub struct CreateState {
     pub arena_votes_tie: u64,
     pub recipe_format: String,
     pub recipe_save_as: String,
+    pub recipe_system: String,
     pub recipe_path: String,
     pub recipe_text: String,
     pub recipe_busy: bool,
     pub recipe_out: Option<RecipeOutput>,
+    pub datasets: Vec<DatasetItem>,
 }
 
 impl Default for CreateState {
@@ -148,6 +165,7 @@ impl Default for CreateState {
             arena_temp_a: "0.2".into(),
             arena_model_b: "default".into(),
             arena_temp_b: "0.9".into(),
+            arena_blind: false,
             arena_busy: false,
             arena_a: None,
             arena_b: None,
@@ -157,10 +175,12 @@ impl Default for CreateState {
             arena_votes_tie: 0,
             recipe_format: "chatml".into(),
             recipe_save_as: "custom_dataset.jsonl".into(),
+            recipe_system: String::new(),
             recipe_path: String::new(),
             recipe_text: "Q: How does fLLM run Qwen 4?\nA: fLLM translates Qwen4 GGUFs into its pure-Rust DeltaNet + Hyper-Connection + PLE decoder.\n\nData Recipe Example\nPlace knowledge blocks separated by blank lines to export clean JSONL.".into(),
             recipe_busy: false,
             recipe_out: None,
+            datasets: Vec::new(),
         }
     }
 }
@@ -173,6 +193,9 @@ pub fn update(state: &mut CreateState, base: &str, msg: CreateMsg) -> Task<Messa
             if matches!(t, CreateTab::Image | CreateTab::Video) {
                 return Task::perform(fetch_gallery(base.to_owned()), |r| Message::Create(CreateMsg::GalleryLoaded(r)));
             }
+            if t == CreateTab::Recipes {
+                return Task::perform(fetch_datasets(base.to_owned()), |r| Message::Create(CreateMsg::DatasetsLoaded(r)));
+            }
             Task::none()
         }
         CreateMsg::Prompt(v) => { state.prompt = v; Task::none() }
@@ -184,6 +207,19 @@ pub fn update(state: &mut CreateState, base: &str, msg: CreateMsg) -> Task<Messa
         CreateMsg::Seed(v) => { state.seed = v; Task::none() }
         CreateMsg::Frames(v) => { state.frames = v; Task::none() }
         CreateMsg::Fps(v) => { state.fps = v; Task::none() }
+        CreateMsg::ApplyMediaPreset(preset) => {
+            match preset {
+                "square_512" => { state.size = "512x512".into(); state.steps = "8".into(); }
+                "portrait" => { state.size = "512x768".into(); state.steps = "12".into(); }
+                "hd_1024" => { state.size = "1024x1024".into(); state.steps = "16".into(); }
+                "quality" => { state.steps = "20".into(); state.cfg_scale = "5.0".into(); }
+                "vid_quick" => { state.size = "512x512".into(); state.frames = "12".into(); state.fps = "12".into(); state.steps = "8".into(); }
+                "vid_smooth" => { state.size = "512x512".into(); state.frames = "24".into(); state.fps = "24".into(); state.steps = "12".into(); }
+                "vid_hd" => { state.size = "768x512".into(); state.frames = "16".into(); state.fps = "16".into(); state.steps = "14".into(); }
+                _ => {}
+            }
+            Task::none()
+        }
         CreateMsg::Generate => {
             if state.busy {
                 return Task::none();
@@ -225,6 +261,7 @@ pub fn update(state: &mut CreateState, base: &str, msg: CreateMsg) -> Task<Messa
         CreateMsg::ArenaTempA(v) => { state.arena_temp_a = v; Task::none() }
         CreateMsg::ArenaModelB(v) => { state.arena_model_b = v; Task::none() }
         CreateMsg::ArenaTempB(v) => { state.arena_temp_b = v; Task::none() }
+        CreateMsg::ArenaBlind(v) => { state.arena_blind = v; Task::none() }
         CreateMsg::RunArena => {
             if state.arena_busy || state.arena_prompt.trim().is_empty() {
                 return Task::none();
@@ -272,6 +309,7 @@ pub fn update(state: &mut CreateState, base: &str, msg: CreateMsg) -> Task<Messa
         }
         CreateMsg::RecipeFormat(v) => { state.recipe_format = v; Task::none() }
         CreateMsg::RecipeSaveAs(v) => { state.recipe_save_as = v; Task::none() }
+        CreateMsg::RecipeSystem(v) => { state.recipe_system = v; Task::none() }
         CreateMsg::RecipePath(v) => { state.recipe_path = v; Task::none() }
         CreateMsg::RecipeText(v) => { state.recipe_text = v; Task::none() }
         CreateMsg::BuildRecipe => {
@@ -280,23 +318,51 @@ pub fn update(state: &mut CreateState, base: &str, msg: CreateMsg) -> Task<Messa
             }
             state.recipe_busy = true;
             state.error = None;
-            let body = json!({
+            let mut body = json!({
                 "format": state.recipe_format,
                 "save_as": state.recipe_save_as,
                 "path": state.recipe_path,
                 "text": state.recipe_text,
             });
+            if !state.recipe_system.trim().is_empty() {
+                body["system"] = json!(state.recipe_system.trim());
+            }
             Task::perform(run_recipe(base.to_owned(), body), |r| Message::Create(CreateMsg::RecipeDone(r)))
         }
         CreateMsg::RecipeDone(Ok(out)) => {
             state.recipe_busy = false;
             state.recipe_out = Some(out);
-            Task::none()
+            Task::perform(fetch_datasets(base.to_owned()), |r| Message::Create(CreateMsg::DatasetsLoaded(r)))
         }
         CreateMsg::RecipeDone(Err(e)) => {
             state.recipe_busy = false;
             state.error = Some(e);
             Task::none()
+        }
+        CreateMsg::DatasetsLoaded(Ok(list)) => {
+            state.datasets = list;
+            Task::none()
+        }
+        CreateMsg::DatasetsLoaded(Err(_)) => Task::none(),
+        CreateMsg::LoadDataset(name) => {
+            state.error = None;
+            Task::perform(load_dataset_text(base.to_owned(), name), |r| Message::Create(CreateMsg::DatasetTextLoaded(r)))
+        }
+        CreateMsg::DatasetTextLoaded(Ok(txt)) => {
+            state.recipe_out = Some(RecipeOutput {
+                examples: txt.lines().filter(|l| !l.trim().is_empty()).count() as u64,
+                format: state.recipe_format.clone(),
+                saved_path: None,
+                preview: txt.lines().take(10).collect::<Vec<_>>().join("\n"),
+            });
+            Task::none()
+        }
+        CreateMsg::DatasetTextLoaded(Err(e)) => {
+            state.error = Some(e);
+            Task::none()
+        }
+        CreateMsg::DeleteDataset(name) => {
+            Task::perform(delete_dataset_item(base.to_owned(), name), |r| Message::Create(CreateMsg::DatasetsLoaded(r)))
         }
     }
 }
@@ -437,6 +503,41 @@ async fn run_recipe(base: String, body: Value) -> Result<RecipeOutput, String> {
     })
 }
 
+async fn fetch_datasets(base: String) -> Result<Vec<DatasetItem>, String> {
+    let v = crate::models::get_json(&base, "/api/studio/tune/datasets").await?;
+    let items = v
+        .get("datasets")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|d| DatasetItem {
+            name: d["name"].as_str().unwrap_or_default().to_owned(),
+            bytes: d["bytes"].as_u64().unwrap_or(0),
+            examples: d["examples"].as_u64().unwrap_or(0),
+        })
+        .collect();
+    Ok(items)
+}
+
+async fn load_dataset_text(base: String, name: String) -> Result<String, String> {
+    let url = format!("{base}/api/studio/tune/datasets/{}", crate::modelpicker::urlencode(&name));
+    let resp = reqwest::Client::new().get(url).send().await.map_err(|e| format!("no server at {base}: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("the server answered {}", resp.status()));
+    }
+    resp.text().await.map_err(|e| e.to_string())
+}
+
+async fn delete_dataset_item(base: String, name: String) -> Result<Vec<DatasetItem>, String> {
+    let url = format!("{base}/api/studio/tune/datasets/{}", crate::modelpicker::urlencode(&name));
+    let resp = reqwest::Client::new().delete(url).send().await.map_err(|e| format!("no server at {base}: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("the server answered {}", resp.status()));
+    }
+    fetch_datasets(base).await
+}
+
 pub fn page<'a>(state: &'a CreateState, t: Tokens) -> Element<'a, Message> {
     let tab_btn = |label: &'static str, tab: CreateTab| {
         let active = state.tab == tab;
@@ -511,9 +612,21 @@ fn input_field<'a>(
 
 fn media_view<'a>(state: &'a CreateState, t: Tokens) -> Element<'a, Message> {
     let is_video = state.tab == CreateTab::Video;
+    let preset_btn = |label: &'static str, preset: &'static str| {
+        button(text(label).size(12).color(t.fg_soft))
+            .on_press(Message::Create(CreateMsg::ApplyMediaPreset(preset)))
+            .padding([4, 10])
+            .style(theme::secondary_button(t))
+    };
+    let presets = if is_video {
+        row![preset_btn("Quick 12f", "vid_quick"), preset_btn("Smooth 24f @ 24fps", "vid_smooth"), preset_btn("Wide 768×512", "vid_hd")].spacing(6)
+    } else {
+        row![preset_btn("512×512 Fast", "square_512"), preset_btn("Portrait 512×768", "portrait"), preset_btn("HD 1024×1024", "hd_1024"), preset_btn("Quality 20 steps", "quality")].spacing(6)
+    };
     let mut controls = column![
         text("Prompt").size(12).color(t.muted),
         input_field(t, "Describe what to generate…", &state.prompt, CreateMsg::Prompt),
+        presets,
         text("Negative Prompt & Local Checkpoint (optional GGUF/Safetensors DiT path)").size(12).color(t.muted),
         row![
             input_field(t, "Negative prompt", &state.negative_prompt, CreateMsg::NegativePrompt),
@@ -630,19 +743,28 @@ fn arena_view<'a>(state: &'a CreateState, t: Tokens) -> Element<'a, Message> {
                 .width(Length::Fill),
             ]
             .spacing(12),
-            button(text(if state.arena_busy { "Running Arena…" } else { "Race Both Sides" }).size(14).color(t.on_primary))
-                .on_press_maybe((!state.arena_busy).then_some(Message::Create(CreateMsg::RunArena)))
-                .padding([9, 18])
-                .style(theme::primary_button(t)),
+            row![
+                button(text(if state.arena_busy { "Running Arena…" } else { "Race Both Sides" }).size(14).color(t.on_primary))
+                    .on_press_maybe((!state.arena_busy).then_some(Message::Create(CreateMsg::RunArena)))
+                    .padding([9, 18])
+                    .style(theme::primary_button(t)),
+                button(text(if state.arena_blind { "Blind A/B: On" } else { "Blind A/B: Off" }).size(13).color(t.fg_soft))
+                    .on_press(Message::Create(CreateMsg::ArenaBlind(!state.arena_blind)))
+                    .padding([9, 14])
+                    .style(theme::secondary_button(t)),
+            ]
+            .spacing(10),
         ]
         .spacing(10)
         .into(),
     );
 
+    let blind_hidden = state.arena_blind && state.arena_winner.is_none();
     let side_card = |title: &'static str, side: Option<&'a ArenaSide>, pick: &'static str| -> Element<'a, Message> {
         let inner: Element<'a, Message> = if let Some(s) = side {
+            let shown_label = if blind_hidden { format!("Blind {title} (vote to reveal)") } else { s.label.clone() };
             column![
-                text(s.label.as_str()).size(14).color(t.fg),
+                text(shown_label).size(14).color(t.fg),
                 text(format!("{} tok · {:.1} tok/s · {} ms", s.tokens, s.tok_s, s.elapsed_ms)).size(12).color(t.muted),
                 text(s.text.as_str()).size(13).color(t.fg_soft),
                 button(text(if state.arena_winner.as_deref() == Some(pick) { "Selected Winner" } else { "Vote Winner" }).size(12))
@@ -697,6 +819,8 @@ fn recipe_view<'a>(state: &'a CreateState, t: Tokens) -> Element<'a, Message> {
                 column![text("Save JSONL Name").size(11).color(t.muted), input_field(t, "custom_dataset.jsonl", &state.recipe_save_as, CreateMsg::RecipeSaveAs)].spacing(4).width(Length::Fill),
             ]
             .spacing(10),
+            text("Optional System Prompt").size(11).color(t.muted),
+            input_field(t, "You are a helpful assistant.", &state.recipe_system, CreateMsg::RecipeSystem),
             text("Optional Input File Path (.pdf, .docx, .md, .txt, .json — leave blank to use text below)").size(11).color(t.muted),
             input_field(t, "/path/to/notes.md", &state.recipe_path, CreateMsg::RecipePath),
             text("Source Q&A / TAB Pairs / Knowledge Blocks (blank line separates examples)").size(11).color(t.muted),
@@ -729,7 +853,33 @@ fn recipe_view<'a>(state: &'a CreateState, t: Tokens) -> Element<'a, Message> {
         )
     };
 
-    column![form, out_card].spacing(14).into()
+    let datasets_list: Element<'_, Message> = if state.datasets.is_empty() {
+        text("No saved .jsonl datasets yet. Build a recipe above to save one.").size(12).color(t.muted).into()
+    } else {
+        state.datasets.iter().fold(column![].spacing(6), |col, d| {
+            col.push(
+                row![
+                    text(format!("{} ({} rows · {} KB)", d.name, d.examples, d.bytes.div_ceil(1024)))
+                        .size(12)
+                        .color(t.fg_soft)
+                        .width(Length::Fill),
+                    button(text("Preview").size(11).color(t.fg_soft))
+                        .on_press(Message::Create(CreateMsg::LoadDataset(d.name.clone())))
+                        .padding([4, 8])
+                        .style(theme::secondary_button(t)),
+                    button(text("Delete").size(11).color(t.danger))
+                        .on_press(Message::Create(CreateMsg::DeleteDataset(d.name.clone())))
+                        .padding([4, 8])
+                        .style(theme::secondary_button(t)),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+            )
+        })
+        .into()
+    };
+
+    column![form, out_card, card(t, "Saved Datasets", datasets_list)].spacing(14).into()
 }
 
 #[cfg(test)]
@@ -748,5 +898,15 @@ mod tests {
         assert_eq!(body["frames"], json!(16));
         assert_eq!(body["fps"], json!(24));
         assert_eq!(body["seed"], json!(123));
+    }
+
+    #[test]
+    fn create_presets_and_blind_arena_toggle_update_state() {
+        let mut s = CreateState::default();
+        let _ = update(&mut s, "http://127.0.0.1:9", CreateMsg::ApplyMediaPreset("hd_1024"));
+        assert_eq!(s.size, "1024x1024");
+        assert_eq!(s.steps, "16");
+        let _ = update(&mut s, "http://127.0.0.1:9", CreateMsg::ArenaBlind(true));
+        assert!(s.arena_blind);
     }
 }

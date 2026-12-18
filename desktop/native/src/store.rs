@@ -535,6 +535,16 @@ pub struct Sampling {
     /// Whether every answer shows its token probabilities (the Studio's `p.logprobs`).
     #[serde(default)]
     pub logprobs: bool,
+    #[serde(default)]
+    pub typical_p: f32,
+    #[serde(default)]
+    pub min_tokens: u32,
+    #[serde(default)]
+    pub ignore_eos: bool,
+    #[serde(default)]
+    pub truncate_prompt_tokens: u32,
+    #[serde(default)]
+    pub priority: i32,
 }
 
 fn one() -> f32 {
@@ -556,6 +566,11 @@ impl Default for Sampling {
             constraint: String::new(),
             constraint_spec: String::new(),
             logprobs: false,
+            typical_p: 0.0,
+            min_tokens: 0,
+            ignore_eos: false,
+            truncate_prompt_tokens: 0,
+            priority: 0,
         }
     }
 }
@@ -597,6 +612,9 @@ impl Sampling {
         if self.min_p > 0.0 {
             m.insert("min_p".into(), json!(self.min_p));
         }
+        if self.typical_p > 0.0 && self.typical_p < 1.0 {
+            m.insert("typical_p".into(), json!(self.typical_p));
+        }
         if (self.repetition_penalty - 1.0).abs() > 1e-6 {
             m.insert("repetition_penalty".into(), json!(self.repetition_penalty));
         }
@@ -614,6 +632,18 @@ impl Sampling {
         }
         if let Some(seed) = self.seed {
             m.insert("seed".into(), json!(seed));
+        }
+        if self.min_tokens > 0 {
+            m.insert("min_tokens".into(), json!(self.min_tokens));
+        }
+        if self.ignore_eos {
+            m.insert("ignore_eos".into(), json!(true));
+        }
+        if self.truncate_prompt_tokens > 0 {
+            m.insert("truncate_prompt_tokens".into(), json!(self.truncate_prompt_tokens));
+        }
+        if self.priority != 0 {
+            m.insert("priority".into(), json!(self.priority));
         }
         let stop: Vec<&str> = self.stop.split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
         if !stop.is_empty() {

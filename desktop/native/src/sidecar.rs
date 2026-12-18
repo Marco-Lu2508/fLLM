@@ -6,7 +6,7 @@
 
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
 use std::time::Duration;
 
 pub const DEFAULT_URL: &str = "http://127.0.0.1:8080";
@@ -65,20 +65,37 @@ pub fn free_port() -> u16 {
 impl Sidecar {
     /// Starts `binary studio --no-open --host 127.0.0.1 --port PORT` with its output in `log`.
     pub fn start(binary: &Path, port: u16, log: &Path) -> std::io::Result<Sidecar> {
+        let (s, _) = Self::start_inner(binary, port, log, false)?;
+        Ok(s)
+    }
+
+    /// Starts `binary studio --no-open` with a piped stdin and `FLLM_EXIT_ON_STDIN_EOF=1` so replacement servers exit when the app drops the pipe.
+    pub fn start_managed(binary: &Path, port: u16, log: &Path) -> std::io::Result<(Sidecar, Option<ChildStdin>)> {
+        Self::start_inner(binary, port, log, true)
+    }
+
+    fn start_inner(binary: &Path, port: u16, log: &Path, eof_pipe: bool) -> std::io::Result<(Sidecar, Option<ChildStdin>)> {
         if let Some(dir) = log.parent() {
             std::fs::create_dir_all(dir)?;
         }
         let out = std::fs::File::create(log)?;
         let err = out.try_clone()?;
         let mut cmd = Command::new(binary);
-        cmd.args(["studio", "--no-open", "--host", "127.0.0.1", "--port", &port.to_string()]).stdin(Stdio::null()).stdout(out).stderr(err);
+        cmd.args(["studio", "--no-open", "--host", "127.0.0.1", "--port", &port.to_string()])
+            .stdin(if eof_pipe { Stdio::piped() } else { Stdio::null() })
+            .stdout(out)
+            .stderr(err);
+        if eof_pipe {
+            cmd.env("FLLM_EXIT_ON_STDIN_EOF", "1");
+        }
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
             cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
         }
-        let child = cmd.spawn()?;
-        Ok(Sidecar { child, url: format!("http://127.0.0.1:{port}") })
+        let mut child = cmd.spawn()?;
+        let pipe = child.stdin.take();
+        Ok((Sidecar { child, url: format!("http://127.0.0.1:{port}") }, pipe))
     }
 
     /// Whether the process still runs (it ends by itself when the binary refuses its arguments).
@@ -100,17 +117,22 @@ impl Drop for Sidecar {
 
 /// What the app does at start: the server to use, the sidecar it started (if any), and a sentence for the "no server" screen.
 pub fn choose(log: &Path) -> (String, Option<Sidecar>, Option<String>) {
+    let (url, sidecar, _, note) = choose_managed(log);
+    (url, sidecar, note)
+}
+
+pub fn choose_managed(log: &Path) -> (String, Option<Sidecar>, Option<ChildStdin>, Option<String>) {
     if let Ok(url) = std::env::var("FLLM_URL") {
-        return (url.trim_end_matches('/').to_string(), None, None);
+        return (url.trim_end_matches('/').to_string(), None, None, None);
     }
     if answers(DEFAULT_URL) {
-        return (DEFAULT_URL.to_string(), None, None);
+        return (DEFAULT_URL.to_string(), None, None, None);
     }
     match locate() {
-        None => (DEFAULT_URL.to_string(), None, Some(format!("The app did not find `{}` next to itself or on the PATH, so it could not start a server of its own.", binary_name()))),
-        Some(binary) => match Sidecar::start(&binary, free_port(), log) {
-            Ok(s) => (s.url.clone(), Some(s), None),
-            Err(e) => (DEFAULT_URL.to_string(), None, Some(format!("The app could not start {}: {e}.", binary.display()))),
+        None => (DEFAULT_URL.to_string(), None, None, Some(format!("The app did not find `{}` next to itself or on the PATH, so it could not start a server of its own.", binary_name()))),
+        Some(binary) => match Sidecar::start_managed(&binary, free_port(), log) {
+            Ok((s, pipe)) => (s.url.clone(), Some(s), pipe, None),
+            Err(e) => (DEFAULT_URL.to_string(), None, None, Some(format!("The app could not start {}: {e}.", binary.display()))),
         },
     }
 }

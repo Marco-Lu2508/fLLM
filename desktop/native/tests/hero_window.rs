@@ -185,6 +185,7 @@ fn the_status_of_the_setup_server_has_what_the_screen_needs() {
     }));
     let expected = Status {
         setup: true,
+        setup_error: String::new(),
         last_model: "/models/used.gguf".into(),
         model_name: String::new(),
         parameters: 0,

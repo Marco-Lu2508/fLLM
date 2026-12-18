@@ -613,10 +613,14 @@ pub(in crate::server) fn spawn_replacement(args: Vec<String>, setup: bool) -> Re
     command
         .args(args)
         .env("FLLM_REPLACE_SERVER", "1")
+        .env("FLLM_STUDIO", "1")
+        .env("FLLM_WAIT_PID", std::process::id().to_string())
         // the desktop app watches its server through this pipe, so the new server keeps it
         .stdin(if std::env::var_os("FLLM_EXIT_ON_STDIN_EOF").is_some() { std::process::Stdio::inherit() } else { std::process::Stdio::null() });
     if setup {
         command.env("FLLM_STUDIO_SETUP", "1");
+    } else {
+        command.env_remove("FLLM_STUDIO_SETUP");
     }
     if let Some(dir) = crate::hub::saved_models_dir() {
         command.env("FLLM_MODELS_DIR", dir);
@@ -628,15 +632,17 @@ pub(in crate::server) fn spawn_replacement(args: Vec<String>, setup: bool) -> Re
 /// container keeps running); if that fails the process ends and the restart policy of the container starts it again.
 pub(in crate::server) fn exit_after_reply() {
     let _ = std::thread::Builder::new().name("fllm-exit".into()).spawn(|| {
-        std::thread::sleep(Duration::from_millis(700));
+        std::thread::sleep(Duration::from_millis(250));
         #[cfg(unix)]
         if let Some((args, setup)) = TAKES_OVER.lock().unwrap_or_else(|e| e.into_inner()).take() {
             use std::os::unix::process::CommandExt;
             if let Ok(exe) = std::env::current_exe() {
                 let mut command = std::process::Command::new(exe);
-                command.args(args);
+                command.args(args).env("FLLM_STUDIO", "1");
                 if setup {
                     command.env("FLLM_STUDIO_SETUP", "1");
+                } else {
+                    command.env_remove("FLLM_STUDIO_SETUP");
                 }
                 if let Some(dir) = crate::hub::saved_models_dir() {
                     command.env("FLLM_MODELS_DIR", dir);
@@ -651,8 +657,11 @@ pub(in crate::server) fn exit_after_reply() {
 
 /// The start arguments of a server without a model: no model flags, and `serve` in place of the browser launcher `studio`.
 pub(in crate::server) fn unload_args(given: &[String]) -> Vec<String> {
-    let mut out = super::studio::strip_model_args(given);
-    out.retain(|a| a != "--no-open");
+    let mut out = remove_flags(
+        &super::studio::strip_model_args(given),
+        &["--lora", "--speculative", "--speculative-model", "--draft-model", "--model-draft", "--num-speculative-tokens", "--speculative-lookup", "-sp", "--speculative-window"],
+    );
+    out.retain(|a| a != "--no-open" && a != "--direct" && a != "--no-direct-load");
     if out.first().map(String::as_str) == Some("studio") {
         out[0] = "serve".to_owned();
     }
@@ -661,12 +670,19 @@ pub(in crate::server) fn unload_args(given: &[String]) -> Vec<String> {
 
 /// `POST /api/studio/models/unload`: the server restarts without a model on the same port, with all its other options.
 pub(in crate::server) async fn unload_model() -> Response {
+    if std::env::var_os("FLLM_STUDIO_SETUP").is_some() {
+        return Json(json!({"status": "ok", "already_unloaded": true})).into_response();
+    }
     let args = unload_args(&std::env::args().skip(1).collect::<Vec<_>>());
     if let Err(error) = spawn_replacement(args, true) {
         return api_error(StatusCode::INTERNAL_SERVER_ERROR, &error);
     }
     exit_after_reply();
     Json(json!({"status": "restarting"})).into_response()
+}
+
+pub(in crate::server) async fn unload_model_setup() -> Response {
+    Json(json!({"status": "ok", "already_unloaded": true})).into_response()
 }
 
 /// Whether a model that was idle for `idle` is to be unloaded after `minutes` (0: never).
@@ -1924,5 +1940,26 @@ b"}), json!({"preemption": 3}), json!({"kv_ram_mb": -1}), json!({"kv_ram_mb": 5_
         assert_eq!(apply_action(404, "pause"), Ok(false));
         assert!(apply_action(9001, "explode").is_err());
         queue().clear();
+    }
+
+    #[test]
+    fn unload_args_strips_model_dependent_flags() {
+        let args = unload_args(&[
+            "studio".into(),
+            "--model".into(),
+            "m.gguf".into(),
+            "--lora".into(),
+            "a.gguf".into(),
+            "--speculative=draft".into(),
+            "--draft-model".into(),
+            "d.gguf".into(),
+            "--direct".into(),
+            "--no-direct-load".into(),
+            "--port".into(),
+            "9000".into(),
+            "--ctx".into(),
+            "8192".into(),
+        ]);
+        assert_eq!(args, vec!["serve", "--port", "9000", "--ctx", "8192"]);
     }
 }

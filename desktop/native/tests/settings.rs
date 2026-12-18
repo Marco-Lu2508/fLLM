@@ -331,3 +331,21 @@ fn the_advanced_sampling_values_are_sent_only_when_they_are_not_neutral_and_manu
     let body = chat_body("tiny", &app.wire_messages(), app.chat_params());
     assert_eq!((body["seed"].as_i64(), body["stop"][1].as_str()), (Some(42), Some("END")));
 }
+
+#[test]
+fn extended_vllm_sampling_fields_propagate_when_manual() {
+    use fllm_app::settings::Field;
+    let (mut app, _dir) = app("light");
+    let _ = app.update(Message::SamplingManual(true));
+    let _ = app.update(Message::SamplingField(Field::TypicalP, "0.9".into()));
+    let _ = app.update(Message::SamplingField(Field::MinTokens, "12".into()));
+    let _ = app.update(Message::SamplingField(Field::TruncatePromptTokens, "2048".into()));
+    let _ = app.update(Message::SamplingField(Field::Priority, "5".into()));
+    let _ = app.update(Message::SamplingIgnoreEos(true));
+    let body = chat_body("tiny", &app.wire_messages(), app.chat_params());
+    assert!((body["typical_p"].as_f64().unwrap() - 0.9).abs() < 1e-6);
+    assert_eq!(body["min_tokens"], 12);
+    assert_eq!(body["truncate_prompt_tokens"], 2048);
+    assert_eq!(body["priority"], 5);
+    assert_eq!(body["ignore_eos"], true);
+}

@@ -119,6 +119,99 @@ pub struct ModelsState {
     pub hf_busy: bool,
     /// What went wrong with the last sign in.
     pub hf_error: Option<String>,
+    /// Optional load arguments + hardware auto-tune draft.
+    pub show_options: bool,
+    pub opts: LoadOptionsDraft,
+    /// Pure-Rust GGUF conversion / requantization drawer.
+    pub show_convert: bool,
+    pub convert: ConvertDraft,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct LoadOptionsDraft {
+    pub context: String,
+    pub gpu_layers: String,
+    pub threads: String,
+    pub kv_cache_type: String,
+    pub device: String,
+    pub speculative: String,
+    pub draft_model: String,
+    pub lora: String,
+    pub max_seqs: String,
+    pub gpu_memory_utilization: String,
+    pub tensor_parallel: String,
+    pub expert_cache_mb: String,
+    pub direct_load: String,
+    pub tune_busy: bool,
+    pub tune_note: Option<String>,
+}
+
+impl LoadOptionsDraft {
+    pub fn to_json(&self) -> Option<Value> {
+        let mut m = serde_json::Map::new();
+        let put = |m: &mut serde_json::Map<String, Value>, k: &str, v: &str| {
+            let s = v.trim();
+            if !s.is_empty() && !s.eq_ignore_ascii_case("auto") {
+                m.insert(k.into(), json!(s));
+            }
+        };
+        put(&mut m, "context", &self.context);
+        put(&mut m, "gpu_layers", &self.gpu_layers);
+        put(&mut m, "threads", &self.threads);
+        put(&mut m, "kv_cache_type", &self.kv_cache_type);
+        if !self.device.trim().is_empty() {
+            m.insert("device".into(), json!(self.device.trim()));
+        }
+        put(&mut m, "speculative", &self.speculative);
+        put(&mut m, "draft_model", &self.draft_model);
+        put(&mut m, "lora", &self.lora);
+        put(&mut m, "max_seqs", &self.max_seqs);
+        put(&mut m, "gpu_memory_utilization", &self.gpu_memory_utilization);
+        put(&mut m, "tensor_parallel", &self.tensor_parallel);
+        put(&mut m, "expert_cache_mb", &self.expert_cache_mb);
+        put(&mut m, "direct_load", &self.direct_load);
+        (!m.is_empty()).then_some(Value::Object(m))
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ConvertDraft {
+    pub source: String,
+    pub output: String,
+    pub quant: String,
+    pub spec_head: String,
+    pub busy: bool,
+    pub status: Option<String>,
+    pub error: Option<String>,
+}
+
+impl Default for ConvertDraft {
+    fn default() -> Self {
+        Self {
+            source: String::new(),
+            output: String::new(),
+            quant: "q4_k_m".into(),
+            spec_head: String::new(),
+            busy: false,
+            status: None,
+            error: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum ModelsToolMsg {
+    ToggleOptions,
+    OptField(&'static str, String),
+    ResetOptions,
+    AutoTune,
+    AutoTuneDone(Result<(Value, String), String>),
+    ToggleConvert,
+    ConvField(&'static str, String),
+    StartConvert,
+    ConvertStarted(Result<String, String>),
+    PollConvert,
+    ConvertPolled(Result<Value, String>),
 }
 
 /// Whose Hugging Face token the server uses (`GET /api/studio/hf-account`): private and gated models need one.
@@ -386,6 +479,7 @@ pub async fn fetch_hardware_measured(base: String) -> Result<crate::tour::Hardwa
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Status {
     pub setup: bool,
+    pub setup_error: String,
     /// The model that loads with the first message (`last_model` of the setup server).
     pub last_model: String,
     pub model_name: String,
@@ -405,7 +499,7 @@ pub struct Status {
     /// What runs on the CPU although a GPU was chosen (`device_fallbacks` of the status, the
     /// engine's placement report; `None` while everything runs where it should).
     pub device_fallbacks: Option<Value>,
-    /// The `--device` value the loaded model runs with (`model.load_options.device`, "auto" when
+    /// The `--device` value the loaded model runs with (`model.load_options/device`, "auto" when
     /// the server chose) — what `deviceRole` of `npu.js` asks for.
     pub load_device: String,
     /// The engine's configuration as the status reports it (`config` of the route) — the two rows
@@ -433,6 +527,7 @@ pub fn parse_status(v: &Value) -> Status {
     let config = v.get("config");
     Status {
         setup: v.get("setup").and_then(Value::as_bool).unwrap_or(false),
+        setup_error: v.get("setup_error").and_then(Value::as_str).unwrap_or_default().to_string(),
         last_model: v.get("last_model").and_then(Value::as_str).unwrap_or_default().to_string(),
         model_name: v.pointer("/model/name").and_then(Value::as_str).unwrap_or_default().to_string(),
         parameters: v.pointer("/model/parameters").and_then(Value::as_u64).unwrap_or(0),
@@ -1500,6 +1595,150 @@ pub async fn load(base: String, reference: String) -> Result<String, String> {
     post(&base, "/api/studio/models/load", json!({ "model": reference })).await.map(|_| reference)
 }
 
+pub async fn load_with_options(base: String, reference: String, options: Option<Value>) -> Result<String, String> {
+    let body = match options {
+        Some(opts) => json!({ "model": reference, "options": opts }),
+        None => json!({ "model": reference }),
+    };
+    post(&base, "/api/studio/models/load", body).await.map(|_| reference)
+}
+
+pub async fn auto_tune(base: String, model: String) -> Result<(Value, String), String> {
+    let v = post(&base, "/api/studio/models/autotune", json!({ "model": model })).await?;
+    let opts = v.get("options").cloned().unwrap_or_else(|| json!({}));
+    let reason = v.get("reason").and_then(Value::as_str).unwrap_or("Matched hardware memory.").to_owned();
+    Ok((opts, reason))
+}
+
+pub async fn start_convert(base: String, source: String, output: String, quant: String, spec_head: String) -> Result<String, String> {
+    let mut body = json!({ "source": source, "overwrite": true });
+    if !output.trim().is_empty() {
+        body["output"] = json!(output.trim());
+    }
+    if !quant.trim().is_empty() {
+        body["quant"] = json!(quant.trim());
+    }
+    if !spec_head.trim().is_empty() {
+        body["spec_head"] = json!(spec_head.trim());
+    }
+    let v = post(&base, "/api/studio/models/convert", body).await?;
+    Ok(v.get("status").and_then(Value::as_str).unwrap_or("started").to_owned())
+}
+
+pub async fn poll_convert(base: String) -> Result<Value, String> {
+    get_json(&base, "/api/studio/models/convert/status").await
+}
+
+pub fn update_tools(s: &mut ModelsState, base: &str, msg: ModelsToolMsg) -> iced::Task<Message> {
+    let opt_str = |v: &Value, k: &str| -> String {
+        match v.get(k) {
+            Some(Value::String(st)) => st.clone(),
+            Some(Value::Number(n)) => n.to_string(),
+            _ => String::new(),
+        }
+    };
+    match msg {
+        ModelsToolMsg::ToggleOptions => { s.show_options = !s.show_options; iced::Task::none() }
+        ModelsToolMsg::OptField(k, v) => {
+            match k {
+                "context" => s.opts.context = v,
+                "gpu_layers" => s.opts.gpu_layers = v,
+                "threads" => s.opts.threads = v,
+                "kv_cache_type" => s.opts.kv_cache_type = v,
+                "device" => s.opts.device = v,
+                "speculative" => s.opts.speculative = v,
+                "draft_model" => s.opts.draft_model = v,
+                "lora" => s.opts.lora = v,
+                "max_seqs" => s.opts.max_seqs = v,
+                "gpu_memory_utilization" => s.opts.gpu_memory_utilization = v,
+                "tensor_parallel" => s.opts.tensor_parallel = v,
+                "expert_cache_mb" => s.opts.expert_cache_mb = v,
+                "direct_load" => s.opts.direct_load = v,
+                _ => {}
+            }
+            iced::Task::none()
+        }
+        ModelsToolMsg::ResetOptions => { s.opts = LoadOptionsDraft::default(); iced::Task::none() }
+        ModelsToolMsg::AutoTune => {
+            if s.opts.tune_busy { return iced::Task::none(); }
+            s.opts.tune_busy = true;
+            s.opts.tune_note = None;
+            let model = s.overview.loaded.clone()
+                .or_else(|| s.overview.installed.first().map(|m| m.reference.clone()))
+                .unwrap_or_default();
+            iced::Task::perform(auto_tune(base.to_owned(), model), |r| Message::ModelsTool(ModelsToolMsg::AutoTuneDone(r)))
+        }
+        ModelsToolMsg::AutoTuneDone(Ok((v, reason))) => {
+            s.opts.tune_busy = false;
+            s.opts.tune_note = Some(reason);
+            s.opts.device = opt_str(&v, "device");
+            s.opts.gpu_layers = opt_str(&v, "gpu_layers");
+            s.opts.kv_cache_type = opt_str(&v, "kv_cache_type");
+            s.opts.context = opt_str(&v, "context");
+            s.opts.max_seqs = opt_str(&v, "max_seqs");
+            s.opts.threads = opt_str(&v, "threads");
+            s.opts.speculative = opt_str(&v, "speculative");
+            s.opts.gpu_memory_utilization = opt_str(&v, "gpu_memory_utilization");
+            s.opts.tensor_parallel = opt_str(&v, "tensor_parallel");
+            iced::Task::none()
+        }
+        ModelsToolMsg::AutoTuneDone(Err(e)) => {
+            s.opts.tune_busy = false;
+            s.opts.tune_note = Some(e);
+            iced::Task::none()
+        }
+        ModelsToolMsg::ToggleConvert => { s.show_convert = !s.show_convert; iced::Task::none() }
+        ModelsToolMsg::ConvField(k, v) => {
+            match k {
+                "source" => s.convert.source = v,
+                "output" => s.convert.output = v,
+                "quant" => s.convert.quant = v,
+                "spec_head" => s.convert.spec_head = v,
+                _ => {}
+            }
+            iced::Task::none()
+        }
+        ModelsToolMsg::StartConvert => {
+            if s.convert.busy || s.convert.source.trim().is_empty() { return iced::Task::none(); }
+            s.convert.busy = true;
+            s.convert.error = None;
+            s.convert.status = Some("Starting…".into());
+            iced::Task::perform(
+                start_convert(base.to_owned(), s.convert.source.clone(), s.convert.output.clone(), s.convert.quant.clone(), s.convert.spec_head.clone()),
+                |r| Message::ModelsTool(ModelsToolMsg::ConvertStarted(r)),
+            )
+        }
+        ModelsToolMsg::ConvertStarted(Ok(st)) => {
+            s.convert.status = Some(st);
+            iced::Task::perform(poll_convert(base.to_owned()), |r| Message::ModelsTool(ModelsToolMsg::ConvertPolled(r)))
+        }
+        ModelsToolMsg::ConvertStarted(Err(e)) => {
+            s.convert.busy = false;
+            s.convert.error = Some(e);
+            iced::Task::none()
+        }
+        ModelsToolMsg::PollConvert => {
+            iced::Task::perform(poll_convert(base.to_owned()), |r| Message::ModelsTool(ModelsToolMsg::ConvertPolled(r)))
+        }
+        ModelsToolMsg::ConvertPolled(Ok(v)) => {
+            let running = v["running"].as_bool().unwrap_or(false);
+            let status = v["status"].as_str().unwrap_or("idle");
+            let mb = v["bytes_written"].as_u64().unwrap_or(0) / (1024 * 1024);
+            let tensors = v["tensors"].as_u64().unwrap_or(0);
+            let out = v["output"].as_str().unwrap_or("");
+            s.convert.busy = running;
+            s.convert.error = v["error"].as_str().map(str::to_owned);
+            s.convert.status = Some(format!("{status} · {tensors} tensors · {mb} MB{}", if out.is_empty() { String::new() } else { format!(" -> {out}") }));
+            iced::Task::none()
+        }
+        ModelsToolMsg::ConvertPolled(Err(e)) => {
+            s.convert.busy = false;
+            s.convert.error = Some(e);
+            iced::Task::none()
+        }
+    }
+}
+
 pub async fn unload(base: String) -> Result<String, String> {
     post(&base, "/api/studio/models/unload", json!({})).await.map(|_| String::new())
 }
@@ -1767,6 +2006,87 @@ pub fn page<'a>(s: &'a ModelsState, t: Tokens, nothing_loaded: bool) -> Element<
     }
     content = content.push(card(t, "Catalog", shop.into()));
 
+    let opt_input = |ph: &'static str, val: &str, key: &'static str| -> Element<'_, Message> {
+        text_input(ph, val)
+            .on_input(move |v| Message::ModelsTool(ModelsToolMsg::OptField(key, v)))
+            .size(13)
+            .padding([6, 10])
+            .width(Length::Fill)
+            .into()
+    };
+    let conv_input = |ph: &'static str, val: &str, key: &'static str| -> Element<'_, Message> {
+        text_input(ph, val)
+            .on_input(move |v| Message::ModelsTool(ModelsToolMsg::ConvField(key, v)))
+            .size(13)
+            .padding([6, 10])
+            .width(Length::Fill)
+            .into()
+    };
+
+    let mut opt_col = column![
+        row![
+            small_button(t, if s.show_options { "Hide options" } else { "Load options & Auto-Tune…" }, Some(Message::ModelsTool(ModelsToolMsg::ToggleOptions)), false),
+            small_button(t, if s.opts.tune_busy { "Tuning…" } else { "Auto-Tune for Hardware" }, (!s.opts.tune_busy).then_some(Message::ModelsTool(ModelsToolMsg::AutoTune)), true),
+            small_button(t, "Reset", Some(Message::ModelsTool(ModelsToolMsg::ResetOptions)), false),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center),
+    ]
+    .spacing(10);
+    if let Some(note) = &s.opts.tune_note {
+        opt_col = opt_col.push(text(note.as_str()).size(12).color(t.fg_soft));
+    }
+    if s.show_options {
+        opt_col = opt_col
+            .push(row![
+                column![text("Context").size(11).color(t.muted), opt_input("auto", &s.opts.context, "context")].spacing(4).width(Length::Fill),
+                column![text("GPU layers").size(11).color(t.muted), opt_input("all / auto", &s.opts.gpu_layers, "gpu_layers")].spacing(4).width(Length::Fill),
+                column![text("KV cache").size(11).color(t.muted), opt_input("f16 / q8_0 / q4_0", &s.opts.kv_cache_type, "kv_cache_type")].spacing(4).width(Length::Fill),
+                column![text("Device").size(11).color(t.muted), opt_input("auto / cuda:0 / cpu", &s.opts.device, "device")].spacing(4).width(Length::Fill),
+            ].spacing(8))
+            .push(row![
+                column![text("Speculative").size(11).color(t.muted), opt_input("off / mtp / lookup", &s.opts.speculative, "speculative")].spacing(4).width(Length::Fill),
+                column![text("Draft model").size(11).color(t.muted), opt_input("optional path", &s.opts.draft_model, "draft_model")].spacing(4).width(Length::Fill),
+                column![text("LoRA").size(11).color(t.muted), opt_input("optional adapter", &s.opts.lora, "lora")].spacing(4).width(Length::Fill),
+                column![text("Max seqs").size(11).color(t.muted), opt_input("auto", &s.opts.max_seqs, "max_seqs")].spacing(4).width(Length::Fill),
+            ].spacing(8))
+            .push(row![
+                column![text("GPU mem util").size(11).color(t.muted), opt_input("0.92", &s.opts.gpu_memory_utilization, "gpu_memory_utilization")].spacing(4).width(Length::Fill),
+                column![text("Tensor parallel").size(11).color(t.muted), opt_input("auto", &s.opts.tensor_parallel, "tensor_parallel")].spacing(4).width(Length::Fill),
+                column![text("MoE expert cache (MB)").size(11).color(t.muted), opt_input("auto / off", &s.opts.expert_cache_mb, "expert_cache_mb")].spacing(4).width(Length::Fill),
+                column![text("Direct load").size(11).color(t.muted), opt_input("auto / direct / cache", &s.opts.direct_load, "direct_load")].spacing(4).width(Length::Fill),
+            ].spacing(8));
+    }
+    content = content.push(card(t, "Load options & Auto-Tune", opt_col.into()));
+
+    let mut conv_col = column![
+        row![
+            small_button(t, if s.show_convert { "Hide GGUF converter" } else { "Convert / Quantize GGUF…" }, Some(Message::ModelsTool(ModelsToolMsg::ToggleConvert)), false),
+            small_button(t, "Check status", Some(Message::ModelsTool(ModelsToolMsg::PollConvert)), false),
+        ]
+        .spacing(8),
+    ]
+    .spacing(10);
+    if s.show_convert {
+        conv_col = conv_col
+            .push(row![
+                column![text("Source folder or GGUF").size(11).color(t.muted), conv_input("/path/to/hf-model-or.gguf", &s.convert.source, "source")].spacing(4).width(Length::Fill),
+                column![text("Output GGUF (optional)").size(11).color(t.muted), conv_input("auto-named in models dir", &s.convert.output, "output")].spacing(4).width(Length::Fill),
+            ].spacing(8))
+            .push(row![
+                column![text("Quant preset").size(11).color(t.muted), conv_input("q4_k_m / q8_0 / iq4_xs", &s.convert.quant, "quant")].spacing(4).width(Length::Fill),
+                column![text("Spec head (optional)").size(11).color(t.muted), conv_input("none / eagle3 / medusa", &s.convert.spec_head, "spec_head")].spacing(4).width(Length::Fill),
+            ].spacing(8))
+            .push(small_button(t, if s.convert.busy { "Converting…" } else { "Start Convert / Quantize" }, (!s.convert.busy && !s.convert.source.trim().is_empty()).then_some(Message::ModelsTool(ModelsToolMsg::StartConvert)), true));
+    }
+    if let Some(st) = &s.convert.status {
+        conv_col = conv_col.push(text(st.as_str()).size(12).color(t.fg_soft));
+    }
+    if let Some(err) = &s.convert.error {
+        conv_col = conv_col.push(text(err.as_str()).size(12).color(t.danger));
+    }
+    content = content.push(card(t, "GGUF Convert & Quantize", conv_col.into()));
+
     let inner = container(content).max_width(780).width(Length::Fill).padding(Padding { top: 8.0, right: 24.0, bottom: 32.0, left: 24.0 });
     scrollable(container(inner).center_x(Length::Fill).width(Length::Fill)).height(Length::Fill).into()
 }
@@ -1925,5 +2245,22 @@ mod tests {
         let plain = parse_status(&json!({"config": {"cpu_tier_cap": ""}}));
         assert!(!plain.config.cpu_repack, "without the field the switch is off");
         assert_eq!(plain.config.cpu_tier_cap, "auto", "an empty cap is the automatic one");
+    }
+
+    #[test]
+    fn load_options_draft_omits_empty_and_auto_fields() {
+        let mut draft = LoadOptionsDraft::default();
+        assert!(draft.to_json().is_none());
+        draft.context = "auto".into();
+        draft.kv_cache_type = "AUTO".into();
+        assert!(draft.to_json().is_none());
+        draft.context = "16384".into();
+        draft.kv_cache_type = "q8_0".into();
+        draft.device = "cuda:0".into();
+        let v = draft.to_json().unwrap();
+        assert_eq!(v["context"], "16384");
+        assert_eq!(v["kv_cache_type"], "q8_0");
+        assert_eq!(v["device"], "cuda:0");
+        assert!(v.get("speculative").is_none());
     }
 }

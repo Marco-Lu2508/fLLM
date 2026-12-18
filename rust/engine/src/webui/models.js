@@ -417,10 +417,13 @@
       let sawDown = false;
       const started = Date.now();
       while (Date.now() - started < 240000) {
-        await sleep(1500);
+        await sleep(400);
         try {
           const r = await fetch('/api/studio/status', { cache: 'no-store' });
-          if (r.ok && (sawDown || done(await r.json()))) { location.reload(); return; }
+          if (r.ok) {
+            const d = await r.json();
+            if (sawDown || done(d) || d.setup_error) { location.reload(); return; }
+          }
         } catch { sawDown = true; }
         $('switchText').textContent = sawDown ? waiting : 'Stopping the old server ...';
       }

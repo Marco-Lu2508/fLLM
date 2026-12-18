@@ -39,11 +39,15 @@ pub fn segmented<'a>(t: Tokens, options: Vec<(&'a str, bool, Message)>) -> Eleme
 pub enum Field {
     TopK,
     MinP,
+    TypicalP,
     RepetitionPenalty,
     PresencePenalty,
     FrequencyPenalty,
     DryMultiplier,
     Mirostat,
+    MinTokens,
+    TruncatePromptTokens,
+    Priority,
     Seed,
     Stop,
 }
@@ -53,11 +57,15 @@ pub enum Field {
 pub struct SamplingTexts {
     pub top_k: String,
     pub min_p: String,
+    pub typical_p: String,
     pub repetition_penalty: String,
     pub presence_penalty: String,
     pub frequency_penalty: String,
     pub dry_multiplier: String,
     pub mirostat: String,
+    pub min_tokens: String,
+    pub truncate_prompt_tokens: String,
+    pub priority: String,
     pub seed: String,
     pub stop: String,
 }
@@ -68,11 +76,15 @@ impl SamplingTexts {
         SamplingTexts {
             top_k: if s.top_k == 0 { String::new() } else { s.top_k.to_string() },
             min_p: num(s.min_p, 0.0),
+            typical_p: num(s.typical_p, 0.0),
             repetition_penalty: num(s.repetition_penalty, 1.0),
             presence_penalty: num(s.presence_penalty, 0.0),
             frequency_penalty: num(s.frequency_penalty, 0.0),
             dry_multiplier: num(s.dry_multiplier, 0.0),
             mirostat: if s.mirostat == 0 { String::new() } else { s.mirostat.to_string() },
+            min_tokens: if s.min_tokens == 0 { String::new() } else { s.min_tokens.to_string() },
+            truncate_prompt_tokens: if s.truncate_prompt_tokens == 0 { String::new() } else { s.truncate_prompt_tokens.to_string() },
+            priority: if s.priority == 0 { String::new() } else { s.priority.to_string() },
             seed: s.seed.map(|v| v.to_string()).unwrap_or_default(),
             stop: s.stop.clone(),
         }
@@ -82,11 +94,15 @@ impl SamplingTexts {
         match f {
             Field::TopK => &self.top_k,
             Field::MinP => &self.min_p,
+            Field::TypicalP => &self.typical_p,
             Field::RepetitionPenalty => &self.repetition_penalty,
             Field::PresencePenalty => &self.presence_penalty,
             Field::FrequencyPenalty => &self.frequency_penalty,
             Field::DryMultiplier => &self.dry_multiplier,
             Field::Mirostat => &self.mirostat,
+            Field::MinTokens => &self.min_tokens,
+            Field::TruncatePromptTokens => &self.truncate_prompt_tokens,
+            Field::Priority => &self.priority,
             Field::Seed => &self.seed,
             Field::Stop => &self.stop,
         }
@@ -104,11 +120,15 @@ impl SamplingTexts {
         let ok = match f {
             Field::TopK => (typed.trim().is_empty() || typed.trim().parse::<u32>().is_ok_and(|v| v <= 100_000)).then(|| s.top_k = typed.trim().parse().unwrap_or(0)).is_some(),
             Field::MinP => float(&typed, 0.0, 0.0, 1.0).map(|v| s.min_p = v).is_some(),
+            Field::TypicalP => float(&typed, 0.0, 0.0, 1.0).map(|v| s.typical_p = v).is_some(),
             Field::RepetitionPenalty => float(&typed, 1.0, 0.0, 4.0).map(|v| s.repetition_penalty = v).is_some(),
             Field::PresencePenalty => float(&typed, 0.0, -2.0, 2.0).map(|v| s.presence_penalty = v).is_some(),
             Field::FrequencyPenalty => float(&typed, 0.0, -2.0, 2.0).map(|v| s.frequency_penalty = v).is_some(),
             Field::DryMultiplier => float(&typed, 0.0, 0.0, 10.0).map(|v| s.dry_multiplier = v).is_some(),
             Field::Mirostat => (typed.trim().is_empty() || typed.trim().parse::<u8>().is_ok_and(|v| v <= 2)).then(|| s.mirostat = typed.trim().parse().unwrap_or(0)).is_some(),
+            Field::MinTokens => (typed.trim().is_empty() || typed.trim().parse::<u32>().is_ok_and(|v| v <= 100_000)).then(|| s.min_tokens = typed.trim().parse().unwrap_or(0)).is_some(),
+            Field::TruncatePromptTokens => (typed.trim().is_empty() || typed.trim().parse::<u32>().is_ok_and(|v| v <= 4_194_304)).then(|| s.truncate_prompt_tokens = typed.trim().parse().unwrap_or(0)).is_some(),
+            Field::Priority => (typed.trim().is_empty() || typed.trim().parse::<i32>().is_ok_and(|v| (-1000..=1000).contains(&v))).then(|| s.priority = typed.trim().parse().unwrap_or(0)).is_some(),
             Field::Seed => (typed.trim().is_empty() || typed.trim().parse::<i64>().is_ok()).then(|| s.seed = typed.trim().parse().ok().filter(|v: &i64| *v >= 0)).is_some(),
             Field::Stop => {
                 s.stop = typed.clone();
@@ -120,11 +140,15 @@ impl SamplingTexts {
         match f {
             Field::TopK => self.top_k = typed,
             Field::MinP => self.min_p = typed,
+            Field::TypicalP => self.typical_p = typed,
             Field::RepetitionPenalty => self.repetition_penalty = typed,
             Field::PresencePenalty => self.presence_penalty = typed,
             Field::FrequencyPenalty => self.frequency_penalty = typed,
             Field::DryMultiplier => self.dry_multiplier = typed,
             Field::Mirostat => self.mirostat = typed,
+            Field::MinTokens => self.min_tokens = typed,
+            Field::TruncatePromptTokens => self.truncate_prompt_tokens = typed,
+            Field::Priority => self.priority = typed,
             Field::Seed => self.seed = typed,
             Field::Stop => self.stop = typed,
         }
@@ -1140,11 +1164,15 @@ pub fn defaults_body(prefs: &Prefs) -> serde_json::Value {
         body.insert("top_p".into(), serde_json::json!(prefs.top_p));
         body.insert("top_k".into(), serde_json::json!(s.top_k));
         body.insert("min_p".into(), serde_json::json!(s.min_p));
+        body.insert("typical_p".into(), serde_json::json!(s.typical_p));
         body.insert("repetition_penalty".into(), serde_json::json!(s.repetition_penalty));
         body.insert("presence_penalty".into(), serde_json::json!(s.presence_penalty));
         body.insert("frequency_penalty".into(), serde_json::json!(s.frequency_penalty));
         body.insert("dry_multiplier".into(), serde_json::json!(s.dry_multiplier));
         body.insert("mirostat".into(), serde_json::json!(s.mirostat));
+        body.insert("min_tokens".into(), serde_json::json!(s.min_tokens));
+        body.insert("ignore_eos".into(), serde_json::json!(s.ignore_eos));
+        body.insert("priority".into(), serde_json::json!(s.priority));
         body.insert("seed".into(), s.seed.filter(|v| *v >= 0).map_or(serde_json::Value::Null, |v| serde_json::json!(v)));
     }
     body.insert("system_prompt".into(), serde_json::json!(if prefs.custom_system { prefs.system_prompt.as_str() } else { "" }));
@@ -1202,11 +1230,24 @@ pub fn page<'a>(
             .push(setting(t, "Top-p", "Only the most likely words that together make up this share are considered.", value_slider(t, 0.05..=1.0, prefs.top_p, 0.05, Message::TopP)))
             .push(setting(t, "Top-k", "Only this many most likely words are considered. Empty: no limit.", small_input(t, "off", &sampling.top_k, Field::TopK, 110.0)))
             .push(setting(t, "Min-p", "Drops words that are much less likely than the best one (0 to 1). Empty: off.", small_input(t, "off", &sampling.min_p, Field::MinP, 110.0)))
+            .push(setting(t, "Typical-p", "Locally typical sampling threshold (0 to 1). Empty: off.", small_input(t, "off", &sampling.typical_p, Field::TypicalP, 110.0)))
             .push(setting(t, "Repetition penalty", "Above 1 makes the model repeat itself less. Empty: 1.", small_input(t, "1", &sampling.repetition_penalty, Field::RepetitionPenalty, 110.0)))
             .push(setting(t, "Presence penalty", "Positive: new topics. Negative: stay on topic (-2 to 2). Empty: 0.", small_input(t, "0", &sampling.presence_penalty, Field::PresencePenalty, 110.0)))
             .push(setting(t, "Frequency penalty", "Positive: fewer repeated words (-2 to 2). Empty: 0.", small_input(t, "0", &sampling.frequency_penalty, Field::FrequencyPenalty, 110.0)))
             .push(setting(t, "DRY multiplier", "Penalizes repeated phrases, not only words. Empty: off.", small_input(t, "off", &sampling.dry_multiplier, Field::DryMultiplier, 110.0)))
             .push(setting(t, "Mirostat", "0 off, 1 or 2: the model aims at a steady level of surprise. Empty: off.", small_input(t, "off", &sampling.mirostat, Field::Mirostat, 110.0)))
+            .push(setting(t, "Minimum tokens", "Force at least this many generated tokens before stopping. Empty: 0.", small_input(t, "0", &sampling.min_tokens, Field::MinTokens, 110.0)))
+            .push(setting(
+                t,
+                "Ignore EOS",
+                "Keep generating up to max tokens even if an end-of-sequence token is produced.",
+                segmented(t, vec![
+                    ("Off", !prefs.sampling.ignore_eos, Message::SamplingIgnoreEos(false)),
+                    ("On", prefs.sampling.ignore_eos, Message::SamplingIgnoreEos(true)),
+                ]),
+            ))
+            .push(setting(t, "Truncate prompt tokens", "Keep only the last N prompt tokens when input exceeds N. Empty: off.", small_input(t, "off", &sampling.truncate_prompt_tokens, Field::TruncatePromptTokens, 120.0)))
+            .push(setting(t, "Request priority", "Scheduler queue priority (-1000..1000; lower or higher per server policy). Empty: 0.", small_input(t, "0", &sampling.priority, Field::Priority, 110.0)))
             .push(setting(t, "Seed", "The same seed and settings give the same answer. Empty: random.", small_input(t, "random", &sampling.seed, Field::Seed, 140.0)))
             .push(setting(t, "Stop words", "The answer ends when one of these appears; separate them with commas.", small_input(t, "none", &sampling.stop, Field::Stop, 240.0)))
             .push(setting(

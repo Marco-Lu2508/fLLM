@@ -407,6 +407,32 @@ fn studio_args(rest: &[String]) -> Vec<String> {
     args
 }
 
+fn wait_for_replaced_pid() {
+    let Some(pid_str) = env::var_os("FLLM_WAIT_PID") else { return };
+    env::remove_var("FLLM_WAIT_PID");
+    let Ok(pid) = pid_str.to_string_lossy().trim().parse::<u32>() else { return };
+    if pid == 0 || pid == std::process::id() {
+        return;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let proc_path = format!("/proc/{pid}");
+        let start = std::time::Instant::now();
+        while std::path::Path::new(&proc_path).exists() && start.elapsed() < std::time::Duration::from_secs(10) {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+    #[cfg(windows)]
+    {
+        // Give the exiting process a brief window to release GPU memory and TCP sockets before allocating.
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    {
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+}
+
 /// The Studio must stay usable when its model cannot be loaded (unsupported architecture, broken file, not enough memory): it then
 /// serves the model page with the reason instead of ending, so the app never sits in front of a window that stays empty.
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -414,9 +440,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Err(error) = &result {
         if env::var_os("FLLM_STUDIO").is_some() {
             let args = env::args().collect::<Vec<_>>();
-            let after = |flag: &str| args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1)).cloned();
+            let after = |flag: &str| {
+                args.iter()
+                    .position(|a| a == flag)
+                    .and_then(|i| args.get(i + 1).cloned())
+                    .or_else(|| {
+                        let prefix = format!("{flag}=");
+                        args.iter().find_map(|a| a.strip_prefix(&prefix).map(str::to_owned))
+                    })
+            };
             let host = after("--host").unwrap_or_else(|| "127.0.0.1".to_owned());
-            let port = after("--port").and_then(|p| p.parse().ok()).unwrap_or(8000);
+            let port = after("--port")
+                .or_else(|| env::var("FLLM_PORT").ok())
+                .and_then(|p| p.parse().ok())
+                .unwrap_or(8000);
             let message = error.to_string();
             eprintln!("error: {message}");
             fllm_engine::hub::forget_studio_model();
@@ -429,6 +466,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
+    wait_for_replaced_pid();
     let args = env::args().skip(1).collect::<Vec<_>>();
     if matches!(args.first().map(String::as_str), Some("--version" | "-V" | "version")) {
         println!("{}", fllm_engine::version::long_version());
@@ -927,6 +965,20 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     http.validate()?;
     fllm_engine::server::logging::init(&http);
+    if model_path.is_none() && env::var_os("FLLM_STUDIO_SETUP").is_some() {
+        if let Err(e) = fllm_engine::server::serve_setup(&host, port, None) {
+            eprintln!("error: {e}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+    let studio_err = |msg: String| -> Result<(), Box<dyn std::error::Error>> {
+        if env::var_os("FLLM_STUDIO").is_some() {
+            Err(msg.into())
+        } else {
+            usage(&msg)
+        }
+    };
     {
         use fllm_engine::speculative::SpeculativeMethod as Method;
         match speculative_method {
@@ -938,7 +990,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             Some(Method::Draft | Method::Dspine | Method::Dflash | Method::Medusa | Method::Eagle | Method::Eagle3) => {
                 if draft_model.is_none() {
                     let flag = speculative_method.map(|m| m.name()).unwrap_or("draft");
-                    usage(&format!("--speculative {flag} needs --speculative-model (or --draft-model)"));
+                    return studio_err(format!("--speculative {flag} needs --speculative-model (or --draft-model)"));
                 }
             }
             Some(Method::Mtp) => speculative_mtp = true,
@@ -952,14 +1004,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             draft_model = None;
         }
     }
-    if model_path.is_none() && env::var_os("FLLM_STUDIO_SETUP").is_some() {
-        if let Err(e) = fllm_engine::server::serve_setup(&host, port, None) {
-            eprintln!("error: {e}");
-            std::process::exit(1);
-        }
-        return Ok(());
-    }
-    let model_path = model_path.unwrap_or_else(|| usage("--model is required"));
+    let model_path = match model_path {
+        Some(p) => p,
+        None if env::var_os("FLLM_STUDIO").is_some() => return Err("--model is required".into()),
+        None => usage("--model is required"),
+    };
     // `--device cuda:0,vulkan:1,cpu`: the model is split over these devices; `device` names the first one for everything that is not split
     let multi_devices: Option<Vec<(String, usize)>> = if fllm_engine::devices::is_list(&device) {
         let list = fllm_engine::devices::parse_device_list(&device).unwrap_or_else(|e| usage(&e));

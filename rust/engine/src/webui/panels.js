@@ -166,6 +166,7 @@
     // --- Studio Status Sync ---
     let hardwareFetching = false; // one request for the hardware report from the footer at a time
     async function refreshStudioStatus() {
+      if ($('switchOverlay')?.classList.contains('open')) return;
       try {
         const res = await apiFetch('/api/studio/status');
         if (!res.ok) return;

@@ -117,3 +117,51 @@ fn a_stray_probe_changes_nothing() {
     assert_eq!(none.units(), 0);
     assert!(!app.switching());
 }
+
+#[test]
+fn connection_refused_during_switch_never_drops_to_down() {
+    let (mut app, _dir) = app();
+    let _ = app.update(Message::UnloadModel);
+    assert!(app.switching() && app.waits_for_the_engine());
+    let _ = app.update(Message::Connected(Err("connection refused".into())));
+    assert!(
+        matches!(app.server_state(), Server::Connecting),
+        "must remain Connecting during server restart, not drop to Down"
+    );
+    assert!(app.switching() && app.waits_for_the_engine());
+    let _ = app.update(Message::Connected(Err(fllm_app::models::NO_MODEL.into())));
+    assert!(matches!(app.server_state(), Server::NoModel));
+    assert!(!app.switching());
+}
+
+#[test]
+fn restart_server_starts_switch_wait_and_clears_after_restart() {
+    let (mut app, _dir) = app();
+    let _ = app.update(Message::RestartServer);
+    assert!(app.switching() && app.waits_for_the_engine());
+    let _ = app.update(Message::RestartDone(Ok(())));
+    assert!(app.switching() && app.waits_for_the_engine());
+    let _ = app.update(Message::SwitchProbe(Err("restarting".into())));
+    let _ = app.update(Message::SwitchProbe(Ok(status("Old Model", false))));
+    assert!(!app.waits_for_the_engine());
+    let _ = app.update(Message::Connected(Ok(ModelInfo::new("old", 4096))));
+    assert!(!app.switching());
+}
+
+#[test]
+fn switch_probe_surfaces_setup_error_instead_of_hanging() {
+    let (mut app, _dir) = app();
+    let _ = app.update(Message::LoadModel("/m/broken.gguf".into()));
+    let _ = app.update(Message::SwitchProbe(Err("down".into())));
+    let _ = app.update(Message::SwitchProbe(Ok(Status {
+        setup: true,
+        setup_error: "CUDA out of memory".into(),
+        ..Default::default()
+    })));
+    assert!(!app.waits_for_the_engine());
+    assert!(app.models().error.as_deref().is_some_and(|e| e.contains("CUDA out of memory")));
+    assert!(app.toast.as_deref().is_some_and(|t| t.contains("CUDA out of memory")));
+    let _ = app.update(Message::Connected(Err(fllm_app::models::NO_MODEL.into())));
+    assert!(!app.switching());
+}
+

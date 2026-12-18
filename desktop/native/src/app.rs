@@ -666,6 +666,7 @@ pub struct App {
     editing: Option<usize>,
     /// The server this app started itself (stopped when the app ends), and why it did not, when it did not.
     sidecar: Option<crate::sidecar::Sidecar>,
+    sidecar_stdin: Option<std::process::ChildStdin>,
     sidecar_note: Option<String>,
     /// A load, unload or restart is under way: the server is away for a moment and the window says so instead of "no server".
     switching: bool,
@@ -766,6 +767,7 @@ pub enum Message {
     /// The status of the engine, asked every half second while a switch of the model waits for it.
     SwitchProbe(Result<models::Status, String>),
     UnloadModel,
+    StartLocalServer,
     Pull(String),
     /// The text of the card *Add a model*, and the dialog *Choose a model* behind it.
     LocalPath(String),
@@ -790,6 +792,7 @@ pub enum Message {
     DownloadAction(u64, &'static str),
     /// A load, unload, download or download action is done (or failed with this message).
     ModelAction(Result<String, String>),
+    ModelsTool(models::ModelsToolMsg),
     SamplingManual(bool),
     /// The shape the answer must hold to (the Studio's selConstraint).
     SamplingConstraint(String),
@@ -799,6 +802,7 @@ pub enum Message {
     SamplingSpecEdit(Action),
     /// Whether every answer shows its token probabilities (the Studio's chkLogprobs).
     SamplingLogprobs(bool),
+    SamplingIgnoreEos(bool),
     Temperature(f32),
     TopP(f32),
     SystemCustom(bool),
@@ -1497,9 +1501,10 @@ pub struct ToolRoundResult {
 impl App {
     pub fn new() -> (App, Task<Message>) {
         let data = store::data_file();
-        let (base, sidecar, note) = crate::sidecar::choose(&data.with_file_name("server.log"));
+        let (base, sidecar, sidecar_stdin, note) = crate::sidecar::choose_managed(&data.with_file_name("server.log"));
         let (mut app, task) = App::with(base, data);
         app.sidecar = sidecar;
+        app.sidecar_stdin = sidecar_stdin;
         app.sidecar_note = note;
         // a server the app just started needs a moment: look every second until it answers
         app.switching = app.sidecar.is_some();
@@ -1519,7 +1524,7 @@ impl App {
 
     /// Whether this app started the server it talks to.
     pub fn owns_server(&self) -> bool {
-        self.sidecar.is_some()
+        self.sidecar.is_some() || self.sidecar_stdin.is_some()
     }
 
     pub fn with(base: String, data_file: PathBuf) -> (App, Task<Message>) {
@@ -1798,6 +1803,7 @@ impl App {
             first_start,
             tour_pending: false,
             sidecar: None,
+            sidecar_stdin: None,
             sidecar_note: None,
         };
         app.system_editor = Content::with_text(&app.store.prefs.system_prompt);
@@ -2184,6 +2190,7 @@ impl App {
             Message::Connected(Ok(model)) => {
                 self.server = Server::Ready(model);
                 self.switching = false;
+                self.models.busy = None;
                 // the first start of the program shows the tour, once, after the hardware is known (the Studio
                 // waits for it too). Only the first answer of the server since the start counts, and only when the program
                 // found no data of its own: a model that is switched, a server that comes back or a data file that was
@@ -2205,6 +2212,7 @@ impl App {
             Message::Connected(Err(e)) if e == models::NO_MODEL => {
                 self.server = Server::NoModel;
                 self.switching = false;
+                self.models.busy = None;
                 Task::none()
             }
             Message::Create(msg) => create::update(&mut self.create, &self.base, msg),
@@ -2478,6 +2486,11 @@ impl App {
             }
             Message::SamplingLogprobs(v) => {
                 self.store.prefs.sampling.logprobs = v;
+                self.save();
+                Task::none()
+            }
+            Message::SamplingIgnoreEos(v) => {
+                self.store.prefs.sampling.ignore_eos = v;
                 self.save();
                 Task::none()
             }
@@ -3840,6 +3853,10 @@ impl App {
                 Task::perform(models::pull(self.base.clone(), model, quant), Message::ModelAction)
             }
             Message::HeroChosen(Ok((path, _))) => {
+                self.models.busy = Some(path.clone());
+                self.models.error = None;
+                self.switching = true;
+                self.switch_wait = Some(SwitchWait::new(self.loaded_name(), false));
                 Task::perform(models::load(self.base.clone(), path), Message::ModelAction)
             }
             Message::HeroChosen(Err(_)) => Task::none(),
@@ -6885,7 +6902,12 @@ impl App {
                 Task::none()
             }
             Message::Connected(Err(e)) => {
-                self.server = Server::Down(e);
+                if self.switching || self.switch_wait.is_some() {
+                    self.server = Server::Connecting;
+                } else {
+                    self.switching = false;
+                    self.server = Server::Down(e);
+                }
                 Task::none()
             }
             Message::Retry => {
@@ -6919,15 +6941,18 @@ impl App {
                         }
                     }
                 }
-                // the server that the app started may have ended on its own (a port taken, a binary that refuses its arguments)
+                // the server that the app started may have ended on its own (a port taken, a binary that refuses its arguments);
+                // during an intentional load/unload/restart the old sidecar exits so the replacement can take over the port
                 if let Some(s) = self.sidecar.as_mut() {
                     if !s.running() {
                         self.sidecar = None;
-                        self.switching = false;
-                        self.sidecar_note = Some(format!("The server that the app started has ended. Its output is in {}.", self.data_file.with_file_name("server.log").display()));
+                        if !(self.switching || self.switch_wait.is_some()) {
+                            self.switching = false;
+                            self.sidecar_note = Some(format!("The server that the app started has ended. Its output is in {}.", self.data_file.with_file_name("server.log").display()));
+                        }
                     }
                 }
-                if matches!(self.server, Server::Down(_)) {
+                if matches!(self.server, Server::Down(_)) || (self.switching && self.switch_wait.is_none() && matches!(self.server, Server::Connecting)) {
                     return Task::batch([sync, self.update(Message::Retry)]);
                 }
                 sync
@@ -7417,20 +7442,25 @@ impl App {
             Message::RestartServer => {
                 self.engine.restarting = true;
                 self.switching = true;
+                self.switch_wait = Some(SwitchWait::new(self.loaded_name(), false));
                 Task::perform(engine_settings::restart(self.base.clone()), Message::RestartDone)
             }
             Message::RestartDone(result) => {
                 self.engine.restarting = false;
                 match result {
                     Ok(()) => {
-                        // the server is gone for a moment: the window waits for it like for any server that is not there yet
+                        // the server is gone for a moment: wait via switch_probe until the new server answers
                         self.engine.restart_needed = false;
                         self.engine.loaded = false;
                         self.server = Server::Connecting;
-                        let base = self.base.clone();
-                        Task::perform(async move { api::fetch_model(&base).await }, Message::Connected)
+                        if let Some(w) = self.switch_wait.as_mut() {
+                            w.started = std::time::Instant::now();
+                        }
+                        Task::perform(switch_probe(self.base.clone()), Message::SwitchProbe)
                     }
                     Err(e) => {
+                        self.switching = false;
+                        self.switch_wait = None;
                         self.engine.error = Some(e);
                         Task::none()
                     }
@@ -7570,8 +7600,10 @@ impl App {
                 self.picker_open = false;
                 self.switching = true;
                 self.switch_wait = Some(SwitchWait::new(self.loaded_name(), false));
-                Task::perform(models::load(self.base.clone(), reference), Message::ModelAction)
+                let opts = self.models.opts.to_json();
+                Task::perform(models::load_with_options(self.base.clone(), reference, opts), Message::ModelAction)
             }
+            Message::ModelsTool(m) => models::update_tools(&mut self.models, &self.base, m),
             Message::UnloadModel => {
                 if self.models.busy.is_some() || self.live.is_some() {
                     return Task::none();
@@ -7582,6 +7614,21 @@ impl App {
                 self.switching = true;
                 self.switch_wait = Some(SwitchWait::new(self.loaded_name(), true));
                 Task::perform(models::unload(self.base.clone()), Message::ModelAction)
+            }
+            Message::StartLocalServer => {
+                let log = self.data_file.with_file_name("server.log");
+                let (base, sidecar, sidecar_stdin, note) = crate::sidecar::choose_managed(&log);
+                self.base = base;
+                self.sidecar = sidecar;
+                self.sidecar_stdin = sidecar_stdin;
+                self.sidecar_note = note;
+                if self.sidecar.is_some() || self.sidecar_note.is_none() {
+                    self.switching = true;
+                    self.server = Server::Connecting;
+                    let url = self.base.clone();
+                    return Task::perform(async move { api::fetch_model(&url).await }, Message::Connected);
+                }
+                Task::none()
             }
             Message::Pull(id) => {
                 let Some(entry) = self.models.overview.catalog.iter().find(|e| e.id == id) else { return Task::none() };
@@ -7605,6 +7652,13 @@ impl App {
                 match &answer {
                     Err(_) => wait.saw_down = true,
                     Ok(status) => {
+                        if status.setup && !status.setup_error.is_empty() {
+                            let msg = format!("The model could not be loaded: {}", status.setup_error);
+                            self.models.error = Some(msg.clone());
+                            self.toast = Some(msg);
+                            self.switch_wait = None;
+                            return self.after_switch();
+                        }
                         // the model of the status is not the one that was there, or the server has no model any more (an unload)
                         let changed = if wait.unload { status.setup } else { status.model_name != wait.before };
                         // an engine that restarted faster than the polls could see is taken as back after a while
@@ -8138,7 +8192,11 @@ impl App {
     pub fn subscription(&self) -> Subscription<Message> {
         // a server that was told to switch its model is back within seconds: look more often then
         let every = if self.switching { 1 } else { 4 };
-        let retry = if matches!(self.server, Server::Down(_)) { time::every(Duration::from_secs(every)).map(|_| Message::Tick) } else { Subscription::none() };
+        let retry = if matches!(self.server, Server::Down(_)) || (self.switching && matches!(self.server, Server::Connecting)) {
+            time::every(Duration::from_secs(every)).map(|_| Message::Tick)
+        } else {
+            Subscription::none()
+        };
         // the mailbox follows this chat: the badge has to show what waits in the workspace
         let inbox = if self.current.is_some() && self.code.workspace.is_some() {
             time::every(Duration::from_secs(4)).map(|_| Message::InboxRefresh)
@@ -8151,7 +8209,7 @@ impl App {
         } else {
             Subscription::none()
         };
-        let poll = if (self.page == View::Models && !matches!(self.server, Server::Down(_))) || self.models.any_active() {
+        let poll = if !self.switching && ((self.page == View::Models && !matches!(self.server, Server::Down(_))) || self.models.any_active()) {
             time::every(Duration::from_secs(1)).map(|_| Message::Poll)
         } else {
             Subscription::none()
@@ -8523,13 +8581,14 @@ impl App {
 
 
     fn main(&self, t: Tokens) -> Element<'_, Message> {
-        if self.page == View::Models && !matches!(self.server, Server::Down(_)) {
+        let up_or_switching = !matches!(self.server, Server::Down(_)) || self.switching;
+        if self.page == View::Models && up_or_switching {
             return models::page(&self.models, t, matches!(self.server, Server::NoModel));
         }
-        if self.page == View::Create && !matches!(self.server, Server::Down(_)) {
+        if self.page == View::Create && up_or_switching {
             return create::page(&self.create, t);
         }
-        if self.page == View::Code && !matches!(self.server, Server::Down(_)) {
+        if self.page == View::Code && up_or_switching {
             return code::page(
             &self.code,
             t,
@@ -10479,12 +10538,25 @@ impl App {
     }
 
     fn offline<'a>(&'a self, t: Tokens, reason: &'a str) -> Element<'a, Message> {
+        let mut actions = row![
+            button(text("Try again").size(14)).on_press(Message::Retry).padding([8, 18]).style(theme::primary_button(t)),
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center);
+        if std::env::var_os("FLLM_URL").is_none() && crate::sidecar::locate().is_some() {
+            actions = actions.push(
+                button(text("Start local server").size(14))
+                    .on_press(Message::StartLocalServer)
+                    .padding([8, 18])
+                    .style(theme::secondary_button(t)),
+            );
+        }
         let card = column![
             text("No fLLM server found").size(22).font(bold()),
             text(format!("The window needs a running server at {}. Start one with `fllm-rs studio` (or `fllm-rs serve --model …`), or point the window at another with FLLM_URL.", self.base)).size(14).color(t.fg_soft),
             text(reason).size(12).color(t.muted),
             text(self.sidecar_note.clone().unwrap_or_default()).size(12).color(t.muted),
-            button(text("Try again").size(14)).on_press(Message::Retry).padding([8, 18]).style(theme::primary_button(t)),
+            actions,
         ]
         .spacing(10)
         .align_x(Alignment::Start)

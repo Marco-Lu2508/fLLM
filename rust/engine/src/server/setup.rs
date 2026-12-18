@@ -56,6 +56,7 @@ fn router(context: Arc<http::HttpContext>) -> Router {
         .route("/api/studio/hf-files", get(api::studio::hf_files))
         .route("/api/studio/models/pull", post(api::studio::pull_model))
         .route("/api/studio/models/load", post(api::studio::load_model))
+        .route("/api/studio/models/unload", post(api::studio_ops::unload_model_setup))
         .route("/api/studio/models/search", get(api::studio::search_models))
         .route("/api/studio/models/progress", get(api::studio::model_progress))
         .route("/api/studio/models/cache", delete(api::studio::delete_cached_model))
@@ -187,5 +188,24 @@ mod tests {
         assert_eq!(code, 200);
         assert!(hub["loaded"].is_null());
         assert!(hub["catalog"].as_array().is_some_and(|c| !c.is_empty()));
+    }
+
+    #[tokio::test]
+    async fn setup_router_handles_idempotent_unload() {
+        let app = router(http::HttpContext::new(options::HttpOptions::default()));
+        let request = Request::builder()
+            .method("POST")
+            .uri("/api/studio/models/unload")
+            .header("host", "127.0.0.1:8000")
+            .header("content-type", "application/json")
+            .extension(http::ClientAddr("127.0.0.1:50000".parse().unwrap()))
+            .body(Body::from("{}"))
+            .unwrap();
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status().as_u16(), 200);
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["status"], "ok");
+        assert_eq!(body["already_unloaded"], true);
     }
 }
