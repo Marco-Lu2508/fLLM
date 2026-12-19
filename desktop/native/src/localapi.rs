@@ -166,15 +166,17 @@ pub async fn delete_key(base: String, id: String) -> Result<serde_json::Value, S
 
 /// The routes of the tester, as the select of `shell.html` offers them: the value
 /// (`METHOD:path`, what the window sends) and the label (what the row shows).
-pub const ROUTES: [(&str, &str); 8] = [
+pub const ROUTES: [(&str, &str); 10] = [
     ("POST:/v1/chat/completions", "POST /v1/chat/completions (OpenAI Chat)"),
+    ("POST:/v1/chat/completions/render", "POST /v1/chat/completions/render (Template & Token IDs)"),
     ("POST:/v1/messages", "POST /v1/messages (Anthropic Messages)"),
     ("POST:/v1/responses", "POST /v1/responses (OpenAI Responses)"),
     ("POST:/api/chat", "POST /api/chat (Ollama Chat)"),
     ("POST:/v1/embeddings", "POST /v1/embeddings (Embeddings)"),
     ("POST:/v1/rerank", "POST /v1/rerank (Document Reranker)"),
     ("GET:/v1/models", "GET /v1/models (Models List)"),
-    ("GET:/props", "GET:/props (llama.cpp Server Properties)"),
+    ("GET:/props", "GET /props (llama.cpp Server Properties)"),
+    ("GET:/admin/prefix-cache", "GET /admin/prefix-cache (Prefix & StateTier Stats)"),
 ];
 
 /// What the request box holds for one of those routes when nothing was typed yet
@@ -183,6 +185,7 @@ pub fn route_sample(route: &str, model: &str) -> String {
     let m = if model.is_empty() { "your-model" } else { model };
     let body = match route {
         "POST:/v1/chat/completions" => serde_json::json!({"model": m, "messages": [{"role": "user", "content": "Hello! Answer briefly."}], "max_tokens": 48}),
+        "POST:/v1/chat/completions/render" => serde_json::json!({"model": m, "messages": [{"role": "user", "content": "Hello!"}], "chat_template_kwargs": {"enable_thinking": true}}),
         "POST:/v1/messages" => serde_json::json!({"model": m, "max_tokens": 48, "messages": [{"role": "user", "content": "Hello via Anthropic API!"}]}),
         "POST:/v1/responses" => serde_json::json!({"model": m, "input": "Three facts about Rust.", "max_output_tokens": 48}),
         "POST:/api/chat" => serde_json::json!({"model": m, "stream": false, "messages": [{"role": "user", "content": "Hello via Ollama API!"}]}),
@@ -887,13 +890,15 @@ mod tests {
         assert_eq!(limit_line(Some(60)), "60 per minute");
     }
 
-    /// The label of a route and the value behind it go together, and the select offers all eight.
+    /// The label of a route and the value behind it go together, and the select offers all ten.
     #[test]
-    fn the_select_offers_the_eight_routes_of_the_studio() {
+    fn the_select_offers_the_ten_routes_of_the_studio() {
         let labels = route_labels();
         assert_eq!(labels.len(), ROUTES.len());
         assert_eq!(labels[0], "POST /v1/chat/completions (OpenAI Chat)");
-        assert_eq!(labels[7], "GET:/props (llama.cpp Server Properties)");
+        assert_eq!(labels[1], "POST /v1/chat/completions/render (Template & Token IDs)");
+        assert_eq!(labels[8], "GET /props (llama.cpp Server Properties)");
+        assert_eq!(labels[9], "GET /admin/prefix-cache (Prefix & StateTier Stats)");
         for (value, label) in ROUTES {
             assert_eq!(route_label(value), label, "{value}");
             assert_eq!(route_value(label), value, "{label}");
@@ -918,6 +923,8 @@ mod tests {
         // the two GET routes take no body
         assert_eq!(route_sample("GET:/v1/models", "m"), "");
         assert_eq!(route_sample("GET:/props", "m"), "");
+        assert_eq!(route_sample("GET:/admin/prefix-cache", "m"), "");
+        assert!(route_sample("POST:/v1/chat/completions/render", "m").contains("chat_template_kwargs"));
         assert!(route_sample("POST:/v1/embeddings", "m").contains("SIMD Kernels"), "the two inputs of the Studio");
     }
 
