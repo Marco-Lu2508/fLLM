@@ -125,9 +125,69 @@ pub struct ModelsState {
     /// What the server found out about the model the options are for (`models/inspect`), for the memory estimate under the options.
     pub estimate_facts: Option<crate::modelpicker::Facts>,
     pub estimate_busy: bool,
+    /// The search of Hugging Face (`models/search`): the box, what it found, and a line for why it found nothing.
+    pub hf_query: String,
+    pub hf_hits: Vec<HfHit>,
+    pub hf_searching: bool,
+    pub hf_search_note: Option<String>,
+    /// A model that is asked about before it is deleted: (shown name, reference, where it came from).
+    pub delete_ask: Option<(String, String, String)>,
     /// Pure-Rust GGUF conversion / requantization drawer.
     pub show_convert: bool,
     pub convert: ConvertDraft,
+}
+
+/// One repository of the Hugging Face search.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct HfHit {
+    pub id: String,
+    pub downloads: u64,
+    pub likes: u64,
+}
+
+/// Reads the answer of `GET /api/studio/models/search`.
+pub fn parse_hf_hits(v: &Value) -> Vec<HfHit> {
+    v.get("results")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(|r| {
+                    Some(HfHit {
+                        id: r.get("id")?.as_str()?.to_string(),
+                        downloads: r.get("downloads").and_then(Value::as_u64).unwrap_or(0),
+                        likes: r.get("likes").and_then(Value::as_u64).unwrap_or(0),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The words under a hit: how often it was downloaded and liked.
+pub fn hit_facts(h: &HfHit) -> String {
+    let short = |n: u64| if n >= 1_000_000 { format!("{:.1}M", n as f64 / 1e6) } else if n >= 1_000 { format!("{:.1}k", n as f64 / 1e3) } else { n.to_string() };
+    format!("{} downloads · {} likes", short(h.downloads), short(h.likes))
+}
+
+/// Which request takes a model away: a download is removed from the cache by its name, a file the user added is only taken off the list
+/// (the file stays on disk), what other programs found is not ours to delete.
+pub fn delete_request(where_: &str, reference: &str) -> Option<(&'static str, Value)> {
+    match where_ {
+        "downloaded" => Some(("/api/studio/models/cache", json!({ "name": reference }))),
+        "added" => Some(("/api/studio/models/local", json!({ "path": reference }))),
+        _ => None,
+    }
+}
+
+pub async fn search_hf(base: String, query: String) -> Result<Vec<HfHit>, String> {
+    let q: String = query.trim().chars().map(|c| if c.is_ascii_alphanumeric() || "-_.".contains(c) { c.to_string() } else { format!("%{:02X}", c as u32 & 0xFF) }).collect();
+    let v = get_json(&base, &format!("/api/studio/models/search?q={q}")).await?;
+    Ok(parse_hf_hits(&v))
+}
+
+pub async fn delete_model(base: String, where_: String, reference: String) -> Result<(), String> {
+    let Some((path, body)) = delete_request(&where_, &reference) else { return Err("This model belongs to another program; delete it there.".into()) };
+    delete_json(&base, path, body, "The server did not answer.").await.map(|_| ())
 }
 
 #[derive(Debug, Clone, Default)]
@@ -292,8 +352,17 @@ pub enum ModelsToolMsg {
     ToggleOptions,
     OptField(&'static str, String),
     ResetOptions,
+    HfQuery(String),
+    HfSearch,
+    HfSearched(Result<Vec<HfHit>, String>),
+    /// A hit was chosen: the dialog *Choose a model* opens with its name (files and quantizations are listed there).
+    HfUse(String),
+    AskDelete(String, String, String),
+    CancelDelete,
+    ConfirmDelete,
+    Deleted(Result<(), String>),
     Estimate,
-    Estimated(Result<crate::modelpicker::Facts, String>),
+    Estimated(Result<Box<crate::modelpicker::Facts>, String>),
     AutoTune,
     AutoTuneDone(Result<(Value, String), String>),
     ToggleConvert,
@@ -1753,6 +1822,37 @@ pub fn update_tools(s: &mut ModelsState, base: &str, msg: ModelsToolMsg) -> iced
             iced::Task::none()
         }
         ModelsToolMsg::ResetOptions => { s.opts = LoadOptionsDraft::default(); iced::Task::none() }
+        ModelsToolMsg::HfQuery(v) => { s.hf_query = v; iced::Task::none() }
+        ModelsToolMsg::HfSearch => {
+            if s.hf_searching || s.hf_query.trim().is_empty() { return iced::Task::none(); }
+            s.hf_searching = true;
+            s.hf_search_note = None;
+            iced::Task::perform(search_hf(base.to_owned(), s.hf_query.clone()), |r| Message::ModelsTool(ModelsToolMsg::HfSearched(r)))
+        }
+        ModelsToolMsg::HfSearched(r) => {
+            s.hf_searching = false;
+            match r {
+                Ok(h) => { s.hf_search_note = h.is_empty().then(|| "Nothing with GGUF files found for this search.".to_string()); s.hf_hits = h; }
+                Err(e) => { s.hf_hits.clear(); s.hf_search_note = Some(e); }
+            }
+            iced::Task::none()
+        }
+        ModelsToolMsg::HfUse(id) => {
+            s.local_path = id.clone();
+            iced::Task::done(Message::Mp(crate::modelpicker::MpMsg::Open(id)))
+        }
+        ModelsToolMsg::AskDelete(name, reference, where_) => { s.delete_ask = Some((name, reference, where_)); iced::Task::none() }
+        ModelsToolMsg::CancelDelete => { s.delete_ask = None; iced::Task::none() }
+        ModelsToolMsg::ConfirmDelete => {
+            let Some((_, reference, where_)) = s.delete_ask.take() else { return iced::Task::none() };
+            iced::Task::perform(delete_model(base.to_owned(), where_, reference), |r| Message::ModelsTool(ModelsToolMsg::Deleted(r)))
+        }
+        ModelsToolMsg::Deleted(r) => {
+            match r {
+                Ok(()) => { s.error = None; iced::Task::perform(fetch_overview(base.to_owned()), Message::OverviewLoaded) }
+                Err(e) => { s.error = Some(e); iced::Task::none() }
+            }
+        }
         ModelsToolMsg::Estimate => {
             if s.estimate_busy { return iced::Task::none(); }
             let model = s.overview.loaded.clone()
@@ -1763,12 +1863,12 @@ pub fn update_tools(s: &mut ModelsState, base: &str, msg: ModelsToolMsg) -> iced
                 return iced::Task::none();
             }
             s.estimate_busy = true;
-            iced::Task::perform(crate::modelpicker::inspect(base.to_owned(), model), |r| Message::ModelsTool(ModelsToolMsg::Estimated(r)))
+            iced::Task::perform(crate::modelpicker::inspect(base.to_owned(), model), |r| Message::ModelsTool(ModelsToolMsg::Estimated(r.map(Box::new))))
         }
         ModelsToolMsg::Estimated(r) => {
             s.estimate_busy = false;
             match r {
-                Ok(f) if f.ok => s.estimate_facts = Some(f),
+                Ok(f) if f.ok => s.estimate_facts = Some(*f),
                 Ok(f) => { s.estimate_facts = None; s.opts.tune_note = Some(if f.problem.is_empty() { "The model could not be inspected.".into() } else { f.problem }); }
                 Err(e) => { s.estimate_facts = None; s.opts.tune_note = Some(e); }
             }
@@ -1999,9 +2099,46 @@ pub fn page<'a>(s: &'a ModelsState, t: Tokens, nothing_loaded: bool) -> Element<
         } else {
             small_button(t, if s.busy.as_deref() == Some(m.reference.as_str()) { "Loading…" } else { "Load" }, s.busy.is_none().then(|| Message::LoadModel(m.reference.clone())), true)
         };
+        let action: Element<'_, Message> = if !is_loaded && delete_request(&m.where_, &m.reference).is_some() {
+            let asking = s.delete_ask.as_ref().is_some_and(|(_, r, _)| *r == m.reference);
+            if asking {
+                row![
+                    text(if m.where_ == "added" { "Take off the list?" } else { "Delete the download?" }).size(12).color(t.muted),
+                    small_button(t, "Yes", Some(Message::ModelsTool(ModelsToolMsg::ConfirmDelete)), true),
+                    small_button(t, "No", Some(Message::ModelsTool(ModelsToolMsg::CancelDelete)), false),
+                ].spacing(8).align_y(Alignment::Center).into()
+            } else {
+                row![
+                    action,
+                    small_button(t, if m.where_ == "added" { "Remove" } else { "Delete" }, s.busy.is_none().then(|| Message::ModelsTool(ModelsToolMsg::AskDelete(m.name.clone(), m.reference.clone(), m.where_.clone()))), false),
+                ].spacing(8).align_y(Alignment::Center).into()
+            }
+        } else {
+            action
+        };
         here = here.push(line(t, m.name.clone(), size(m.bytes), action));
     }
     content = content.push(card(t, "On this computer", here.into()));
+
+    // search Hugging Face (`models/search`): a hit opens the dialog that lists its files
+    let mut found = column![
+        row![
+            text_input("Search Hugging Face for GGUF models, e.g. qwen3 4b", &s.hf_query)
+                .on_input(|v| Message::ModelsTool(ModelsToolMsg::HfQuery(v)))
+                .on_submit(Message::ModelsTool(ModelsToolMsg::HfSearch))
+                .size(13)
+                .padding([8, 12])
+                .width(Length::Fill),
+            small_button(t, if s.hf_searching { "Searching…" } else { "Search" }, (!s.hf_searching && !s.hf_query.trim().is_empty()).then_some(Message::ModelsTool(ModelsToolMsg::HfSearch)), true),
+        ].spacing(8).align_y(Alignment::Center),
+    ].spacing(8);
+    if let Some(note) = &s.hf_search_note {
+        found = found.push(text(note.as_str()).size(12).color(t.muted));
+    }
+    for hit in &s.hf_hits {
+        found = found.push(line(t, hit.id.clone(), hit_facts(hit), small_button(t, "Choose…", Some(Message::ModelsTool(ModelsToolMsg::HfUse(hit.id.clone()))), true)));
+    }
+    content = content.push(card(t, "Find on Hugging Face", found.into()));
 
     // add a model of this computer (`localFileCard`): the dialog checks it before anything is loaded
     let local = column![
@@ -2381,9 +2518,7 @@ mod tests {
 
     #[test]
     fn estimate_adds_weights_memory_and_margin_like_the_page() {
-        let mut o = LoadOptionsDraft::default();
-        o.context = "4096".into();
-        o.max_seqs = "2".into();
+        let mut o = LoadOptionsDraft { context: "4096".into(), max_seqs: "2".into(), ..Default::default() };
         let e = load_estimate(&estimate_facts(), &o, 24 << 30).unwrap();
         assert_eq!(e.kv, Some(8192 * 2 * 4096 * 2));
         assert_eq!(e.total, e.weights + e.kv.unwrap() + e.margin);
@@ -2405,18 +2540,30 @@ mod tests {
         let mut f = estimate_facts();
         f.kv_elems_per_token = 0;
         assert_eq!(load_estimate(&f, &o, 40 << 30).unwrap().kv, None);
-        let mut long = LoadOptionsDraft::default();
-        long.context = "65536".into();
+        let long = LoadOptionsDraft { context: "65536".into(), ..Default::default() };
         assert!(load_estimate(&estimate_facts(), &long, 80 << 30).unwrap().over_trained);
     }
 
     #[test]
+    fn hf_hits_are_read_and_described() {
+        let v = json!({"results": [{"id": "a/b-GGUF", "downloads": 1_250_000u64, "likes": 42}, {"nope": 1}, {"id": "c/d", "downloads": 900}]});
+        let hits = parse_hf_hits(&v);
+        assert_eq!(hits.len(), 2, "an entry without an id is left out");
+        assert_eq!(hit_facts(&hits[0]), "1.2M downloads · 42 likes");
+        assert_eq!(hit_facts(&hits[1]), "900 downloads · 0 likes");
+        assert!(parse_hf_hits(&json!({})).is_empty());
+    }
+
+    #[test]
+    fn only_our_own_models_can_be_deleted() {
+        assert_eq!(delete_request("downloaded", "qwen3:4b").unwrap(), ("/api/studio/models/cache", json!({"name": "qwen3:4b"})));
+        assert_eq!(delete_request("added", "/m/x.gguf").unwrap(), ("/api/studio/models/local", json!({"path": "/m/x.gguf"})));
+        assert!(delete_request("LM Studio", "/m/y.gguf").is_none());
+    }
+
+    #[test]
     fn new_load_options_are_sent_when_set() {
-        let mut d = LoadOptionsDraft::default();
-        d.npu_mode = "prefill".into();
-        d.speculative_tokens = "4".into();
-        d.speculative_window = "64".into();
-        d.multi_step = "auto".into();
+        let d = LoadOptionsDraft { npu_mode: "prefill".into(), speculative_tokens: "4".into(), speculative_window: "64".into(), multi_step: "auto".into(), ..Default::default() };
         let v = d.to_json().unwrap();
         assert_eq!((v["npu_mode"].as_str(), v["speculative_tokens"].as_str(), v["speculative_window"].as_str()), (Some("prefill"), Some("4"), Some("64")));
         assert!(v.get("multi_step").is_none(), "auto is left out");

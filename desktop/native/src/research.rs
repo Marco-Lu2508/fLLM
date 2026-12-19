@@ -708,7 +708,7 @@ pub async fn prepare(
                         entry.date = find_date(&text);
                         let doc = rag::IndexedDoc { id: "1", name: &entry.title, text: &text };
                         let mut index = rag::build_index(&[doc]);
-                        let mut found = crate::search::hybrid_search(&base, &mut index, &full_query, k).await;
+                        let mut found = crate::search::hybrid_search(base, &mut index, &full_query, k).await;
                         if found.is_empty() {
                             found = rag::opening(&index, k.min(3));
                         }
