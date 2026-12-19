@@ -543,6 +543,12 @@ pub struct Sampling {
     pub ignore_eos: bool,
     #[serde(default)]
     pub truncate_prompt_tokens: u32,
+    /// Which end of a too long prompt is cut: `left` (the oldest tokens, the default) or `right`.
+    #[serde(default)]
+    pub truncation_side: String,
+    /// The server reports the token counts with every chunk, not only at the end.
+    #[serde(default)]
+    pub continuous_usage_stats: bool,
     #[serde(default)]
     pub priority: i32,
 }
@@ -570,6 +576,8 @@ impl Default for Sampling {
             min_tokens: 0,
             ignore_eos: false,
             truncate_prompt_tokens: 0,
+            truncation_side: String::new(),
+            continuous_usage_stats: false,
             priority: 0,
         }
     }
@@ -641,6 +649,10 @@ impl Sampling {
         }
         if self.truncate_prompt_tokens > 0 {
             m.insert("truncate_prompt_tokens".into(), json!(self.truncate_prompt_tokens));
+            m.insert("truncation_side".into(), json!(if self.truncation_side == "right" { "right" } else { "left" }));
+        }
+        if self.continuous_usage_stats {
+            m.insert("stream_options".into(), json!({ "include_usage": true, "continuous_usage_stats": true }));
         }
         if self.priority != 0 {
             m.insert("priority".into(), json!(self.priority));
@@ -851,6 +863,20 @@ pub fn title_from(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn truncation_side_and_usage_stats_travel_with_the_request() {
+        let off = Sampling::default().fields();
+        assert!(off.get("truncation_side").is_none() && off.get("stream_options").is_none());
+        let s = Sampling { truncate_prompt_tokens: 2048, ..Default::default() };
+        assert_eq!(s.fields()["truncation_side"], "left", "left is the default side");
+        let s = Sampling { truncate_prompt_tokens: 2048, truncation_side: "right".into(), continuous_usage_stats: true, ..Default::default() };
+        let f = s.fields();
+        assert_eq!(f["truncation_side"], "right");
+        assert_eq!(f["stream_options"], serde_json::json!({"include_usage": true, "continuous_usage_stats": true}));
+        let old: Sampling = serde_json::from_str("{}").unwrap();
+        assert!(old.truncation_side.is_empty() && !old.continuous_usage_stats, "saved settings without the fields still load");
+    }
+
     use super::*;
 
     #[test]

@@ -803,6 +803,8 @@ pub enum Message {
     /// Whether every answer shows its token probabilities (the Studio's chkLogprobs).
     SamplingLogprobs(bool),
     SamplingIgnoreEos(bool),
+    SamplingTruncationSide(&'static str),
+    SamplingContinuousUsage(bool),
     Temperature(f32),
     TopP(f32),
     SystemCustom(bool),
@@ -2498,6 +2500,16 @@ impl App {
             }
             Message::SamplingIgnoreEos(v) => {
                 self.store.prefs.sampling.ignore_eos = v;
+                self.save();
+                Task::none()
+            }
+            Message::SamplingTruncationSide(v) => {
+                self.store.prefs.sampling.truncation_side = v.to_string();
+                self.save();
+                Task::none()
+            }
+            Message::SamplingContinuousUsage(v) => {
+                self.store.prefs.sampling.continuous_usage_stats = v;
                 self.save();
                 Task::none()
             }

@@ -1247,6 +1247,24 @@ pub fn page<'a>(
                 ]),
             ))
             .push(setting(t, "Truncate prompt tokens", "Keep only the last N prompt tokens when input exceeds N. Empty: off.", small_input(t, "off", &sampling.truncate_prompt_tokens, Field::TruncatePromptTokens, 120.0)))
+            .push(setting(
+                t,
+                "Truncation side",
+                "Which end of the prompt is cut when it is longer than the limit above: the oldest tokens (left) or the newest (right).",
+                segmented(t, vec![
+                    ("Left", prefs.sampling.truncation_side != "right", Message::SamplingTruncationSide("left")),
+                    ("Right", prefs.sampling.truncation_side == "right", Message::SamplingTruncationSide("right")),
+                ]),
+            ))
+            .push(setting(
+                t,
+                "Continuous usage stats",
+                "The server reports token counts with every streamed chunk, not only at the end.",
+                segmented(t, vec![
+                    ("Off", !prefs.sampling.continuous_usage_stats, Message::SamplingContinuousUsage(false)),
+                    ("On", prefs.sampling.continuous_usage_stats, Message::SamplingContinuousUsage(true)),
+                ]),
+            ))
             .push(setting(t, "Request priority", "Scheduler queue priority (-1000..1000; lower or higher per server policy). Empty: 0.", small_input(t, "0", &sampling.priority, Field::Priority, 110.0)))
             .push(setting(t, "Seed", "The same seed and settings give the same answer. Empty: random.", small_input(t, "random", &sampling.seed, Field::Seed, 140.0)))
             .push(setting(t, "Stop words", "The answer ends when one of these appears; separate them with commas.", small_input(t, "none", &sampling.stop, Field::Stop, 240.0)))
