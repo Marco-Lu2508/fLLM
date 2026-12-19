@@ -103,6 +103,8 @@ pub struct Facts {
     pub architecture: String,
     pub quantization: String,
     pub context_length: u64,
+    /// Key plus value elements the attention layers store per token (0 when the file does not say).
+    pub kv_elems_per_token: u64,
     pub fits: Option<bool>,
     pub problem: String,
     pub fix: String,
@@ -126,6 +128,7 @@ pub fn parse_facts(v: &Value) -> Facts {
         architecture: s("architecture"),
         quantization: s("quantization"),
         context_length: u("context_length"),
+        kv_elems_per_token: u("kv_elems_per_token"),
         fits: v.get("fits").and_then(Value::as_bool),
         problem: s("problem"),
         fix: s("fix"),

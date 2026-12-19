@@ -122,6 +122,9 @@ pub struct ModelsState {
     /// Optional load arguments + hardware auto-tune draft.
     pub show_options: bool,
     pub opts: LoadOptionsDraft,
+    /// What the server found out about the model the options are for (`models/inspect`), for the memory estimate under the options.
+    pub estimate_facts: Option<crate::modelpicker::Facts>,
+    pub estimate_busy: bool,
     /// Pure-Rust GGUF conversion / requantization drawer.
     pub show_convert: bool,
     pub convert: ConvertDraft,
@@ -142,6 +145,10 @@ pub struct LoadOptionsDraft {
     pub tensor_parallel: String,
     pub expert_cache_mb: String,
     pub direct_load: String,
+    pub npu_mode: String,
+    pub speculative_tokens: String,
+    pub speculative_window: String,
+    pub multi_step: String,
     pub tune_busy: bool,
     pub tune_note: Option<String>,
 }
@@ -170,8 +177,89 @@ impl LoadOptionsDraft {
         put(&mut m, "tensor_parallel", &self.tensor_parallel);
         put(&mut m, "expert_cache_mb", &self.expert_cache_mb);
         put(&mut m, "direct_load", &self.direct_load);
+        put(&mut m, "npu_mode", &self.npu_mode);
+        put(&mut m, "speculative_tokens", &self.speculative_tokens);
+        put(&mut m, "speculative_window", &self.speculative_window);
+        put(&mut m, "multi_step", &self.multi_step);
         (!m.is_empty()).then_some(Value::Object(m))
     }
+}
+
+/// Bits per element of a conversation-memory type (block formats include their scales); `auto` and unknown names count as f16.
+pub fn kv_bits_per_element(kind: &str) -> f64 {
+    match kind.trim().to_ascii_lowercase().as_str() {
+        "q8_0" => 8.5,
+        "q5_1" => 6.0,
+        "q5_0" => 5.5,
+        "q4_1" => 5.0,
+        "q4_0" => 4.5,
+        "fp8_e4m3" | "fp8_e5m2" => 8.0,
+        "f32" => 32.0,
+        _ => 16.0,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Estimate {
+    pub weights: u64,
+    pub kv: Option<u64>,
+    pub margin: u64,
+    pub total: u64,
+    pub context: u64,
+    pub seqs: u64,
+    pub free: u64,
+    /// `fits`, `tight`, `too_big` or `unknown`.
+    pub status: &'static str,
+    pub over_trained: bool,
+}
+
+/// What a load will roughly need: the model files, the conversation memory (context x chats x key/value elements x type) and a margin,
+/// against the free memory (the estimate of the Studio's load dialog). Empty option fields mean auto: a context of at most 8192 tokens, one chat.
+pub fn load_estimate(facts: &crate::modelpicker::Facts, opts: &LoadOptionsDraft, available: u64) -> Option<Estimate> {
+    if !facts.ok || facts.size_bytes == 0 {
+        return None;
+    }
+    let weights = facts.size_bytes;
+    let context = opts.context.trim().parse::<u64>().ok().filter(|&c| c > 0).unwrap_or_else(|| if facts.context_length > 0 { facts.context_length.min(8192) } else { 8192 });
+    let seqs = opts.max_seqs.trim().parse::<u64>().ok().filter(|&c| c > 0).unwrap_or(1);
+    let kv = (facts.kv_elems_per_token > 0)
+        .then(|| (facts.kv_elems_per_token as f64 * kv_bits_per_element(&opts.kv_cache_type) / 8.0 * context as f64 * seqs as f64).ceil() as u64);
+    let margin = (512u64 << 20).max((weights as f64 * 0.05).round() as u64);
+    let total = weights + kv.unwrap_or(0) + margin;
+    let status = if available == 0 {
+        "unknown"
+    } else if (total as f64) <= available as f64 * 0.92 {
+        "fits"
+    } else if total <= available {
+        "tight"
+    } else {
+        "too_big"
+    };
+    Some(Estimate { weights, kv, margin, total, context, seqs, free: available, status, over_trained: facts.context_length > 0 && context > facts.context_length })
+}
+
+/// The line under the load options for an estimate (empty for `None`).
+pub fn estimate_text(e: Option<&Estimate>) -> String {
+    let Some(e) = e else { return String::new() };
+    let gb = |n: u64| format!("{:.1} GB", n as f64 / 1_073_741_824.0);
+    let kv = match e.kv {
+        Some(k) => format!("conversation memory {} ({} tokens x {} chat{})", gb(k), e.context, e.seqs, if e.seqs > 1 { "s" } else { "" }),
+        None => "conversation memory unknown".to_string(),
+    };
+    let verdict = match e.status {
+        "fits" => "fits",
+        "tight" => "tight, may fail with other programs open",
+        "too_big" => "does not fit: lower the context, use a smaller memory type or a smaller quantization",
+        _ => "free memory unknown",
+    };
+    let free = if e.free > 0 { gb(e.free) } else { "unknown".to_string() };
+    format!(
+        "About {} needed: model {}, {kv}, margin {}. Free: {free}, so it {verdict}.{}",
+        gb(e.total),
+        gb(e.weights),
+        gb(e.margin),
+        if e.over_trained { " The context is longer than the model was trained for." } else { "" }
+    )
 }
 
 #[derive(Debug, Clone)]
@@ -204,6 +292,8 @@ pub enum ModelsToolMsg {
     ToggleOptions,
     OptField(&'static str, String),
     ResetOptions,
+    Estimate,
+    Estimated(Result<crate::modelpicker::Facts, String>),
     AutoTune,
     AutoTuneDone(Result<(Value, String), String>),
     ToggleConvert,
@@ -1654,11 +1744,36 @@ pub fn update_tools(s: &mut ModelsState, base: &str, msg: ModelsToolMsg) -> iced
                 "tensor_parallel" => s.opts.tensor_parallel = v,
                 "expert_cache_mb" => s.opts.expert_cache_mb = v,
                 "direct_load" => s.opts.direct_load = v,
+                "npu_mode" => s.opts.npu_mode = v,
+                "speculative_tokens" => s.opts.speculative_tokens = v,
+                "speculative_window" => s.opts.speculative_window = v,
+                "multi_step" => s.opts.multi_step = v,
                 _ => {}
             }
             iced::Task::none()
         }
         ModelsToolMsg::ResetOptions => { s.opts = LoadOptionsDraft::default(); iced::Task::none() }
+        ModelsToolMsg::Estimate => {
+            if s.estimate_busy { return iced::Task::none(); }
+            let model = s.overview.loaded.clone()
+                .or_else(|| s.overview.installed.first().map(|m| m.reference.clone()))
+                .unwrap_or_default();
+            if model.is_empty() {
+                s.opts.tune_note = Some("There is no model on this computer to estimate yet.".into());
+                return iced::Task::none();
+            }
+            s.estimate_busy = true;
+            iced::Task::perform(crate::modelpicker::inspect(base.to_owned(), model), |r| Message::ModelsTool(ModelsToolMsg::Estimated(r)))
+        }
+        ModelsToolMsg::Estimated(r) => {
+            s.estimate_busy = false;
+            match r {
+                Ok(f) if f.ok => s.estimate_facts = Some(f),
+                Ok(f) => { s.estimate_facts = None; s.opts.tune_note = Some(if f.problem.is_empty() { "The model could not be inspected.".into() } else { f.problem }); }
+                Err(e) => { s.estimate_facts = None; s.opts.tune_note = Some(e); }
+            }
+            iced::Task::none()
+        }
         ModelsToolMsg::AutoTune => {
             if s.opts.tune_busy { return iced::Task::none(); }
             s.opts.tune_busy = true;
@@ -2027,6 +2142,7 @@ pub fn page<'a>(s: &'a ModelsState, t: Tokens, nothing_loaded: bool) -> Element<
         row![
             small_button(t, if s.show_options { "Hide options" } else { "Load options & Auto-Tune…" }, Some(Message::ModelsTool(ModelsToolMsg::ToggleOptions)), false),
             small_button(t, if s.opts.tune_busy { "Tuning…" } else { "Auto-Tune for Hardware" }, (!s.opts.tune_busy).then_some(Message::ModelsTool(ModelsToolMsg::AutoTune)), true),
+            small_button(t, if s.estimate_busy { "Estimating…" } else { "Estimate memory" }, (!s.estimate_busy).then_some(Message::ModelsTool(ModelsToolMsg::Estimate)), false),
             small_button(t, "Reset", Some(Message::ModelsTool(ModelsToolMsg::ResetOptions)), false),
         ]
         .spacing(8)
@@ -2035,6 +2151,12 @@ pub fn page<'a>(s: &'a ModelsState, t: Tokens, nothing_loaded: bool) -> Element<
     .spacing(10);
     if let Some(note) = &s.opts.tune_note {
         opt_col = opt_col.push(text(note.as_str()).size(12).color(t.fg_soft));
+    }
+    if let Some(facts) = &s.estimate_facts {
+        let line = estimate_text(load_estimate(facts, &s.opts, s.overview.memory).as_ref());
+        if !line.is_empty() {
+            opt_col = opt_col.push(text(line).size(12).font(Font::MONOSPACE).color(t.fg_soft));
+        }
     }
     if s.show_options {
         opt_col = opt_col
@@ -2055,6 +2177,12 @@ pub fn page<'a>(s: &'a ModelsState, t: Tokens, nothing_loaded: bool) -> Element<
                 column![text("Tensor parallel").size(11).color(t.muted), opt_input("auto", &s.opts.tensor_parallel, "tensor_parallel")].spacing(4).width(Length::Fill),
                 column![text("MoE expert cache (MB)").size(11).color(t.muted), opt_input("auto / off", &s.opts.expert_cache_mb, "expert_cache_mb")].spacing(4).width(Length::Fill),
                 column![text("Direct load").size(11).color(t.muted), opt_input("auto / direct / cache", &s.opts.direct_load, "direct_load")].spacing(4).width(Length::Fill),
+            ].spacing(8))
+            .push(row![
+                column![text("NPU mode").size(11).color(t.muted), opt_input("auto / prefill / full", &s.opts.npu_mode, "npu_mode")].spacing(4).width(Length::Fill),
+                column![text("Draft tokens").size(11).color(t.muted), opt_input("auto", &s.opts.speculative_tokens, "speculative_tokens")].spacing(4).width(Length::Fill),
+                column![text("Lookup window").size(11).color(t.muted), opt_input("auto", &s.opts.speculative_window, "speculative_window")].spacing(4).width(Length::Fill),
+                column![text("Multi-step").size(11).color(t.muted), opt_input("auto / 1..8", &s.opts.multi_step, "multi_step")].spacing(4).width(Length::Fill),
             ].spacing(8));
     }
     content = content.push(card(t, "Load options & Auto-Tune", opt_col.into()));
@@ -2245,6 +2373,53 @@ mod tests {
         let plain = parse_status(&json!({"config": {"cpu_tier_cap": ""}}));
         assert!(!plain.config.cpu_repack, "without the field the switch is off");
         assert_eq!(plain.config.cpu_tier_cap, "auto", "an empty cap is the automatic one");
+    }
+
+    fn estimate_facts() -> crate::modelpicker::Facts {
+        crate::modelpicker::Facts { ok: true, size_bytes: 5 << 30, context_length: 32768, kv_elems_per_token: 4 * 8 * 2 * 128, ..Default::default() }
+    }
+
+    #[test]
+    fn estimate_adds_weights_memory_and_margin_like_the_page() {
+        let mut o = LoadOptionsDraft::default();
+        o.context = "4096".into();
+        o.max_seqs = "2".into();
+        let e = load_estimate(&estimate_facts(), &o, 24 << 30).unwrap();
+        assert_eq!(e.kv, Some(8192 * 2 * 4096 * 2));
+        assert_eq!(e.total, e.weights + e.kv.unwrap() + e.margin);
+        assert_eq!(e.status, "fits");
+        o.kv_cache_type = "q8_0".into();
+        let q = load_estimate(&estimate_facts(), &o, 24 << 30).unwrap().kv.unwrap();
+        assert!(q * 2 > e.kv.unwrap() && q * 2 < e.kv.unwrap() * 12 / 10);
+    }
+
+    #[test]
+    fn estimate_statuses_auto_context_and_unknowns() {
+        let o = LoadOptionsDraft::default();
+        let e = load_estimate(&estimate_facts(), &o, 4 << 30).unwrap();
+        assert_eq!((e.context, e.status), (8192, "too_big"));
+        assert!(estimate_text(Some(&e)).contains("does not fit"));
+        assert_eq!(load_estimate(&estimate_facts(), &o, 0).unwrap().status, "unknown");
+        assert!(load_estimate(&crate::modelpicker::Facts::default(), &o, 8 << 30).is_none());
+        assert_eq!(estimate_text(None), "");
+        let mut f = estimate_facts();
+        f.kv_elems_per_token = 0;
+        assert_eq!(load_estimate(&f, &o, 40 << 30).unwrap().kv, None);
+        let mut long = LoadOptionsDraft::default();
+        long.context = "65536".into();
+        assert!(load_estimate(&estimate_facts(), &long, 80 << 30).unwrap().over_trained);
+    }
+
+    #[test]
+    fn new_load_options_are_sent_when_set() {
+        let mut d = LoadOptionsDraft::default();
+        d.npu_mode = "prefill".into();
+        d.speculative_tokens = "4".into();
+        d.speculative_window = "64".into();
+        d.multi_step = "auto".into();
+        let v = d.to_json().unwrap();
+        assert_eq!((v["npu_mode"].as_str(), v["speculative_tokens"].as_str(), v["speculative_window"].as_str()), (Some("prefill"), Some("4"), Some("64")));
+        assert!(v.get("multi_step").is_none(), "auto is left out");
     }
 
     #[test]
