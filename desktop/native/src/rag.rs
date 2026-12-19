@@ -224,6 +224,13 @@ pub struct Index {
     pub vecs_failed: Option<String>,
 }
 
+impl Index {
+    /// The text of every passage, in index order (what an embeddings server is asked for).
+    pub fn texts(&self) -> Vec<String> {
+        self.chunks.iter().map(|c| c.text.clone()).collect()
+    }
+}
+
 /// The documents an index is built from: their ids, names and texts.
 pub struct IndexedDoc<'a> {
     pub id: &'a str,

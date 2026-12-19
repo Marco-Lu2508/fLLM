@@ -546,3 +546,119 @@ pub fn section<'a>(t: Tokens, v: SearchView<'a>) -> Element<'a, Message> {
     .spacing(14)
     .into()
 }
+
+/// Passages per request to `POST /api/studio/embed`.
+const EMBED_BATCH: usize = 32;
+
+/// The vectors of `texts` from the embeddings server, in order (`ragEmbed` of rag.js). An answer with another number of vectors than
+/// texts is an error: a shifted list would pair passages with the wrong vectors.
+pub async fn embed_texts(base: &str, texts: &[String]) -> Result<Vec<Vec<f64>>, String> {
+    let mut out: Vec<Vec<f64>> = Vec::with_capacity(texts.len());
+    for batch in texts.chunks(EMBED_BATCH) {
+        let answer = crate::models::post_fallback(
+            base,
+            "/api/studio/embed",
+            serde_json::json!({ "input": batch }),
+            "The embeddings server did not answer.",
+        )
+        .await?;
+        let got: Vectors = serde_json::from_value(answer).map_err(|e| e.to_string())?;
+        if got.vectors.len() != batch.len() {
+            return Err(format!("the embeddings server returned {} vectors for {} passages", got.vectors.len(), batch.len()));
+        }
+        out.extend(got.vectors.into_iter().map(|v| v.into_iter().map(f64::from).collect()));
+    }
+    Ok(out)
+}
+
+/// What the hybrid search needs from the embeddings server for one question: the vectors of the passages (only when the index has none yet)
+/// and the vector of the question. `None` fields: embeddings are not configured, or the server failed (then `error` says why) and the search
+/// stays on keywords.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct RagVectors {
+    pub passages: Option<Vec<Vec<f64>>>,
+    pub question: Option<Vec<f64>>,
+    pub error: Option<String>,
+}
+
+/// Fetches `RagVectors`: asks first whether an embeddings server is configured. `passage_texts` is `Some` when the index still needs vectors.
+pub async fn rag_vectors(base: String, passage_texts: Option<Vec<String>>, question: String) -> RagVectors {
+    match crate::models::fetch_embed(base.clone()).await {
+        Ok(cfg) if cfg.configured => {}
+        _ => return RagVectors::default(),
+    }
+    let mut out = RagVectors::default();
+    if let Some(texts) = passage_texts {
+        match embed_texts(&base, &texts).await {
+            Ok(v) => out.passages = Some(v),
+            Err(e) => {
+                out.error = Some(e);
+                return out;
+            }
+        }
+    }
+    match embed_texts(&base, std::slice::from_ref(&question)).await {
+        Ok(mut v) => out.question = v.pop(),
+        Err(e) => out.error = Some(e),
+    }
+    out
+}
+
+/// Keyword plus meaning search over an index that is not kept (the pages of a research run): vectors are fetched when embeddings are on.
+pub async fn hybrid_search(base: &str, index: &mut crate::rag::Index, query: &str, k: usize) -> Vec<crate::rag::Passage> {
+    let vectors = rag_vectors(base.to_string(), index.vecs.is_none().then(|| index.texts()), query.to_string()).await;
+    if let Some(p) = vectors.passages {
+        index.vecs = Some(p);
+    }
+    crate::rag::search(index, query, k, vectors.question.as_deref())
+}
+
+#[cfg(test)]
+mod embed_tests {
+    use super::*;
+
+    /// A tiny HTTP server: every request gets `body` as JSON.
+    fn serve(body: &'static str) -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let mut buffer = [0u8; 8192];
+                let _ = stream.read(&mut buffer);
+                let reply = format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+                let _ = stream.write_all(reply.as_bytes());
+            }
+        });
+        format!("http://{address}")
+    }
+
+    fn run<F: std::future::Future>(future: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(future)
+    }
+
+    #[test]
+    fn embed_texts_refuses_a_shifted_answer() {
+        let base = serve(r#"{"vectors": [[1.0, 0.0]]}"#);
+        let texts = vec!["a".to_string(), "b".to_string()];
+        assert!(run(embed_texts(&base, &texts)).unwrap_err().contains("1 vectors for 2 passages"));
+        let one = vec!["a".to_string()];
+        assert_eq!(run(embed_texts(&base, &one)).unwrap(), vec![vec![1.0, 0.0]]);
+    }
+
+    #[test]
+    fn without_an_embeddings_server_the_search_stays_on_keywords() {
+        let base = serve(r#"{"url": "", "configured": false, "vectors": [[1.0]]}"#);
+        let got = run(rag_vectors(base, Some(vec!["x".into()]), "q".into()));
+        assert_eq!(got, RagVectors::default());
+    }
+
+    #[test]
+    fn configured_embeddings_return_passage_and_question_vectors() {
+        let base = serve(r#"{"url": "http://e", "configured": true, "vectors": [[0.5, 0.5]]}"#);
+        let got = run(rag_vectors(base, Some(vec!["x".into()]), "q".into()));
+        assert_eq!(got.passages, Some(vec![vec![0.5, 0.5]]));
+        assert_eq!(got.question, Some(vec![0.5, 0.5]));
+        assert_eq!(got.error, None);
+    }
+}

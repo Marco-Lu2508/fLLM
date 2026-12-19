@@ -1177,6 +1177,8 @@ pub enum Message {
     EmbedSaved(Result<crate::search::EmbedConfig, String>),
     EmbedTest,
     EmbedTested(Result<crate::search::Vectors, String>),
+    /// The vectors for the passages of the knowledge and the question arrived (or embeddings are off): the question goes on with the best passages.
+    RagEmbedded { chat: u64, model: String, sig: String, vectors: crate::search::RagVectors },
     /// The engines: their list, the four fields over Add, and the two buttons (`seKind`, `seName`,
     /// `seUrl`, `seKey`, `seAdd`, `seSave`, `seTest`, and the Remove of every row).
     EngLoaded(Result<crate::search::EngineAnswer, String>),
@@ -2076,6 +2078,7 @@ impl App {
         // the passages of the knowledge travel with this question (the project's documents first,
         // then the documents of this chat)
         let passages = self.passages_for(&prompt);
+        let hybrid = (!research_ok).then(|| self.hybrid_task(id, &model.id, &prompt)).flatten();
         if let Some(user) = self.messages.iter_mut().filter(|m| m.role == Role::User).last() {
             user.passages = passages;
         }
@@ -2098,6 +2101,10 @@ impl App {
 
         if research_ok {
             return self.research_begin(id, prompt, model);
+        }
+        // with an embeddings server the passages are ranked by meaning as well; the answer starts when the vectors are here
+        if let Some(task) = hybrid {
+            return task;
         }
         self.stream(id, model.id)
     }
@@ -4363,6 +4370,20 @@ impl App {
             Message::CopyBlockDone => {
                 self.copied = None;
                 Task::none()
+            }
+            Message::RagEmbedded { chat, model, sig, vectors } => {
+                // the question of this turn is the last one of the chat; a chat that was left or stopped meanwhile is not answered
+                if self.current != Some(chat) || self.live.is_some() {
+                    return Task::none();
+                }
+                let question = self.messages.iter().rev().find(|m| m.role == Role::User).map(|m| m.content.clone()).unwrap_or_default();
+                if let Some(passages) = self.apply_rag_vectors(&sig, &question, vectors) {
+                    if let Some(user) = self.messages.iter_mut().filter(|m| m.role == Role::User).last() {
+                        user.passages = Some(passages);
+                    }
+                }
+                self.save();
+                self.stream(chat, model)
             }
             Message::EmbedUrl(value) => {
                 self.embed_url = value;
@@ -10975,6 +10996,30 @@ impl App {
             }
         }
         docs
+    }
+
+    /// The task that fetches the vectors for a hybrid search, when there is knowledge to search; its answer is `Message::RagEmbedded`.
+    fn hybrid_task(&self, chat: u64, model: &str, question: &str) -> Option<Task<Message>> {
+        let cache = self.rag_cache.as_ref()?;
+        let texts = (cache.index.vecs.is_none() && cache.index.vecs_failed.is_none()).then(|| cache.index.texts());
+        let (model, sig) = (model.to_string(), cache.sig.clone());
+        Some(Task::perform(crate::search::rag_vectors(self.base.clone(), texts, question.to_string()), move |vectors| {
+            Message::RagEmbedded { chat, model: model.clone(), sig: sig.clone(), vectors }
+        }))
+    }
+
+    /// Puts fetched vectors into the kept index (when it is still the one they were made for) and ranks the passages of `question` with them.
+    fn apply_rag_vectors(&mut self, sig: &str, question: &str, vectors: crate::search::RagVectors) -> Option<Vec<rag::Passage>> {
+        let k = rag::passage_count(self.model_info().max_context);
+        let cache = self.rag_cache.as_mut().filter(|c| c.sig == sig)?;
+        if let Some(p) = vectors.passages {
+            cache.index.vecs = Some(p);
+        }
+        if let Some(e) = vectors.error {
+            cache.index.vecs_failed = Some(e);
+        }
+        let found = rag::search(&cache.index, question, k, vectors.question.as_deref());
+        (!found.is_empty()).then(|| rag::arrange(found))
     }
 
     /// The passages for a question, best first; `None` when there is nothing to search. The index is
