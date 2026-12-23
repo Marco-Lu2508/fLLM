@@ -219,7 +219,7 @@ impl TokenizerBundle {
             .filter(|(token, _)| !token.chars().all(char::is_whitespace))
             .map(|(_, id)| *id)
             .collect();
-        let (eos_ids, bos_ids, add_eos) = resolve_eos_bos(&metadata, &tokens, &special_ids)?;
+        let (eos_ids, bos_ids, add_eos) = resolve_eos_bos(metadata, &tokens, &special_ids)?;
         let add_bos = metadata
             .get("tokenizer.ggml.add_bos_token")
             .and_then(Value::as_bool)
