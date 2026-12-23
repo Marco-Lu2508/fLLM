@@ -1,0 +1,12 @@
+{
+  "prompt": "red cat",
+  "prompt2": "blue dog",
+  "rendered_prompt": "<|im_start|>user\nred cat<|im_end|>\n<|im_start|>assistant\n<think>\n",
+  "height": 16,
+  "width": 16,
+  "h_lat": 8,
+  "w_lat": 8,
+  "steps": 3,
+  "max_sequence_length": 32,
+  "cfg_scale": 0.0
+}
