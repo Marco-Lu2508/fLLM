@@ -85,9 +85,9 @@ fn while_the_server_switches_the_window_says_so_instead_of_no_server() {
     let (mut app, _dir) = app("dark");
     let _ = app.update(Message::LoadModel("/models/my-model.gguf".into()));
     assert!(app.switching() && !app.picker_open());
-    // the server is away for a moment
+    // the server is away for a moment: the app keeps connecting, that is not the state of a missing server
     let _ = app.update(Message::Connected(Err("no server at http://127.0.0.1:9: connection refused".into())));
-    assert!(matches!(app.server_state(), Server::Down(_)));
+    assert!(matches!(app.server_state(), Server::Connecting));
     let mut ui = Simulator::with_size(settings(), iced::Size::new(1280.0, 800.0), app.view());
     ui.find("Loading my-model.gguf…").expect("the window says what it waits for");
     assert!(ui.find("No fLLM server found").is_err(), "and does not claim that there is no server");
