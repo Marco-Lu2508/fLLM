@@ -15,7 +15,7 @@ use fllm_checkpoint::{quantize_row, QType};
 use half::bf16;
 use rayon::prelude::*;
 
-use crate::backend::{Backend, DeviceBuffer, DeviceWeight, QuantType, RopeParams, Stream};
+use crate::backend::{Backend, BackendError, DeviceBuffer, DeviceWeight, QuantType, RopeParams, Stream};
 
 use super::WeightQuant;
 
@@ -43,6 +43,16 @@ impl DeviceTracker {
     pub fn into_fallbacks(self) -> Vec<String> {
         self.cpu_fallbacks.into_iter().collect()
     }
+}
+
+/// Factor between the activations and what a half precision kernel sees, see [`BackendSession::linear_half_range_dev`]: values up to 4 million fit,
+/// and values are rounded more coarsely than FP16 does anyway only below 0.004.
+const HALF_RANGE: f32 = 64.0;
+
+/// Weight formats whose GPU kernels convert the activations to FP16 (BF16 weights keep the exponent range of FP32; `F16` is also what a
+/// BF16 weight becomes on a card without BF16 tensor cores).
+fn runs_in_half_precision(quant: QuantType) -> bool {
+    !matches!(quant, QuantType::F32 | QuantType::BF16)
 }
 
 type RopeTablePair = (Arc<Vec<f32>>, Arc<Vec<f32>>);
@@ -371,6 +381,10 @@ impl<'a> BackendSession<'a> {
     ) -> Result<(), String> {
         self.ensure_linear(weight_key, linear)?;
         let dw = self.state.weights.get(weight_key).unwrap();
+        if runs_in_half_precision(dw.quant_type) && self.linear_half_range_dev(weight_key, x, batch, out)? {
+            return Ok(());
+        }
+        let dw = self.state.weights.get(weight_key).unwrap();
         match self
             .state
             .stream
@@ -386,6 +400,44 @@ impl<'a> BackendSession<'a> {
                     .upload(out, f32_as_bytes(&y_host))
                     .map_err(|ue| format!("upload fallback: {ue}"))
             }
+        }
+    }
+
+    /// `out = x * W^T + b` for weights whose fast GPU kernels take and return FP16 activations: the values of a diffusion transformer leave
+    /// that range (above 65504 they become infinite and the picture black). The product is linear, so it is computed on `x / HALF_RANGE`
+    /// and multiplied back in FP32; a power of two costs no precision. `false`: the backend lacks an operation, nothing was computed.
+    fn linear_half_range_dev(
+        &mut self,
+        weight_key: &str,
+        x: &DeviceBuffer,
+        batch: usize,
+        out: &mut DeviceBuffer,
+    ) -> Result<bool, String> {
+        let dw = self.state.weights.get(weight_key).unwrap();
+        let (rows, cols) = (dw.rows, dw.cols);
+        // `adaln_modulate` multiplies by 1 + scale
+        let down_key = format!("half_range.down.{cols}");
+        let up_key = format!("half_range.up.{rows}");
+        self.ensure_vec(&down_key, &vec![1.0 / HALF_RANGE - 1.0; cols])?;
+        self.ensure_vec(&up_key, &vec![HALF_RANGE - 1.0; rows])?;
+        let mut small = self.scratch_buf("half_range.x", batch * cols)?;
+        let state = &mut *self.state;
+        let dw = &state.weights[weight_key];
+        let res = (|| {
+            state.stream.adaln_modulate(&mut small, x, &state.vectors[&down_key], batch, cols)?;
+            state.stream.quantized_linear(out, &small, dw, None)?;
+            let product = out.clone();
+            state.stream.adaln_modulate(out, &product, &state.vectors[&up_key], batch, rows)?;
+            match &dw.bias {
+                Some(bias) => state.stream.row_add_broadcast(out, bias, batch, rows),
+                None => Ok(()),
+            }
+        })();
+        self.return_scratch("half_range.x", small);
+        match res {
+            Ok(()) => Ok(true),
+            Err(BackendError::UnsupportedOperation(_) | BackendError::UnsupportedQuant(_)) => Ok(false),
+            Err(e) => Err(format!("linear {weight_key}: {e}")),
         }
     }
 
@@ -2007,7 +2059,37 @@ pub fn multihead_attention(
 
 #[cfg(test)]
 mod tests {
+    use super::super::stage_tests::CountingBackend;
     use super::*;
+
+    /// A device whose linear kernels take and return FP16, like the fast CUDA kernels for quantized weights.
+    #[test]
+    fn values_beyond_the_fp16_range_survive_a_half_precision_kernel() {
+        let (rows, cols, batch) = (64, 256, 3);
+        let data: Vec<f32> = (0..rows * cols).map(|i| ((i as f32) * 0.173).sin() * 0.5).collect();
+        let bias: Vec<f32> = (0..rows).map(|r| r as f32 - 20.0).collect();
+        for peak in [1.0f32, 900.0, 30_000.0] {
+            // correlated with the first rows of the matrix, so the products are 64 times larger than the inputs (1.9 million for the last peak)
+            let x: Vec<f32> = (0..batch * cols).map(|i| ((i as f32) * 0.173).sin() * peak).collect();
+            for quant in [WeightQuant::Q8_0, WeightQuant::Q4K] {
+                let linear = Linear { weight: WeightMatrix::from_f32("w", data.clone(), rows, cols, quant), bias: Some(bias.clone()) };
+                let want = linear.forward(&x, batch).unwrap();
+                let biggest = want.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+                let backend: Arc<dyn Backend> = Arc::new(CountingBackend::with_fp16_linear());
+                let tracker = Mutex::new(DeviceTracker::new("cuda:0"));
+                let mut state = DeviceState::open(backend, "cuda:0").unwrap();
+                let mut session = BackendSession::new(&mut state, &tracker);
+                let xb = session.upload_new(&x).unwrap();
+                let mut out = session.alloc_buf(batch * rows).unwrap();
+                session.linear_dev("w", &linear, &xb, batch, &mut out).unwrap();
+                let got = session.download_f32(&out, batch * rows).unwrap();
+                for (g, w) in got.iter().zip(&want) {
+                    assert!((g - w).abs() <= 2e-3 * biggest, "{quant:?}, inputs up to {peak}: {g} instead of {w}");
+                }
+                assert!(tracker.lock().unwrap().cpu_fallbacks.is_empty());
+            }
+        }
+    }
 
     #[test]
     fn bf16_q8_0_and_q4k_linear_approximate_f32_reference() {

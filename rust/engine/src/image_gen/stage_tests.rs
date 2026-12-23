@@ -536,6 +536,22 @@ impl BackendCounts {
 struct CountingStream {
     inner: Box<dyn Stream>,
     counts: Arc<BackendCounts>,
+    fp16_linear: bool,
+}
+
+impl CountingStream {
+    /// Rounds the values of a buffer to FP16, as a kernel does that converts its activations.
+    fn round_to_fp16(&mut self, buf: &DeviceBuffer) -> Result<DeviceBuffer, BackendError> {
+        let mut raw = vec![0u8; buf.size];
+        self.inner.download(&mut raw, buf)?;
+        for v in raw.chunks_mut(4) {
+            let f = f32::from_le_bytes([v[0], v[1], v[2], v[3]]);
+            v.copy_from_slice(&half::f16::from_f32(f).to_f32().to_le_bytes());
+        }
+        let mut rounded = CpuBackend::new().allocate_buffer(buf.size)?;
+        self.inner.upload(&mut rounded, &raw)?;
+        Ok(rounded)
+    }
 }
 
 impl Stream for CountingStream {
@@ -598,7 +614,13 @@ impl Stream for CountingStream {
         weight: &DeviceWeight,
         bias: Option<&DeviceBuffer>,
     ) -> Result<(), BackendError> {
-        self.inner.quantized_linear(out, x, weight, bias)
+        if !self.fp16_linear {
+            return self.inner.quantized_linear(out, x, weight, bias);
+        }
+        let x = self.round_to_fp16(x)?;
+        self.inner.quantized_linear(out, &x, weight, bias)?;
+        let y = self.round_to_fp16(out)?;
+        self.inner.copy_buffer(out, &y)
     }
     fn swiglu(
         &mut self,
@@ -861,6 +883,7 @@ impl Stream for CountingStream {
 pub(super) struct CountingBackend {
     inner: CpuBackend,
     counts: Arc<BackendCounts>,
+    fp16_linear: bool,
 }
 
 impl CountingBackend {
@@ -870,9 +893,15 @@ impl CountingBackend {
             Self {
                 inner: CpuBackend::new(),
                 counts: Arc::clone(&counts),
+                fp16_linear: false,
             },
             counts,
         )
+    }
+
+    /// A device whose linear kernels take and return FP16 activations.
+    pub(super) fn with_fp16_linear() -> Self {
+        Self { fp16_linear: true, ..Self::new().0 }
     }
 }
 
@@ -892,6 +921,7 @@ impl Backend for CountingBackend {
         Ok(Box::new(CountingStream {
             inner,
             counts: Arc::clone(&self.counts),
+            fp16_linear: self.fp16_linear,
         }))
     }
     fn allocate_buffer(&self, size: usize) -> Result<DeviceBuffer, BackendError> {
