@@ -191,6 +191,65 @@ fn component_estimated_bytes_with_backend(
     total
 }
 
+#[derive(Debug, Clone, Copy)]
+enum TextEncoderActKind {
+    Clip,
+    T5,
+    Qwen3,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TextEncoderActConfig {
+    kind: TextEncoderActKind,
+    hidden: u64,
+    inter: u64,
+    q_dim: u64,
+    kv_dim: u64,
+    max_position_embeddings: Option<u64>,
+}
+
+fn estimate_text_encoder_act_bytes_from_cfg(
+    cfg: TextEncoderActConfig,
+    max_seq: usize,
+    quant: WeightQuant,
+) -> u64 {
+    let seq = match (cfg.kind, cfg.max_position_embeddings) {
+        (TextEncoderActKind::Clip, Some(mp)) => (max_seq as u64).min(mp),
+        _ => max_seq as u64,
+    };
+    let half_range = u64::from(!matches!(quant, WeightQuant::F32 | WeightQuant::BF16))
+        .saturating_mul(cfg.hidden.max(cfg.inter));
+    let elems_per_tok = match cfg.kind {
+        TextEncoderActKind::Clip => {
+            // h + clip_norm + clip_proj (3*hidden) + q/k/v/attn (4*q_dim) + mlp/act (2*inter)
+            cfg.hidden
+                .saturating_mul(3)
+                .saturating_add(cfg.q_dim.saturating_mul(4))
+                .saturating_add(cfg.inter.saturating_mul(2))
+                .saturating_add(half_range)
+        }
+        TextEncoderActKind::T5 => {
+            // h + t5_norm + t5_proj (3*hidden) + q/k/v/attn (4*q_dim) + wi0/wi1/inter (3*inter)
+            cfg.hidden
+                .saturating_mul(3)
+                .saturating_add(cfg.q_dim.saturating_mul(4))
+                .saturating_add(cfg.inter.saturating_mul(3))
+                .saturating_add(half_range)
+        }
+        TextEncoderActKind::Qwen3 => {
+            // Qwen3: h + te_norm + te_proj (3*hidden) + q/attn/qn (3*q_dim) + k/v/kn (3*kv_dim)
+            // + gate/up/inter (3*inter) + optional half_range.x
+            cfg.hidden
+                .saturating_mul(3)
+                .saturating_add(cfg.q_dim.saturating_mul(3))
+                .saturating_add(cfg.kv_dim.saturating_mul(3))
+                .saturating_add(cfg.inter.saturating_mul(3))
+                .saturating_add(half_range)
+        }
+    };
+    seq.saturating_mul(elems_per_tok).saturating_mul(4)
+}
+
 fn estimate_text_encoder_act_bytes(dir: &Path, max_seq: usize, quant: WeightQuant) -> u64 {
     let Ok(cfg) = loader::read_json(&dir.join("config.json")) else {
         return 0;
@@ -226,41 +285,127 @@ fn estimate_text_encoder_act_bytes(dir: &Path, max_seq: usize, quant: WeightQuan
         .get("num_key_value_heads")
         .and_then(serde_json::Value::as_u64)
         .map_or(q_dim, |nkv| nkv.saturating_mul(head_dim));
-    let is_clip = cfg.get("model_type").and_then(serde_json::Value::as_str) == Some("clip_text_model");
-    let seq = match cfg
+    let kind = match cfg.get("model_type").and_then(serde_json::Value::as_str) {
+        Some("clip_text_model") => TextEncoderActKind::Clip,
+        Some("t5") => TextEncoderActKind::T5,
+        _ => TextEncoderActKind::Qwen3,
+    };
+    let max_position_embeddings = cfg
         .get("max_position_embeddings")
-        .and_then(serde_json::Value::as_u64)
-    {
-        Some(mp) if is_clip => (max_seq as u64).min(mp),
-        _ => max_seq as u64,
+        .and_then(serde_json::Value::as_u64);
+    estimate_text_encoder_act_bytes_from_cfg(
+        TextEncoderActConfig {
+            kind,
+            hidden,
+            inter,
+            q_dim,
+            kv_dim,
+            max_position_embeddings,
+        },
+        max_seq,
+        quant,
+    )
+}
+
+#[derive(Debug, Clone, Copy)]
+enum TransformerActConfig {
+    ZImage { dim: u64, ffn_h: u64, patch: u64 },
+    Flux { inner_dim: u64, ffn_h: u64 },
+}
+
+fn estimate_transformer_act_bytes_from_cfg(
+    cfg: TransformerActConfig,
+    h_lat: u64,
+    w_lat: u64,
+    max_seq: usize,
+    quant: WeightQuant,
+) -> u64 {
+    let ceil32 = |n: u64| n.div_ceil(32).saturating_mul(32);
+    let use_half = !matches!(quant, WeightQuant::F32 | WeightQuant::BF16);
+    match cfg {
+        TransformerActConfig::ZImage { dim, ffn_h, patch } => {
+            let p = patch.max(1);
+            let x_len = ceil32((h_lat / p).saturating_mul(w_lat / p));
+            let cap_len = ceil32(max_seq as u64);
+            let u_len = x_len.saturating_add(cap_len);
+            // Live FP32 buffers in ZImageBlock::forward_dev:
+            // cap_dev + tr_x + tr_x_final + 10*u_len (unified, norm, h, q, k, v, attn, out, qn, kn)
+            // + 3*u_len*ffn_h (g1, g3, gated) + optional half_range.x
+            let d_elems = cap_len
+                .saturating_add(x_len.saturating_mul(2))
+                .saturating_add(u_len.saturating_mul(10))
+                .saturating_mul(dim);
+            let half_elems = if use_half {
+                u_len.saturating_mul(ffn_h.max(dim))
+            } else {
+                0
+            };
+            let f_elems = u_len
+                .saturating_mul(ffn_h.saturating_mul(3))
+                .saturating_add(half_elems);
+            d_elems.saturating_add(f_elems).saturating_mul(4)
+        }
+        TransformerActConfig::Flux { inner_dim, ffn_h } => {
+            let img_len = (h_lat / 2).saturating_mul(w_lat / 2);
+            let txt_len = max_seq as u64;
+            let u_len = img_len.saturating_add(txt_len);
+            let d_elems = u_len.saturating_mul(inner_dim).saturating_mul(10);
+            let half_elems = if use_half {
+                u_len.saturating_mul(ffn_h.max(inner_dim))
+            } else {
+                0
+            };
+            let f_elems = u_len
+                .saturating_mul(ffn_h)
+                .saturating_mul(3)
+                .saturating_add(half_elems);
+            d_elems.saturating_add(f_elems).saturating_mul(4)
+        }
+    }
+}
+
+fn infer_transformer_act_cfg_from_shapes(
+    family: formats::ImageFamily,
+    shapes: &[(String, Vec<usize>)],
+) -> TransformerActConfig {
+    fn bare(name: &str) -> &str {
+        name.strip_prefix("model.diffusion_model.")
+            .or_else(|| name.strip_prefix("diffusion_model."))
+            .unwrap_or(name)
+    }
+    let find_2d = |pred: &dyn Fn(&str) -> bool| -> Option<(u64, u64)> {
+        shapes.iter().find_map(|(name, s)| {
+            if s.len() == 2 && pred(bare(name)) {
+                Some((s[0] as u64, s[1] as u64))
+            } else {
+                None
+            }
+        })
     };
-    let half_range = u64::from(!matches!(quant, WeightQuant::F32 | WeightQuant::BF16))
-        .saturating_mul(hidden.max(inter));
-    let elems_per_tok = if is_clip {
-        // h + clip_norm + clip_proj (3*hidden) + q/k/v/attn (4*q_dim) + mlp/act (2*inter)
-        hidden
-            .saturating_mul(3)
-            .saturating_add(q_dim.saturating_mul(4))
-            .saturating_add(inter.saturating_mul(2))
-            .saturating_add(half_range)
-    } else if cfg.get("model_type").and_then(serde_json::Value::as_str) == Some("t5") {
-        // h + t5_norm + t5_proj (3*hidden) + q/k/v/attn (4*q_dim) + wi0/wi1/inter (3*inter)
-        hidden
-            .saturating_mul(3)
-            .saturating_add(q_dim.saturating_mul(4))
-            .saturating_add(inter.saturating_mul(3))
-            .saturating_add(half_range)
-    } else {
-        // Qwen3: h + te_norm + te_proj (3*hidden) + q/attn/qn (3*q_dim) + k/v/kn (3*kv_dim)
-        // + gate/up/inter (3*inter) + optional half_range.x
-        hidden
-            .saturating_mul(3)
-            .saturating_add(q_dim.saturating_mul(3))
-            .saturating_add(kv_dim.saturating_mul(3))
-            .saturating_add(inter.saturating_mul(3))
-            .saturating_add(half_range)
-    };
-    seq.saturating_mul(elems_per_tok).saturating_mul(4)
+    match family {
+        formats::ImageFamily::ZImage => {
+            let dim = find_2d(&|k| {
+                k == "x_embedder.weight" || (k.starts_with("all_x_embedder.") && k.ends_with(".weight"))
+            })
+            .map(|(rows, _)| rows)
+            .unwrap_or(3840);
+            let ffn_h = find_2d(&|k| k.ends_with("feed_forward.w1.weight"))
+                .map(|(rows, _)| rows)
+                .unwrap_or_else(|| (dim.saturating_mul(8) / 3).div_ceil(256).saturating_mul(256));
+            TransformerActConfig::ZImage { dim, ffn_h, patch: 2 }
+        }
+        formats::ImageFamily::FluxDev | formats::ImageFamily::FluxSchnell => {
+            let inner_dim = find_2d(&|k| k == "img_in.weight" || k == "x_embedder.weight")
+                .map(|(rows, _)| rows)
+                .unwrap_or(3072);
+            let ffn_h = find_2d(&|k| {
+                k.ends_with("img_mlp.0.weight") || k.ends_with("ff.net.0.proj.weight")
+            })
+            .map(|(rows, _)| rows)
+            .unwrap_or_else(|| inner_dim.saturating_mul(4));
+            TransformerActConfig::Flux { inner_dim, ffn_h }
+        }
+    }
 }
 
 fn estimate_transformer_act_bytes(
@@ -273,20 +418,14 @@ fn estimate_transformer_act_bytes(
     let Ok(cfg) = loader::read_json(&dir.join("config.json")) else {
         return 0;
     };
-    let ceil32 = |n: u64| n.div_ceil(32).saturating_mul(32);
-    let use_half = !matches!(quant, WeightQuant::F32 | WeightQuant::BF16);
     if let Some(dim) = cfg.get("dim").and_then(serde_json::Value::as_u64) {
-        // ZImageTransformer2DModel
-        let p = cfg
+        let patch = cfg
             .get("all_patch_size")
             .and_then(serde_json::Value::as_array)
             .and_then(|a| a.first())
             .and_then(serde_json::Value::as_u64)
             .unwrap_or(2)
             .max(1);
-        let x_len = ceil32((h_lat / p).saturating_mul(w_lat / p));
-        let cap_len = ceil32(max_seq as u64);
-        let u_len = x_len.saturating_add(cap_len);
         let ffn_h = loader::component_tensor_shapes(dir)
             .ok()
             .and_then(|shapes| {
@@ -296,25 +435,15 @@ fn estimate_transformer_act_bytes(
                     .map(|(_, s)| s[0] as u64)
             })
             .unwrap_or_else(|| (dim.saturating_mul(8) / 3).div_ceil(256).saturating_mul(256));
-        // Live FP32 buffers in ZImageBlock::forward_dev:
-        // cap_dev + tr_x + tr_x_final + 10*u_len (unified, norm, h, q, k, v, attn, out, qn, kn)
-        // + 3*u_len*ffn_h (g1, g3, gated) + optional half_range.x
-        let d_elems = cap_len
-            .saturating_add(x_len.saturating_mul(2))
-            .saturating_add(u_len.saturating_mul(10))
-            .saturating_mul(dim);
-        let half_elems = if use_half {
-            u_len.saturating_mul(ffn_h.max(dim))
-        } else {
-            0
-        };
-        let f_elems = u_len
-            .saturating_mul(ffn_h.saturating_mul(3))
-            .saturating_add(half_elems);
-        return d_elems.saturating_add(f_elems).saturating_mul(4);
+        return estimate_transformer_act_bytes_from_cfg(
+            TransformerActConfig::ZImage { dim, ffn_h, patch },
+            h_lat,
+            w_lat,
+            max_seq,
+            quant,
+        );
     }
     if cfg.get("num_single_layers").is_some() {
-        // FluxTransformer2DModel
         let heads = cfg
             .get("num_attention_heads")
             .and_then(serde_json::Value::as_u64)
@@ -323,42 +452,29 @@ fn estimate_transformer_act_bytes(
             .get("attention_head_dim")
             .and_then(serde_json::Value::as_u64)
             .unwrap_or(0);
-        let d = heads.saturating_mul(head_dim);
-        let img_len = (h_lat / 2).saturating_mul(w_lat / 2);
-        let txt_len = max_seq as u64;
-        let u_len = img_len.saturating_add(txt_len);
-        let ffn_h = d.saturating_mul(4);
-        let d_elems = u_len.saturating_mul(d).saturating_mul(10);
-        let half_elems = if use_half {
-            u_len.saturating_mul(ffn_h.max(d))
-        } else {
-            0
-        };
-        let f_elems = u_len
-            .saturating_mul(ffn_h)
-            .saturating_mul(3)
-            .saturating_add(half_elems);
-        return d_elems.saturating_add(f_elems).saturating_mul(4);
+        let inner_dim = heads.saturating_mul(head_dim);
+        let ffn_h = inner_dim.saturating_mul(4);
+        return estimate_transformer_act_bytes_from_cfg(
+            TransformerActConfig::Flux { inner_dim, ffn_h },
+            h_lat,
+            w_lat,
+            max_seq,
+            quant,
+        );
     }
     0
 }
 
-fn estimate_vae_act_bytes(dir: &Path, width: u32, height: u32, tile_size: Option<usize>) -> (u64, u64, u64) {
-    let Ok(cfg) = loader::read_json(&dir.join("config.json")) else {
-        return (0, 0, 0);
-    };
-    let channels: Vec<u64> = cfg
-        .get("block_out_channels")
-        .and_then(serde_json::Value::as_array)
-        .map(|a| a.iter().filter_map(serde_json::Value::as_u64).collect())
-        .unwrap_or_default();
+fn estimate_vae_act_bytes_from_cfg(
+    channels: &[u64],
+    mid_attn: bool,
+    width: u32,
+    height: u32,
+    tile_size: Option<usize>,
+) -> (u64, u64, u64) {
     if channels.is_empty() {
         return (0, 0, 0);
     }
-    let mid_attn = cfg
-        .get("mid_block_add_attention")
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(true);
     let scale = 1u64 << channels.len().saturating_sub(1);
     let h_lat = (height as u64) / scale;
     let w_lat = (width as u64) / scale;
@@ -411,6 +527,225 @@ fn estimate_vae_act_bytes(dir: &Path, width: u32, height: u32, tile_size: Option
         w_lat,
         peak_elems.saturating_mul(4).saturating_add(max_im2col_bytes),
     )
+}
+
+fn estimate_vae_act_bytes(dir: &Path, width: u32, height: u32, tile_size: Option<usize>) -> (u64, u64, u64) {
+    let Ok(cfg) = loader::read_json(&dir.join("config.json")) else {
+        return (0, 0, 0);
+    };
+    let channels: Vec<u64> = cfg
+        .get("block_out_channels")
+        .and_then(serde_json::Value::as_array)
+        .map(|a| a.iter().filter_map(serde_json::Value::as_u64).collect())
+        .unwrap_or_default();
+    let mid_attn = cfg
+        .get("mid_block_add_attention")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(true);
+    estimate_vae_act_bytes_from_cfg(&channels, mid_attn, width, height, tile_size)
+}
+
+/// Estimates per-stage activation bytes for a single-file checkpoint using the transformer config
+/// inferred from its header plus the documented default encoder and 4-stage `ae.safetensors` shapes.
+fn estimate_file_stage_activations(
+    family: formats::ImageFamily,
+    shapes: &[(String, Vec<usize>)],
+    width: u32,
+    height: u32,
+    max_seq: usize,
+    vae_tile_size: Option<usize>,
+    quant: WeightQuant,
+) -> StageActivations {
+    if width == 0 || height == 0 {
+        return StageActivations::default();
+    }
+    let (h_lat, w_lat, vae_act) =
+        estimate_vae_act_bytes_from_cfg(&[128, 256, 512, 512], true, width, height, vae_tile_size);
+    let tr_cfg = infer_transformer_act_cfg_from_shapes(family, shapes);
+    let tr_act = estimate_transformer_act_bytes_from_cfg(tr_cfg, h_lat, w_lat, max_seq, quant);
+    let (te_act, te2_act) = match family {
+        formats::ImageFamily::ZImage => (
+            // Default Qwen3-4B text encoder (Comfy-Org/z_image_turbo qwen_3_4b.safetensors)
+            estimate_text_encoder_act_bytes_from_cfg(
+                TextEncoderActConfig {
+                    kind: TextEncoderActKind::Qwen3,
+                    hidden: 2560,
+                    inter: 9728,
+                    q_dim: 4096,
+                    kv_dim: 1024,
+                    max_position_embeddings: None,
+                },
+                max_seq,
+                quant,
+            ),
+            0,
+        ),
+        formats::ImageFamily::FluxDev | formats::ImageFamily::FluxSchnell => (
+            // Default CLIP-L (comfyanonymous/flux_text_encoders clip_l.safetensors)
+            estimate_text_encoder_act_bytes_from_cfg(
+                TextEncoderActConfig {
+                    kind: TextEncoderActKind::Clip,
+                    hidden: 768,
+                    inter: 3072,
+                    q_dim: 768,
+                    kv_dim: 768,
+                    max_position_embeddings: Some(77),
+                },
+                max_seq,
+                quant,
+            ),
+            // Default T5-XXL (comfyanonymous/flux_text_encoders t5xxl_fp16.safetensors)
+            estimate_text_encoder_act_bytes_from_cfg(
+                TextEncoderActConfig {
+                    kind: TextEncoderActKind::T5,
+                    hidden: 4096,
+                    inter: 10240,
+                    q_dim: 4096,
+                    kv_dim: 4096,
+                    max_position_embeddings: None,
+                },
+                max_seq,
+                quant,
+            ),
+        ),
+    };
+    StageActivations {
+        text_encoder: te_act,
+        text_encoder_2: te2_act,
+        transformer: tr_act,
+        vae: vae_act,
+    }
+}
+
+fn apply_stage_activations_to_plan(
+    mut p: MemoryPlan,
+    acts: StageActivations,
+    width: u32,
+    height: u32,
+    max_seq: usize,
+    tile: Option<usize>,
+) -> MemoryPlan {
+    let act_peak = acts.peak();
+    let peak = if p.offload_text_encoder {
+        p.text_encoder_bytes
+            .saturating_add(acts.text_encoder)
+            .max(p.text_encoder_2_bytes.saturating_add(acts.text_encoder_2))
+            .max(p.transformer_bytes.saturating_add(acts.transformer))
+            .max(p.vae_bytes.saturating_add(acts.vae))
+    } else {
+        p.total_host_bytes.saturating_add(act_peak)
+    };
+    p.text_encoder_act_bytes = acts.text_encoder;
+    p.text_encoder_2_act_bytes = acts.text_encoder_2;
+    p.transformer_act_bytes = acts.transformer;
+    p.vae_act_bytes = acts.vae;
+    p.activation_bytes = act_peak;
+    p.peak_device_bytes = peak;
+    p.vae_tile_size = tile;
+    p.planned_width = width;
+    p.planned_height = height;
+    p.planned_max_seq = max_seq;
+    p
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn plan_single_file_memory_from_header(
+    path: &Path,
+    family: formats::ImageFamily,
+    shapes: &[(String, Vec<usize>)],
+    requested_quant: Option<WeightQuant>,
+    dev_free: Option<u64>,
+    backend: Option<&dyn Backend>,
+    width: u32,
+    height: u32,
+    max_seq: usize,
+) -> MemoryPlan {
+    let eff_quant = requested_quant.unwrap_or(WeightQuant::BF16);
+    let est_tr = formats::estimate_file_weight_bytes(path, eff_quant, backend);
+    let (est_te, est_te2) = match family {
+        formats::ImageFamily::ZImage => (
+            match eff_quant {
+                WeightQuant::F32 => 16u64 << 30,
+                WeightQuant::BF16 => 8u64 << 30,
+                WeightQuant::Q8_0 => 4500u64 << 20,
+                WeightQuant::Q4K => 2800u64 << 20,
+            },
+            0,
+        ),
+        formats::ImageFamily::FluxDev | formats::ImageFamily::FluxSchnell => (
+            // Default CLIP-L (~246 MiB BF16) + T5-XXL
+            match eff_quant {
+                WeightQuant::F32 => 492u64 << 20,
+                WeightQuant::BF16 => 246u64 << 20,
+                WeightQuant::Q8_0 => 140u64 << 20,
+                WeightQuant::Q4K => 80u64 << 20,
+            },
+            match eff_quant {
+                WeightQuant::F32 => 18508u64 << 20,
+                WeightQuant::BF16 => 9754u64 << 20,
+                WeightQuant::Q8_0 => 5360u64 << 20,
+                WeightQuant::Q4K => 3120u64 << 20,
+            },
+        ),
+    };
+    let est_vae = 335u64 << 20;
+    let total_host = est_tr
+        .saturating_add(est_te)
+        .saturating_add(est_te2)
+        .saturating_add(est_vae);
+    let h_lat = (height as u64) / 8;
+    let w_lat = (width as u64) / 8;
+    let tile_cands = if width > 0 && height > 0 {
+        vae_tile_candidates(h_lat, w_lat)
+    } else {
+        vec![None]
+    };
+    let dev_budget = dev_free.map(|df| (df as f64 * 0.90) as u64);
+    let base = MemoryPlan {
+        quant: eff_quant,
+        text_encoder_bytes: est_te,
+        text_encoder_2_bytes: est_te2,
+        transformer_bytes: est_tr,
+        vae_bytes: est_vae,
+        text_encoder_act_bytes: 0,
+        text_encoder_2_act_bytes: 0,
+        transformer_act_bytes: 0,
+        vae_act_bytes: 0,
+        activation_bytes: 0,
+        total_host_bytes: total_host,
+        peak_device_bytes: 0,
+        offload_text_encoder: false,
+        vae_tile_size: None,
+        planned_width: width,
+        planned_height: height,
+        planned_max_seq: max_seq,
+    };
+    let mut plan = base;
+    'pick: for offload_text_encoder in [false, true] {
+        for &tile in &tile_cands {
+            let acts = estimate_file_stage_activations(
+                family,
+                shapes,
+                width,
+                height,
+                max_seq,
+                tile,
+                eff_quant,
+            );
+            plan = apply_stage_activations_to_plan(
+                MemoryPlan { offload_text_encoder, ..base },
+                acts,
+                width,
+                height,
+                max_seq,
+                tile,
+            );
+            if dev_budget.is_none_or(|db| plan.peak_device_bytes <= db) {
+                break 'pick;
+            }
+        }
+    }
+    plan
 }
 
 fn estimate_stage_activations(
@@ -1238,10 +1573,38 @@ impl ImageEngineCache {
                         let budget = free_memory(device_label)
                             .0
                             .map(|free| (free.saturating_add(l.pipeline.device_bytes_held()) as f64 * 0.90) as u64);
+                        let header_info = formats::peek_file_header(&path)
+                            .ok()
+                            .and_then(|(sh, _)| formats::detect_family(&sh).ok().map(|(fam, _)| (fam, sh)));
                         let replanned = l.plan.and_then(|plan| {
                             vae_tile_candidates(u64::from(height) / 8, u64::from(width) / 8)
                                 .into_iter()
-                                .map(|tile| MemoryPlan { planned_max_seq: max_sequence_length, ..plan.for_file_size(width, height, tile) })
+                                .map(|tile| {
+                                    if let Some((fam, ref sh)) = header_info {
+                                        let acts = estimate_file_stage_activations(
+                                            fam,
+                                            sh,
+                                            width,
+                                            height,
+                                            max_sequence_length,
+                                            tile,
+                                            plan.quant,
+                                        );
+                                        apply_stage_activations_to_plan(
+                                            plan,
+                                            acts,
+                                            width,
+                                            height,
+                                            max_sequence_length,
+                                            tile,
+                                        )
+                                    } else {
+                                        MemoryPlan {
+                                            planned_max_seq: max_sequence_length,
+                                            ..plan.for_file_size(width, height, tile)
+                                        }
+                                    }
+                                })
                                 .find(|p| budget.is_none_or(|b| p.peak_device_bytes <= b))
                         });
                         if let Some(plan) = replanned {
@@ -1258,60 +1621,18 @@ impl ImageEngineCache {
                 let (family, _) = formats::detect_family(&shapes)?;
                 self.loaded = None;
                 let (dev_free, _host_free) = free_memory(device_label);
-                let eff_quant = requested_quant.unwrap_or(WeightQuant::BF16);
-                let est_tr = formats::estimate_file_weight_bytes(&path, eff_quant, backend);
-                let est_te = match family {
-                    formats::ImageFamily::ZImage => match eff_quant {
-                        WeightQuant::F32 => 16u64 << 30,
-                        WeightQuant::BF16 => 8u64 << 30,
-                        WeightQuant::Q8_0 => 4500u64 << 20,
-                        WeightQuant::Q4K => 2800u64 << 20,
-                    },
-                    formats::ImageFamily::FluxDev | formats::ImageFamily::FluxSchnell => match eff_quant {
-                        WeightQuant::F32 => 19u64 << 30,
-                        WeightQuant::BF16 => 10u64 << 30,
-                        WeightQuant::Q8_0 => 5500u64 << 20,
-                        WeightQuant::Q4K => 3200u64 << 20,
-                    },
-                };
-                let est_vae = 335u64 << 20;
-                let total_host = est_tr.saturating_add(est_te).saturating_add(est_vae);
-                let h_lat = (height as u64) / 8;
-                let w_lat = (width as u64) / 8;
-                let tile_cands = if width > 0 && height > 0 {
-                    vae_tile_candidates(h_lat, w_lat)
-                } else {
-                    vec![None]
-                };
-                let dev_budget = dev_free.map(|df| (df as f64 * 0.90) as u64);
-                let base = MemoryPlan {
-                    quant: eff_quant,
-                    text_encoder_bytes: est_te,
-                    text_encoder_2_bytes: 0,
-                    transformer_bytes: est_tr,
-                    vae_bytes: est_vae,
-                    text_encoder_act_bytes: 0,
-                    text_encoder_2_act_bytes: 0,
-                    transformer_act_bytes: 0,
-                    vae_act_bytes: 0,
-                    activation_bytes: 0,
-                    total_host_bytes: total_host,
-                    peak_device_bytes: 0,
-                    offload_text_encoder: false,
-                    vae_tile_size: None,
-                    planned_width: width,
-                    planned_height: height,
-                    planned_max_seq: max_sequence_length,
-                };
-                let mut plan = base;
-                'pick: for offload_text_encoder in [false, true] {
-                    for &tile in &tile_cands {
-                        plan = MemoryPlan { offload_text_encoder, ..base }.for_file_size(width, height, tile);
-                        if dev_budget.is_none_or(|db| plan.peak_device_bytes <= db) {
-                            break 'pick;
-                        }
-                    }
-                }
+                let plan = plan_single_file_memory_from_header(
+                    &path,
+                    family,
+                    &shapes,
+                    requested_quant,
+                    dev_free,
+                    backend,
+                    width,
+                    height,
+                    max_sequence_length,
+                );
+                let eff_quant = plan.quant;
                 let tile = plan.vae_tile_size;
                 let pipeline: Arc<dyn ImagePipeline> = Arc::from(open_pipeline_file(
                     &path,
@@ -1601,20 +1922,28 @@ pub(crate) fn generate_with_cache_and_memory(
             let retry_plan = maybe_plan.map(|mut p| {
                 p.offload_text_encoder = next_offload;
                 p.vae_tile_size = next_tile;
-                if is_dir {
-                    let acts = estimate_stage_activations(
+                let acts = if is_dir {
+                    estimate_stage_activations(
                         &dir,
                         req.width,
                         req.height,
                         req.max_sequence_length,
                         next_tile,
                         quant,
-                    );
-                    p.text_encoder_act_bytes = acts.text_encoder;
-                    p.text_encoder_2_act_bytes = acts.text_encoder_2;
-                    p.transformer_act_bytes = acts.transformer;
-                    p.vae_act_bytes = acts.vae;
-                    p.activation_bytes = acts.peak();
+                    )
+                } else if let Some((fam, sh)) = formats::peek_file_header(&dir)
+                    .ok()
+                    .and_then(|(sh, _)| formats::detect_family(&sh).ok().map(|(fam, _)| (fam, sh)))
+                {
+                    estimate_file_stage_activations(
+                        fam,
+                        &sh,
+                        req.width,
+                        req.height,
+                        req.max_sequence_length,
+                        next_tile,
+                        quant,
+                    )
                 } else {
                     let t_eff = next_tile.unwrap_or(vae::AutoencoderKl::DEFAULT_TILE_SIZE) as u64;
                     let vae_act = if req.width > 0 && req.height > 0 {
@@ -1627,19 +1956,16 @@ pub(crate) fn generate_with_cache_and_memory(
                     } else {
                         0
                     };
-                    p.vae_act_bytes = vae_act;
-                    p.activation_bytes = vae_act;
-                }
-                p.peak_device_bytes = if !next_offload {
-                    p.total_host_bytes.saturating_add(p.activation_bytes)
-                } else {
-                    p.text_encoder_bytes
-                        .saturating_add(p.text_encoder_act_bytes)
-                        .max(p.text_encoder_2_bytes.saturating_add(p.text_encoder_2_act_bytes))
-                        .max(p.transformer_bytes.saturating_add(p.transformer_act_bytes))
-                        .max(p.vae_bytes.saturating_add(p.vae_act_bytes))
+                    StageActivations { vae: vae_act, ..Default::default() }
                 };
-                p
+                apply_stage_activations_to_plan(
+                    p,
+                    acts,
+                    req.width,
+                    req.height,
+                    req.max_sequence_length,
+                    next_tile,
+                )
             });
             cache.loaded = Some(LoadedPipeline {
                 dir,

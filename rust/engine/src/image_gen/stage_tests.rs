@@ -2403,6 +2403,64 @@ fn memory_stage_hwm_matches_plan_for_512_and_1024_all_quants() {
                         planned as f64 / hwm as f64
                     );
                 }
+
+                // Single-file plan must infer the same encoder, transformer, and VAE activation
+                // estimates from the header (never 0) and match the exact same HWM bounds.
+                let sf_path = root.join("zimage_single.safetensors");
+                if !sf_path.exists() {
+                    write_fake_safetensors(
+                        &sf_path,
+                        &[
+                            ("x_embedder.weight", &[tr_dim, 64]),
+                            ("layers.0.feed_forward.w1.weight", &[tr_ffn, tr_dim]),
+                        ],
+                    );
+                }
+                let sf_shapes = vec![
+                    ("x_embedder.weight".to_owned(), vec![tr_dim, 64]),
+                    ("layers.0.feed_forward.w1.weight".to_owned(), vec![tr_ffn, tr_dim]),
+                ];
+                let sf_plan = super::plan_single_file_memory_from_header(
+                    &sf_path,
+                    super::formats::ImageFamily::ZImage,
+                    &sf_shapes,
+                    Some(quant),
+                    None,
+                    None,
+                    width,
+                    height,
+                    max_seq,
+                );
+                assert!(sf_plan.text_encoder_act_bytes > 0, "single-file te act must be non-zero");
+                assert!(sf_plan.transformer_act_bytes > 0, "single-file tr act must be non-zero");
+                assert!(sf_plan.vae_act_bytes > 0, "single-file vae act must be non-zero");
+                assert_eq!(sf_plan.text_encoder_act_bytes, plan.text_encoder_act_bytes);
+                assert_eq!(sf_plan.transformer_act_bytes, plan.transformer_act_bytes);
+                assert_eq!(sf_plan.vae_act_bytes, plan.vae_act_bytes);
+                assert_eq!(sf_plan.activation_bytes, plan.activation_bytes);
+                for (name, hwm, planned) in [
+                    ("sf_te", te_hwm, te_w + sf_plan.text_encoder_act_bytes),
+                    (
+                        "sf_tr",
+                        tr_hwm,
+                        if offload { tr_w } else { te_w + tr_w } + sf_plan.transformer_act_bytes,
+                    ),
+                    (
+                        "sf_vae",
+                        vae_hwm,
+                        if offload { vae_w } else { te_w + tr_w + vae_w } + sf_plan.vae_act_bytes,
+                    ),
+                ] {
+                    assert!(
+                        hwm <= planned,
+                        "single-file {quant:?} {width}x{height} offload={offload} stage={name}: hwm ({hwm}) > planned ({planned})"
+                    );
+                    assert!(
+                        planned as f64 <= hwm as f64 * 1.25,
+                        "single-file {quant:?} {width}x{height} offload={offload} stage={name}: planned ({planned}) > 1.25 * hwm ({hwm}), ratio={:.3}",
+                        planned as f64 / hwm as f64
+                    );
+                }
             }
         }
     }
