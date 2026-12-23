@@ -186,7 +186,9 @@ Qwen3-4B-Instruct-2507, Qwen3-4B-Thinking-2507, Qwen3-4B and Qwen2.5-Coder-3B on
 [docs/server-api.md](docs/server-api.md#constrained-tool-calls)); reasoning split into `reasoning_content` with 7 parsers; structured output (`response_format`
 JSON schema and `json_object`, GBNF, Lark and regex grammars); log probabilities; and sampling controls
 (temperature, top-p/k, min-p, typical-p, penalties, DRY, Mirostat, seed, logit bias).
-Not provided: speech-to-text (`/v1/audio/transcriptions` answers 501: the Whisper encoder exists, a text decoder does not), image generation, realtime, moderation, Assistants, fine-tuning and runtime LoRA switching.
+Image generation: `/v1/images/generations` runs real `Tongyi-MAI/Z-Image-Turbo` (`ZImagePipeline`) diffusers checkpoints in pure Rust (local directory or Hugging Face repo id, `f32`/`q8_0`/`q4_k` linear weights, CPU reference plus `Backend`-trait linear offload with reported `cpu_fallbacks`). There is no built-in formula fallback.
+
+Not provided: speech-to-text (`/v1/audio/transcriptions` answers 501: the Whisper encoder exists, a text decoder does not), video generation (`/v1/videos/generations` answers 501; the v0.2.5 placeholder renderer was removed), realtime, moderation, Assistants, fine-tuning and runtime LoRA switching.
 
 ### Quantization and conversion
 

@@ -6,6 +6,12 @@ behaviour between versions).
 
 ## [Unreleased]
 
+### Changed
+- **Real image generation replacing the v0.2.5 placeholder (`rust/engine/src/image_gen/`):** The media generation shipped in v0.2.5 (`rust/engine/src/diffusion.rs`) was a placeholder — it hashed prompt words instead of running a text encoder, computed velocities from a trigonometric formula rather than a neural network, upscaled latents bilinearly instead of running a VAE, used at most one matrix from a checkpoint, and silently fell back to the formula on missing paths. That formula path and the `builtin-image-flow` / `builtin-video-flow` presets have been removed across the server, Web Studio, and `desktop/native`.
+- Added a modular diffusers directory loader (`model_index.json`, sharded or single `.safetensors` with strict consumption tracking of every tensor) supporting local directories and Hugging Face repo ids via `hub::resolve_diffusers`, and implemented `Tongyi-MAI/Z-Image-Turbo` (`ZImagePipeline`: Jinja2 chat template + HF `tokenizer.json`, Qwen3 text encoder extracting `hidden_states[-2]`, `ZImageTransformer2DModel`, `FlowMatchEulerDiscreteScheduler`, `AutoencoderKL` decoder, `F32`/`Q8_0`/`Q4_K` linear weights, and optional `Backend`-trait delegation with explicit `cpu_fallbacks` reporting).
+- **`POST /v1/videos/generations` now returns HTTP 501** stating honestly that video generation is not supported yet.
+- **`POST /v1/images/generations` now requires a real diffusers checkpoint** (`model`) and returns an explicit error if missing, nonexistent, unsupported, or missing/carrying unexpected tensors.
+
 ## [0.2.5] - 2026-12-18
 
 Major engine, kernel, architecture, API, Web Studio, and native desktop release: late-2026 architectures (Qwen 4, Inkling 2, Nanbeige4.3, DeepSeek-V4.1/DSML, Kolibri-1, Ergo, `youtu_llm`, Bonsai 2.5 PQ2_0), pure-Rust GPU media diffusion, DSpark/DSpine/MTP speculative decoding, StateTier compression, vLLM API parity, and Unsloth-grade Studio & native desktop polish.
