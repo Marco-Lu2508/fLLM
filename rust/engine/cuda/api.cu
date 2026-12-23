@@ -3060,6 +3060,65 @@ int fllm_cuda_attn_encoder(FllmStream *st, const float *q, const float *k, const
 
 namespace {
 
+constexpr float IMG_LOG2E = 1.44269504088896340736f;
+
+__global__ void attn_encoder_causal_warp_kernel(
+    const float *q, const float *k, const float *v, float *out,
+    int seq_len, int heads, int kv_heads, int head_dim, float scale,
+    const uint8_t *valid_mask, int has_mask) {
+    const int warp_global = (int)(((size_t)blockIdx.x * blockDim.x + threadIdx.x) / FLLM_WARP);
+    const int lane = threadIdx.x % FLLM_WARP;
+    const int total = seq_len * heads;
+    if (warp_global >= total) return;
+
+    const int qi = warp_global / heads;
+    const int h = warp_global - qi * heads;
+    const int kh = h / (heads / kv_heads);
+    const size_t q_base = ((size_t)qi * heads + h) * head_dim;
+    const size_t kv_stride = (size_t)kv_heads * head_dim;
+    const size_t kh_off = (size_t)kh * head_dim;
+    const float scale_log2 = scale * IMG_LOG2E;
+
+    constexpr int REGS = (512 + FLLM_WARP - 1) / FLLM_WARP;
+    float q_reg[REGS];
+    float acc[REGS];
+    #pragma unroll
+    for (int i = 0; i < REGS; ++i) {
+        const int d = i * FLLM_WARP + lane;
+        q_reg[i] = (d < head_dim) ? (q[q_base + d] * scale_log2) : 0.0f;
+        acc[i] = 0.0f;
+    }
+
+    float m = -INFINITY;
+    float l = 0.0f;
+    for (int ki = 0; ki <= qi; ++ki) {
+        if (has_mask && valid_mask[ki] == 0) continue;
+        const float *k_vec = k + (size_t)ki * kv_stride + kh_off;
+        float dot = 0.0f;
+        for (int i = 0; i < (head_dim + FLLM_WARP - 1) / FLLM_WARP; ++i) {
+            const int d = i * FLLM_WARP + lane;
+            if (d < head_dim) dot += q_reg[i] * k_vec[d];
+        }
+        const float s = warp_sum(dot);
+        const float m_new = fmaxf(m, s);
+        const float alpha = isfinite(m) ? exp2f(m - m_new) : 0.0f;
+        const float beta = exp2f(s - m_new);
+        l = l * alpha + beta;
+        const float *v_vec = v + (size_t)ki * kv_stride + kh_off;
+        for (int i = 0; i < (head_dim + FLLM_WARP - 1) / FLLM_WARP; ++i) {
+            const int d = i * FLLM_WARP + lane;
+            if (d < head_dim) acc[i] = acc[i] * alpha + beta * v_vec[d];
+        }
+        m = m_new;
+    }
+    const float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
+    float *dst = out + q_base;
+    for (int i = 0; i < (head_dim + FLLM_WARP - 1) / FLLM_WARP; ++i) {
+        const int d = i * FLLM_WARP + lane;
+        if (d < head_dim) dst[d] = acc[i] * inv_l;
+    }
+}
+
 __global__ void attn_encoder_causal_kernel(
     const float *q, const float *k, const float *v, float *out,
     int seq_len, int heads, int kv_heads, int head_dim, float scale,
@@ -3156,6 +3215,80 @@ __global__ void conv2d_nchw_kernel(
     out[idx] = acc;
 }
 
+// Writes col[k_idx, c_idx] (column-major A[chunk, k_dim] with lda = chunk) for output pixels [p0, p0 + chunk).
+__global__ void im2col_nchw_chunk_kernel(
+    float *col, const float *x, int c_in, int h, int w, int kh, int kw, int pad,
+    int w_out, int p0, int chunk) {
+    const size_t k_dim = (size_t)c_in * kh * kw;
+    const size_t total = k_dim * (size_t)chunk;
+    const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    const int k_idx = (int)(idx / (size_t)chunk);
+    const int c_idx = (int)(idx - (size_t)k_idx * chunk);
+    const int k2 = kh * kw;
+    const int ic = k_idx / k2;
+    const int rem = k_idx - ic * k2;
+    const int ky = rem / kw;
+    const int kx = rem - ky * kw;
+    const int p = p0 + c_idx;
+    const int oy = p / w_out;
+    const int ox = p - oy * w_out;
+    const int iy = oy + ky - pad;
+    const int ix = ox + kx - pad;
+    col[idx] = (iy >= 0 && iy < h && ix >= 0 && ix < w)
+                   ? x[((size_t)ic * h + iy) * w + ix]
+                   : 0.0f;
+}
+
+// Tiled shared-memory column-major GEMM fallback (used on HIP or when libcublasLt is absent):
+// C[m, n] = A[m, k] * B[k, n], lda/ldb/ldc column-major.
+__global__ void conv2d_gemm_tiled_kernel(
+    const float *A, int lda, const float *B, int ldb, float *C, int ldc, int m, int n, int k) {
+    constexpr int T = 16;
+    __shared__ float sA[T][T];
+    __shared__ float sB[T][T];
+    const int tx = threadIdx.x;
+    const int ty = threadIdx.y;
+    const int row = blockIdx.x * T + tx;
+    const int col = blockIdx.y * T + ty;
+    float acc = 0.0f;
+    for (int k0 = 0; k0 < k; k0 += T) {
+        const int ak = k0 + ty;
+        const int bk = k0 + tx;
+        sA[ty][tx] = (row < m && ak < k) ? A[(size_t)ak * lda + row] : 0.0f;
+        sB[ty][tx] = (col < n && bk < k) ? B[(size_t)col * ldb + bk] : 0.0f;
+        __syncthreads();
+        #pragma unroll
+        for (int i = 0; i < T; ++i) acc += sA[i][tx] * sB[ty][i];
+        __syncthreads();
+    }
+    if (row < m && col < n) C[(size_t)col * ldc + row] = acc;
+}
+
+__global__ void conv2d_add_bias_kernel(float *out, const float *bias, size_t hw_out, int c_out) {
+    const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    const size_t total = (size_t)c_out * hw_out;
+    if (idx >= total) return;
+    out[idx] += bias[idx / hw_out];
+}
+
+// Persistent per-thread/device im2col scratch buffer (never allocated/freed per conv call).
+static void *get_im2col_buf(int dev, size_t need_bytes) {
+    static thread_local std::map<int, std::pair<void *, size_t>> bufs;
+    auto &entry = bufs[dev];
+    if (entry.second < need_bytes) {
+        if (entry.first) cudaFree(entry.first);
+        entry.first = nullptr;
+        entry.second = 0;
+        if (cudaMalloc(&entry.first, need_bytes) != cudaSuccess) {
+            cudaGetLastError();
+            return nullptr;
+        }
+        entry.second = need_bytes;
+    }
+    return entry.first;
+}
+
 __global__ void group_norm_nchw_kernel(
     float *out, const float *x, const float *weight, const float *bias,
     int c, int h, int w, int num_groups, float eps) {
@@ -3248,10 +3381,18 @@ int fllm_cuda_attn_encoder_causal(FllmStream *st, const float *q, const float *k
     }
     const int total = seq_len * heads;
     if (total == 0) return 0;
-    const int block = 128;
-    const int grid = (total + block - 1) / block;
-    attn_encoder_causal_kernel<<<grid, block, 0, st->s>>>(
-        q, k, v, out, seq_len, heads, kv_heads, head_dim, scale, d_mask, has_mask);
+    if (head_dim <= 512) {
+        constexpr int WARPS = 4;
+        const int block = WARPS * FLLM_WARP;
+        const int grid = (total + WARPS - 1) / WARPS;
+        attn_encoder_causal_warp_kernel<<<grid, block, 0, st->s>>>(
+            q, k, v, out, seq_len, heads, kv_heads, head_dim, scale, d_mask, has_mask);
+    } else {
+        const int block = 128;
+        const int grid = (total + block - 1) / block;
+        attn_encoder_causal_kernel<<<grid, block, 0, st->s>>>(
+            q, k, v, out, seq_len, heads, kv_heads, head_dim, scale, d_mask, has_mask);
+    }
     CHECK(cudaGetLastError(), "attn_encoder_causal");
     return 0;
 }
@@ -3283,13 +3424,78 @@ int fllm_cuda_conv2d_nchw(FllmStream *st, float *out, const float *x, const floa
     PREP(st);
     const int h_out = h + 2 * pad - kh + 1;
     const int w_out = w + 2 * pad - kw + 1;
-    const size_t total = (size_t)c_out * h_out * w_out;
+    const size_t hw_out = (size_t)h_out * w_out;
+    const size_t total = (size_t)c_out * hw_out;
     if (total == 0) return 0;
-    const int block = 256;
-    const int grid = (int)((total + block - 1) / block);
-    conv2d_nchw_kernel<<<grid, block, 0, st->s>>>(
-        out, x, weight, bias, c_in, h, w, c_out, kh, kw, pad, h_out, w_out);
-    CHECK(cudaGetLastError(), "conv2d_nchw");
+    const int k_dim = c_in * kh * kw;
+    const size_t work = total * (size_t)k_dim;
+
+    // Tiny convolutions stay on the direct zero-scratch kernel.
+    if (work < 16384 || h_out <= 0 || w_out <= 0) {
+        const int block = 256;
+        const int grid = (int)((total + block - 1) / block);
+        conv2d_nchw_kernel<<<grid, block, 0, st->s>>>(
+            out, x, weight, bias, c_in, h, w, c_out, kh, kw, pad, h_out, w_out);
+        CHECK(cudaGetLastError(), "conv2d_nchw");
+        return 0;
+    }
+
+    // 1x1 conv with pad=0 is a pure GEMM with zero im2col!
+    if (kh == 1 && kw == 1 && pad == 0 && hw_out <= (size_t)0x7fffffff) {
+        const int m = (int)hw_out;
+        if (fllm_cublaslt_sgemm_nn_try(st->s, x, m, weight, c_in, out, m, m, c_out, c_in, 0.0f) != 0) {
+            dim3 block(16, 16);
+            dim3 grid((m + 15) / 16, (c_out + 15) / 16);
+            conv2d_gemm_tiled_kernel<<<grid, block, 0, st->s>>>(x, m, weight, c_in, out, m, m, c_out, c_in);
+            CHECK(cudaGetLastError(), "conv2d_gemm_tiled_1x1");
+        }
+        const int bb = 256;
+        const int bg = (int)((total + bb - 1) / bb);
+        conv2d_add_bias_kernel<<<bg, bb, 0, st->s>>>(out, bias, hw_out, c_out);
+        CHECK(cudaGetLastError(), "conv2d_add_bias");
+        return 0;
+    }
+
+    // General kh x kw conv (e.g. 3x3): chunked im2col (bounded <= 128 MiB scratch) + cublasLt SGEMM
+    // (or tiled shared-memory GEMM fallback on HIP / missing libcublasLt).
+    constexpr size_t kMaxColBytes = (size_t)128 << 20;
+    size_t max_chunk = kMaxColBytes / ((size_t)k_dim * sizeof(float));
+    if (max_chunk > 32768) max_chunk = 32768;
+    if (max_chunk < 256) max_chunk = 256;
+    if (max_chunk > hw_out) max_chunk = hw_out;
+    const size_t col_bytes = (size_t)k_dim * max_chunk * sizeof(float);
+    float *col = static_cast<float *>(get_im2col_buf(st->dev, col_bytes));
+    if (!col) {
+        const int block = 256;
+        const int grid = (int)((total + block - 1) / block);
+        conv2d_nchw_kernel<<<grid, block, 0, st->s>>>(
+            out, x, weight, bias, c_in, h, w, c_out, kh, kw, pad, h_out, w_out);
+        CHECK(cudaGetLastError(), "conv2d_nchw_oom_fallback");
+        return 0;
+    }
+
+    for (size_t p0 = 0; p0 < hw_out; p0 += max_chunk) {
+        const int chunk = (int)((hw_out - p0 < max_chunk) ? (hw_out - p0) : max_chunk);
+        const size_t col_elems = (size_t)k_dim * (size_t)chunk;
+        const int ib = 256;
+        const int ig = (int)((col_elems + ib - 1) / ib);
+        im2col_nchw_chunk_kernel<<<ig, ib, 0, st->s>>>(
+            col, x, c_in, h, w, kh, kw, pad, w_out, (int)p0, chunk);
+        CHECK(cudaGetLastError(), "im2col_nchw_chunk");
+        float *out_chunk = out + p0;
+        if (fllm_cublaslt_sgemm_nn_try(st->s, col, chunk, weight, k_dim, out_chunk, (int)hw_out,
+                                       chunk, c_out, k_dim, 0.0f) != 0) {
+            dim3 block(16, 16);
+            dim3 grid((chunk + 15) / 16, (c_out + 15) / 16);
+            conv2d_gemm_tiled_kernel<<<grid, block, 0, st->s>>>(
+                col, chunk, weight, k_dim, out_chunk, (int)hw_out, chunk, c_out, k_dim);
+            CHECK(cudaGetLastError(), "conv2d_gemm_tiled");
+        }
+    }
+    const int bb = 256;
+    const int bg = (int)((total + bb - 1) / bb);
+    conv2d_add_bias_kernel<<<bg, bb, 0, st->s>>>(out, bias, hw_out, c_out);
+    CHECK(cudaGetLastError(), "conv2d_add_bias");
     return 0;
 }
 
@@ -3357,6 +3563,62 @@ __global__ void quick_gelu_kernel(float *out, const float *x, size_t n) {
     if (i >= n) return;
     const float v = x[i];
     out[i] = v / (1.0f + expf(-1.702f * v));
+}
+
+__global__ void attn_bias_warp_kernel(
+    const float *q, const float *k, const float *v, const float *bias, float *out,
+    int seq_len, int heads, int kv_heads, int head_dim, float scale) {
+    const int warp_global = (int)(((size_t)blockIdx.x * blockDim.x + threadIdx.x) / FLLM_WARP);
+    const int lane = threadIdx.x % FLLM_WARP;
+    const int total = seq_len * heads;
+    if (warp_global >= total) return;
+
+    const int qi = warp_global / heads;
+    const int h = warp_global - qi * heads;
+    const int kh = h / (heads / kv_heads);
+    const size_t q_base = ((size_t)qi * heads + h) * head_dim;
+    const size_t kv_stride = (size_t)kv_heads * head_dim;
+    const size_t kh_off = (size_t)kh * head_dim;
+    const float *b_row = bias + ((size_t)h * seq_len + qi) * seq_len;
+    const float scale_log2 = scale * IMG_LOG2E;
+
+    constexpr int REGS = (512 + FLLM_WARP - 1) / FLLM_WARP;
+    float q_reg[REGS];
+    float acc[REGS];
+    #pragma unroll
+    for (int i = 0; i < REGS; ++i) {
+        const int d = i * FLLM_WARP + lane;
+        q_reg[i] = (d < head_dim) ? (q[q_base + d] * scale_log2) : 0.0f;
+        acc[i] = 0.0f;
+    }
+
+    float m = -INFINITY;
+    float l = 0.0f;
+    for (int ki = 0; ki < seq_len; ++ki) {
+        const float *k_vec = k + (size_t)ki * kv_stride + kh_off;
+        float dot = 0.0f;
+        for (int i = 0; i < (head_dim + FLLM_WARP - 1) / FLLM_WARP; ++i) {
+            const int d = i * FLLM_WARP + lane;
+            if (d < head_dim) dot += q_reg[i] * k_vec[d];
+        }
+        const float s = warp_sum(dot) + b_row[ki] * IMG_LOG2E;
+        const float m_new = fmaxf(m, s);
+        const float alpha = isfinite(m) ? exp2f(m - m_new) : 0.0f;
+        const float beta = exp2f(s - m_new);
+        l = l * alpha + beta;
+        const float *v_vec = v + (size_t)ki * kv_stride + kh_off;
+        for (int i = 0; i < (head_dim + FLLM_WARP - 1) / FLLM_WARP; ++i) {
+            const int d = i * FLLM_WARP + lane;
+            if (d < head_dim) acc[i] = acc[i] * alpha + beta * v_vec[d];
+        }
+        m = m_new;
+    }
+    const float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
+    float *dst = out + q_base;
+    for (int i = 0; i < (head_dim + FLLM_WARP - 1) / FLLM_WARP; ++i) {
+        const int d = i * FLLM_WARP + lane;
+        if (d < head_dim) dst[d] = acc[i] * inv_l;
+    }
 }
 
 __global__ void attn_bias_kernel(
@@ -3440,9 +3702,16 @@ int fllm_cuda_attn_bias(FllmStream *st, float *out, const float *q, const float 
     PREP(st);
     const int total = seq_len * heads;
     if (total == 0) return 0;
-    const int block = 128;
-    const int grid = (total + block - 1) / block;
-    attn_bias_kernel<<<grid, block, 0, st->s>>>(q, k, v, bias, out, seq_len, heads, kv_heads, head_dim, scale);
+    if (head_dim <= 512) {
+        constexpr int WARPS = 4;
+        const int block = WARPS * FLLM_WARP;
+        const int grid = (total + WARPS - 1) / WARPS;
+        attn_bias_warp_kernel<<<grid, block, 0, st->s>>>(q, k, v, bias, out, seq_len, heads, kv_heads, head_dim, scale);
+    } else {
+        const int block = 128;
+        const int grid = (total + block - 1) / block;
+        attn_bias_kernel<<<grid, block, 0, st->s>>>(q, k, v, bias, out, seq_len, heads, kv_heads, head_dim, scale);
+    }
     CHECK(cudaGetLastError(), "attn_bias");
     return 0;
 }

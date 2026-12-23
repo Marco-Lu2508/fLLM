@@ -496,3 +496,83 @@ int fllm_cublaslt_gemm_try_strided(cudaStream_t s, const void *W, int kind, cons
 int fllm_cublaslt_gemm_try(cudaStream_t s, const void *W, int kind, const float *X, float *Y, const float *bias, int rows, int cols, int batch) {
     return fllm_cublaslt_gemm_try_strided(s, W, kind, X, Y, bias, rows, cols, batch, rows);
 }
+
+// Column-major FP32 SGEMM: C[m, n] = A[m, k] * B[k, n] + beta * C[m, n] (no transposes).
+// Used by conv2d_nchw (1x1 direct and 3x3 chunked im2col) for exact FP32 accuracy at full
+// cuBLASLt speed. Returns 0 on success, -1 to fall back to the built-in tiled GEMM kernel.
+int fllm_cublaslt_sgemm_nn_try(cudaStream_t s, const float *A, int lda, const float *B, int ldb,
+                               float *C, int ldc, int m, int n, int k, float beta) {
+    if (mode() == 0 || g_failed.load() || m <= 0 || n <= 0 || k <= 0) return -1;
+    if (lda < m || ldb < k || ldc < m) return -1;
+    const Api &lt = api();
+    if (!lt.ok) {
+        g_failed = true;
+        return -1;
+    }
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) return -1;
+    Context &ctx = context_for(dev);
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    const bool capturing = cudaStreamIsCapturing(s, &cap) != cudaSuccess || cap != cudaStreamCaptureStatusNone;
+    cudaGetLastError();
+    if (!ctx.handle || !ctx.workspace) {
+        if (capturing) return -1;
+        if (!ctx.handle && lt.create(&ctx.handle) != CUBLAS_STATUS_SUCCESS) {
+            g_failed = true;
+            return -1;
+        }
+        if (!ctx.workspace && cudaMalloc(&ctx.workspace, kWorkspace) != cudaSuccess) {
+            cudaGetLastError();
+            return -1;
+        }
+    }
+    static thread_local std::map<std::tuple<int, int, int, int, int, int, int>, Plan> s_plans;
+    const auto key = std::make_tuple(dev, m, n, k, lda, ldb, ldc);
+    auto it = s_plans.find(key);
+    if (it == s_plans.end()) {
+        if (capturing) return -1;
+        Plan p;
+        bool ok = lt.desc_create(&p.desc, CUBLAS_COMPUTE_32F, CUDA_R_32F) == CUBLAS_STATUS_SUCCESS;
+        const cublasOperation_t op_n = CUBLAS_OP_N;
+        if (ok) {
+            ok = lt.desc_set(p.desc, CUBLASLT_MATMUL_DESC_TRANSA, &op_n, sizeof op_n) == CUBLAS_STATUS_SUCCESS &&
+                 lt.desc_set(p.desc, CUBLASLT_MATMUL_DESC_TRANSB, &op_n, sizeof op_n) == CUBLAS_STATUS_SUCCESS &&
+                 lt.layout_create(&p.a, CUDA_R_32F, m, k, lda) == CUBLAS_STATUS_SUCCESS &&
+                 lt.layout_create(&p.b, CUDA_R_32F, k, n, ldb) == CUBLAS_STATUS_SUCCESS &&
+                 lt.layout_create(&p.c, CUDA_R_32F, m, n, ldc) == CUBLAS_STATUS_SUCCESS;
+        }
+        cublasLtMatmulPreference_t pref = nullptr;
+        cublasLtMatmulHeuristicResult_t res;
+        int found = 0;
+        const uint64_t ws = kWorkspace;
+        if (ok && lt.pref_create(&pref) == CUBLAS_STATUS_SUCCESS) {
+            ok = lt.pref_set(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws, sizeof ws) == CUBLAS_STATUS_SUCCESS &&
+                 lt.heuristic(ctx.handle, p.desc, p.a, p.b, p.c, p.c, pref, 1, &res, &found) == CUBLAS_STATUS_SUCCESS &&
+                 found > 0 && res.state == CUBLAS_STATUS_SUCCESS;
+            lt.pref_destroy(pref);
+        } else {
+            ok = false;
+        }
+        if (ok) {
+            p.algo = res.algo;
+            p.workspace = res.workspaceSize;
+        } else {
+            if (p.a) lt.layout_destroy(p.a);
+            if (p.b) lt.layout_destroy(p.b);
+            if (p.c) lt.layout_destroy(p.c);
+            if (p.desc) lt.desc_destroy(p.desc);
+            p = Plan();
+        }
+        it = s_plans.emplace(key, p).first;
+    }
+    const Plan &p = it->second;
+    if (!p.desc) return -1;
+    const float alpha = 1.0f;
+    const cublasStatus_t st = lt.matmul(ctx.handle, p.desc, &alpha, A, p.a, B, p.b, &beta, C, p.c, C, p.c, &p.algo,
+                                        p.workspace ? ctx.workspace : nullptr, p.workspace, s);
+    if (st != CUBLAS_STATUS_SUCCESS) {
+        cudaGetLastError();
+        return -1;
+    }
+    return fllm_check_launch("cublasLt sgemm_nn");
+}

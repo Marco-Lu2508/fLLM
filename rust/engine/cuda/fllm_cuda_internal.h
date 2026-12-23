@@ -10,6 +10,8 @@ int fllm_attn_encoder_launch(cudaStream_t s, const float *q, const float *k, con
 #else
 #include <cuda_runtime.h>
 #endif
+int fllm_cublaslt_sgemm_nn_try(cudaStream_t s, const float *A, int lda, const float *B, int ldb,
+                               float *C, int ldc, int m, int n, int k, float beta);
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>

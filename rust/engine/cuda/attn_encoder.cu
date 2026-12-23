@@ -157,6 +157,144 @@ __global__ void __launch_bounds__(ENC_WARPS * 32) encoder_attention_kernel(Encod
     }
 }
 
+// Tiled bidirectional online-softmax attention (no global SxS matrix).
+// Each CTA processes BR query rows (one FLLM_WARP-lane warp per query row) and streams
+// K/V tiles of BC tokens into shared memory once for all BR queries (BRx less K/V traffic).
+// Scores are computed in tile chunks so acc is rescaled once per BC keys using exp2f.
+constexpr float ENC_LOG2E = 1.44269504088896340736f;
+
+template <int BR, int BC, int MAX_D>
+__global__ void __launch_bounds__(BR * FLLM_WARP) encoder_attention_tiled_kernel(EncoderAttnArgs a) {
+    __shared__ float s_k[BC][MAX_D];
+    __shared__ float s_v[BC][MAX_D];
+
+    const int tid = threadIdx.x;
+    const int warp = tid / FLLM_WARP;
+    const int lane = tid % FLLM_WARP;
+    const int n_threads = BR * FLLM_WARP;
+
+    const int total_pairs = a.total_tokens * a.heads;
+    const int head_id = blockIdx.y;
+    const int q_block = blockIdx.x;
+    if (head_id >= a.heads) return;
+
+    const int qi_base = q_block * BR;
+    const int qi = qi_base + warp;
+    const bool active = qi < a.total_tokens;
+    const int kh = head_id / (a.heads / a.kv_heads);
+
+    // Find sequence bounds for this block's query rows. For packed batches where a tile spans
+    // multiple sequences, each warp enforces its own [seq_start, seq_end).
+    int seq_start = 0;
+    int seq_end = a.total_tokens;
+    if (a.batch_size > 1 && active) {
+        int b = 0;
+        while (b < a.batch_size && a.cu_seqlens[b + 1] <= qi) b++;
+        seq_start = a.cu_seqlens[b];
+        seq_end = a.cu_seqlens[b + 1];
+    }
+
+    int tile_start = seq_start;
+    int tile_end = seq_end;
+    if (a.batch_size > 1) {
+        int b0 = 0;
+        while (b0 < a.batch_size && a.cu_seqlens[b0 + 1] <= qi_base) b0++;
+        int last_q = qi_base + BR - 1;
+        if (last_q >= a.total_tokens) last_q = a.total_tokens - 1;
+        int b1 = b0;
+        while (b1 < a.batch_size && a.cu_seqlens[b1 + 1] <= last_q) b1++;
+        tile_start = a.cu_seqlens[b0];
+        tile_end = a.cu_seqlens[b1 + 1];
+    }
+
+    constexpr int REGS = (MAX_D + FLLM_WARP - 1) / FLLM_WARP;
+    float q_reg[REGS];
+    float acc[REGS];
+    #pragma unroll
+    for (int i = 0; i < REGS; ++i) {
+        q_reg[i] = 0.0f;
+        acc[i] = 0.0f;
+    }
+    const float scale_log2 = a.scale * ENC_LOG2E;
+    if (active) {
+        const size_t q_base = (size_t)qi * ((size_t)a.heads * a.head_dim) + (size_t)head_id * a.head_dim;
+        #pragma unroll
+        for (int i = 0; i < REGS; ++i) {
+            const int d = i * FLLM_WARP + lane;
+            if (d < a.head_dim) q_reg[i] = a.q[q_base + d] * scale_log2;
+        }
+    }
+
+    float m = -INFINITY;
+    float l = 0.0f;
+    const size_t kv_stride = (size_t)a.kv_heads * a.head_dim;
+    const size_t kh_off = (size_t)kh * a.head_dim;
+
+    for (int j0 = tile_start; j0 < tile_end; j0 += BC) {
+        const int tile_len = (tile_end - j0 < BC) ? (tile_end - j0) : BC;
+        const int total_elems = tile_len * a.head_dim;
+        // Cooperative coalesced load of K and V tile into shared memory.
+        for (int idx = tid; idx < total_elems; idx += n_threads) {
+            const int tj = idx / a.head_dim;
+            const int d = idx - tj * a.head_dim;
+            const size_t off = (size_t)(j0 + tj) * kv_stride + kh_off + d;
+            s_k[tj][d] = a.k[off];
+            s_v[tj][d] = a.v[off];
+        }
+        __syncthreads();
+
+        if (active) {
+            float scores[BC];
+            float tile_max = -INFINITY;
+            for (int tj = 0; tj < tile_len; ++tj) {
+                const int j = j0 + tj;
+                if (j < seq_start || j >= seq_end) {
+                    scores[tj] = -INFINITY;
+                    continue;
+                }
+                float dot = 0.0f;
+                #pragma unroll
+                for (int i = 0; i < REGS; ++i) {
+                    const int d = i * FLLM_WARP + lane;
+                    if (d < a.head_dim) dot += q_reg[i] * s_k[tj][d];
+                }
+                const float s = warp_sum(dot);
+                scores[tj] = s;
+                if (s > tile_max) tile_max = s;
+            }
+            if (isfinite(tile_max)) {
+                const float m_new = fmaxf(m, tile_max);
+                const float alpha = isfinite(m) ? exp2f(m - m_new) : 0.0f;
+                #pragma unroll
+                for (int i = 0; i < REGS; ++i) acc[i] *= alpha;
+                float l_new = l * alpha;
+                for (int tj = 0; tj < tile_len; ++tj) {
+                    const float p = isfinite(scores[tj]) ? exp2f(scores[tj] - m_new) : 0.0f;
+                    l_new += p;
+                    #pragma unroll
+                    for (int i = 0; i < REGS; ++i) {
+                        const int d = i * FLLM_WARP + lane;
+                        if (d < a.head_dim) acc[i] += p * s_v[tj][d];
+                    }
+                }
+                m = m_new;
+                l = l_new;
+            }
+        }
+        __syncthreads();
+    }
+
+    if (active && total_pairs > 0) {
+        const float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
+        const size_t out_base = (size_t)qi * ((size_t)a.heads * a.head_dim) + (size_t)head_id * a.head_dim;
+        #pragma unroll
+        for (int i = 0; i < REGS; ++i) {
+            const int d = i * FLLM_WARP + lane;
+            if (d < a.head_dim) a.out[out_base + d] = acc[i] * inv_l;
+        }
+    }
+}
+
 int fllm_attn_encoder_launch(cudaStream_t s, const float *q, const float *k, const float *v, float *out,
                              const int32_t *cu_seqlens, int batch_size, int total_tokens,
                              int heads, int kv_heads, int head_dim, float scale, int window,
@@ -180,8 +318,25 @@ int fllm_attn_encoder_launch(cudaStream_t s, const float *q, const float *k, con
     a.global_tokens = global_tokens;
     a.num_global = num_global;
 
-    int blocks = total_tokens * heads;
-    encoder_attention_kernel<<<blocks, ENC_WARPS * 32, 0, s>>>(a);
+    // Fast tiled path for full bidirectional attention (Z-Image, FLUX, VAE MidAttention).
+    if (window <= 0 && num_global <= 0) {
+        if (head_dim <= 128) {
+            constexpr int BR = 8;
+            dim3 grid((total_tokens + BR - 1) / BR, heads);
+            encoder_attention_tiled_kernel<BR, 16, 128><<<grid, BR * FLLM_WARP, 0, s>>>(a);
+        } else if (head_dim <= 256) {
+            constexpr int BR = 4;
+            dim3 grid((total_tokens + BR - 1) / BR, heads);
+            encoder_attention_tiled_kernel<BR, 8, 256><<<grid, BR * FLLM_WARP, 0, s>>>(a);
+        } else {
+            constexpr int BR = 4;
+            dim3 grid((total_tokens + BR - 1) / BR, heads);
+            encoder_attention_tiled_kernel<BR, 4, 512><<<grid, BR * FLLM_WARP, 0, s>>>(a);
+        }
+    } else {
+        int blocks = total_tokens * heads;
+        encoder_attention_kernel<<<blocks, ENC_WARPS * 32, 0, s>>>(a);
+    }
     cudaError_t status = cudaGetLastError();
     if (status != cudaSuccess) {
         return fllm_set_error("encoder_attention_kernel: %s", cudaGetErrorString(status));
