@@ -55,6 +55,22 @@ fn runs_in_half_precision(quant: QuantType) -> bool {
     !matches!(quant, QuantType::F32 | QuantType::BF16)
 }
 
+/// The format that holds most of the weights of `linears`. A GGUF file keeps its own format whatever was `requested`; matrices left in
+/// FP32 (row length no multiple of the block) do not count.
+pub(super) fn weight_format(linears: &[&Linear], requested: WeightQuant) -> String {
+    let mut sizes: Vec<(QuantType, usize)> = Vec::new();
+    for w in linears.iter().map(|l| &l.weight).filter(|w| w.qtype != QuantType::F32) {
+        match sizes.iter_mut().find(|(q, _)| *q == w.qtype) {
+            Some((_, n)) => *n += w.rows * w.cols,
+            None => sizes.push((w.qtype, w.rows * w.cols)),
+        }
+    }
+    match sizes.into_iter().max_by_key(|(_, n)| *n) {
+        Some((q, _)) => format!("{q:?}").to_ascii_lowercase(),
+        None => requested.as_str().to_owned(),
+    }
+}
+
 /// Quantizes a row-major matrix on all cores. Rows are independent, so the bytes do not depend on the number of threads.
 fn quantize_rows(qt: QType, data: &[f32], cols: usize) -> Vec<u8> {
     const ROWS_PER_TASK: usize = 16;
@@ -2661,6 +2677,16 @@ pub fn multihead_attention(
 mod tests {
     use super::super::stage_tests::CountingBackend;
     use super::*;
+
+    #[test]
+    fn the_reported_format_is_the_one_of_most_weights() {
+        let linear = |rows: usize, quant| Linear { weight: WeightMatrix::from_f32("w", vec![0.1; rows * 256], rows, 256, quant), bias: None };
+        let (big, small, plain) = (linear(64, WeightQuant::Q4K), linear(8, WeightQuant::Q8_0), linear(512, WeightQuant::F32));
+        assert_eq!(weight_format(&[&small, &plain, &big], WeightQuant::BF16), "q4_k");
+        assert_eq!(weight_format(&[&small, &plain], WeightQuant::BF16), "q8_0");
+        assert_eq!(weight_format(&[&plain], WeightQuant::Q8_0), "q8_0");
+        assert_eq!(weight_format(&[&linear(1, WeightQuant::BF16)], WeightQuant::BF16), "bf16");
+    }
 
     #[test]
     fn rows_quantized_on_all_cores_equal_rows_quantized_one_by_one() {

@@ -1141,11 +1141,16 @@ impl ZImageTransformer {
 
     /// Returns `(canonical_key, in_features, out_features)` for every linear layer in the transformer.
     pub fn linear_layers(&self) -> Vec<(String, usize, usize)> {
+        self.linears()
+            .into_iter()
+            .map(|l| (super::lora::normalize_target_key(l.weight.name()), l.weight.cols(), l.weight.rows()))
+            .collect()
+    }
+
+    /// Every linear layer of the transformer.
+    fn linears(&self) -> Vec<&Linear> {
         let mut out = Vec::new();
-        let mut push = |lin: &Linear| {
-            let k = super::lora::normalize_target_key(lin.weight.name());
-            out.push((k, lin.weight.cols(), lin.weight.rows()));
-        };
+        let mut push = |lin| out.push(lin);
         push(&self.x_embedder);
         push(&self.cap_proj);
         push(&self.t_embedder.mlp0);
@@ -2144,7 +2149,7 @@ impl ImagePipeline for ZImagePipeline {
             family: self.family().to_owned(),
             model_id: self.model_id.clone(),
             weight_source: self.source_label.clone(),
-            weight_quant: self.weight_quant.as_str().to_owned(),
+            weight_quant: super::ops::weight_format(&self.transformer.linears(), self.weight_quant),
             device_used: device_label.to_owned(),
             cpu_fallbacks,
             text_encoder_offloaded: self.offload_text_encoder,
