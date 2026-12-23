@@ -724,6 +724,10 @@ pub struct ImageOutput {
     pub elapsed_ms: u64,
     /// Exact files/sources resolved and used for this image (transformer, encoders, VAE, tokenizers, LoRAs).
     pub files_used: Vec<String>,
+    /// Number of LoRA adapter targets applied to the transformer during generation.
+    pub lora_applied: usize,
+    /// LoRA keys skipped (e.g. text encoder LoRAs or layers absent from this model).
+    pub lora_skipped: Vec<String>,
 }
 
 /// Common interface for diffusion image generation families.
@@ -734,6 +738,12 @@ pub trait ImagePipeline: Send + Sync {
     fn family(&self) -> &str;
     fn source_label(&self) -> &str;
     fn tensors_loaded(&self) -> usize;
+    fn lora_family(&self) -> lora::LoraFamily {
+        lora::LoraFamily::ZImage
+    }
+    fn linear_layers(&self) -> Vec<(String, usize, usize)> {
+        Vec::new()
+    }
     /// Total bytes currently held on the accelerator by this pipeline's persistent `DeviceState`.
     fn device_bytes_held(&self) -> u64 {
         0
@@ -1423,9 +1433,16 @@ pub(crate) fn generate_with_cache_and_memory(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| missing_model_error(None))?;
-    if !req.loras.is_empty() {
-        // Validate specs eagerly before loading weights.
-        let _ = lora::LoraSet::from_specs(&req.loras)?;
+    for spec in &req.loras {
+        if spec.path.trim().is_empty() {
+            return Err("LoRA path must not be empty".into());
+        }
+        if !spec.strength.is_finite() {
+            return Err(format!(
+                "LoRA '{}': strength must be finite, got {}",
+                spec.path, spec.strength
+            ));
+        }
     }
     let accel = cache.resolve_backend(req.device.as_deref())?;
     let device_label = accel
@@ -1455,10 +1472,14 @@ pub(crate) fn generate_with_cache_and_memory(
                     r: &ImageRequest,
                     acc: &Option<(String, Arc<dyn Backend>)>|
      -> Result<ImageOutput, String> {
-        let active_loras = if r.loras.is_empty() {
-            None
+        let (active_loras, lora_report) = if r.loras.is_empty() {
+            (None, lora::LoraReport::default())
         } else {
-            lora::LoraSet::from_specs(&r.loras)?
+            lora::LoraSet::from_specs_validated(
+                &r.loras,
+                pipe.lora_family(),
+                &pipe.linear_layers(),
+            )?
         };
         let lora_labels: Vec<String> = active_loras
             .as_ref()
@@ -1469,6 +1490,8 @@ pub(crate) fn generate_with_cache_and_memory(
             None => pipe.generate(r, None, "cpu"),
         })?;
         out.files_used.extend(lora_labels);
+        out.lora_applied = lora_report.applied;
+        out.lora_skipped = lora_report.skipped;
         Ok(out)
     };
     match run_once(&pipeline, &eff_req, &accel) {

@@ -2169,6 +2169,14 @@ impl ImagePipeline for FluxPipeline {
         self.total_tensors
     }
 
+    fn lora_family(&self) -> super::lora::LoraFamily {
+        super::lora::LoraFamily::Flux
+    }
+
+    fn linear_layers(&self) -> Vec<(String, usize, usize)> {
+        self.transformer.linear_layers()
+    }
+
     fn device_bytes_held(&self) -> u64 {
         self.device_state
             .lock()
@@ -2209,6 +2217,8 @@ impl ImagePipeline for FluxPipeline {
             stage_ms,
             tensors_loaded: self.total_tensors,
             files_used: self.files_used.clone(),
+            lora_applied: 0,
+            lora_skipped: Vec::new(),
         })
     }
 }

@@ -93,6 +93,13 @@ impl LoraFamily {
     }
 }
 
+/// Summary of how a [`LoraSet`] matched the loaded pipeline's linear layers.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LoraReport {
+    pub applied: usize,
+    pub skipped: Vec<String>,
+}
+
 /// Collection of active LoRA adapters keyed by canonical diffusers target name
 /// (e.g. `layers.0.attention.to_q`, `transformer_blocks.0.attn.to_q`, `single_transformer_blocks.0.proj_mlp`).
 #[derive(Debug, Default, Clone)]
@@ -123,6 +130,69 @@ impl LoraSet {
     pub fn adapters_for(&self, weight_name: &str) -> Option<&[LoraAdapter]> {
         let key = normalize_target_key(weight_name);
         self.adapters.get(&key).map(Vec::as_slice)
+    }
+
+    /// Validates all loaded LoRA adapters against the real linear layers `(name, in, out)` of
+    /// the loaded model. Rejects any target with a shape mismatch, and rejects a LoRA set when
+    /// zero transformer targets match (naming the expected family and found keys). Text encoder
+    /// LoRA keys (`lora_te1_`, `lora_te2_`, `text_encoder.`) are reported as skipped.
+    pub fn validate_against_pipeline(
+        &mut self,
+        family: LoraFamily,
+        real_layers: &[(String, usize, usize)],
+    ) -> Result<LoraReport, String> {
+        let layer_map: HashMap<&str, (usize, usize)> = real_layers
+            .iter()
+            .map(|(n, i, o)| (n.as_str(), (*i, *o)))
+            .collect();
+        let mut applied = 0usize;
+        let mut skipped = Vec::new();
+        for te_stem in &self.text_encoder_stems {
+            skipped.push(format!("{te_stem} (text encoder LoRA skipped)"));
+        }
+
+        let mut keys: Vec<String> = self.adapters.keys().cloned().collect();
+        keys.sort();
+        let mut to_remove = Vec::new();
+        for k in keys {
+            match layer_map.get(k.as_str()) {
+                Some(&(exp_in, exp_out)) => {
+                    for ad in &self.adapters[&k] {
+                        if ad.in_features != exp_in || ad.out_features != exp_out {
+                            return Err(format!(
+                                "LoRA shape mismatch for family '{}' at layer '{k}': expected (out={exp_out}, in={exp_in}), got (out={}, in={})",
+                                family.as_str(),
+                                ad.out_features,
+                                ad.in_features
+                            ));
+                        }
+                        applied += 1;
+                    }
+                }
+                None => {
+                    to_remove.push(k);
+                }
+            }
+        }
+        for k in to_remove {
+            self.adapters.remove(&k);
+            skipped.push(format!("{k} (not in {} model)", family.as_str()));
+        }
+
+        if applied == 0 && !self.raw_stems.is_empty() {
+            let sample: Vec<&str> = self.raw_stems.iter().take(8).map(String::as_str).collect();
+            return Err(format!(
+                "LoRA matched 0 linear layers of '{}' model; found keys: [{}]{}",
+                family.as_str(),
+                sample.join(", "),
+                if self.raw_stems.len() > 8 {
+                    format!(" (+{} more)", self.raw_stems.len() - 8)
+                } else {
+                    String::new()
+                }
+            ));
+        }
+        Ok(LoraReport { applied, skipped })
     }
 
     /// Applies all matching LoRA adapters on CPU in place.
@@ -354,6 +424,34 @@ impl LoraSet {
             Ok(None)
         } else {
             Ok(Some(Arc::new(set)))
+        }
+    }
+
+    /// Loads and validates `LoraSpec` entries against a loaded pipeline's family and real layers.
+    pub fn from_specs_validated(
+        specs: &[LoraSpec],
+        family: LoraFamily,
+        real_layers: &[(String, usize, usize)],
+    ) -> Result<(Option<Arc<Self>>, LoraReport), String> {
+        let mut set = Self::default();
+        for spec in specs {
+            if spec.path.trim().is_empty() {
+                return Err("LoRA path must not be empty".into());
+            }
+            if !spec.strength.is_finite() {
+                return Err(format!(
+                    "LoRA '{}': strength must be finite, got {}",
+                    spec.path, spec.strength
+                ));
+            }
+            let (local, label) = crate::hub::resolve_hf_file(&spec.path, None, false)?;
+            set.load_file_for_family(&local, spec.strength, &label, Some(family), real_layers)?;
+        }
+        let report = set.validate_against_pipeline(family, real_layers)?;
+        if set.is_empty() {
+            Ok((None, report))
+        } else {
+            Ok((Some(Arc::new(set)), report))
         }
     }
 }
