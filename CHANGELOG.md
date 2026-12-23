@@ -6,6 +6,9 @@ behaviour between versions).
 
 ## [Unreleased]
 
+### Security
+- `scripts/requirements.txt`: `transformers` 5.19.0 -> 5.25.0 (GHSA-p9cj-vqc4-6qf6, Dependabot alert #7).
+
 ## [0.2.5] - 2026-12-18
 
 Major engine, kernel, architecture, API, Web Studio, and native desktop release: late-2026 architectures (Qwen 4, Inkling 2, Nanbeige4.3, DeepSeek-V4.1/DSML, Kolibri-1, Ergo, `youtu_llm`, Bonsai 2.5 PQ2_0), pure-Rust GPU media diffusion, DSpark/DSpine/MTP speculative decoding, StateTier compression, vLLM API parity, and Unsloth-grade Studio & native desktop polish.
