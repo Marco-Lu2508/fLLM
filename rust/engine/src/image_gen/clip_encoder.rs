@@ -385,17 +385,36 @@ impl ClipTextEncoder {
                 return Err(e);
             }
 
-            let mut norm_dev = s.scratch_buf("clip_norm", seq_len * d)?;
-            let mut q_dev = s.scratch_buf("clip_q", seq_len * d)?;
-            let mut k_dev = s.scratch_buf("clip_k", seq_len * d)?;
-            let mut v_dev = s.scratch_buf("clip_v", seq_len * d)?;
-            let mut attn_dev = s.scratch_buf("clip_attn", seq_len * d)?;
-            let mut proj_dev = s.scratch_buf("clip_proj", seq_len * d)?;
-            let mut mlp_dev = s.scratch_buf("clip_mlp", seq_len * cfg.intermediate_size)?;
-            let mut act_dev = s.scratch_buf("clip_act", seq_len * cfg.intermediate_size)?;
-            let mut pooled_dev = s.scratch_buf("clip_pooled", d)?;
+            let mut norm_dev = None;
+            let mut q_dev = None;
+            let mut k_dev = None;
+            let mut v_dev = None;
+            let mut attn_dev = None;
+            let mut proj_dev = None;
+            let mut mlp_dev = None;
+            let mut act_dev = None;
+            let mut pooled_dev = None;
 
             let run = (|| -> Result<Vec<f32>, String> {
+                norm_dev = Some(s.scratch_buf("clip_norm", seq_len * d)?);
+                q_dev = Some(s.scratch_buf("clip_q", seq_len * d)?);
+                k_dev = Some(s.scratch_buf("clip_k", seq_len * d)?);
+                v_dev = Some(s.scratch_buf("clip_v", seq_len * d)?);
+                attn_dev = Some(s.scratch_buf("clip_attn", seq_len * d)?);
+                proj_dev = Some(s.scratch_buf("clip_proj", seq_len * d)?);
+                mlp_dev = Some(s.scratch_buf("clip_mlp", seq_len * cfg.intermediate_size)?);
+                act_dev = Some(s.scratch_buf("clip_act", seq_len * cfg.intermediate_size)?);
+                pooled_dev = Some(s.scratch_buf("clip_pooled", d)?);
+                let norm_dev = norm_dev.as_mut().unwrap();
+                let q_dev = q_dev.as_mut().unwrap();
+                let k_dev = k_dev.as_mut().unwrap();
+                let v_dev = v_dev.as_mut().unwrap();
+                let attn_dev = attn_dev.as_mut().unwrap();
+                let proj_dev = proj_dev.as_mut().unwrap();
+                let mlp_dev = mlp_dev.as_mut().unwrap();
+                let act_dev = act_dev.as_mut().unwrap();
+                let pooled_dev = pooled_dev.as_mut().unwrap();
+
                 for (li, layer) in self.layers.iter().enumerate() {
                     let p = format!("text_encoder.layer.{li}");
                     s.layer_norm_affine_dev(
@@ -407,7 +426,7 @@ impl ClipTextEncoder {
                         seq_len,
                         d,
                         cfg.layer_norm_eps,
-                        &mut norm_dev,
+                        norm_dev,
                     )?;
                     let (qk, kk, vk) = (
                         format!("{p}.q_proj"),
@@ -415,29 +434,29 @@ impl ClipTextEncoder {
                         format!("{p}.v_proj"),
                     );
                     s.linear_group_dev(
-                        &norm_dev,
+                        norm_dev,
                         seq_len,
                         &mut [
-                            (qk.as_str(), &layer.q_proj, &mut q_dev),
-                            (kk.as_str(), &layer.k_proj, &mut k_dev),
-                            (vk.as_str(), &layer.v_proj, &mut v_dev),
+                            (qk.as_str(), &layer.q_proj, q_dev),
+                            (kk.as_str(), &layer.k_proj, k_dev),
+                            (vk.as_str(), &layer.v_proj, v_dev),
                         ],
                     )?;
                     s.attn_causal_dev(
-                        &q_dev,
-                        &k_dev,
-                        &v_dev,
+                        q_dev,
+                        k_dev,
+                        v_dev,
                         seq_len,
                         heads,
                         heads,
                         head_dim,
                         None,
-                        &mut attn_dev,
+                        attn_dev,
                     )?;
                     layer
                         .out_proj
-                        .forward_dev(&format!("{p}.out_proj"), &attn_dev, seq_len, &mut proj_dev, s)?;
-                    s.residual_add_dev(&mut h_dev, &proj_dev, seq_len * d, 1.0)?;
+                        .forward_dev(&format!("{p}.out_proj"), attn_dev, seq_len, proj_dev, s)?;
+                    s.residual_add_dev(&mut h_dev, proj_dev, seq_len * d, 1.0)?;
 
                     s.layer_norm_affine_dev(
                         &format!("{p}.ln2_w"),
@@ -448,16 +467,16 @@ impl ClipTextEncoder {
                         seq_len,
                         d,
                         cfg.layer_norm_eps,
-                        &mut norm_dev,
+                        norm_dev,
                     )?;
-                    layer.fc1.forward_dev(&format!("{p}.fc1"), &norm_dev, seq_len, &mut mlp_dev, s)?;
+                    layer.fc1.forward_dev(&format!("{p}.fc1"), norm_dev, seq_len, mlp_dev, s)?;
                     if cfg.hidden_act == "quick_gelu" {
-                        s.quick_gelu_dev(&mlp_dev, seq_len * cfg.intermediate_size, &mut act_dev)?;
+                        s.quick_gelu_dev(mlp_dev, seq_len * cfg.intermediate_size, act_dev)?;
                     } else {
-                        s.gelu_tanh_dev(&mlp_dev, seq_len * cfg.intermediate_size, &mut act_dev)?;
+                        s.gelu_tanh_dev(mlp_dev, seq_len * cfg.intermediate_size, act_dev)?;
                     }
-                    layer.fc2.forward_dev(&format!("{p}.fc2"), &act_dev, seq_len, &mut proj_dev, s)?;
-                    s.residual_add_dev(&mut h_dev, &proj_dev, seq_len * d, 1.0)?;
+                    layer.fc2.forward_dev(&format!("{p}.fc2"), act_dev, seq_len, proj_dev, s)?;
+                    s.residual_add_dev(&mut h_dev, proj_dev, seq_len * d, 1.0)?;
                 }
                 s.layer_norm_affine_dev(
                     "text_encoder.final_ln_w",
@@ -468,22 +487,40 @@ impl ClipTextEncoder {
                     seq_len,
                     d,
                     cfg.layer_norm_eps,
-                    &mut norm_dev,
+                    norm_dev,
                 )?;
-                s.slice_vec_dev(&norm_dev, pool_idx * d, d, &mut pooled_dev)?;
-                s.download_f32(&pooled_dev, d)
+                s.slice_vec_dev(norm_dev, pool_idx * d, d, pooled_dev)?;
+                s.download_f32(pooled_dev, d)
             })();
 
             s.free_buf(h_dev);
-            s.return_scratch("clip_norm", norm_dev);
-            s.return_scratch("clip_q", q_dev);
-            s.return_scratch("clip_k", k_dev);
-            s.return_scratch("clip_v", v_dev);
-            s.return_scratch("clip_attn", attn_dev);
-            s.return_scratch("clip_proj", proj_dev);
-            s.return_scratch("clip_mlp", mlp_dev);
-            s.return_scratch("clip_act", act_dev);
-            s.return_scratch("clip_pooled", pooled_dev);
+            if let Some(b) = norm_dev {
+                s.return_scratch("clip_norm", b);
+            }
+            if let Some(b) = q_dev {
+                s.return_scratch("clip_q", b);
+            }
+            if let Some(b) = k_dev {
+                s.return_scratch("clip_k", b);
+            }
+            if let Some(b) = v_dev {
+                s.return_scratch("clip_v", b);
+            }
+            if let Some(b) = attn_dev {
+                s.return_scratch("clip_attn", b);
+            }
+            if let Some(b) = proj_dev {
+                s.return_scratch("clip_proj", b);
+            }
+            if let Some(b) = mlp_dev {
+                s.return_scratch("clip_mlp", b);
+            }
+            if let Some(b) = act_dev {
+                s.return_scratch("clip_act", b);
+            }
+            if let Some(b) = pooled_dev {
+                s.return_scratch("clip_pooled", b);
+            }
             return run;
         }
 

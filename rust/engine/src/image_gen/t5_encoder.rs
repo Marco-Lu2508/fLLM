@@ -504,17 +504,36 @@ impl T5Encoder {
             };
             let mut h_dev =
                 s.embedding_lookup_dev("text_encoder_2.embed_tokens", &self.embed_tokens, input_ids)?;
-            let mut norm_dev = s.scratch_buf("t5_norm", seq_len * d)?;
-            let mut q_dev = s.scratch_buf("t5_q", seq_len * inner)?;
-            let mut k_dev = s.scratch_buf("t5_k", seq_len * inner)?;
-            let mut v_dev = s.scratch_buf("t5_v", seq_len * inner)?;
-            let mut attn_dev = s.scratch_buf("t5_attn", seq_len * inner)?;
-            let mut proj_dev = s.scratch_buf("t5_proj", seq_len * d)?;
-            let mut wi0_dev = s.scratch_buf("t5_wi0", seq_len * cfg.d_ff)?;
-            let mut wi1_dev = s.scratch_buf("t5_wi1", seq_len * cfg.d_ff)?;
-            let mut inter_dev = s.scratch_buf("t5_inter", seq_len * cfg.d_ff)?;
+            let mut norm_dev = None;
+            let mut q_dev = None;
+            let mut k_dev = None;
+            let mut v_dev = None;
+            let mut attn_dev = None;
+            let mut proj_dev = None;
+            let mut wi0_dev = None;
+            let mut wi1_dev = None;
+            let mut inter_dev = None;
 
             let run = (|| -> Result<Vec<f32>, String> {
+                norm_dev = Some(s.scratch_buf("t5_norm", seq_len * d)?);
+                q_dev = Some(s.scratch_buf("t5_q", seq_len * inner)?);
+                k_dev = Some(s.scratch_buf("t5_k", seq_len * inner)?);
+                v_dev = Some(s.scratch_buf("t5_v", seq_len * inner)?);
+                attn_dev = Some(s.scratch_buf("t5_attn", seq_len * inner)?);
+                proj_dev = Some(s.scratch_buf("t5_proj", seq_len * d)?);
+                wi0_dev = Some(s.scratch_buf("t5_wi0", seq_len * cfg.d_ff)?);
+                wi1_dev = Some(s.scratch_buf("t5_wi1", seq_len * cfg.d_ff)?);
+                inter_dev = Some(s.scratch_buf("t5_inter", seq_len * cfg.d_ff)?);
+                let norm_dev = norm_dev.as_mut().unwrap();
+                let q_dev = q_dev.as_mut().unwrap();
+                let k_dev = k_dev.as_mut().unwrap();
+                let v_dev = v_dev.as_mut().unwrap();
+                let attn_dev = attn_dev.as_mut().unwrap();
+                let proj_dev = proj_dev.as_mut().unwrap();
+                let wi0_dev = wi0_dev.as_mut().unwrap();
+                let wi1_dev = wi1_dev.as_mut().unwrap();
+                let inter_dev = inter_dev.as_mut().unwrap();
+
                 if !bias_host.is_empty() {
                     s.ensure_vec(&bias_key, &bias_host)?;
                 }
@@ -527,34 +546,34 @@ impl T5Encoder {
                         seq_len,
                         d,
                         cfg.layer_norm_epsilon,
-                        &mut norm_dev,
+                        norm_dev,
                     )?;
                     let (qk, kk, vk) = (format!("{p}.q"), format!("{p}.k"), format!("{p}.v"));
                     s.linear_group_dev(
-                        &norm_dev,
+                        norm_dev,
                         seq_len,
                         &mut [
-                            (qk.as_str(), &b.q, &mut q_dev),
-                            (kk.as_str(), &b.k, &mut k_dev),
-                            (vk.as_str(), &b.v, &mut v_dev),
+                            (qk.as_str(), &b.q, q_dev),
+                            (kk.as_str(), &b.k, k_dev),
+                            (vk.as_str(), &b.v, v_dev),
                         ],
                     )?;
                     // T5Attention uses unscaled dot products (`scaling = 1.0`).
                     s.attn_bias_dev(
                         &bias_key,
                         &bias_host,
-                        &q_dev,
-                        &k_dev,
-                        &v_dev,
+                        q_dev,
+                        k_dev,
+                        v_dev,
                         seq_len,
                         cfg.num_heads,
                         cfg.num_heads,
                         cfg.d_kv,
                         1.0,
-                        &mut attn_dev,
+                        attn_dev,
                     )?;
-                    b.o.forward_dev(&format!("{p}.o"), &attn_dev, seq_len, &mut proj_dev, s)?;
-                    s.residual_add_dev(&mut h_dev, &proj_dev, seq_len * d, 1.0)?;
+                    b.o.forward_dev(&format!("{p}.o"), attn_dev, seq_len, proj_dev, s)?;
+                    s.residual_add_dev(&mut h_dev, proj_dev, seq_len * d, 1.0)?;
 
                     s.rms_norm_dev(
                         &format!("{p}.ffn_ln"),
@@ -563,20 +582,20 @@ impl T5Encoder {
                         seq_len,
                         d,
                         cfg.layer_norm_epsilon,
-                        &mut norm_dev,
+                        norm_dev,
                     )?;
                     let (w0k, w1k) = (format!("{p}.wi_0"), format!("{p}.wi_1"));
                     s.linear_group_dev(
-                        &norm_dev,
+                        norm_dev,
                         seq_len,
                         &mut [
-                            (w0k.as_str(), &b.wi_0, &mut wi0_dev),
-                            (w1k.as_str(), &b.wi_1, &mut wi1_dev),
+                            (w0k.as_str(), &b.wi_0, wi0_dev),
+                            (w1k.as_str(), &b.wi_1, wi1_dev),
                         ],
                     )?;
-                    s.geglu_dev(&wi0_dev, &wi1_dev, seq_len * cfg.d_ff, &mut inter_dev)?;
-                    b.wo.forward_dev(&format!("{p}.wo"), &inter_dev, seq_len, &mut proj_dev, s)?;
-                    s.residual_add_dev(&mut h_dev, &proj_dev, seq_len * d, 1.0)?;
+                    s.geglu_dev(wi0_dev, wi1_dev, seq_len * cfg.d_ff, inter_dev)?;
+                    b.wo.forward_dev(&format!("{p}.wo"), inter_dev, seq_len, proj_dev, s)?;
+                    s.residual_add_dev(&mut h_dev, proj_dev, seq_len * d, 1.0)?;
                 }
                 s.rms_norm_dev(
                     "text_encoder_2.final_ln",
@@ -585,21 +604,39 @@ impl T5Encoder {
                     seq_len,
                     d,
                     cfg.layer_norm_epsilon,
-                    &mut norm_dev,
+                    norm_dev,
                 )?;
-                s.download_f32(&norm_dev, seq_len * d)
+                s.download_f32(norm_dev, seq_len * d)
             })();
 
             s.free_buf(h_dev);
-            s.return_scratch("t5_norm", norm_dev);
-            s.return_scratch("t5_q", q_dev);
-            s.return_scratch("t5_k", k_dev);
-            s.return_scratch("t5_v", v_dev);
-            s.return_scratch("t5_attn", attn_dev);
-            s.return_scratch("t5_proj", proj_dev);
-            s.return_scratch("t5_wi0", wi0_dev);
-            s.return_scratch("t5_wi1", wi1_dev);
-            s.return_scratch("t5_inter", inter_dev);
+            if let Some(b) = norm_dev {
+                s.return_scratch("t5_norm", b);
+            }
+            if let Some(b) = q_dev {
+                s.return_scratch("t5_q", b);
+            }
+            if let Some(b) = k_dev {
+                s.return_scratch("t5_k", b);
+            }
+            if let Some(b) = v_dev {
+                s.return_scratch("t5_v", b);
+            }
+            if let Some(b) = attn_dev {
+                s.return_scratch("t5_attn", b);
+            }
+            if let Some(b) = proj_dev {
+                s.return_scratch("t5_proj", b);
+            }
+            if let Some(b) = wi0_dev {
+                s.return_scratch("t5_wi0", b);
+            }
+            if let Some(b) = wi1_dev {
+                s.return_scratch("t5_wi1", b);
+            }
+            if let Some(b) = inter_dev {
+                s.return_scratch("t5_inter", b);
+            }
             return run;
         }
 

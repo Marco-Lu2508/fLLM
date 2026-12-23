@@ -650,12 +650,24 @@ pub trait ImagePipeline: Send + Sync {
     fn device_bytes_held(&self) -> u64 {
         0
     }
+    /// Drops any accelerator allocations held by this pipeline (used on error recovery / replan).
+    fn release_device_state(&self) {}
     fn generate(
         &self,
         req: &ImageRequest,
         backend: Option<&Arc<dyn Backend>>,
         device_label: &str,
     ) -> Result<ImageOutput, String>;
+}
+
+pub(crate) fn is_oom_error(msg: &str) -> bool {
+    let low = msg.to_ascii_lowercase();
+    low.contains("out of memory")
+        || low.contains("oom")
+        || low.contains("cuda_error_out_of_memory")
+        || low.contains("hip_error_out_of_memory")
+        || low.contains("allocation failed")
+        || low.contains("alloc(")
 }
 
 /// Explicit error returned when no model is configured/supplied.

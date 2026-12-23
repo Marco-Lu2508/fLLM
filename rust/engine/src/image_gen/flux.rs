@@ -1568,6 +1568,9 @@ pub struct FluxPipeline {
     pub vae: AutoencoderKl,
     pub scheduler_config: FlowMatchEulerConfig,
     device_state: Mutex<Option<DeviceState>>,
+    te_host_released: std::sync::atomic::AtomicBool,
+    te2_host_released: std::sync::atomic::AtomicBool,
+    tr_host_released: std::sync::atomic::AtomicBool,
     total_tensors: usize,
     files_used: Vec<String>,
 }
@@ -1609,6 +1612,9 @@ impl FluxPipeline {
             vae,
             scheduler_config,
             device_state: Mutex::new(None),
+            te_host_released: std::sync::atomic::AtomicBool::new(false),
+            te2_host_released: std::sync::atomic::AtomicBool::new(false),
+            tr_host_released: std::sync::atomic::AtomicBool::new(false),
             total_tensors,
             files_used,
         }
@@ -1666,8 +1672,11 @@ impl FluxPipeline {
         let mut freed = 0usize;
         if !self.offload_text_encoder {
             freed += self.transformer.release_host_weights();
+            self.tr_host_released.store(true, std::sync::atomic::Ordering::Relaxed);
             freed += self.text_encoder.release_host_weights();
+            self.te_host_released.store(true, std::sync::atomic::Ordering::Relaxed);
             freed += self.text_encoder_2.release_host_weights();
+            self.te2_host_released.store(true, std::sync::atomic::Ordering::Relaxed);
         }
         freed
     }
@@ -1750,6 +1759,7 @@ impl FluxPipeline {
                     let _ = s.release_prefix("text_encoder.");
                 } else if !s.shares_host_memory() && !tracker_needs_host_weights(&tracker) {
                     let _ = self.text_encoder.release_host_weights();
+                    self.te_host_released.store(true, std::sync::atomic::Ordering::Relaxed);
                 }
             }
             let t5_embeds = self
@@ -1762,6 +1772,7 @@ impl FluxPipeline {
                     let _ = s.release_prefix("text_encoder_2.");
                 } else if !s.shares_host_memory() && !tracker_needs_host_weights(&tracker) {
                     let _ = self.text_encoder_2.release_host_weights();
+                    self.te2_host_released.store(true, std::sync::atomic::Ordering::Relaxed);
                 }
             }
             let text_encoder_ms = t_te.elapsed().as_millis() as u64;
@@ -1838,6 +1849,7 @@ impl FluxPipeline {
                             && !tracker_needs_host_weights(&tracker)
                         {
                             let _ = self.transformer.release_host_weights();
+                            self.tr_host_released.store(true, std::sync::atomic::Ordering::Relaxed);
                         }
                         packed = scheduler.step(&pred, step_idx, &packed)?;
                     }
@@ -1896,7 +1908,33 @@ impl FluxPipeline {
             Ok((out_w as u32, out_h as u32, pixels, seed, stage_ms))
         })();
 
-        if let Some(st) = dev_guard.as_mut() {
+        if let Err(ref err) = run {
+            if self.offload_text_encoder {
+                *dev_guard = None;
+            } else if let Some(st) = dev_guard.as_mut() {
+                let _ = st.release_all_scratch();
+                st.end_request();
+                if super::is_oom_error(err) {
+                    let te_gone = self.te_host_released.load(std::sync::atomic::Ordering::Relaxed);
+                    let te2_gone = self.te2_host_released.load(std::sync::atomic::Ordering::Relaxed);
+                    let tr_gone = self.tr_host_released.load(std::sync::atomic::Ordering::Relaxed);
+                    let _ = st.release_prefix("vae.");
+                    if !te_gone {
+                        let _ = st.release_prefix("text_encoder.");
+                    }
+                    if !te2_gone {
+                        let _ = st.release_prefix("text_encoder_2.");
+                    }
+                    if !tr_gone {
+                        let _ = st.release_prefix("transformer.");
+                    }
+                    if !te_gone && !te2_gone && !tr_gone {
+                        *dev_guard = None;
+                    }
+                }
+            }
+        } else if let Some(st) = dev_guard.as_mut() {
+            let _ = st.release_all_scratch();
             st.end_request();
         }
         drop(dev_guard);
@@ -1940,6 +1978,12 @@ impl ImagePipeline for FluxPipeline {
             .ok()
             .and_then(|g| g.as_ref().map(DeviceState::allocated_bytes))
             .unwrap_or(0)
+    }
+
+    fn release_device_state(&self) {
+        if let Ok(mut g) = self.device_state.lock() {
+            *g = None;
+        }
     }
 
     fn generate(

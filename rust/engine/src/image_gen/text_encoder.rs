@@ -433,17 +433,36 @@ impl Qwen3TextEncoder {
             let kv_dim = cfg.num_key_value_heads * cfg.head_dim;
             let rope_key = format!("text_encoder.rope.{active_len}.{}", cfg.head_dim);
 
-            let mut norm_dev = s.scratch_buf("te_norm", active_len * cfg.hidden_size)?;
-            let mut q_dev = s.scratch_buf("te_q", active_len * q_dim)?;
-            let mut k_dev = s.scratch_buf("te_k", active_len * kv_dim)?;
-            let mut v_dev = s.scratch_buf("te_v", active_len * kv_dim)?;
-            let mut attn_dev = s.scratch_buf("te_attn", active_len * q_dim)?;
-            let mut proj_dev = s.scratch_buf("te_proj", active_len * cfg.hidden_size)?;
-            let mut gate_dev = s.scratch_buf("te_gate", active_len * cfg.intermediate_size)?;
-            let mut up_dev = s.scratch_buf("te_up", active_len * cfg.intermediate_size)?;
-            let mut inter_dev = s.scratch_buf("te_inter", active_len * cfg.intermediate_size)?;
+            let mut norm_dev = None;
+            let mut q_dev = None;
+            let mut k_dev = None;
+            let mut v_dev = None;
+            let mut attn_dev = None;
+            let mut proj_dev = None;
+            let mut gate_dev = None;
+            let mut up_dev = None;
+            let mut inter_dev = None;
 
             let run = (|| -> Result<Vec<f32>, String> {
+                norm_dev = Some(s.scratch_buf("te_norm", active_len * cfg.hidden_size)?);
+                q_dev = Some(s.scratch_buf("te_q", active_len * q_dim)?);
+                k_dev = Some(s.scratch_buf("te_k", active_len * kv_dim)?);
+                v_dev = Some(s.scratch_buf("te_v", active_len * kv_dim)?);
+                attn_dev = Some(s.scratch_buf("te_attn", active_len * q_dim)?);
+                proj_dev = Some(s.scratch_buf("te_proj", active_len * cfg.hidden_size)?);
+                gate_dev = Some(s.scratch_buf("te_gate", active_len * cfg.intermediate_size)?);
+                up_dev = Some(s.scratch_buf("te_up", active_len * cfg.intermediate_size)?);
+                inter_dev = Some(s.scratch_buf("te_inter", active_len * cfg.intermediate_size)?);
+                let norm_dev = norm_dev.as_mut().unwrap();
+                let q_dev = q_dev.as_mut().unwrap();
+                let k_dev = k_dev.as_mut().unwrap();
+                let v_dev = v_dev.as_mut().unwrap();
+                let attn_dev = attn_dev.as_mut().unwrap();
+                let proj_dev = proj_dev.as_mut().unwrap();
+                let gate_dev = gate_dev.as_mut().unwrap();
+                let up_dev = up_dev.as_mut().unwrap();
+                let inter_dev = inter_dev.as_mut().unwrap();
+
                 for (li, layer) in self.layers[..stop_after].iter().enumerate() {
                     let p = format!("text_encoder.layer.{li}");
                     s.rms_norm_dev(
@@ -453,7 +472,7 @@ impl Qwen3TextEncoder {
                         active_len,
                         cfg.hidden_size,
                         cfg.rms_norm_eps,
-                        &mut norm_dev,
+                        norm_dev,
                     )?;
                     let (qk, kk, vk) = (
                         format!("{p}.q_proj"),
@@ -461,37 +480,51 @@ impl Qwen3TextEncoder {
                         format!("{p}.v_proj"),
                     );
                     s.linear_group_dev(
-                        &norm_dev,
+                        norm_dev,
                         active_len,
                         &mut [
-                            (qk.as_str(), &layer.q_proj, &mut q_dev),
-                            (kk.as_str(), &layer.k_proj, &mut k_dev),
-                            (vk.as_str(), &layer.v_proj, &mut v_dev),
+                            (qk.as_str(), &layer.q_proj, q_dev),
+                            (kk.as_str(), &layer.k_proj, k_dev),
+                            (vk.as_str(), &layer.v_proj, v_dev),
                         ],
                     )?;
 
                     let mut q_normed = s.scratch_buf("te_qn", active_len * q_dim)?;
-                    let mut k_normed = s.scratch_buf("te_kn", active_len * kv_dim)?;
-                    s.rms_norm_dev(
-                        &format!("{p}.q_norm"),
-                        &layer.q_norm,
-                        &q_dev,
-                        active_len * cfg.num_attention_heads,
-                        cfg.head_dim,
-                        cfg.rms_norm_eps,
-                        &mut q_normed,
-                    )?;
-                    s.rms_norm_dev(
-                        &format!("{p}.k_norm"),
-                        &layer.k_norm,
-                        &k_dev,
-                        active_len * cfg.num_key_value_heads,
-                        cfg.head_dim,
-                        cfg.rms_norm_eps,
-                        &mut k_normed,
-                    )?;
-                    std::mem::swap(&mut q_dev, &mut q_normed);
-                    std::mem::swap(&mut k_dev, &mut k_normed);
+                    let mut k_normed = match s.scratch_buf("te_kn", active_len * kv_dim) {
+                        Ok(b) => b,
+                        Err(e) => {
+                            s.return_scratch("te_qn", q_normed);
+                            return Err(e);
+                        }
+                    };
+                    let qk_norm_res = s
+                        .rms_norm_dev(
+                            &format!("{p}.q_norm"),
+                            &layer.q_norm,
+                            q_dev,
+                            active_len * cfg.num_attention_heads,
+                            cfg.head_dim,
+                            cfg.rms_norm_eps,
+                            &mut q_normed,
+                        )
+                        .and_then(|()| {
+                            s.rms_norm_dev(
+                                &format!("{p}.k_norm"),
+                                &layer.k_norm,
+                                k_dev,
+                                active_len * cfg.num_key_value_heads,
+                                cfg.head_dim,
+                                cfg.rms_norm_eps,
+                                &mut k_normed,
+                            )
+                        });
+                    if let Err(e) = qk_norm_res {
+                        s.return_scratch("te_qn", q_normed);
+                        s.return_scratch("te_kn", k_normed);
+                        return Err(e);
+                    }
+                    std::mem::swap(q_dev, &mut q_normed);
+                    std::mem::swap(k_dev, &mut k_normed);
                     s.return_scratch("te_qn", q_normed);
                     s.return_scratch("te_kn", k_normed);
 
@@ -499,8 +532,8 @@ impl Qwen3TextEncoder {
                         &rope_key,
                         &cos,
                         &sin,
-                        &mut q_dev,
-                        &mut k_dev,
+                        q_dev,
+                        k_dev,
                         active_len,
                         cfg.num_attention_heads,
                         cfg.num_key_value_heads,
@@ -508,20 +541,20 @@ impl Qwen3TextEncoder {
                         true,
                     )?;
                     s.attn_causal_dev(
-                        &q_dev,
-                        &k_dev,
-                        &v_dev,
+                        q_dev,
+                        k_dev,
+                        v_dev,
                         active_len,
                         cfg.num_attention_heads,
                         cfg.num_key_value_heads,
                         cfg.head_dim,
                         mask_opt,
-                        &mut attn_dev,
+                        attn_dev,
                     )?;
                     layer
                         .o_proj
-                        .forward_dev(&format!("{p}.o_proj"), &attn_dev, active_len, &mut proj_dev, s)?;
-                    s.residual_add_dev(&mut h_dev, &proj_dev, active_len * cfg.hidden_size, 1.0)?;
+                        .forward_dev(&format!("{p}.o_proj"), attn_dev, active_len, proj_dev, s)?;
+                    s.residual_add_dev(&mut h_dev, proj_dev, active_len * cfg.hidden_size, 1.0)?;
 
                     s.rms_norm_dev(
                         &format!("{p}.post_attention_layernorm"),
@@ -530,45 +563,63 @@ impl Qwen3TextEncoder {
                         active_len,
                         cfg.hidden_size,
                         cfg.rms_norm_eps,
-                        &mut norm_dev,
+                        norm_dev,
                     )?;
                     let (gk, uk) = (format!("{p}.gate_proj"), format!("{p}.up_proj"));
                     s.linear_group_dev(
-                        &norm_dev,
+                        norm_dev,
                         active_len,
                         &mut [
-                            (gk.as_str(), &layer.gate_proj, &mut gate_dev),
-                            (uk.as_str(), &layer.up_proj, &mut up_dev),
+                            (gk.as_str(), &layer.gate_proj, gate_dev),
+                            (uk.as_str(), &layer.up_proj, up_dev),
                         ],
                     )?;
                     s.swiglu_dev(
-                        &gate_dev,
-                        &up_dev,
+                        gate_dev,
+                        up_dev,
                         active_len * cfg.intermediate_size,
-                        &mut inter_dev,
+                        inter_dev,
                     )?;
                     layer.down_proj.forward_dev(
                         &format!("{p}.down_proj"),
-                        &inter_dev,
+                        inter_dev,
                         active_len,
-                        &mut proj_dev,
+                        proj_dev,
                         s,
                     )?;
-                    s.residual_add_dev(&mut h_dev, &proj_dev, active_len * cfg.hidden_size, 1.0)?;
+                    s.residual_add_dev(&mut h_dev, proj_dev, active_len * cfg.hidden_size, 1.0)?;
                 }
                 s.download_f32(&h_dev, active_len * cfg.hidden_size)
             })();
 
             s.free_buf(h_dev);
-            s.return_scratch("te_norm", norm_dev);
-            s.return_scratch("te_q", q_dev);
-            s.return_scratch("te_k", k_dev);
-            s.return_scratch("te_v", v_dev);
-            s.return_scratch("te_attn", attn_dev);
-            s.return_scratch("te_proj", proj_dev);
-            s.return_scratch("te_gate", gate_dev);
-            s.return_scratch("te_up", up_dev);
-            s.return_scratch("te_inter", inter_dev);
+            if let Some(b) = norm_dev {
+                s.return_scratch("te_norm", b);
+            }
+            if let Some(b) = q_dev {
+                s.return_scratch("te_q", b);
+            }
+            if let Some(b) = k_dev {
+                s.return_scratch("te_k", b);
+            }
+            if let Some(b) = v_dev {
+                s.return_scratch("te_v", b);
+            }
+            if let Some(b) = attn_dev {
+                s.return_scratch("te_attn", b);
+            }
+            if let Some(b) = proj_dev {
+                s.return_scratch("te_proj", b);
+            }
+            if let Some(b) = gate_dev {
+                s.return_scratch("te_gate", b);
+            }
+            if let Some(b) = up_dev {
+                s.return_scratch("te_up", b);
+            }
+            if let Some(b) = inter_dev {
+                s.return_scratch("te_inter", b);
+            }
             run?
         } else {
             // Pure CPU reference path.
