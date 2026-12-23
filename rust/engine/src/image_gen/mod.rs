@@ -1470,7 +1470,9 @@ pub(crate) fn generate_with_cache_and_memory(
     }
     let run_once = |pipe: &Arc<dyn ImagePipeline>,
                     r: &ImageRequest,
-                    acc: &Option<(String, Arc<dyn Backend>)>|
+                    acc: &Option<(String, Arc<dyn Backend>)>,
+                    plan_opt: Option<MemoryPlan>,
+                    probe: &mut dyn FnMut(&str) -> (Option<u64>, Option<u64>)|
      -> Result<ImageOutput, String> {
         let (active_loras, lora_report) = if r.loras.is_empty() {
             (None, lora::LoraReport::default())
@@ -1485,6 +1487,35 @@ pub(crate) fn generate_with_cache_and_memory(
             .as_ref()
             .map(|s| s.files_loaded.clone())
             .unwrap_or_default();
+        if let Some(ls) = &active_loras {
+            let lora_bytes = ls.device_bytes();
+            if lora_bytes > 0 {
+                if let Some((label, _)) = acc {
+                    let (dev_free, _) = probe(label);
+                    if let Some(df) = dev_free {
+                        if let Some(plan) = plan_opt {
+                            let held = pipe.device_bytes_held();
+                            let total_budget = (df.saturating_add(held) as f64 * 0.90) as u64;
+                            if plan.peak_device_bytes.saturating_add(lora_bytes) > total_budget {
+                                return Err(format!(
+                                    "model + LoRA weights need ~{:.2} MiB on device '{label}' (plan {:.2} MiB + LoRA {:.2} MiB), exceeding budget {:.2} MiB",
+                                    plan.peak_device_bytes.saturating_add(lora_bytes) as f64 / (1024.0 * 1024.0),
+                                    plan.peak_device_bytes as f64 / (1024.0 * 1024.0),
+                                    lora_bytes as f64 / (1024.0 * 1024.0),
+                                    total_budget as f64 / (1024.0 * 1024.0),
+                                ));
+                            }
+                        } else if lora_bytes > (df as f64 * 0.90) as u64 {
+                            return Err(format!(
+                                "LoRA weights need {:.2} MiB on device '{label}', exceeding available free memory ({:.2} MiB)",
+                                lora_bytes as f64 / (1024.0 * 1024.0),
+                                df as f64 / (1024.0 * 1024.0),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
         let mut out = lora::with_active_loras(active_loras, || match acc {
             Some((label, backend_arc)) => pipe.generate(r, Some(backend_arc), label),
             None => pipe.generate(r, None, "cpu"),
@@ -1494,7 +1525,8 @@ pub(crate) fn generate_with_cache_and_memory(
         out.lora_skipped = lora_report.skipped;
         Ok(out)
     };
-    match run_once(&pipeline, &eff_req, &accel) {
+    let initial_plan = cache.loaded.as_ref().and_then(|l| l.plan);
+    match run_once(&pipeline, &eff_req, &accel, initial_plan, &mut free_memory) {
         Ok(out) => Ok(out),
         Err(first_err) if is_oom_error(&first_err) => {
             // Capture current plan details before dropping every device allocation.
@@ -1593,7 +1625,7 @@ pub(crate) fn generate_with_cache_and_memory(
             });
             let mut retry_req = req.clone();
             retry_req.vae_tile_size = next_tile;
-            run_once(&retry_pipe, &retry_req, &accel)
+            run_once(&retry_pipe, &retry_req, &accel, retry_plan, &mut free_memory)
         }
         Err(err) => Err(err),
     }

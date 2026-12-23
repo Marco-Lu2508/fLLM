@@ -2049,6 +2049,7 @@ impl ZImagePipeline {
             if self.offload_text_encoder {
                 *dev_guard = None;
             } else if let Some(st) = dev_guard.as_mut() {
+                let _ = st.release_prefix("lora.");
                 let _ = st.release_all_scratch();
                 st.end_request();
                 if super::is_oom_error(err) {
@@ -2067,6 +2068,7 @@ impl ZImagePipeline {
                 }
             }
         } else if let Some(st) = dev_guard.as_mut() {
+            let _ = st.release_prefix("lora.");
             let _ = st.release_all_scratch();
             st.end_request();
         }

@@ -484,6 +484,35 @@ impl<'a> BackendSession<'a> {
         mat.with_raw_bytes(|bytes| self.state.ensure_weight(key, bytes, qtype, rows, cols, None))?
     }
 
+    /// Uploads a raw `f32` matrix `[rows, cols]` once into the persistent weight cache and runs
+    /// `out = x @ W^T` on the device stream. Records a CPU fallback if the backend lacks the op.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ensure_f32_weight_and_linear_dev(
+        &mut self,
+        key: &str,
+        data: &[f32],
+        rows: usize,
+        cols: usize,
+        x: &DeviceBuffer,
+        batch: usize,
+        out: &mut DeviceBuffer,
+    ) -> Result<(), String> {
+        if !self.state.has_weight(key) {
+            self.state
+                .ensure_weight(key, f32_as_bytes(data), QuantType::F32, rows, cols, None)?;
+        }
+        let dw = self.state.weights.get(key).unwrap();
+        match self.state.stream.quantized_linear(out, x, dw, None) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                self.record_fallback(&format!("lora_linear({e})"));
+                let x_host = self.download_f32(x, batch * cols)?;
+                let y_host = linear_f32_cpu(&x_host, batch, data, rows, cols, None);
+                self.upload_f32(out, &y_host)
+            }
+        }
+    }
+
     pub fn ensure_rope_tables(
         &mut self,
         key: &str,

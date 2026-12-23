@@ -28,6 +28,7 @@ pub struct LoraSpec {
 /// diffusers linear layer (without trailing `.weight`).
 #[derive(Debug, Clone)]
 pub struct LoraAdapter {
+    pub cache_key: String,
     pub rank: usize,
     pub in_features: usize,
     pub out_features: usize,
@@ -46,6 +47,10 @@ impl LoraAdapter {
         } else {
             self.strength * (self.alpha / self.rank as f32)
         }
+    }
+
+    pub fn device_bytes(&self) -> u64 {
+        ((self.a.len() + self.b.len()) * 4) as u64
     }
 
     /// Computes `out[b, o] += scale * ((x @ A^T) @ B^T)[b, o]` in place on CPU.
@@ -119,6 +124,16 @@ impl LoraSet {
 
     pub fn layer_count(&self) -> usize {
         self.adapters.len()
+    }
+
+    /// Total FP32 device bytes needed to cache all active LoRA A and B matrices on the device.
+    pub fn device_bytes(&self) -> u64 {
+        self.adapters
+            .values()
+            .flatten()
+            .filter(|a| a.scale() != 0.0)
+            .map(LoraAdapter::device_bytes)
+            .sum()
     }
 
     pub fn keys(&self) -> Vec<String> {
@@ -206,8 +221,11 @@ impl LoraSet {
         Ok(())
     }
 
-    /// Applies all matching LoRA adapters to a device output buffer via `BackendSession`
-    /// (without mutating the base `DeviceWeight`).
+    /// Applies all matching LoRA adapters directly on the device via `BackendSession`:
+    /// caches A and B as FP32 `DeviceWeight`s once per LoRA file, runs two device linear ops
+    /// (`h = x @ A^T`, `delta = h @ B^T`) and one scaled addition (`out += scale * delta`).
+    /// Never mutates the base `DeviceWeight` and performs zero host↔device transfers per step.
+    /// If the backend lacks an operation, falls back to CPU and records it in `cpu_fallbacks`.
     pub fn apply_dev(
         &self,
         weight_name: &str,
@@ -219,18 +237,49 @@ impl LoraSet {
         let Some(list) = self.adapters_for(weight_name) else {
             return Ok(());
         };
-        let active: Vec<&LoraAdapter> = list.iter().filter(|a| a.scale() != 0.0).collect();
-        if active.is_empty() {
-            return Ok(());
+        for ad in list {
+            let scale = ad.scale();
+            if scale == 0.0 {
+                continue;
+            }
+            let a_key = format!("lora.{}.a", ad.cache_key);
+            let b_key = format!("lora.{}.b", ad.cache_key);
+            let mut h_buf = None;
+            let mut d_buf = None;
+            let res = (|| -> Result<(), String> {
+                h_buf = Some(s.scratch_buf("lora_h", batch * ad.rank)?);
+                d_buf = Some(s.scratch_buf("lora_d", batch * ad.out_features)?);
+                let h = h_buf.as_mut().unwrap();
+                let d = d_buf.as_mut().unwrap();
+                s.ensure_f32_weight_and_linear_dev(
+                    &a_key,
+                    &ad.a,
+                    ad.rank,
+                    ad.in_features,
+                    x,
+                    batch,
+                    h,
+                )?;
+                s.ensure_f32_weight_and_linear_dev(
+                    &b_key,
+                    &ad.b,
+                    ad.out_features,
+                    ad.rank,
+                    h,
+                    batch,
+                    d,
+                )?;
+                s.residual_add_dev(out, d, batch * ad.out_features, scale)
+            })();
+            if let Some(b) = h_buf {
+                s.return_scratch("lora_h", b);
+            }
+            if let Some(b) = d_buf {
+                s.return_scratch("lora_d", b);
+            }
+            res?;
         }
-        let in_f = active[0].in_features;
-        let out_f = active[0].out_features;
-        let x_host = s.download_f32(x, batch * in_f)?;
-        let mut y_host = s.download_f32(out, batch * out_f)?;
-        for ad in active {
-            ad.apply_cpu(&x_host, batch, &mut y_host)?;
-        }
-        s.upload_f32(out, &y_host)
+        Ok(())
     }
 
     /// Merges one LoRA `.safetensors` file (diffusers, ComfyUI, or kohya format) with `strength`.
@@ -354,12 +403,16 @@ impl LoraSet {
                 in_f,
                 aliases.as_ref(),
             );
+            let file_idx = self.files_loaded.len();
             if targets.len() == 1 {
                 let (target, _, _, swap_halves) = &targets[0];
                 if *swap_halves && out_f.is_multiple_of(2) {
                     swap_matrix_row_halves(&mut b_data, out_f, rank);
                 }
-                self.adapters.entry(target.clone()).or_default().push(LoraAdapter {
+                let entry = self.adapters.entry(target.clone()).or_default();
+                let cache_key = format!("f{file_idx}.{target}.{}", entry.len());
+                entry.push(LoraAdapter {
+                    cache_key,
                     rank,
                     in_features: in_f,
                     out_features: out_f,
@@ -377,7 +430,10 @@ impl LoraSet {
                     if swap_halves && row_count.is_multiple_of(2) {
                         swap_matrix_row_halves(&mut b_slice, row_count, rank);
                     }
-                    self.adapters.entry(target).or_default().push(LoraAdapter {
+                    let entry = self.adapters.entry(target.clone()).or_default();
+                    let cache_key = format!("f{file_idx}.{target}.{}", entry.len());
+                    entry.push(LoraAdapter {
+                        cache_key,
                         rank,
                         in_features: in_f,
                         out_features: row_count,
