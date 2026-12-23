@@ -1,11 +1,15 @@
 //! Pure-Rust diffusers `AutoencoderKL` decoder (strictly validates all encoder & decoder tensors).
 
 use std::path::Path;
+use std::sync::Mutex;
 
 use serde_json::Value;
 
 use super::loader::{read_json, TensorStore};
-use super::ops::{conv2d_nchw, group_norm_nchw, multihead_attention, silu, upsample_nearest_2x};
+use super::ops::{
+    conv2d_nchw, group_norm_nchw, linear_f32_cpu, multihead_attention, silu, upsample_nearest_2x,
+    BackendSession, DeviceTracker,
+};
 
 #[derive(Debug, Clone)]
 pub struct VaeConfig {
@@ -143,26 +147,32 @@ impl ResnetBlock2D {
         })
     }
 
-    fn forward(&self, x: &[f32], h: usize, w: usize) -> Vec<f32> {
+    fn forward(&self, x: &[f32], h: usize, w: usize, mut session: Option<&mut BackendSession<'_>>) -> Result<Vec<f32>, String> {
         let mut hidden = self.norm1.forward(x, h, w);
-        for v in &mut hidden {
-            *v = silu(*v);
-        }
+        hidden = match session.as_deref_mut() {
+            Some(s) => s.silu_vec(&hidden)?,
+            None => hidden.into_iter().map(silu).collect(),
+        };
         hidden = self.conv1.forward(&hidden, h, w, 1);
         hidden = self.norm2.forward(&hidden, h, w);
-        for v in &mut hidden {
-            *v = silu(*v);
-        }
+        hidden = match session.as_deref_mut() {
+            Some(s) => s.silu_vec(&hidden)?,
+            None => hidden.into_iter().map(silu).collect(),
+        };
         hidden = self.conv2.forward(&hidden, h, w, 1);
         let residual = match &self.conv_shortcut {
             Some(sc) => sc.forward(x, h, w, 0),
             None => x.to_vec(),
         };
-        hidden
-            .into_iter()
-            .zip(residual)
-            .map(|(a, b)| a + b)
-            .collect()
+        match session.as_deref_mut() {
+            Some(s) => s.residual_add(&mut hidden, &residual, 1.0)?,
+            None => {
+                for (a, b) in hidden.iter_mut().zip(residual.iter()) {
+                    *a += *b;
+                }
+            }
+        }
+        Ok(hidden)
     }
 }
 
@@ -204,23 +214,28 @@ impl MidAttention {
         })
     }
 
-    fn proj(x: &[f32], seq: usize, c: usize, w: &[f32], b: &[f32]) -> Vec<f32> {
-        let mut out = vec![0.0f32; seq * c];
-        for s in 0..seq {
-            let xs = &x[s * c..(s + 1) * c];
-            for r in 0..c {
-                let wr = &w[r * c..(r + 1) * c];
-                let mut acc = b[r];
-                for i in 0..c {
-                    acc += xs[i] * wr[i];
-                }
-                out[s * c + r] = acc;
-            }
+    fn proj(
+        name: &str,
+        x: &[f32],
+        seq: usize,
+        c: usize,
+        w: &[f32],
+        b: &[f32],
+        session: Option<&mut BackendSession<'_>>,
+    ) -> Result<Vec<f32>, String> {
+        if let Some(s) = session {
+            return s.raw_linear(name, w, b, c, c, x, seq);
         }
-        out
+        Ok(linear_f32_cpu(x, seq, w, c, c, Some(b)))
     }
 
-    fn forward(&self, x: &[f32], h: usize, w: usize) -> Vec<f32> {
+    fn forward(
+        &self,
+        x: &[f32],
+        h: usize,
+        w: usize,
+        mut session: Option<&mut BackendSession<'_>>,
+    ) -> Result<Vec<f32>, String> {
         let c = self.c;
         let hw = h * w;
         let normed = self.group_norm.forward(x, h, w);
@@ -231,19 +246,31 @@ impl MidAttention {
                 seq_in[i * c + ch] = normed[ch * hw + i];
             }
         }
-        let q = Self::proj(&seq_in, hw, c, &self.to_q_w, &self.to_q_b);
-        let k = Self::proj(&seq_in, hw, c, &self.to_k_w, &self.to_k_b);
-        let v = Self::proj(&seq_in, hw, c, &self.to_v_w, &self.to_v_b);
-        let attn = multihead_attention(&q, &k, &v, hw, 1, 1, c, None, false);
-        let out_seq = Self::proj(&attn, hw, c, &self.to_out_w, &self.to_out_b);
+        let q = Self::proj("vae.mid_attn.to_q", &seq_in, hw, c, &self.to_q_w, &self.to_q_b, session.as_deref_mut())?;
+        let k = Self::proj("vae.mid_attn.to_k", &seq_in, hw, c, &self.to_k_w, &self.to_k_b, session.as_deref_mut())?;
+        let v = Self::proj("vae.mid_attn.to_v", &seq_in, hw, c, &self.to_v_w, &self.to_v_b, session.as_deref_mut())?;
+        let attn = match session.as_deref_mut() {
+            Some(s) => s.attn_bidirectional(&q, &k, &v, hw, 1, 1, c)?,
+            None => multihead_attention(&q, &k, &v, hw, 1, 1, c, None, false),
+        };
+        let out_seq = Self::proj("vae.mid_attn.to_out", &attn, hw, c, &self.to_out_w, &self.to_out_b, session.as_deref_mut())?;
         // Transpose back to [c, hw] and add residual
-        let mut out = x.to_vec();
+        let mut res = vec![0.0f32; c * hw];
         for ch in 0..c {
             for i in 0..hw {
-                out[ch * hw + i] += out_seq[i * c + ch];
+                res[ch * hw + i] = out_seq[i * c + ch];
             }
         }
-        out
+        let mut out = x.to_vec();
+        match session.as_deref_mut() {
+            Some(s) => s.residual_add(&mut out, &res, 1.0)?,
+            None => {
+                for (dst, &r) in out.iter_mut().zip(res.iter()) {
+                    *dst += r;
+                }
+            }
+        }
+        Ok(out)
     }
 }
 
@@ -348,8 +375,172 @@ impl AutoencoderKl {
         self.decode(&scaled, h_lat, w_lat)
     }
 
+    /// Default latent-space tile threshold (above `64 * 64 = 4096` latent tokens, tiled decode activates).
+    pub const DEFAULT_TILE_SIZE: usize = 64;
+    pub const DEFAULT_TILE_OVERLAP: usize = 8;
+
+    /// Like [`Self::decode_scaled`] but routes supported ops (`MidAttention` linear + `attn_encoder`,
+    /// `activation` SiLU, `residual_add`) through `session` and reports only missing spatial ops.
+    /// Automatically switches to tiled decoding for large latent grids (`> 64x64`).
+    pub fn decode_scaled_with_session(
+        &self,
+        latents: &[f32],
+        h_lat: usize,
+        w_lat: usize,
+        session: Option<&mut BackendSession<'_>>,
+        tracker: &Mutex<DeviceTracker>,
+    ) -> Result<(usize, usize, Vec<f32>), String> {
+        if h_lat > Self::DEFAULT_TILE_SIZE || w_lat > Self::DEFAULT_TILE_SIZE {
+            return self.decode_tiled_scaled_with_session(
+                latents,
+                h_lat,
+                w_lat,
+                Self::DEFAULT_TILE_SIZE,
+                Self::DEFAULT_TILE_OVERLAP,
+                session,
+                tracker,
+            );
+        }
+        let scaled: Vec<f32> = latents
+            .iter()
+            .map(|&v| v / self.config.scaling_factor + self.config.shift_factor)
+            .collect();
+        self.decode_with_session(&scaled, h_lat, w_lat, session, tracker)
+    }
+
+    /// Tiled VAE decode in latent space with linear feather blending across overlaps so
+    /// `MidAttention` never becomes quadratic on high-resolution images (e.g. 1024x1024).
+    #[allow(clippy::too_many_arguments)]
+    pub fn decode_tiled_scaled_with_session(
+        &self,
+        latents: &[f32],
+        h_lat: usize,
+        w_lat: usize,
+        tile_size: usize,
+        overlap: usize,
+        mut session: Option<&mut BackendSession<'_>>,
+        tracker: &Mutex<DeviceTracker>,
+    ) -> Result<(usize, usize, Vec<f32>), String> {
+        let c_lat = self.config.latent_channels;
+        if latents.len() != c_lat * h_lat * w_lat {
+            return Err(format!(
+                "vae.decode_tiled: expected {} elements ({c_lat}x{h_lat}x{w_lat}), got {}",
+                c_lat * h_lat * w_lat,
+                latents.len()
+            ));
+        }
+        let ts = tile_size.max(4);
+        let ov = overlap.min(ts / 2);
+        let stride = ts - ov;
+        let scale = self.config.scale_factor();
+        let out_c = self.config.out_channels;
+        let out_h = h_lat * scale;
+        let out_w = w_lat * scale;
+
+        let mut acc = vec![0.0f32; out_c * out_h * out_w];
+        let mut weight_sum = vec![0.0f32; out_h * out_w];
+
+        let starts = |total: usize| -> Vec<usize> {
+            if total <= ts {
+                return vec![0];
+            }
+            let mut s = Vec::new();
+            let mut pos = 0usize;
+            while pos + ts < total {
+                s.push(pos);
+                pos += stride;
+            }
+            s.push(total - ts);
+            s
+        };
+
+        let y_starts = starts(h_lat);
+        let x_starts = starts(w_lat);
+        let ov_px = ov * scale;
+
+        for (yi, &y0) in y_starts.iter().enumerate() {
+            let th = (h_lat - y0).min(ts);
+            let y1 = y0 + th;
+            for (xi, &x0) in x_starts.iter().enumerate() {
+                let tw = (w_lat - x0).min(ts);
+                let x1 = x0 + tw;
+                let mut tile = vec![0.0f32; c_lat * th * tw];
+                for ch in 0..c_lat {
+                    for ry in 0..th {
+                        let src_off = ch * h_lat * w_lat + (y0 + ry) * w_lat + x0;
+                        let dst_off = ch * th * tw + ry * tw;
+                        tile[dst_off..dst_off + tw]
+                            .copy_from_slice(&latents[src_off..src_off + tw]);
+                    }
+                }
+                let scaled_tile: Vec<f32> = tile
+                    .into_iter()
+                    .map(|v| v / self.config.scaling_factor + self.config.shift_factor)
+                    .collect();
+                let (pth, ptw, decoded) =
+                    self.decode_with_session(&scaled_tile, th, tw, session.as_deref_mut(), tracker)?;
+
+                let py0 = y0 * scale;
+                let px0 = x0 * scale;
+                let has_top = yi > 0 && y0 > 0;
+                let has_bot = y1 < h_lat;
+                let has_left = xi > 0 && x0 > 0;
+                let has_right = x1 < w_lat;
+
+                for py in 0..pth {
+                    let wy = if has_top && py < ov_px {
+                        (py + 1) as f32 / (ov_px + 1) as f32
+                    } else if has_bot && py + ov_px >= pth {
+                        (pth - py) as f32 / (ov_px + 1) as f32
+                    } else {
+                        1.0
+                    };
+                    for px in 0..ptw {
+                        let wx = if has_left && px < ov_px {
+                            (px + 1) as f32 / (ov_px + 1) as f32
+                        } else if has_right && px + ov_px >= ptw {
+                            (ptw - px) as f32 / (ov_px + 1) as f32
+                        } else {
+                            1.0
+                        };
+                        let w_blend = wy * wx;
+                        let dst_idx = (py0 + py) * out_w + (px0 + px);
+                        weight_sum[dst_idx] += w_blend;
+                        for ch in 0..out_c {
+                            acc[ch * out_h * out_w + dst_idx] +=
+                                decoded[ch * pth * ptw + py * ptw + px] * w_blend;
+                        }
+                    }
+                }
+            }
+        }
+
+        for i in 0..out_h * out_w {
+            let ws = weight_sum[i];
+            if ws > 0.0 {
+                let inv = 1.0 / ws;
+                for ch in 0..out_c {
+                    acc[ch * out_h * out_w + i] *= inv;
+                }
+            }
+        }
+        Ok((out_h, out_w, acc))
+    }
+
     /// Decodes VAE-space latents `[latent_channels, h_lat, w_lat]` into `[out_channels, h_out, w_out]`.
     pub fn decode(&self, latents: &[f32], h_lat: usize, w_lat: usize) -> Result<(usize, usize, Vec<f32>), String> {
+        let tracker = Mutex::new(DeviceTracker::new("cpu"));
+        self.decode_with_session(latents, h_lat, w_lat, None, &tracker)
+    }
+
+    pub fn decode_with_session(
+        &self,
+        latents: &[f32],
+        h_lat: usize,
+        w_lat: usize,
+        mut session: Option<&mut BackendSession<'_>>,
+        tracker: &Mutex<DeviceTracker>,
+    ) -> Result<(usize, usize, Vec<f32>), String> {
         let c_lat = self.config.latent_channels;
         if latents.len() != c_lat * h_lat * w_lat {
             return Err(format!(
@@ -358,6 +549,14 @@ impl AutoencoderKl {
                 latents.len()
             ));
         }
+        // `Backend::Stream` does not define spatial `conv2d`, `group_norm`, or `upsample_nearest_2x`.
+        if let Ok(mut tr) = tracker.lock() {
+            tr.record_cpu_fallback("vae.conv2d");
+            tr.record_cpu_fallback("vae.group_norm");
+            if self.up_blocks.iter().any(|b| b.upsampler.is_some()) {
+                tr.record_cpu_fallback("vae.upsample_nearest_2x");
+            }
+        }
         let z = match &self.post_quant_conv {
             Some(c) => c.forward(latents, h_lat, w_lat, 0),
             None => latents.to_vec(),
@@ -365,14 +564,14 @@ impl AutoencoderKl {
         let mut h = h_lat;
         let mut w = w_lat;
         let mut x = self.conv_in.forward(&z, h, w, 1);
-        x = self.mid_resnets[0].forward(&x, h, w);
+        x = self.mid_resnets[0].forward(&x, h, w, session.as_deref_mut())?;
         if let Some(attn) = &self.mid_attn {
-            x = attn.forward(&x, h, w);
+            x = attn.forward(&x, h, w, session.as_deref_mut())?;
         }
-        x = self.mid_resnets[1].forward(&x, h, w);
+        x = self.mid_resnets[1].forward(&x, h, w, session.as_deref_mut())?;
         for block in &self.up_blocks {
             for r in &block.resnets {
-                x = r.forward(&x, h, w);
+                x = r.forward(&x, h, w, session.as_deref_mut())?;
             }
             if let Some(up) = &block.upsampler {
                 x = upsample_nearest_2x(&x, up.c_in, h, w);
@@ -382,9 +581,10 @@ impl AutoencoderKl {
             }
         }
         x = self.conv_norm_out.forward(&x, h, w);
-        for v in &mut x {
-            *v = silu(*v);
-        }
+        x = match session.as_deref_mut() {
+            Some(s) => s.silu_vec(&x)?,
+            None => x.into_iter().map(silu).collect(),
+        };
         x = self.conv_out.forward(&x, h, w, 1);
         Ok((h, w, x))
     }

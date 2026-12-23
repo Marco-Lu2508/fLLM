@@ -83,7 +83,7 @@ pub(in crate::server) async fn images_generations(
         Ok(dims) => dims,
         Err(msg) => return api_error(StatusCode::BAD_REQUEST, &msg),
     };
-    let quant = match crate::image_gen::WeightQuant::parse(body["quant"].as_str()) {
+    let quant = match crate::image_gen::WeightQuant::parse_requested(body["quant"].as_str()) {
         Ok(q) => q,
         Err(msg) => return api_error(StatusCode::BAD_REQUEST, &msg),
     };
@@ -141,6 +141,8 @@ pub(in crate::server) async fn images_generations(
                     "weight_quant": out.weight_quant,
                     "device": out.device_used,
                     "cpu_fallbacks": out.cpu_fallbacks,
+                    "text_encoder_offloaded": out.text_encoder_offloaded,
+                    "stage_ms": out.stage_ms.to_json(),
                     "tensors_loaded": out.tensors_loaded,
                     "elapsed_ms": out.elapsed_ms,
                     "created": created,
@@ -158,6 +160,8 @@ pub(in crate::server) async fn images_generations(
                 "weight_quant": out.weight_quant,
                 "device": out.device_used,
                 "cpu_fallbacks": out.cpu_fallbacks,
+                "text_encoder_offloaded": out.text_encoder_offloaded,
+                "stage_ms": out.stage_ms.to_json(),
                 "tensors_loaded": out.tensors_loaded,
                 "elapsed_ms": out.elapsed_ms,
             });

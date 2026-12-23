@@ -143,6 +143,108 @@ pub fn tensor_to_f32(t: &Tensor) -> Result<Vec<f32>, String> {
     }
 }
 
+/// Converts raw safetensors payload bytes directly into BF16 `u16` bits (`BF16` zero-loss copy,
+/// `F16`/`F32` rounded to BF16) without allocating an intermediate full-size `Vec<f32>`.
+pub fn tensor_to_bf16(t: &Tensor) -> Result<Vec<u16>, String> {
+    let bytes = t.payload.as_slice();
+    let elems: usize = t
+        .shape
+        .iter()
+        .try_fold(1usize, |acc, &d| acc.checked_mul(usize::try_from(d).ok()?))
+        .ok_or_else(|| format!("tensor '{}': shape {:?} overflows usize", t.name, t.shape))?;
+    match t.dtype.as_str() {
+        "BF16" => {
+            if bytes.len() != elems * 2 {
+                return Err(format!(
+                    "tensor '{}': BF16 byte length {} != expected {}",
+                    t.name,
+                    bytes.len(),
+                    elems * 2
+                ));
+            }
+            Ok(bytes
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .collect())
+        }
+        "F16" => {
+            if bytes.len() != elems * 2 {
+                return Err(format!(
+                    "tensor '{}': F16 byte length {} != expected {}",
+                    t.name,
+                    bytes.len(),
+                    elems * 2
+                ));
+            }
+            Ok(bytes
+                .chunks_exact(2)
+                .map(|c| bf16::from_f32(f16::from_le_bytes([c[0], c[1]]).to_f32()).to_bits())
+                .collect())
+        }
+        "F32" => {
+            if bytes.len() != elems * 4 {
+                return Err(format!(
+                    "tensor '{}': F32 byte length {} != expected {}",
+                    t.name,
+                    bytes.len(),
+                    elems * 4
+                ));
+            }
+            Ok(bytes
+                .chunks_exact(4)
+                .map(|c| bf16::from_f32(f32::from_le_bytes([c[0], c[1], c[2], c[3]])).to_bits())
+                .collect())
+        }
+        other => Err(format!(
+            "tensor '{}': unsupported safetensors dtype '{other}' (expected F32, F16, or BF16)",
+            t.name
+        )),
+    }
+}
+
+/// Counts total parameter elements in a component directory by reading safetensors headers only.
+pub fn component_param_elements(dir: &Path) -> Result<(u64, u64), String> {
+    let (files, _) = component_safetensors_files(dir)?;
+    let mut matrix_elems = 0u64;
+    let mut other_elems = 0u64;
+    for file in files {
+        let mut f = fs::File::open(&file).map_err(|e| format!("open {}: {e}", file.display()))?;
+        let mut len_buf = [0u8; 8];
+        std::io::Read::read_exact(&mut f, &mut len_buf)
+            .map_err(|e| format!("read header len {}: {e}", file.display()))?;
+        let hdr_len = u64::from_le_bytes(len_buf) as usize;
+        if hdr_len > 64 * 1024 * 1024 {
+            return Err(format!("safetensors header too large ({hdr_len} bytes) in {}", file.display()));
+        }
+        let mut hdr = vec![0u8; hdr_len];
+        std::io::Read::read_exact(&mut f, &mut hdr)
+            .map_err(|e| format!("read header {}: {e}", file.display()))?;
+        let val: Value =
+            serde_json::from_slice(&hdr).map_err(|e| format!("parse header {}: {e}", file.display()))?;
+        let obj = val
+            .as_object()
+            .ok_or_else(|| format!("invalid header object in {}", file.display()))?;
+        for (name, meta) in obj {
+            if name == "__metadata__" {
+                continue;
+            }
+            let Some(shape) = meta.get("shape").and_then(Value::as_array) else {
+                continue;
+            };
+            let elems = shape
+                .iter()
+                .filter_map(Value::as_u64)
+                .fold(1u64, u64::saturating_mul);
+            if shape.len() == 2 {
+                matrix_elems = matrix_elems.saturating_add(elems);
+            } else {
+                other_elems = other_elems.saturating_add(elems);
+            }
+        }
+    }
+    Ok((matrix_elems, other_elems))
+}
+
 /// Validates a shard filename against path traversal.
 fn validate_shard_name(name: &str) -> Result<(), String> {
     if name.is_empty() || name.contains('/') || name.contains('\\') || name.contains("..") {
@@ -331,6 +433,26 @@ impl TensorStore {
         Ok(data)
     }
 
+    pub fn take_weight_matrix(
+        &mut self,
+        name: &str,
+        rows: usize,
+        cols: usize,
+        quant: WeightQuant,
+    ) -> Result<WeightMatrix, String> {
+        let t = self.take_raw(name, Some(&[rows, cols]))?;
+        match quant {
+            WeightQuant::BF16 => {
+                let data = tensor_to_bf16(&t)?;
+                Ok(WeightMatrix::from_bf16_bits(name, data, rows, cols))
+            }
+            _ => {
+                let data = tensor_to_f32(&t)?;
+                Ok(WeightMatrix::from_f32(name, data, rows, cols, quant))
+            }
+        }
+    }
+
     pub fn take_linear(
         &mut self,
         prefix: &str,
@@ -340,8 +462,7 @@ impl TensorStore {
         quant: WeightQuant,
     ) -> Result<Linear, String> {
         let w_name = format!("{prefix}.weight");
-        let (_, data) = self.take_f32(&w_name, Some(&[out_features, in_features]))?;
-        let weight = WeightMatrix::from_f32(&w_name, data, out_features, in_features, quant);
+        let weight = self.take_weight_matrix(&w_name, out_features, in_features, quant)?;
         let bias = if has_bias {
             Some(self.take_vec(&format!("{prefix}.bias"), out_features)?)
         } else {

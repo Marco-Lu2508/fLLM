@@ -21,14 +21,14 @@ use crate::backend::Backend;
 
 use super::loader::{read_json, ModelIndex, TensorStore};
 use super::ops::{
-    apply_complex_rope, layer_norm_no_affine, multihead_attention, rms_norm, silu, DeviceTracker,
-    Linear,
+    apply_complex_rope, layer_norm_no_affine, multihead_attention, rms_norm, silu, BackendSession,
+    DeviceState, DeviceTracker, Linear,
 };
 use super::scheduler::{calculate_shift, default_z_image_sigmas, FlowMatchEulerConfig, FlowMatchEulerScheduler};
 use super::text_encoder::Qwen3TextEncoder;
 use super::tokenizer::DiffusersTokenizer;
 use super::vae::AutoencoderKl;
-use super::{ImageOutput, ImagePipeline, ImageRequest, WeightQuant};
+use super::{random_seed, ImageOutput, ImagePipeline, ImageRequest, StageTimings, WeightQuant};
 
 const ADALN_EMBED_DIM: usize = 256;
 const SEQ_MULTI_OF: usize = 32;
@@ -92,6 +92,16 @@ impl ZImageTransformerConfig {
                 axes_dims.iter().sum::<usize>()
             ));
         }
+        let n_kv_heads = v
+            .get("n_kv_heads")
+            .and_then(Value::as_u64)
+            .map(|x| x as usize)
+            .unwrap_or(n_heads);
+        if n_kv_heads != n_heads {
+            return Err(format!(
+                "transformer/config.json: n_kv_heads ({n_kv_heads}) != n_heads ({n_heads}); ZImageTransformer2DModel only supports n_kv_heads == n_heads"
+            ));
+        }
         Ok(Self {
             patch_size: first_arr_u("all_patch_size")?,
             f_patch_size: first_arr_u("all_f_patch_size")?,
@@ -100,7 +110,7 @@ impl ZImageTransformerConfig {
             n_layers: req_u("n_layers")?,
             n_refiner_layers: req_u("n_refiner_layers")?,
             n_heads,
-            n_kv_heads: v.get("n_kv_heads").and_then(Value::as_u64).map(|x| x as usize).unwrap_or(n_heads),
+            n_kv_heads,
             norm_eps: v.get("norm_eps").and_then(Value::as_f64).unwrap_or(1e-5) as f32,
             qk_norm: v.get("qk_norm").and_then(Value::as_bool).unwrap_or(true),
             cap_feat_dim: req_u("cap_feat_dim")?,
@@ -136,7 +146,7 @@ impl TimestepEmbedder {
         Ok(Self { freq_dim, mlp0, mlp2 })
     }
 
-    fn forward(&self, t: f32) -> Result<Vec<f32>, String> {
+    fn forward(&self, t: f32, mut session: Option<&mut BackendSession<'_>>) -> Result<Vec<f32>, String> {
         let half = self.freq_dim / 2;
         let ln_max = 10000.0f32.ln();
         let mut emb = vec![0.0f32; self.freq_dim];
@@ -146,15 +156,20 @@ impl TimestepEmbedder {
             emb[i] = arg.cos();
             emb[half + i] = arg.sin();
         }
-        let mut h = self.mlp0.forward(&emb, 1)?;
-        for v in &mut h {
-            *v = silu(*v);
-        }
-        self.mlp2.forward(&h, 1)
+        let h = self
+            .mlp0
+            .forward_session("transformer.t_embedder.mlp.0", &emb, 1, session.as_deref_mut())?;
+        let h = match session.as_deref_mut() {
+            Some(s) => s.silu_vec(&h)?,
+            None => h.into_iter().map(silu).collect(),
+        };
+        self.mlp2
+            .forward_session("transformer.t_embedder.mlp.2", &h, 1, session)
     }
 }
 
 struct ZImageBlock {
+    key_prefix: String,
     to_q: Linear,
     to_k: Linear,
     to_v: Linear,
@@ -213,6 +228,7 @@ impl ZImageBlock {
             None
         };
         Ok(Self {
+            key_prefix: format!("transformer.{prefix}"),
             to_q,
             to_k,
             to_v,
@@ -239,19 +255,24 @@ impl ZImageBlock {
         cos: &[f32],
         sin: &[f32],
         adaln_input: Option<&[f32]>,
-        backend: Option<&Arc<dyn Backend>>,
-        tracker: &Mutex<DeviceTracker>,
+        mut session: Option<&mut BackendSession<'_>>,
     ) -> Result<(), String> {
         let d = cfg.dim;
         let head_dim = d / cfg.n_heads;
+        let p = &self.key_prefix;
 
         let mod_vals = match (&self.adaln, adaln_input) {
-            (Some(lin), Some(c)) => Some(lin.forward(c, 1)?),
+            (Some(lin), Some(c)) => {
+                Some(lin.forward_session(&format!("{p}.adaln"), c, 1, session.as_deref_mut())?)
+            }
             _ => None,
         };
 
         // Attention block
-        let mut h = rms_norm(x, seq_len, d, Some(&self.attention_norm1), cfg.norm_eps);
+        let mut h = match session.as_deref_mut() {
+            Some(s) => s.rms_norm(x, seq_len, d, Some(&self.attention_norm1), cfg.norm_eps)?,
+            None => rms_norm(x, seq_len, d, Some(&self.attention_norm1), cfg.norm_eps),
+        };
         if let Some(m) = &mod_vals {
             let scale_msa = &m[0..d];
             for s in 0..seq_len {
@@ -260,20 +281,47 @@ impl ZImageBlock {
                 }
             }
         }
-        let mut q = self.to_q.forward_device(&h, seq_len, backend, tracker)?;
-        let mut k = self.to_k.forward_device(&h, seq_len, backend, tracker)?;
-        let v = self.to_v.forward_device(&h, seq_len, backend, tracker)?;
+        let mut q = self.to_q.forward_session(&format!("{p}.to_q"), &h, seq_len, session.as_deref_mut())?;
+        let mut k = self.to_k.forward_session(&format!("{p}.to_k"), &h, seq_len, session.as_deref_mut())?;
+        let v = self.to_v.forward_session(&format!("{p}.to_v"), &h, seq_len, session.as_deref_mut())?;
         if let Some(nq) = &self.norm_q {
-            q = rms_norm(&q, seq_len * cfg.n_heads, head_dim, Some(nq), 1e-5);
+            q = match session.as_deref_mut() {
+                Some(s) => s.rms_norm(&q, seq_len * cfg.n_heads, head_dim, Some(nq), 1e-5)?,
+                None => rms_norm(&q, seq_len * cfg.n_heads, head_dim, Some(nq), 1e-5),
+            };
         }
         if let Some(nk) = &self.norm_k {
-            k = rms_norm(&k, seq_len * cfg.n_heads, head_dim, Some(nk), 1e-5);
+            k = match session.as_deref_mut() {
+                Some(s) => s.rms_norm(&k, seq_len * cfg.n_heads, head_dim, Some(nk), 1e-5)?,
+                None => rms_norm(&k, seq_len * cfg.n_heads, head_dim, Some(nk), 1e-5),
+            };
         }
-        apply_complex_rope(&mut q, seq_len, cfg.n_heads, head_dim, cos, sin);
-        apply_complex_rope(&mut k, seq_len, cfg.n_heads, head_dim, cos, sin);
-        let attn = multihead_attention(&q, &k, &v, seq_len, cfg.n_heads, cfg.n_heads, head_dim, None, false);
-        let attn_out = self.to_out.forward_device(&attn, seq_len, backend, tracker)?;
-        let attn_normed = rms_norm(&attn_out, seq_len, d, Some(&self.attention_norm2), cfg.norm_eps);
+        match session.as_deref_mut() {
+            Some(s) => s.rope_qk(
+                &mut q,
+                &mut k,
+                seq_len,
+                cfg.n_heads,
+                cfg.n_heads,
+                head_dim,
+                false,
+                cos,
+                sin,
+            )?,
+            None => {
+                apply_complex_rope(&mut q, seq_len, cfg.n_heads, head_dim, cos, sin);
+                apply_complex_rope(&mut k, seq_len, cfg.n_heads, head_dim, cos, sin);
+            }
+        }
+        let attn = match session.as_deref_mut() {
+            Some(s) => s.attn_bidirectional(&q, &k, &v, seq_len, cfg.n_heads, cfg.n_heads, head_dim)?,
+            None => multihead_attention(&q, &k, &v, seq_len, cfg.n_heads, cfg.n_heads, head_dim, None, false),
+        };
+        let attn_out = self.to_out.forward_session(&format!("{p}.to_out"), &attn, seq_len, session.as_deref_mut())?;
+        let attn_normed = match session.as_deref_mut() {
+            Some(s) => s.rms_norm(&attn_out, seq_len, d, Some(&self.attention_norm2), cfg.norm_eps)?,
+            None => rms_norm(&attn_out, seq_len, d, Some(&self.attention_norm2), cfg.norm_eps),
+        };
         if let Some(m) = &mod_vals {
             let gate_msa = &m[d..2 * d];
             for s in 0..seq_len {
@@ -282,13 +330,21 @@ impl ZImageBlock {
                 }
             }
         } else {
-            for (dst, a) in x.iter_mut().zip(attn_normed.iter()) {
-                *dst += *a;
+            match session.as_deref_mut() {
+                Some(s) => s.residual_add(x, &attn_normed, 1.0)?,
+                None => {
+                    for (dst, a) in x.iter_mut().zip(attn_normed.iter()) {
+                        *dst += *a;
+                    }
+                }
             }
         }
 
         // FFN block
-        let mut f = rms_norm(x, seq_len, d, Some(&self.ffn_norm1), cfg.norm_eps);
+        let mut f = match session.as_deref_mut() {
+            Some(s) => s.rms_norm(x, seq_len, d, Some(&self.ffn_norm1), cfg.norm_eps)?,
+            None => rms_norm(x, seq_len, d, Some(&self.ffn_norm1), cfg.norm_eps),
+        };
         if let Some(m) = &mod_vals {
             let scale_mlp = &m[2 * d..3 * d];
             for s in 0..seq_len {
@@ -297,11 +353,21 @@ impl ZImageBlock {
                 }
             }
         }
-        let g1 = self.w1.forward_device(&f, seq_len, backend, tracker)?;
-        let g3 = self.w3.forward_device(&f, seq_len, backend, tracker)?;
-        let gated: Vec<f32> = g1.iter().zip(g3.iter()).map(|(&a, &b)| silu(a) * b).collect();
-        let ffn_out = self.w2.forward_device(&gated, seq_len, backend, tracker)?;
-        let ffn_normed = rms_norm(&ffn_out, seq_len, d, Some(&self.ffn_norm2), cfg.norm_eps);
+        let g1 = self.w1.forward_session(&format!("{p}.w1"), &f, seq_len, session.as_deref_mut())?;
+        let g3 = self.w3.forward_session(&format!("{p}.w3"), &f, seq_len, session.as_deref_mut())?;
+        let gated = match session.as_deref_mut() {
+            Some(s) => s.swiglu(&g1, &g3)?,
+            None => {
+                let mut g = g1;
+                crate::cpu_elementwise::swiglu(&mut g, &g3);
+                g
+            }
+        };
+        let ffn_out = self.w2.forward_session(&format!("{p}.w2"), &gated, seq_len, session.as_deref_mut())?;
+        let ffn_normed = match session.as_deref_mut() {
+            Some(s) => s.rms_norm(&ffn_out, seq_len, d, Some(&self.ffn_norm2), cfg.norm_eps)?,
+            None => rms_norm(&ffn_out, seq_len, d, Some(&self.ffn_norm2), cfg.norm_eps),
+        };
         if let Some(m) = &mod_vals {
             let gate_mlp = &m[3 * d..4 * d];
             for s in 0..seq_len {
@@ -310,8 +376,13 @@ impl ZImageBlock {
                 }
             }
         } else {
-            for (dst, a) in x.iter_mut().zip(ffn_normed.iter()) {
-                *dst += *a;
+            match session.as_deref_mut() {
+                Some(s) => s.residual_add(x, &ffn_normed, 1.0)?,
+                None => {
+                    for (dst, a) in x.iter_mut().zip(ffn_normed.iter()) {
+                        *dst += *a;
+                    }
+                }
             }
         }
         Ok(())
@@ -336,19 +407,35 @@ impl FinalLayer {
         Ok(Self { adaln_lin, linear })
     }
 
-    fn forward(&self, x: &[f32], seq_len: usize, dim: usize, c: &[f32]) -> Result<Vec<f32>, String> {
-        let mut sc = c.to_vec();
-        for v in &mut sc {
-            *v = silu(*v);
-        }
-        let scale = self.adaln_lin.forward(&sc, 1)?;
-        let mut h = layer_norm_no_affine(x, seq_len, dim, 1e-6);
+    fn forward(
+        &self,
+        x: &[f32],
+        seq_len: usize,
+        dim: usize,
+        c: &[f32],
+        mut session: Option<&mut BackendSession<'_>>,
+    ) -> Result<Vec<f32>, String> {
+        let sc = match session.as_deref_mut() {
+            Some(s) => s.silu_vec(c)?,
+            None => c.iter().map(|&v| silu(v)).collect(),
+        };
+        let scale = self.adaln_lin.forward_session(
+            "transformer.final_layer.adaln",
+            &sc,
+            1,
+            session.as_deref_mut(),
+        )?;
+        let mut h = match session.as_deref_mut() {
+            Some(s) => s.layer_norm_no_affine(x, seq_len, dim, 1e-6)?,
+            None => layer_norm_no_affine(x, seq_len, dim, 1e-6),
+        };
         for s in 0..seq_len {
             for i in 0..dim {
                 h[s * dim + i] *= 1.0 + scale[i];
             }
         }
-        self.linear.forward(&h, seq_len)
+        self.linear
+            .forward_session("transformer.final_layer.linear", &h, seq_len, session)
     }
 }
 
@@ -483,6 +570,35 @@ impl ZImageTransformer {
         backend: Option<&Arc<dyn Backend>>,
         tracker: &Mutex<DeviceTracker>,
     ) -> Result<Vec<f32>, String> {
+        let mut dev = match backend {
+            Some(b) => Some(DeviceState::open(Arc::clone(b), "device")?),
+            None => None,
+        };
+        let mut session = dev.as_mut().map(|s| BackendSession::new(s, tracker));
+        self.forward_single_with_session(
+            latent,
+            h_lat,
+            w_lat,
+            t_norm,
+            cap_feats,
+            cap_tokens,
+            session.as_mut(),
+            tracker,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_single_with_session(
+        &self,
+        latent: &[f32],
+        h_lat: usize,
+        w_lat: usize,
+        t_norm: f32,
+        cap_feats: &[f32],
+        cap_tokens: usize,
+        mut session: Option<&mut BackendSession<'_>>,
+        tracker: &Mutex<DeviceTracker>,
+    ) -> Result<Vec<f32>, String> {
         let cfg = &self.config;
         let c = cfg.in_channels;
         let p = cfg.patch_size;
@@ -506,11 +622,14 @@ impl ZImageTransformer {
             ));
         }
 
+        // `Backend::Stream` lacks broadcast row AdaLN scale `h * (1 + scale)` and
+        // `x += tanh(gate) * branch`.
         if let Ok(mut tr) = tracker.lock() {
-            tr.record_cpu_fallback("transformer.norm_rope_attn_silu");
+            tr.record_cpu_fallback("transformer.adaln_modulate");
+            tr.record_cpu_fallback("transformer.tanh_gate_residual");
         }
 
-        let adaln_input = self.t_embedder.forward(t_norm * cfg.t_scale)?;
+        let adaln_input = self.t_embedder.forward(t_norm * cfg.t_scale, session.as_deref_mut())?;
 
         // Caption padding & pos IDs (`_pad_with_ids` starting at (1, 0, 0)).
         let cap_pad = (SEQ_MULTI_OF - (cap_tokens % SEQ_MULTI_OF)) % SEQ_MULTI_OF;
@@ -569,24 +688,37 @@ impl ZImageTransformer {
         }
 
         // X embed, apply pad token, refine
-        let mut x = self.x_embedder.forward_device(&x_padded, x_len, backend, tracker)?;
+        let mut x = self.x_embedder.forward_session(
+            "transformer.x_embedder",
+            &x_padded,
+            x_len,
+            session.as_deref_mut(),
+        )?;
         for i in ori_x_len..x_len {
             x[i * cfg.dim..(i + 1) * cfg.dim].copy_from_slice(&self.x_pad_token);
         }
         let (x_cos, x_sin) = self.rope.gather(&x_pos_ids)?;
         for layer in &self.noise_refiner {
-            layer.forward(&mut x, x_len, cfg, &x_cos, &x_sin, Some(&adaln_input), backend, tracker)?;
+            layer.forward(&mut x, x_len, cfg, &x_cos, &x_sin, Some(&adaln_input), session.as_deref_mut())?;
         }
 
         // Cap embed, apply pad token, refine
-        let cap_normed = rms_norm(&cap_padded, cap_len, cfg.cap_feat_dim, Some(&self.cap_norm), cfg.norm_eps);
-        let mut cap = self.cap_proj.forward_device(&cap_normed, cap_len, backend, tracker)?;
+        let cap_normed = match session.as_deref_mut() {
+            Some(s) => s.rms_norm(&cap_padded, cap_len, cfg.cap_feat_dim, Some(&self.cap_norm), cfg.norm_eps)?,
+            None => rms_norm(&cap_padded, cap_len, cfg.cap_feat_dim, Some(&self.cap_norm), cfg.norm_eps),
+        };
+        let mut cap = self.cap_proj.forward_session(
+            "transformer.cap_proj",
+            &cap_normed,
+            cap_len,
+            session.as_deref_mut(),
+        )?;
         for i in cap_tokens..cap_len {
             cap[i * cfg.dim..(i + 1) * cfg.dim].copy_from_slice(&self.cap_pad_token);
         }
         let (cap_cos, cap_sin) = self.rope.gather(&cap_pos_ids)?;
         for layer in &self.context_refiner {
-            layer.forward(&mut cap, cap_len, cfg, &cap_cos, &cap_sin, None, backend, tracker)?;
+            layer.forward(&mut cap, cap_len, cfg, &cap_cos, &cap_sin, None, session.as_deref_mut())?;
         }
 
         // Build unified sequence: Basic mode order is [x, cap].
@@ -600,10 +732,10 @@ impl ZImageTransformer {
         let (u_cos, u_sin) = self.rope.gather(&u_pos)?;
 
         for layer in &self.layers {
-            layer.forward(&mut unified, u_len, cfg, &u_cos, &u_sin, Some(&adaln_input), backend, tracker)?;
+            layer.forward(&mut unified, u_len, cfg, &u_cos, &u_sin, Some(&adaln_input), session.as_deref_mut())?;
         }
 
-        let projected = self.final_layer.forward(&unified, u_len, cfg.dim, &adaln_input)?;
+        let projected = self.final_layer.forward(&unified, u_len, cfg.dim, &adaln_input, session)?;
 
         // Unpatchify first `ori_x_len` tokens back to `(C, H_lat, W_lat)`.
         let mut out = vec![0.0f32; c * h_lat * w_lat];
@@ -627,28 +759,38 @@ impl ZImageTransformer {
     }
 }
 
-/// Complete pure-Rust `ZImagePipeline`.
+/// Complete pure-Rust `ZImagePipeline` holding persistent device weights/stream across steps.
 pub struct ZImagePipeline {
     source_label: String,
     model_id: String,
     weight_quant: WeightQuant,
+    offload_text_encoder: bool,
     pub tokenizer: DiffusersTokenizer,
     pub text_encoder: Qwen3TextEncoder,
     pub transformer: ZImageTransformer,
     pub vae: AutoencoderKl,
     pub scheduler_config: FlowMatchEulerConfig,
+    device_state: Mutex<Option<DeviceState>>,
     total_tensors: usize,
 }
 
 impl ZImagePipeline {
     pub fn load(dir: &Path, quant: WeightQuant) -> Result<Self, String> {
+        Self::load_with_offload(dir, quant, false)
+    }
+
+    pub fn load_with_offload(
+        dir: &Path,
+        quant: WeightQuant,
+        offload_text_encoder: bool,
+    ) -> Result<Self, String> {
         let index = ModelIndex::load(dir)?;
         index.require_component("transformer", Some("ZImageTransformer2DModel"))?;
         index.require_component("text_encoder", Some("Qwen3Model"))?;
         index.require_component("vae", Some("AutoencoderKL"))?;
         index.require_component("scheduler", Some("FlowMatchEulerDiscreteScheduler"))?;
 
-        let tokenizer = DiffusersTokenizer::load(&dir.join("tokenizer"))?;
+        let tokenizer = DiffusersTokenizer::load_with_options(&dir.join("tokenizer"), true)?;
         let text_encoder = Qwen3TextEncoder::load(&dir.join("text_encoder"), quant)?;
         let transformer = ZImageTransformer::load(&dir.join("transformer"), quant)?;
         let vae = AutoencoderKl::load(&dir.join("vae"))?;
@@ -663,22 +805,26 @@ impl ZImagePipeline {
             source_label: dir.display().to_string(),
             model_id,
             weight_quant: quant,
+            offload_text_encoder,
             tokenizer,
             text_encoder,
             transformer,
             vae,
             scheduler_config,
+            device_state: Mutex::new(None),
             total_tensors,
         })
     }
 
-    /// Runs the full pipeline returning decoded NCHW pixels `[3, H, W]` in `[-1, 1]` plus fallback list.
-    pub fn generate_pixels(
+    /// Runs the full pipeline returning `(width, height, pixels_nchw, seed, fallbacks, stage_ms)`.
+    #[allow(clippy::type_complexity)]
+    pub fn generate_pixels_detailed(
         &self,
         req: &ImageRequest,
         backend: Option<&Arc<dyn Backend>>,
         device_label: &str,
-    ) -> Result<(u32, u32, Vec<f32>, Vec<String>), String> {
+    ) -> Result<(u32, u32, Vec<f32>, u64, Vec<String>, StageTimings), String> {
+        let t_total = Instant::now();
         let vae_scale = self.vae.config.scale_factor() * self.transformer.config.patch_size;
         let w = req.width as usize;
         let h = req.height as usize;
@@ -692,27 +838,73 @@ impl ZImagePipeline {
         let lat_len = self.transformer.config.in_channels * h_lat * w_lat;
 
         let tracker = Mutex::new(DeviceTracker::new(device_label));
+        let mut dev_guard = self
+            .device_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match backend {
+            Some(b) => {
+                let needs_open = dev_guard
+                    .as_ref()
+                    .is_none_or(|st| !st.matches(b, device_label));
+                if needs_open {
+                    *dev_guard = Some(DeviceState::open(Arc::clone(b), device_label)?);
+                }
+            }
+            None => {
+                // Keep previously cached weights? No, drop only if explicitly switching to CPU.
+                if dev_guard.is_some() {
+                    *dev_guard = None;
+                }
+            }
+        }
+        let mut session = dev_guard.as_mut().map(|st| BackendSession::new(st, &tracker));
 
-        // 1. Tokenize + encode prompt (and negative prompt when CFG > 0)
-        let pos_tok = self.tokenizer.encode_prompt(&req.prompt, req.max_sequence_length, true)?;
-        let (pos_len, pos_emb) = self
-            .text_encoder
-            .encode_penultimate(&pos_tok.input_ids, &pos_tok.attention_mask, backend, &tracker)?;
+        // 1. Tokenize
+        let t_tok = Instant::now();
+        let pos_tok =
+            self.tokenizer
+                .encode_prompt_checked(&req.prompt, req.max_sequence_length, true, true)?;
         let do_cfg = req.cfg_scale > 0.0;
-        let neg_encoded = if do_cfg {
-            let neg_tok = self
-                .tokenizer
-                .encode_prompt(&req.negative_prompt, req.max_sequence_length, true)?;
-            Some(
-                self.text_encoder
-                    .encode_penultimate(&neg_tok.input_ids, &neg_tok.attention_mask, backend, &tracker)?,
-            )
+        let neg_tok = if do_cfg {
+            Some(self.tokenizer.encode_prompt_checked(
+                &req.negative_prompt,
+                req.max_sequence_length,
+                true,
+                true,
+            )?)
         } else {
             None
         };
+        let tokenize_ms = t_tok.elapsed().as_millis() as u64;
 
-        // 2. Initial latents
-        let seed = req.seed.unwrap_or(42);
+        // 2. Text encoder (offloaded / released right after encoding when memory is tight)
+        let t_te = Instant::now();
+        let (pos_len, pos_emb) = self.text_encoder.encode_penultimate_with_session(
+            &pos_tok.input_ids,
+            &pos_tok.attention_mask,
+            session.as_mut(),
+            &tracker,
+        )?;
+        let neg_encoded = if let Some(nt) = &neg_tok {
+            Some(self.text_encoder.encode_penultimate_with_session(
+                &nt.input_ids,
+                &nt.attention_mask,
+                session.as_mut(),
+                &tracker,
+            )?)
+        } else {
+            None
+        };
+        if self.offload_text_encoder {
+            if let Some(s) = session.as_mut() {
+                let _ = s.release_prefix("text_encoder.");
+            }
+        }
+        let text_encoder_ms = t_te.elapsed().as_millis() as u64;
+
+        // 3. Initial latents (random OS seed when none specified)
+        let seed = req.seed.unwrap_or_else(random_seed);
         let mut latents = match &req.initial_latents {
             Some(fixed) => {
                 if fixed.len() != lat_len {
@@ -726,7 +918,8 @@ impl ZImagePipeline {
             None => gaussian_latents(seed, lat_len),
         };
 
-        // 3. Scheduler
+        // 4. Scheduler & denoising loop
+        let t_tr = Instant::now();
         let image_seq_len = (h_lat / self.transformer.config.patch_size) * (w_lat / self.transformer.config.patch_size);
         let mu = calculate_shift(
             image_seq_len,
@@ -739,29 +932,28 @@ impl ZImagePipeline {
         let raw_sigmas = default_z_image_sigmas(req.steps as usize);
         scheduler.set_timesteps(&raw_sigmas, Some(mu))?;
 
-        // 4. Denoising loop
         let timesteps = scheduler.timesteps.clone();
         for (step_idx, &t) in timesteps.iter().enumerate() {
             let t_norm = (1000.0 - t) / 1000.0;
-            let pos_out = self.transformer.forward_single(
+            let pos_out = self.transformer.forward_single_with_session(
                 &latents,
                 h_lat,
                 w_lat,
                 t_norm,
                 &pos_emb,
                 pos_len,
-                backend,
+                session.as_mut(),
                 &tracker,
             )?;
             let mut pred = if let Some((neg_len, neg_emb)) = &neg_encoded {
-                let neg_out = self.transformer.forward_single(
+                let neg_out = self.transformer.forward_single_with_session(
                     &latents,
                     h_lat,
                     w_lat,
                     t_norm,
                     neg_emb,
                     *neg_len,
-                    backend,
+                    session.as_mut(),
                     &tracker,
                 )?;
                 pos_out
@@ -777,14 +969,38 @@ impl ZImagePipeline {
             }
             latents = scheduler.step(&pred, step_idx, &latents)?;
         }
+        let transformer_ms = t_tr.elapsed().as_millis() as u64;
 
-        // 5. VAE decode
-        if let Ok(mut tr) = tracker.lock() {
-            tr.record_cpu_fallback("vae.decode");
-        }
-        let (out_h, out_w, pixels) = self.vae.decode_scaled(&latents, h_lat, w_lat)?;
+        // 5. VAE decode (auto-tiled for large latent grids)
+        let t_vae = Instant::now();
+        let (out_h, out_w, pixels) =
+            self.vae
+                .decode_scaled_with_session(&latents, h_lat, w_lat, session.as_mut(), &tracker)?;
+        let vae_ms = t_vae.elapsed().as_millis() as u64;
+
+        drop(session);
+        drop(dev_guard);
         let fallbacks = tracker.into_inner().unwrap_or_default().into_fallbacks();
-        Ok((out_w as u32, out_h as u32, pixels, fallbacks))
+        let stage_ms = StageTimings {
+            tokenize_ms,
+            text_encoder_ms,
+            transformer_ms,
+            vae_ms,
+            total_ms: t_total.elapsed().as_millis() as u64,
+        };
+        Ok((out_w as u32, out_h as u32, pixels, seed, fallbacks, stage_ms))
+    }
+
+    /// Runs the full pipeline returning decoded NCHW pixels `[3, H, W]` in `[-1, 1]` plus fallback list.
+    pub fn generate_pixels(
+        &self,
+        req: &ImageRequest,
+        backend: Option<&Arc<dyn Backend>>,
+        device_label: &str,
+    ) -> Result<(u32, u32, Vec<f32>, Vec<String>), String> {
+        let (w, h, px, _seed, fb, _stages) =
+            self.generate_pixels_detailed(req, backend, device_label)?;
+        Ok((w, h, px, fb))
     }
 }
 
@@ -807,23 +1023,25 @@ impl ImagePipeline for ZImagePipeline {
         backend: Option<&Arc<dyn Backend>>,
         device_label: &str,
     ) -> Result<ImageOutput, String> {
-        let started = Instant::now();
-        let (w, h, pixels, cpu_fallbacks) = self.generate_pixels(req, backend, device_label)?;
+        let (w, h, pixels, seed, cpu_fallbacks, stage_ms) =
+            self.generate_pixels_detailed(req, backend, device_label)?;
         let png_bytes = pixels_nchw_to_png(&pixels, w, h)?;
         Ok(ImageOutput {
             png_bytes,
             width: w,
             height: h,
             steps: req.steps,
-            seed: req.seed.unwrap_or(42),
+            seed,
             family: self.family().to_owned(),
             model_id: self.model_id.clone(),
             weight_source: self.source_label.clone(),
             weight_quant: self.weight_quant.as_str().to_owned(),
             device_used: device_label.to_owned(),
             cpu_fallbacks,
+            text_encoder_offloaded: self.offload_text_encoder,
+            elapsed_ms: stage_ms.total_ms,
+            stage_ms,
             tensors_loaded: self.total_tensors,
-            elapsed_ms: started.elapsed().as_millis() as u64,
         })
     }
 }

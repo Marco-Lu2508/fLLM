@@ -23,33 +23,192 @@ use crate::devices::AcceleratorBackend;
 /// Weight storage precision for linear projections in the diffusion transformer and text encoder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum WeightQuant {
-    #[default]
     F32,
+    #[default]
+    BF16,
     Q8_0,
     Q4K,
 }
 
 impl WeightQuant {
-    pub fn parse(raw: Option<&str>) -> Result<Self, String> {
+    /// Parses an explicit weight mode (`f32`, `bf16`, `q8_0`, `q4_k`).
+    /// Returns `Ok(None)` for omitted, empty, or `"auto"` so the loader picks from free memory.
+    pub fn parse_requested(raw: Option<&str>) -> Result<Option<Self>, String> {
         let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
-            return Ok(Self::F32);
+            return Ok(None);
         };
         match s.to_ascii_lowercase().as_str() {
-            "f32" | "fp32" | "none" => Ok(Self::F32),
-            "q8_0" | "q8" => Ok(Self::Q8_0),
-            "q4_k" | "q4k" | "q4_k_m" => Ok(Self::Q4K),
+            "auto" => Ok(None),
+            "f32" | "fp32" | "none" => Ok(Some(Self::F32)),
+            "bf16" | "bfloat16" => Ok(Some(Self::BF16)),
+            "q8_0" | "q8" => Ok(Some(Self::Q8_0)),
+            "q4_k" | "q4k" | "q4_k_m" => Ok(Some(Self::Q4K)),
             other => Err(format!(
-                "unsupported image weight quantization '{other}'; expected f32, q8_0, or q4_k"
+                "unsupported image weight quantization '{other}'; expected auto, f32, bf16, q8_0, or q4_k"
             )),
         }
+    }
+
+    pub fn parse(raw: Option<&str>) -> Result<Self, String> {
+        Ok(Self::parse_requested(raw)?.unwrap_or(Self::BF16))
     }
 
     pub fn as_str(self) -> &'static str {
         match self {
             Self::F32 => "f32",
+            Self::BF16 => "bf16",
             Self::Q8_0 => "q8_0",
             Self::Q4K => "q4_k",
         }
+    }
+
+    /// Approximate bytes per 2D matrix element for pre-load memory estimation.
+    pub fn bytes_per_matrix_elem(self) -> f64 {
+        match self {
+            Self::F32 => 4.0,
+            Self::BF16 => 2.0,
+            Self::Q8_0 => 34.0 / 32.0,
+            Self::Q4K => 144.0 / 256.0,
+        }
+    }
+}
+
+/// Memory estimate and offload decision computed from safetensors headers before loading weights.
+#[derive(Debug, Clone, Copy)]
+pub struct MemoryPlan {
+    pub quant: WeightQuant,
+    pub text_encoder_bytes: u64,
+    pub transformer_bytes: u64,
+    pub vae_bytes: u64,
+    pub total_host_bytes: u64,
+    pub peak_device_bytes: u64,
+    /// True when the device cannot hold text encoder and transformer simultaneously, so the
+    /// text encoder's device weights are freed (or kept off-device) before denoising runs.
+    pub offload_text_encoder: bool,
+}
+
+fn component_estimated_bytes(dir: &Path, quant: WeightQuant, quantizable: bool) -> u64 {
+    let Ok((matrix_elems, other_elems)) = loader::component_param_elements(dir) else {
+        return 0;
+    };
+    let mat_bytes = if quantizable {
+        (matrix_elems as f64 * quant.bytes_per_matrix_elem()) as u64
+    } else {
+        matrix_elems.saturating_mul(4)
+    };
+    mat_bytes.saturating_add(other_elems.saturating_mul(4))
+}
+
+/// Estimates memory needed for a diffusers directory and picks the best `WeightQuant` that fits.
+///
+/// Pass `device_free_bytes = None` when running strictly on CPU.
+pub fn select_weight_quant(
+    dir: &Path,
+    requested: Option<WeightQuant>,
+    device_free_bytes: Option<u64>,
+    host_free_bytes: u64,
+) -> Result<MemoryPlan, String> {
+    let candidates: Vec<WeightQuant> = match requested {
+        Some(q) => vec![q],
+        None => vec![WeightQuant::BF16, WeightQuant::Q8_0, WeightQuant::Q4K],
+    };
+    // Reserve modest headroom for activations/OS so we don't OOM at the exact boundary.
+    let host_budget = (host_free_bytes as f64 * 0.90) as u64;
+    let dev_budget = device_free_bytes.map(|b| (b as f64 * 0.90) as u64);
+
+    let mut last_err = String::new();
+    for q in candidates {
+        let te = component_estimated_bytes(&dir.join("text_encoder"), q, true);
+        let tr = component_estimated_bytes(&dir.join("transformer"), q, true);
+        let vae = component_estimated_bytes(&dir.join("vae"), q, false);
+        let total_host = te.saturating_add(tr).saturating_add(vae);
+        let both_dev = te.saturating_add(tr).saturating_add(vae);
+        let peak_with_offload = te.max(tr).saturating_add(vae);
+
+        let host_ok = host_free_bytes == 0 || total_host <= host_budget;
+        let (dev_ok, offload_te, peak_dev) = match dev_budget {
+            None => (true, false, 0),
+            Some(db) if db == 0 => (true, false, both_dev),
+            Some(db) if both_dev <= db => (true, false, both_dev),
+            Some(db) if peak_with_offload <= db => (true, true, peak_with_offload),
+            Some(_) => (false, true, peak_with_offload),
+        };
+
+        if host_ok && dev_ok {
+            return Ok(MemoryPlan {
+                quant: q,
+                text_encoder_bytes: te,
+                transformer_bytes: tr,
+                vae_bytes: vae,
+                total_host_bytes: total_host,
+                peak_device_bytes: peak_dev,
+                offload_text_encoder: offload_te,
+            });
+        }
+        let gib = |b: u64| b as f64 / (1024.0 * 1024.0 * 1024.0);
+        last_err = match dev_budget {
+            Some(db) if !dev_ok => format!(
+                "image model '{}' with quant={} needs ~{:.2} GiB peak device memory (transformer {:.2} GiB, text_encoder {:.2} GiB, vae {:.2} GiB), exceeding device budget {:.2} GiB (free {:.2} GiB)",
+                dir.display(),
+                q.as_str(),
+                gib(peak_dev),
+                gib(tr),
+                gib(te),
+                gib(vae),
+                gib(db),
+                gib(device_free_bytes.unwrap_or(0)),
+            ),
+            _ => format!(
+                "image model '{}' with quant={} needs ~{:.2} GiB host RAM (transformer {:.2} GiB, text_encoder {:.2} GiB, vae {:.2} GiB), exceeding available budget {:.2} GiB (free {:.2} GiB)",
+                dir.display(),
+                q.as_str(),
+                gib(total_host),
+                gib(tr),
+                gib(te),
+                gib(vae),
+                gib(host_budget),
+                gib(host_free_bytes),
+            ),
+        };
+    }
+    Err(last_err)
+}
+
+/// Returns a random non-deterministic 64-bit seed from the OS CSPRNG.
+pub fn random_seed() -> u64 {
+    let mut buf = [0u8; 8];
+    if getrandom::fill(&mut buf).is_ok() {
+        return u64::from_le_bytes(buf);
+    }
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos() as u64);
+    let n = SEQ.fetch_add(1, Ordering::Relaxed);
+    nanos.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ n.wrapping_mul(0xBF58_476D_1CE4_E5B9)
+}
+
+/// Wall-clock milliseconds spent in each stage of image generation.
+#[derive(Debug, Clone, Default)]
+pub struct StageTimings {
+    pub tokenize_ms: u64,
+    pub text_encoder_ms: u64,
+    pub transformer_ms: u64,
+    pub vae_ms: u64,
+    pub total_ms: u64,
+}
+
+impl StageTimings {
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "tokenize_ms": self.tokenize_ms,
+            "text_encoder_ms": self.text_encoder_ms,
+            "transformer_ms": self.transformer_ms,
+            "vae_ms": self.vae_ms,
+            "total_ms": self.total_ms,
+        })
     }
 }
 
@@ -60,11 +219,13 @@ pub struct ImageRequest {
     pub negative_prompt: String,
     pub model: Option<String>,
     pub device: Option<String>,
-    pub quant: WeightQuant,
+    /// Explicit weight precision, or `None` to auto-select from free device/host memory.
+    pub quant: Option<WeightQuant>,
     pub width: u32,
     pub height: u32,
     pub steps: u32,
     pub cfg_scale: f32,
+    /// Fixed seed, or `None` to draw a random seed via [`random_seed`].
     pub seed: Option<u64>,
     pub max_sequence_length: usize,
     /// Optional caller-supplied initial latents `(C, H_lat, W_lat)` in NCHW f32 order (used by deterministic tests).
@@ -78,7 +239,7 @@ impl Default for ImageRequest {
             negative_prompt: String::new(),
             model: None,
             device: None,
-            quant: WeightQuant::F32,
+            quant: None,
             width: 1024,
             height: 1024,
             steps: 8,
@@ -105,6 +266,9 @@ pub struct ImageOutput {
     pub device_used: String,
     /// Operations that ran on CPU because the selected accelerator backend lacked them.
     pub cpu_fallbacks: Vec<String>,
+    /// True when the text encoder was kept off-device or freed before denoising to fit memory.
+    pub text_encoder_offloaded: bool,
+    pub stage_ms: StageTimings,
     pub tensors_loaded: usize,
     pub elapsed_ms: u64,
 }
@@ -152,15 +316,38 @@ pub fn resolve_model_dir(reference: &str) -> Result<PathBuf, String> {
 
 /// Loads an [`ImagePipeline`] from a resolved diffusers directory by dispatching on `model_index.json`'s `_class_name`.
 pub fn open_pipeline_dir(dir: &Path, quant: WeightQuant) -> Result<Box<dyn ImagePipeline>, String> {
+    open_pipeline_dir_with_plan(dir, quant, false)
+}
+
+pub fn open_pipeline_dir_with_plan(
+    dir: &Path,
+    quant: WeightQuant,
+    offload_text_encoder: bool,
+) -> Result<Box<dyn ImagePipeline>, String> {
     let index = loader::ModelIndex::load(dir)?;
     match index.class_name.as_str() {
-        "ZImagePipeline" => Ok(Box::new(z_image::ZImagePipeline::load(dir, quant)?)),
+        "ZImagePipeline" => Ok(Box::new(z_image::ZImagePipeline::load_with_offload(
+            dir,
+            quant,
+            offload_text_encoder,
+        )?)),
         other => Err(format!(
             "unsupported diffusers pipeline class '{other}' in '{}'; supported classes: {}",
             dir.display(),
             SUPPORTED_PIPELINE_CLASSES.join(", ")
         )),
     }
+}
+
+fn device_free_bytes_for_label(label: &str) -> Option<u64> {
+    if label.eq_ignore_ascii_case("cpu") {
+        return None;
+    }
+    let (backend, idx_s) = label.split_once(':').unwrap_or((label, "0"));
+    let idx: usize = idx_s.parse().unwrap_or(0);
+    crate::devices::planning_device(backend, idx, 1.0)
+        .ok()
+        .map(|d| d.budget_bytes)
 }
 
 /// Runtime cache holding an optional accelerator backend and loaded image pipelines.
@@ -224,14 +411,24 @@ impl ImageEngineCache {
     pub fn get_or_load(
         &mut self,
         model_ref: &str,
-        quant: WeightQuant,
+        requested_quant: Option<WeightQuant>,
+        device_label: &str,
     ) -> Result<Arc<dyn ImagePipeline>, String> {
         let dir = resolve_model_dir(model_ref)?;
-        let key = format!("{}::{}", dir.display(), quant.as_str());
+        let dev_free = device_free_bytes_for_label(device_label);
+        let host_free = crate::devices::host_free_memory_bytes();
+        let plan = select_weight_quant(&dir, requested_quant, dev_free, host_free)?;
+        let key = format!(
+            "{}::{}::offload={}",
+            dir.display(),
+            plan.quant.as_str(),
+            plan.offload_text_encoder
+        );
         if let Some(existing) = self.pipelines.get(&key) {
             return Ok(Arc::clone(existing));
         }
-        let pipeline: Arc<dyn ImagePipeline> = Arc::from(open_pipeline_dir(&dir, quant)?);
+        let pipeline: Arc<dyn ImagePipeline> =
+            Arc::from(open_pipeline_dir_with_plan(&dir, plan.quant, plan.offload_text_encoder)?);
         self.pipelines.insert(key, Arc::clone(&pipeline));
         Ok(pipeline)
     }
@@ -251,13 +448,21 @@ pub fn generate_with_cache(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| missing_model_error(None))?;
-    let pipeline = cache.get_or_load(model_ref, req.quant)?;
     let accel = cache.resolve_backend(req.device.as_deref())?;
+    let device_label = accel
+        .as_ref()
+        .map(|(l, _)| l.as_str())
+        .unwrap_or("cpu")
+        .to_owned();
+    let pipeline = cache.get_or_load(model_ref, req.quant, &device_label)?;
     match accel {
         Some((label, backend_arc)) => pipeline.generate(req, Some(&backend_arc), &label),
         None => pipeline.generate(req, None, "cpu"),
     }
 }
+
+#[cfg(test)]
+mod stage_tests;
 
 #[cfg(test)]
 mod tests {
