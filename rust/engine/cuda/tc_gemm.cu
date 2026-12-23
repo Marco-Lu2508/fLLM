@@ -115,6 +115,13 @@ __global__ void __launch_bounds__(WM * WN * 32, TC_MINB)
 tc_gemm_kernel(const uint8_t *__restrict__ W, const float *__restrict__ X, float *__restrict__ Y,
                const float *__restrict__ bias, int rows, int cols, int batch) {
 #if FLLM_TC
+    // the small tile exists for sm_75 only (see `run`): the other architectures get it emptied, which halves their code here
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    constexpr bool compiled = BM == TC_BM;
+#else
+    constexpr bool compiled = true;
+#endif
+    if constexpr (compiled) {
     constexpr int LD = BK + 8;
     constexpr int NT = WM * WN * 32;
     constexpr int MI = BM / WM / 16;
@@ -221,6 +228,7 @@ tc_gemm_kernel(const uint8_t *__restrict__ W, const float *__restrict__ X, float
                 const int n = n0 + wn * (BN / WN) + ni * 8 + 2 * t + (c & 1);
                 if (m < rows && n < batch) Y[(size_t)n * rows + m] = acc[mi][ni][c] + (bias ? bias[m] : 0.f);
             }
+    }
 #endif
 }
 
@@ -362,9 +370,10 @@ static int run(cudaStream_t s, const uint8_t *W, const float *X, float *Y, const
     }
 #if !defined(__HIPCC__)
     // Turing (sm_75, 64 KiB smem): 128x128x64 needs 72 KiB and declines. Use a 64x64x64 (36 KiB) tile so
-    // FP16/quantized GEMMs stay on tensor cores instead of falling through to scalar FP32 gemm_kernel.
+    // FP16/quantized GEMMs stay on tensor cores instead of falling through to scalar FP32 gemm_kernel. Newer GPUs come here only with a forced
+    // shared memory limit (FLLM_CUDA_FORCE_SMEM, self test) and keep the FP32 kernel: the small tile is not compiled for them.
     constexpr size_t TC_SMEM_SMALL = (size_t)2 * (64 + 64) * (64 + 8) * sizeof(__half);
-    if (TC_SMEM_SMALL <= smem_lim) {
+    if (fllm_cc() < 80 && TC_SMEM_SMALL <= smem_lim) {
         const dim3 grid((rows + 63) / 64, (batch + 63) / 64), block(128);
         tc_gemm_kernel<KIND, 64, 64, 64, 2, 2><<<grid, block, TC_SMEM_SMALL, s>>>(W, X, Y, bias, rows, cols, batch);
         return 1;

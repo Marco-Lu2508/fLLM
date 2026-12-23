@@ -214,7 +214,7 @@ Context &context_for(int dev) {
 }
 
 bool make_plan_with_compute(const Api &api, Context &ctx, Plan &p, cublasComputeType_t compute, int rows, int cols, int batch, cudaDataType in,
-                            bool biased, bool narrow_out, cudaStream_t s, const void *W, const void *X_buf, void *Y, const float *bias, int c_ld) {
+                            bool biased, bool narrow_out, cudaStream_t s, const void *W, const void *X_buf, void *Y, const float *bias, int c_ld, bool tune) {
     if (c_ld <= 0) c_ld = rows;
     if (api.desc_create(&p.desc, compute, CUDA_R_32F) != CUBLAS_STATUS_SUCCESS) return false;
     const cublasOperation_t trans = CUBLAS_OP_T, none = CUBLAS_OP_N;
@@ -239,9 +239,10 @@ bool make_plan_with_compute(const Api &api, Context &ctx, Plan &p, cublasCompute
     const uint64_t ws = ctx.workspace ? ctx.workspace_bytes : 0;
     cublasLtMatmulHeuristicResult_t results[8];
     int found = 0;
-    // Benchmark up to 8 heuristic candidates once per shape for ALL prompt/diffusion batches (not just <= 64):
-    // on Turing (sm_75) results[0] for FP16xFP16->FP32 at 1056..4128 rows can pick a suboptimal tile/split-K.
-    const int want = (W && X_buf && Y) ? 8 : 1;
+    // Time up to 8 heuristic candidates, once per shape, for few rows and for callers that repeat a large shape many times (`tune`, diffusion models:
+    // on sm_75 the first candidate for 1056..4128 rows can be a slow one). Not for the prompts of language models: nearly every prompt has another
+    // length, and the measurement would cost far more than the product.
+    const int want = ((batch <= 64 || tune) && W && X_buf && Y) ? 8 : 1;
     bool ok = api.pref_set(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws, sizeof ws) == CUBLAS_STATUS_SUCCESS &&
               api.heuristic(ctx.handle, p.desc, p.a, p.b, p.c, p.c, pref, want, results, &found) == CUBLAS_STATUS_SUCCESS && found > 0 &&
               results[0].state == CUBLAS_STATUS_SUCCESS;
@@ -285,8 +286,9 @@ bool make_plan_with_compute(const Api &api, Context &ctx, Plan &p, cublasCompute
 }
 
 bool make_plan(const Api &api, Context &ctx, Plan &p, int rows, int cols, int batch, cudaDataType in, bool biased, bool narrow_out = false,
-               cudaStream_t s = nullptr, const void *W = nullptr, const void *X_buf = nullptr, void *Y = nullptr, const float *bias = nullptr, int c_ld = 0) {
-    if (make_plan_with_compute(api, ctx, p, CUBLAS_COMPUTE_32F, rows, cols, batch, in, biased, narrow_out, s, W, X_buf, Y, bias, c_ld)) {
+               cudaStream_t s = nullptr, const void *W = nullptr, const void *X_buf = nullptr, void *Y = nullptr, const float *bias = nullptr, int c_ld = 0,
+               bool tune = false) {
+    if (make_plan_with_compute(api, ctx, p, CUBLAS_COMPUTE_32F, rows, cols, batch, in, biased, narrow_out, s, W, X_buf, Y, bias, c_ld, tune)) {
         return true;
     }
     if (p.desc) api.desc_destroy(p.desc);
@@ -294,7 +296,7 @@ bool make_plan(const Api &api, Context &ctx, Plan &p, int rows, int cols, int ba
     if (p.b) api.layout_destroy(p.b);
     if (p.c) api.layout_destroy(p.c);
     p = Plan();
-    if (in == CUDA_R_16F && make_plan_with_compute(api, ctx, p, CUBLAS_COMPUTE_32F_FAST_16F, rows, cols, batch, in, biased, narrow_out, s, W, X_buf, Y, bias, c_ld)) {
+    if (in == CUDA_R_16F && make_plan_with_compute(api, ctx, p, CUBLAS_COMPUTE_32F_FAST_16F, rows, cols, batch, in, biased, narrow_out, s, W, X_buf, Y, bias, c_ld, tune)) {
         log_lt_once("fast16f", "using CUBLAS_COMPUTE_32F_FAST_16F fallback for FP16 GEMM");
         return true;
     }
@@ -558,12 +560,13 @@ static int cublaslt_gemm_scaled_strided_impl(cudaStream_t s, const void *W, int 
     if (it == ctx.plans.end()) {
         Plan p;
         const cudaDataType in = kind == KIND_F16 ? CUDA_R_16F : CUDA_R_16BF;
-        if (!make_plan(lt, ctx, p, rows, cols, batch, in, want_bias, false, s, W, x16_ptr, Y, bias, c_ld)) {
+        const bool tune = x_scale != 1.f;  // only the products of the image models come with a scale
+        if (!make_plan(lt, ctx, p, rows, cols, batch, in, want_bias, false, s, W, x16_ptr, Y, bias, c_ld, tune)) {
             // no algorithm with the epilogue: the plan without it and the separate bias kernel; no algorithm at all: remember that with an empty plan
             if (want_bias) {
                 if (p.desc) lt.desc_destroy(p.desc);
                 p = Plan();
-                if (!make_plan(lt, ctx, p, rows, cols, batch, in, false, false, s, W, x16_ptr, Y, nullptr, c_ld)) p.desc = nullptr;
+                if (!make_plan(lt, ctx, p, rows, cols, batch, in, false, false, s, W, x16_ptr, Y, nullptr, c_ld, tune)) p.desc = nullptr;
             } else {
                 p.desc = nullptr;
             }
