@@ -1943,3 +1943,471 @@ fn estimate_vae_act_bytes_tracks_prev_c_at_upsampled_res() {
     );
 }
 
+/// Zero-RAM virtual accounting backend that tracks exact live bytes and per-stage high-water
+/// marks without allocating gigabytes of host RAM, so real 512x512 and 1024x1024 Z-Image-Turbo
+/// stage plans can be verified directly against `DeviceState`/`BackendSession` behavior.
+struct AccountingBackend {
+    inner: CpuBackend,
+    next_id: AtomicU64,
+    used_bytes: AtomicU64,
+    stage_hwm: AtomicU64,
+    global_hwm: AtomicU64,
+}
+
+impl AccountingBackend {
+    fn new() -> Self {
+        Self {
+            inner: CpuBackend::new(),
+            next_id: AtomicU64::new(1),
+            used_bytes: AtomicU64::new(0),
+            stage_hwm: AtomicU64::new(0),
+            global_hwm: AtomicU64::new(0),
+        }
+    }
+
+    fn reset_stage_hwm(&self) {
+        self.stage_hwm.store(self.used_bytes.load(Ordering::SeqCst), Ordering::SeqCst);
+    }
+
+    fn add_bytes(&self, bytes: u64) {
+        let cur = self.used_bytes.fetch_add(bytes, Ordering::SeqCst) + bytes;
+        self.stage_hwm.fetch_max(cur, Ordering::SeqCst);
+        self.global_hwm.fetch_max(cur, Ordering::SeqCst);
+    }
+
+    fn sub_bytes(&self, bytes: u64) {
+        self.used_bytes.fetch_sub(bytes, Ordering::SeqCst);
+    }
+}
+
+impl Backend for AccountingBackend {
+    fn name(&self) -> &str {
+        "accounting-cpu"
+    }
+    fn device_id(&self) -> usize {
+        0
+    }
+    fn capabilities(&self) -> &BackendCapabilities {
+        self.inner.capabilities()
+    }
+    fn create_stream(&self) -> Result<Box<dyn Stream>, BackendError> {
+        self.inner.create_stream()
+    }
+    fn allocate_buffer(&self, size: usize) -> Result<DeviceBuffer, BackendError> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        self.add_bytes(size as u64);
+        Ok(DeviceBuffer::new(id, size, 0, Arc::new(())))
+    }
+    fn free_buffer(&self, buffer: DeviceBuffer) -> Result<(), BackendError> {
+        assert_eq!(
+            buffer.size, buffer.capacity,
+            "DeviceState must restore size == capacity before Backend::free_buffer"
+        );
+        self.sub_bytes(buffer.capacity.max(buffer.size) as u64);
+        Ok(())
+    }
+    fn upload_weight(
+        &self,
+        name: &str,
+        raw_bytes: &[u8],
+        _quant_type: QuantType,
+        _rows: usize,
+        _cols: usize,
+        bias: Option<&[f32]>,
+    ) -> Result<DeviceWeight, BackendError> {
+        let b = raw_bytes.len() as u64 + bias.map_or(0, |x| (x.len() * 4) as u64);
+        self.add_bytes(b);
+        Ok(DeviceWeight {
+            name: name.to_owned(),
+            buffer: DeviceBuffer::new(
+                self.next_id.fetch_add(1, Ordering::Relaxed),
+                b as usize,
+                0,
+                Arc::new(()),
+            ),
+            quant_type: QuantType::F32,
+            rows: 1,
+            cols: 1,
+            bias: None,
+            scale: 1.0,
+            perm: None,
+        })
+    }
+    fn allocate_kv_cache(
+        &self,
+        layers: usize,
+        pool_blocks: usize,
+        block_size: usize,
+        kv_heads: usize,
+        head_dim: usize,
+        value_dim: usize,
+        kv_kind: i32,
+    ) -> Result<DeviceKvCache, BackendError> {
+        self.inner.allocate_kv_cache(
+            layers, pool_blocks, block_size, kv_heads, head_dim, value_dim, kv_kind,
+        )
+    }
+}
+
+fn write_fake_safetensors(path: &Path, tensors: &[(&str, &[usize])]) {
+    let mut header = serde_json::Map::new();
+    let mut offset = 0usize;
+    for (name, shape) in tensors {
+        let elems: usize = shape.iter().product();
+        let bytes = elems * 2;
+        let end = offset + bytes;
+        header.insert(
+            (*name).to_owned(),
+            serde_json::json!({
+                "dtype": "BF16",
+                "shape": shape,
+                "data_offsets": [offset, end],
+            }),
+        );
+        offset = end;
+    }
+    let h_bytes = serde_json::to_vec(&serde_json::Value::Object(header)).unwrap();
+    let mut file = Vec::with_capacity(8 + h_bytes.len());
+    file.extend_from_slice(&(h_bytes.len() as u64).to_le_bytes());
+    file.extend_from_slice(&h_bytes);
+    std::fs::write(path, file).unwrap();
+}
+
+#[test]
+fn memory_stage_hwm_matches_plan_for_512_and_1024_all_quants() {
+    use super::ops::{BackendSession, DeviceState, DeviceTracker};
+    use std::sync::Mutex;
+
+    // Build a minimal directory whose config.json and safetensors headers mirror Z-Image-Turbo
+    // (Qwen3 text encoder, ZImage 3840-dim transformer, 4-stage [128, 256, 512, 512] VAE).
+    let root = std::env::temp_dir().join(format!("fllm_hwm_plan_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    for sub in ["text_encoder", "transformer", "vae"] {
+        std::fs::create_dir_all(root.join(sub)).unwrap();
+    }
+    let (te_h, te_inter, te_nh, te_nkv, te_hd) = (2560usize, 9728usize, 32usize, 8usize, 128usize);
+    std::fs::write(
+        root.join("text_encoder/config.json"),
+        format!(
+            r#"{{"hidden_size":{te_h},"intermediate_size":{te_inter},"num_attention_heads":{te_nh},"num_key_value_heads":{te_nkv},"head_dim":{te_hd}}}"#
+        ),
+    )
+    .unwrap();
+    write_fake_safetensors(
+        &root.join("text_encoder/model.safetensors"),
+        &[("model.layers.0.mlp.gate_proj.weight", &[te_inter, te_h])],
+    );
+
+    let (tr_dim, tr_ffn, patch) = (3840usize, 10240usize, 2usize);
+    std::fs::write(
+        root.join("transformer/config.json"),
+        format!(r#"{{"dim":{tr_dim},"all_patch_size":[{patch}]}}"#),
+    )
+    .unwrap();
+    write_fake_safetensors(
+        &root.join("transformer/model.safetensors"),
+        &[("layers.0.feed_forward.w1.weight", &[tr_ffn, tr_dim])],
+    );
+
+    let vae_channels = [128usize, 256, 512, 512];
+    std::fs::write(
+        root.join("vae/config.json"),
+        r#"{"block_out_channels":[128,256,512,512],"mid_block_add_attention":true}"#,
+    )
+    .unwrap();
+    write_fake_safetensors(
+        &root.join("vae/model.safetensors"),
+        &[("decoder.conv_in.weight", &[512, 16, 3, 3])],
+    );
+
+    let max_seq = 512usize;
+    let ceil32 = |n: usize| n.div_ceil(32) * 32;
+
+    for quant in [WeightQuant::BF16, WeightQuant::Q8_0, WeightQuant::Q4K] {
+        let use_half = !matches!(quant, WeightQuant::F32 | WeightQuant::BF16);
+        for (width, height) in [(512u32, 512u32), (1024u32, 1024u32)] {
+            for offload in [false, true] {
+                let acct = Arc::new(AccountingBackend::new());
+                let be_arc: Arc<dyn Backend> = acct.clone();
+                let mut ds = DeviceState::open(be_arc, "accounting-cpu:0").unwrap();
+                let tracker = Mutex::new(DeviceTracker::new("accounting-cpu:0"));
+
+                // Plan with an unbounded device budget first to read the per-stage numbers,
+                // and verify against the real resident/offload stage peak formula.
+                let plan = super::plan_image_memory(
+                    &root,
+                    Some(quant),
+                    None,
+                    None,
+                    None,
+                    width,
+                    height,
+                    max_seq,
+                )
+                .unwrap();
+                let te_w = plan.text_encoder_bytes;
+                let tr_w = plan.transformer_bytes;
+                let vae_w = plan.vae_bytes;
+
+                let mut s = BackendSession::new(&mut ds, &tracker);
+                // --- Stage 1: text_encoder (Qwen3) ---
+                acct.reset_stage_hwm();
+                let mut te_w_buf = Some(s.alloc_buf((te_w as usize).div_ceil(4)).unwrap());
+                let q_dim = te_nh * te_hd;
+                let kv_dim = te_nkv * te_hd;
+                let h_dev = s.alloc_buf(max_seq * te_h).unwrap();
+                let mut borrowed = vec![
+                    ("te_norm", s.scratch_buf("te_norm", max_seq * te_h).unwrap()),
+                    ("te_q", s.scratch_buf("te_q", max_seq * q_dim).unwrap()),
+                    ("te_k", s.scratch_buf("te_k", max_seq * kv_dim).unwrap()),
+                    ("te_v", s.scratch_buf("te_v", max_seq * kv_dim).unwrap()),
+                    ("te_attn", s.scratch_buf("te_attn", max_seq * q_dim).unwrap()),
+                    ("te_proj", s.scratch_buf("te_proj", max_seq * te_h).unwrap()),
+                    ("te_gate", s.scratch_buf("te_gate", max_seq * te_inter).unwrap()),
+                    ("te_up", s.scratch_buf("te_up", max_seq * te_inter).unwrap()),
+                    ("te_inter", s.scratch_buf("te_inter", max_seq * te_inter).unwrap()),
+                    ("te_qn", s.scratch_buf("te_qn", max_seq * q_dim).unwrap()),
+                    ("te_kn", s.scratch_buf("te_kn", max_seq * kv_dim).unwrap()),
+                ];
+                if use_half {
+                    let hx = s.scratch_buf("half_range.x", max_seq * te_h.max(te_inter)).unwrap();
+                    s.return_scratch("half_range.x", hx);
+                }
+                for (slot, buf) in borrowed.drain(..) {
+                    s.return_scratch(slot, buf);
+                }
+                s.free_buf(h_dev);
+                let te_hwm = acct.stage_hwm.load(Ordering::SeqCst);
+                let _ = s.release_scratch_prefix("te_");
+                let _ = s.release_scratch_prefix("half_range.");
+                if offload {
+                    if let Some(b) = te_w_buf.take() {
+                        s.free_buf(b);
+                    }
+                }
+
+                // --- Stage 2: transformer (ZImage) ---
+                acct.reset_stage_hwm();
+                let mut tr_w_buf = Some(s.alloc_buf((tr_w as usize).div_ceil(4)).unwrap());
+                let h_lat = (height as usize) / 8;
+                let w_lat = (width as usize) / 8;
+                let x_len = ceil32((h_lat / patch) * (w_lat / patch));
+                let cap_len = ceil32(max_seq);
+                let u_len = x_len + cap_len;
+                let cap_dev = s.alloc_buf(cap_len * tr_dim).unwrap();
+                let tr_borrowed = vec![
+                    ("tr_x", s.scratch_buf("tr_x", x_len * tr_dim).unwrap()),
+                    ("tr_unified", s.scratch_buf("tr_unified", u_len * tr_dim).unwrap()),
+                    ("tr_x_final", s.scratch_buf("tr_x_final", x_len * tr_dim).unwrap()),
+                    ("tr_norm", s.scratch_buf("tr_norm", u_len * tr_dim).unwrap()),
+                    ("tr_h", s.scratch_buf("tr_h", u_len * tr_dim).unwrap()),
+                    ("tr_q", s.scratch_buf("tr_q", u_len * tr_dim).unwrap()),
+                    ("tr_k", s.scratch_buf("tr_k", u_len * tr_dim).unwrap()),
+                    ("tr_v", s.scratch_buf("tr_v", u_len * tr_dim).unwrap()),
+                    ("tr_attn", s.scratch_buf("tr_attn", u_len * tr_dim).unwrap()),
+                    ("tr_out", s.scratch_buf("tr_out", u_len * tr_dim).unwrap()),
+                    ("tr_qn", s.scratch_buf("tr_qn", u_len * tr_dim).unwrap()),
+                    ("tr_kn", s.scratch_buf("tr_kn", u_len * tr_dim).unwrap()),
+                    ("tr_g1", s.scratch_buf("tr_g1", u_len * tr_ffn).unwrap()),
+                    ("tr_g3", s.scratch_buf("tr_g3", u_len * tr_ffn).unwrap()),
+                    ("tr_gated", s.scratch_buf("tr_gated", u_len * tr_ffn).unwrap()),
+                ];
+                if use_half {
+                    let hx = s.scratch_buf("half_range.x", u_len * tr_ffn.max(tr_dim)).unwrap();
+                    s.return_scratch("half_range.x", hx);
+                }
+                for (slot, buf) in tr_borrowed {
+                    s.return_scratch(slot, buf);
+                }
+                s.free_buf(cap_dev);
+                let tr_hwm = acct.stage_hwm.load(Ordering::SeqCst);
+                let _ = s.release_scratch_prefix("tr_");
+                let _ = s.release_scratch_prefix("half_range.");
+                if offload {
+                    if let Some(b) = tr_w_buf.take() {
+                        s.free_buf(b);
+                    }
+                }
+
+                // --- Stage 3: VAE (4 stages [128, 256, 512, 512], tiled to DEFAULT_TILE_SIZE=64) ---
+                acct.reset_stage_hwm();
+                let vae_w_buf = s.alloc_buf((vae_w as usize).div_ceil(4)).unwrap();
+                let tile = super::vae::AutoencoderKl::DEFAULT_TILE_SIZE;
+                let mut cur_h = h_lat.min(tile);
+                let mut cur_w = w_lat.min(tile);
+                let mut cur_slot = "vae_a";
+                let next_slot = |c: &'static str| if c == "vae_a" { "vae_b" } else { "vae_a" };
+                let mut x = s.scratch_buf(cur_slot, vae_channels[3] * cur_h * cur_w).unwrap();
+                // MidAttention at latent resolution releases vae_q/vae_k/vae_v immediately after.
+                {
+                    let mid_e = vae_channels[3] * cur_h * cur_w;
+                    let t1 = s.scratch_buf("vae_t1", mid_e).unwrap();
+                    let t2 = s.scratch_buf("vae_t2", mid_e).unwrap();
+                    let q = s.scratch_buf("vae_q", mid_e).unwrap();
+                    let k = s.scratch_buf("vae_k", mid_e).unwrap();
+                    let v = s.scratch_buf("vae_v", mid_e).unwrap();
+                    s.return_scratch("vae_q", q);
+                    s.return_scratch("vae_k", k);
+                    s.return_scratch("vae_v", v);
+                    s.return_scratch("vae_t1", t1);
+                    s.return_scratch("vae_t2", t2);
+                    let _ = s.release_scratch_prefix("vae_q");
+                    let _ = s.release_scratch_prefix("vae_k");
+                    let _ = s.release_scratch_prefix("vae_v");
+                }
+                let mut prev_c = vae_channels[3];
+                for (i, &c) in vae_channels.iter().rev().enumerate() {
+                    let hw = cur_h * cur_w;
+                    // resnets[0]: prev_c -> c
+                    let n1 = s.scratch_buf("vae_t1", prev_c * hw).unwrap();
+                    let a1 = s.scratch_buf("vae_t2", prev_c * hw).unwrap();
+                    s.return_scratch("vae_t1", n1);
+                    let c1 = s.scratch_buf("vae_t1", c * hw).unwrap();
+                    s.return_scratch("vae_t2", a1);
+                    let n2 = s.scratch_buf("vae_t2", c * hw).unwrap();
+                    s.return_scratch("vae_t1", c1);
+                    let a2 = s.scratch_buf("vae_t1", c * hw).unwrap();
+                    s.return_scratch("vae_t2", n2);
+                    let ns = next_slot(cur_slot);
+                    let c2 = s.scratch_buf(ns, c * hw).unwrap();
+                    s.return_scratch("vae_t1", a2);
+                    s.return_scratch(cur_slot, x);
+                    cur_slot = ns;
+                    x = c2;
+                    if i + 1 < vae_channels.len() {
+                        let ns = next_slot(cur_slot);
+                        let up_buf = s.scratch_buf("vae_t1", c * 4 * hw).unwrap();
+                        s.return_scratch(cur_slot, x);
+                        cur_h *= 2;
+                        cur_w *= 2;
+                        let next_x = s.scratch_buf(ns, c * cur_h * cur_w).unwrap();
+                        s.return_scratch("vae_t1", up_buf);
+                        cur_slot = ns;
+                        x = next_x;
+                    }
+                    prev_c = c;
+                }
+                s.return_scratch(cur_slot, x);
+                let vae_hwm = acct.stage_hwm.load(Ordering::SeqCst);
+                let _ = s.release_scratch_prefix("vae_");
+                s.free_buf(vae_w_buf);
+                if let Some(b) = te_w_buf.take() {
+                    s.free_buf(b);
+                }
+                if let Some(b) = tr_w_buf.take() {
+                    s.free_buf(b);
+                }
+                drop(s);
+                drop(ds);
+                assert_eq!(acct.used_bytes.load(Ordering::SeqCst), 0);
+
+                // Compare exact planned per-stage peak vs real recorded HWM.
+                let (plan_te, plan_tr, plan_vae) = if !offload {
+                    (
+                        te_w + plan.text_encoder_act_bytes,
+                        te_w + tr_w + plan.transformer_act_bytes,
+                        te_w + tr_w + vae_w + plan.vae_act_bytes,
+                    )
+                } else {
+                    (
+                        te_w + plan.text_encoder_act_bytes,
+                        tr_w + plan.transformer_act_bytes,
+                        vae_w + plan.vae_act_bytes,
+                    )
+                };
+                for (name, hwm, planned) in [
+                    ("te", te_hwm, plan_te),
+                    ("tr", tr_hwm, plan_tr),
+                    ("vae", vae_hwm, plan_vae),
+                ] {
+                    assert!(
+                        hwm <= planned,
+                        "{quant:?} {width}x{height} offload={offload} stage={name}: hwm ({hwm}) > planned ({planned})"
+                    );
+                    assert!(
+                        planned as f64 <= hwm as f64 * 1.25,
+                        "{quant:?} {width}x{height} offload={offload} stage={name}: planned ({planned}) > 1.25 * hwm ({hwm}), ratio={:.3}",
+                        planned as f64 / hwm as f64
+                    );
+                }
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn oom_retry_steps_to_offload_and_never_changes_requested_quant() {
+    let dir = fixture_dir();
+    let req = ImageRequest {
+        prompt: "red cat".into(),
+        model: Some(dir.to_str().unwrap().to_owned()),
+        quant: Some(WeightQuant::F32),
+        width: 16,
+        height: 16,
+        steps: 2,
+        cfg_scale: 0.0,
+        max_sequence_length: 32,
+        seed: Some(7),
+        ..Default::default()
+    };
+
+    // Measure exact peaks for offloaded vs resident mode on the tiny fixture.
+    let (off_probe, off_state) = BudgetBackend::new(64 << 20);
+    let p_off = ZImagePipeline::load_with_offload(&dir, WeightQuant::F32, true).unwrap();
+    p_off
+        .generate_pixels(&req, Some(&(Arc::new(off_probe) as Arc<dyn Backend>)), "budget-cpu:0")
+        .unwrap();
+    let off_peak = off_state.peak_bytes.load(Ordering::Relaxed);
+    drop(p_off);
+
+    let (res_probe, res_state) = BudgetBackend::new(64 << 20);
+    let p_res = ZImagePipeline::load_with_offload(&dir, WeightQuant::F32, false).unwrap();
+    p_res
+        .generate_pixels(&req, Some(&(Arc::new(res_probe) as Arc<dyn Backend>)), "budget-cpu:0")
+        .unwrap();
+    let res_peak = res_state.peak_bytes.load(Ordering::Relaxed);
+    drop(p_res);
+
+    let cap = off_peak + 1024;
+    assert!(cap < res_peak, "cap {cap} must force OOM in resident mode ({res_peak})");
+
+    // 1. Optimistic first probe picks resident F32 -> OOM -> frees all -> re-probes -> retries once
+    // with offload=true and exact SAME quant=f32!
+    let (be, state) = BudgetBackend::new(cap);
+    let mut cache = super::ImageEngineCache::new(Some(("budget-cpu:0".to_owned(), Arc::new(be))));
+    let mut probes = 0usize;
+    let out = super::generate_with_cache_and_memory(&req, &mut cache, |_| {
+        probes += 1;
+        if probes == 1 {
+            (Some(64 << 20), Some(64 << 20))
+        } else {
+            assert_eq!(
+                state.used_bytes.load(Ordering::SeqCst),
+                0,
+                "device memory must be freed before re-probing on OOM retry"
+            );
+            (Some(state.free_bytes()), Some(64 << 20))
+        }
+    })
+    .expect("OOM retry with offload=true must succeed");
+    assert_eq!(probes, 2, "expected exactly one re-probe on OOM retry");
+    assert_eq!(out.weight_quant, "f32", "retry must never change requested quant");
+    assert!(out.text_encoder_offloaded, "retry must step to offloaded mode");
+    drop(cache);
+    assert_eq!(state.used_bytes.load(Ordering::SeqCst), 0);
+
+    // 2. When cap is strictly below even offloaded F32, return Err and NEVER downgrade quant.
+    let (tiny_be, tiny_state) = BudgetBackend::new(off_peak / 2);
+    let mut tiny_cache =
+        super::ImageEngineCache::new(Some(("budget-cpu:0".to_owned(), Arc::new(tiny_be))));
+    let err = super::generate_with_cache_and_memory(&req, &mut tiny_cache, |_| {
+        (Some(64 << 20), Some(64 << 20))
+    })
+    .expect_err("explicit F32 must fail rather than downgrade below budget");
+    assert!(super::is_oom_error(&err), "expected OOM error, got: {err}");
+    drop(tiny_cache);
+    assert_eq!(tiny_state.used_bytes.load(Ordering::SeqCst), 0);
+}
+
+
