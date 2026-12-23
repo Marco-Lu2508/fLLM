@@ -22,7 +22,7 @@ fn fixture_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("testdata/z_image_tiny")
 }
 
-fn load_ref_f32(path: &Path) -> HashMap<String, (Vec<usize>, Vec<f32>)> {
+pub(super) fn load_ref_f32(path: &Path) -> HashMap<String, (Vec<usize>, Vec<f32>)> {
     let list = safetensors::read_file(path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
     let mut map = HashMap::new();
     for t in list {
@@ -35,7 +35,7 @@ fn load_ref_f32(path: &Path) -> HashMap<String, (Vec<usize>, Vec<f32>)> {
     map
 }
 
-fn load_ref_i64(path: &Path, key: &str) -> Vec<i64> {
+pub(super) fn load_ref_i64(path: &Path, key: &str) -> Vec<i64> {
     let list = safetensors::read_file(path).unwrap();
     let t = list.into_iter().find(|t| t.name == key).unwrap();
     assert_eq!(t.dtype, "I64");
@@ -55,7 +55,7 @@ fn load_ref_u8(path: &Path, key: &str) -> Vec<u8> {
     t.payload.as_slice().to_vec()
 }
 
-fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
+pub(super) fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
     assert_eq!(a.len(), b.len(), "length mismatch: {} vs {}", a.len(), b.len());
     a.iter()
         .zip(b.iter())
@@ -63,12 +63,12 @@ fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
         .fold(0.0f32, f32::max)
 }
 
-struct TempDir {
+pub(super) struct TempDir {
     path: PathBuf,
 }
 
 impl TempDir {
-    fn new(tag: &str) -> Self {
+    pub(super) fn new(tag: &str) -> Self {
         use std::sync::atomic::{AtomicU64, Ordering};
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         let id = COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -81,7 +81,7 @@ impl TempDir {
         Self { path }
     }
 
-    fn path(&self) -> &Path {
+    pub(super) fn path(&self) -> &Path {
         &self.path
     }
 }
@@ -92,7 +92,7 @@ impl Drop for TempDir {
     }
 }
 
-fn copy_dir_recursive(src: &Path, dst: &Path) {
+pub(super) fn copy_dir_recursive(src: &Path, dst: &Path) {
     fs::create_dir_all(dst).unwrap();
     for entry in fs::read_dir(src).unwrap() {
         let entry = entry.unwrap();
@@ -108,7 +108,7 @@ fn copy_dir_recursive(src: &Path, dst: &Path) {
 }
 
 /// Rewrites a safetensors file while optionally modifying, removing, or appending one tensor.
-fn rewrite_safetensors(
+pub(super) fn rewrite_safetensors(
     path: &Path,
     mutate: Option<(&str, f32)>,
     drop_key: Option<&str>,
@@ -511,21 +511,21 @@ use crate::backend::{
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[derive(Default)]
-struct BackendCounts {
-    create_stream: AtomicUsize,
-    upload_weight: AtomicUsize,
-    allocate_buffer: AtomicUsize,
-    free_buffer: AtomicUsize,
-    live_buffers: AtomicUsize,
-    uploads: AtomicUsize,
-    downloads: AtomicUsize,
-    upload_bytes: AtomicUsize,
-    download_bytes: AtomicUsize,
-    uploaded_keys: Mutex<Vec<String>>,
+pub(super) struct BackendCounts {
+    pub(super) create_stream: AtomicUsize,
+    pub(super) upload_weight: AtomicUsize,
+    pub(super) allocate_buffer: AtomicUsize,
+    pub(super) free_buffer: AtomicUsize,
+    pub(super) live_buffers: AtomicUsize,
+    pub(super) uploads: AtomicUsize,
+    pub(super) downloads: AtomicUsize,
+    pub(super) upload_bytes: AtomicUsize,
+    pub(super) download_bytes: AtomicUsize,
+    pub(super) uploaded_keys: Mutex<Vec<String>>,
 }
 
 impl BackendCounts {
-    fn reset_transfers(&self) {
+    pub(super) fn reset_transfers(&self) {
         self.uploads.store(0, Ordering::Relaxed);
         self.downloads.store(0, Ordering::Relaxed);
         self.upload_bytes.store(0, Ordering::Relaxed);
@@ -814,15 +814,57 @@ impl Stream for CountingStream {
     ) -> Result<(), BackendError> {
         self.inner.sampling_logits(token_ids_out, logits, params)
     }
+    fn row_add_broadcast(
+        &mut self,
+        x: &mut DeviceBuffer,
+        bias: &DeviceBuffer,
+        rows: usize,
+        dim: usize,
+    ) -> Result<(), BackendError> {
+        self.inner.row_add_broadcast(x, bias, rows, dim)
+    }
+    fn row_gate_residual(
+        &mut self,
+        x: &mut DeviceBuffer,
+        branch: &DeviceBuffer,
+        gate: &DeviceBuffer,
+        rows: usize,
+        dim: usize,
+    ) -> Result<(), BackendError> {
+        self.inner.row_gate_residual(x, branch, gate, rows, dim)
+    }
+    fn quick_gelu(
+        &mut self,
+        out: &mut DeviceBuffer,
+        x: &DeviceBuffer,
+    ) -> Result<(), BackendError> {
+        self.inner.quick_gelu(out, x)
+    }
+    fn attn_bias(
+        &mut self,
+        out: &mut DeviceBuffer,
+        q: &DeviceBuffer,
+        k: &DeviceBuffer,
+        v: &DeviceBuffer,
+        bias: &DeviceBuffer,
+        seq_len: usize,
+        heads: usize,
+        kv_heads: usize,
+        head_dim: usize,
+        scale: f32,
+    ) -> Result<(), BackendError> {
+        self.inner
+            .attn_bias(out, q, k, v, bias, seq_len, heads, kv_heads, head_dim, scale)
+    }
 }
 
-struct CountingBackend {
+pub(super) struct CountingBackend {
     inner: CpuBackend,
     counts: Arc<BackendCounts>,
 }
 
 impl CountingBackend {
-    fn new() -> (Self, Arc<BackendCounts>) {
+    pub(super) fn new() -> (Self, Arc<BackendCounts>) {
         let counts = Arc::new(BackendCounts::default());
         (
             Self {

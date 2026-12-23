@@ -1,0 +1,13 @@
+{
+  "prompt": "red cat",
+  "prompt2": "blue dog",
+  "width": 16,
+  "height": 16,
+  "h_lat": 8,
+  "w_lat": 8,
+  "steps": 3,
+  "guidance_embeds": false,
+  "guidance_scale": 0.0,
+  "max_sequence_length": 16,
+  "clip_max_length": 16
+}

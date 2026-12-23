@@ -1,0 +1,8 @@
+{
+  "backend": "tokenizers",
+  "eos_token": "</s>",
+  "model_max_length": 16,
+  "pad_token": "<pad>",
+  "tokenizer_class": "TokenizersBackend",
+  "unk_token": "<pad>"
+}
