@@ -68,8 +68,16 @@ pub struct DeviceState {
     weights: HashMap<String, DeviceWeight>,
     vectors: HashMap<String, DeviceBuffer>,
     rope_tables: HashMap<String, (RopeTablePair, u64)>,
-    scratch: HashMap<(&'static str, usize), (DeviceBuffer, u64)>,
+    /// One reusable allocation per slot (`existing.capacity >= need` returns a view with `size = need`;
+    /// smaller buffers are freed *before* allocating the larger replacement).
+    scratch: HashMap<&'static str, (DeviceBuffer, u64)>,
     request_gen: u64,
+}
+
+fn restore_buf_capacity(buf: &mut DeviceBuffer) {
+    let cap = buf.capacity.max(buf.size);
+    buf.capacity = cap;
+    buf.size = cap;
 }
 
 impl DeviceState {
@@ -99,7 +107,7 @@ impl DeviceState {
     /// Safe to call on both `Ok` and `Err` exit paths. Returns `(scratch_freed, rope_freed)`.
     pub fn end_request(&mut self) -> (usize, usize) {
         let cur = self.request_gen;
-        let stale_keys: Vec<(&'static str, usize)> = self
+        let stale_keys: Vec<&'static str> = self
             .scratch
             .iter()
             .filter(|(_, (_, g))| *g != cur)
@@ -107,7 +115,8 @@ impl DeviceState {
             .collect();
         let mut scratch_freed = 0usize;
         for k in stale_keys {
-            if let Some((buf, _)) = self.scratch.remove(&k) {
+            if let Some((mut buf, _)) = self.scratch.remove(k) {
+                restore_buf_capacity(&mut buf);
                 let _ = self.backend.free_buffer(buf);
                 scratch_freed += 1;
             }
@@ -126,6 +135,33 @@ impl DeviceState {
         self.rope_tables.len()
     }
 
+    /// Total bytes currently held by this `DeviceState` (weights + biases + vectors + scratch).
+    pub fn allocated_bytes(&self) -> u64 {
+        let w_bytes: u64 = self
+            .weights
+            .values()
+            .map(|w| {
+                let b = w.buffer.capacity.max(w.buffer.size) as u64;
+                let bi = w
+                    .bias
+                    .as_ref()
+                    .map_or(0, |x| x.capacity.max(x.size) as u64);
+                b.saturating_add(bi)
+            })
+            .sum();
+        let v_bytes: u64 = self
+            .vectors
+            .values()
+            .map(|b| b.capacity.max(b.size) as u64)
+            .sum();
+        let s_bytes: u64 = self
+            .scratch
+            .values()
+            .map(|(b, _)| b.capacity.max(b.size) as u64)
+            .sum();
+        w_bytes.saturating_add(v_bytes).saturating_add(s_bytes)
+    }
+
     pub fn matches(&self, backend: &Arc<dyn Backend>, device_label: &str) -> bool {
         self.device_label == device_label && Arc::ptr_eq(&self.backend, backend)
     }
@@ -140,29 +176,50 @@ impl DeviceState {
             .map_err(|e| format!("alloc({bytes}): {e}"))
     }
 
-    pub fn free_buf(&self, buf: DeviceBuffer) {
+    pub fn free_buf(&self, mut buf: DeviceBuffer) {
+        restore_buf_capacity(&mut buf);
         let _ = self.backend.free_buffer(buf);
     }
 
     fn scratch_buf(&mut self, slot: &'static str, bytes: usize) -> Result<DeviceBuffer, String> {
         let need = bytes.max(4);
-        if let Some((existing, _)) = self.scratch.remove(&(slot, need)) {
-            return Ok(existing);
+        if let Some((mut existing, _)) = self.scratch.remove(slot) {
+            let cap = existing.capacity.max(existing.size);
+            if cap >= need {
+                // Keep exact logical size so CUDA kernels deriving batch from `buf.size` stay exact.
+                existing.capacity = cap;
+                existing.size = need;
+                return Ok(existing);
+            }
+            // Free the undersized buffer *before* allocating the larger replacement so both never coexist.
+            existing.capacity = cap;
+            existing.size = cap;
+            let _ = self.backend.free_buffer(existing);
         }
         self.alloc_exact(need)
     }
 
-    fn return_scratch(&mut self, slot: &'static str, buf: DeviceBuffer) {
+    fn return_scratch(&mut self, slot: &'static str, mut buf: DeviceBuffer) {
+        restore_buf_capacity(&mut buf);
         let g = self.request_gen;
-        if let Some((prev, _)) = self.scratch.insert((slot, buf.size), (buf, g)) {
+        if let Some((prev, _)) = self.scratch.get(slot) {
+            if prev.capacity.max(prev.size) > buf.capacity.max(buf.size) {
+                let _ = self.backend.free_buffer(buf);
+                return;
+            }
+        }
+        if let Some((mut prev, _)) = self.scratch.insert(slot, (buf, g)) {
+            restore_buf_capacity(&mut prev);
             let _ = self.backend.free_buffer(prev);
         }
     }
 
-    fn free_device_weight(&self, w: DeviceWeight) {
-        if let Some(b) = w.bias {
+    fn free_device_weight(&self, mut w: DeviceWeight) {
+        if let Some(mut b) = w.bias {
+            restore_buf_capacity(&mut b);
             let _ = self.backend.free_buffer(b);
         }
+        restore_buf_capacity(&mut w.buffer);
         let _ = self.backend.free_buffer(w.buffer);
     }
 
@@ -188,7 +245,8 @@ impl DeviceState {
             .cloned()
             .collect();
         for k in vkeys {
-            if let Some(b) = self.vectors.remove(&k) {
+            if let Some(mut b) = self.vectors.remove(&k) {
+                restore_buf_capacity(&mut b);
                 let _ = self.backend.free_buffer(b);
                 freed += 1;
             }
@@ -199,15 +257,16 @@ impl DeviceState {
 
     /// Frees every cached scratch buffer whose slot name starts with `prefix`.
     pub fn release_scratch_prefix(&mut self, prefix: &str) -> usize {
-        let keys: Vec<(&'static str, usize)> = self
+        let keys: Vec<&'static str> = self
             .scratch
             .keys()
-            .filter(|(slot, _)| slot.starts_with(prefix))
+            .filter(|slot| slot.starts_with(prefix))
             .copied()
             .collect();
         let mut freed = 0usize;
         for k in keys {
-            if let Some((buf, _)) = self.scratch.remove(&k) {
+            if let Some((mut buf, _)) = self.scratch.remove(k) {
+                restore_buf_capacity(&mut buf);
                 let _ = self.backend.free_buffer(buf);
                 freed += 1;
             }
@@ -216,6 +275,11 @@ impl DeviceState {
             self.backend.release_conv_scratch();
         }
         freed
+    }
+
+    /// Frees all scratch buffers and conv2d `im2col` scratch immediately.
+    pub fn release_all_scratch(&mut self) -> usize {
+        self.release_scratch_prefix("")
     }
 
     pub fn cached_weight_count(&self) -> usize {
@@ -296,11 +360,13 @@ impl Drop for DeviceState {
             self.free_device_weight(w);
         }
         let vecs: Vec<DeviceBuffer> = self.vectors.drain().map(|(_, b)| b).collect();
-        for b in vecs {
+        for mut b in vecs {
+            restore_buf_capacity(&mut b);
             let _ = self.backend.free_buffer(b);
         }
         let bufs: Vec<DeviceBuffer> = self.scratch.drain().map(|(_, (b, _))| b).collect();
-        for b in bufs {
+        for mut b in bufs {
+            restore_buf_capacity(&mut b);
             let _ = self.backend.free_buffer(b);
         }
     }
@@ -322,12 +388,20 @@ impl<'a> BackendSession<'a> {
         self.state.shares_host_memory()
     }
 
+    pub fn allocated_bytes(&self) -> u64 {
+        self.state.allocated_bytes()
+    }
+
     pub fn release_prefix(&mut self, prefix: &str) -> usize {
         self.state.release_prefix(prefix)
     }
 
     pub fn release_scratch_prefix(&mut self, prefix: &str) -> usize {
         self.state.release_scratch_prefix(prefix)
+    }
+
+    pub fn release_all_scratch(&mut self) -> usize {
+        self.state.release_all_scratch()
     }
 
     pub fn record_fallback(&self, op: &str) {

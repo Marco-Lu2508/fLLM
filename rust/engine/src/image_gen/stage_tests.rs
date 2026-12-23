@@ -1857,4 +1857,65 @@ fn memory_budget_backend_offload_second_request_replan_prune_and_error_recovery(
     assert_eq!(cache_state.used_bytes.load(Ordering::SeqCst), 0);
 }
 
+#[test]
+fn scratch_slot_reuses_and_replaces_without_overlap() {
+    use super::ops::{BackendSession, DeviceState, DeviceTracker};
+    use std::sync::Mutex;
 
+    // Budget is strictly less than 4096 + 8192 = 12288, so if the old buffer were not
+    // freed BEFORE allocating the larger replacement, the second scratch_buf would OOM.
+    let (be, bstate) = BudgetBackend::new(8192);
+    let be_arc: Arc<dyn Backend> = Arc::new(be);
+    let mut ds = DeviceState::open(be_arc, "budget-cpu:0").unwrap();
+    let tracker = Mutex::new(DeviceTracker::new("budget-cpu:0"));
+
+    {
+        let mut s = BackendSession::new(&mut ds, &tracker);
+        // 1. Allocate 1024 floats (4096 B) in slot "vae_a" and return it.
+        let b1 = s.scratch_buf("vae_a", 1024).unwrap();
+        assert_eq!(b1.size, 4096);
+        assert_eq!(b1.capacity, 4096);
+        s.return_scratch("vae_a", b1);
+        assert_eq!(bstate.used_bytes.load(Ordering::SeqCst), 4096);
+        assert_eq!(s.allocated_bytes(), 4096);
+
+        // 2. Request smaller 256 floats (1024 B): reuses buffer, narrows logical size, keeps capacity.
+        let b2 = s.scratch_buf("vae_a", 256).unwrap();
+        assert_eq!(b2.size, 1024, "logical size must match requested elements");
+        assert_eq!(b2.capacity, 4096, "capacity must remain preserved");
+        assert_eq!(bstate.used_bytes.load(Ordering::SeqCst), 4096);
+        s.return_scratch("vae_a", b2);
+        assert_eq!(bstate.used_bytes.load(Ordering::SeqCst), 4096);
+
+        // 3. Request larger 2048 floats (8192 B): must free 4096 B BEFORE allocating 8192 B.
+        let b3 = s.scratch_buf("vae_a", 2048).unwrap();
+        assert_eq!(b3.size, 8192);
+        assert_eq!(b3.capacity, 8192);
+        assert_eq!(bstate.used_bytes.load(Ordering::SeqCst), 8192);
+        s.return_scratch("vae_a", b3);
+
+        // 4. Multiple resolutions keep only 1 cached buffer per slot.
+        let b4 = s.scratch_buf("vae_a", 512).unwrap();
+        assert_eq!(b4.size, 2048);
+        assert_eq!(b4.capacity, 8192);
+        s.return_scratch("vae_a", b4);
+        assert_eq!(s.allocated_bytes(), 8192);
+
+        // 5. Release all scratch frees full capacity (restoring size = capacity before free_buffer).
+        assert_eq!(s.release_all_scratch(), 1);
+        assert_eq!(s.allocated_bytes(), 0);
+        assert_eq!(bstate.used_bytes.load(Ordering::SeqCst), 0);
+        assert_eq!(bstate.live_buffers.load(Ordering::SeqCst), 0);
+    }
+    assert_eq!(ds.scratch_count(), 0);
+    // Also verify Drop restores capacity when a narrowed view is put back and dropped.
+    let mut s = BackendSession::new(&mut ds, &tracker);
+    let b = s.scratch_buf("vae_t1", 1024).unwrap();
+    s.return_scratch("vae_t1", b);
+    let _narrow = s.scratch_buf("vae_t1", 128).unwrap();
+    s.return_scratch("vae_t1", _narrow);
+    drop(s);
+    drop(ds);
+    assert_eq!(bstate.live_buffers.load(Ordering::SeqCst), 0);
+    assert_eq!(bstate.used_bytes.load(Ordering::SeqCst), 0);
+}
