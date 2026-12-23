@@ -269,20 +269,35 @@ fn estimate_vae_act_bytes(dir: &Path, width: u32, height: u32, tile_size: Option
     let mut cur_h = h_lat.min(tile);
     let mut cur_w = w_lat.min(tile);
     let mut peak_elems = 0u64;
+    let mut max_im2col_bytes = 0u64;
+    const MAX_COL_BYTES: u64 = 128 << 20;
     // Decoder walks block_out_channels in reverse; each stage peaks at ~5 live feature maps
-    // (ResnetBlock2D residual + norm + conv + shortcut, or MidAttention q/k/v/attn/seq_in).
+    // (ResnetBlock2D residual + norm + conv + shortcut, or MidAttention q/k/v/attn/seq_in),
+    // plus the chunked im2col scratch buffer used by 3x3 conv2d_nchw on CUDA/HIP.
     for (i, &c) in channels.iter().rev().enumerate() {
         let stage_elems = c
             .saturating_mul(cur_h)
             .saturating_mul(cur_w)
             .saturating_mul(5);
         peak_elems = peak_elems.max(stage_elems);
+        let k_dim = c.saturating_mul(9);
+        let hw = cur_h.saturating_mul(cur_w);
+        if hw.saturating_mul(c).saturating_mul(k_dim) >= 16_384 && k_dim > 0 {
+            let max_chunk = (MAX_COL_BYTES / (k_dim.saturating_mul(4)))
+                .clamp(256, 32_768)
+                .min(hw);
+            max_im2col_bytes = max_im2col_bytes.max(k_dim.saturating_mul(max_chunk).saturating_mul(4));
+        }
         if i + 1 < channels.len() {
             cur_h = cur_h.saturating_mul(2);
             cur_w = cur_w.saturating_mul(2);
         }
     }
-    (h_lat, w_lat, peak_elems.saturating_mul(4))
+    (
+        h_lat,
+        w_lat,
+        peak_elems.saturating_mul(4).saturating_add(max_im2col_bytes),
+    )
 }
 
 fn estimate_stage_activations(

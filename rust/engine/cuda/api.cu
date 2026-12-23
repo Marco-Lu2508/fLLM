@@ -3089,7 +3089,8 @@ __global__ void attn_encoder_causal_warp_kernel(
         acc[i] = 0.0f;
     }
 
-    float m = -INFINITY;
+    float m = -1e38f;
+    bool has_m = false;
     float l = 0.0f;
     for (int ki = 0; ki <= qi; ++ki) {
         if (has_mask && valid_mask[ki] == 0) continue;
@@ -3100,8 +3101,8 @@ __global__ void attn_encoder_causal_warp_kernel(
             if (d < head_dim) dot += q_reg[i] * k_vec[d];
         }
         const float s = warp_sum(dot);
-        const float m_new = fmaxf(m, s);
-        const float alpha = isfinite(m) ? exp2f(m - m_new) : 0.0f;
+        const float m_new = has_m ? fmaxf(m, s) : s;
+        const float alpha = has_m ? exp2f(m - m_new) : 0.0f;
         const float beta = exp2f(s - m_new);
         l = l * alpha + beta;
         const float *v_vec = v + (size_t)ki * kv_stride + kh_off;
@@ -3110,6 +3111,7 @@ __global__ void attn_encoder_causal_warp_kernel(
             if (d < head_dim) acc[i] = acc[i] * alpha + beta * v_vec[d];
         }
         m = m_new;
+        has_m = true;
     }
     const float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
     float *dst = out + q_base;
@@ -3134,16 +3136,20 @@ __global__ void attn_encoder_causal_kernel(
     float *dst = out + ((size_t)qi * heads + h) * head_dim;
 
     // Two-pass softmax using O(1) registers (pass 1: max & sum_exp; pass 2: weighted V sum).
-    float max_s = -INFINITY;
+    float max_s = -1e38f;
+    bool has_max = false;
     for (int ki = 0; ki <= qi; ++ki) {
         if (has_mask && valid_mask[ki] == 0) continue;
         const float *k_vec = k + ((size_t)ki * kv_heads + kh) * head_dim;
         float dot = 0.0f;
         for (int d = 0; d < head_dim; ++d) dot += q_vec[d] * k_vec[d];
         const float s = dot * scale;
-        if (s > max_s) max_s = s;
+        if (!has_max || s > max_s) {
+            max_s = s;
+            has_max = true;
+        }
     }
-    if (!isfinite(max_s)) {
+    if (!has_max) {
         for (int d = 0; d < head_dim; ++d) dst[d] = 0.0f;
         return;
     }
@@ -3272,10 +3278,14 @@ __global__ void conv2d_add_bias_kernel(float *out, const float *bias, size_t hw_
     out[idx] += bias[idx / hw_out];
 }
 
-// Persistent per-thread/device im2col scratch buffer (never allocated/freed per conv call).
+// Mutex-guarded per-device im2col scratch buffer (freed via fllm_cuda_conv2d_free_scratch when
+// the pipeline drops or offloads its VAE, safe from any thread).
+static std::mutex g_im2col_mu;
+static std::map<int, std::pair<void *, size_t>> g_im2col_bufs;
+
 static void *get_im2col_buf(int dev, size_t need_bytes) {
-    static thread_local std::map<int, std::pair<void *, size_t>> bufs;
-    auto &entry = bufs[dev];
+    std::lock_guard<std::mutex> lock(g_im2col_mu);
+    auto &entry = g_im2col_bufs[dev];
     if (entry.second < need_bytes) {
         if (entry.first) cudaFree(entry.first);
         entry.first = nullptr;
@@ -3287,6 +3297,18 @@ static void *get_im2col_buf(int dev, size_t need_bytes) {
         entry.second = need_bytes;
     }
     return entry.first;
+}
+
+extern "C" void fllm_cuda_conv2d_free_scratch(int dev) {
+    std::lock_guard<std::mutex> lock(g_im2col_mu);
+    auto it = g_im2col_bufs.find(dev);
+    if (it == g_im2col_bufs.end()) return;
+    if (it->second.first) {
+        cudaSetDevice(dev);
+        cudaDeviceSynchronize();
+        cudaFree(it->second.first);
+    }
+    g_im2col_bufs.erase(it);
 }
 
 __global__ void group_norm_nchw_kernel(
@@ -3592,7 +3614,8 @@ __global__ void attn_bias_warp_kernel(
         acc[i] = 0.0f;
     }
 
-    float m = -INFINITY;
+    float m = -1e38f;
+    bool has_m = false;
     float l = 0.0f;
     for (int ki = 0; ki < seq_len; ++ki) {
         const float *k_vec = k + (size_t)ki * kv_stride + kh_off;
@@ -3602,8 +3625,8 @@ __global__ void attn_bias_warp_kernel(
             if (d < head_dim) dot += q_reg[i] * k_vec[d];
         }
         const float s = warp_sum(dot) + b_row[ki] * IMG_LOG2E;
-        const float m_new = fmaxf(m, s);
-        const float alpha = isfinite(m) ? exp2f(m - m_new) : 0.0f;
+        const float m_new = has_m ? fmaxf(m, s) : s;
+        const float alpha = has_m ? exp2f(m - m_new) : 0.0f;
         const float beta = exp2f(s - m_new);
         l = l * alpha + beta;
         const float *v_vec = v + (size_t)ki * kv_stride + kh_off;
@@ -3612,6 +3635,7 @@ __global__ void attn_bias_warp_kernel(
             if (d < head_dim) acc[i] = acc[i] * alpha + beta * v_vec[d];
         }
         m = m_new;
+        has_m = true;
     }
     const float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
     float *dst = out + q_base;
@@ -3634,15 +3658,19 @@ __global__ void attn_bias_kernel(
     const float *b_row = bias + ((size_t)h * seq_len + qi) * seq_len;
     float *dst = out + ((size_t)qi * heads + h) * head_dim;
 
-    float max_s = -INFINITY;
+    float max_s = -1e38f;
+    bool has_max = false;
     for (int ki = 0; ki < seq_len; ++ki) {
         const float *k_vec = k + ((size_t)ki * kv_heads + kh) * head_dim;
         float dot = 0.0f;
         for (int d = 0; d < head_dim; ++d) dot += q_vec[d] * k_vec[d];
         const float s = dot * scale + b_row[ki];
-        if (s > max_s) max_s = s;
+        if (!has_max || s > max_s) {
+            max_s = s;
+            has_max = true;
+        }
     }
-    if (!isfinite(max_s)) {
+    if (!has_max) {
         for (int d = 0; d < head_dim; ++d) dst[d] = 0.0f;
         return;
     }

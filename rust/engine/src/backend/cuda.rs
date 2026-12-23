@@ -1292,6 +1292,7 @@ extern "C" {
         kw: c_int,
         pad: c_int,
     ) -> c_int;
+    fn fllm_cuda_conv2d_free_scratch(dev: c_int);
     fn fllm_cuda_group_norm_nchw(
         st: *mut RawStream,
         out: *mut f32,
@@ -2323,6 +2324,11 @@ impl Backend for CudaBackend {
 
     fn free_buffer(&self, _buffer: DeviceBuffer) -> Result<(), BackendError> {
         Ok(())
+    }
+
+    fn release_conv_scratch(&self) {
+        // SAFETY: mutex-guarded per-device cleanup synchronizing before freeing im2col scratch.
+        unsafe { fllm_cuda_conv2d_free_scratch(self.device) };
     }
 
     fn device_weight_bytes(&self, quant_type: QuantType, rows: usize, cols: usize) -> u64 {

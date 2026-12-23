@@ -212,6 +212,9 @@ impl DeviceState {
                 freed += 1;
             }
         }
+        if prefix.starts_with("vae") || prefix.is_empty() {
+            self.backend.release_conv_scratch();
+        }
         freed
     }
 
@@ -286,6 +289,8 @@ impl DeviceState {
 
 impl Drop for DeviceState {
     fn drop(&mut self) {
+        let _ = self.stream.synchronize();
+        self.backend.release_conv_scratch();
         let weights: Vec<DeviceWeight> = self.weights.drain().map(|(_, w)| w).collect();
         for w in weights {
             self.free_device_weight(w);

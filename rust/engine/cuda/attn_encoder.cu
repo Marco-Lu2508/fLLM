@@ -225,7 +225,8 @@ __global__ void __launch_bounds__(BR * FLLM_WARP) encoder_attention_tiled_kernel
         }
     }
 
-    float m = -INFINITY;
+    float m = -1e38f;
+    bool has_m = false;
     float l = 0.0f;
     const size_t kv_stride = (size_t)a.kv_heads * a.head_dim;
     const size_t kh_off = (size_t)kh * a.head_dim;
@@ -245,11 +246,14 @@ __global__ void __launch_bounds__(BR * FLLM_WARP) encoder_attention_tiled_kernel
 
         if (active) {
             float scores[BC];
-            float tile_max = -INFINITY;
+            bool valid[BC];
+            float tile_max = -1e38f;
+            bool has_tile = false;
             for (int tj = 0; tj < tile_len; ++tj) {
                 const int j = j0 + tj;
                 if (j < seq_start || j >= seq_end) {
-                    scores[tj] = -INFINITY;
+                    valid[tj] = false;
+                    scores[tj] = 0.0f;
                     continue;
                 }
                 float dot = 0.0f;
@@ -260,16 +264,20 @@ __global__ void __launch_bounds__(BR * FLLM_WARP) encoder_attention_tiled_kernel
                 }
                 const float s = warp_sum(dot);
                 scores[tj] = s;
-                if (s > tile_max) tile_max = s;
+                valid[tj] = true;
+                if (!has_tile || s > tile_max) {
+                    tile_max = s;
+                    has_tile = true;
+                }
             }
-            if (isfinite(tile_max)) {
-                const float m_new = fmaxf(m, tile_max);
-                const float alpha = isfinite(m) ? exp2f(m - m_new) : 0.0f;
+            if (has_tile) {
+                const float m_new = has_m ? fmaxf(m, tile_max) : tile_max;
+                const float alpha = has_m ? exp2f(m - m_new) : 0.0f;
                 #pragma unroll
                 for (int i = 0; i < REGS; ++i) acc[i] *= alpha;
                 float l_new = l * alpha;
                 for (int tj = 0; tj < tile_len; ++tj) {
-                    const float p = isfinite(scores[tj]) ? exp2f(scores[tj] - m_new) : 0.0f;
+                    const float p = valid[tj] ? exp2f(scores[tj] - m_new) : 0.0f;
                     l_new += p;
                     #pragma unroll
                     for (int i = 0; i < REGS; ++i) {
@@ -278,6 +286,7 @@ __global__ void __launch_bounds__(BR * FLLM_WARP) encoder_attention_tiled_kernel
                     }
                 }
                 m = m_new;
+                has_m = true;
                 l = l_new;
             }
         }

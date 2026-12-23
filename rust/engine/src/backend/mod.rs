@@ -3883,6 +3883,10 @@ pub trait Backend: Send + Sync {
     /// Free allocated memory.
     fn free_buffer(&self, buffer: DeviceBuffer) -> Result<(), BackendError>;
 
+    /// Release any backend-owned convolution scratch buffers (e.g. CUDA/HIP `im2col` workspace)
+    /// when a diffusion pipeline drops or offloads its VAE.
+    fn release_conv_scratch(&self) {}
+
     /// Upload resident weights onto device memory in native quantized format.
     fn upload_weight(
         &self,
