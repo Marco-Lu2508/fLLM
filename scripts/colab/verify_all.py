@@ -1152,6 +1152,23 @@ def step_multigpu():
     raise StepSkipped("this binary has no multi-GPU self test (selftest-comm/selftest-parallel)")
 
 
+def _http_post_status(path, body, timeout=60):
+    data = json.dumps(body).encode()
+    req = urllib.request.Request("http://127.0.0.1:%d%s" % (PORT, path), data=data,
+                                 headers={"Content-Type": "application/json",
+                                          "User-Agent": "fllm-verify-all"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.status, json.loads(resp.read().decode())
+    except urllib.error.HTTPError as exc:
+        detail = ""
+        try:
+            detail = exc.read().decode("utf-8", "replace")[:200]
+        except Exception:
+            pass
+        return exc.code, detail
+
+
 def step_media():
     reason = gpu_steps_reason()
     cpu_fallback = reason is not None and MODE == "cpu-only"
@@ -1162,41 +1179,75 @@ def step_media():
                      os.path.join(WORK, "models", MODELS["dense"]["file"]))
     device = "cpu" if cpu_fallback else "cuda"
     start_server(model, device=device, tag="media", timeout=MODEL_TIMEOUT)
-    img = http_post("/v1/images/generations", {
+
+    # Without a real diffusers image model, /v1/images/generations must return HTTP 400 (no placeholder fallback).
+    img_err_code, img_err_body = _http_post_status("/v1/images/generations", {
         "prompt": "sunlit mountain lake",
         "size": "128x128",
         "steps": 4,
-        "seed": 7,
-    }, timeout=300)
-    vid = http_post("/v1/videos/generations", {
+    }, timeout=60)
+    # Video generation is honestly unsupported and must return HTTP 501.
+    vid_code, vid_body = _http_post_status("/v1/videos/generations", {
         "prompt": "ocean waves at dusk",
         "size": "128x128",
         "frames": 4,
-        "fps": 4,
-        "steps": 4,
-        "seed": 7,
-    }, timeout=300)
+    }, timeout=60)
     recipe = http_post("/api/studio/tune/recipe", {
         "text": "Q: Hi\nA: Hello",
     }, timeout=60)
+
+    zimage_model = os.environ.get("FLLM_ZIMAGE_MODEL", "").strip()
+    img_data = None
+    if zimage_model:
+        img = http_post("/v1/images/generations", {
+            "model": zimage_model,
+            "prompt": "sunlit mountain lake",
+            "size": "256x256",
+            "steps": 4,
+            "quant": os.environ.get("FLLM_ZIMAGE_QUANT", "auto"),
+            "seed": 7,
+        }, timeout=900)
+        item = ((img.get("data") or [{}])[0])
+        img_b64 = item.get("b64_json", "")
+        raw_png = base64.b64decode(img_b64) if img_b64 else b""
+        if not raw_png.startswith(b"\x89PNG"):
+            stop_servers()
+            raise StepFailed("image generation did not return PNG bytes")
+        img_dev = item.get("device", "cpu")
+        if MODE == "gpu" and img_dev == "cpu":
+            stop_servers()
+            raise StepFailed("image generation fell back to CPU in GPU mode (device=%r)" % img_dev)
+        img_data = {
+            "png_bytes": len(raw_png),
+            "device": img_dev,
+            "weight_quant": item.get("weight_quant"),
+            "seed": item.get("seed"),
+            "cpu_fallbacks": item.get("cpu_fallbacks"),
+            "stage_ms": item.get("stage_ms"),
+            "text_encoder_offloaded": item.get("text_encoder_offloaded"),
+        }
+
     stop_servers()
-    img_b64 = ((img.get("data") or [{}])[0]).get("b64_json", "")
-    raw_png = base64.b64decode(img_b64) if img_b64 else b""
-    if not raw_png.startswith(b"\x89PNG"):
-        raise StepFailed("image generation did not return PNG bytes")
-    vid_item = (vid.get("data") or [{}])[0]
-    gif_url = vid_item.get("url") or vid_item.get("gif_url")
-    if not gif_url or not vid_item.get("avi_url"):
-        raise StepFailed("video generation did not produce GIF and AVI artifacts: %s" % json.dumps(vid)[:200])
-    img_dev = ((img.get("data") or [{}])[0]).get("device", "cpu")
-    if MODE == "gpu" and img_dev == "cpu":
-        raise StepFailed("image generation fell back to CPU in GPU mode (device=%r)" % img_dev)
+    if img_err_code != 400:
+        raise StepFailed("expected HTTP 400 when /v1/images/generations omits model, got %s: %r" % (img_err_code, img_err_body))
+    if vid_code != 501:
+        raise StepFailed("expected HTTP 501 from /v1/videos/generations, got %s: %r" % (vid_code, vid_body))
     if recipe.get("examples") != 1 or not recipe.get("jsonl"):
         raise StepFailed("tune recipe endpoint did not return ChatML jsonl")
+
+    if img_data:
+        detail = "400-no-model OK, 501-video OK, real Z-Image PNG (%d B on %s, quant=%s), recipe OK" % (
+            img_data["png_bytes"], img_data["device"], img_data.get("weight_quant"))
+    else:
+        detail = "400-no-model OK, 501-video OK, recipe OK (set FLLM_ZIMAGE_MODEL to run real diffusers generation)"
     return {
-        "detail": "generated 128x128 PNG (%d B on %s), %s-frame GIF+AVI, and ChatML recipe" % (
-            len(raw_png), img_dev, vid_item.get("frames", 4)),
-        "data": {"png_bytes": len(raw_png), "device": img_dev, "video_frames": vid_item.get("frames"), "recipe_examples": recipe.get("examples")},
+        "detail": detail,
+        "data": {
+            "images_missing_model_status": img_err_code,
+            "videos_status": vid_code,
+            "recipe_examples": recipe.get("examples"),
+            "real_image": img_data,
+        },
     }
 
 
