@@ -1341,8 +1341,9 @@ impl ZImagePipeline {
     /// Drops host copies of weights that are safe to release (transformer always; text encoder
     /// only when `offload_text_encoder` is false). Returns total host bytes freed.
     pub fn release_host_weights(&self) -> usize {
-        let mut freed = self.transformer.release_host_weights();
+        let mut freed = 0usize;
         if !self.offload_text_encoder {
+            freed += self.transformer.release_host_weights();
             freed += self.text_encoder.release_host_weights();
         }
         freed
@@ -1389,224 +1390,257 @@ impl ZImagePipeline {
                 }
             }
         }
+        if let Some(st) = dev_guard.as_mut() {
+            st.begin_request();
+        }
         let mut session = dev_guard.as_mut().map(|st| BackendSession::new(st, &tracker));
 
-        // 1. Tokenize
-        let t_tok = Instant::now();
-        let pos_tok =
-            self.tokenizer
-                .encode_prompt_checked(&req.prompt, req.max_sequence_length, true, true)?;
-        let do_cfg = req.cfg_scale > 0.0;
-        let neg_tok = if do_cfg {
-            Some(self.tokenizer.encode_prompt_checked(
-                &req.negative_prompt,
-                req.max_sequence_length,
-                true,
-                true,
-            )?)
-        } else {
-            None
-        };
-        let tokenize_ms = t_tok.elapsed().as_millis() as u64;
-
-        // 2. Text encoder (offloaded / released right after encoding when memory is tight)
-        let t_te = Instant::now();
-        let (pos_len, pos_emb) = self.text_encoder.encode_penultimate_with_session(
-            &pos_tok.input_ids,
-            &pos_tok.attention_mask,
-            session.as_mut(),
-        )?;
-        let neg_encoded = if let Some(nt) = &neg_tok {
-            Some(self.text_encoder.encode_penultimate_with_session(
-                &nt.input_ids,
-                &nt.attention_mask,
-                session.as_mut(),
-            )?)
-        } else {
-            None
-        };
-        if let Some(s) = session.as_mut() {
-            if self.offload_text_encoder {
-                let _ = s.release_prefix("text_encoder.");
-            } else if !s.shares_host_memory() && !tracker_needs_host_weights(&tracker) {
-                let _ = self.text_encoder.release_host_weights();
-            }
-        }
-        let text_encoder_ms = t_te.elapsed().as_millis() as u64;
-
-        // 3. Initial latents (random OS seed when none specified)
-        let seed = req.seed.unwrap_or_else(random_seed);
-        let mut latents = match &req.initial_latents {
-            Some(fixed) => {
-                if fixed.len() != lat_len {
-                    return Err(format!(
-                        "initial_latents length {} != expected {lat_len}",
-                        fixed.len()
-                    ));
-                }
-                fixed.clone()
-            }
-            None => gaussian_latents(seed, lat_len),
-        };
-
-        // 4. Scheduler & denoising loop
-        let t_tr = Instant::now();
-        let image_seq_len =
-            (h_lat / self.transformer.config.patch_size) * (w_lat / self.transformer.config.patch_size);
-        let mu = calculate_shift(
-            image_seq_len,
-            self.scheduler_config.base_image_seq_len,
-            self.scheduler_config.max_image_seq_len,
-            self.scheduler_config.base_shift,
-            self.scheduler_config.max_shift,
-        );
-        let mut scheduler = FlowMatchEulerScheduler::new(self.scheduler_config.clone());
-        let raw_sigmas = default_z_image_sigmas(req.steps as usize);
-        scheduler.set_timesteps(&raw_sigmas, Some(mu))?;
-        let timesteps = scheduler.timesteps.clone();
-
-        if let Some(s) = session.as_mut() {
-            // Prepare & refine caption(s) ONCE per prompt on device.
-            let pos_prep = self.transformer.prepare_caption_dev(&pos_emb, pos_len, s)?;
-            let pos_layout = self
-                .transformer
-                .build_step_layout(h_lat, w_lat, pos_prep.cap_len, &pos_prep.cap_pos_ids);
-            let neg_prep = if let Some((neg_len, neg_emb)) = &neg_encoded {
-                match self.transformer.prepare_caption_dev(neg_emb, *neg_len, s) {
-                    Ok(p) => Some(p),
-                    Err(e) => {
-                        s.free_buf(pos_prep.cap_dev);
-                        return Err(e);
-                    }
-                }
+        let run = (|| -> Result<(u32, u32, Vec<f32>, u64, StageTimings), String> {
+            // 1. Tokenize
+            let t_tok = Instant::now();
+            let pos_tok =
+                self.tokenizer
+                    .encode_prompt_checked(&req.prompt, req.max_sequence_length, true, true)?;
+            let do_cfg = req.cfg_scale > 0.0;
+            let neg_tok = if do_cfg {
+                Some(self.tokenizer.encode_prompt_checked(
+                    &req.negative_prompt,
+                    req.max_sequence_length,
+                    true,
+                    true,
+                )?)
             } else {
                 None
             };
-            let neg_layout = neg_prep.as_ref().map(|np| {
-                self.transformer.build_step_layout(
+            let tokenize_ms = t_tok.elapsed().as_millis() as u64;
+
+            // 2. Text encoder (when offloaded, release transformer/vae first so request #2
+            // never holds text_encoder + transformer resident in VRAM at the same time).
+            let t_te = Instant::now();
+            if self.offload_text_encoder {
+                if let Some(s) = session.as_mut() {
+                    let _ = s.release_prefix("transformer.");
+                    let _ = s.release_prefix("vae.");
+                }
+            }
+            let (pos_len, pos_emb) = self.text_encoder.encode_penultimate_with_session(
+                &pos_tok.input_ids,
+                &pos_tok.attention_mask,
+                session.as_mut(),
+            )?;
+            let neg_encoded = if let Some(nt) = &neg_tok {
+                Some(self.text_encoder.encode_penultimate_with_session(
+                    &nt.input_ids,
+                    &nt.attention_mask,
+                    session.as_mut(),
+                )?)
+            } else {
+                None
+            };
+            if let Some(s) = session.as_mut() {
+                if self.offload_text_encoder {
+                    let _ = s.release_prefix("text_encoder.");
+                } else if !s.shares_host_memory() && !tracker_needs_host_weights(&tracker) {
+                    let _ = self.text_encoder.release_host_weights();
+                }
+            }
+            let text_encoder_ms = t_te.elapsed().as_millis() as u64;
+
+            // 3. Initial latents (random OS seed when none specified)
+            let seed = req.seed.unwrap_or_else(random_seed);
+            let mut latents = match &req.initial_latents {
+                Some(fixed) => {
+                    if fixed.len() != lat_len {
+                        return Err(format!(
+                            "initial_latents length {} != expected {lat_len}",
+                            fixed.len()
+                        ));
+                    }
+                    fixed.clone()
+                }
+                None => gaussian_latents(seed, lat_len),
+            };
+
+            // 4. Scheduler & denoising loop
+            let t_tr = Instant::now();
+            let image_seq_len = (h_lat / self.transformer.config.patch_size)
+                * (w_lat / self.transformer.config.patch_size);
+            let mu = calculate_shift(
+                image_seq_len,
+                self.scheduler_config.base_image_seq_len,
+                self.scheduler_config.max_image_seq_len,
+                self.scheduler_config.base_shift,
+                self.scheduler_config.max_shift,
+            );
+            let mut scheduler = FlowMatchEulerScheduler::new(self.scheduler_config.clone());
+            let raw_sigmas = default_z_image_sigmas(req.steps as usize);
+            scheduler.set_timesteps(&raw_sigmas, Some(mu))?;
+            let timesteps = scheduler.timesteps.clone();
+
+            if let Some(s) = session.as_mut() {
+                // Prepare & refine caption(s) ONCE per prompt on device.
+                let pos_prep = self.transformer.prepare_caption_dev(&pos_emb, pos_len, s)?;
+                let pos_layout = self.transformer.build_step_layout(
                     h_lat,
                     w_lat,
-                    np.cap_len,
-                    &np.cap_pos_ids,
-                )
-            });
-
-            let loop_res = (|| -> Result<(), String> {
-                let pos_layout = pos_layout?;
-                let neg_layout = match neg_layout {
-                    Some(r) => Some(r?),
-                    None => None,
+                    pos_prep.cap_len,
+                    &pos_prep.cap_pos_ids,
+                );
+                let neg_prep = if let Some((neg_len, neg_emb)) = &neg_encoded {
+                    match self.transformer.prepare_caption_dev(neg_emb, *neg_len, s) {
+                        Ok(p) => Some(p),
+                        Err(e) => {
+                            s.free_buf(pos_prep.cap_dev);
+                            return Err(e);
+                        }
+                    }
+                } else {
+                    None
                 };
-                for (step_idx, &t) in timesteps.iter().enumerate() {
-                    let t_norm = (1000.0 - t) / 1000.0;
-                    let adaln = self
-                        .transformer
-                        .t_embedder
-                        .forward_dev(t_norm * self.transformer.config.t_scale, s)?;
-                    let step_res = (|| -> Result<Vec<f32>, String> {
-                        let pos_out = self.transformer.forward_step_dev(
-                            &latents,
-                            &pos_layout,
-                            &adaln,
-                            &pos_prep.cap_dev,
-                            s,
-                        )?;
-                        let pred = if let (Some(np), Some(nl)) = (&neg_prep, &neg_layout) {
-                            let neg_out = self.transformer.forward_step_dev(
+                let neg_layout = neg_prep.as_ref().map(|np| {
+                    self.transformer.build_step_layout(
+                        h_lat,
+                        w_lat,
+                        np.cap_len,
+                        &np.cap_pos_ids,
+                    )
+                });
+
+                let loop_res = (|| -> Result<(), String> {
+                    let pos_layout = pos_layout?;
+                    let neg_layout = match neg_layout {
+                        Some(r) => Some(r?),
+                        None => None,
+                    };
+                    for (step_idx, &t) in timesteps.iter().enumerate() {
+                        let t_norm = (1000.0 - t) / 1000.0;
+                        let adaln = self
+                            .transformer
+                            .t_embedder
+                            .forward_dev(t_norm * self.transformer.config.t_scale, s)?;
+                        let step_res = (|| -> Result<Vec<f32>, String> {
+                            let pos_out = self.transformer.forward_step_dev(
                                 &latents,
-                                nl,
+                                &pos_layout,
                                 &adaln,
-                                &np.cap_dev,
+                                &pos_prep.cap_dev,
                                 s,
                             )?;
-                            pos_out
-                                .iter()
-                                .zip(neg_out.iter())
-                                .map(|(&p, &n)| p + req.cfg_scale * (p - n))
-                                .collect()
-                        } else {
-                            pos_out
-                        };
-                        Ok(pred)
-                    })();
-                    s.free_buf(adaln);
-                    let mut pred = step_res?;
-                    if step_idx == 0
-                        && !s.shares_host_memory()
-                        && !tracker_needs_host_weights(&tracker)
-                    {
-                        let _ = self.transformer.release_host_weights();
+                            let pred = if let (Some(np), Some(nl)) = (&neg_prep, &neg_layout) {
+                                let neg_out = self.transformer.forward_step_dev(
+                                    &latents,
+                                    nl,
+                                    &adaln,
+                                    &np.cap_dev,
+                                    s,
+                                )?;
+                                pos_out
+                                    .iter()
+                                    .zip(neg_out.iter())
+                                    .map(|(&p, &n)| p + req.cfg_scale * (p - n))
+                                    .collect()
+                            } else {
+                                pos_out
+                            };
+                            Ok(pred)
+                        })();
+                        s.free_buf(adaln);
+                        let mut pred = step_res?;
+                        if step_idx == 0
+                            && !self.offload_text_encoder
+                            && !s.shares_host_memory()
+                            && !tracker_needs_host_weights(&tracker)
+                        {
+                            let _ = self.transformer.release_host_weights();
+                        }
+                        for v in &mut pred {
+                            *v = -*v;
+                        }
+                        latents = scheduler.step(&pred, step_idx, &latents)?;
                     }
+                    Ok(())
+                })();
+
+                s.free_buf(pos_prep.cap_dev);
+                if let Some(np) = neg_prep {
+                    s.free_buf(np.cap_dev);
+                }
+                loop_res?;
+            } else {
+                for (step_idx, &t) in timesteps.iter().enumerate() {
+                    let t_norm = (1000.0 - t) / 1000.0;
+                    let pos_out = self.transformer.forward_single_with_session(
+                        &latents,
+                        h_lat,
+                        w_lat,
+                        t_norm,
+                        &pos_emb,
+                        pos_len,
+                        None,
+                        &tracker,
+                    )?;
+                    let mut pred = if let Some((neg_len, neg_emb)) = &neg_encoded {
+                        let neg_out = self.transformer.forward_single_with_session(
+                            &latents,
+                            h_lat,
+                            w_lat,
+                            t_norm,
+                            neg_emb,
+                            *neg_len,
+                            None,
+                            &tracker,
+                        )?;
+                        pos_out
+                            .iter()
+                            .zip(neg_out.iter())
+                            .map(|(&p, &n)| p + req.cfg_scale * (p - n))
+                            .collect()
+                    } else {
+                        pos_out
+                    };
                     for v in &mut pred {
                         *v = -*v;
                     }
                     latents = scheduler.step(&pred, step_idx, &latents)?;
                 }
-                Ok(())
-            })();
-
-            s.free_buf(pos_prep.cap_dev);
-            if let Some(np) = neg_prep {
-                s.free_buf(np.cap_dev);
             }
-            loop_res?;
-        } else {
-            for (step_idx, &t) in timesteps.iter().enumerate() {
-                let t_norm = (1000.0 - t) / 1000.0;
-                let pos_out = self.transformer.forward_single_with_session(
-                    &latents,
-                    h_lat,
-                    w_lat,
-                    t_norm,
-                    &pos_emb,
-                    pos_len,
-                    None,
-                    &tracker,
-                )?;
-                let mut pred = if let Some((neg_len, neg_emb)) = &neg_encoded {
-                    let neg_out = self.transformer.forward_single_with_session(
-                        &latents,
-                        h_lat,
-                        w_lat,
-                        t_norm,
-                        neg_emb,
-                        *neg_len,
-                        None,
-                        &tracker,
-                    )?;
-                    pos_out
-                        .iter()
-                        .zip(neg_out.iter())
-                        .map(|(&p, &n)| p + req.cfg_scale * (p - n))
-                        .collect()
-                } else {
-                    pos_out
-                };
-                for v in &mut pred {
-                    *v = -*v;
+            let transformer_ms = t_tr.elapsed().as_millis() as u64;
+
+            // 5. VAE decode (auto-tiled for large latent grids or planner override)
+            let t_vae = Instant::now();
+            if self.offload_text_encoder {
+                if let Some(s) = session.as_mut() {
+                    let _ = s.release_prefix("transformer.");
                 }
-                latents = scheduler.step(&pred, step_idx, &latents)?;
             }
+            let (out_h, out_w, pixels) = self.vae.decode_scaled_with_session_tiled(
+                &latents,
+                h_lat,
+                w_lat,
+                req.vae_tile_size,
+                session.as_mut(),
+                &tracker,
+            )?;
+            let vae_ms = t_vae.elapsed().as_millis() as u64;
+
+            let stage_ms = StageTimings {
+                tokenize_ms,
+                text_encoder_ms,
+                transformer_ms,
+                vae_ms,
+                total_ms: t_total.elapsed().as_millis() as u64,
+            };
+            Ok((out_w as u32, out_h as u32, pixels, seed, stage_ms))
+        })();
+
+        drop(session);
+        if let Some(st) = dev_guard.as_mut() {
+            st.end_request();
         }
-        let transformer_ms = t_tr.elapsed().as_millis() as u64;
-
-        // 5. VAE decode (auto-tiled for large latent grids)
-        let t_vae = Instant::now();
-        let (out_h, out_w, pixels) =
-            self.vae
-                .decode_scaled_with_session(&latents, h_lat, w_lat, session.as_mut(), &tracker)?;
-        let vae_ms = t_vae.elapsed().as_millis() as u64;
-
         drop(dev_guard);
+        let (out_w, out_h, pixels, seed, stage_ms) = run?;
         let fallbacks = tracker.into_inner().unwrap_or_default().into_fallbacks();
-        let stage_ms = StageTimings {
-            tokenize_ms,
-            text_encoder_ms,
-            transformer_ms,
-            vae_ms,
-            total_ms: t_total.elapsed().as_millis() as u64,
-        };
-        Ok((out_w as u32, out_h as u32, pixels, seed, fallbacks, stage_ms))
+        Ok((out_w, out_h, pixels, seed, fallbacks, stage_ms))
     }
 
     /// Runs the full pipeline returning decoded NCHW pixels `[3, H, W]` in `[-1, 1]` plus fallback list.

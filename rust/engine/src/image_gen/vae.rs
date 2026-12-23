@@ -108,7 +108,7 @@ impl Conv2d {
         let h_out = h + 2 * pad - self.kh + 1;
         let w_out = w + 2 * pad - self.kw + 1;
         let mut out = s.alloc_buf(self.c_out * h_out * w_out)?;
-        s.conv2d_nchw_dev(
+        if let Err(e) = s.conv2d_nchw_dev(
             &format!("{}.w", self.key),
             &self.weight,
             &format!("{}.b", self.key),
@@ -122,7 +122,10 @@ impl Conv2d {
             self.kw,
             pad,
             &mut out,
-        )?;
+        ) {
+            s.free_buf(out);
+            return Err(e);
+        }
         Ok(out)
     }
 }
@@ -160,7 +163,7 @@ impl GroupNorm {
         s: &mut BackendSession<'_>,
     ) -> Result<DeviceBuffer, String> {
         let mut out = s.alloc_buf(self.channels * h * w)?;
-        s.group_norm_nchw_dev(
+        if let Err(e) = s.group_norm_nchw_dev(
             &format!("{}.w", self.key),
             &self.weight,
             &format!("{}.b", self.key),
@@ -172,7 +175,10 @@ impl GroupNorm {
             self.groups,
             1e-6,
             &mut out,
-        )?;
+        ) {
+            s.free_buf(out);
+            return Err(e);
+        }
         Ok(out)
     }
 }
@@ -240,29 +246,61 @@ impl ResnetBlock2D {
         s: &mut BackendSession<'_>,
     ) -> Result<DeviceBuffer, String> {
         let n1 = self.norm1.forward_dev(x, h, w, s)?;
-        let mut a1 = s.alloc_buf(self.norm1.channels * h * w)?;
-        s.silu_dev(&n1, self.norm1.channels * h * w, &mut a1)?;
+        let mut a1 = match s.alloc_buf(self.norm1.channels * h * w) {
+            Ok(b) => b,
+            Err(e) => {
+                s.free_buf(n1);
+                return Err(e);
+            }
+        };
+        let silu1 = s.silu_dev(&n1, self.norm1.channels * h * w, &mut a1);
         s.free_buf(n1);
+        if let Err(e) = silu1 {
+            s.free_buf(a1);
+            return Err(e);
+        }
 
-        let c1 = self.conv1.forward_dev(&a1, h, w, 1, s)?;
+        let c1_res = self.conv1.forward_dev(&a1, h, w, 1, s);
         s.free_buf(a1);
+        let c1 = c1_res?;
 
-        let n2 = self.norm2.forward_dev(&c1, h, w, s)?;
+        let n2_res = self.norm2.forward_dev(&c1, h, w, s);
         s.free_buf(c1);
+        let n2 = n2_res?;
 
-        let mut a2 = s.alloc_buf(self.norm2.channels * h * w)?;
-        s.silu_dev(&n2, self.norm2.channels * h * w, &mut a2)?;
+        let mut a2 = match s.alloc_buf(self.norm2.channels * h * w) {
+            Ok(b) => b,
+            Err(e) => {
+                s.free_buf(n2);
+                return Err(e);
+            }
+        };
+        let silu2 = s.silu_dev(&n2, self.norm2.channels * h * w, &mut a2);
         s.free_buf(n2);
+        if let Err(e) = silu2 {
+            s.free_buf(a2);
+            return Err(e);
+        }
 
-        let mut c2 = self.conv2.forward_dev(&a2, h, w, 1, s)?;
+        let c2_res = self.conv2.forward_dev(&a2, h, w, 1, s);
         s.free_buf(a2);
+        let mut c2 = c2_res?;
 
-        if let Some(sc) = &self.conv_shortcut {
-            let res = sc.forward_dev(x, h, w, 0, s)?;
-            s.residual_add_dev(&mut c2, &res, self.conv2.c_out * h * w, 1.0)?;
-            s.free_buf(res);
+        let add_res = if let Some(sc) = &self.conv_shortcut {
+            match sc.forward_dev(x, h, w, 0, s) {
+                Ok(res) => {
+                    let r = s.residual_add_dev(&mut c2, &res, self.conv2.c_out * h * w, 1.0);
+                    s.free_buf(res);
+                    r
+                }
+                Err(e) => Err(e),
+            }
         } else {
-            s.residual_add_dev(&mut c2, x, self.conv2.c_out * h * w, 1.0)?;
+            s.residual_add_dev(&mut c2, x, self.conv2.c_out * h * w, 1.0)
+        };
+        if let Err(e) = add_res {
+            s.free_buf(c2);
+            return Err(e);
         }
         Ok(c2)
     }
@@ -343,34 +381,108 @@ impl MidAttention {
         let hw = h * w;
         let elems = c * hw;
         let normed = self.group_norm.forward_dev(x, h, w, s)?;
-        let mut seq_in = s.alloc_buf(elems)?;
-        s.transpose_2d_dev(&normed, c, hw, &mut seq_in)?;
+        let mut seq_in = match s.alloc_buf(elems) {
+            Ok(b) => b,
+            Err(e) => {
+                s.free_buf(normed);
+                return Err(e);
+            }
+        };
+        let tr1 = s.transpose_2d_dev(&normed, c, hw, &mut seq_in);
         s.free_buf(normed);
+        if let Err(e) = tr1 {
+            s.free_buf(seq_in);
+            return Err(e);
+        }
 
-        let mut q = s.alloc_buf(elems)?;
-        let mut k = s.alloc_buf(elems)?;
-        let mut v = s.alloc_buf(elems)?;
-        s.raw_linear_dev(&format!("{}.to_q", self.key), &self.to_q_w, &self.to_q_b, c, c, &seq_in, hw, &mut q)?;
-        s.raw_linear_dev(&format!("{}.to_k", self.key), &self.to_k_w, &self.to_k_b, c, c, &seq_in, hw, &mut k)?;
-        s.raw_linear_dev(&format!("{}.to_v", self.key), &self.to_v_w, &self.to_v_b, c, c, &seq_in, hw, &mut v)?;
+        let qkv_res = (|| -> Result<(DeviceBuffer, DeviceBuffer, DeviceBuffer), String> {
+            let mut q = s.alloc_buf(elems)?;
+            let mut k = match s.alloc_buf(elems) {
+                Ok(b) => b,
+                Err(e) => {
+                    s.free_buf(q);
+                    return Err(e);
+                }
+            };
+            let mut v = match s.alloc_buf(elems) {
+                Ok(b) => b,
+                Err(e) => {
+                    s.free_buf(q);
+                    s.free_buf(k);
+                    return Err(e);
+                }
+            };
+            let r = s
+                .raw_linear_dev(&format!("{}.to_q", self.key), &self.to_q_w, &self.to_q_b, c, c, &seq_in, hw, &mut q)
+                .and_then(|()| {
+                    s.raw_linear_dev(&format!("{}.to_k", self.key), &self.to_k_w, &self.to_k_b, c, c, &seq_in, hw, &mut k)
+                })
+                .and_then(|()| {
+                    s.raw_linear_dev(&format!("{}.to_v", self.key), &self.to_v_w, &self.to_v_b, c, c, &seq_in, hw, &mut v)
+                });
+            if let Err(e) = r {
+                s.free_buf(q);
+                s.free_buf(k);
+                s.free_buf(v);
+                return Err(e);
+            }
+            Ok((q, k, v))
+        })();
         s.free_buf(seq_in);
+        let (q, k, v) = qkv_res?;
 
-        let mut attn = s.alloc_buf(elems)?;
-        s.attn_bidirectional_dev(&q, &k, &v, hw, 1, 1, c, &mut attn)?;
+        let attn_res = match s.alloc_buf(elems) {
+            Ok(mut attn) => match s.attn_bidirectional_dev(&q, &k, &v, hw, 1, 1, c, &mut attn) {
+                Ok(()) => Ok(attn),
+                Err(e) => {
+                    s.free_buf(attn);
+                    Err(e)
+                }
+            },
+            Err(e) => Err(e),
+        };
         s.free_buf(q);
         s.free_buf(k);
         s.free_buf(v);
+        let attn = attn_res?;
 
-        let mut out_seq = s.alloc_buf(elems)?;
-        s.raw_linear_dev(&format!("{}.to_out", self.key), &self.to_out_w, &self.to_out_b, c, c, &attn, hw, &mut out_seq)?;
+        let out_seq_res = match s.alloc_buf(elems) {
+            Ok(mut out_seq) => match s.raw_linear_dev(
+                &format!("{}.to_out", self.key),
+                &self.to_out_w,
+                &self.to_out_b,
+                c,
+                c,
+                &attn,
+                hw,
+                &mut out_seq,
+            ) {
+                Ok(()) => Ok(out_seq),
+                Err(e) => {
+                    s.free_buf(out_seq);
+                    Err(e)
+                }
+            },
+            Err(e) => Err(e),
+        };
         s.free_buf(attn);
+        let out_seq = out_seq_res?;
 
-        let mut res = s.alloc_buf(elems)?;
-        s.transpose_2d_dev(&out_seq, hw, c, &mut res)?;
+        let res_r = match s.alloc_buf(elems) {
+            Ok(mut res) => match s
+                .transpose_2d_dev(&out_seq, hw, c, &mut res)
+                .and_then(|()| s.residual_add_dev(&mut res, x, elems, 1.0))
+            {
+                Ok(()) => Ok(res),
+                Err(e) => {
+                    s.free_buf(res);
+                    Err(e)
+                }
+            },
+            Err(e) => Err(e),
+        };
         s.free_buf(out_seq);
-
-        s.residual_add_dev(&mut res, x, elems, 1.0)?;
-        Ok(res)
+        res_r
     }
 }
 
@@ -488,12 +600,26 @@ impl AutoencoderKl {
         session: Option<&mut BackendSession<'_>>,
         tracker: &Mutex<DeviceTracker>,
     ) -> Result<(usize, usize, Vec<f32>), String> {
-        if h_lat > Self::DEFAULT_TILE_SIZE || w_lat > Self::DEFAULT_TILE_SIZE {
+        self.decode_scaled_with_session_tiled(latents, h_lat, w_lat, None, session, tracker)
+    }
+
+    /// Like [`Self::decode_scaled_with_session`], honoring an optional planner-selected `tile_override`.
+    pub fn decode_scaled_with_session_tiled(
+        &self,
+        latents: &[f32],
+        h_lat: usize,
+        w_lat: usize,
+        tile_override: Option<usize>,
+        session: Option<&mut BackendSession<'_>>,
+        tracker: &Mutex<DeviceTracker>,
+    ) -> Result<(usize, usize, Vec<f32>), String> {
+        let tile = tile_override.unwrap_or(Self::DEFAULT_TILE_SIZE);
+        if h_lat > tile || w_lat > tile {
             return self.decode_tiled_scaled_with_session(
                 latents,
                 h_lat,
                 w_lat,
-                Self::DEFAULT_TILE_SIZE,
+                tile,
                 Self::DEFAULT_TILE_OVERLAP,
                 session,
                 tracker,
@@ -652,60 +778,94 @@ impl AutoencoderKl {
             let mut h = h_lat;
             let mut w = w_lat;
             let z_in = s.upload_new(latents)?;
-            let mut x = if let Some(pq) = &self.post_quant_conv {
-                let y = pq.forward_dev(&z_in, h, w, 0, s)?;
+            let mut x = Some(if let Some(pq) = &self.post_quant_conv {
+                let y = pq.forward_dev(&z_in, h, w, 0, s);
                 s.free_buf(z_in);
-                y
+                y?
             } else {
                 z_in
-            };
-            let next = self.conv_in.forward_dev(&x, h, w, 1, s)?;
-            s.free_buf(x);
-            x = next;
+            });
+            let run = (|| -> Result<Vec<f32>, String> {
+                let cur = x.take().unwrap();
+                let next_r = self.conv_in.forward_dev(&cur, h, w, 1, s);
+                s.free_buf(cur);
+                x = Some(next_r?);
 
-            let next = self.mid_resnets[0].forward_dev(&x, h, w, s)?;
-            s.free_buf(x);
-            x = next;
+                let cur = x.take().unwrap();
+                let next_r = self.mid_resnets[0].forward_dev(&cur, h, w, s);
+                s.free_buf(cur);
+                x = Some(next_r?);
 
-            if let Some(attn) = &self.mid_attn {
-                let next = attn.forward_dev(&x, h, w, s)?;
-                s.free_buf(x);
-                x = next;
-            }
-
-            let next = self.mid_resnets[1].forward_dev(&x, h, w, s)?;
-            s.free_buf(x);
-            x = next;
-
-            for block in &self.up_blocks {
-                for r in &block.resnets {
-                    let next = r.forward_dev(&x, h, w, s)?;
-                    s.free_buf(x);
-                    x = next;
+                if let Some(attn) = &self.mid_attn {
+                    let cur = x.take().unwrap();
+                    let next_r = attn.forward_dev(&cur, h, w, s);
+                    s.free_buf(cur);
+                    x = Some(next_r?);
                 }
-                if let Some(up) = &block.upsampler {
-                    let mut up_buf = s.alloc_buf(up.c_in * (h * 2) * (w * 2))?;
-                    s.upsample_nearest_2x_dev(&x, up.c_in, h, w, &mut up_buf)?;
-                    s.free_buf(x);
-                    h *= 2;
-                    w *= 2;
-                    let next = up.forward_dev(&up_buf, h, w, 1, s)?;
-                    s.free_buf(up_buf);
-                    x = next;
+
+                let cur = x.take().unwrap();
+                let next_r = self.mid_resnets[1].forward_dev(&cur, h, w, s);
+                s.free_buf(cur);
+                x = Some(next_r?);
+
+                for block in &self.up_blocks {
+                    for r in &block.resnets {
+                        let cur = x.take().unwrap();
+                        let next_r = r.forward_dev(&cur, h, w, s);
+                        s.free_buf(cur);
+                        x = Some(next_r?);
+                    }
+                    if let Some(up) = &block.upsampler {
+                        let cur = x.take().unwrap();
+                        let mut up_buf = match s.alloc_buf(up.c_in * (h * 2) * (w * 2)) {
+                            Ok(b) => b,
+                            Err(e) => {
+                                s.free_buf(cur);
+                                return Err(e);
+                            }
+                        };
+                        let up_r = s.upsample_nearest_2x_dev(&cur, up.c_in, h, w, &mut up_buf);
+                        s.free_buf(cur);
+                        if let Err(e) = up_r {
+                            s.free_buf(up_buf);
+                            return Err(e);
+                        }
+                        h *= 2;
+                        w *= 2;
+                        let next_r = up.forward_dev(&up_buf, h, w, 1, s);
+                        s.free_buf(up_buf);
+                        x = Some(next_r?);
+                    }
                 }
+
+                let cur = x.take().unwrap();
+                let normed_r = self.conv_norm_out.forward_dev(&cur, h, w, s);
+                s.free_buf(cur);
+                let normed = normed_r?;
+                let mut act = match s.alloc_buf(self.conv_norm_out.channels * h * w) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        s.free_buf(normed);
+                        return Err(e);
+                    }
+                };
+                let act_r = s.silu_dev(&normed, self.conv_norm_out.channels * h * w, &mut act);
+                s.free_buf(normed);
+                if let Err(e) = act_r {
+                    s.free_buf(act);
+                    return Err(e);
+                }
+                let out_r = self.conv_out.forward_dev(&act, h, w, 1, s);
+                s.free_buf(act);
+                let out_dev = out_r?;
+                let pixels = s.download_f32(&out_dev, self.config.out_channels * h * w);
+                s.free_buf(out_dev);
+                pixels
+            })();
+            if let Some(rem) = x.take() {
+                s.free_buf(rem);
             }
-
-            let normed = self.conv_norm_out.forward_dev(&x, h, w, s)?;
-            s.free_buf(x);
-            let mut act = s.alloc_buf(self.conv_norm_out.channels * h * w)?;
-            s.silu_dev(&normed, self.conv_norm_out.channels * h * w, &mut act)?;
-            s.free_buf(normed);
-            let out_dev = self.conv_out.forward_dev(&act, h, w, 1, s)?;
-            s.free_buf(act);
-
-            let pixels = s.download_f32(&out_dev, self.config.out_channels * h * w)?;
-            s.free_buf(out_dev);
-            return Ok((h, w, pixels));
+            return run.map(|pixels| (h, w, pixels));
         }
 
         // Pure CPU reference path.

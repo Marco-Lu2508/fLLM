@@ -430,12 +430,13 @@ fn flux_memory_plan_includes_t5_and_host_weight_release() {
     drop(pipe);
     assert_eq!(counts.live_buffers.load(Ordering::Relaxed), 0);
 
-    // Offloaded mode keeps both text_encoder and text_encoder_2 host copies alive.
+    // Offloaded mode keeps transformer, text_encoder, and text_encoder_2 host copies alive so
+    // repeat requests can evict transformer before re-uploading the encoders.
     let p_off = FluxPipeline::load_with_offload(&dir, WeightQuant::F32, true).unwrap();
     let (fake2, counts2) = CountingBackend::new();
     let backend2: Arc<dyn Backend> = Arc::new(fake2);
     let _ = p_off.generate_pixels(&req, Some(&backend2), "counting-cpu:0").unwrap();
-    assert!(p_off.transformer.is_host_released());
+    assert!(!p_off.transformer.is_host_released());
     assert!(!p_off.text_encoder.is_host_released());
     assert!(!p_off.text_encoder_2.is_host_released());
     drop(p_off);

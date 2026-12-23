@@ -116,6 +116,7 @@ pub(in crate::server) async fn images_generations(
                 seed,
                 max_sequence_length,
                 initial_latents: None,
+                vae_tile_size: None,
             };
             let out = crate::image_gen::generate_with_cache(&req, &mut guard)?;
             let id = format!("img_{}", new_id("gen"));

@@ -257,6 +257,45 @@ pub fn component_param_elements(dir: &Path) -> Result<(u64, u64), String> {
     Ok((matrix_elems, other_elems))
 }
 
+/// Reads safetensors headers only and returns `(name, shape)` for every tensor in a component directory.
+pub fn component_tensor_shapes(dir: &Path) -> Result<Vec<(String, Vec<usize>)>, String> {
+    let (files, _) = component_safetensors_files(dir)?;
+    let mut out = Vec::new();
+    for file in files {
+        let mut f = fs::File::open(&file).map_err(|e| format!("open {}: {e}", file.display()))?;
+        let mut len_buf = [0u8; 8];
+        std::io::Read::read_exact(&mut f, &mut len_buf)
+            .map_err(|e| format!("read header len {}: {e}", file.display()))?;
+        let hdr_len = u64::from_le_bytes(len_buf) as usize;
+        if hdr_len > 64 * 1024 * 1024 {
+            return Err(format!("safetensors header too large ({hdr_len} bytes) in {}", file.display()));
+        }
+        let mut hdr = vec![0u8; hdr_len];
+        std::io::Read::read_exact(&mut f, &mut hdr)
+            .map_err(|e| format!("read header {}: {e}", file.display()))?;
+        let val: Value =
+            serde_json::from_slice(&hdr).map_err(|e| format!("parse header {}: {e}", file.display()))?;
+        let obj = val
+            .as_object()
+            .ok_or_else(|| format!("invalid header object in {}", file.display()))?;
+        for (name, meta) in obj {
+            if name == "__metadata__" {
+                continue;
+            }
+            let Some(shape) = meta.get("shape").and_then(Value::as_array) else {
+                continue;
+            };
+            let dims: Vec<usize> = shape
+                .iter()
+                .filter_map(Value::as_u64)
+                .map(|d| d as usize)
+                .collect();
+            out.push((name.clone(), dims));
+        }
+    }
+    Ok(out)
+}
+
 /// Validates a shard filename against path traversal.
 fn validate_shard_name(name: &str) -> Result<(), String> {
     if name.is_empty() || name.contains('/') || name.contains('\\') || name.contains("..") {

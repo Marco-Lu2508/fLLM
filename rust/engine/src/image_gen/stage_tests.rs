@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
 
 use fllm_checkpoint::safetensors;
@@ -1446,12 +1447,16 @@ fn point_6_release_host_weights_keeps_device_generation_working() {
     drop(pipe);
     assert_eq!(counts.live_buffers.load(Ordering::Relaxed), 0);
 
-    // 2. With offload_text_encoder=true, transformer host copy is released while text_encoder stays in host RAM.
+    // 2. With offload_text_encoder=true, both transformer and text_encoder keep host weights so
+    // request #2 can release transformer.* from VRAM before re-uploading text_encoder.*.
     let p_off = ZImagePipeline::load_with_offload(&dir, WeightQuant::F32, true).unwrap();
     let (fake2, counts2) = CountingBackend::new();
     let backend2: Arc<dyn Backend> = Arc::new(fake2);
     let _ = p_off.generate_pixels(&req, Some(&backend2), "counting-cpu:0").unwrap();
-    assert!(p_off.transformer.is_host_released());
+    assert!(
+        !p_off.transformer.is_host_released(),
+        "offloaded pipeline must retain transformer host weights so repeat prompts can evict transformer before re-uploading text_encoder"
+    );
     assert!(
         !p_off.text_encoder.is_host_released(),
         "offloaded text_encoder must retain host weights so it can re-upload on the next prompt"
@@ -1460,4 +1465,396 @@ fn point_6_release_host_weights_keeps_device_generation_working() {
     drop(p_off);
     assert_eq!(counts2.live_buffers.load(Ordering::Relaxed), 0);
 }
+
+#[derive(Default)]
+struct BudgetState {
+    cap_bytes: AtomicU64,
+    used_bytes: AtomicU64,
+    peak_bytes: AtomicU64,
+    live_buffers: AtomicUsize,
+    fail_on_alloc: Mutex<Option<usize>>,
+}
+
+impl BudgetState {
+    fn new(cap_bytes: u64) -> Self {
+        Self {
+            cap_bytes: AtomicU64::new(cap_bytes),
+            ..Default::default()
+        }
+    }
+
+    fn try_reserve(&self, bytes: u64) -> Result<(), BackendError> {
+        {
+            let mut countdown = self.fail_on_alloc.lock().unwrap();
+            if let Some(left) = countdown.as_mut() {
+                if *left == 0 {
+                    *countdown = None;
+                    return Err(BackendError::OutOfMemory {
+                        requested: bytes as usize,
+                        available: 0,
+                    });
+                }
+                *left -= 1;
+            }
+        }
+        let cap = self.cap_bytes.load(Ordering::Relaxed);
+        let mut cur = self.used_bytes.load(Ordering::Relaxed);
+        loop {
+            let next = cur.saturating_add(bytes);
+            if next > cap {
+                return Err(BackendError::OutOfMemory {
+                    requested: bytes as usize,
+                    available: cap.saturating_sub(cur) as usize,
+                });
+            }
+            match self.used_bytes.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::SeqCst,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => {
+                    let mut peak = self.peak_bytes.load(Ordering::Relaxed);
+                    while next > peak {
+                        match self.peak_bytes.compare_exchange_weak(
+                            peak,
+                            next,
+                            Ordering::Relaxed,
+                            Ordering::Relaxed,
+                        ) {
+                            Ok(_) => break,
+                            Err(actual) => peak = actual,
+                        }
+                    }
+                    return Ok(());
+                }
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    fn release(&self, bytes: u64) {
+        self.used_bytes.fetch_sub(bytes, Ordering::SeqCst);
+    }
+
+    fn free_bytes(&self) -> u64 {
+        let cap = self.cap_bytes.load(Ordering::Relaxed);
+        let used = self.used_bytes.load(Ordering::Relaxed);
+        cap.saturating_sub(used)
+    }
+}
+
+struct BudgetBackend {
+    inner: CpuBackend,
+    state: Arc<BudgetState>,
+}
+
+impl BudgetBackend {
+    fn new(cap_bytes: u64) -> (Self, Arc<BudgetState>) {
+        let state = Arc::new(BudgetState::new(cap_bytes));
+        (
+            Self {
+                inner: CpuBackend::new(),
+                state: Arc::clone(&state),
+            },
+            state,
+        )
+    }
+}
+
+impl Backend for BudgetBackend {
+    fn name(&self) -> &str {
+        "budget-cpu"
+    }
+    fn device_id(&self) -> usize {
+        0
+    }
+    fn capabilities(&self) -> &BackendCapabilities {
+        self.inner.capabilities()
+    }
+    fn create_stream(&self) -> Result<Box<dyn Stream>, BackendError> {
+        self.inner.create_stream()
+    }
+    fn allocate_buffer(&self, size: usize) -> Result<DeviceBuffer, BackendError> {
+        self.state.try_reserve(size as u64)?;
+        match self.inner.allocate_buffer(size) {
+            Ok(buf) => {
+                self.state.live_buffers.fetch_add(1, Ordering::SeqCst);
+                Ok(buf)
+            }
+            Err(e) => {
+                self.state.release(size as u64);
+                Err(e)
+            }
+        }
+    }
+    fn free_buffer(&self, buffer: DeviceBuffer) -> Result<(), BackendError> {
+        let size = buffer.size as u64;
+        let res = self.inner.free_buffer(buffer);
+        self.state.live_buffers.fetch_sub(1, Ordering::SeqCst);
+        self.state.release(size);
+        res
+    }
+    fn upload_weight(
+        &self,
+        name: &str,
+        raw_bytes: &[u8],
+        quant_type: QuantType,
+        rows: usize,
+        cols: usize,
+        bias: Option<&[f32]>,
+    ) -> Result<DeviceWeight, BackendError> {
+        let bias_bytes = bias.map_or(0u64, |b| (b.len() * 4) as u64);
+        let w_bytes = raw_bytes.len() as u64;
+        self.state.try_reserve(w_bytes)?;
+        if bias_bytes > 0 {
+            if let Err(e) = self.state.try_reserve(bias_bytes) {
+                self.state.release(w_bytes);
+                return Err(e);
+            }
+        }
+        match self.inner.upload_weight(name, raw_bytes, quant_type, rows, cols, bias) {
+            Ok(w) => {
+                let n = 1 + usize::from(w.bias.is_some());
+                self.state.live_buffers.fetch_add(n, Ordering::SeqCst);
+                Ok(w)
+            }
+            Err(e) => {
+                self.state.release(w_bytes + bias_bytes);
+                Err(e)
+            }
+        }
+    }
+    fn allocate_kv_cache(
+        &self,
+        layers: usize,
+        pool_blocks: usize,
+        block_size: usize,
+        kv_heads: usize,
+        head_dim: usize,
+        value_dim: usize,
+        kv_kind: i32,
+    ) -> Result<DeviceKvCache, BackendError> {
+        self.inner.allocate_kv_cache(
+            layers, pool_blocks, block_size, kv_heads, head_dim, value_dim, kv_kind,
+        )
+    }
+}
+
+#[test]
+fn memory_cuda_device_weight_bytes_matches_real_layouts() {
+    use crate::backend::cuda_device_weight_bytes;
+    let (rows, cols) = (512usize, 512usize);
+    // Q4_K with Marlin enabled on sm_89 (L4): dual raw (0.5625) + Marlin (0.625) = 1.1875 bytes/weight
+    let q4k_dual = cuda_device_weight_bytes(QuantType::Q4_K, rows, cols, 89, false, false, true, true);
+    assert_eq!(q4k_dual, (rows * cols * 19 / 16) as u64, "Q4_K dual Marlin must be 1.1875 B/elem");
+    // Q4_K without Marlin: raw 144/256 = 0.5625 B/elem
+    let q4k_raw = cuda_device_weight_bytes(QuantType::Q4_K, rows, cols, 89, false, false, false, true);
+    assert_eq!(q4k_raw, (rows * (cols / 256) * 144) as u64);
+    // Q8_0 Marlin on sm_89: align256(rows*cols) + (cols/32)*rows*2
+    let q8_marlin = cuda_device_weight_bytes(QuantType::Q8_0, rows, cols, 89, false, false, true, true);
+    let q8_expected = ((rows * cols).div_ceil(256) * 256 + (cols / 32) * rows * 2) as u64;
+    assert_eq!(q8_marlin, q8_expected);
+    // Q8_0 non-Marlin (e.g. BF16 activations or ROCm) with cols=300 padded to 512 (16 blocks)
+    let q8_padded = cuda_device_weight_bytes(QuantType::Q8_0, 128, 320, 89, true, false, false, false);
+    assert_eq!(q8_padded, (128 * 16 * 34) as u64);
+    // Q6_K padded from 210 to 224 bytes per super-block
+    let q6k = cuda_device_weight_bytes(QuantType::Q6_K, 256, 512, 89, false, false, false, false);
+    assert_eq!(q6k, (256 * 2 * 224) as u64);
+    // BF16 and F16 stay 2 B/elem; F32 is 4 B/elem
+    assert_eq!(cuda_device_weight_bytes(QuantType::BF16, rows, cols, 75, false, false, true, true), (rows * cols * 2) as u64);
+    assert_eq!(cuda_device_weight_bytes(QuantType::F32, rows, cols, 89, false, false, true, true), (rows * cols * 4) as u64);
+}
+
+#[test]
+fn memory_activation_planning_selects_tiling_offload_and_smaller_quant() {
+    let dir = fixture_dir();
+    let small = super::plan_image_memory(&dir, Some(WeightQuant::BF16), Some(512 << 20), None, None, 16, 16, 32).unwrap();
+    let large = super::plan_image_memory(&dir, Some(WeightQuant::BF16), Some(512 << 20), None, None, 1024, 1024, 256).unwrap();
+    assert!(
+        large.activation_bytes > small.activation_bytes * 100,
+        "1024x1024 activations ({}) must dwarf 16x16 ({})",
+        large.activation_bytes,
+        small.activation_bytes
+    );
+    assert!(large.vae_act_bytes > 0 && large.transformer_act_bytes > 0);
+    // Plenty of budget fits untiled BF16 resident.
+    let untiled_peak = large.total_host_bytes + large.activation_bytes;
+    let fits_untiled = super::plan_image_memory(&dir, Some(WeightQuant::BF16), Some((untiled_peak as f64 * 1.15) as u64), None, None, 1024, 1024, 256).unwrap();
+    assert_eq!(fits_untiled.vae_tile_size, None);
+    assert!(!fits_untiled.offload_text_encoder);
+    // Tight budget below `total_host + peak_act` (at 16x16 where weights dominate) must trigger offload.
+    let small_f32 = super::plan_image_memory(&dir, Some(WeightQuant::F32), None, None, None, 16, 16, 32).unwrap();
+    let tight_for_resident = ((small_f32.transformer_bytes + small_f32.vae_bytes + small_f32.activation_bytes) as f64 * 1.15) as u64;
+    let replanned = super::plan_image_memory(&dir, Some(WeightQuant::F32), Some(tight_for_resident), None, None, 16, 16, 32).unwrap();
+    assert!(
+        replanned.offload_text_encoder,
+        "tight budget must trigger offload_text_encoder, got: {replanned:?}"
+    );
+    // Test automatic VAE tiling using the actual tiny fixture dimensions where untiled VAE dominates.
+    let vae_untiled = super::estimate_vae_act_bytes(&dir.join("vae"), 160, 160, None).2;
+    let vae_tiled_32 = super::estimate_vae_act_bytes(&dir.join("vae"), 160, 160, Some(32)).2;
+    assert!(
+        vae_tiled_32 < vae_untiled,
+        "tile_size=32 ({vae_tiled_32}) must use less VAE memory than default tile=64 ({vae_untiled})"
+    );
+    // When requested=None and budget is tighter than BF16, planner downgrades to Q8_0 or Q4_K.
+    let w_bf16 = super::plan_image_memory(&dir, Some(WeightQuant::BF16), None, None, None, 16, 16, 32).unwrap();
+    let cap_below_bf16 = (w_bf16.total_host_bytes as f64 * 0.95) as u64;
+    let downgraded = super::plan_image_memory(&dir, None, Some(cap_below_bf16), None, None, 16, 16, 32).unwrap();
+    assert!(
+        matches!(downgraded.quant, WeightQuant::Q8_0 | WeightQuant::Q4K),
+        "expected downgrade below BF16, got {:?}",
+        downgraded.quant
+    );
+}
+
+#[test]
+fn memory_budget_backend_offload_second_request_replan_prune_and_error_recovery() {
+    let dir = fixture_dir();
+    let req_small = ImageRequest {
+        prompt: "red cat".into(),
+        model: Some(dir.to_str().unwrap().to_owned()),
+        width: 16,
+        height: 16,
+        steps: 2,
+        cfg_scale: 0.0,
+        max_sequence_length: 32,
+        seed: Some(11),
+        ..Default::default()
+    };
+
+    // 1. Second request with offload_text_encoder=true under a hard cap SMALLER than resident total!
+    let f32_plan = super::plan_image_memory(&dir, Some(WeightQuant::F32), None, None, None, 16, 16, 32).unwrap();
+    // Measure exact peak of offloaded mode on an unbounded BudgetBackend first, then cap right above it
+    // (strictly below the non-offloaded peak so resident mode MUST fail with OutOfMemory).
+    let (probe_be, probe_state) = BudgetBackend::new(64 << 20);
+    let probe_arc: Arc<dyn Backend> = Arc::new(probe_be);
+    let p_probe = ZImagePipeline::load_with_offload(&dir, WeightQuant::F32, true).unwrap();
+    p_probe.generate_pixels(&req_small, Some(&probe_arc), "budget-cpu:0").unwrap();
+    let off_peak = probe_state.peak_bytes.load(Ordering::Relaxed);
+    drop(p_probe);
+
+    let (res_probe, res_state) = BudgetBackend::new(64 << 20);
+    let res_arc: Arc<dyn Backend> = Arc::new(res_probe);
+    let p_res = ZImagePipeline::load_with_offload(&dir, WeightQuant::F32, false).unwrap();
+    p_res.generate_pixels(&req_small, Some(&res_arc), "budget-cpu:0").unwrap();
+    let res_peak = res_state.peak_bytes.load(Ordering::Relaxed);
+    drop(p_res);
+
+    assert!(
+        off_peak < res_peak,
+        "offloaded peak ({off_peak}) must be strictly smaller than resident peak ({res_peak})"
+    );
+    let cap_offload = off_peak + 1024;
+    assert!(cap_offload < res_peak, "cap {cap_offload} must reject resident mode ({res_peak})");
+
+    // Resident mode MUST OOM under cap_offload.
+    let (res_fail_be, _) = BudgetBackend::new(cap_offload);
+    let res_fail_arc: Arc<dyn Backend> = Arc::new(res_fail_be);
+    let p_fail = ZImagePipeline::load_with_offload(&dir, WeightQuant::F32, false).unwrap();
+    let res_err = p_fail
+        .generate_pixels(&req_small, Some(&res_fail_arc), "budget-cpu:0")
+        .expect_err("resident mode must OOM under offload-sized cap");
+    assert!(res_err.contains("Out of memory"), "got: {res_err}");
+    drop(p_fail);
+
+    // Offloaded mode MUST succeed on BOTH request #1 AND request #2 under the same cap!
+    let (budget, bstate) = BudgetBackend::new(cap_offload);
+    let backend: Arc<dyn Backend> = Arc::new(budget);
+    let pipe = ZImagePipeline::load_with_offload(&dir, WeightQuant::F32, true).unwrap();
+    pipe.generate_pixels(&req_small, Some(&backend), "budget-cpu:0").unwrap();
+    pipe.generate_pixels(&req_small, Some(&backend), "budget-cpu:0").unwrap();
+    assert!(
+        bstate.peak_bytes.load(Ordering::Relaxed) <= cap_offload,
+        "peak {} exceeded cap {cap_offload}",
+        bstate.peak_bytes.load(Ordering::Relaxed)
+    );
+    assert!(f32_plan.total_host_bytes > 0);
+    drop(pipe);
+    assert_eq!(bstate.live_buffers.load(Ordering::SeqCst), 0);
+    assert_eq!(bstate.used_bytes.load(Ordering::SeqCst), 0);
+
+    // 2. Scratch & RoPE pruning across different image sizes and prompt lengths.
+    let (prune_be, prune_state) = BudgetBackend::new(64 << 20);
+    let prune_arc: Arc<dyn Backend> = Arc::new(prune_be);
+    let pipe_p = ZImagePipeline::load(&dir, WeightQuant::F32).unwrap();
+    let req_big = ImageRequest {
+        width: 32,
+        height: 32,
+        max_sequence_length: 64,
+        prompt: "a very long descriptive prompt about a green frog sitting on a lily pad in sunshine".into(),
+        ..req_small.clone()
+    };
+    pipe_p.generate_pixels(&req_small, Some(&prune_arc), "budget-cpu:0").unwrap();
+    let used_after_small = prune_state.used_bytes.load(Ordering::SeqCst);
+    let live_after_small = prune_state.live_buffers.load(Ordering::SeqCst);
+    pipe_p.generate_pixels(&req_big, Some(&prune_arc), "budget-cpu:0").unwrap();
+    // Run the small size again: all large scratch/RoPE buffers from req_big must be pruned!
+    pipe_p.generate_pixels(&req_small, Some(&prune_arc), "budget-cpu:0").unwrap();
+    let used_after_return = prune_state.used_bytes.load(Ordering::SeqCst);
+    let live_after_return = prune_state.live_buffers.load(Ordering::SeqCst);
+    assert_eq!(
+        (live_after_return, used_after_return),
+        (live_after_small, used_after_small),
+        "unused scratch buffers from larger request must be pruned (before: {live_after_small} bufs/{used_after_small} B, after: {live_after_return} bufs/{used_after_return} B)"
+    );
+
+    // 3. Error rollback: inject mid-request OOM after warm-up and verify zero leaked bytes + recovery.
+    let used_before_err = prune_state.used_bytes.load(Ordering::SeqCst);
+    let live_before_err = prune_state.live_buffers.load(Ordering::SeqCst);
+    *prune_state.fail_on_alloc.lock().unwrap() = Some(3);
+    let err = pipe_p
+        .generate_pixels(&req_small, Some(&prune_arc), "budget-cpu:0")
+        .expect_err("injected OOM must fail the request");
+    assert!(err.contains("Out of memory"), "got: {err}");
+    // end_request() also prunes scratch buffers that the aborted request never reached.
+    assert!(
+        prune_state.live_buffers.load(Ordering::SeqCst) <= live_before_err,
+        "failed request must not leak buffers (before: {live_before_err}, after: {})",
+        prune_state.live_buffers.load(Ordering::SeqCst)
+    );
+    assert!(
+        prune_state.used_bytes.load(Ordering::SeqCst) <= used_before_err,
+        "failed request must not leak bytes (before: {used_before_err}, after: {})",
+        prune_state.used_bytes.load(Ordering::SeqCst)
+    );
+    // Next request after the failed one succeeds cleanly and restores exact steady-state usage.
+    pipe_p.generate_pixels(&req_small, Some(&prune_arc), "budget-cpu:0").unwrap();
+    assert_eq!(prune_state.live_buffers.load(Ordering::SeqCst), live_before_err);
+    assert_eq!(prune_state.used_bytes.load(Ordering::SeqCst), used_before_err);
+    drop(pipe_p);
+    assert_eq!(prune_state.used_bytes.load(Ordering::SeqCst), 0);
+
+    // 4. ImageEngineCache replans cleanly when a later request needs more memory than the loaded plan.
+    let (cache_be, cache_state) = BudgetBackend::new(64 << 20);
+    let cache_arc: Arc<dyn Backend> = Arc::new(cache_be);
+    let mut cache = super::ImageEngineCache::new(Some(("budget-cpu:0".to_owned(), cache_arc)));
+    // First request at 16x16 fits BF16 resident with plenty of headroom.
+    let out1 = super::generate_with_cache_and_memory(&req_small, &mut cache, |_| {
+        (Some(cache_state.free_bytes()), Some(64 << 20))
+    })
+    .unwrap();
+    assert_eq!((out1.width, out1.height, out1.weight_quant.as_str()), (16, 16, "bf16"));
+    // Second request at 32x32 with artificially tight remaining free memory triggers replan!
+    let mut probe_calls = 0usize;
+    let out2 = super::generate_with_cache_and_memory(&req_big, &mut cache, |_| {
+        probe_calls += 1;
+        if probe_calls == 1 {
+            // Remaining free memory looks too small to grow in-place -> forces drop & replan.
+            (Some(1024), Some(64 << 20))
+        } else {
+            (Some(cache_state.free_bytes()), Some(64 << 20))
+        }
+    })
+    .unwrap();
+    assert_eq!((out2.width, out2.height), (32, 32));
+    assert!(probe_calls >= 2, "expected cache to drop and replan against freed memory");
+    let plan2 = cache.loaded_plan().unwrap();
+    assert_eq!((plan2.planned_width, plan2.planned_height), (32, 32));
+    drop(cache);
+    assert_eq!(cache_state.live_buffers.load(Ordering::SeqCst), 0);
+    assert_eq!(cache_state.used_bytes.load(Ordering::SeqCst), 0);
+}
+
 

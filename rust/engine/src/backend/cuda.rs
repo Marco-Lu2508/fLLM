@@ -2325,6 +2325,22 @@ impl Backend for CudaBackend {
         Ok(())
     }
 
+    fn device_weight_bytes(&self, quant_type: QuantType, rows: usize, cols: usize) -> u64 {
+        let marlin_q8 = !std::env::var("FLLM_Q8_0_MARLIN").is_ok_and(|v| v.trim() == "0")
+            && !is_exact_math()
+            && hopper_fp8::int8_gemm_mode() != 1;
+        super::cuda_device_weight_bytes(
+            quant_type,
+            rows,
+            cols,
+            self.cc,
+            self.rocm,
+            self.act() == ActDtype::Bf16,
+            is_marlin_q4k_enabled(),
+            marlin_q8,
+        )
+    }
+
     fn upload_weight(
         &self,
         name: &str,

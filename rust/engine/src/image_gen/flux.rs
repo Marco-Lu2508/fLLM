@@ -1235,8 +1235,9 @@ impl FluxPipeline {
     }
 
     pub fn release_host_weights(&self) -> usize {
-        let mut freed = self.transformer.release_host_weights();
+        let mut freed = 0usize;
         if !self.offload_text_encoder {
+            freed += self.transformer.release_host_weights();
             freed += self.text_encoder.release_host_weights();
             freed += self.text_encoder_2.release_host_weights();
         }
@@ -1286,154 +1287,185 @@ impl FluxPipeline {
                 }
             }
         }
+        if let Some(st) = dev_guard.as_mut() {
+            st.begin_request();
+        }
         let mut session = dev_guard.as_mut().map(|st| BackendSession::new(st, &tracker));
 
-        // 1. Tokenize (CLIP-L max 77, T5-XXL max_sequence_length).
-        let t_tok = Instant::now();
-        let clip_max = self.text_encoder.config.max_position_embeddings;
-        let clip_tok = self.tokenizer.encode_prompt_checked(&req.prompt, clip_max, false, false)?;
-        let t5_tok = self
-            .tokenizer_2
-            .encode_prompt_checked(&req.prompt, req.max_sequence_length, false, false)?;
-        let tokenize_ms = t_tok.elapsed().as_millis() as u64;
+        let run = (|| -> Result<(u32, u32, Vec<f32>, u64, StageTimings), String> {
+            // 1. Tokenize (CLIP-L max 77, T5-XXL max_sequence_length).
+            let t_tok = Instant::now();
+            let clip_max = self.text_encoder.config.max_position_embeddings;
+            let clip_tok = self.tokenizer.encode_prompt_checked(&req.prompt, clip_max, false, false)?;
+            let t5_tok = self
+                .tokenizer_2
+                .encode_prompt_checked(&req.prompt, req.max_sequence_length, false, false)?;
+            let tokenize_ms = t_tok.elapsed().as_millis() as u64;
 
-        // 2. Text encoders (CLIP-L pooled + T5-XXL hidden states)
-        let t_te = Instant::now();
-        let pooled = self
-            .text_encoder
-            .encode_pooled_with_session(&clip_tok.input_ids, session.as_mut())?;
-        if let Some(s) = session.as_mut() {
+            // 2. Text encoders (CLIP-L pooled + T5-XXL hidden states). When offloaded, release
+            // transformer/vae first so request #2 never holds encoders + transformer together.
+            let t_te = Instant::now();
             if self.offload_text_encoder {
-                let _ = s.release_prefix("text_encoder.");
-            } else if !s.shares_host_memory() && !tracker_needs_host_weights(&tracker) {
-                let _ = self.text_encoder.release_host_weights();
-            }
-        }
-        let t5_embeds = self
-            .text_encoder_2
-            .encode_with_session(&t5_tok.input_ids, session.as_mut())?;
-        if let Some(s) = session.as_mut() {
-            if self.offload_text_encoder {
-                let _ = s.release_prefix("text_encoder_2.");
-            } else if !s.shares_host_memory() && !tracker_needs_host_weights(&tracker) {
-                let _ = self.text_encoder_2.release_host_weights();
-            }
-        }
-        let text_encoder_ms = t_te.elapsed().as_millis() as u64;
-
-        // 3. Initial latents & pack into [H_lat/2 * W_lat/2, C_lat * 4]
-        let seed = req.seed.unwrap_or_else(random_seed);
-        let raw_latents = match &req.initial_latents {
-            Some(fixed) => {
-                if fixed.len() != lat_len {
-                    return Err(format!(
-                        "initial_latents length {} != expected {lat_len}",
-                        fixed.len()
-                    ));
+                if let Some(s) = session.as_mut() {
+                    let _ = s.release_prefix("transformer.");
+                    let _ = s.release_prefix("vae.");
                 }
-                fixed.clone()
             }
-            None => gaussian_latents(seed, lat_len),
-        };
-        let mut packed = pack_latents(&raw_latents, c_lat, h_lat, w_lat)?;
+            let pooled = self
+                .text_encoder
+                .encode_pooled_with_session(&clip_tok.input_ids, session.as_mut())?;
+            if let Some(s) = session.as_mut() {
+                if self.offload_text_encoder {
+                    let _ = s.release_prefix("text_encoder.");
+                } else if !s.shares_host_memory() && !tracker_needs_host_weights(&tracker) {
+                    let _ = self.text_encoder.release_host_weights();
+                }
+            }
+            let t5_embeds = self
+                .text_encoder_2
+                .encode_with_session(&t5_tok.input_ids, session.as_mut())?;
+            if let Some(s) = session.as_mut() {
+                if self.offload_text_encoder {
+                    let _ = s.release_prefix("text_encoder_2.");
+                } else if !s.shares_host_memory() && !tracker_needs_host_weights(&tracker) {
+                    let _ = self.text_encoder_2.release_host_weights();
+                }
+            }
+            let text_encoder_ms = t_te.elapsed().as_millis() as u64;
 
-        // 4. Scheduler & denoising loop
-        let t_tr = Instant::now();
-        let image_seq_len = h_p * w_p;
-        let mu = if self.scheduler_config.use_dynamic_shifting {
-            Some(calculate_shift(
-                image_seq_len,
-                self.scheduler_config.base_image_seq_len,
-                self.scheduler_config.max_image_seq_len,
-                self.scheduler_config.base_shift,
-                self.scheduler_config.max_shift,
-            ))
-        } else {
-            None
-        };
-        let mut scheduler = FlowMatchEulerScheduler::new(self.scheduler_config.clone());
-        let raw_sigmas = default_z_image_sigmas(req.steps as usize);
-        scheduler.set_timesteps(&raw_sigmas, mu)?;
-        let timesteps = scheduler.timesteps.clone();
-        let guidance = if self.transformer.config.guidance_embeds {
-            Some(if req.cfg_scale > 0.0 {
-                req.cfg_scale
-            } else {
-                DEFAULT_GUIDANCE_DEV
-            })
-        } else {
-            None
-        };
-        let txt_len = t5_tok.input_ids.len();
-
-        if let Some(s) = session.as_mut() {
-            let prep = self
-                .transformer
-                .prepare_prompt_dev(&t5_embeds, txt_len, &pooled, guidance, s)?;
-            let ids = build_flux_ids(txt_len, h_p, w_p);
-            let (cos, sin) = build_flux_rope(&ids, FLUX_ROPE_THETA, self.transformer.config.axes_dims_rope);
-            let rope_key = format!("flux.rope.{h_p}x{w_p}.t{txt_len}");
-
-            let loop_res = (|| -> Result<(), String> {
-                for (step_idx, &t) in timesteps.iter().enumerate() {
-                    let pred = self.transformer.forward_step_dev(
-                        &packed,
-                        image_seq_len,
-                        t / 1000.0,
-                        &prep,
-                        &rope_key,
-                        &cos,
-                        &sin,
-                        s,
-                    )?;
-                    if step_idx == 0
-                        && !s.shares_host_memory()
-                        && !tracker_needs_host_weights(&tracker)
-                    {
-                        let _ = self.transformer.release_host_weights();
+            // 3. Initial latents & pack into [H_lat/2 * W_lat/2, C_lat * 4]
+            let seed = req.seed.unwrap_or_else(random_seed);
+            let raw_latents = match &req.initial_latents {
+                Some(fixed) => {
+                    if fixed.len() != lat_len {
+                        return Err(format!(
+                            "initial_latents length {} != expected {lat_len}",
+                            fixed.len()
+                        ));
                     }
+                    fixed.clone()
+                }
+                None => gaussian_latents(seed, lat_len),
+            };
+            let mut packed = pack_latents(&raw_latents, c_lat, h_lat, w_lat)?;
+
+            // 4. Scheduler & denoising loop
+            let t_tr = Instant::now();
+            let image_seq_len = h_p * w_p;
+            let mu = if self.scheduler_config.use_dynamic_shifting {
+                Some(calculate_shift(
+                    image_seq_len,
+                    self.scheduler_config.base_image_seq_len,
+                    self.scheduler_config.max_image_seq_len,
+                    self.scheduler_config.base_shift,
+                    self.scheduler_config.max_shift,
+                ))
+            } else {
+                None
+            };
+            let mut scheduler = FlowMatchEulerScheduler::new(self.scheduler_config.clone());
+            let raw_sigmas = default_z_image_sigmas(req.steps as usize);
+            scheduler.set_timesteps(&raw_sigmas, mu)?;
+            let timesteps = scheduler.timesteps.clone();
+            let guidance = if self.transformer.config.guidance_embeds {
+                Some(if req.cfg_scale > 0.0 {
+                    req.cfg_scale
+                } else {
+                    DEFAULT_GUIDANCE_DEV
+                })
+            } else {
+                None
+            };
+            let txt_len = t5_tok.input_ids.len();
+
+            if let Some(s) = session.as_mut() {
+                let prep = self
+                    .transformer
+                    .prepare_prompt_dev(&t5_embeds, txt_len, &pooled, guidance, s)?;
+                let ids = build_flux_ids(txt_len, h_p, w_p);
+                let (cos, sin) =
+                    build_flux_rope(&ids, FLUX_ROPE_THETA, self.transformer.config.axes_dims_rope);
+                let rope_key = format!("flux.rope.{h_p}x{w_p}.t{txt_len}");
+
+                let loop_res = (|| -> Result<(), String> {
+                    for (step_idx, &t) in timesteps.iter().enumerate() {
+                        let pred = self.transformer.forward_step_dev(
+                            &packed,
+                            image_seq_len,
+                            t / 1000.0,
+                            &prep,
+                            &rope_key,
+                            &cos,
+                            &sin,
+                            s,
+                        )?;
+                        if step_idx == 0
+                            && !self.offload_text_encoder
+                            && !s.shares_host_memory()
+                            && !tracker_needs_host_weights(&tracker)
+                        {
+                            let _ = self.transformer.release_host_weights();
+                        }
+                        packed = scheduler.step(&pred, step_idx, &packed)?;
+                    }
+                    Ok(())
+                })();
+                s.free_buf(prep.txt_dev);
+                s.free_buf(prep.base_cond_dev);
+                loop_res?;
+            } else {
+                for (step_idx, &t) in timesteps.iter().enumerate() {
+                    let pred = self.transformer.forward_single_cpu(
+                        &packed,
+                        h_p,
+                        w_p,
+                        &t5_embeds,
+                        txt_len,
+                        &pooled,
+                        t / 1000.0,
+                        guidance,
+                    )?;
                     packed = scheduler.step(&pred, step_idx, &packed)?;
                 }
-                Ok(())
-            })();
-            s.free_buf(prep.txt_dev);
-            s.free_buf(prep.base_cond_dev);
-            loop_res?;
-        } else {
-            for (step_idx, &t) in timesteps.iter().enumerate() {
-                let pred = self.transformer.forward_single_cpu(
-                    &packed,
-                    h_p,
-                    w_p,
-                    &t5_embeds,
-                    txt_len,
-                    &pooled,
-                    t / 1000.0,
-                    guidance,
-                )?;
-                packed = scheduler.step(&pred, step_idx, &packed)?;
             }
+            let transformer_ms = t_tr.elapsed().as_millis() as u64;
+
+            // 5. Unpack & VAE decode (reusing AutoencoderKL)
+            let t_vae = Instant::now();
+            if self.offload_text_encoder {
+                if let Some(s) = session.as_mut() {
+                    let _ = s.release_prefix("transformer.");
+                }
+            }
+            let latents = unpack_latents(&packed, c_lat, h_lat, w_lat)?;
+            let (out_h, out_w, pixels) = self.vae.decode_scaled_with_session_tiled(
+                &latents,
+                h_lat,
+                w_lat,
+                req.vae_tile_size,
+                session.as_mut(),
+                &tracker,
+            )?;
+            let vae_ms = t_vae.elapsed().as_millis() as u64;
+
+            let stage_ms = StageTimings {
+                tokenize_ms,
+                text_encoder_ms,
+                transformer_ms,
+                vae_ms,
+                total_ms: t_total.elapsed().as_millis() as u64,
+            };
+            Ok((out_w as u32, out_h as u32, pixels, seed, stage_ms))
+        })();
+
+        drop(session);
+        if let Some(st) = dev_guard.as_mut() {
+            st.end_request();
         }
-        let transformer_ms = t_tr.elapsed().as_millis() as u64;
-
-        // 5. Unpack & VAE decode (reusing AutoencoderKL)
-        let t_vae = Instant::now();
-        let latents = unpack_latents(&packed, c_lat, h_lat, w_lat)?;
-        let (out_h, out_w, pixels) =
-            self.vae
-                .decode_scaled_with_session(&latents, h_lat, w_lat, session.as_mut(), &tracker)?;
-        let vae_ms = t_vae.elapsed().as_millis() as u64;
-
         drop(dev_guard);
+        let (out_w, out_h, pixels, seed, stage_ms) = run?;
         let fallbacks = tracker.into_inner().unwrap_or_default().into_fallbacks();
-        let stage_ms = StageTimings {
-            tokenize_ms,
-            text_encoder_ms,
-            transformer_ms,
-            vae_ms,
-            total_ms: t_total.elapsed().as_millis() as u64,
-        };
-        Ok((out_w as u32, out_h as u32, pixels, seed, fallbacks, stage_ms))
+        Ok((out_w, out_h, pixels, seed, fallbacks, stage_ms))
     }
 
     pub fn generate_pixels(

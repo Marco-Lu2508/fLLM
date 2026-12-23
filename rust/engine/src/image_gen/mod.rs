@@ -64,7 +64,7 @@ impl WeightQuant {
         }
     }
 
-    /// Approximate bytes per 2D matrix element for pre-load memory estimation.
+    /// Approximate bytes per 2D matrix element (fallback when no `Backend` is provided).
     pub fn bytes_per_matrix_elem(self) -> f64 {
         match self {
             Self::F32 => 4.0,
@@ -73,9 +73,22 @@ impl WeightQuant {
             Self::Q4K => 144.0 / 256.0,
         }
     }
+
+    /// Actual `QuantType` produced by `WeightMatrix::from_f32` for a matrix with `cols` columns.
+    pub fn effective_quant_type(self, cols: usize) -> crate::backend::QuantType {
+        use crate::backend::QuantType;
+        match self {
+            Self::F32 => QuantType::F32,
+            Self::BF16 => QuantType::BF16,
+            Self::Q8_0 if cols.is_multiple_of(32) => QuantType::Q8_0,
+            Self::Q4K if cols.is_multiple_of(256) => QuantType::Q4_K,
+            Self::Q8_0 | Self::Q4K => QuantType::F32,
+        }
+    }
 }
 
-/// Memory estimate and offload decision computed from safetensors headers before loading weights.
+/// Memory estimate and offload/tiling decision computed from safetensors headers and model configs
+/// before loading weights.
 #[derive(Debug, Clone, Copy)]
 pub struct MemoryPlan {
     pub quant: WeightQuant,
@@ -83,35 +96,264 @@ pub struct MemoryPlan {
     pub text_encoder_2_bytes: u64,
     pub transformer_bytes: u64,
     pub vae_bytes: u64,
+    pub text_encoder_act_bytes: u64,
+    pub text_encoder_2_act_bytes: u64,
+    pub transformer_act_bytes: u64,
+    pub vae_act_bytes: u64,
+    /// Peak activation/scratch bytes across stages for the planned `(width, height, max_seq)`.
+    pub activation_bytes: u64,
     pub total_host_bytes: u64,
     pub peak_device_bytes: u64,
-    /// True when the device cannot hold text encoder(s) and transformer simultaneously, so the
-    /// text encoder(s)' device weights are freed sequentially before denoising runs.
+    /// True when the device cannot hold all components + activations simultaneously, so stages
+    /// release each other sequentially (`transformer` released before `text_encoder` and `vae`).
     pub offload_text_encoder: bool,
+    /// Planner-selected latent-space tile size for VAE decode (`None` = untiled / default threshold).
+    pub vae_tile_size: Option<usize>,
+    pub planned_width: u32,
+    pub planned_height: u32,
+    pub planned_max_seq: usize,
 }
 
-fn component_estimated_bytes(dir: &Path, quant: WeightQuant, quantizable: bool) -> u64 {
-    let Ok((matrix_elems, other_elems)) = loader::component_param_elements(dir) else {
+#[derive(Debug, Clone, Copy, Default)]
+struct StageActivations {
+    text_encoder: u64,
+    text_encoder_2: u64,
+    transformer: u64,
+    vae: u64,
+}
+
+impl StageActivations {
+    fn peak(self) -> u64 {
+        self.text_encoder
+            .max(self.text_encoder_2)
+            .max(self.transformer)
+            .max(self.vae)
+    }
+}
+
+fn component_estimated_bytes_with_backend(
+    dir: &Path,
+    quant: WeightQuant,
+    quantizable: bool,
+    backend: Option<&dyn Backend>,
+) -> u64 {
+    let Ok(shapes) = loader::component_tensor_shapes(dir) else {
         return 0;
     };
-    let mat_bytes = if quantizable {
-        (matrix_elems as f64 * quant.bytes_per_matrix_elem()) as u64
-    } else {
-        matrix_elems.saturating_mul(4)
-    };
-    mat_bytes.saturating_add(other_elems.saturating_mul(4))
+    let mut total = 0u64;
+    for (_, shape) in shapes {
+        if shape.len() == 2 {
+            let (rows, cols) = (shape[0], shape[1]);
+            let qt = if quantizable {
+                quant.effective_quant_type(cols)
+            } else {
+                crate::backend::QuantType::F32
+            };
+            let bytes = match backend {
+                Some(b) => b.device_weight_bytes(qt, rows, cols),
+                None => crate::backend::default_device_weight_bytes(qt, rows, cols),
+            };
+            total = total.saturating_add(bytes);
+        } else {
+            let elems = shape
+                .iter()
+                .fold(1u64, |acc, &d| acc.saturating_mul(d as u64));
+            total = total.saturating_add(elems.saturating_mul(4));
+        }
+    }
+    total
 }
 
-/// Estimates memory needed for a diffusers directory (including optional `text_encoder_2`,
-/// e.g. T5-XXL for FLUX.1) and picks the best `WeightQuant` that fits.
-///
-/// Pass `None` when a memory pool's free size is unknown (e.g. `device_free_bytes = None` on CPU).
-/// `Some(0)` is treated as zero free memory and returns an error.
+fn estimate_text_encoder_act_bytes(dir: &Path, max_seq: usize) -> u64 {
+    let Ok(cfg) = loader::read_json(&dir.join("config.json")) else {
+        return 0;
+    };
+    let hidden = cfg
+        .get("hidden_size")
+        .or_else(|| cfg.get("d_model"))
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    let inter = cfg
+        .get("intermediate_size")
+        .or_else(|| cfg.get("d_ff"))
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(hidden.saturating_mul(4));
+    let seq = match cfg
+        .get("max_position_embeddings")
+        .and_then(serde_json::Value::as_u64)
+    {
+        Some(mp) if cfg.get("model_type").and_then(serde_json::Value::as_str) == Some("clip_text_model") => {
+            (max_seq as u64).min(mp)
+        }
+        _ => max_seq as u64,
+    };
+    // Q, K, V, attn, norm, hidden (6 * hidden) + gate, up / FFN (2 * inter), FP32.
+    seq.saturating_mul(hidden.saturating_mul(6).saturating_add(inter.saturating_mul(2)))
+        .saturating_mul(4)
+}
+
+fn estimate_transformer_act_bytes(dir: &Path, h_lat: u64, w_lat: u64, max_seq: usize) -> u64 {
+    let Ok(cfg) = loader::read_json(&dir.join("config.json")) else {
+        return 0;
+    };
+    let ceil32 = |n: u64| n.div_ceil(32).saturating_mul(32);
+    if let Some(dim) = cfg.get("dim").and_then(serde_json::Value::as_u64) {
+        // ZImageTransformer2DModel
+        let p = cfg
+            .get("all_patch_size")
+            .and_then(serde_json::Value::as_array)
+            .and_then(|a| a.first())
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(2)
+            .max(1);
+        let x_len = ceil32((h_lat / p).saturating_mul(w_lat / p));
+        let cap_len = ceil32(max_seq as u64);
+        let u_len = x_len.saturating_add(cap_len);
+        let ffn_h = loader::component_tensor_shapes(dir)
+            .ok()
+            .and_then(|shapes| {
+                shapes
+                    .into_iter()
+                    .find(|(n, s)| n.ends_with("feed_forward.w1.weight") && s.len() == 2)
+                    .map(|(_, s)| s[0] as u64)
+            })
+            .unwrap_or_else(|| (dim.saturating_mul(8) / 3).div_ceil(256).saturating_mul(256));
+        // Live FP32 buffers in ZImageBlock::forward_dev:
+        // cap_dev + tr_x + tr_unified + norm + h + q + k + v + attn + out + qn + kn
+        // + g1 + g3 + gated + half_range.x
+        let d_elems = cap_len
+            .saturating_add(x_len)
+            .saturating_add(u_len.saturating_mul(10))
+            .saturating_mul(dim);
+        let f_elems = u_len.saturating_mul(ffn_h.saturating_mul(3).saturating_add(ffn_h.max(dim)));
+        return d_elems.saturating_add(f_elems).saturating_mul(4);
+    }
+    if cfg.get("num_single_layers").is_some() {
+        // FluxTransformer2DModel
+        let heads = cfg
+            .get("num_attention_heads")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        let head_dim = cfg
+            .get("attention_head_dim")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        let d = heads.saturating_mul(head_dim);
+        let img_len = (h_lat / 2).saturating_mul(w_lat / 2);
+        let txt_len = max_seq as u64;
+        let u_len = img_len.saturating_add(txt_len);
+        let ffn_h = d.saturating_mul(4);
+        let d_elems = u_len.saturating_mul(d).saturating_mul(10);
+        let f_elems = u_len.saturating_mul(ffn_h).saturating_mul(3);
+        return d_elems.saturating_add(f_elems).saturating_mul(4);
+    }
+    0
+}
+
+fn estimate_vae_act_bytes(dir: &Path, width: u32, height: u32, tile_size: Option<usize>) -> (u64, u64, u64) {
+    let Ok(cfg) = loader::read_json(&dir.join("config.json")) else {
+        return (0, 0, 0);
+    };
+    let channels: Vec<u64> = cfg
+        .get("block_out_channels")
+        .and_then(serde_json::Value::as_array)
+        .map(|a| a.iter().filter_map(serde_json::Value::as_u64).collect())
+        .unwrap_or_default();
+    if channels.is_empty() {
+        return (0, 0, 0);
+    }
+    let scale = 1u64 << channels.len().saturating_sub(1);
+    let h_lat = (height as u64) / scale;
+    let w_lat = (width as u64) / scale;
+    let tile = tile_size.unwrap_or(vae::AutoencoderKl::DEFAULT_TILE_SIZE) as u64;
+    let mut cur_h = h_lat.min(tile);
+    let mut cur_w = w_lat.min(tile);
+    let mut peak_elems = 0u64;
+    // Decoder walks block_out_channels in reverse; each stage peaks at ~5 live feature maps
+    // (ResnetBlock2D residual + norm + conv + shortcut, or MidAttention q/k/v/attn/seq_in).
+    for (i, &c) in channels.iter().rev().enumerate() {
+        let stage_elems = c
+            .saturating_mul(cur_h)
+            .saturating_mul(cur_w)
+            .saturating_mul(5);
+        peak_elems = peak_elems.max(stage_elems);
+        if i + 1 < channels.len() {
+            cur_h = cur_h.saturating_mul(2);
+            cur_w = cur_w.saturating_mul(2);
+        }
+    }
+    (h_lat, w_lat, peak_elems.saturating_mul(4))
+}
+
+fn estimate_stage_activations(
+    dir: &Path,
+    width: u32,
+    height: u32,
+    max_seq: usize,
+    vae_tile_size: Option<usize>,
+) -> StageActivations {
+    if width == 0 || height == 0 {
+        return StageActivations::default();
+    }
+    let (h_lat, w_lat, vae_act) = estimate_vae_act_bytes(&dir.join("vae"), width, height, vae_tile_size);
+    let te_act = estimate_text_encoder_act_bytes(&dir.join("text_encoder"), max_seq);
+    let te2_dir = dir.join("text_encoder_2");
+    let te2_act = if te2_dir.is_dir() {
+        estimate_text_encoder_act_bytes(&te2_dir, max_seq)
+    } else {
+        0
+    };
+    let tr_act = estimate_transformer_act_bytes(&dir.join("transformer"), h_lat, w_lat, max_seq);
+    StageActivations {
+        text_encoder: te_act,
+        text_encoder_2: te2_act,
+        transformer: tr_act,
+        vae: vae_act,
+    }
+}
+
+fn vae_tile_candidates(h_lat: u64, w_lat: u64) -> Vec<Option<usize>> {
+    let max_dim = h_lat.max(w_lat) as usize;
+    let mut cands = vec![None];
+    for t in [vae::AutoencoderKl::DEFAULT_TILE_SIZE, 48, 32] {
+        if max_dim > t && !cands.contains(&Some(t)) {
+            cands.push(Some(t));
+        }
+    }
+    cands
+}
+
+/// Estimates weight-only memory for a diffusers directory (legacy helper preserved for callers
+/// without explicit image dimensions). Prefer [`plan_image_memory`] for runtime planning.
 pub fn select_weight_quant(
     dir: &Path,
     requested: Option<WeightQuant>,
     device_free_bytes: Option<u64>,
     host_free_bytes: Option<u64>,
+) -> Result<MemoryPlan, String> {
+    plan_image_memory(dir, requested, device_free_bytes, host_free_bytes, None, 0, 0, 0)
+}
+
+/// Estimates weights (using `backend.device_weight_bytes` when provided so CUDA Marlin dual
+/// layouts are accounted for accurately) AND activations for `(width, height, max_sequence_length)`.
+///
+/// Search order minimizes quality/latency loss:
+/// 1. Weight quant: requested, else `BF16` → `Q8_0` → `Q4_K`
+/// 2. Offload mode: keep resident (`false`) → sequential stage offload (`true`)
+/// 3. VAE decode tiling: untiled (`None`) → `64` → `48` → `32`
+///
+/// Pass `None` when a memory pool's free size is unknown (e.g. `device_free_bytes = None` on CPU).
+/// `Some(0)` is treated as zero free memory and returns an error.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_image_memory(
+    dir: &Path,
+    requested: Option<WeightQuant>,
+    device_free_bytes: Option<u64>,
+    host_free_bytes: Option<u64>,
+    backend: Option<&dyn Backend>,
+    width: u32,
+    height: u32,
+    max_sequence_length: usize,
 ) -> Result<MemoryPlan, String> {
     if device_free_bytes == Some(0) {
         return Err(format!(
@@ -129,81 +371,113 @@ pub fn select_weight_quant(
         Some(q) => vec![q],
         None => vec![WeightQuant::BF16, WeightQuant::Q8_0, WeightQuant::Q4K],
     };
-    // Reserve modest headroom for activations/OS so we don't OOM at the exact boundary.
     let host_budget = host_free_bytes.map(|b| (b as f64 * 0.90) as u64);
     let dev_budget = device_free_bytes.map(|b| (b as f64 * 0.90) as u64);
 
     let te2_dir = dir.join("text_encoder_2");
     let has_te2 = te2_dir.is_dir();
+    let (h_lat, w_lat, _) = if width > 0 && height > 0 {
+        estimate_vae_act_bytes(&dir.join("vae"), width, height, None)
+    } else {
+        (0, 0, 0)
+    };
+    let tile_cands = if width > 0 && height > 0 {
+        vae_tile_candidates(h_lat, w_lat)
+    } else {
+        vec![None]
+    };
 
     let mut last_err = String::new();
     for q in candidates {
-        let te = component_estimated_bytes(&dir.join("text_encoder"), q, true);
+        let te = component_estimated_bytes_with_backend(&dir.join("text_encoder"), q, true, backend);
         let te2 = if has_te2 {
-            component_estimated_bytes(&te2_dir, q, true)
+            component_estimated_bytes_with_backend(&te2_dir, q, true, backend)
         } else {
             0
         };
-        let tr = component_estimated_bytes(&dir.join("transformer"), q, true);
-        let vae = component_estimated_bytes(&dir.join("vae"), q, false);
+        let tr = component_estimated_bytes_with_backend(&dir.join("transformer"), q, true, backend);
+        let vae = component_estimated_bytes_with_backend(&dir.join("vae"), q, false, backend);
         let total_host = te
             .saturating_add(te2)
             .saturating_add(tr)
             .saturating_add(vae);
-        let all_dev = total_host;
-        // Text encoders run and can be released sequentially before denoising starts.
-        let peak_with_offload = te.max(te2).max(tr).saturating_add(vae);
-
         let host_ok = host_budget.is_none_or(|hb| total_host <= hb);
-        let (dev_ok, offload_te, peak_dev) = match dev_budget {
-            None => (true, false, 0),
-            Some(db) if all_dev <= db => (true, false, all_dev),
-            Some(db) if peak_with_offload <= db => (true, true, peak_with_offload),
-            Some(_) => (false, true, peak_with_offload),
-        };
 
-        if host_ok && dev_ok {
-            return Ok(MemoryPlan {
-                quant: q,
-                text_encoder_bytes: te,
-                text_encoder_2_bytes: te2,
-                transformer_bytes: tr,
-                vae_bytes: vae,
-                total_host_bytes: total_host,
-                peak_device_bytes: peak_dev,
-                offload_text_encoder: offload_te,
-            });
+        for offload_te in [false, true] {
+            for &tile in &tile_cands {
+                let acts = estimate_stage_activations(dir, width, height, max_sequence_length, tile);
+                let peak_act = acts.peak();
+                let peak_dev = if dev_budget.is_none() {
+                    0
+                } else if !offload_te {
+                    total_host.saturating_add(peak_act)
+                } else {
+                    // Sequential stage offload releases transformer/vae before text encoders,
+                    // text_encoder before text_encoder_2/transformer, and transformer before vae.
+                    te.saturating_add(acts.text_encoder)
+                        .max(te2.saturating_add(acts.text_encoder_2))
+                        .max(tr.saturating_add(acts.transformer))
+                        .max(vae.saturating_add(acts.vae))
+                };
+                let dev_ok = dev_budget.is_none_or(|db| peak_dev <= db);
+
+                if host_ok && dev_ok {
+                    return Ok(MemoryPlan {
+                        quant: q,
+                        text_encoder_bytes: te,
+                        text_encoder_2_bytes: te2,
+                        transformer_bytes: tr,
+                        vae_bytes: vae,
+                        text_encoder_act_bytes: acts.text_encoder,
+                        text_encoder_2_act_bytes: acts.text_encoder_2,
+                        transformer_act_bytes: acts.transformer,
+                        vae_act_bytes: acts.vae,
+                        activation_bytes: peak_act,
+                        total_host_bytes: total_host,
+                        peak_device_bytes: peak_dev,
+                        offload_text_encoder: offload_te,
+                        vae_tile_size: tile,
+                        planned_width: width,
+                        planned_height: height,
+                        planned_max_seq: max_sequence_length,
+                    });
+                }
+
+                let gib = |b: u64| b as f64 / (1024.0 * 1024.0 * 1024.0);
+                let te2_part = if has_te2 {
+                    format!(", text_encoder_2 {:.2} GiB", gib(te2))
+                } else {
+                    String::new()
+                };
+                last_err = match dev_budget {
+                    Some(db) if !dev_ok => format!(
+                        "image model '{}' with quant={} at {}x{} needs ~{:.2} GiB peak device memory (transformer {:.2} GiB, text_encoder {:.2} GiB{te2_part}, vae {:.2} GiB, activations {:.2} GiB), exceeding device budget {:.2} GiB (free {:.2} GiB)",
+                        dir.display(),
+                        q.as_str(),
+                        width,
+                        height,
+                        gib(peak_dev),
+                        gib(tr),
+                        gib(te),
+                        gib(vae),
+                        gib(peak_act),
+                        gib(db),
+                        gib(device_free_bytes.unwrap_or(0)),
+                    ),
+                    _ => format!(
+                        "image model '{}' with quant={} needs ~{:.2} GiB host RAM (transformer {:.2} GiB, text_encoder {:.2} GiB{te2_part}, vae {:.2} GiB), exceeding available budget {:.2} GiB (free {:.2} GiB)",
+                        dir.display(),
+                        q.as_str(),
+                        gib(total_host),
+                        gib(tr),
+                        gib(te),
+                        gib(vae),
+                        gib(host_budget.unwrap_or(0)),
+                        gib(host_free_bytes.unwrap_or(0)),
+                    ),
+                };
+            }
         }
-        let gib = |b: u64| b as f64 / (1024.0 * 1024.0 * 1024.0);
-        let te2_part = if has_te2 {
-            format!(", text_encoder_2 {:.2} GiB", gib(te2))
-        } else {
-            String::new()
-        };
-        last_err = match dev_budget {
-            Some(db) if !dev_ok => format!(
-                "image model '{}' with quant={} needs ~{:.2} GiB peak device memory (transformer {:.2} GiB, text_encoder {:.2} GiB{te2_part}, vae {:.2} GiB), exceeding device budget {:.2} GiB (free {:.2} GiB)",
-                dir.display(),
-                q.as_str(),
-                gib(peak_dev),
-                gib(tr),
-                gib(te),
-                gib(vae),
-                gib(db),
-                gib(device_free_bytes.unwrap_or(0)),
-            ),
-            _ => format!(
-                "image model '{}' with quant={} needs ~{:.2} GiB host RAM (transformer {:.2} GiB, text_encoder {:.2} GiB{te2_part}, vae {:.2} GiB), exceeding available budget {:.2} GiB (free {:.2} GiB)",
-                dir.display(),
-                q.as_str(),
-                gib(total_host),
-                gib(tr),
-                gib(te),
-                gib(vae),
-                gib(host_budget.unwrap_or(0)),
-                gib(host_free_bytes.unwrap_or(0)),
-            ),
-        };
     }
     Err(last_err)
 }
@@ -264,6 +538,8 @@ pub struct ImageRequest {
     pub max_sequence_length: usize,
     /// Optional caller-supplied initial latents `(C, H_lat, W_lat)` in NCHW f32 order (used by deterministic tests).
     pub initial_latents: Option<Vec<f32>>,
+    /// Optional latent-space tile size for VAE decode (set automatically by the memory planner when needed).
+    pub vae_tile_size: Option<usize>,
 }
 
 impl Default for ImageRequest {
@@ -281,6 +557,7 @@ impl Default for ImageRequest {
             seed: None,
             max_sequence_length: 512,
             initial_latents: None,
+            vae_tile_size: None,
         }
     }
 }
@@ -408,6 +685,7 @@ struct LoadedPipeline {
     dir: PathBuf,
     quant: WeightQuant,
     device_label: String,
+    plan: MemoryPlan,
     pipeline: Arc<dyn ImagePipeline>,
 }
 
@@ -484,6 +762,11 @@ impl ImageEngineCache {
         })
     }
 
+    /// Returns the loaded [`MemoryPlan`] if a model is currently cached.
+    pub fn loaded_plan(&self) -> Option<MemoryPlan> {
+        self.loaded.as_ref().map(|l| l.plan)
+    }
+
     /// [`Self::get_or_load`] with the free memory of (device, host) from `free_memory`. It is asked only when a model has to be
     /// loaded, and after the old one is gone: the memory of the loaded model is not free, but it is not missing either.
     fn get_or_load_with(
@@ -491,28 +774,112 @@ impl ImageEngineCache {
         model_ref: &str,
         requested_quant: Option<WeightQuant>,
         device_label: &str,
-        free_memory: impl FnOnce(&str) -> (Option<u64>, Option<u64>),
+        free_memory: impl FnMut(&str) -> (Option<u64>, Option<u64>),
     ) -> Result<Arc<dyn ImagePipeline>, String> {
+        let (pipeline, _) = self.get_or_load_for_size_with(
+            model_ref,
+            requested_quant,
+            device_label,
+            None,
+            0,
+            0,
+            0,
+            free_memory,
+        )?;
+        Ok(pipeline)
+    }
+
+    /// Loads or reuses a pipeline sized for `(width, height, max_sequence_length)`.
+    ///
+    /// When a later request is larger than what the loaded pipeline was planned for, this first
+    /// tries enabling/shrinking VAE tiling if the remaining free memory covers the extra
+    /// activations; otherwise it drops the loaded pipeline, re-queries free memory, and replans
+    /// (tiling → offload → smaller quant if `requested_quant` is `None`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn get_or_load_for_size_with(
+        &mut self,
+        model_ref: &str,
+        requested_quant: Option<WeightQuant>,
+        device_label: &str,
+        backend: Option<&dyn Backend>,
+        width: u32,
+        height: u32,
+        max_sequence_length: usize,
+        mut free_memory: impl FnMut(&str) -> (Option<u64>, Option<u64>),
+    ) -> Result<(Arc<dyn ImagePipeline>, Option<usize>), String> {
         let dir = resolve_model_dir(model_ref)?;
         if let Some(l) = &self.loaded {
-            if l.dir == dir && l.device_label == device_label && requested_quant.is_none_or(|q| q == l.quant) {
-                return Ok(Arc::clone(&l.pipeline));
+            let same_model = l.dir == dir
+                && l.device_label == device_label
+                && requested_quant.is_none_or(|q| q == l.quant);
+            if same_model {
+                let fits_planned = width == 0
+                    || height == 0
+                    || (width <= l.plan.planned_width
+                        && height <= l.plan.planned_height
+                        && max_sequence_length <= l.plan.planned_max_seq);
+                if fits_planned {
+                    return Ok((Arc::clone(&l.pipeline), l.plan.vae_tile_size));
+                }
+                // Larger request on the same model: check if we can keep it loaded by adjusting tiling.
+                let (dev_free, _) = free_memory(device_label);
+                let (h_lat, w_lat, _) = estimate_vae_act_bytes(&dir.join("vae"), width, height, None);
+                let old_peak = l.plan.activation_bytes;
+                let tile_cands = vae_tile_candidates(h_lat, w_lat);
+                if let Some(df) = dev_free {
+                    let budget = (df as f64 * 0.90) as u64;
+                    for &tile in &tile_cands {
+                        let acts = estimate_stage_activations(&dir, width, height, max_sequence_length, tile);
+                        let new_peak = acts.peak();
+                        if new_peak.saturating_sub(old_peak) <= budget {
+                            let mut updated = l.plan;
+                            updated.text_encoder_act_bytes = acts.text_encoder;
+                            updated.text_encoder_2_act_bytes = acts.text_encoder_2;
+                            updated.transformer_act_bytes = acts.transformer;
+                            updated.vae_act_bytes = acts.vae;
+                            updated.activation_bytes = new_peak;
+                            updated.vae_tile_size = tile;
+                            updated.planned_width = width;
+                            updated.planned_height = height;
+                            updated.planned_max_seq = max_sequence_length;
+                            let pipe = Arc::clone(&l.pipeline);
+                            if let Some(lm) = &mut self.loaded {
+                                lm.plan = updated;
+                            }
+                            return Ok((pipe, tile));
+                        }
+                    }
+                } else {
+                    // Unknown free memory (CPU): keep loaded model and use default tile policy.
+                    return Ok((Arc::clone(&l.pipeline), None));
+                }
             }
         }
-        // a directory that cannot be loaded at all must not cost the model that works
+        // A directory that cannot be loaded at all must not cost the model that works.
         check_pipeline_class(&dir)?;
         self.loaded = None;
         let (dev_free, host_free) = free_memory(device_label);
-        let plan = select_weight_quant(&dir, requested_quant, dev_free, host_free)?;
+        let plan = plan_image_memory(
+            &dir,
+            requested_quant,
+            dev_free,
+            host_free,
+            backend,
+            width,
+            height,
+            max_sequence_length,
+        )?;
         let pipeline: Arc<dyn ImagePipeline> =
             Arc::from(open_pipeline_dir_with_plan(&dir, plan.quant, plan.offload_text_encoder)?);
+        let tile = plan.vae_tile_size;
         self.loaded = Some(LoadedPipeline {
             dir,
             quant: plan.quant,
             device_label: device_label.to_owned(),
+            plan,
             pipeline: Arc::clone(&pipeline),
         });
-        Ok(pipeline)
+        Ok((pipeline, tile))
     }
 }
 
@@ -520,6 +887,19 @@ impl ImageEngineCache {
 pub fn generate_with_cache(
     req: &ImageRequest,
     cache: &mut ImageEngineCache,
+) -> Result<ImageOutput, String> {
+    generate_with_cache_and_memory(req, cache, |label| {
+        let host_free = crate::devices::host_free_memory_bytes();
+        (device_free_bytes_for_label(label), (host_free > 0).then_some(host_free))
+    })
+}
+
+/// Like [`generate_with_cache`], accepting a custom `(device_free_bytes, host_free_bytes)` probe
+/// (used by fixed-memory-budget tests).
+pub(crate) fn generate_with_cache_and_memory(
+    req: &ImageRequest,
+    cache: &mut ImageEngineCache,
+    free_memory: impl FnMut(&str) -> (Option<u64>, Option<u64>),
 ) -> Result<ImageOutput, String> {
     if req.prompt.trim().is_empty() {
         return Err("prompt is required".to_owned());
@@ -536,10 +916,24 @@ pub fn generate_with_cache(
         .map(|(l, _)| l.as_str())
         .unwrap_or("cpu")
         .to_owned();
-    let pipeline = cache.get_or_load(model_ref, req.quant, &device_label)?;
+    let backend_ref = accel.as_ref().map(|(_, b)| b.as_ref());
+    let (pipeline, planned_tile) = cache.get_or_load_for_size_with(
+        model_ref,
+        req.quant,
+        &device_label,
+        backend_ref,
+        req.width,
+        req.height,
+        req.max_sequence_length,
+        free_memory,
+    )?;
+    let mut eff_req = req.clone();
+    if eff_req.vae_tile_size.is_none() {
+        eff_req.vae_tile_size = planned_tile;
+    }
     match accel {
-        Some((label, backend_arc)) => pipeline.generate(req, Some(&backend_arc), &label),
-        None => pipeline.generate(req, None, "cpu"),
+        Some((label, backend_arc)) => pipeline.generate(&eff_req, Some(&backend_arc), &label),
+        None => pipeline.generate(&eff_req, None, "cpu"),
     }
 }
 

@@ -59,15 +59,17 @@ type RopeTablePair = (Arc<Vec<f32>>, Arc<Vec<f32>>);
 
 /// Persistent device state owned by a loaded pipeline so weights, norm vectors, pad tokens,
 /// and RoPE tables are uploaded once, a single stream and scratch buffers are reused across
-/// steps/requests, and every device allocation is freed cleanly on drop.
+/// steps/requests, unused scratch/RoPE entries are pruned after every request (even on error),
+/// and every device allocation is freed cleanly on drop.
 pub struct DeviceState {
     backend: Arc<dyn Backend>,
     device_label: String,
     stream: Box<dyn Stream>,
     weights: HashMap<String, DeviceWeight>,
     vectors: HashMap<String, DeviceBuffer>,
-    rope_tables: HashMap<String, RopeTablePair>,
-    scratch: HashMap<(&'static str, usize), DeviceBuffer>,
+    rope_tables: HashMap<String, (RopeTablePair, u64)>,
+    scratch: HashMap<(&'static str, usize), (DeviceBuffer, u64)>,
+    request_gen: u64,
 }
 
 impl DeviceState {
@@ -83,7 +85,45 @@ impl DeviceState {
             vectors: HashMap::new(),
             rope_tables: HashMap::new(),
             scratch: HashMap::new(),
+            request_gen: 0,
         })
+    }
+
+    /// Marks the start of a new generation request so scratch/RoPE entries not touched by
+    /// this request can be reclaimed by [`Self::end_request`].
+    pub fn begin_request(&mut self) {
+        self.request_gen = self.request_gen.wrapping_add(1);
+    }
+
+    /// Frees every scratch buffer and RoPE table not used during the current request.
+    /// Safe to call on both `Ok` and `Err` exit paths. Returns `(scratch_freed, rope_freed)`.
+    pub fn end_request(&mut self) -> (usize, usize) {
+        let cur = self.request_gen;
+        let stale_keys: Vec<(&'static str, usize)> = self
+            .scratch
+            .iter()
+            .filter(|(_, (_, g))| *g != cur)
+            .map(|(k, _)| *k)
+            .collect();
+        let mut scratch_freed = 0usize;
+        for k in stale_keys {
+            if let Some((buf, _)) = self.scratch.remove(&k) {
+                let _ = self.backend.free_buffer(buf);
+                scratch_freed += 1;
+            }
+        }
+        let rope_before = self.rope_tables.len();
+        self.rope_tables.retain(|_, (_, g)| *g == cur);
+        let rope_freed = rope_before - self.rope_tables.len();
+        (scratch_freed, rope_freed)
+    }
+
+    pub fn scratch_count(&self) -> usize {
+        self.scratch.len()
+    }
+
+    pub fn rope_table_count(&self) -> usize {
+        self.rope_tables.len()
     }
 
     pub fn matches(&self, backend: &Arc<dyn Backend>, device_label: &str) -> bool {
@@ -106,14 +146,17 @@ impl DeviceState {
 
     fn scratch_buf(&mut self, slot: &'static str, bytes: usize) -> Result<DeviceBuffer, String> {
         let need = bytes.max(4);
-        if let Some(existing) = self.scratch.remove(&(slot, need)) {
+        if let Some((existing, _)) = self.scratch.remove(&(slot, need)) {
             return Ok(existing);
         }
         self.alloc_exact(need)
     }
 
     fn return_scratch(&mut self, slot: &'static str, buf: DeviceBuffer) {
-        self.scratch.insert((slot, buf.size), buf);
+        let g = self.request_gen;
+        if let Some((prev, _)) = self.scratch.insert((slot, buf.size), (buf, g)) {
+            let _ = self.backend.free_buffer(prev);
+        }
     }
 
     fn free_device_weight(&self, w: DeviceWeight) {
@@ -209,12 +252,16 @@ impl DeviceState {
         cos: &[f32],
         sin: &[f32],
     ) -> (Arc<Vec<f32>>, Arc<Vec<f32>>) {
-        if let Some(pair) = self.rope_tables.get(cache_key) {
+        let g = self.request_gen;
+        if let Some((pair, gen)) = self.rope_tables.get_mut(cache_key) {
+            *gen = g;
             return (Arc::clone(&pair.0), Arc::clone(&pair.1));
         }
         let pair = (Arc::new(cos.to_vec()), Arc::new(sin.to_vec()));
-        self.rope_tables
-            .insert(cache_key.to_owned(), (Arc::clone(&pair.0), Arc::clone(&pair.1)));
+        self.rope_tables.insert(
+            cache_key.to_owned(),
+            ((Arc::clone(&pair.0), Arc::clone(&pair.1)), g),
+        );
         pair
     }
 }
@@ -229,7 +276,7 @@ impl Drop for DeviceState {
         for b in vecs {
             let _ = self.backend.free_buffer(b);
         }
-        let bufs: Vec<DeviceBuffer> = self.scratch.drain().map(|(_, b)| b).collect();
+        let bufs: Vec<DeviceBuffer> = self.scratch.drain().map(|(_, (b, _))| b).collect();
         for b in bufs {
             let _ = self.backend.free_buffer(b);
         }

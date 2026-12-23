@@ -3763,6 +3763,80 @@ pub trait Stream: Send {
     ) -> Result<(), BackendError>;
 }
 
+/// Default device byte estimate for a `rows x cols` weight matrix stored in `quant_type`.
+pub fn default_device_weight_bytes(quant_type: QuantType, rows: usize, cols: usize) -> u64 {
+    let block = quant_type.block_size();
+    let width = quant_type.block_bytes();
+    if block == 0 || width == 0 {
+        return (rows as u64).saturating_mul(cols as u64).saturating_mul(4);
+    }
+    (rows as u64)
+        .saturating_mul(cols.div_ceil(block) as u64)
+        .saturating_mul(width as u64)
+}
+
+/// Exact device byte count `CudaBackend::upload_weight` allocates for a `rows x cols` matrix,
+/// including dual Marlin shadow buffers (`Q4_K` holds raw + Marlin = `1.1875 * rows * cols`),
+/// `Q8_0` Marlin (`align256(rows * cols) + (cols / 32) * rows * 2`), `Q8_0`/legacy padded
+/// 256-value row blocks, and `Q6_K` 224-byte padded super-blocks.
+#[allow(clippy::too_many_arguments)]
+pub fn cuda_device_weight_bytes(
+    quant_type: QuantType,
+    rows: usize,
+    cols: usize,
+    cc: u32,
+    rocm: bool,
+    bf16_act: bool,
+    marlin_q4k: bool,
+    marlin_q8: bool,
+) -> u64 {
+    let r = rows as u64;
+    let c = cols as u64;
+    let padded_blocks = |width: usize| -> u64 { (width.div_ceil(256) * 8) as u64 };
+    match quant_type {
+        QuantType::F32 => r.saturating_mul(c).saturating_mul(4),
+        QuantType::F16 | QuantType::BF16 => r.saturating_mul(c).saturating_mul(2),
+        QuantType::Q4_K => {
+            let raw = r
+                .saturating_mul((cols.div_ceil(256)) as u64)
+                .saturating_mul(144);
+            if cols.is_multiple_of(64) && rows.is_multiple_of(256) && cc >= 75 && marlin_q4k {
+                // q4_k_marlin_device_layout: w_bytes (rc/2) + s_bytes (rc/16) + m_bytes (rc/16) = 5/8 * rc
+                let marlin = r.saturating_mul(c).saturating_mul(5) / 8;
+                raw.saturating_add(marlin)
+            } else {
+                raw
+            }
+        }
+        QuantType::Q8_0 => {
+            let shape_ok = cc >= 75
+                && cols.is_multiple_of(128)
+                && rows.is_multiple_of(128)
+                && (cols / 32) > 1;
+            if !rocm && !bf16_act && marlin_q8 && shape_ok {
+                let qbytes = r.saturating_mul(c);
+                let scale_at = qbytes.div_ceil(256).saturating_mul(256);
+                let scales = ((cols / 32) as u64).saturating_mul(r).saturating_mul(2);
+                scale_at.saturating_add(scales)
+            } else if cols.is_multiple_of(32) {
+                r.saturating_mul(padded_blocks(cols)).saturating_mul(34)
+            } else {
+                default_device_weight_bytes(quant_type, rows, cols)
+            }
+        }
+        QuantType::Q6_K if cols.is_multiple_of(256) => {
+            r.saturating_mul((cols / 256) as u64).saturating_mul(224)
+        }
+        QuantType::Q4_0 | QuantType::Q4_1 | QuantType::Q5_0 | QuantType::Q5_1
+            if cols.is_multiple_of(32) =>
+        {
+            r.saturating_mul(padded_blocks(cols))
+                .saturating_mul(quant_type.block_bytes() as u64)
+        }
+        _ => default_device_weight_bytes(quant_type, rows, cols),
+    }
+}
+
 /// Compute device abstraction representing a physical device or adapter.
 pub trait Backend: Send + Sync {
     /// Friendly name of this backend.
@@ -3793,6 +3867,14 @@ pub trait Backend: Send + Sync {
     /// q/k/v and gate/up uploaded as one matrix each (`FLLM_MERGE_PROJ`).
     fn supports_merged_projections(&self) -> bool {
         false
+    }
+
+    /// Exact (or conservative upper-bound) device bytes `upload_weight` keeps resident for a
+    /// `rows x cols` matrix of `quant_type`. Backends that repack or keep dual layouts (such as
+    /// CUDA's `Q4_K` Marlin shadow buffer or `Q8_0` Marlin/padded blocks) override this so memory
+    /// planning matches real device usage instead of file sizes.
+    fn device_weight_bytes(&self, quant_type: QuantType, rows: usize, cols: usize) -> u64 {
+        default_device_weight_bytes(quant_type, rows, cols)
     }
 
     /// Allocate raw memory on the device.
