@@ -519,31 +519,16 @@ impl StoredTensor {
                                 rows * cols
                             ));
                         }
+                        // one table entry per possible byte instead of a conversion per weight
+                        let values: [f32; 256] = std::array::from_fn(|b| {
+                            scale * if is_e4m3 { fp8_e4m3_to_f32(b as u8) } else { fp8_e5m2_to_f32(b as u8) }
+                        });
                         if preserve_native || quant == WeightQuant::BF16 {
-                            let bits: Vec<u16> = bytes
-                                .iter()
-                                .map(|&b| {
-                                    let v = if is_e4m3 {
-                                        fp8_e4m3_to_f32(b)
-                                    } else {
-                                        fp8_e5m2_to_f32(b)
-                                    };
-                                    bf16::from_f32(v * scale).to_bits()
-                                })
-                                .collect();
+                            let table = values.map(|v| bf16::from_f32(v).to_bits());
+                            let bits: Vec<u16> = bytes.iter().map(|&b| table[usize::from(b)]).collect();
                             Ok(WeightMatrix::from_bf16_bits(label, bits, rows, cols))
                         } else {
-                            let data: Vec<f32> = bytes
-                                .iter()
-                                .map(|&b| {
-                                    let v = if is_e4m3 {
-                                        fp8_e4m3_to_f32(b)
-                                    } else {
-                                        fp8_e5m2_to_f32(b)
-                                    };
-                                    v * scale
-                                })
-                                .collect();
+                            let data: Vec<f32> = bytes.iter().map(|&b| values[usize::from(b)]).collect();
                             Ok(WeightMatrix::from_f32(label, data, rows, cols, quant))
                         }
                     }

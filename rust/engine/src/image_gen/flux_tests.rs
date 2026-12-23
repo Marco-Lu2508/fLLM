@@ -439,6 +439,10 @@ fn flux_memory_plan_includes_t5_and_host_weight_release() {
     assert!(!p_off.transformer.is_host_released());
     assert!(!p_off.text_encoder.is_host_released());
     assert!(!p_off.text_encoder_2.is_host_released());
+    // Nothing stays on the device between the stages: the second picture uploads every weight again, the transformer too.
+    let first = counts2.upload_weight.load(Ordering::Relaxed);
+    let _ = p_off.generate_pixels(&req, Some(&backend2), "counting-cpu:0").unwrap();
+    assert_eq!(counts2.upload_weight.load(Ordering::Relaxed), 2 * first);
     drop(p_off);
     assert_eq!(counts2.live_buffers.load(Ordering::Relaxed), 0);
 }

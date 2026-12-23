@@ -1946,7 +1946,7 @@ impl FluxPipeline {
             let t_te = Instant::now();
             if self.offload_text_encoder {
                 if let Some(s) = session.as_mut() {
-                    let _ = s.release_prefix("transformer.");
+                    let _ = s.release_prefix("flux.");
                     let _ = s.release_prefix("vae.");
                     let _ = s.release_scratch_prefix("vae_");
                 }
@@ -2083,7 +2083,7 @@ impl FluxPipeline {
                 let _ = s.release_scratch_prefix("fl_");
                 let _ = s.release_scratch_prefix("half_range.");
                 if self.offload_text_encoder {
-                    let _ = s.release_prefix("transformer.");
+                    let _ = s.release_prefix("flux.");
                 }
             }
             let latents = unpack_latents(&packed, c_lat, h_lat, w_lat)?;
@@ -2129,7 +2129,7 @@ impl FluxPipeline {
                         let _ = st.release_prefix("text_encoder_2.");
                     }
                     if !tr_gone {
-                        let _ = st.release_prefix("transformer.");
+                        let _ = st.release_prefix("flux.");
                     }
                     if !te_gone && !te2_gone && !tr_gone {
                         *dev_guard = None;

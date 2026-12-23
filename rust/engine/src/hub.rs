@@ -1032,9 +1032,17 @@ impl FileInfo {
 fn is_sha256(hash: &str) -> bool {
     hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit())
 }
+/// What a file looked like when its SHA-256 was found to be right: size, modification time and the checksum.
+type VerifiedFile = (u64, std::time::SystemTime, String);
+
+/// Files whose checksum this process has verified. Hashing takes about 5 s per GB on CPUs without SHA instructions, too long to repeat for every
+/// request that names the same file.
+static VERIFIED_FILES: std::sync::Mutex<std::collections::BTreeMap<PathBuf, VerifiedFile>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+
 fn checked_file(path: &Path, info: &FileInfo, gguf: bool) -> Result<(), String> {
     let mut file = fs::File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
-    let len = file.metadata().map_err(|e| e.to_string())?.len();
+    let meta = file.metadata().map_err(|e| e.to_string())?;
+    let len = meta.len();
     if info.size.is_some_and(|n| n != len) {
         return Err(format!(
             "file size mismatch for {}: expected {:?} bytes, found {len}",
@@ -1052,6 +1060,12 @@ fn checked_file(path: &Path, info: &FileInfo, gguf: bool) -> Result<(), String> 
         file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
     }
     if let Some(expected) = &info.sha256 {
+        // without a modification time a changed file would go unnoticed: hash it every time then
+        let state = meta.modified().ok().map(|time| (len, time, expected.to_ascii_lowercase()));
+        let verified = || VERIFIED_FILES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.is_some() && verified().get(path) == state.as_ref() {
+            return Ok(());
+        }
         let mut hash = Sha256::new();
         let mut buffer = vec![0; 1024 * 1024];
         loop {
@@ -1067,6 +1081,9 @@ fn checked_file(path: &Path, info: &FileInfo, gguf: bool) -> Result<(), String> 
                 "SHA256 mismatch for {}: expected {expected}, found {actual}",
                 path.display()
             ));
+        }
+        if let Some(state) = state {
+            verified().insert(path.to_path_buf(), state);
         }
     }
     Ok(())
@@ -2273,6 +2290,34 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn a_checksum_is_verified_again_only_when_the_file_changed() {
+        let path = env::temp_dir().join(format!("fllm-verified-{}.bin", std::process::id()));
+        let start = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let write = |bytes: &[u8], time| {
+            fs::write(&path, bytes).unwrap();
+            fs::OpenOptions::new().write(true).open(&path).unwrap().set_modified(time).unwrap();
+        };
+        let sha = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes));
+        let info = |bytes: &[u8]| FileInfo { size: Some(bytes.len() as u64), sha256: Some(sha(bytes)) };
+
+        write(b"good", start);
+        checked_file(&path, &info(b"good"), false).unwrap();
+        // same size and time: the remembered result counts, the file is not read again
+        write(b"evil", start);
+        checked_file(&path, &info(b"good"), false).unwrap();
+        // another expected checksum, another time or another size is a new check
+        assert!(checked_file(&path, &info(b"best"), false).unwrap_err().contains("SHA256 mismatch"));
+        write(b"evil", start + Duration::from_secs(1));
+        assert!(checked_file(&path, &info(b"good"), false).unwrap_err().contains("SHA256 mismatch"));
+        write(b"longer", start);
+        assert!(checked_file(&path, &info(b"good"), false).unwrap_err().contains("size mismatch"));
+        // a failure is not remembered as a success
+        write(b"good", start + Duration::from_secs(2));
+        checked_file(&path, &info(b"good"), false).unwrap();
+        fs::remove_file(&path).unwrap();
+    }
 
     #[test]
     fn the_state_cache_options_become_the_variables_the_scheduler_reads() {
