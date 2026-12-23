@@ -89,7 +89,7 @@ pub const GROUPS: &[(&str, &str)] = &[
     ("moebench", "timing of the device MoE operations in microseconds per call at the shapes of real models (only when asked for: --only moebench)"),
     ("fuse", "fused decode kernels against the unfused sequence: residual add + norm (+ activation conversion), rotary + cache write, gated activation + int8 quantization"),
     ("encoder", "bidirectional variable-length encoder attention, ModernBERT local/global window, pooling"),
-    ("image", "image_gen primitives: attn_encoder_causal, adaln_modulate, tanh_gate_residual, conv2d_nchw, group_norm_nchw, upsample_nearest_2x, copy_range, transpose_2d"),
+    ("image", "image_gen primitives: attn_encoder_causal, adaln_modulate, tanh_gate_residual, conv2d_nchw, group_norm_nchw, upsample_nearest_2x, copy_range, transpose_2d, row_add_broadcast, row_gate_residual, quick_gelu, attn_bias"),
     ("prefill", "CUDA prompt speed-ups: per-step attention cache, norm and attention FP16 fusions, Marlin M tail (each variant against the plain one)"),
     ("actdtype", "CUDA narrow activations (FLLM_ACT_DTYPE f16/bf16): norm, residual, GLU, rope, KV write, Marlin GEMM, FFN chain, attention against the FP32 pipeline"),
     ("smallm", "CUDA Marlin small-M GEMV (1 to 4 rows) against the Marlin GEMM and the reference; prints us per call of both"),
@@ -3074,6 +3074,34 @@ impl<'a> Tester<'a> {
             let r = self.img_transpose_2d(rows, cols);
             self.record("transpose_2d", &format!("{rows}x{cols}"), r);
         }
+
+        // 9. row_add_broadcast (FLUX AdaLN shift)
+        for (rows, dim) in [(1, 13), (17, 37), (513, 257)] {
+            let r = self.img_row_add_broadcast(rows, dim);
+            self.record("row_add_broadcast", &format!("{rows}x{dim}"), r);
+        }
+
+        // 10. row_gate_residual (FLUX un-tanh'd gated residual)
+        for (rows, dim) in [(1, 13), (17, 37), (513, 257)] {
+            let r = self.img_row_gate_residual(rows, dim);
+            self.record("row_gate_residual", &format!("{rows}x{dim}"), r);
+        }
+
+        // 11. quick_gelu (CLIP-L)
+        for n in [1, 17, 65_537] {
+            let r = self.img_quick_gelu(n);
+            self.record("quick_gelu", &format!("n={n}"), r);
+        }
+
+        // 12. attn_bias (T5-XXL relative attention bias, scaling=1.0)
+        for (seq, heads, kv_heads, hd, scale) in [
+            (7, 4, 4, 16, 1.0),
+            (13, 8, 2, 24, 1.0),
+            (65, 8, 4, 32, 0.176_776_7),
+        ] {
+            let r = self.img_attn_bias(seq, heads, kv_heads, hd, scale);
+            self.record("attn_bias", &format!("s={seq} h={heads}/{kv_heads} d={hd} scale={scale:.3}"), r);
+        }
     }
 
     fn img_attn_encoder_causal(
@@ -3446,6 +3474,163 @@ impl<'a> Tester<'a> {
             cpu: worst(&cpu, &want, &err_scale),
             tol: 0.0,
             cpu_tol: 0.0,
+            ms,
+        })
+    }
+
+    fn img_row_add_broadcast(&mut self, rows: usize, dim: usize) -> Result<Outcome, BackendError> {
+        let x = self.rng.vector(rows * dim, 2.0);
+        let bias = self.rng.vector(dim, 1.5);
+        let mut want = vec![0.0f64; rows * dim];
+        for r in 0..rows {
+            for (c, &b) in bias.iter().enumerate().take(dim) {
+                want[r * dim + c] = f64::from(x[r * dim + c]) + f64::from(b);
+            }
+        }
+        let err_scale: Vec<f64> = want.iter().map(|&v| v.abs().max(1.0)).collect();
+        let op = |backend: &dyn Backend, stream: &mut dyn Stream, ms: &mut f64| -> Result<Vec<f32>, BackendError> {
+            let mut xb = put(backend, stream, &x)?;
+            let bb = put(backend, stream, &bias)?;
+            timed(ms, stream, |s| s.row_add_broadcast(&mut xb, &bb, rows, dim))?;
+            get(stream, &xb, rows * dim)
+        };
+        let (device, cpu, ms) = self.both(&op)?;
+        let tol = 1e-5;
+        Ok(Outcome {
+            device: worst(&device, &want, &err_scale),
+            cpu: worst(&cpu, &want, &err_scale),
+            tol,
+            cpu_tol: tol,
+            ms,
+        })
+    }
+
+    fn img_row_gate_residual(&mut self, rows: usize, dim: usize) -> Result<Outcome, BackendError> {
+        let x = self.rng.vector(rows * dim, 2.0);
+        let branch = self.rng.vector(rows * dim, 2.0);
+        let gate = self.rng.vector(dim, 2.0);
+        let mut want = vec![0.0f64; rows * dim];
+        for r in 0..rows {
+            for (c, &g) in gate.iter().enumerate().take(dim) {
+                let idx = r * dim + c;
+                want[idx] = f64::from(x[idx]) + f64::from(g) * f64::from(branch[idx]);
+            }
+        }
+        let err_scale: Vec<f64> = want.iter().map(|&v| v.abs().max(1.0)).collect();
+        let op = |backend: &dyn Backend, stream: &mut dyn Stream, ms: &mut f64| -> Result<Vec<f32>, BackendError> {
+            let mut xb = put(backend, stream, &x)?;
+            let bb = put(backend, stream, &branch)?;
+            let gb = put(backend, stream, &gate)?;
+            timed(ms, stream, |s| s.row_gate_residual(&mut xb, &bb, &gb, rows, dim))?;
+            get(stream, &xb, rows * dim)
+        };
+        let (device, cpu, ms) = self.both(&op)?;
+        let tol = 1e-5;
+        Ok(Outcome {
+            device: worst(&device, &want, &err_scale),
+            cpu: worst(&cpu, &want, &err_scale),
+            tol,
+            cpu_tol: tol,
+            ms,
+        })
+    }
+
+    fn img_quick_gelu(&mut self, n: usize) -> Result<Outcome, BackendError> {
+        let x = self.rng.vector(n, 4.0);
+        let want: Vec<f64> = x
+            .iter()
+            .map(|&v| {
+                let vd = f64::from(v);
+                vd / (1.0 + (-1.702 * vd).exp())
+            })
+            .collect();
+        let err_scale: Vec<f64> = want.iter().map(|&v| v.abs().max(1.0)).collect();
+        let op = |backend: &dyn Backend, stream: &mut dyn Stream, ms: &mut f64| -> Result<Vec<f32>, BackendError> {
+            let xb = put(backend, stream, &x)?;
+            let mut out = backend.allocate_buffer(n * 4)?;
+            timed(ms, stream, |s| s.quick_gelu(&mut out, &xb))?;
+            get(stream, &out, n)
+        };
+        let (device, cpu, ms) = self.both(&op)?;
+        let tol = 1e-5;
+        Ok(Outcome {
+            device: worst(&device, &want, &err_scale),
+            cpu: worst(&cpu, &want, &err_scale),
+            tol,
+            cpu_tol: tol,
+            ms,
+        })
+    }
+
+    fn img_attn_bias(
+        &mut self,
+        seq_len: usize,
+        heads: usize,
+        kv_heads: usize,
+        head_dim: usize,
+        scale: f32,
+    ) -> Result<Outcome, BackendError> {
+        let q = self.rng.vector(seq_len * heads * head_dim, 1.0);
+        let k = self.rng.vector(seq_len * kv_heads * head_dim, 1.0);
+        let v = self.rng.vector(seq_len * kv_heads * head_dim, 1.0);
+        let bias = self.rng.vector(heads * seq_len * seq_len, 1.5);
+        let gqa = heads / kv_heads;
+        let mut want = vec![0.0f64; seq_len * heads * head_dim];
+        for qi in 0..seq_len {
+            for h in 0..heads {
+                let kh = h / gqa;
+                let q_off = (qi * heads + h) * head_dim;
+                let b_off = (h * seq_len + qi) * seq_len;
+                let mut max_s = f64::NEG_INFINITY;
+                for ki in 0..seq_len {
+                    let k_off = (ki * kv_heads + kh) * head_dim;
+                    let mut dot = 0.0f64;
+                    for d in 0..head_dim {
+                        dot += f64::from(q[q_off + d]) * f64::from(k[k_off + d]);
+                    }
+                    let s = dot * f64::from(scale) + f64::from(bias[b_off + ki]);
+                    if s > max_s {
+                        max_s = s;
+                    }
+                }
+                let mut sum_exp = 0.0f64;
+                for ki in 0..seq_len {
+                    let k_off = (ki * kv_heads + kh) * head_dim;
+                    let v_off = (ki * kv_heads + kh) * head_dim;
+                    let mut dot = 0.0f64;
+                    for d in 0..head_dim {
+                        dot += f64::from(q[q_off + d]) * f64::from(k[k_off + d]);
+                    }
+                    let p = (dot * f64::from(scale) + f64::from(bias[b_off + ki]) - max_s).exp();
+                    sum_exp += p;
+                    for d in 0..head_dim {
+                        want[q_off + d] += p * f64::from(v[v_off + d]);
+                    }
+                }
+                for d in 0..head_dim {
+                    want[q_off + d] /= sum_exp;
+                }
+            }
+        }
+        let err_scale: Vec<f64> = want.iter().map(|&x| x.abs().max(1.0)).collect();
+        let op = |backend: &dyn Backend, stream: &mut dyn Stream, ms: &mut f64| -> Result<Vec<f32>, BackendError> {
+            let q_buf = put(backend, stream, &q)?;
+            let k_buf = put(backend, stream, &k)?;
+            let v_buf = put(backend, stream, &v)?;
+            let b_buf = put(backend, stream, &bias)?;
+            let mut out = backend.allocate_buffer(want.len() * 4)?;
+            timed(ms, stream, |s| {
+                s.attn_bias(&mut out, &q_buf, &k_buf, &v_buf, &b_buf, seq_len, heads, kv_heads, head_dim, scale)
+            })?;
+            get(stream, &out, want.len())
+        };
+        let (device, cpu, ms) = self.both(&op)?;
+        let tol = gamma(head_dim + 1) + 1e-4;
+        Ok(Outcome {
+            device: worst(&device, &want, &err_scale),
+            cpu: worst(&cpu, &want, &err_scale),
+            tol,
+            cpu_tol: tol,
             ms,
         })
     }
@@ -6746,6 +6931,10 @@ mod extra_group_tests {
             "upsample_nearest_2x",
             "copy_range",
             "transpose_2d",
+            "row_add_broadcast",
+            "row_gate_residual",
+            "quick_gelu",
+            "attn_bias",
         ];
         for op in expected_ops {
             let count = t.records.iter().filter(|r| r.op == op).count();
