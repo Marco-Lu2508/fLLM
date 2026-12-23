@@ -6,7 +6,7 @@
 # The extra index gives the CPU-only torch wheel (about 200 MB instead of several GB with CUDA libraries). On macOS and Windows the
 # default index already has CPU wheels. Versions are the ones the scripts were last run with; newer ones usually work.
 torch==2.14.1
-transformers==5.19.0
+transformers==5.25.0
 tokenizers==0.23.3
 numpy==2.5.4
 safetensors==0.8.0

@@ -149,7 +149,8 @@ fn clicking_load_asks_for_that_model_and_clicking_download_asks_for_the_chosen_q
     let (mut app, _dir) = app("light");
     let click = |app: &App, label: &str| {
         let settings = iced::Settings { fonts: vec![fllm_app::app::FONT_REGULAR.into(), fllm_app::app::FONT_SEMIBOLD.into()], default_font: fllm_app::app::UI_FONT, ..Default::default() };
-        let mut ui = Simulator::with_size(settings, iced::Size::new(1280.0, 900.0), app.view());
+        // tall enough for the whole page: a button below the edge of the window cannot be clicked
+        let mut ui = Simulator::with_size(settings, iced::Size::new(1280.0, 4000.0), app.view());
         ui.click(label).unwrap_or_else(|e| panic!("{label}: {e:?}"));
         ui.into_messages().collect::<Vec<Message>>()
     };
