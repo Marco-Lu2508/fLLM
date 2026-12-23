@@ -751,11 +751,13 @@ pub trait ImagePipeline: Send + Sync {
 pub(crate) fn is_oom_error(msg: &str) -> bool {
     let low = msg.to_ascii_lowercase();
     low.contains("out of memory")
-        || low.contains("oom")
         || low.contains("cuda_error_out_of_memory")
         || low.contains("hip_error_out_of_memory")
         || low.contains("allocation failed")
         || low.contains("alloc(")
+        || low
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|w| w == "oom")
 }
 
 /// Explicit error returned when no model is configured/supplied.
@@ -1185,22 +1187,80 @@ impl ImageEngineCache {
         match resolve_model_target(model_ref)? {
             ResolvedModelTarget::File { path, label } => {
                 if let Some(l) = &self.loaded {
-                    if l.dir == path
+                    let same_model = l.dir == path
                         && l.extra_key == extra_key
                         && l.device_label == device_label
-                        && requested_quant.is_none_or(|q| q == l.quant)
-                    {
-                        return Ok((Arc::clone(&l.pipeline), l.plan.and_then(|p| p.vae_tile_size)));
+                        && requested_quant.is_none_or(|q| q == l.quant);
+                    if same_model {
+                        let fits = l.plan.is_none_or(|p| {
+                            width == 0
+                                || height == 0
+                                || (width <= p.planned_width
+                                    && height <= p.planned_height
+                                    && max_sequence_length <= p.planned_max_seq)
+                        });
+                        if fits {
+                            return Ok((Arc::clone(&l.pipeline), l.plan.and_then(|p| p.vae_tile_size)));
+                        }
                     }
                 }
                 // Validate file header & family before dropping any currently loaded pipeline.
                 let (shapes, _) = formats::peek_file_header(&path)?;
-                let _ = formats::detect_family(&shapes)?;
+                let (family, _) = formats::detect_family(&shapes)?;
                 self.loaded = None;
                 let (dev_free, _host_free) = free_memory(device_label);
                 let eff_quant = requested_quant.unwrap_or(WeightQuant::BF16);
                 let est_tr = formats::estimate_file_weight_bytes(&path, eff_quant, backend);
-                let offload = dev_free.is_some_and(|df| est_tr.saturating_mul(2) > (df as f64 * 0.90) as u64);
+                let est_te = match family {
+                    formats::ImageFamily::ZImage => match eff_quant {
+                        WeightQuant::F32 => 16u64 << 30,
+                        WeightQuant::BF16 => 8u64 << 30,
+                        WeightQuant::Q8_0 => 4500u64 << 20,
+                        WeightQuant::Q4K => 2800u64 << 20,
+                    },
+                    formats::ImageFamily::FluxDev | formats::ImageFamily::FluxSchnell => match eff_quant {
+                        WeightQuant::F32 => 19u64 << 30,
+                        WeightQuant::BF16 => 10u64 << 30,
+                        WeightQuant::Q8_0 => 5500u64 << 20,
+                        WeightQuant::Q4K => 3200u64 << 20,
+                    },
+                };
+                let est_vae = 335u64 << 20;
+                let total_host = est_tr.saturating_add(est_te).saturating_add(est_vae);
+                let h_lat = (height as u64) / 8;
+                let w_lat = (width as u64) / 8;
+                let tile_cands = if width > 0 && height > 0 {
+                    vae_tile_candidates(h_lat, w_lat)
+                } else {
+                    vec![None]
+                };
+                let dev_budget = dev_free.map(|df| (df as f64 * 0.90) as u64);
+                let mut chosen = (false, None, 0u64, 0u64);
+                'pick: for offload_te in [false, true] {
+                    for &tile in &tile_cands {
+                        let t_eff = tile.unwrap_or(vae::AutoencoderKl::DEFAULT_TILE_SIZE) as u64;
+                        let vae_act = if width > 0 && height > 0 {
+                            let s_h = (h_lat.min(t_eff) * 8).max(1);
+                            let s_w = (w_lat.min(t_eff) * 8).max(1);
+                            (3u64 * 256 + 128)
+                                .saturating_mul(s_h)
+                                .saturating_mul(s_w)
+                                .saturating_mul(4)
+                        } else {
+                            0
+                        };
+                        let peak_dev = if !offload_te {
+                            total_host.saturating_add(vae_act)
+                        } else {
+                            est_tr.max(est_te).max(est_vae.saturating_add(vae_act))
+                        };
+                        chosen = (offload_te, tile, vae_act, peak_dev);
+                        if dev_budget.is_none_or(|db| peak_dev <= db) {
+                            break 'pick;
+                        }
+                    }
+                }
+                let (offload, tile, vae_act, peak_dev) = chosen;
                 let pipeline: Arc<dyn ImagePipeline> = Arc::from(open_pipeline_file(
                     &path,
                     &label,
@@ -1210,15 +1270,34 @@ impl ImageEngineCache {
                     eff_quant,
                     offload,
                 )?);
+                let plan = MemoryPlan {
+                    quant: eff_quant,
+                    text_encoder_bytes: est_te,
+                    text_encoder_2_bytes: 0,
+                    transformer_bytes: est_tr,
+                    vae_bytes: est_vae,
+                    text_encoder_act_bytes: 0,
+                    text_encoder_2_act_bytes: 0,
+                    transformer_act_bytes: 0,
+                    vae_act_bytes: vae_act,
+                    activation_bytes: vae_act,
+                    total_host_bytes: total_host,
+                    peak_device_bytes: peak_dev,
+                    offload_text_encoder: offload,
+                    vae_tile_size: tile,
+                    planned_width: width,
+                    planned_height: height,
+                    planned_max_seq: max_sequence_length,
+                };
                 self.loaded = Some(LoadedPipeline {
                     dir: path,
                     extra_key,
                     quant: eff_quant,
                     device_label: device_label.to_owned(),
-                    plan: None,
+                    plan: Some(plan),
                     pipeline: Arc::clone(&pipeline),
                 });
-                Ok((pipeline, None))
+                Ok((pipeline, tile))
             }
             ResolvedModelTarget::Dir(dir) => {
                 if let Some(l) = &self.loaded {
@@ -1412,47 +1491,72 @@ pub(crate) fn generate_with_cache_and_memory(
                 let (h, w, _) = estimate_vae_act_bytes(&dir.join("vae"), req.width, req.height, None);
                 (h, w)
             } else {
-                (0, 0)
+                ((req.height as u64) / 8, (req.width as u64) / 8)
             };
             let Some((next_offload, next_tile)) =
                 next_stricter_plan(current_offload, current_tile, h_lat, w_lat)
             else {
                 return Err(first_err);
             };
+            let file_label = pipeline.source_label().to_owned();
             // Drop both local Arc and cached entry so DeviceState::drop frees VRAM BEFORE probing.
             drop(pipeline);
             cache.loaded = None;
             let _ = free_memory(&device_label);
-            if !is_dir {
-                return Err(first_err);
-            }
             // Retry once with the next stricter (offload/tile) plan, NEVER changing `quant`.
-            let retry_pipe: Arc<dyn ImagePipeline> =
-                Arc::from(open_pipeline_dir_with_plan(&dir, quant, next_offload)?);
+            let retry_pipe: Arc<dyn ImagePipeline> = if is_dir {
+                Arc::from(open_pipeline_dir_with_plan(&dir, quant, next_offload)?)
+            } else {
+                Arc::from(open_pipeline_file(
+                    &dir,
+                    &file_label,
+                    extra_key.0.as_deref(),
+                    extra_key.1.as_deref(),
+                    extra_key.2.as_deref(),
+                    quant,
+                    next_offload,
+                )?)
+            };
             let retry_plan = maybe_plan.map(|mut p| {
                 p.offload_text_encoder = next_offload;
                 p.vae_tile_size = next_tile;
-                let acts = estimate_stage_activations(
-                    &dir,
-                    req.width,
-                    req.height,
-                    req.max_sequence_length,
-                    next_tile,
-                    quant,
-                );
-                p.text_encoder_act_bytes = acts.text_encoder;
-                p.text_encoder_2_act_bytes = acts.text_encoder_2;
-                p.transformer_act_bytes = acts.transformer;
-                p.vae_act_bytes = acts.vae;
-                p.activation_bytes = acts.peak();
+                if is_dir {
+                    let acts = estimate_stage_activations(
+                        &dir,
+                        req.width,
+                        req.height,
+                        req.max_sequence_length,
+                        next_tile,
+                        quant,
+                    );
+                    p.text_encoder_act_bytes = acts.text_encoder;
+                    p.text_encoder_2_act_bytes = acts.text_encoder_2;
+                    p.transformer_act_bytes = acts.transformer;
+                    p.vae_act_bytes = acts.vae;
+                    p.activation_bytes = acts.peak();
+                } else {
+                    let t_eff = next_tile.unwrap_or(vae::AutoencoderKl::DEFAULT_TILE_SIZE) as u64;
+                    let vae_act = if req.width > 0 && req.height > 0 {
+                        let s_h = (h_lat.min(t_eff) * 8).max(1);
+                        let s_w = (w_lat.min(t_eff) * 8).max(1);
+                        (3u64 * 256 + 128)
+                            .saturating_mul(s_h)
+                            .saturating_mul(s_w)
+                            .saturating_mul(4)
+                    } else {
+                        0
+                    };
+                    p.vae_act_bytes = vae_act;
+                    p.activation_bytes = vae_act;
+                }
                 p.peak_device_bytes = if !next_offload {
                     p.total_host_bytes.saturating_add(p.activation_bytes)
                 } else {
                     p.text_encoder_bytes
-                        .saturating_add(acts.text_encoder)
-                        .max(p.text_encoder_2_bytes.saturating_add(acts.text_encoder_2))
-                        .max(p.transformer_bytes.saturating_add(acts.transformer))
-                        .max(p.vae_bytes.saturating_add(acts.vae))
+                        .saturating_add(p.text_encoder_act_bytes)
+                        .max(p.text_encoder_2_bytes.saturating_add(p.text_encoder_2_act_bytes))
+                        .max(p.transformer_bytes.saturating_add(p.transformer_act_bytes))
+                        .max(p.vae_bytes.saturating_add(p.vae_act_bytes))
                 };
                 p
             });

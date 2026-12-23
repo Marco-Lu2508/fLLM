@@ -2408,4 +2408,29 @@ fn oom_retry_steps_to_offload_and_never_changes_requested_quant() {
     assert_eq!(tiny_state.used_bytes.load(Ordering::SeqCst), 0);
 }
 
+#[test]
+fn is_oom_error_matches_whole_phrases_only() {
+    for yes in [
+        "CUDA out of memory",
+        "HIP_ERROR_OUT_OF_MEMORY",
+        "CUDA_ERROR_OUT_OF_MEMORY",
+        "alloc(268435456): failed",
+        "allocation failed for buffer",
+        "backend OOM during step 2",
+        "[oom]: device full",
+    ] {
+        assert!(super::is_oom_error(yes), "should match OOM: {yes:?}");
+    }
+    for no in [
+        "/models/living-room/model.safetensors: missing",
+        "/models/bloom-7b/config.json not found",
+        "mushroom_lora.safetensors has bad header",
+        "zoom level unsupported",
+        "bedroom preset failed to parse",
+    ] {
+        assert!(!super::is_oom_error(no), "must NOT match OOM: {no:?}");
+    }
+}
+
+
 
