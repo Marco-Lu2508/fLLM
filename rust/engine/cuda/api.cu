@@ -3173,6 +3173,7 @@ __global__ void group_norm_nchw_kernel(
         __syncthreads();
     }
     const float mean = (float)(s_sum[0] / (double)group_elems);
+    __syncthreads();
 
     double local_var = 0.0;
     for (size_t i = threadIdx.x; i < group_elems; i += blockDim.x) {

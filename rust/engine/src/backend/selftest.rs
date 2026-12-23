@@ -89,6 +89,7 @@ pub const GROUPS: &[(&str, &str)] = &[
     ("moebench", "timing of the device MoE operations in microseconds per call at the shapes of real models (only when asked for: --only moebench)"),
     ("fuse", "fused decode kernels against the unfused sequence: residual add + norm (+ activation conversion), rotary + cache write, gated activation + int8 quantization"),
     ("encoder", "bidirectional variable-length encoder attention, ModernBERT local/global window, pooling"),
+    ("image", "image_gen primitives: attn_encoder_causal, adaln_modulate, tanh_gate_residual, conv2d_nchw, group_norm_nchw, upsample_nearest_2x, copy_range, transpose_2d"),
     ("prefill", "CUDA prompt speed-ups: per-step attention cache, norm and attention FP16 fusions, Marlin M tail (each variant against the plain one)"),
     ("actdtype", "CUDA narrow activations (FLLM_ACT_DTYPE f16/bf16): norm, residual, GLU, rope, KV write, Marlin GEMM, FFN chain, attention against the FP32 pipeline"),
     ("smallm", "CUDA Marlin small-M GEMV (1 to 4 rows) against the Marlin GEMM and the reference; prints us per call of both"),
@@ -2618,6 +2619,9 @@ impl<'a> Tester<'a> {
         if self.enter("encoder") {
             self.encoder_cases();
         }
+        if self.enter("image") {
+            self.image_cases();
+        }
         // These groups use the operations of the fast pass (device sampling, expert products, weights from host memory). A backend without a
         // second pass meets them here and reports SKIPPED where it does not implement them.
         if self.extra_groups {
@@ -2991,6 +2995,457 @@ impl<'a> Tester<'a> {
             cpu: worst(&cpu, &want, &err_scale),
             tol,
             cpu_tol: tol,
+            ms,
+        })
+    }
+
+    fn image_cases(&mut self) {
+        // 1. attn_encoder_causal: odd seq, MHA, GQA (kv_heads < heads), mask (incl. all-masked row 0), large shape.
+        let mask_mixed = vec![0u8, 1, 0, 1, 1, 0, 1, 1, 1, 0, 1];
+        let mut mask_large = vec![1u8; 129];
+        for v in &mut mask_large[112..] {
+            *v = 0;
+        }
+        for (label, seq, heads, kv_heads, hd, mask) in [
+            ("odd MHA", 7, 4, 4, 16, None),
+            ("odd GQA", 13, 8, 2, 32, None),
+            ("odd GQA masked+row0", 11, 6, 2, 24, Some(mask_mixed.as_slice())),
+            ("large GQA masked", 129, 8, 2, 64, Some(mask_large.as_slice())),
+        ] {
+            let r = self.img_attn_encoder_causal(seq, heads, kv_heads, hd, mask);
+            self.record("attn_encoder_causal", &format!("{label} s={seq} h={heads}/{kv_heads} d={hd}"), r);
+        }
+
+        // 2. adaln_modulate: single row odd, odd rows x odd dim, large odd shape.
+        for (rows, dim) in [(1, 13), (17, 37), (513, 257)] {
+            let r = self.img_adaln_modulate(rows, dim);
+            self.record("adaln_modulate", &format!("{rows}x{dim}"), r);
+        }
+
+        // 3. tanh_gate_residual: single row odd, odd rows x odd dim, large odd shape.
+        for (rows, dim) in [(1, 13), (17, 37), (513, 257)] {
+            let r = self.img_tanh_gate_residual(rows, dim);
+            self.record("tanh_gate_residual", &format!("{rows}x{dim}"), r);
+        }
+
+        // 4. conv2d_nchw: 1x1 conv, 3x3 same-pad, 3x3 valid-pad, odd sizes, large shape.
+        for (c_in, h, w, c_out, k, pad) in [
+            (7, 5, 9, 11, 1, 0),
+            (5, 7, 11, 9, 3, 1),
+            (3, 9, 7, 5, 3, 0),
+            (16, 33, 31, 16, 3, 1),
+        ] {
+            let r = self.img_conv2d_nchw(c_in, h, w, c_out, k, k, pad);
+            self.record(
+                "conv2d_nchw",
+                &format!("{c_in}x{h}x{w}->{c_out} k={k}x{k} p={pad}"),
+                r,
+            );
+        }
+
+        // 5. group_norm_nchw: <=256 elems/group, >256 elems/group (tests reduction barrier), large shape.
+        for (c, h, w, groups) in [
+            (6, 5, 7, 2),    // 105 elems/group
+            (8, 17, 19, 2),  // 1292 elems/group (> 256)
+            (32, 33, 31, 8), // 4092 elems/group (> 256, large)
+        ] {
+            let r = self.img_group_norm_nchw(c, h, w, groups, 1e-6);
+            self.record("group_norm_nchw", &format!("{c}x{h}x{w} g={groups}"), r);
+        }
+
+        // 6. upsample_nearest_2x: odd shapes + large shape.
+        for (c, h, w) in [(5, 7, 9), (13, 17, 11), (16, 65, 63)] {
+            let r = self.img_upsample_nearest_2x(c, h, w);
+            self.record("upsample_nearest_2x", &format!("{c}x{h}x{w}"), r);
+        }
+
+        // 7. copy_range: odd f32 slice, unaligned byte offsets/length, large slice.
+        for (label, src_bytes, dst_bytes, src_off, dst_off, len) in [
+            ("odd f32", 37 * 4, 53 * 4, 5 * 4, 11 * 4, 19 * 4),
+            ("unaligned bytes", 19 * 4, 23 * 4, 3, 7, 41),
+            ("large f32", 100_003 * 4, 120_007 * 4, 17_777 * 4, 23_333 * 4, 77_777 * 4),
+        ] {
+            let r = self.img_copy_range(src_bytes, dst_bytes, src_off, dst_off, len);
+            self.record("copy_range", &format!("{label} off={src_off}->{dst_off} len={len}"), r);
+        }
+
+        // 8. transpose_2d: odd non-square, 1xN, Nx1, large non-square.
+        for (rows, cols) in [(13, 29), (37, 19), (1, 31), (31, 1), (257, 513)] {
+            let r = self.img_transpose_2d(rows, cols);
+            self.record("transpose_2d", &format!("{rows}x{cols}"), r);
+        }
+    }
+
+    fn img_attn_encoder_causal(
+        &mut self,
+        seq_len: usize,
+        heads: usize,
+        kv_heads: usize,
+        head_dim: usize,
+        mask: Option<&[u8]>,
+    ) -> Result<Outcome, BackendError> {
+        let q = self.rng.vector(seq_len * heads * head_dim, 1.0);
+        let k = self.rng.vector(seq_len * kv_heads * head_dim, 1.0);
+        let v = self.rng.vector(seq_len * kv_heads * head_dim, 1.0);
+        let scale = 1.0 / (head_dim as f32).sqrt();
+        let gqa = heads / kv_heads;
+        let mut want = vec![0.0f64; seq_len * heads * head_dim];
+        for qi in 0..seq_len {
+            for h in 0..heads {
+                let kh = h / gqa;
+                let q_off = (qi * heads + h) * head_dim;
+                let mut max_s = f64::NEG_INFINITY;
+                for ki in 0..=qi {
+                    if mask.is_some_and(|m| m[ki] == 0) {
+                        continue;
+                    }
+                    let k_off = (ki * kv_heads + kh) * head_dim;
+                    let mut dot = 0.0f64;
+                    for d in 0..head_dim {
+                        dot += f64::from(q[q_off + d]) * f64::from(k[k_off + d]);
+                    }
+                    let s = dot * f64::from(scale);
+                    if s > max_s {
+                        max_s = s;
+                    }
+                }
+                if !max_s.is_finite() {
+                    continue;
+                }
+                let mut sum_exp = 0.0f64;
+                for ki in 0..=qi {
+                    if mask.is_some_and(|m| m[ki] == 0) {
+                        continue;
+                    }
+                    let k_off = (ki * kv_heads + kh) * head_dim;
+                    let v_off = (ki * kv_heads + kh) * head_dim;
+                    let mut dot = 0.0f64;
+                    for d in 0..head_dim {
+                        dot += f64::from(q[q_off + d]) * f64::from(k[k_off + d]);
+                    }
+                    let p = (dot * f64::from(scale) - max_s).exp();
+                    sum_exp += p;
+                    for d in 0..head_dim {
+                        want[q_off + d] += p * f64::from(v[v_off + d]);
+                    }
+                }
+                if sum_exp > 0.0 {
+                    for d in 0..head_dim {
+                        want[q_off + d] /= sum_exp;
+                    }
+                }
+            }
+        }
+        let err_scale: Vec<f64> = want.iter().map(|&x| x.abs().max(1.0)).collect();
+        let op = |backend: &dyn Backend, stream: &mut dyn Stream, ms: &mut f64| -> Result<Vec<f32>, BackendError> {
+            let q_buf = put(backend, stream, &q)?;
+            let k_buf = put(backend, stream, &k)?;
+            let v_buf = put(backend, stream, &v)?;
+            let mut out_buf = backend.allocate_buffer(want.len() * 4)?;
+            timed(ms, stream, |s| {
+                s.attn_encoder_causal(
+                    &mut out_buf,
+                    &q_buf,
+                    &k_buf,
+                    &v_buf,
+                    seq_len,
+                    heads,
+                    kv_heads,
+                    head_dim,
+                    scale,
+                    mask,
+                )
+            })?;
+            get(stream, &out_buf, want.len())
+        };
+        let (device, cpu, ms) = self.both(&op)?;
+        let tol = gamma(head_dim + 1) + 1e-4;
+        Ok(Outcome {
+            device: worst(&device, &want, &err_scale),
+            cpu: worst(&cpu, &want, &err_scale),
+            tol,
+            cpu_tol: tol,
+            ms,
+        })
+    }
+
+    fn img_adaln_modulate(&mut self, rows: usize, dim: usize) -> Result<Outcome, BackendError> {
+        let x = self.rng.vector(rows * dim, 2.0);
+        let scale = self.rng.vector(dim, 1.5);
+        let mut want = vec![0.0f64; rows * dim];
+        for r in 0..rows {
+            for c in 0..dim {
+                want[r * dim + c] = f64::from(x[r * dim + c]) * (1.0 + f64::from(scale[c]));
+            }
+        }
+        let err_scale: Vec<f64> = want.iter().map(|&v| v.abs().max(1.0)).collect();
+        let op = |backend: &dyn Backend, stream: &mut dyn Stream, ms: &mut f64| -> Result<Vec<f32>, BackendError> {
+            let xb = put(backend, stream, &x)?;
+            let sb = put(backend, stream, &scale)?;
+            let mut out = backend.allocate_buffer(rows * dim * 4)?;
+            timed(ms, stream, |s| s.adaln_modulate(&mut out, &xb, &sb, rows, dim))?;
+            get(stream, &out, rows * dim)
+        };
+        let (device, cpu, ms) = self.both(&op)?;
+        let tol = 1e-5;
+        Ok(Outcome {
+            device: worst(&device, &want, &err_scale),
+            cpu: worst(&cpu, &want, &err_scale),
+            tol,
+            cpu_tol: tol,
+            ms,
+        })
+    }
+
+    fn img_tanh_gate_residual(&mut self, rows: usize, dim: usize) -> Result<Outcome, BackendError> {
+        let x = self.rng.vector(rows * dim, 2.0);
+        let branch = self.rng.vector(rows * dim, 2.0);
+        let gate = self.rng.vector(dim, 3.0);
+        let mut want = vec![0.0f64; rows * dim];
+        for r in 0..rows {
+            for (c, &g) in gate.iter().enumerate().take(dim) {
+                let idx = r * dim + c;
+                want[idx] = f64::from(x[idx]) + f64::from(g).tanh() * f64::from(branch[idx]);
+            }
+        }
+        let err_scale: Vec<f64> = want.iter().map(|&v| v.abs().max(1.0)).collect();
+        let op = |backend: &dyn Backend, stream: &mut dyn Stream, ms: &mut f64| -> Result<Vec<f32>, BackendError> {
+            let mut xb = put(backend, stream, &x)?;
+            let bb = put(backend, stream, &branch)?;
+            let gb = put(backend, stream, &gate)?;
+            timed(ms, stream, |s| s.tanh_gate_residual(&mut xb, &bb, &gb, rows, dim))?;
+            get(stream, &xb, rows * dim)
+        };
+        let (device, cpu, ms) = self.both(&op)?;
+        let tol = 1e-5;
+        Ok(Outcome {
+            device: worst(&device, &want, &err_scale),
+            cpu: worst(&cpu, &want, &err_scale),
+            tol,
+            cpu_tol: tol,
+            ms,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn img_conv2d_nchw(
+        &mut self,
+        c_in: usize,
+        h: usize,
+        w: usize,
+        c_out: usize,
+        kh: usize,
+        kw: usize,
+        pad: usize,
+    ) -> Result<Outcome, BackendError> {
+        let x = self.rng.vector(c_in * h * w, 1.0);
+        let weight = self.rng.vector(c_out * c_in * kh * kw, 0.5);
+        let bias = self.rng.vector(c_out, 0.5);
+        let h_out = h + 2 * pad - kh + 1;
+        let w_out = w + 2 * pad - kw + 1;
+        let mut want = vec![0.0f64; c_out * h_out * w_out];
+        for oc in 0..c_out {
+            for oy in 0..h_out {
+                for ox in 0..w_out {
+                    let mut acc = f64::from(bias[oc]);
+                    for ic in 0..c_in {
+                        for ky in 0..kh {
+                            let iy = oy as isize + ky as isize - pad as isize;
+                            if iy < 0 || iy >= h as isize {
+                                continue;
+                            }
+                            for kx in 0..kw {
+                                let ix = ox as isize + kx as isize - pad as isize;
+                                if ix < 0 || ix >= w as isize {
+                                    continue;
+                                }
+                                let xv = x[ic * h * w + iy as usize * w + ix as usize];
+                                let wv = weight[((oc * c_in + ic) * kh + ky) * kw + kx];
+                                acc += f64::from(xv) * f64::from(wv);
+                            }
+                        }
+                    }
+                    want[(oc * h_out + oy) * w_out + ox] = acc;
+                }
+            }
+        }
+        let err_scale: Vec<f64> = want.iter().map(|&v| v.abs().max(1.0)).collect();
+        let op = |backend: &dyn Backend, stream: &mut dyn Stream, ms: &mut f64| -> Result<Vec<f32>, BackendError> {
+            let xb = put(backend, stream, &x)?;
+            let wb = put(backend, stream, &weight)?;
+            let bb = put(backend, stream, &bias)?;
+            let mut out = backend.allocate_buffer(want.len() * 4)?;
+            timed(ms, stream, |s| {
+                s.conv2d_nchw(&mut out, &xb, &wb, &bb, c_in, h, w, c_out, kh, kw, pad)
+            })?;
+            get(stream, &out, want.len())
+        };
+        let (device, cpu, ms) = self.both(&op)?;
+        let tol = gamma(c_in * kh * kw + 1) + 1e-4;
+        Ok(Outcome {
+            device: worst(&device, &want, &err_scale),
+            cpu: worst(&cpu, &want, &err_scale),
+            tol,
+            cpu_tol: tol,
+            ms,
+        })
+    }
+
+    fn img_group_norm_nchw(
+        &mut self,
+        c: usize,
+        h: usize,
+        w: usize,
+        num_groups: usize,
+        eps: f32,
+    ) -> Result<Outcome, BackendError> {
+        let x = self.rng.vector(c * h * w, 2.0);
+        let weight = self.rng.vector(c, 1.0);
+        let bias = self.rng.vector(c, 0.5);
+        let cpg = c / num_groups;
+        let hw = h * w;
+        let group_elems = (cpg * hw) as f64;
+        let mut want = vec![0.0f64; c * hw];
+        for g in 0..num_groups {
+            let c0 = g * cpg;
+            let c1 = c0 + cpg;
+            let mut sum = 0.0f64;
+            for ch in c0..c1 {
+                for sp in 0..hw {
+                    sum += f64::from(x[ch * hw + sp]);
+                }
+            }
+            let mean = sum / group_elems;
+            let mut var_sum = 0.0f64;
+            for ch in c0..c1 {
+                for sp in 0..hw {
+                    let d = f64::from(x[ch * hw + sp]) - mean;
+                    var_sum += d * d;
+                }
+            }
+            let inv = 1.0 / (var_sum / group_elems + f64::from(eps)).sqrt();
+            for ch in c0..c1 {
+                for sp in 0..hw {
+                    want[ch * hw + sp] = (f64::from(x[ch * hw + sp]) - mean) * inv * f64::from(weight[ch])
+                        + f64::from(bias[ch]);
+                }
+            }
+        }
+        let err_scale: Vec<f64> = want.iter().map(|&v| v.abs().max(1.0)).collect();
+        let op = |backend: &dyn Backend, stream: &mut dyn Stream, ms: &mut f64| -> Result<Vec<f32>, BackendError> {
+            let xb = put(backend, stream, &x)?;
+            let wb = put(backend, stream, &weight)?;
+            let bb = put(backend, stream, &bias)?;
+            let mut out = backend.allocate_buffer(want.len() * 4)?;
+            timed(ms, stream, |s| {
+                s.group_norm_nchw(&mut out, &xb, &wb, &bb, c, h, w, num_groups, eps)
+            })?;
+            get(stream, &out, want.len())
+        };
+        let (device, cpu, ms) = self.both(&op)?;
+        let tol = 1e-4;
+        Ok(Outcome {
+            device: worst(&device, &want, &err_scale),
+            cpu: worst(&cpu, &want, &err_scale),
+            tol,
+            cpu_tol: tol,
+            ms,
+        })
+    }
+
+    fn img_upsample_nearest_2x(
+        &mut self,
+        c: usize,
+        h: usize,
+        w: usize,
+    ) -> Result<Outcome, BackendError> {
+        let x = self.rng.vector(c * h * w, 2.0);
+        let h2 = h * 2;
+        let w2 = w * 2;
+        let mut want = vec![0.0f64; c * h2 * w2];
+        for ch in 0..c {
+            for y in 0..h2 {
+                for px in 0..w2 {
+                    want[ch * h2 * w2 + y * w2 + px] =
+                        f64::from(x[ch * h * w + (y / 2) * w + (px / 2)]);
+                }
+            }
+        }
+        let err_scale = vec![1.0f64; want.len()];
+        let op = |backend: &dyn Backend, stream: &mut dyn Stream, ms: &mut f64| -> Result<Vec<f32>, BackendError> {
+            let xb = put(backend, stream, &x)?;
+            let mut out = backend.allocate_buffer(want.len() * 4)?;
+            timed(ms, stream, |s| s.upsample_nearest_2x(&mut out, &xb, c, h, w))?;
+            get(stream, &out, want.len())
+        };
+        let (device, cpu, ms) = self.both(&op)?;
+        Ok(Outcome {
+            device: worst(&device, &want, &err_scale),
+            cpu: worst(&cpu, &want, &err_scale),
+            tol: 0.0,
+            cpu_tol: 0.0,
+            ms,
+        })
+    }
+
+    fn img_copy_range(
+        &mut self,
+        src_bytes: usize,
+        dst_bytes: usize,
+        src_off: usize,
+        dst_off: usize,
+        len: usize,
+    ) -> Result<Outcome, BackendError> {
+        let src: Vec<u8> = (0..src_bytes).map(|i| ((i * 73 + 17) % 251) as u8).collect();
+        let mut dst_init = vec![0xA5u8; dst_bytes];
+        for (i, b) in dst_init.iter_mut().enumerate() {
+            *b = ((i * 31 + 5) % 241) as u8;
+        }
+        let mut want_bytes = dst_init.clone();
+        want_bytes[dst_off..dst_off + len].copy_from_slice(&src[src_off..src_off + len]);
+        let want: Vec<f64> = want_bytes.iter().map(|&b| f64::from(b)).collect();
+        let err_scale = vec![1.0f64; want.len()];
+        let op = |backend: &dyn Backend, stream: &mut dyn Stream, ms: &mut f64| -> Result<Vec<f32>, BackendError> {
+            let mut sb = backend.allocate_buffer(src_bytes)?;
+            let mut db = backend.allocate_buffer(dst_bytes)?;
+            stream.upload(&mut sb, &src)?;
+            stream.upload(&mut db, &dst_init)?;
+            timed(ms, stream, |s| s.copy_range(&mut db, dst_off, &sb, src_off, len))?;
+            let mut out = vec![0u8; dst_bytes];
+            stream.download(&mut out, &db)?;
+            Ok(out.into_iter().map(f32::from).collect())
+        };
+        let (device, cpu, ms) = self.both(&op)?;
+        Ok(Outcome {
+            device: worst(&device, &want, &err_scale),
+            cpu: worst(&cpu, &want, &err_scale),
+            tol: 0.0,
+            cpu_tol: 0.0,
+            ms,
+        })
+    }
+
+    fn img_transpose_2d(&mut self, rows: usize, cols: usize) -> Result<Outcome, BackendError> {
+        let x = self.rng.vector(rows * cols, 2.0);
+        let mut want = vec![0.0f64; rows * cols];
+        for r in 0..rows {
+            for c in 0..cols {
+                want[c * rows + r] = f64::from(x[r * cols + c]);
+            }
+        }
+        let err_scale = vec![1.0f64; want.len()];
+        let op = |backend: &dyn Backend, stream: &mut dyn Stream, ms: &mut f64| -> Result<Vec<f32>, BackendError> {
+            let xb = put(backend, stream, &x)?;
+            let mut out = backend.allocate_buffer(rows * cols * 4)?;
+            timed(ms, stream, |s| s.transpose_2d(&mut out, &xb, rows, cols))?;
+            get(stream, &out, rows * cols)
+        };
+        let (device, cpu, ms) = self.both(&op)?;
+        Ok(Outcome {
+            device: worst(&device, &want, &err_scale),
+            cpu: worst(&cpu, &want, &err_scale),
+            tol: 0.0,
+            cpu_tol: 0.0,
             ms,
         })
     }
@@ -6272,5 +6727,38 @@ mod extra_group_tests {
         assert!(failed.is_empty(), "{failed:#?}");
         let skipped = fp8b.iter().filter(|r| r.status == Status::Skipped).count();
         assert_eq!(skipped, 0, "the CPU backend runs every fp8b check");
+    }
+
+    /// Runs the 8 new image_gen `Backend::Stream` primitives in the `image` selftest-gpu group
+    /// CPU against CPU, verifying every reference calculation, shape, mask, and tolerance.
+    #[test]
+    fn image_gen_ops_checks_pass_on_the_cpu_backend() {
+        let cpu = CpuBackend::new();
+        let filter = Filter::parse(Some("image"), None).unwrap();
+        let mut t = Tester::new(&cpu, &filter, "exact");
+        t.run_all();
+        let expected_ops = [
+            "attn_encoder_causal",
+            "adaln_modulate",
+            "tanh_gate_residual",
+            "conv2d_nchw",
+            "group_norm_nchw",
+            "upsample_nearest_2x",
+            "copy_range",
+            "transpose_2d",
+        ];
+        for op in expected_ops {
+            let count = t.records.iter().filter(|r| r.op == op).count();
+            assert!(count >= 3, "expected at least 3 shapes for {op}, got {count}");
+        }
+        let failed: Vec<_> = t
+            .records
+            .iter()
+            .filter(|r| r.status == Status::Failed)
+            .map(|r| (&r.op, &r.shape, &r.message))
+            .collect();
+        assert!(failed.is_empty(), "{failed:#?}");
+        let skipped = t.records.iter().filter(|r| r.status == Status::Skipped).count();
+        assert_eq!(skipped, 0, "the CPU backend must execute every image op check");
     }
 }
