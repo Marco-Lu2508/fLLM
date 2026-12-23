@@ -566,27 +566,27 @@
           <div class="hub-container" style="display:flex;flex-direction:column;gap:14px;">
             <div id="createPane-image" style="display:flex;flex-direction:column;gap:12px;">
               <div class="app-card">
-                <div class="app-card-title">Pure-Rust Image Generation (Native DiT / Safetensors / GGUF)</div>
-                <p class="app-item-desc">Runs natively inside <code>fllm-rs</code> without Python. Supply an optional local Flux/Wan/Qwen-Image checkpoint or run the built-in deterministic flow-matching pipeline.</p>
+                <div class="app-card-title">Pure-Rust Image Generation (Diffusers Checkpoint Required)</div>
+                <p class="app-item-desc">Runs natively inside <code>fllm-rs</code> without Python using all weights of a real diffusers checkpoint. Supported: <code>Tongyi-MAI/Z-Image-Turbo</code> (local directory or Hugging Face repo id). There is no built-in formula fallback.</p>
                 <div style="display:flex;flex-direction:column;gap:8px;margin-top:8px;">
                   <input type="text" id="imgPrompt" class="ui-input" placeholder="Prompt: cinematic mountain lake at golden hour, volumetric mist">
-                  <input type="text" id="imgNegPrompt" class="ui-input" placeholder="Negative prompt (optional): blurry, low contrast">
+                  <input type="text" id="imgNegPrompt" class="ui-input" placeholder="Negative prompt (optional; ignored when CFG scale is 0)">
                   <div style="display:flex;gap:8px;flex-wrap:wrap;">
                     <select id="imgPresetSel" class="ui-select" style="flex:1;min-width:180px;">
-                      <option value="">Built-in Flow DiT (Image)</option>
+                      <option value="Tongyi-MAI/Z-Image-Turbo">Tongyi-MAI/Z-Image-Turbo (Diffusers)</option>
                     </select>
-                    <input type="text" id="imgCheckpoint" class="ui-input mono" style="flex:2;min-width:200px;" placeholder="Checkpoint path (.gguf / .safetensors, optional)">
+                    <input type="text" id="imgCheckpoint" class="ui-input mono" style="flex:2;min-width:200px;" placeholder="Diffusers directory or HF repo id (required)">
                     <button type="button" class="btn btn-outline" id="btnBrowseImgCkpt">Choose…</button>
                   </div>
                   <div class="create-grid-4">
                     <select id="imgSize" class="ui-input">
-                      <option value="256x256" selected>256x256</option>
-                      <option value="512x512">512x512</option>
-                      <option value="128x128">128x128</option>
+                      <option value="512x512" selected>512x512</option>
+                      <option value="1024x1024">1024x1024</option>
+                      <option value="256x256">256x256</option>
                       <option value="768x768">768x768</option>
                     </select>
-                    <input type="number" id="imgSteps" class="ui-input" value="16" min="1" max="64" title="Denoising steps (1..64)">
-                    <input type="number" id="imgCfg" class="ui-input" value="5.0" step="0.5" title="CFG scale">
+                    <input type="number" id="imgSteps" class="ui-input" value="8" min="1" max="64" title="Denoising steps (1..64)">
+                    <input type="number" id="imgCfg" class="ui-input" value="0.0" step="0.5" title="CFG scale (0 for Z-Image-Turbo)">
                     <input type="number" id="imgSeed" class="ui-input" value="42" title="Seed">
                   </div>
                   <div>
@@ -599,32 +599,30 @@
 
             <div id="createPane-video" style="display:none;flex-direction:column;gap:12px;">
               <div class="app-card">
-                <div class="app-card-title">Pure-Rust Video Generation (3D Axial RoPE -&gt; Animated GIF &amp; AVI)</div>
-                <p class="app-item-desc">Generates coherent multi-frame video clips in pure Rust and exports both looping GIF previews and uncompressed RIFF AVI (MJPG).</p>
+                <div class="app-card-title">Video Generation (Not Supported Yet)</div>
+                <p class="app-item-desc">The v0.2.5 placeholder video renderer was removed because it did not run a diffusion model. No video diffusion model is implemented yet; <code>POST /v1/videos/generations</code> returns HTTP 501.</p>
                 <div style="display:flex;flex-direction:column;gap:8px;margin-top:8px;">
-                  <input type="text" id="vidPrompt" class="ui-input" placeholder="Prompt: cyberpunk neon rain street panning shot">
-                  <input type="text" id="vidNegPrompt" class="ui-input" placeholder="Negative prompt (optional)">
+                  <input type="text" id="vidPrompt" class="ui-input" placeholder="Video generation is not supported yet" disabled>
+                  <input type="text" id="vidNegPrompt" class="ui-input" placeholder="Unavailable" disabled>
                   <div style="display:flex;gap:8px;flex-wrap:wrap;">
-                    <select id="vidPresetSel" class="ui-select" style="flex:1;min-width:180px;">
-                      <option value="">Built-in Flow DiT (Video)</option>
+                    <select id="vidPresetSel" class="ui-select" style="flex:1;min-width:180px;" disabled>
+                      <option value="">No video model supported yet</option>
                     </select>
-                    <input type="text" id="vidCheckpoint" class="ui-input mono" style="flex:2;min-width:200px;" placeholder="DiT checkpoint path (optional)">
-                    <button type="button" class="btn btn-outline" id="btnBrowseVidCkpt">Choose…</button>
+                    <input type="text" id="vidCheckpoint" class="ui-input mono" style="flex:2;min-width:200px;" placeholder="Unavailable" disabled>
+                    <button type="button" class="btn btn-outline" id="btnBrowseVidCkpt" disabled>Choose…</button>
                   </div>
                   <div class="create-grid-5">
-                    <select id="vidSize" class="ui-input">
+                    <select id="vidSize" class="ui-input" disabled>
                       <option value="256x144" selected>256x144</option>
-                      <option value="320x180">320x180</option>
-                      <option value="128x128">128x128</option>
                     </select>
-                    <input type="number" id="vidFrames" class="ui-input" value="12" min="2" max="64" title="Frames">
-                    <input type="number" id="vidFps" class="ui-input" value="8" min="1" max="30" title="FPS">
-                    <input type="number" id="vidSteps" class="ui-input" value="12" min="1" max="64" title="Steps">
-                    <input type="number" id="vidCfg" class="ui-input" value="5.0" step="0.5" title="CFG scale">
-                    <input type="number" id="vidSeed" class="ui-input" value="42" title="Seed">
+                    <input type="number" id="vidFrames" class="ui-input" value="12" min="2" max="64" disabled>
+                    <input type="number" id="vidFps" class="ui-input" value="8" min="1" max="30" disabled>
+                    <input type="number" id="vidSteps" class="ui-input" value="12" min="1" max="64" disabled>
+                    <input type="number" id="vidCfg" class="ui-input" value="0.0" step="0.5" disabled>
+                    <input type="number" id="vidSeed" class="ui-input" value="42" disabled>
                   </div>
                   <div>
-                    <button class="btn btn-primary" id="vidGenerateBtn">Generate Video</button>
+                    <button class="btn btn-primary" id="vidGenerateBtn" disabled>Video Not Supported Yet</button>
                   </div>
                 </div>
                 <div id="vidOutputBox" style="margin-top:10px;"></div>

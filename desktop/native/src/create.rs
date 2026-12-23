@@ -250,7 +250,7 @@ pub fn update(state: &mut CreateState, base: &str, msg: CreateMsg) -> Task<Messa
         CreateMsg::NegativePrompt(v) => { state.negative_prompt = v; Task::none() }
         CreateMsg::CheckpointPath(v) => { state.checkpoint_path = v; Task::none() }
         CreateMsg::PickCheckpoint => {
-            Task::perform(crate::modelpicker::pick(base.to_owned(), "model"), |r| Message::Create(CreateMsg::CheckpointPicked(r)))
+            Task::perform(crate::modelpicker::pick(base.to_owned(), "folder"), |r| Message::Create(CreateMsg::CheckpointPicked(r)))
         }
         CreateMsg::CheckpointPicked(Ok(Some(path))) => {
             state.checkpoint_path = path;
@@ -271,11 +271,8 @@ pub fn update(state: &mut CreateState, base: &str, msg: CreateMsg) -> Task<Messa
             match preset {
                 "square_512" => { state.size = "512x512".into(); state.steps = "8".into(); }
                 "portrait" => { state.size = "512x768".into(); state.steps = "12".into(); }
-                "hd_1024" => { state.size = "1024x1024".into(); state.steps = "16".into(); }
-                "quality" => { state.steps = "20".into(); state.cfg_scale = "5.0".into(); }
-                "vid_quick" => { state.size = "512x512".into(); state.frames = "12".into(); state.fps = "12".into(); state.steps = "8".into(); }
-                "vid_smooth" => { state.size = "512x512".into(); state.frames = "24".into(); state.fps = "24".into(); state.steps = "12".into(); }
-                "vid_hd" => { state.size = "768x512".into(); state.frames = "16".into(); state.fps = "16".into(); state.steps = "14".into(); }
+                "hd_1024" => { state.size = "1024x1024".into(); state.steps = "8".into(); }
+                "quality" => { state.steps = "20".into(); state.cfg_scale = "3.5".into(); }
                 _ => {}
             }
             Task::none()
@@ -284,13 +281,20 @@ pub fn update(state: &mut CreateState, base: &str, msg: CreateMsg) -> Task<Messa
             if state.busy {
                 return Task::none();
             }
+            if state.tab == CreateTab::Video {
+                state.error = Some("Video generation is not supported yet; the v0.2.5 placeholder renderer was removed.".into());
+                return Task::none();
+            }
+            if state.checkpoint_path.trim().is_empty() {
+                state.error = Some("Specify a local diffusers directory path or Hugging Face repo id (e.g. Tongyi-MAI/Z-Image-Turbo).".into());
+                return Task::none();
+            }
             state.busy = true;
             state.error = None;
             state.media_status = None;
             let req = build_media_body(state);
-            let is_video = state.tab == CreateTab::Video;
             let url = base.to_owned();
-            Task::perform(run_generate(url, is_video, req), |r| Message::Create(CreateMsg::Generated(r)))
+            Task::perform(run_generate(url, false, req), |r| Message::Create(CreateMsg::Generated(r)))
         }
         CreateMsg::Generated(res) => {
             state.busy = false;
@@ -622,9 +626,25 @@ async fn run_generate(base: String, video: bool, body: Value) -> Result<Generate
     let png_bytes = base64::engine::general_purpose::STANDARD
         .decode(b64)
         .map_err(|e| format!("base64 decode error: {e}"))?;
-    let family = first.get("family").and_then(Value::as_str).unwrap_or("flow-dit");
-    let source = first.get("weight_source").and_then(Value::as_str).unwrap_or("builtin");
-    let dev = first.get("device").and_then(Value::as_str).unwrap_or("auto");
+    let family = first.get("family").and_then(Value::as_str).unwrap_or("unknown");
+    let source = first.get("weight_source").and_then(Value::as_str).unwrap_or("unknown");
+    let quant = first.get("weight_quant").and_then(Value::as_str).unwrap_or("f32");
+    let dev = first.get("device").and_then(Value::as_str).unwrap_or("cpu");
+    let fallbacks = first
+        .get("cpu_fallbacks")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(", ")
+        })
+        .unwrap_or_default();
+    let fb_note = if fallbacks.is_empty() {
+        String::new()
+    } else {
+        format!(" · cpu_fallbacks=[{fallbacks}]")
+    };
     let ms = first.get("elapsed_ms").and_then(Value::as_u64).unwrap_or(0);
     let seed = first.get("seed").and_then(Value::as_u64).unwrap_or(0);
     let file = first
@@ -632,13 +652,7 @@ async fn run_generate(base: String, video: bool, body: Value) -> Result<Generate
         .and_then(Value::as_str)
         .and_then(|u| u.rsplit('/').next())
         .map(str::to_owned);
-    let summary = if video {
-        let frames = first.get("frames").and_then(Value::as_u64).unwrap_or(0);
-        let fps = first.get("fps").and_then(Value::as_u64).unwrap_or(0);
-        format!("Video · {frames} frames @ {fps} fps · {family} ({source}) · {dev} · seed {seed} · {ms} ms")
-    } else {
-        format!("Image · {family} ({source}) · {dev} · seed {seed} · {ms} ms")
-    };
+    let summary = format!("Image · {family} ({source}, {quant}) · {dev}{fb_note} · seed {seed} · {ms} ms");
     Ok(GeneratedMedia {
         kind: if video { "video".into() } else { "image".into() },
         png_bytes,
@@ -942,25 +956,37 @@ fn input_field<'a>(
 
 fn media_view<'a>(state: &'a CreateState, t: Tokens) -> Element<'a, Message> {
     let is_video = state.tab == CreateTab::Video;
+    if is_video {
+        return card(
+            t,
+            "Video Generation (Not Supported Yet)",
+            text("The v0.2.5 placeholder video renderer was removed because it did not run a diffusion model. No video diffusion model is implemented yet; POST /v1/videos/generations returns HTTP 501.")
+                .size(13)
+                .color(t.muted)
+                .into(),
+        );
+    }
     let preset_btn = |label: &'static str, preset: &'static str| {
         button(text(label).size(12).color(t.fg_soft))
             .on_press(Message::Create(CreateMsg::ApplyMediaPreset(preset)))
             .padding([4, 10])
             .style(theme::secondary_button(t))
     };
-    let presets = if is_video {
-        row![preset_btn("Quick 12f", "vid_quick"), preset_btn("Smooth 24f @ 24fps", "vid_smooth"), preset_btn("Wide 768×512", "vid_hd")].spacing(6)
-    } else {
-        row![preset_btn("512×512 Fast", "square_512"), preset_btn("Portrait 512×768", "portrait"), preset_btn("HD 1024×1024", "hd_1024"), preset_btn("Quality 20 steps", "quality")].spacing(6)
-    };
+    let presets = row![
+        preset_btn("512×512 Fast", "square_512"),
+        preset_btn("Portrait 512×768", "portrait"),
+        preset_btn("HD 1024×1024", "hd_1024"),
+        preset_btn("Quality 20 steps", "quality"),
+    ]
+    .spacing(6);
     let mut controls = column![
         text("Prompt").size(12).color(t.muted),
         input_field(t, "Describe what to generate…", &state.prompt, CreateMsg::Prompt),
         presets,
-        text("Negative Prompt & Local Checkpoint (optional GGUF/Safetensors DiT path)").size(12).color(t.muted),
+        text("Negative Prompt & Diffusers Checkpoint (required local directory or HF repo id, e.g. Tongyi-MAI/Z-Image-Turbo)").size(12).color(t.muted),
         row![
-            input_field(t, "Negative prompt", &state.negative_prompt, CreateMsg::NegativePrompt),
-            input_field(t, "Checkpoint path (empty = built-in Flow DiT)", &state.checkpoint_path, CreateMsg::CheckpointPath),
+            input_field(t, "Negative prompt (optional; ignored at CFG 0)", &state.negative_prompt, CreateMsg::NegativePrompt),
+            input_field(t, "Diffusers directory or Tongyi-MAI/Z-Image-Turbo", &state.checkpoint_path, CreateMsg::CheckpointPath),
             button(text("Browse…").size(12).color(t.fg_soft))
                 .on_press(Message::Create(CreateMsg::PickCheckpoint))
                 .padding([8, 12])
@@ -969,30 +995,17 @@ fn media_view<'a>(state: &'a CreateState, t: Tokens) -> Element<'a, Message> {
         .spacing(10)
         .align_y(Alignment::Center),
         row![
-            column![text("Size").size(11).color(t.muted), input_field(t, "512x512", &state.size, CreateMsg::Size)].spacing(4).width(Length::Fill),
+            column![text("Size").size(11).color(t.muted), input_field(t, "1024x1024", &state.size, CreateMsg::Size)].spacing(4).width(Length::Fill),
             column![text("Steps").size(11).color(t.muted), input_field(t, "8", &state.steps, CreateMsg::Steps)].spacing(4).width(80),
-            column![text("CFG").size(11).color(t.muted), input_field(t, "3.5", &state.cfg_scale, CreateMsg::Cfg)].spacing(4).width(80),
+            column![text("CFG").size(11).color(t.muted), input_field(t, "0.0", &state.cfg_scale, CreateMsg::Cfg)].spacing(4).width(80),
             column![text("Seed").size(11).color(t.muted), input_field(t, "random", &state.seed, CreateMsg::Seed)].spacing(4).width(120),
         ]
         .spacing(10),
     ]
     .spacing(10);
 
-    if is_video {
-        controls = controls.push(
-            row![
-                column![text("Frames (2-64)").size(11).color(t.muted), input_field(t, "12", &state.frames, CreateMsg::Frames)].spacing(4).width(140),
-                column![text("FPS (1-60)").size(11).color(t.muted), input_field(t, "12", &state.fps, CreateMsg::Fps)].spacing(4).width(140),
-                Space::new().width(Length::Fill),
-            ]
-            .spacing(10),
-        );
-    }
-
     let action_label = if state.busy {
-        "Synthesizing in Pure Rust…"
-    } else if is_video {
-        "Generate Video (GIF + MJPEG AVI)"
+        "Generating in Pure Rust…"
     } else {
         "Generate Image (PNG)"
     };
@@ -1007,7 +1020,7 @@ fn media_view<'a>(state: &'a CreateState, t: Tokens) -> Element<'a, Message> {
 
     let form_card = card(
         t,
-        if is_video { "Pure-Rust Spatio-Temporal Video Diffusion" } else { "Pure-Rust Flow-Matching Image Diffusion" },
+        "Pure-Rust Image Generation (Diffusers Checkpoint Required)",
         controls.into(),
     );
 
@@ -1347,7 +1360,12 @@ mod tests {
         let mut s = CreateState::default();
         let _ = update(&mut s, "http://127.0.0.1:9", CreateMsg::ApplyMediaPreset("hd_1024"));
         assert_eq!(s.size, "1024x1024");
-        assert_eq!(s.steps, "16");
+        assert_eq!(s.steps, "8");
+        let _ = update(&mut s, "http://127.0.0.1:9", CreateMsg::Generate);
+        assert!(s.error.as_deref().unwrap_or_default().contains("diffusers"));
+        s.tab = CreateTab::Video;
+        let _ = update(&mut s, "http://127.0.0.1:9", CreateMsg::Generate);
+        assert!(s.error.as_deref().unwrap_or_default().contains("not supported yet"));
         let _ = update(&mut s, "http://127.0.0.1:9", CreateMsg::ArenaBlind(true));
         assert!(s.arena_blind);
     }

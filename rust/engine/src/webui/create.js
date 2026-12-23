@@ -100,71 +100,63 @@
 
     async function runCreateMedia(kind) {
       const isVideo = kind === 'video';
-      const prefix = isVideo ? 'vid' : 'img';
-      const prompt = $(`${prefix}Prompt`).value.trim();
+      const out = $(isVideo ? 'vidOutputBox' : 'imgOutputBox');
+      if (isVideo) {
+        if (out) out.innerHTML = '<div class="app-item-desc" style="color:var(--destructive);">Video generation is not supported yet; the v0.2.5 placeholder renderer was removed.</div>';
+        return;
+      }
+      const prompt = $('imgPrompt').value.trim();
       if (!prompt) {
         toast('Enter a prompt first.');
         return;
       }
-      const btn = $(`${prefix}GenerateBtn`);
-      const out = $(`${prefix}OutputBox`);
-      const ckpt = $(`${prefix}Checkpoint`).value.trim();
-      const seedRaw = $(`${prefix}Seed`).value.trim();
+      const ckpt = $('imgCheckpoint').value.trim() || $('imgPresetSel')?.value?.trim() || '';
+      if (!ckpt) {
+        toast('Choose a diffusers directory or Hugging Face repo id first.');
+        return;
+      }
+      const btn = $('imgGenerateBtn');
+      const seedRaw = $('imgSeed').value.trim();
       const seedVal = seedRaw === '' ? 42 : parseInt(seedRaw, 10);
+      const cfgRaw = parseFloat($('imgCfg').value);
       btn.disabled = true;
-      btn.textContent = isVideo ? 'Rendering frames...' : 'Generating...';
-      out.innerHTML = `<div class="app-item-desc">Running pure-Rust ${isVideo ? '3D RoPE video' : 'DiT image'} pipeline...</div>`;
+      btn.textContent = 'Generating...';
+      out.innerHTML = '<div class="app-item-desc">Running pure-Rust diffusers image pipeline...</div>';
       try {
         const body = {
           prompt,
-          negative_prompt: $(`${prefix}NegPrompt`).value.trim() || undefined,
-          size: $(`${prefix}Size`).value,
-          steps: parseInt($(`${prefix}Steps`).value, 10) || 12,
-          cfg_scale: parseFloat($(`${prefix}Cfg`).value) || 5.0,
+          model: ckpt,
+          negative_prompt: $('imgNegPrompt').value.trim() || undefined,
+          size: $('imgSize').value,
+          steps: parseInt($('imgSteps').value, 10) || 8,
+          cfg_scale: Number.isNaN(cfgRaw) ? 0.0 : cfgRaw,
           seed: Number.isNaN(seedVal) ? 42 : seedVal,
           response_format: 'b64_json',
         };
-        if (ckpt) body.model = ckpt;
-        if (isVideo) {
-          body.frames = parseInt($('vidFrames').value, 10) || 12;
-          body.fps = parseInt($('vidFps').value, 10) || 8;
-        }
-        const endpoint = isVideo ? '/v1/videos/generations' : '/v1/images/generations';
-        const res = await apiFetch(endpoint, { method: 'POST', body });
+        const res = await apiFetch('/v1/images/generations', { method: 'POST', body });
         const data = await res.json();
         if (!res.ok) throw new Error(data.error?.message || `HTTP ${res.status}`);
         const item = (data.data || [])[0] || {};
-        if (isVideo) {
-          const gifSrc = item.b64_gif ? `data:image/gif;base64,${item.b64_gif}` : (item.url || '');
-          const aviLink = item.avi_url ? `<a class="btn btn-sm btn-outline" href="${escapeHtml(item.avi_url)}" download="${escapeHtml(item.avi_file || 'video.avi')}">Download AVI (${item.frames || 0} frames)</a>` : '';
-          out.innerHTML = `
-            <div style="display:flex;flex-direction:column;gap:8px;align-items:flex-start;">
-              ${gifSrc ? `<img src="${gifSrc}" alt="Generated video" style="max-width:100%;border-radius:var(--r-md);border:1px solid var(--border);">` : ''}
-              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-                <span class="mono" style="font-size:12px;">device=${escapeHtml(item.device || 'cpu')} · ${escapeHtml(String(item.elapsed_ms || 0))}ms · ${escapeHtml(String(item.frames || 0))}f @ ${escapeHtml(String(item.fps || 8))}fps</span>
-                ${aviLink}
-              </div>
+        const imgSrc = item.b64_json ? `data:image/png;base64,${item.b64_json}` : (item.url || '');
+        const pngLink = item.url ? `<a class="btn btn-sm btn-outline" href="${escapeHtml(item.url)}" download="${escapeHtml(item.file || 'image.png')}">Download PNG</a>` : '';
+        const fallbacks = Array.isArray(item.cpu_fallbacks) && item.cpu_fallbacks.length
+          ? ` · cpu_fallbacks=[${item.cpu_fallbacks.join(', ')}]`
+          : '';
+        out.innerHTML = `
+          <div style="display:flex;flex-direction:column;gap:8px;align-items:flex-start;">
+            ${imgSrc ? `<img src="${imgSrc}" alt="Generated image" style="max-width:100%;border-radius:var(--r-md);border:1px solid var(--border);">` : ''}
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+              <span class="mono" style="font-size:12px;">${escapeHtml(item.family || '')} · quant=${escapeHtml(item.weight_quant || 'f32')} · device=${escapeHtml(item.device || 'cpu')}${escapeHtml(fallbacks)} · ${escapeHtml(String(item.elapsed_ms || 0))}ms</span>
+              ${pngLink}
             </div>
-          `;
-        } else {
-          const imgSrc = item.b64_json ? `data:image/png;base64,${item.b64_json}` : (item.url || '');
-          const pngLink = item.url ? `<a class="btn btn-sm btn-outline" href="${escapeHtml(item.url)}" download="${escapeHtml(item.file || 'image.png')}">Download PNG</a>` : '';
-          out.innerHTML = `
-            <div style="display:flex;flex-direction:column;gap:8px;align-items:flex-start;">
-              ${imgSrc ? `<img src="${imgSrc}" alt="Generated image" style="max-width:100%;border-radius:var(--r-md);border:1px solid var(--border);">` : ''}
-              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-                <span class="mono" style="font-size:12px;">device=${escapeHtml(item.device || 'cpu')} · ${escapeHtml(String(item.elapsed_ms || 0))}ms</span>
-                ${pngLink}
-              </div>
-            </div>
-          `;
-        }
+          </div>
+        `;
         refreshCreateGallery();
       } catch (e) {
         out.innerHTML = `<div class="app-item-desc" style="color:var(--destructive);">${escapeHtml(e.message || 'Generation failed')}</div>`;
       } finally {
         btn.disabled = false;
-        btn.textContent = isVideo ? 'Generate Video' : 'Generate Image';
+        btn.textContent = 'Generate Image';
       }
     }
 
@@ -303,20 +295,12 @@
         if (b) switchCreateTab(b.dataset.createTab);
       });
       $('imgPresetSel')?.addEventListener('change', (e) => {
-        if (e.target.value && !e.target.value.startsWith('builtin-')) $('imgCheckpoint').placeholder = e.target.value;
-      });
-      $('vidPresetSel')?.addEventListener('change', (e) => {
-        if (e.target.value && !e.target.value.startsWith('builtin-')) $('vidCheckpoint').placeholder = e.target.value;
+        if (e.target.value) $('imgCheckpoint').value = e.target.value;
       });
       $('btnBrowseImgCkpt')?.addEventListener('click', async () => {
-        const r = await apiFetch('/api/studio/pick-file', { method: 'POST', body: { kind: 'model' } });
+        const r = await apiFetch('/api/studio/pick-file', { method: 'POST', body: { kind: 'folder' } });
         const d = await r.json().catch(() => ({}));
         if (r.ok && d.path) $('imgCheckpoint').value = d.path;
-      });
-      $('btnBrowseVidCkpt')?.addEventListener('click', async () => {
-        const r = await apiFetch('/api/studio/pick-file', { method: 'POST', body: { kind: 'model' } });
-        const d = await r.json().catch(() => ({}));
-        if (r.ok && d.path) $('vidCheckpoint').value = d.path;
       });
       $('imgGenerateBtn')?.addEventListener('click', () => runCreateMedia('image'));
       $('vidGenerateBtn')?.addEventListener('click', () => runCreateMedia('video'));

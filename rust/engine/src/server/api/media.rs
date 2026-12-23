@@ -62,7 +62,7 @@ fn write_meta(id: &str, meta: &Value) {
     let _ = fs::write(path, serde_json::to_vec_pretty(meta).unwrap_or_default());
 }
 
-/// `POST /v1/images/generations`: OpenAI-compatible pure-Rust DiT image synthesis (GPU-accelerated when available).
+/// `POST /v1/images/generations`: OpenAI-compatible pure-Rust image generation using a real diffusers checkpoint.
 pub(in crate::server) async fn images_generations(
     State(state): State<Arc<AppState>>,
     Json(body): Json<Value>,
@@ -71,20 +71,31 @@ pub(in crate::server) async fn images_generations(
     if prompt.is_empty() {
         return api_error(StatusCode::BAD_REQUEST, "prompt is required");
     }
-    let (width, height) = match parse_size(body["size"].as_str(), 512, 512) {
+    let model = body["model"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    if model.is_none() {
+        return api_error(StatusCode::BAD_REQUEST, &crate::image_gen::missing_model_error(None));
+    }
+    let (width, height) = match parse_size(body["size"].as_str(), 1024, 1024) {
         Ok(dims) => dims,
+        Err(msg) => return api_error(StatusCode::BAD_REQUEST, &msg),
+    };
+    let quant = match crate::image_gen::WeightQuant::parse(body["quant"].as_str()) {
+        Ok(q) => q,
         Err(msg) => return api_error(StatusCode::BAD_REQUEST, &msg),
     };
     let n = body["n"].as_u64().unwrap_or(1).clamp(1, 4) as usize;
     let negative_prompt = body["negative_prompt"].as_str().unwrap_or_default().to_owned();
-    let model = body["model"].as_str().map(str::to_owned);
     let device = body["device"].as_str().map(str::to_owned);
     let steps = body["steps"].as_u64().unwrap_or(8).clamp(1, 64) as u32;
-    let cfg_scale = body["cfg_scale"].as_f64().unwrap_or(3.5) as f32;
-    let shift = body["shift"].as_f64().unwrap_or(3.0) as f32;
+    let cfg_scale = body["cfg_scale"].as_f64().unwrap_or(0.0) as f32;
+    let max_sequence_length = body["max_sequence_length"].as_u64().unwrap_or(512).clamp(1, 4096) as usize;
     let base_seed = body["seed"].as_u64();
     let response_format = body["response_format"].as_str().unwrap_or("b64_json").to_owned();
-    let cache = Arc::clone(&state.diffusion_cache);
+    let cache = Arc::clone(&state.image_cache);
 
     let res = tokio::task::spawn_blocking(move || -> Result<Value, String> {
         let mut guard = cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -92,27 +103,27 @@ pub(in crate::server) async fn images_generations(
         let created = now_secs();
         for idx in 0..n {
             let seed = base_seed.map(|s| s.wrapping_add(idx as u64));
-            let req = crate::diffusion::DiffusionRequest {
+            let req = crate::image_gen::ImageRequest {
                 prompt: prompt.clone(),
                 negative_prompt: negative_prompt.clone(),
                 model: model.clone(),
                 device: device.clone(),
+                quant,
                 width,
                 height,
-                frames: 1,
-                fps: 1,
                 steps,
                 cfg_scale,
-                shift,
                 seed,
+                max_sequence_length,
+                initial_latents: None,
             };
-            let out = crate::diffusion::generate_with_cache(&req, &mut guard)?;
+            let out = crate::image_gen::generate_with_cache(&req, &mut guard)?;
             let id = format!("img_{}", new_id("gen"));
             let file_name = format!("{id}.png");
             let file_path = media_dir().join(&file_name);
-            fs::write(&file_path, &out.preview_png).map_err(|e| format!("save image: {e}"))?;
+            fs::write(&file_path, &out.png_bytes).map_err(|e| format!("save image: {e}"))?;
             let url = format!("/api/studio/media/file/{file_name}");
-            let b64 = base64::engine::general_purpose::STANDARD.encode(&out.preview_png);
+            let b64 = base64::engine::general_purpose::STANDARD.encode(&out.png_bytes);
             write_meta(
                 &id,
                 &json!({
@@ -125,8 +136,11 @@ pub(in crate::server) async fn images_generations(
                     "steps": out.steps,
                     "seed": out.seed,
                     "family": out.family,
+                    "model_id": out.model_id,
                     "weight_source": out.weight_source,
+                    "weight_quant": out.weight_quant,
                     "device": out.device_used,
+                    "cpu_fallbacks": out.cpu_fallbacks,
                     "tensors_loaded": out.tensors_loaded,
                     "elapsed_ms": out.elapsed_ms,
                     "created": created,
@@ -139,8 +153,12 @@ pub(in crate::server) async fn images_generations(
                 "revised_prompt": prompt,
                 "seed": out.seed,
                 "family": out.family,
+                "model_id": out.model_id,
                 "weight_source": out.weight_source,
+                "weight_quant": out.weight_quant,
                 "device": out.device_used,
+                "cpu_fallbacks": out.cpu_fallbacks,
+                "tensors_loaded": out.tensors_loaded,
                 "elapsed_ms": out.elapsed_ms,
             });
             if response_format != "url" {
@@ -162,120 +180,18 @@ pub(in crate::server) async fn images_generations(
     }
 }
 
-/// `POST /v1/videos/generations`: Pure-Rust spatio-temporal DiT video synthesis (GPU-accelerated when available).
+/// `POST /v1/videos/generations`: honestly reports that video generation is not implemented yet.
 pub(in crate::server) async fn videos_generations(
-    State(state): State<Arc<AppState>>,
-    Json(body): Json<Value>,
+    State(_state): State<Arc<AppState>>,
+    Json(_body): Json<Value>,
 ) -> Response {
-    let prompt = body["prompt"].as_str().unwrap_or_default().trim().to_owned();
-    if prompt.is_empty() {
-        return api_error(StatusCode::BAD_REQUEST, "prompt is required");
-    }
-    let (width, height) = match parse_size(body["size"].as_str(), 320, 224) {
-        Ok(dims) => dims,
-        Err(msg) => return api_error(StatusCode::BAD_REQUEST, &msg),
-    };
-    let frames = body["frames"].as_u64().unwrap_or(12).clamp(2, 64) as u32;
-    let fps = body["fps"].as_u64().unwrap_or(12).clamp(1, 60) as u32;
-    let steps = body["steps"].as_u64().unwrap_or(6).clamp(1, 64) as u32;
-    let negative_prompt = body["negative_prompt"].as_str().unwrap_or_default().to_owned();
-    let model = body["model"].as_str().map(str::to_owned);
-    let device = body["device"].as_str().map(str::to_owned);
-    let cfg_scale = body["cfg_scale"].as_f64().unwrap_or(3.5) as f32;
-    let shift = body["shift"].as_f64().unwrap_or(3.0) as f32;
-    let seed = body["seed"].as_u64();
-    let cache = Arc::clone(&state.diffusion_cache);
-
-    let res = tokio::task::spawn_blocking(move || -> Result<Value, String> {
-        let mut guard = cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let req = crate::diffusion::DiffusionRequest {
-            prompt: prompt.clone(),
-            negative_prompt: negative_prompt.clone(),
-            model,
-            device,
-            width,
-            height,
-            frames,
-            fps,
-            steps,
-            cfg_scale,
-            shift,
-            seed,
-        };
-        let out = crate::diffusion::generate_with_cache(&req, &mut guard)?;
-        let gif = out.gif_bytes.as_deref().ok_or("missing GIF video output")?;
-        let avi = out.avi_bytes.as_deref().ok_or("missing AVI video output")?;
-        let created = now_secs();
-        let id = format!("vid_{}", new_id("gen"));
-        let gif_name = format!("{id}.gif");
-        let avi_name = format!("{id}.avi");
-        let png_name = format!("{id}.png");
-        fs::write(media_dir().join(&gif_name), gif).map_err(|e| format!("save gif: {e}"))?;
-        fs::write(media_dir().join(&avi_name), avi).map_err(|e| format!("save avi: {e}"))?;
-        fs::write(media_dir().join(&png_name), &out.preview_png).map_err(|e| format!("save preview: {e}"))?;
-
-        let gif_url = format!("/api/studio/media/file/{gif_name}");
-        let avi_url = format!("/api/studio/media/file/{avi_name}");
-        let preview_url = format!("/api/studio/media/file/{png_name}");
-        write_meta(
-            &id,
-            &json!({
-                "id": id,
-                "kind": "video",
-                "prompt": prompt,
-                "negative_prompt": negative_prompt,
-                "width": out.width,
-                "height": out.height,
-                "frames": out.frames,
-                "fps": out.fps,
-                "steps": out.steps,
-                "seed": out.seed,
-                "family": out.family,
-                "weight_source": out.weight_source,
-                "device": out.device_used,
-                "tensors_loaded": out.tensors_loaded,
-                "elapsed_ms": out.elapsed_ms,
-                "created": created,
-                "url": gif_url,
-                "avi_url": avi_url,
-                "preview_url": preview_url,
-                "file": gif_name,
-            }),
-        );
-
-        let b64_preview = base64::engine::general_purpose::STANDARD.encode(&out.preview_png);
-        let b64_gif = base64::engine::general_purpose::STANDARD.encode(gif);
-        Ok(json!({
-            "created": created,
-            "data": [{
-                "id": id,
-                "url": gif_url,
-                "avi_url": avi_url,
-                "preview_url": preview_url,
-                "b64_preview_png": b64_preview,
-                "b64_gif": b64_gif,
-                "width": out.width,
-                "height": out.height,
-                "frames": out.frames,
-                "fps": out.fps,
-                "seed": out.seed,
-                "family": out.family,
-                "weight_source": out.weight_source,
-                "device": out.device_used,
-                "elapsed_ms": out.elapsed_ms,
-            }]
-        }))
-    })
-    .await;
-
-    match res {
-        Ok(Ok(payload)) => Json(payload).into_response(),
-        Ok(Err(msg)) => api_error(StatusCode::BAD_REQUEST, &msg),
-        Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
-    }
+    api_error(
+        StatusCode::NOT_IMPLEMENTED,
+        "video generation is not supported yet; fLLM removed the v0.2.5 placeholder renderer and does not implement a video diffusion model yet",
+    )
 }
 
-/// `GET /api/studio/media`: list generated media gallery items and supported diffusion checkpoints.
+/// `GET /api/studio/media`: list generated media gallery items and supported real model checkpoints.
 pub(in crate::server) async fn list_media() -> Response {
     let dir = media_dir();
     let mut items: Vec<Value> = fs::read_dir(&dir)
@@ -301,12 +217,9 @@ pub(in crate::server) async fn list_media() -> Response {
     Json(json!({
         "items": items,
         "presets": [
-            {"id": "builtin-image-flow", "name": "fLLM Built-in Flow DiT (Image)", "kind": "image", "note": "Zero-download pure-Rust Flow Matching preview"},
-            {"id": "builtin-video-flow", "name": "fLLM Built-in Flow DiT (Video)", "kind": "video", "note": "Zero-download pure-Rust 3D RoPE GIF + MJPEG AVI synthesis"},
-            {"id": "z-image-turbo", "name": "Tongyi-MAI/Z-Image-Turbo (Local GGUF/Safetensors Path)", "kind": "image", "note": "Single-Stream DiT checkpoint path"},
-            {"id": "qwen-image-2.1", "name": "Qwen/Qwen-Image-2.1 (Local GGUF/Safetensors Path)", "kind": "image", "note": "DiT image generation checkpoint path"},
-            {"id": "ltx-2.5", "name": "Lightricks/LTX-2.5 (Local GGUF/Safetensors Path)", "kind": "video", "note": "Video DiT checkpoint path"}
-        ]
+            {"id": "Tongyi-MAI/Z-Image-Turbo", "name": "Tongyi-MAI/Z-Image-Turbo (Diffusers)", "kind": "image", "note": "Local diffusers directory or Hugging Face repo id"}
+        ],
+        "video_supported": false
     }))
     .into_response()
 }

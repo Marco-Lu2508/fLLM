@@ -128,7 +128,7 @@ struct AppState {
     /// Identical requests that are in flight at the same time share one computation.
     coalesce: Arc<crate::cache::coalescer::Coalescer>,
     /// Cached GPU backend & DiT projections shared across image/video generation requests.
-    pub(in crate::server) diffusion_cache: Arc<std::sync::Mutex<crate::diffusion::DeviceDiffusionCache>>,
+    pub(in crate::server) image_cache: Arc<std::sync::Mutex<crate::image_gen::ImageEngineCache>>,
 }
 
 enum WorkerCommand {
@@ -580,8 +580,8 @@ fn build(runtime: &InferenceRuntime, tokenizer: TokenizerBundle, config: ServerC
         draining: Arc::new(AtomicBool::new(false)),
         tracer: Arc::new(crate::telemetry::Tracer::from_env()),
         coalesce: crate::cache::coalescer::Coalescer::new(),
-        diffusion_cache: Arc::new(std::sync::Mutex::new(
-            crate::diffusion::DeviceDiffusionCache::from_runtime_backend(runtime.accelerator_backend()),
+        image_cache: Arc::new(std::sync::Mutex::new(
+            crate::image_gen::ImageEngineCache::from_runtime_backend(runtime.accelerator_backend()),
         )),
     });
     let upload_limit = api::batches::max_upload_bytes();
