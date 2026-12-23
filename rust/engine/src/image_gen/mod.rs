@@ -7,7 +7,9 @@
 
 pub mod clip_encoder;
 pub mod flux;
+pub mod formats;
 pub mod loader;
+pub mod lora;
 pub mod ops;
 pub mod scheduler;
 pub mod t5_encoder;
@@ -15,6 +17,9 @@ pub mod text_encoder;
 pub mod tokenizer;
 pub mod vae;
 pub mod z_image;
+
+#[cfg(test)]
+mod formats_tests;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -555,6 +560,14 @@ pub struct ImageRequest {
     pub initial_latents: Option<Vec<f32>>,
     /// Optional latent-space tile size for VAE decode (set automatically by the memory planner when needed).
     pub vae_tile_size: Option<usize>,
+    /// Optional separate text encoder file/ref (`owner/repo:file`, `hf://...`, or local path).
+    pub text_encoder: Option<String>,
+    /// Optional separate second text encoder file/ref (T5-XXL for FLUX.1).
+    pub text_encoder_2: Option<String>,
+    /// Optional separate VAE file/ref (e.g. `ae.safetensors`).
+    pub vae: Option<String>,
+    /// Per-request LoRA overlays (applied dynamically without mutating base weights).
+    pub loras: Vec<lora::LoraSpec>,
 }
 
 impl Default for ImageRequest {
@@ -573,6 +586,10 @@ impl Default for ImageRequest {
             max_sequence_length: 512,
             initial_latents: None,
             vae_tile_size: None,
+            text_encoder: None,
+            text_encoder_2: None,
+            vae: None,
+            loras: Vec::new(),
         }
     }
 }
@@ -597,6 +614,8 @@ pub struct ImageOutput {
     pub stage_ms: StageTimings,
     pub tensors_loaded: usize,
     pub elapsed_ms: u64,
+    /// Exact files/sources resolved and used for this image (transformer, encoders, VAE, tokenizers, LoRAs).
+    pub files_used: Vec<String>,
 }
 
 /// Common interface for diffusion image generation families.
@@ -631,6 +650,25 @@ pub fn missing_model_error(req_model: Option<&str>) -> String {
 /// Supported diffusers `_class_name` values.
 pub const SUPPORTED_PIPELINE_CLASSES: &[&str] = &["ZImagePipeline", "FluxPipeline"];
 
+/// Verified ungated default Hugging Face files used when a single-file transformer is loaded
+/// without explicit `text_encoder`, `text_encoder_2`, or `vae` overrides.
+pub const DEFAULT_Z_IMAGE_TEXT_ENCODER: &str =
+    "Comfy-Org/z_image_turbo:split_files/text_encoders/qwen_3_4b.safetensors";
+pub const DEFAULT_Z_IMAGE_VAE: &str =
+    "Comfy-Org/z_image_turbo:split_files/vae/ae.safetensors";
+pub const DEFAULT_Z_IMAGE_TOKENIZER: (&str, &str, &str) =
+    ("Tongyi-MAI", "Z-Image-Turbo", "tokenizer");
+pub const DEFAULT_FLUX_CLIP: &str =
+    "comfyanonymous/flux_text_encoders:clip_l.safetensors";
+pub const DEFAULT_FLUX_T5: &str =
+    "comfyanonymous/flux_text_encoders:t5xxl_fp8_e4m3fn_scaled.safetensors";
+pub const DEFAULT_FLUX_VAE: &str =
+    "Comfy-Org/z_image_turbo:split_files/vae/ae.safetensors";
+pub const DEFAULT_FLUX_CLIP_TOKENIZER: (&str, &str, &str) =
+    ("openai", "clip-vit-large-patch14", "");
+pub const DEFAULT_FLUX_T5_TOKENIZER: (&str, &str, &str) =
+    ("unsloth", "FLUX.1-schnell", "tokenizer_2");
+
 /// Resolves a model reference (local directory or HF repo id) via [`crate::hub::resolve_diffusers`].
 pub fn resolve_model_dir(reference: &str) -> Result<PathBuf, String> {
     let trimmed = reference.trim();
@@ -638,6 +676,35 @@ pub fn resolve_model_dir(reference: &str) -> Result<PathBuf, String> {
         return Err(missing_model_error(None));
     }
     crate::hub::resolve_diffusers(trimmed, None, false)
+}
+
+/// Resolved transformer model target: either a diffusers directory or a single `.safetensors`/`.gguf` file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResolvedModelTarget {
+    Dir(PathBuf),
+    File { path: PathBuf, label: String },
+}
+
+pub fn resolve_model_target(reference: &str) -> Result<ResolvedModelTarget, String> {
+    let trimmed = reference.trim();
+    if trimmed.is_empty() {
+        return Err(missing_model_error(None));
+    }
+    let local = Path::new(trimmed);
+    if local.is_dir() {
+        return Ok(ResolvedModelTarget::Dir(local.to_path_buf()));
+    }
+    if local.is_file() {
+        return Ok(ResolvedModelTarget::File {
+            path: local.to_path_buf(),
+            label: trimmed.to_owned(),
+        });
+    }
+    if crate::hub::parse_file_reference(trimmed)?.is_some() {
+        let (path, label) = crate::hub::resolve_hf_file(trimmed, None, false)?;
+        return Ok(ResolvedModelTarget::File { path, label });
+    }
+    Ok(ResolvedModelTarget::Dir(crate::hub::resolve_diffusers(trimmed, None, false)?))
 }
 
 fn unsupported_class_error(class: &str, dir: &Path) -> String {
@@ -684,6 +751,139 @@ pub fn open_pipeline_dir_with_plan(
     }
 }
 
+/// Loads a single-file transformer (`.safetensors`, FP8 / scaled FP8, or `.gguf`) paired with
+/// explicit or documented ungated default text encoder(s), VAE, and tokenizer(s).
+/// Family is detected strictly from tensor names and shapes, never from filename.
+#[allow(clippy::too_many_arguments)]
+pub fn open_pipeline_file(
+    transformer_path: &Path,
+    transformer_label: &str,
+    text_encoder_ref: Option<&str>,
+    text_encoder_2_ref: Option<&str>,
+    vae_ref: Option<&str>,
+    quant: WeightQuant,
+    offload_text_encoder: bool,
+) -> Result<Box<dyn ImagePipeline>, String> {
+    let (shapes, _) = formats::peek_file_header(transformer_path)?;
+    let (family, _format) = formats::detect_family(&shapes)?;
+    let model_id = transformer_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(family.as_str())
+        .to_owned();
+
+    match family {
+        formats::ImageFamily::ZImage => {
+            let te_ref = text_encoder_ref
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(DEFAULT_Z_IMAGE_TEXT_ENCODER);
+            let vae_r = vae_ref
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(DEFAULT_Z_IMAGE_VAE);
+            let (te_path, te_label) = crate::hub::resolve_hf_file(te_ref, None, false)?;
+            let (vae_path, vae_label) = crate::hub::resolve_hf_file(vae_r, None, false)?;
+            let (tok_dir, tok_label) = crate::hub::resolve_hf_subdir_files(
+                DEFAULT_Z_IMAGE_TOKENIZER.0,
+                DEFAULT_Z_IMAGE_TOKENIZER.1,
+                DEFAULT_Z_IMAGE_TOKENIZER.2,
+                &["tokenizer.json", "tokenizer_config.json"],
+                None,
+                false,
+            )?;
+            let tokenizer = tokenizer::DiffusersTokenizer::load_with_options(&tok_dir, true)?;
+            let text_encoder = text_encoder::Qwen3TextEncoder::load_single_file(&te_path, quant, None)?;
+            let transformer = z_image::ZImageTransformer::load_single_file(transformer_path, quant, None)?;
+            let vae = vae::AutoencoderKl::load_single_file(&vae_path, None)?;
+            let files_used = vec![
+                transformer_label.to_owned(),
+                te_label,
+                vae_label,
+                tok_label,
+            ];
+            Ok(Box::new(z_image::ZImagePipeline::from_components(
+                transformer_label.to_owned(),
+                model_id,
+                quant,
+                offload_text_encoder,
+                tokenizer,
+                text_encoder,
+                transformer,
+                vae,
+                scheduler::FlowMatchEulerConfig::default_for_z_image(),
+                files_used,
+            )))
+        }
+        formats::ImageFamily::FluxSchnell | formats::ImageFamily::FluxDev => {
+            let clip_ref = text_encoder_ref
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(DEFAULT_FLUX_CLIP);
+            let t5_ref = text_encoder_2_ref
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(DEFAULT_FLUX_T5);
+            let vae_r = vae_ref
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(DEFAULT_FLUX_VAE);
+            let (clip_path, clip_label) = crate::hub::resolve_hf_file(clip_ref, None, false)?;
+            let (t5_path, t5_label) = crate::hub::resolve_hf_file(t5_ref, None, false)?;
+            let (vae_path, vae_label) = crate::hub::resolve_hf_file(vae_r, None, false)?;
+            let (tok_dir, tok_label) = crate::hub::resolve_hf_subdir_files(
+                DEFAULT_FLUX_CLIP_TOKENIZER.0,
+                DEFAULT_FLUX_CLIP_TOKENIZER.1,
+                DEFAULT_FLUX_CLIP_TOKENIZER.2,
+                &["tokenizer.json", "tokenizer_config.json"],
+                None,
+                false,
+            )?;
+            let (tok2_dir, tok2_label) = crate::hub::resolve_hf_subdir_files(
+                DEFAULT_FLUX_T5_TOKENIZER.0,
+                DEFAULT_FLUX_T5_TOKENIZER.1,
+                DEFAULT_FLUX_T5_TOKENIZER.2,
+                &["tokenizer.json", "tokenizer_config.json"],
+                None,
+                false,
+            )?;
+            let tokenizer = tokenizer::DiffusersTokenizer::load_with_options(&tok_dir, false)?;
+            let tokenizer_2 = tokenizer::DiffusersTokenizer::load_with_options(&tok2_dir, false)?;
+            let text_encoder = clip_encoder::ClipTextEncoder::load_single_file(&clip_path, quant, None)?;
+            let text_encoder_2 = t5_encoder::T5Encoder::load_single_file(&t5_path, quant, None)?;
+            let transformer = flux::FluxTransformer::load_single_file(transformer_path, quant, None)?;
+            let vae = vae::AutoencoderKl::load_single_file(&vae_path, None)?;
+            let sched = if family == formats::ImageFamily::FluxDev {
+                scheduler::FlowMatchEulerConfig::default_for_flux_dev()
+            } else {
+                scheduler::FlowMatchEulerConfig::default_for_flux_schnell()
+            };
+            let files_used = vec![
+                transformer_label.to_owned(),
+                clip_label,
+                t5_label,
+                vae_label,
+                tok_label,
+                tok2_label,
+            ];
+            Ok(Box::new(flux::FluxPipeline::from_components(
+                transformer_label.to_owned(),
+                model_id,
+                quant,
+                offload_text_encoder,
+                tokenizer,
+                tokenizer_2,
+                text_encoder,
+                text_encoder_2,
+                transformer,
+                vae,
+                sched,
+                files_used,
+            )))
+        }
+    }
+}
+
 fn device_free_bytes_for_label(label: &str) -> Option<u64> {
     if label.eq_ignore_ascii_case("cpu") {
         return None;
@@ -698,9 +898,10 @@ fn device_free_bytes_for_label(label: &str) -> Option<u64> {
 /// The image model in memory and what it was loaded for.
 struct LoadedPipeline {
     dir: PathBuf,
+    extra_key: (Option<String>, Option<String>, Option<String>),
     quant: WeightQuant,
     device_label: String,
-    plan: MemoryPlan,
+    plan: Option<MemoryPlan>,
     pipeline: Arc<dyn ImagePipeline>,
 }
 
@@ -779,7 +980,7 @@ impl ImageEngineCache {
 
     /// Returns the loaded [`MemoryPlan`] if a model is currently cached.
     pub fn loaded_plan(&self) -> Option<MemoryPlan> {
-        self.loaded.as_ref().map(|l| l.plan)
+        self.loaded.as_ref().and_then(|l| l.plan)
     }
 
     /// [`Self::get_or_load`] with the free memory of (device, host) from `free_memory`. It is asked only when a model has to be
@@ -820,81 +1021,158 @@ impl ImageEngineCache {
         width: u32,
         height: u32,
         max_sequence_length: usize,
-        mut free_memory: impl FnMut(&str) -> (Option<u64>, Option<u64>),
+        free_memory: impl FnMut(&str) -> (Option<u64>, Option<u64>),
     ) -> Result<(Arc<dyn ImagePipeline>, Option<usize>), String> {
-        let dir = resolve_model_dir(model_ref)?;
-        if let Some(l) = &self.loaded {
-            let same_model = l.dir == dir
-                && l.device_label == device_label
-                && requested_quant.is_none_or(|q| q == l.quant);
-            if same_model {
-                let fits_planned = width == 0
-                    || height == 0
-                    || (width <= l.plan.planned_width
-                        && height <= l.plan.planned_height
-                        && max_sequence_length <= l.plan.planned_max_seq);
-                if fits_planned {
-                    return Ok((Arc::clone(&l.pipeline), l.plan.vae_tile_size));
-                }
-                // Larger request on the same model: check if we can keep it loaded by adjusting tiling.
-                let (dev_free, _) = free_memory(device_label);
-                let (h_lat, w_lat, _) = estimate_vae_act_bytes(&dir.join("vae"), width, height, None);
-                let old_peak = l.plan.activation_bytes;
-                let tile_cands = vae_tile_candidates(h_lat, w_lat);
-                if let Some(df) = dev_free {
-                    let budget = (df as f64 * 0.90) as u64;
-                    for &tile in &tile_cands {
-                        let acts = estimate_stage_activations(&dir, width, height, max_sequence_length, tile);
-                        let new_peak = acts.peak();
-                        if new_peak.saturating_sub(old_peak) <= budget {
-                            let mut updated = l.plan;
-                            updated.text_encoder_act_bytes = acts.text_encoder;
-                            updated.text_encoder_2_act_bytes = acts.text_encoder_2;
-                            updated.transformer_act_bytes = acts.transformer;
-                            updated.vae_act_bytes = acts.vae;
-                            updated.activation_bytes = new_peak;
-                            updated.vae_tile_size = tile;
-                            updated.planned_width = width;
-                            updated.planned_height = height;
-                            updated.planned_max_seq = max_sequence_length;
-                            let pipe = Arc::clone(&l.pipeline);
-                            if let Some(lm) = &mut self.loaded {
-                                lm.plan = updated;
-                            }
-                            return Ok((pipe, tile));
-                        }
-                    }
-                } else {
-                    // Unknown free memory (CPU): keep loaded model and use default tile policy.
-                    return Ok((Arc::clone(&l.pipeline), None));
-                }
-            }
-        }
-        // A directory that cannot be loaded at all must not cost the model that works.
-        check_pipeline_class(&dir)?;
-        self.loaded = None;
-        let (dev_free, host_free) = free_memory(device_label);
-        let plan = plan_image_memory(
-            &dir,
+        self.get_or_load_target_with(
+            model_ref,
+            None,
+            None,
+            None,
             requested_quant,
-            dev_free,
-            host_free,
+            device_label,
             backend,
             width,
             height,
             max_sequence_length,
-        )?;
-        let pipeline: Arc<dyn ImagePipeline> =
-            Arc::from(open_pipeline_dir_with_plan(&dir, plan.quant, plan.offload_text_encoder)?);
-        let tile = plan.vae_tile_size;
-        self.loaded = Some(LoadedPipeline {
-            dir,
-            quant: plan.quant,
-            device_label: device_label.to_owned(),
-            plan,
-            pipeline: Arc::clone(&pipeline),
-        });
-        Ok((pipeline, tile))
+            free_memory,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn get_or_load_target_with(
+        &mut self,
+        model_ref: &str,
+        text_encoder: Option<&str>,
+        text_encoder_2: Option<&str>,
+        vae: Option<&str>,
+        requested_quant: Option<WeightQuant>,
+        device_label: &str,
+        backend: Option<&dyn Backend>,
+        width: u32,
+        height: u32,
+        max_sequence_length: usize,
+        mut free_memory: impl FnMut(&str) -> (Option<u64>, Option<u64>),
+    ) -> Result<(Arc<dyn ImagePipeline>, Option<usize>), String> {
+        let extra_key = (
+            text_encoder.map(str::to_owned),
+            text_encoder_2.map(str::to_owned),
+            vae.map(str::to_owned),
+        );
+        match resolve_model_target(model_ref)? {
+            ResolvedModelTarget::File { path, label } => {
+                if let Some(l) = &self.loaded {
+                    if l.dir == path
+                        && l.extra_key == extra_key
+                        && l.device_label == device_label
+                        && requested_quant.is_none_or(|q| q == l.quant)
+                    {
+                        return Ok((Arc::clone(&l.pipeline), l.plan.and_then(|p| p.vae_tile_size)));
+                    }
+                }
+                // Validate file header & family before dropping any currently loaded pipeline.
+                let (shapes, _) = formats::peek_file_header(&path)?;
+                let _ = formats::detect_family(&shapes)?;
+                self.loaded = None;
+                let (dev_free, _host_free) = free_memory(device_label);
+                let eff_quant = requested_quant.unwrap_or(WeightQuant::BF16);
+                let est_tr = formats::estimate_file_weight_bytes(&path, eff_quant, backend);
+                let offload = dev_free.is_some_and(|df| est_tr.saturating_mul(2) > (df as f64 * 0.90) as u64);
+                let pipeline: Arc<dyn ImagePipeline> = Arc::from(open_pipeline_file(
+                    &path,
+                    &label,
+                    text_encoder,
+                    text_encoder_2,
+                    vae,
+                    eff_quant,
+                    offload,
+                )?);
+                self.loaded = Some(LoadedPipeline {
+                    dir: path,
+                    extra_key,
+                    quant: eff_quant,
+                    device_label: device_label.to_owned(),
+                    plan: None,
+                    pipeline: Arc::clone(&pipeline),
+                });
+                Ok((pipeline, None))
+            }
+            ResolvedModelTarget::Dir(dir) => {
+                if let Some(l) = &self.loaded {
+                    let same_model = l.dir == dir
+                        && l.extra_key == extra_key
+                        && l.device_label == device_label
+                        && requested_quant.is_none_or(|q| q == l.quant);
+                    if same_model {
+                        if let Some(plan) = l.plan {
+                            let fits_planned = width == 0
+                                || height == 0
+                                || (width <= plan.planned_width
+                                    && height <= plan.planned_height
+                                    && max_sequence_length <= plan.planned_max_seq);
+                            if fits_planned {
+                                return Ok((Arc::clone(&l.pipeline), plan.vae_tile_size));
+                            }
+                            let (dev_free, _) = free_memory(device_label);
+                            let (h_lat, w_lat, _) = estimate_vae_act_bytes(&dir.join("vae"), width, height, None);
+                            let old_peak = plan.activation_bytes;
+                            let tile_cands = vae_tile_candidates(h_lat, w_lat);
+                            if let Some(df) = dev_free {
+                                let budget = (df as f64 * 0.90) as u64;
+                                for &tile in &tile_cands {
+                                    let acts = estimate_stage_activations(&dir, width, height, max_sequence_length, tile);
+                                    let new_peak = acts.peak();
+                                    if new_peak.saturating_sub(old_peak) <= budget {
+                                        let mut updated = plan;
+                                        updated.text_encoder_act_bytes = acts.text_encoder;
+                                        updated.text_encoder_2_act_bytes = acts.text_encoder_2;
+                                        updated.transformer_act_bytes = acts.transformer;
+                                        updated.vae_act_bytes = acts.vae;
+                                        updated.activation_bytes = new_peak;
+                                        updated.vae_tile_size = tile;
+                                        updated.planned_width = width;
+                                        updated.planned_height = height;
+                                        updated.planned_max_seq = max_sequence_length;
+                                        let pipe = Arc::clone(&l.pipeline);
+                                        if let Some(lm) = &mut self.loaded {
+                                            lm.plan = Some(updated);
+                                        }
+                                        return Ok((pipe, tile));
+                                    }
+                                }
+                            } else {
+                                return Ok((Arc::clone(&l.pipeline), None));
+                            }
+                        }
+                    }
+                }
+                // A directory that cannot be loaded at all must not cost the model that works.
+                check_pipeline_class(&dir)?;
+                self.loaded = None;
+                let (dev_free, host_free) = free_memory(device_label);
+                let plan = plan_image_memory(
+                    &dir,
+                    requested_quant,
+                    dev_free,
+                    host_free,
+                    backend,
+                    width,
+                    height,
+                    max_sequence_length,
+                )?;
+                let pipeline: Arc<dyn ImagePipeline> =
+                    Arc::from(open_pipeline_dir_with_plan(&dir, plan.quant, plan.offload_text_encoder)?);
+                let tile = plan.vae_tile_size;
+                self.loaded = Some(LoadedPipeline {
+                    dir,
+                    extra_key,
+                    quant: plan.quant,
+                    device_label: device_label.to_owned(),
+                    plan: Some(plan),
+                    pipeline: Arc::clone(&pipeline),
+                });
+                Ok((pipeline, tile))
+            }
+        }
     }
 }
 
@@ -925,6 +1203,15 @@ pub(crate) fn generate_with_cache_and_memory(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| missing_model_error(None))?;
+    let active_loras = if req.loras.is_empty() {
+        None
+    } else {
+        lora::LoraSet::from_specs(&req.loras)?
+    };
+    let lora_labels: Vec<String> = active_loras
+        .as_ref()
+        .map(|s| s.files_loaded.clone())
+        .unwrap_or_default();
     let accel = cache.resolve_backend(req.device.as_deref())?;
     let device_label = accel
         .as_ref()
@@ -932,8 +1219,11 @@ pub(crate) fn generate_with_cache_and_memory(
         .unwrap_or("cpu")
         .to_owned();
     let backend_ref = accel.as_ref().map(|(_, b)| b.as_ref());
-    let (pipeline, planned_tile) = cache.get_or_load_for_size_with(
+    let (pipeline, planned_tile) = cache.get_or_load_target_with(
         model_ref,
+        req.text_encoder.as_deref(),
+        req.text_encoder_2.as_deref(),
+        req.vae.as_deref(),
         req.quant,
         &device_label,
         backend_ref,
@@ -946,10 +1236,12 @@ pub(crate) fn generate_with_cache_and_memory(
     if eff_req.vae_tile_size.is_none() {
         eff_req.vae_tile_size = planned_tile;
     }
-    match accel {
+    let mut out = lora::with_active_loras(active_loras, || match accel {
         Some((label, backend_arc)) => pipeline.generate(&eff_req, Some(&backend_arc), &label),
         None => pipeline.generate(&eff_req, None, "cpu"),
-    }
+    })?;
+    out.files_used.extend(lora_labels);
+    Ok(out)
 }
 
 #[cfg(test)]

@@ -46,6 +46,51 @@ impl FlowMatchEulerConfig {
             invert_sigmas: v.get("invert_sigmas").and_then(Value::as_bool).unwrap_or(false),
         }
     }
+
+    pub fn default_for_z_image() -> Self {
+        Self {
+            num_train_timesteps: 1000.0,
+            shift: 3.0,
+            use_dynamic_shifting: false,
+            base_shift: 0.5,
+            max_shift: 1.15,
+            base_image_seq_len: 256.0,
+            max_image_seq_len: 4096.0,
+            time_shift_type: "exponential".to_owned(),
+            shift_terminal: None,
+            invert_sigmas: false,
+        }
+    }
+
+    pub fn default_for_flux_schnell() -> Self {
+        Self {
+            num_train_timesteps: 1000.0,
+            shift: 1.0,
+            use_dynamic_shifting: false,
+            base_shift: 0.5,
+            max_shift: 1.15,
+            base_image_seq_len: 256.0,
+            max_image_seq_len: 4096.0,
+            time_shift_type: "exponential".to_owned(),
+            shift_terminal: None,
+            invert_sigmas: false,
+        }
+    }
+
+    pub fn default_for_flux_dev() -> Self {
+        Self {
+            num_train_timesteps: 1000.0,
+            shift: 3.0,
+            use_dynamic_shifting: true,
+            base_shift: 0.5,
+            max_shift: 1.15,
+            base_image_seq_len: 256.0,
+            max_image_seq_len: 4096.0,
+            time_shift_type: "exponential".to_owned(),
+            shift_terminal: None,
+            invert_sigmas: false,
+        }
+    }
 }
 
 /// Resolution-dependent shift `mu` from `diffusers.pipelines.z_image.pipeline_z_image.calculate_shift`.

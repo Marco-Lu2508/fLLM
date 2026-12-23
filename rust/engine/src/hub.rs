@@ -603,6 +603,147 @@ pub fn resolve_diffusers(reference: &str, revision: Option<&str>, offline: bool)
     Ok(snapshot)
 }
 
+/// Parses a single-file Hugging Face reference supporting:
+/// - `owner/repo:path/to/file.safetensors` (or `.gguf`)
+/// - `hf://owner/repo/path/to/file.safetensors`
+/// - `https://huggingface.co/owner/repo/{blob,resolve}/rev/path/to/file.safetensors`
+///
+/// Returns `Ok(None)` when `input` looks like a local path or repo-only reference.
+pub fn parse_file_reference(input: &str) -> Result<Option<(String, String, String)>, String> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() || Path::new(trimmed).exists() {
+        return Ok(None);
+    }
+    // Check `owner/repo:path/to/file` (allow `/` in the file portion after `:`, avoid Windows `C:\`).
+    if !trimmed.starts_with("hf://")
+        && !trimmed.starts_with("http://")
+        && !trimmed.starts_with("https://")
+        && !trimmed.starts_with(['.', '/', '~', '\\'])
+    {
+        if let Some((repo_part, file_part)) = trimmed.split_once(':') {
+            let is_windows_drive = repo_part.len() == 1 && repo_part.as_bytes()[0].is_ascii_alphabetic();
+            if !is_windows_drive && !file_part.is_empty() {
+                let mut rp = repo_part.split('/');
+                if let (Some(owner), Some(repo), None) = (rp.next(), rp.next(), rp.next()) {
+                    let valid_id = |s: &str| {
+                        !s.is_empty()
+                            && s != "."
+                            && s != ".."
+                            && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+                    };
+                    let looks_like_file = file_part.contains('/')
+                        || [".safetensors", ".gguf", ".json", ".txt", ".model", ".jinja"]
+                            .iter()
+                            .any(|ext| file_part.to_ascii_lowercase().ends_with(ext));
+                    if valid_id(owner) && valid_id(repo) && looks_like_file {
+                        safe_relative(file_part)?;
+                        return Ok(Some((owner.to_owned(), repo.to_owned(), file_part.to_owned())));
+                    }
+                }
+            }
+        }
+    }
+
+    let normalized = normalize_reference(trimmed);
+    if !normalized.starts_with("hf://") {
+        return Ok(None);
+    }
+    let parsed = parse_reference(&normalized)?;
+    if let Some(file) = parsed.file {
+        Ok(Some((parsed.owner, parsed.repo, file)))
+    } else {
+        Ok(None)
+    }
+}
+
+/// Resolves a single file from a local path, `owner/repo:path/to/file`, `hf://owner/repo/file`,
+/// or Hugging Face web URL. Returns `(local_path, canonical_source_label)`.
+pub fn resolve_hf_file(
+    reference: &str,
+    revision: Option<&str>,
+    offline: bool,
+) -> Result<(PathBuf, String), String> {
+    let trimmed = reference.trim();
+    if trimmed.is_empty() {
+        return Err("empty model file reference".into());
+    }
+    let local = Path::new(trimmed);
+    if local.exists() {
+        return Ok((local.to_path_buf(), trimmed.to_owned()));
+    }
+    let Some((owner, repo, file)) = parse_file_reference(trimmed)? else {
+        return Err(format!("file does not exist and is not an explicit HF file reference: '{trimmed}'"));
+    };
+    let parsed = Reference {
+        owner: owner.clone(),
+        repo: repo.clone(),
+        file: Some(file.clone()),
+        quant: None,
+    };
+    let session = RepoSession::open(&parsed, revision.unwrap_or("main"), offline)?;
+    let target = session.snapshot.join(&file);
+    if offline {
+        if !target.is_file() {
+            return Err(format!(
+                "file '{owner}/{repo}:{file}' is not present in the local offline cache"
+            ));
+        }
+    } else {
+        session.download(&file)?;
+        let _ = session.record_revision();
+    }
+    Ok((target, format!("{owner}/{repo}:{file}")))
+}
+
+/// Downloads a specific list of files (e.g. tokenizer JSONs) from a Hugging Face repo subdirectory
+/// and returns the directory containing them.
+pub fn resolve_hf_subdir_files(
+    owner: &str,
+    repo: &str,
+    subdir: &str,
+    files: &[&str],
+    revision: Option<&str>,
+    offline: bool,
+) -> Result<(PathBuf, String), String> {
+    let parsed = Reference {
+        owner: owner.to_owned(),
+        repo: repo.to_owned(),
+        file: None,
+        quant: None,
+    };
+    let session = RepoSession::open(&parsed, revision.unwrap_or("main"), offline)?;
+    let out_dir = if subdir.is_empty() {
+        session.snapshot.clone()
+    } else {
+        session.snapshot.join(subdir)
+    };
+    for fname in files {
+        let rel = if subdir.is_empty() {
+            (*fname).to_owned()
+        } else {
+            format!("{subdir}/{fname}")
+        };
+        if offline {
+            if !session.snapshot.join(&rel).is_file() {
+                return Err(format!(
+                    "file '{owner}/{repo}:{rel}' is not present in the local offline cache"
+                ));
+            }
+        } else {
+            session.download(&rel)?;
+        }
+    }
+    if !offline {
+        let _ = session.record_revision();
+    }
+    let label = if subdir.is_empty() {
+        format!("{owner}/{repo}")
+    } else {
+        format!("{owner}/{repo}:{subdir}")
+    };
+    Ok((out_dir, label))
+}
+
 fn resolve_impl(reference: &str, revision: Option<&str>, offline: bool, prefer_gguf: bool) -> Result<PathBuf, String> {
     let reference = normalize_reference(reference);
     if !reference.starts_with("hf://") {

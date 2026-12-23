@@ -94,6 +94,69 @@ pub struct Qwen3TextEncoder {
     pub tensors_loaded: usize,
 }
 
+fn infer_qwen3_config(
+    store: &super::formats::UnifiedTensorStore,
+    is_gguf_layout: bool,
+) -> Result<Qwen3Config, String> {
+    let (emb_key, q_key, k_key, qn_key, gate_key, layer_prefix, layer_suffix) = if is_gguf_layout {
+        (
+            "token_embd.weight",
+            "blk.0.attn_q.weight",
+            "blk.0.attn_k.weight",
+            "blk.0.attn_q_norm.weight",
+            "blk.0.ffn_gate.weight",
+            "blk",
+            "attn_norm.weight",
+        )
+    } else if store.contains("model.embed_tokens.weight") {
+        (
+            "model.embed_tokens.weight",
+            "model.layers.0.self_attn.q_proj.weight",
+            "model.layers.0.self_attn.k_proj.weight",
+            "model.layers.0.self_attn.q_norm.weight",
+            "model.layers.0.mlp.gate_proj.weight",
+            "model.layers",
+            "input_layernorm.weight",
+        )
+    } else {
+        (
+            "embed_tokens.weight",
+            "layers.0.self_attn.q_proj.weight",
+            "layers.0.self_attn.k_proj.weight",
+            "layers.0.self_attn.q_norm.weight",
+            "layers.0.mlp.gate_proj.weight",
+            "layers",
+            "input_layernorm.weight",
+        )
+    };
+    let emb = store.shape_of(emb_key).ok_or_else(|| format!("text_encoder: missing '{emb_key}'"))?;
+    let q = store.shape_of(q_key).ok_or_else(|| format!("text_encoder: missing '{q_key}'"))?;
+    let k = store.shape_of(k_key).ok_or_else(|| format!("text_encoder: missing '{k_key}'"))?;
+    let qn = store.shape_of(qn_key).ok_or_else(|| format!("text_encoder: missing '{qn_key}'"))?;
+    let gate = store.shape_of(gate_key).ok_or_else(|| format!("text_encoder: missing '{gate_key}'"))?;
+    let vocab_size = emb[0];
+    let hidden_size = emb[1];
+    let head_dim = qn[0];
+    let num_attention_heads = q[0] / head_dim;
+    let num_key_value_heads = k[0] / head_dim;
+    let intermediate_size = gate[0];
+    let num_hidden_layers = store.count_indexed_blocks(layer_prefix, layer_suffix);
+    if num_hidden_layers == 0 {
+        return Err("text_encoder: found 0 Qwen3 layers".into());
+    }
+    Ok(Qwen3Config {
+        vocab_size,
+        hidden_size,
+        intermediate_size,
+        num_hidden_layers,
+        num_attention_heads,
+        num_key_value_heads,
+        head_dim,
+        rms_norm_eps: 1e-6,
+        rope_theta: 1_000_000.0,
+    })
+}
+
 impl Qwen3TextEncoder {
     pub fn load(dir: &Path, quant: WeightQuant) -> Result<Self, String> {
         let cfg = Qwen3Config::from_json(&read_json(&dir.join("config.json"))?)?;
@@ -160,6 +223,109 @@ impl Qwen3TextEncoder {
             });
         }
         let final_norm = store.take_vec(&format!("{root_prefix}norm.weight"), cfg.hidden_size)?;
+        let tensors_loaded = store.finish_strict()?;
+        Ok(Self {
+            config: cfg,
+            embed_tokens,
+            layers,
+            final_norm,
+            tensors_loaded,
+        })
+    }
+
+    /// Loads a Qwen3 text encoder from a single `.safetensors` (BF16/F16/F32/FP8/scaled FP8) or
+    /// `.gguf` file (`token_embd.weight`, `blk.{i}.*`, `output_norm.weight`).
+    /// GGUF quantized tensors stay in their exact native format.
+    pub fn load_single_file(
+        path: &Path,
+        quant: WeightQuant,
+        cfg_override: Option<&Qwen3Config>,
+    ) -> Result<Self, String> {
+        let mut store = super::formats::UnifiedTensorStore::open_file(path, "text_encoder")?;
+        let preserve_native = true;
+        let is_gguf_layout = store.contains("token_embd.weight") && store.contains("blk.0.attn_q.weight");
+
+        let cfg = match cfg_override {
+            Some(c) => c.clone(),
+            None => infer_qwen3_config(&store, is_gguf_layout)?,
+        };
+        let q_dim = cfg.num_attention_heads * cfg.head_dim;
+        let kv_dim = cfg.num_key_value_heads * cfg.head_dim;
+
+        if is_gguf_layout {
+            let embed_tokens = store.take_weight_matrix(
+                "token_embd.weight",
+                cfg.vocab_size,
+                cfg.hidden_size,
+                quant,
+                preserve_native,
+            )?;
+            let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
+            for i in 0..cfg.num_hidden_layers {
+                let p = format!("blk.{i}");
+                layers.push(Qwen3Layer {
+                    input_layernorm: store.take_vec(&format!("{p}.attn_norm.weight"), cfg.hidden_size)?,
+                    q_proj: store.take_linear(&format!("{p}.attn_q"), q_dim, cfg.hidden_size, false, quant, preserve_native)?,
+                    k_proj: store.take_linear(&format!("{p}.attn_k"), kv_dim, cfg.hidden_size, false, quant, preserve_native)?,
+                    v_proj: store.take_linear(&format!("{p}.attn_v"), kv_dim, cfg.hidden_size, false, quant, preserve_native)?,
+                    o_proj: store.take_linear(&format!("{p}.attn_output"), cfg.hidden_size, q_dim, false, quant, preserve_native)?,
+                    q_norm: store.take_vec(&format!("{p}.attn_q_norm.weight"), cfg.head_dim)?,
+                    k_norm: store.take_vec(&format!("{p}.attn_k_norm.weight"), cfg.head_dim)?,
+                    post_attention_layernorm: store.take_vec(&format!("{p}.ffn_norm.weight"), cfg.hidden_size)?,
+                    gate_proj: store.take_linear(&format!("{p}.ffn_gate"), cfg.intermediate_size, cfg.hidden_size, false, quant, preserve_native)?,
+                    up_proj: store.take_linear(&format!("{p}.ffn_up"), cfg.intermediate_size, cfg.hidden_size, false, quant, preserve_native)?,
+                    down_proj: store.take_linear(&format!("{p}.ffn_down"), cfg.hidden_size, cfg.intermediate_size, false, quant, preserve_native)?,
+                });
+            }
+            let final_norm = store.take_vec("output_norm.weight", cfg.hidden_size)?;
+            // Optional tied lm_head / output.weight present in some standalone LLM GGUFs.
+            let _ = store.remove_optional("output.weight");
+            let tensors_loaded = store.finish_strict()?;
+            return Ok(Self {
+                config: cfg,
+                embed_tokens,
+                layers,
+                final_norm,
+                tensors_loaded,
+            });
+        }
+
+        let root_prefix = if store.contains("model.embed_tokens.weight") {
+            "model."
+        } else if store.contains("embed_tokens.weight") {
+            ""
+        } else {
+            return Err(format!(
+                "text_encoder '{}': missing 'model.embed_tokens.weight', 'embed_tokens.weight', or GGUF 'token_embd.weight'",
+                path.display()
+            ));
+        };
+        let embed_tokens = store.take_weight_matrix(
+            &format!("{root_prefix}embed_tokens.weight"),
+            cfg.vocab_size,
+            cfg.hidden_size,
+            quant,
+            preserve_native,
+        )?;
+        let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
+        for i in 0..cfg.num_hidden_layers {
+            let p = format!("{root_prefix}layers.{i}");
+            layers.push(Qwen3Layer {
+                input_layernorm: store.take_vec(&format!("{p}.input_layernorm.weight"), cfg.hidden_size)?,
+                q_proj: store.take_linear(&format!("{p}.self_attn.q_proj"), q_dim, cfg.hidden_size, false, quant, preserve_native)?,
+                k_proj: store.take_linear(&format!("{p}.self_attn.k_proj"), kv_dim, cfg.hidden_size, false, quant, preserve_native)?,
+                v_proj: store.take_linear(&format!("{p}.self_attn.v_proj"), kv_dim, cfg.hidden_size, false, quant, preserve_native)?,
+                o_proj: store.take_linear(&format!("{p}.self_attn.o_proj"), cfg.hidden_size, q_dim, false, quant, preserve_native)?,
+                q_norm: store.take_vec(&format!("{p}.self_attn.q_norm.weight"), cfg.head_dim)?,
+                k_norm: store.take_vec(&format!("{p}.self_attn.k_norm.weight"), cfg.head_dim)?,
+                post_attention_layernorm: store.take_vec(&format!("{p}.post_attention_layernorm.weight"), cfg.hidden_size)?,
+                gate_proj: store.take_linear(&format!("{p}.mlp.gate_proj"), cfg.intermediate_size, cfg.hidden_size, false, quant, preserve_native)?,
+                up_proj: store.take_linear(&format!("{p}.mlp.up_proj"), cfg.intermediate_size, cfg.hidden_size, false, quant, preserve_native)?,
+                down_proj: store.take_linear(&format!("{p}.mlp.down_proj"), cfg.hidden_size, cfg.intermediate_size, false, quant, preserve_native)?,
+            });
+        }
+        let final_norm = store.take_vec(&format!("{root_prefix}norm.weight"), cfg.hidden_size)?;
+        let _ = store.remove_optional("lm_head.weight");
         let tensors_loaded = store.finish_strict()?;
         Ok(Self {
             config: cfg,

@@ -827,6 +827,236 @@ pub struct FluxTransformer {
     pub tensors_loaded: usize,
 }
 
+fn infer_flux_config(
+    store: &super::formats::UnifiedTensorStore,
+    format: super::formats::TensorFormat,
+    guidance_embeds: bool,
+) -> Result<FluxTransformerConfig, String> {
+    let is_bfl = format == super::formats::TensorFormat::FluxBfl;
+    let img_in = store
+        .shape_of(if is_bfl { "img_in.weight" } else { "x_embedder.weight" })
+        .ok_or("transformer: missing img_in / x_embedder weight")?;
+    let txt_in = store
+        .shape_of(if is_bfl { "txt_in.weight" } else { "context_embedder.weight" })
+        .ok_or("transformer: missing txt_in / context_embedder weight")?;
+    let vec_in = store
+        .shape_of(if is_bfl {
+            "vector_in.in_layer.weight"
+        } else {
+            "time_text_embed.text_embedder.linear_1.weight"
+        })
+        .ok_or("transformer: missing vector_in / text_embedder weight")?;
+    let out_proj = store
+        .shape_of(if is_bfl { "final_layer.linear.weight" } else { "proj_out.weight" })
+        .ok_or("transformer: missing final_layer.linear / proj_out weight")?;
+    let qn = store
+        .shape_of(if is_bfl {
+            "double_blocks.0.img_attn.norm.query_norm.scale"
+        } else {
+            "transformer_blocks.0.attn.norm_q.weight"
+        })
+        .ok_or("transformer: missing double-block query norm weight")?;
+    if img_in.len() != 2 || txt_in.len() != 2 || vec_in.len() != 2 || out_proj.len() != 2 || qn.len() != 1 {
+        return Err("transformer: unexpected tensor rank while inferring FLUX config".into());
+    }
+    let d = img_in[0];
+    let in_channels = img_in[1];
+    let out_channels = out_proj[0];
+    let joint_attention_dim = txt_in[1];
+    let pooled_projection_dim = vec_in[1];
+    let attention_head_dim = qn[0];
+    if attention_head_dim == 0 || !d.is_multiple_of(attention_head_dim) {
+        return Err(format!(
+            "transformer: inner_dim={d} not divisible by attention_head_dim={attention_head_dim}"
+        ));
+    }
+    let num_attention_heads = d / attention_head_dim;
+    let num_layers = if is_bfl {
+        store.count_indexed_blocks("double_blocks", "img_attn.qkv.weight")
+    } else {
+        store.count_indexed_blocks("transformer_blocks", "attn.to_q.weight")
+    };
+    let num_single_layers = if is_bfl {
+        store.count_indexed_blocks("single_blocks", "linear1.weight")
+    } else {
+        store.count_indexed_blocks("single_transformer_blocks", "attn.to_q.weight")
+    };
+    if num_layers == 0 && num_single_layers == 0 {
+        return Err("transformer: found 0 double and 0 single blocks in FLUX file".into());
+    }
+    let axes_dims_rope = super::formats::infer_flux_axes_dims(attention_head_dim)?;
+    Ok(FluxTransformerConfig {
+        patch_size: 1,
+        in_channels,
+        out_channels,
+        num_layers,
+        num_single_layers,
+        attention_head_dim,
+        num_attention_heads,
+        joint_attention_dim,
+        pooled_projection_dim,
+        guidance_embeds,
+        axes_dims_rope,
+    })
+}
+
+fn take_flux_double_bfl(
+    store: &mut super::formats::UnifiedTensorStore,
+    idx: usize,
+    cfg: &FluxTransformerConfig,
+    quant: WeightQuant,
+    preserve_native: bool,
+) -> Result<FluxDoubleBlock, String> {
+    let p = format!("double_blocks.{idx}");
+    let dp = format!("transformer_blocks.{idx}");
+    let d = cfg.inner_dim();
+    let hd = cfg.attention_head_dim;
+    let ffd = d * 4;
+    let (to_q, to_k, to_v) = store.take_fused_qkv(
+        &format!("{p}.img_attn.qkv"),
+        d,
+        true,
+        quant,
+        preserve_native,
+        (
+            &format!("{dp}.attn.to_q.weight"),
+            &format!("{dp}.attn.to_k.weight"),
+            &format!("{dp}.attn.to_v.weight"),
+        ),
+    )?;
+    let (add_q, add_k, add_v) = store.take_fused_qkv(
+        &format!("{p}.txt_attn.qkv"),
+        d,
+        true,
+        quant,
+        preserve_native,
+        (
+            &format!("{dp}.attn.add_q_proj.weight"),
+            &format!("{dp}.attn.add_k_proj.weight"),
+            &format!("{dp}.attn.add_v_proj.weight"),
+        ),
+    )?;
+    Ok(FluxDoubleBlock {
+        key_prefix: format!("flux.{dp}"),
+        norm1_lin: store.take_linear(&format!("{p}.img_mod.lin"), 6 * d, d, true, quant, preserve_native)?,
+        norm1_ctx_lin: store.take_linear(&format!("{p}.txt_mod.lin"), 6 * d, d, true, quant, preserve_native)?,
+        to_q,
+        to_k,
+        to_v,
+        to_out: store.take_linear(&format!("{p}.img_attn.proj"), d, d, true, quant, preserve_native)?,
+        norm_q: store.take_vec(&format!("{p}.img_attn.norm.query_norm.scale"), hd)?,
+        norm_k: store.take_vec(&format!("{p}.img_attn.norm.key_norm.scale"), hd)?,
+        add_q,
+        add_k,
+        add_v,
+        to_add_out: store.take_linear(&format!("{p}.txt_attn.proj"), d, d, true, quant, preserve_native)?,
+        norm_added_q: store.take_vec(&format!("{p}.txt_attn.norm.query_norm.scale"), hd)?,
+        norm_added_k: store.take_vec(&format!("{p}.txt_attn.norm.key_norm.scale"), hd)?,
+        ff0: store.take_linear(&format!("{p}.img_mlp.0"), ffd, d, true, quant, preserve_native)?,
+        ff2: store.take_linear(&format!("{p}.img_mlp.2"), d, ffd, true, quant, preserve_native)?,
+        ff_ctx0: store.take_linear(&format!("{p}.txt_mlp.0"), ffd, d, true, quant, preserve_native)?,
+        ff_ctx2: store.take_linear(&format!("{p}.txt_mlp.2"), d, ffd, true, quant, preserve_native)?,
+    })
+}
+
+fn take_flux_single_bfl(
+    store: &mut super::formats::UnifiedTensorStore,
+    idx: usize,
+    cfg: &FluxTransformerConfig,
+    quant: WeightQuant,
+    preserve_native: bool,
+) -> Result<FluxSingleBlock, String> {
+    let p = format!("single_blocks.{idx}");
+    let dp = format!("single_transformer_blocks.{idx}");
+    let d = cfg.inner_dim();
+    let hd = cfg.attention_head_dim;
+    let mlp_dim = d * 4;
+    let (to_q, to_k, to_v, proj_mlp) = store.take_fused_linear1(
+        &format!("{p}.linear1"),
+        d,
+        mlp_dim,
+        quant,
+        preserve_native,
+        (
+            &format!("{dp}.attn.to_q.weight"),
+            &format!("{dp}.attn.to_k.weight"),
+            &format!("{dp}.attn.to_v.weight"),
+            &format!("{dp}.proj_mlp.weight"),
+        ),
+    )?;
+    Ok(FluxSingleBlock {
+        key_prefix: format!("flux.{dp}"),
+        mlp_dim,
+        norm_lin: store.take_linear(&format!("{p}.modulation.lin"), 3 * d, d, true, quant, preserve_native)?,
+        proj_mlp,
+        proj_out: store.take_linear(&format!("{p}.linear2"), d, d + mlp_dim, true, quant, preserve_native)?,
+        to_q,
+        to_k,
+        to_v,
+        norm_q: store.take_vec(&format!("{p}.norm.query_norm.scale"), hd)?,
+        norm_k: store.take_vec(&format!("{p}.norm.key_norm.scale"), hd)?,
+    })
+}
+
+fn take_flux_double_diffusers(
+    store: &mut super::formats::UnifiedTensorStore,
+    idx: usize,
+    cfg: &FluxTransformerConfig,
+    quant: WeightQuant,
+    preserve_native: bool,
+) -> Result<FluxDoubleBlock, String> {
+    let p = format!("transformer_blocks.{idx}");
+    let d = cfg.inner_dim();
+    let hd = cfg.attention_head_dim;
+    let ffd = d * 4;
+    Ok(FluxDoubleBlock {
+        key_prefix: format!("flux.{p}"),
+        norm1_lin: store.take_linear(&format!("{p}.norm1.linear"), 6 * d, d, true, quant, preserve_native)?,
+        norm1_ctx_lin: store.take_linear(&format!("{p}.norm1_context.linear"), 6 * d, d, true, quant, preserve_native)?,
+        to_q: store.take_linear(&format!("{p}.attn.to_q"), d, d, true, quant, preserve_native)?,
+        to_k: store.take_linear(&format!("{p}.attn.to_k"), d, d, true, quant, preserve_native)?,
+        to_v: store.take_linear(&format!("{p}.attn.to_v"), d, d, true, quant, preserve_native)?,
+        to_out: store.take_linear(&format!("{p}.attn.to_out.0"), d, d, true, quant, preserve_native)?,
+        norm_q: store.take_vec(&format!("{p}.attn.norm_q.weight"), hd)?,
+        norm_k: store.take_vec(&format!("{p}.attn.norm_k.weight"), hd)?,
+        add_q: store.take_linear(&format!("{p}.attn.add_q_proj"), d, d, true, quant, preserve_native)?,
+        add_k: store.take_linear(&format!("{p}.attn.add_k_proj"), d, d, true, quant, preserve_native)?,
+        add_v: store.take_linear(&format!("{p}.attn.add_v_proj"), d, d, true, quant, preserve_native)?,
+        to_add_out: store.take_linear(&format!("{p}.attn.to_add_out"), d, d, true, quant, preserve_native)?,
+        norm_added_q: store.take_vec(&format!("{p}.attn.norm_added_q.weight"), hd)?,
+        norm_added_k: store.take_vec(&format!("{p}.attn.norm_added_k.weight"), hd)?,
+        ff0: store.take_linear(&format!("{p}.ff.net.0.proj"), ffd, d, true, quant, preserve_native)?,
+        ff2: store.take_linear(&format!("{p}.ff.net.2"), d, ffd, true, quant, preserve_native)?,
+        ff_ctx0: store.take_linear(&format!("{p}.ff_context.net.0.proj"), ffd, d, true, quant, preserve_native)?,
+        ff_ctx2: store.take_linear(&format!("{p}.ff_context.net.2"), d, ffd, true, quant, preserve_native)?,
+    })
+}
+
+fn take_flux_single_diffusers(
+    store: &mut super::formats::UnifiedTensorStore,
+    idx: usize,
+    cfg: &FluxTransformerConfig,
+    quant: WeightQuant,
+    preserve_native: bool,
+) -> Result<FluxSingleBlock, String> {
+    let p = format!("single_transformer_blocks.{idx}");
+    let d = cfg.inner_dim();
+    let hd = cfg.attention_head_dim;
+    let mlp_dim = d * 4;
+    Ok(FluxSingleBlock {
+        key_prefix: format!("flux.{p}"),
+        mlp_dim,
+        norm_lin: store.take_linear(&format!("{p}.norm.linear"), 3 * d, d, true, quant, preserve_native)?,
+        proj_mlp: store.take_linear(&format!("{p}.proj_mlp"), mlp_dim, d, true, quant, preserve_native)?,
+        proj_out: store.take_linear(&format!("{p}.proj_out"), d, d + mlp_dim, true, quant, preserve_native)?,
+        to_q: store.take_linear(&format!("{p}.attn.to_q"), d, d, true, quant, preserve_native)?,
+        to_k: store.take_linear(&format!("{p}.attn.to_k"), d, d, true, quant, preserve_native)?,
+        to_v: store.take_linear(&format!("{p}.attn.to_v"), d, d, true, quant, preserve_native)?,
+        norm_q: store.take_vec(&format!("{p}.attn.norm_q.weight"), hd)?,
+        norm_k: store.take_vec(&format!("{p}.attn.norm_k.weight"), hd)?,
+    })
+}
+
 impl FluxTransformer {
     pub fn load(dir: &Path, quant: WeightQuant) -> Result<Self, String> {
         let cfg = FluxTransformerConfig::from_json(&read_json(&dir.join("config.json"))?)?;
@@ -864,6 +1094,140 @@ impl FluxTransformer {
         }
         let norm_out_lin = store.take_linear("norm_out.linear", 2 * d, d, true, quant)?;
         let proj_out = store.take_linear("proj_out", cfg.out_channels, d, true, quant)?;
+        let tensors_loaded = store.finish_strict()?;
+        Ok(Self {
+            config: cfg,
+            x_embedder,
+            context_embedder,
+            timestep_embedder,
+            guidance_embedder,
+            text_embedder,
+            transformer_blocks,
+            single_transformer_blocks,
+            norm_out_lin,
+            proj_out,
+            tensors_loaded,
+        })
+    }
+
+    /// Loads a FLUX.1 transformer (`dev` or `schnell`) from a single `.safetensors`
+    /// (BF16/F16/F32/FP8/scaled FP8) or `.gguf` file (BFL/ComfyUI/`city96` keys or diffusers keys,
+    /// with or without `model.diffusion_model.`). GGUF quantized tensors stay in their exact native format.
+    pub fn load_single_file(
+        path: &Path,
+        quant: WeightQuant,
+        cfg_override: Option<&FluxTransformerConfig>,
+    ) -> Result<Self, String> {
+        let mut store = super::formats::UnifiedTensorStore::open_file(path, "transformer")?;
+        let preserve_native = true;
+        let shapes = store.tensor_shapes();
+        let (family, format) = super::formats::detect_family(&shapes)?;
+        if !family.is_flux() {
+            return Err(format!(
+                "expected FLUX.1 transformer in '{}', detected '{}'",
+                path.display(),
+                family.as_str()
+            ));
+        }
+
+        let cfg = match cfg_override {
+            Some(c) => c.clone(),
+            None => infer_flux_config(&store, format, family.has_guidance_embeds())?,
+        };
+        let d = cfg.inner_dim();
+        let is_bfl = format == super::formats::TensorFormat::FluxBfl;
+
+        if is_bfl {
+            let x_embedder = store.take_linear("img_in", d, cfg.in_channels, true, quant, preserve_native)?;
+            let context_embedder =
+                store.take_linear("txt_in", d, cfg.joint_attention_dim, true, quant, preserve_native)?;
+            let timestep_embedder = Mlp2 {
+                key_prefix: "flux.time_text_embed.timestep_embedder".to_owned(),
+                linear_1: store.take_linear("time_in.in_layer", d, TIMESTEP_FREQ_DIM, true, quant, preserve_native)?,
+                linear_2: store.take_linear("time_in.out_layer", d, d, true, quant, preserve_native)?,
+            };
+            let guidance_embedder = if cfg.guidance_embeds {
+                Some(Mlp2 {
+                    key_prefix: "flux.time_text_embed.guidance_embedder".to_owned(),
+                    linear_1: store.take_linear("guidance_in.in_layer", d, TIMESTEP_FREQ_DIM, true, quant, preserve_native)?,
+                    linear_2: store.take_linear("guidance_in.out_layer", d, d, true, quant, preserve_native)?,
+                })
+            } else {
+                None
+            };
+            let text_embedder = Mlp2 {
+                key_prefix: "flux.time_text_embed.text_embedder".to_owned(),
+                linear_1: store.take_linear("vector_in.in_layer", d, cfg.pooled_projection_dim, true, quant, preserve_native)?,
+                linear_2: store.take_linear("vector_in.out_layer", d, d, true, quant, preserve_native)?,
+            };
+
+            let mut transformer_blocks = Vec::with_capacity(cfg.num_layers);
+            for i in 0..cfg.num_layers {
+                transformer_blocks.push(take_flux_double_bfl(&mut store, i, &cfg, quant, preserve_native)?);
+            }
+            let mut single_transformer_blocks = Vec::with_capacity(cfg.num_single_layers);
+            for i in 0..cfg.num_single_layers {
+                single_transformer_blocks.push(take_flux_single_bfl(&mut store, i, &cfg, quant, preserve_native)?);
+            }
+            // BFL `final_layer.adaLN_modulation.1` packs [shift, scale]; diffusers expects [scale, shift].
+            let norm_out_lin = store.take_swapped_halves_linear(
+                "final_layer.adaLN_modulation.1",
+                "norm_out.linear.weight",
+                2 * d,
+                d,
+                quant,
+                preserve_native,
+            )?;
+            let proj_out = store.take_linear("final_layer.linear", cfg.out_channels, d, true, quant, preserve_native)?;
+            let tensors_loaded = store.finish_strict()?;
+            return Ok(Self {
+                config: cfg,
+                x_embedder,
+                context_embedder,
+                timestep_embedder,
+                guidance_embedder,
+                text_embedder,
+                transformer_blocks,
+                single_transformer_blocks,
+                norm_out_lin,
+                proj_out,
+                tensors_loaded,
+            });
+        }
+
+        // Single-file diffusers layout
+        let x_embedder = store.take_linear("x_embedder", d, cfg.in_channels, true, quant, preserve_native)?;
+        let context_embedder =
+            store.take_linear("context_embedder", d, cfg.joint_attention_dim, true, quant, preserve_native)?;
+        let timestep_embedder = Mlp2 {
+            key_prefix: "flux.time_text_embed.timestep_embedder".to_owned(),
+            linear_1: store.take_linear("time_text_embed.timestep_embedder.linear_1", d, TIMESTEP_FREQ_DIM, true, quant, preserve_native)?,
+            linear_2: store.take_linear("time_text_embed.timestep_embedder.linear_2", d, d, true, quant, preserve_native)?,
+        };
+        let guidance_embedder = if cfg.guidance_embeds {
+            Some(Mlp2 {
+                key_prefix: "flux.time_text_embed.guidance_embedder".to_owned(),
+                linear_1: store.take_linear("time_text_embed.guidance_embedder.linear_1", d, TIMESTEP_FREQ_DIM, true, quant, preserve_native)?,
+                linear_2: store.take_linear("time_text_embed.guidance_embedder.linear_2", d, d, true, quant, preserve_native)?,
+            })
+        } else {
+            None
+        };
+        let text_embedder = Mlp2 {
+            key_prefix: "flux.time_text_embed.text_embedder".to_owned(),
+            linear_1: store.take_linear("time_text_embed.text_embedder.linear_1", d, cfg.pooled_projection_dim, true, quant, preserve_native)?,
+            linear_2: store.take_linear("time_text_embed.text_embedder.linear_2", d, d, true, quant, preserve_native)?,
+        };
+        let mut transformer_blocks = Vec::with_capacity(cfg.num_layers);
+        for i in 0..cfg.num_layers {
+            transformer_blocks.push(take_flux_double_diffusers(&mut store, i, &cfg, quant, preserve_native)?);
+        }
+        let mut single_transformer_blocks = Vec::with_capacity(cfg.num_single_layers);
+        for i in 0..cfg.num_single_layers {
+            single_transformer_blocks.push(take_flux_single_diffusers(&mut store, i, &cfg, quant, preserve_native)?);
+        }
+        let norm_out_lin = store.take_linear("norm_out.linear", 2 * d, d, true, quant, preserve_native)?;
+        let proj_out = store.take_linear("proj_out", cfg.out_channels, d, true, quant, preserve_native)?;
         let tensors_loaded = store.finish_strict()?;
         Ok(Self {
             config: cfg,
@@ -1205,11 +1569,49 @@ pub struct FluxPipeline {
     pub scheduler_config: FlowMatchEulerConfig,
     device_state: Mutex<Option<DeviceState>>,
     total_tensors: usize,
+    files_used: Vec<String>,
 }
 
 impl FluxPipeline {
     pub fn load(dir: &Path, quant: WeightQuant) -> Result<Self, String> {
         Self::load_with_offload(dir, quant, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_components(
+        source_label: String,
+        model_id: String,
+        weight_quant: WeightQuant,
+        offload_text_encoder: bool,
+        tokenizer: DiffusersTokenizer,
+        tokenizer_2: DiffusersTokenizer,
+        text_encoder: ClipTextEncoder,
+        text_encoder_2: T5Encoder,
+        transformer: FluxTransformer,
+        vae: AutoencoderKl,
+        scheduler_config: FlowMatchEulerConfig,
+        files_used: Vec<String>,
+    ) -> Self {
+        let total_tensors = text_encoder.tensors_loaded
+            + text_encoder_2.tensors_loaded
+            + transformer.tensors_loaded
+            + vae.tensors_loaded;
+        Self {
+            source_label,
+            model_id,
+            weight_quant,
+            offload_text_encoder,
+            tokenizer,
+            tokenizer_2,
+            text_encoder,
+            text_encoder_2,
+            transformer,
+            vae,
+            scheduler_config,
+            device_state: Mutex::new(None),
+            total_tensors,
+            files_used,
+        }
     }
 
     pub fn load_with_offload(
@@ -1231,19 +1633,16 @@ impl FluxPipeline {
         let transformer = FluxTransformer::load(&dir.join("transformer"), quant)?;
         let vae = AutoencoderKl::load(&dir.join("vae"))?;
         let scheduler_config = FlowMatchEulerConfig::load(&dir.join("scheduler/scheduler_config.json"))?;
-        let total_tensors = text_encoder.tensors_loaded
-            + text_encoder_2.tensors_loaded
-            + transformer.tensors_loaded
-            + vae.tensors_loaded;
         let model_id = dir
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("flux")
             .to_owned();
-        Ok(Self {
-            source_label: dir.display().to_string(),
+        let src = dir.display().to_string();
+        Ok(Self::from_components(
+            src.clone(),
             model_id,
-            weight_quant: quant,
+            quant,
             offload_text_encoder,
             tokenizer,
             tokenizer_2,
@@ -1252,9 +1651,15 @@ impl FluxPipeline {
             transformer,
             vae,
             scheduler_config,
-            device_state: Mutex::new(None),
-            total_tensors,
-        })
+            vec![
+                format!("{src}/transformer"),
+                format!("{src}/text_encoder"),
+                format!("{src}/text_encoder_2"),
+                format!("{src}/vae"),
+                format!("{src}/tokenizer"),
+                format!("{src}/tokenizer_2"),
+            ],
+        ))
     }
 
     pub fn release_host_weights(&self) -> usize {
@@ -1546,6 +1951,7 @@ impl ImagePipeline for FluxPipeline {
             elapsed_ms: stage_ms.total_ms,
             stage_ms,
             tensors_loaded: self.total_tensors,
+            files_used: self.files_used.clone(),
         })
     }
 }

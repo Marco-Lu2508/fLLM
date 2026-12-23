@@ -754,6 +754,168 @@ pub struct ZImageTransformer {
     pub tensors_loaded: usize,
 }
 
+fn infer_z_image_config(
+    store: &super::formats::UnifiedTensorStore,
+    format: super::formats::TensorFormat,
+) -> Result<ZImageTransformerConfig, String> {
+    let x_shape = if format == super::formats::TensorFormat::ZImageComfy {
+        store.shape_of("x_embedder.weight")
+    } else {
+        store
+            .tensor_shapes()
+            .into_iter()
+            .find(|(k, _)| k.starts_with("all_x_embedder.") && k.ends_with(".weight"))
+            .map(|(_, s)| s)
+    }
+    .ok_or("transformer: cannot infer Z-Image config (missing x_embedder / all_x_embedder weight)")?;
+    if x_shape.len() != 2 {
+        return Err(format!("transformer: x_embedder weight must be 2D, got {x_shape:?}"));
+    }
+    let dim = x_shape[0];
+    let patch_dim = x_shape[1];
+    let patch_size = 2usize;
+    let f_patch_size = 1usize;
+    let denom = f_patch_size * patch_size * patch_size;
+    if !patch_dim.is_multiple_of(denom) || patch_dim == 0 {
+        return Err(format!(
+            "transformer: x_embedder in_features={patch_dim} is not divisible by patch area {denom}"
+        ));
+    }
+    let in_channels = patch_dim / denom;
+    let cap_shape = store
+        .shape_of("cap_embedder.1.weight")
+        .ok_or("transformer: missing cap_embedder.1.weight")?;
+    let cap_feat_dim = cap_shape.get(1).copied().ok_or("cap_embedder.1.weight must be 2D")?;
+    let qn_shape = store
+        .shape_of("noise_refiner.0.attention.q_norm.weight")
+        .or_else(|| store.shape_of("noise_refiner.0.attention.norm_q.weight"));
+    let (qk_norm, head_dim) = match qn_shape {
+        Some(s) if s.len() == 1 && s[0] > 0 => (true, s[0]),
+        _ => (false, if dim.is_multiple_of(128) { 128 } else { dim / 4 }),
+    };
+    if head_dim == 0 || !dim.is_multiple_of(head_dim) {
+        return Err(format!("transformer: dim={dim} not divisible by head_dim={head_dim}"));
+    }
+    let n_heads = dim / head_dim;
+    let n_layers = store.count_indexed_blocks("layers", "attention_norm1.weight");
+    let n_refiner_layers = store.count_indexed_blocks("noise_refiner", "attention_norm1.weight");
+    if n_layers == 0 {
+        return Err("transformer: found 0 layers.* blocks in Z-Image file".into());
+    }
+    let axes_dims = super::formats::infer_z_image_axes_dims(head_dim)?;
+    let axes_lens = if head_dim == 128 {
+        [1536, 512, 512]
+    } else {
+        [128, 32, 32]
+    };
+    Ok(ZImageTransformerConfig {
+        patch_size,
+        f_patch_size,
+        in_channels,
+        dim,
+        n_layers,
+        n_refiner_layers,
+        n_heads,
+        n_kv_heads: n_heads,
+        norm_eps: 1e-5,
+        qk_norm,
+        cap_feat_dim,
+        rope_theta: 256.0,
+        t_scale: 1000.0,
+        axes_dims,
+        axes_lens,
+    })
+}
+
+fn take_z_image_block_unified(
+    store: &mut super::formats::UnifiedTensorStore,
+    prefix: &str,
+    cfg: &ZImageTransformerConfig,
+    modulation: bool,
+    quant: WeightQuant,
+    preserve_native: bool,
+) -> Result<ZImageBlock, String> {
+    let d = cfg.dim;
+    let head_dim = d / cfg.n_heads;
+    let hidden_dim = (d as f64 / 3.0 * 8.0) as usize;
+    let (to_q, to_k, to_v) = if store.contains(&format!("{prefix}.attention.qkv.weight")) {
+        let qn = format!("{prefix}.attention.to_q.weight");
+        let kn = format!("{prefix}.attention.to_k.weight");
+        let vn = format!("{prefix}.attention.to_v.weight");
+        store.take_fused_qkv(
+            &format!("{prefix}.attention.qkv"),
+            d,
+            false,
+            quant,
+            preserve_native,
+            (&qn, &kn, &vn),
+        )?
+    } else {
+        (
+            store.take_linear(&format!("{prefix}.attention.to_q"), d, d, false, quant, preserve_native)?,
+            store.take_linear(&format!("{prefix}.attention.to_k"), d, d, false, quant, preserve_native)?,
+            store.take_linear(&format!("{prefix}.attention.to_v"), d, d, false, quant, preserve_native)?,
+        )
+    };
+    let to_out = if store.contains(&format!("{prefix}.attention.out.weight")) {
+        store.take_linear(&format!("{prefix}.attention.out"), d, d, false, quant, preserve_native)?
+    } else {
+        store.take_linear(&format!("{prefix}.attention.to_out.0"), d, d, false, quant, preserve_native)?
+    };
+    let (norm_q, norm_k) = if cfg.qk_norm {
+        let qk = if store.contains(&format!("{prefix}.attention.q_norm.weight")) {
+            (
+                store.take_vec(&format!("{prefix}.attention.q_norm.weight"), head_dim)?,
+                store.take_vec(&format!("{prefix}.attention.k_norm.weight"), head_dim)?,
+            )
+        } else {
+            (
+                store.take_vec(&format!("{prefix}.attention.norm_q.weight"), head_dim)?,
+                store.take_vec(&format!("{prefix}.attention.norm_k.weight"), head_dim)?,
+            )
+        };
+        (Some(qk.0), Some(qk.1))
+    } else {
+        (None, None)
+    };
+    let w1 = store.take_linear(&format!("{prefix}.feed_forward.w1"), hidden_dim, d, false, quant, preserve_native)?;
+    let w2 = store.take_linear(&format!("{prefix}.feed_forward.w2"), d, hidden_dim, false, quant, preserve_native)?;
+    let w3 = store.take_linear(&format!("{prefix}.feed_forward.w3"), hidden_dim, d, false, quant, preserve_native)?;
+    let attention_norm1 = store.take_vec(&format!("{prefix}.attention_norm1.weight"), d)?;
+    let attention_norm2 = store.take_vec(&format!("{prefix}.attention_norm2.weight"), d)?;
+    let ffn_norm1 = store.take_vec(&format!("{prefix}.ffn_norm1.weight"), d)?;
+    let ffn_norm2 = store.take_vec(&format!("{prefix}.ffn_norm2.weight"), d)?;
+    let adaln = if modulation {
+        Some(store.take_linear(
+            &format!("{prefix}.adaLN_modulation.0"),
+            4 * d,
+            d.min(ADALN_EMBED_DIM),
+            true,
+            quant,
+            preserve_native,
+        )?)
+    } else {
+        None
+    };
+    Ok(ZImageBlock {
+        key_prefix: format!("transformer.{prefix}"),
+        to_q,
+        to_k,
+        to_v,
+        to_out,
+        norm_q,
+        norm_k,
+        w1,
+        w2,
+        w3,
+        attention_norm1,
+        attention_norm2,
+        ffn_norm1,
+        ffn_norm2,
+        adaln,
+    })
+}
+
 impl ZImageTransformer {
     pub fn load(dir: &Path, quant: WeightQuant) -> Result<Self, String> {
         let cfg = ZImageTransformerConfig::from_json(&read_json(&dir.join("config.json"))?)?;
@@ -779,6 +941,140 @@ impl ZImageTransformer {
         let mut layers = Vec::with_capacity(cfg.n_layers);
         for i in 0..cfg.n_layers {
             layers.push(ZImageBlock::take(&mut store, &format!("layers.{i}"), &cfg, true, quant)?);
+        }
+        let tensors_loaded = store.finish_strict()?;
+        let rope = RopeTables::new(cfg.rope_theta, cfg.axes_dims, cfg.axes_lens);
+        Ok(Self {
+            config: cfg,
+            x_embedder,
+            final_layer,
+            t_embedder,
+            cap_norm,
+            cap_proj,
+            x_pad_token,
+            cap_pad_token,
+            noise_refiner,
+            context_refiner,
+            layers,
+            rope,
+            tensors_loaded,
+        })
+    }
+
+    /// Loads a Z-Image transformer from a single `.safetensors` (BF16/F16/F32/FP8/scaled FP8) or
+    /// `.gguf` file (ComfyUI / `jayn7` `lumina2` keys or diffusers keys, with or without
+    /// `model.diffusion_model.`). GGUF quantized tensors stay in their exact native format.
+    pub fn load_single_file(
+        path: &Path,
+        quant: WeightQuant,
+        cfg_override: Option<&ZImageTransformerConfig>,
+    ) -> Result<Self, String> {
+        let mut store = super::formats::UnifiedTensorStore::open_file(path, "transformer")?;
+        let preserve_native = true;
+        let shapes = store.tensor_shapes();
+        let (family, format) = super::formats::detect_family(&shapes)?;
+        if family != super::formats::ImageFamily::ZImage {
+            return Err(format!(
+                "expected Z-Image transformer in '{}', detected '{}'",
+                path.display(),
+                family.as_str()
+            ));
+        }
+
+        let cfg = match cfg_override {
+            Some(c) => c.clone(),
+            None => infer_z_image_config(&store, format)?,
+        };
+        let key = format!("{}-{}", cfg.patch_size, cfg.f_patch_size);
+        let patch_dim = cfg.f_patch_size * cfg.patch_size * cfg.patch_size * cfg.in_channels;
+        let is_comfy = format == super::formats::TensorFormat::ZImageComfy;
+
+        let x_embedder = if is_comfy && store.contains("x_embedder.weight") {
+            store.take_linear("x_embedder", cfg.dim, patch_dim, true, quant, preserve_native)?
+        } else {
+            store.take_linear(
+                &format!("all_x_embedder.{key}"),
+                cfg.dim,
+                patch_dim,
+                true,
+                quant,
+                preserve_native,
+            )?
+        };
+        let final_prefix = if is_comfy && store.contains("final_layer.linear.weight") {
+            "final_layer".to_owned()
+        } else {
+            format!("all_final_layer.{key}")
+        };
+        let final_layer = FinalLayer {
+            adaln_lin: store.take_linear(
+                &format!("{final_prefix}.adaLN_modulation.1"),
+                cfg.dim,
+                cfg.dim.min(ADALN_EMBED_DIM),
+                true,
+                quant,
+                preserve_native,
+            )?,
+            linear: store.take_linear(
+                &format!("{final_prefix}.linear"),
+                patch_dim,
+                cfg.dim,
+                true,
+                quant,
+                preserve_native,
+            )?,
+        };
+
+        let out_size = cfg.dim.min(ADALN_EMBED_DIM);
+        let mlp0_shape = store
+            .shape_of("t_embedder.mlp.0.weight")
+            .ok_or("transformer: missing required tensor 't_embedder.mlp.0.weight'")?;
+        if mlp0_shape.len() != 2 {
+            return Err(format!("t_embedder.mlp.0.weight must be 2D, got {mlp0_shape:?}"));
+        }
+        let (mid_size, freq_dim) = (mlp0_shape[0], mlp0_shape[1]);
+        let t_embedder = TimestepEmbedder {
+            freq_dim,
+            mlp0: store.take_linear("t_embedder.mlp.0", mid_size, freq_dim, true, quant, preserve_native)?,
+            mlp2: store.take_linear("t_embedder.mlp.2", out_size, mid_size, true, quant, preserve_native)?,
+        };
+        let cap_norm = store.take_vec("cap_embedder.0.weight", cfg.cap_feat_dim)?;
+        let cap_proj = store.take_linear("cap_embedder.1", cfg.dim, cfg.cap_feat_dim, true, quant, preserve_native)?;
+        let (_, x_pad_token) = store.take_f32("x_pad_token", Some(&[1, cfg.dim]))?;
+        let (_, cap_pad_token) = store.take_f32("cap_pad_token", Some(&[1, cfg.dim]))?;
+
+        let mut noise_refiner = Vec::with_capacity(cfg.n_refiner_layers);
+        for i in 0..cfg.n_refiner_layers {
+            noise_refiner.push(take_z_image_block_unified(
+                &mut store,
+                &format!("noise_refiner.{i}"),
+                &cfg,
+                true,
+                quant,
+                preserve_native,
+            )?);
+        }
+        let mut context_refiner = Vec::with_capacity(cfg.n_refiner_layers);
+        for i in 0..cfg.n_refiner_layers {
+            context_refiner.push(take_z_image_block_unified(
+                &mut store,
+                &format!("context_refiner.{i}"),
+                &cfg,
+                false,
+                quant,
+                preserve_native,
+            )?);
+        }
+        let mut layers = Vec::with_capacity(cfg.n_layers);
+        for i in 0..cfg.n_layers {
+            layers.push(take_z_image_block_unified(
+                &mut store,
+                &format!("layers.{i}"),
+                &cfg,
+                true,
+                quant,
+                preserve_native,
+            )?);
         }
         let tensors_loaded = store.finish_strict()?;
         let rope = RopeTables::new(cfg.rope_theta, cfg.axes_dims, cfg.axes_lens);
@@ -1308,11 +1604,42 @@ pub struct ZImagePipeline {
     pub scheduler_config: FlowMatchEulerConfig,
     device_state: Mutex<Option<DeviceState>>,
     total_tensors: usize,
+    files_used: Vec<String>,
 }
 
 impl ZImagePipeline {
     pub fn load(dir: &Path, quant: WeightQuant) -> Result<Self, String> {
         Self::load_with_offload(dir, quant, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_components(
+        source_label: String,
+        model_id: String,
+        weight_quant: WeightQuant,
+        offload_text_encoder: bool,
+        tokenizer: DiffusersTokenizer,
+        text_encoder: Qwen3TextEncoder,
+        transformer: ZImageTransformer,
+        vae: AutoencoderKl,
+        scheduler_config: FlowMatchEulerConfig,
+        files_used: Vec<String>,
+    ) -> Self {
+        let total_tensors = text_encoder.tensors_loaded + transformer.tensors_loaded + vae.tensors_loaded;
+        Self {
+            source_label,
+            model_id,
+            weight_quant,
+            offload_text_encoder,
+            tokenizer,
+            text_encoder,
+            transformer,
+            vae,
+            scheduler_config,
+            device_state: Mutex::new(None),
+            total_tensors,
+            files_used,
+        }
     }
 
     pub fn load_with_offload(
@@ -1331,25 +1658,29 @@ impl ZImagePipeline {
         let transformer = ZImageTransformer::load(&dir.join("transformer"), quant)?;
         let vae = AutoencoderKl::load(&dir.join("vae"))?;
         let scheduler_config = FlowMatchEulerConfig::load(&dir.join("scheduler/scheduler_config.json"))?;
-        let total_tensors = text_encoder.tensors_loaded + transformer.tensors_loaded + vae.tensors_loaded;
         let model_id = dir
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("z-image-turbo")
             .to_owned();
-        Ok(Self {
-            source_label: dir.display().to_string(),
+        let src = dir.display().to_string();
+        Ok(Self::from_components(
+            src.clone(),
             model_id,
-            weight_quant: quant,
+            quant,
             offload_text_encoder,
             tokenizer,
             text_encoder,
             transformer,
             vae,
             scheduler_config,
-            device_state: Mutex::new(None),
-            total_tensors,
-        })
+            vec![
+                format!("{src}/transformer"),
+                format!("{src}/text_encoder"),
+                format!("{src}/vae"),
+                format!("{src}/tokenizer"),
+            ],
+        ))
     }
 
     /// Drops host copies of weights that are safe to release (transformer always; text encoder
@@ -1709,6 +2040,7 @@ impl ImagePipeline for ZImagePipeline {
             elapsed_ms: stage_ms.total_ms,
             stage_ms,
             tensors_loaded: self.total_tensors,
+            files_used: self.files_used.clone(),
         })
     }
 }

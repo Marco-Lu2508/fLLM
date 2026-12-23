@@ -89,6 +89,48 @@ pub struct ClipTextEncoder {
     pub tensors_loaded: usize,
 }
 
+fn infer_clip_config(
+    store: &super::formats::UnifiedTensorStore,
+    root_prefix: &str,
+) -> Result<ClipTextConfig, String> {
+    let tok_emb = store
+        .shape_of(&format!("{root_prefix}embeddings.token_embedding.weight"))
+        .ok_or("text_encoder (CLIP): missing token_embedding.weight")?;
+    let pos_emb = store
+        .shape_of(&format!("{root_prefix}embeddings.position_embedding.weight"))
+        .ok_or("text_encoder (CLIP): missing position_embedding.weight")?;
+    let fc1 = store
+        .shape_of(&format!("{root_prefix}encoder.layers.0.mlp.fc1.weight"))
+        .ok_or("text_encoder (CLIP): missing encoder.layers.0.mlp.fc1.weight")?;
+    let vocab_size = tok_emb[0];
+    let hidden_size = tok_emb[1];
+    let max_position_embeddings = pos_emb[0];
+    let intermediate_size = fc1[0];
+    let layer_prefix = format!("{root_prefix}encoder.layers");
+    let num_hidden_layers = store.count_indexed_blocks(&layer_prefix, "layer_norm1.weight");
+    if num_hidden_layers == 0 {
+        return Err("text_encoder (CLIP): found 0 encoder layers".into());
+    }
+    let num_attention_heads = if hidden_size.is_multiple_of(64) {
+        hidden_size / 64
+    } else if hidden_size.is_multiple_of(16) {
+        hidden_size / 16
+    } else {
+        1
+    };
+    Ok(ClipTextConfig {
+        vocab_size,
+        hidden_size,
+        intermediate_size,
+        num_hidden_layers,
+        num_attention_heads,
+        max_position_embeddings,
+        layer_norm_eps: 1e-5,
+        eos_token_id: 49407,
+        hidden_act: "quick_gelu".to_owned(),
+    })
+}
+
 impl ClipTextEncoder {
     pub fn load(dir: &Path, quant: WeightQuant) -> Result<Self, String> {
         let cfg = ClipTextConfig::from_json(&read_json(&dir.join("config.json"))?)?;
@@ -162,6 +204,76 @@ impl ClipTextEncoder {
         if store.contains(&pos_ids_key) {
             let _ = store.take_raw(&pos_ids_key, None)?;
         }
+        let tensors_loaded = store.finish_strict()?;
+        Ok(Self {
+            config: cfg,
+            token_embedding,
+            position_embedding,
+            layers,
+            final_ln_w,
+            final_ln_b,
+            tensors_loaded,
+        })
+    }
+
+    /// Loads a `CLIPTextModel` from a single `.safetensors` (e.g. `clip_l.safetensors`) or `.gguf` file.
+    pub fn load_single_file(
+        path: &Path,
+        quant: WeightQuant,
+        cfg_override: Option<&ClipTextConfig>,
+    ) -> Result<Self, String> {
+        let mut store = super::formats::UnifiedTensorStore::open_file(path, "text_encoder")?;
+        let preserve_native = true;
+        let root_prefix = if store.contains("text_model.embeddings.token_embedding.weight") {
+            "text_model."
+        } else if store.contains("embeddings.token_embedding.weight") {
+            ""
+        } else {
+            return Err(format!(
+                "text_encoder (CLIP) '{}': missing 'text_model.embeddings.token_embedding.weight'",
+                path.display()
+            ));
+        };
+        let cfg = match cfg_override {
+            Some(c) => c.clone(),
+            None => infer_clip_config(&store, root_prefix)?,
+        };
+        let d = cfg.hidden_size;
+        let token_embedding = store.take_weight_matrix(
+            &format!("{root_prefix}embeddings.token_embedding.weight"),
+            cfg.vocab_size,
+            d,
+            quant,
+            preserve_native,
+        )?;
+        let position_embedding = store.take_weight_matrix(
+            &format!("{root_prefix}embeddings.position_embedding.weight"),
+            cfg.max_position_embeddings,
+            d,
+            quant,
+            preserve_native,
+        )?;
+        let _ = store.remove_optional(&format!("{root_prefix}embeddings.position_ids"));
+        let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
+        for i in 0..cfg.num_hidden_layers {
+            let p = format!("{root_prefix}encoder.layers.{i}");
+            layers.push(ClipLayer {
+                ln1_w: store.take_vec(&format!("{p}.layer_norm1.weight"), d)?,
+                ln1_b: store.take_vec(&format!("{p}.layer_norm1.bias"), d)?,
+                q_proj: store.take_linear(&format!("{p}.self_attn.q_proj"), d, d, true, quant, preserve_native)?,
+                k_proj: store.take_linear(&format!("{p}.self_attn.k_proj"), d, d, true, quant, preserve_native)?,
+                v_proj: store.take_linear(&format!("{p}.self_attn.v_proj"), d, d, true, quant, preserve_native)?,
+                out_proj: store.take_linear(&format!("{p}.self_attn.out_proj"), d, d, true, quant, preserve_native)?,
+                ln2_w: store.take_vec(&format!("{p}.layer_norm2.weight"), d)?,
+                ln2_b: store.take_vec(&format!("{p}.layer_norm2.bias"), d)?,
+                fc1: store.take_linear(&format!("{p}.mlp.fc1"), cfg.intermediate_size, d, true, quant, preserve_native)?,
+                fc2: store.take_linear(&format!("{p}.mlp.fc2"), d, cfg.intermediate_size, true, quant, preserve_native)?,
+            });
+        }
+        let final_ln_w = store.take_vec(&format!("{root_prefix}final_layer_norm.weight"), d)?;
+        let final_ln_b = store.take_vec(&format!("{root_prefix}final_layer_norm.bias"), d)?;
+        let _ = store.remove_optional("text_projection.weight");
+        let _ = store.remove_optional("logit_scale");
         let tensors_loaded = store.finish_strict()?;
         Ok(Self {
             config: cfg,

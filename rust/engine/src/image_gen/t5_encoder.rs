@@ -100,6 +100,61 @@ pub struct T5Encoder {
     pub tensors_loaded: usize,
 }
 
+fn infer_t5_config(
+    store: &super::formats::UnifiedTensorStore,
+    is_gguf_layout: bool,
+) -> Result<T5EncoderConfig, String> {
+    let (emb_key, q_key, rel_key, wi0_key, block_prefix, block_suffix) = if is_gguf_layout {
+        (
+            "token_embd.weight",
+            "enc.blk.0.attn_q.weight",
+            "enc.blk.0.attn_rel_b.weight",
+            "enc.blk.0.ffn_gate.weight",
+            "enc.blk",
+            "attn_norm.weight",
+        )
+    } else {
+        (
+            if store.contains("shared.weight") {
+                "shared.weight"
+            } else {
+                "encoder.embed_tokens.weight"
+            },
+            "encoder.block.0.layer.0.SelfAttention.q.weight",
+            "encoder.block.0.layer.0.SelfAttention.relative_attention_bias.weight",
+            "encoder.block.0.layer.1.DenseReluDense.wi_0.weight",
+            "encoder.block",
+            "layer.0.layer_norm.weight",
+        )
+    };
+    let emb = store.shape_of(emb_key).ok_or_else(|| format!("text_encoder_2: missing '{emb_key}'"))?;
+    let q = store.shape_of(q_key).ok_or_else(|| format!("text_encoder_2: missing '{q_key}'"))?;
+    let rel = store.shape_of(rel_key).ok_or_else(|| format!("text_encoder_2: missing '{rel_key}'"))?;
+    let wi0 = store.shape_of(wi0_key).ok_or_else(|| format!("text_encoder_2: missing '{wi0_key}'"))?;
+    let vocab_size = emb[0];
+    let d_model = emb[1];
+    let d_ff = wi0[0];
+    let relative_attention_num_buckets = rel[0];
+    let num_heads = rel[1];
+    let d_kv = q[0] / num_heads;
+    let num_layers = store.count_indexed_blocks(block_prefix, block_suffix);
+    if num_layers == 0 {
+        return Err("text_encoder_2: found 0 T5 encoder blocks".into());
+    }
+    Ok(T5EncoderConfig {
+        vocab_size,
+        d_model,
+        d_ff,
+        d_kv,
+        num_heads,
+        num_layers,
+        relative_attention_num_buckets,
+        relative_attention_max_distance: 128,
+        layer_norm_epsilon: 1e-6,
+        is_gated_act: true,
+    })
+}
+
 impl T5Encoder {
     pub fn load(dir: &Path, quant: WeightQuant) -> Result<Self, String> {
         let cfg = T5EncoderConfig::from_json(&read_json(&dir.join("config.json"))?)?;
@@ -194,6 +249,139 @@ impl T5Encoder {
                 false,
                 quant,
             )?;
+            blocks.push(T5Block {
+                attn_ln,
+                q,
+                k,
+                v,
+                o,
+                ffn_ln,
+                wi_0,
+                wi_1,
+                wo,
+            });
+        }
+        let final_ln = store.take_vec("encoder.final_layer_norm.weight", cfg.d_model)?;
+        let tensors_loaded = store.finish_strict()?;
+        Ok(Self {
+            config: cfg,
+            embed_tokens,
+            rel_attn_bias,
+            blocks,
+            final_ln,
+            tensors_loaded,
+        })
+    }
+
+    /// Loads a `T5EncoderModel` from a single `.safetensors` (FP16/BF16/F32/FP8/scaled FP8, e.g.
+    /// `t5xxl_fp8_e4m3fn_scaled.safetensors`) or `city96` `.gguf` file (`token_embd.weight`,
+    /// `enc.blk.{i}.*`, `enc.output_norm.weight`). GGUF quantized tensors stay in their native format.
+    pub fn load_single_file(
+        path: &Path,
+        quant: WeightQuant,
+        cfg_override: Option<&T5EncoderConfig>,
+    ) -> Result<Self, String> {
+        let mut store = super::formats::UnifiedTensorStore::open_file(path, "text_encoder_2")?;
+        let preserve_native = true;
+        let is_gguf_layout = store.contains("token_embd.weight") && store.contains("enc.blk.0.attn_q.weight");
+        let cfg = match cfg_override {
+            Some(c) => c.clone(),
+            None => infer_t5_config(&store, is_gguf_layout)?,
+        };
+        let inner_dim = cfg.num_heads * cfg.d_kv;
+
+        if is_gguf_layout {
+            let embed_tokens = store.take_weight_matrix(
+                "token_embd.weight",
+                cfg.vocab_size,
+                cfg.d_model,
+                quant,
+                preserve_native,
+            )?;
+            let mut rel_attn_bias = Vec::new();
+            let mut blocks = Vec::with_capacity(cfg.num_layers);
+            for i in 0..cfg.num_layers {
+                let p = format!("enc.blk.{i}");
+                let attn_ln = store.take_vec(&format!("{p}.attn_norm.weight"), cfg.d_model)?;
+                let q = store.take_linear(&format!("{p}.attn_q"), inner_dim, cfg.d_model, false, quant, preserve_native)?;
+                let k = store.take_linear(&format!("{p}.attn_k"), inner_dim, cfg.d_model, false, quant, preserve_native)?;
+                let v = store.take_linear(&format!("{p}.attn_v"), inner_dim, cfg.d_model, false, quant, preserve_native)?;
+                let o = store.take_linear(&format!("{p}.attn_o"), cfg.d_model, inner_dim, false, quant, preserve_native)?;
+                if i == 0 {
+                    let (_, data) = store.take_f32(
+                        &format!("{p}.attn_rel_b.weight"),
+                        Some(&[cfg.relative_attention_num_buckets, cfg.num_heads]),
+                    )?;
+                    rel_attn_bias = data;
+                }
+                let ffn_ln = store.take_vec(&format!("{p}.ffn_norm.weight"), cfg.d_model)?;
+                let wi_0 = store.take_linear(&format!("{p}.ffn_gate"), cfg.d_ff, cfg.d_model, false, quant, preserve_native)?;
+                let wi_1 = store.take_linear(&format!("{p}.ffn_up"), cfg.d_ff, cfg.d_model, false, quant, preserve_native)?;
+                let wo = store.take_linear(&format!("{p}.ffn_down"), cfg.d_model, cfg.d_ff, false, quant, preserve_native)?;
+                blocks.push(T5Block {
+                    attn_ln,
+                    q,
+                    k,
+                    v,
+                    o,
+                    ffn_ln,
+                    wi_0,
+                    wi_1,
+                    wo,
+                });
+            }
+            let final_ln = store.take_vec("enc.output_norm.weight", cfg.d_model)?;
+            let tensors_loaded = store.finish_strict()?;
+            return Ok(Self {
+                config: cfg,
+                embed_tokens,
+                rel_attn_bias,
+                blocks,
+                final_ln,
+                tensors_loaded,
+            });
+        }
+
+        let embed_key = if store.contains("shared.weight") {
+            "shared.weight"
+        } else if store.contains("encoder.embed_tokens.weight") {
+            "encoder.embed_tokens.weight"
+        } else {
+            return Err(format!(
+                "text_encoder_2 '{}': missing 'shared.weight', 'encoder.embed_tokens.weight', or GGUF 'token_embd.weight'",
+                path.display()
+            ));
+        };
+        let embed_tokens = store.take_weight_matrix(embed_key, cfg.vocab_size, cfg.d_model, quant, preserve_native)?;
+        if embed_key == "shared.weight" && store.contains("encoder.embed_tokens.weight") {
+            let _ = store.take_weight_matrix(
+                "encoder.embed_tokens.weight",
+                cfg.vocab_size,
+                cfg.d_model,
+                quant,
+                preserve_native,
+            )?;
+        }
+        let mut rel_attn_bias = Vec::new();
+        let mut blocks = Vec::with_capacity(cfg.num_layers);
+        for i in 0..cfg.num_layers {
+            let p = format!("encoder.block.{i}");
+            let attn_ln = store.take_vec(&format!("{p}.layer.0.layer_norm.weight"), cfg.d_model)?;
+            let q = store.take_linear(&format!("{p}.layer.0.SelfAttention.q"), inner_dim, cfg.d_model, false, quant, preserve_native)?;
+            let k = store.take_linear(&format!("{p}.layer.0.SelfAttention.k"), inner_dim, cfg.d_model, false, quant, preserve_native)?;
+            let v = store.take_linear(&format!("{p}.layer.0.SelfAttention.v"), inner_dim, cfg.d_model, false, quant, preserve_native)?;
+            let o = store.take_linear(&format!("{p}.layer.0.SelfAttention.o"), cfg.d_model, inner_dim, false, quant, preserve_native)?;
+            if i == 0 {
+                let (_, data) = store.take_f32(
+                    &format!("{p}.layer.0.SelfAttention.relative_attention_bias.weight"),
+                    Some(&[cfg.relative_attention_num_buckets, cfg.num_heads]),
+                )?;
+                rel_attn_bias = data;
+            }
+            let ffn_ln = store.take_vec(&format!("{p}.layer.1.layer_norm.weight"), cfg.d_model)?;
+            let wi_0 = store.take_linear(&format!("{p}.layer.1.DenseReluDense.wi_0"), cfg.d_ff, cfg.d_model, false, quant, preserve_native)?;
+            let wi_1 = store.take_linear(&format!("{p}.layer.1.DenseReluDense.wi_1"), cfg.d_ff, cfg.d_model, false, quant, preserve_native)?;
+            let wo = store.take_linear(&format!("{p}.layer.1.DenseReluDense.wo"), cfg.d_model, cfg.d_ff, false, quant, preserve_native)?;
             blocks.push(T5Block {
                 attn_ln,
                 q,

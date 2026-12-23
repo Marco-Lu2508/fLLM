@@ -585,6 +585,154 @@ impl AutoencoderKl {
         })
     }
 
+    /// Loads an `AutoencoderKL` from a single `.safetensors` file — supporting both original BFL
+    /// `ae.safetensors` keys (reversed `decoder.up.{N-1..0}`, `nin_shortcut`, `mid.attn_1`, no
+    /// `quant_conv`/`post_quant_conv`) and single-file diffusers keys.
+    pub fn load_single_file(
+        path: &Path,
+        cfg_override: Option<&VaeConfig>,
+    ) -> Result<Self, String> {
+        let mut store = super::formats::UnifiedTensorStore::open_file(path, "vae")?;
+        let is_bfl_ae = store.contains("decoder.mid.block_1.norm1.weight")
+            || store.contains("decoder.up.0.block.0.conv1.weight");
+
+        let cfg = match cfg_override {
+            Some(c) => c.clone(),
+            None => infer_vae_config(&store, is_bfl_ae)?,
+        };
+        let g = cfg.norm_num_groups;
+
+        if is_bfl_ae {
+            // Strictly consume encoder tensors when present (ae.safetensors ships both encoder & decoder).
+            if store.contains("encoder.conv_in.weight") {
+                consume_bfl_encoder(&mut store, &cfg)?;
+            }
+            let rev_channels: Vec<usize> = cfg.block_out_channels.iter().copied().rev().collect();
+            let num_levels = rev_channels.len();
+            let first_c = rev_channels[0];
+            let conv_in = take_conv_u(&mut store, "decoder.conv_in", first_c, cfg.latent_channels, 3)?;
+            let mid_r0 = take_resnet_bfl(&mut store, "decoder.mid.block_1", first_c, first_c, g)?;
+            let mid_attn = if store.contains("decoder.mid.attn_1.norm.weight") {
+                Some(take_mid_attn_bfl(&mut store, "decoder.mid.attn_1", first_c, g)?)
+            } else {
+                None
+            };
+            let mid_r1 = take_resnet_bfl(&mut store, "decoder.mid.block_2", first_c, first_c, g)?;
+
+            // CRITICAL: BFL `decoder.up.{i}` is reversed relative to diffusers `decoder.up_blocks.{bi}`:
+            //   diffusers bi=0 (latent res, highest ch) == BFL i=num_levels-1
+            //   diffusers bi=num_levels-1 (output res, lowest ch) == BFL i=0
+            let mut prev_c = first_c;
+            let mut up_blocks = Vec::with_capacity(num_levels);
+            for (bi, &out_c) in rev_channels.iter().enumerate() {
+                let bfl_i = num_levels - 1 - bi;
+                let mut resnets = Vec::with_capacity(cfg.layers_per_block + 1);
+                for ri in 0..=cfg.layers_per_block {
+                    let c_in = if ri == 0 { prev_c } else { out_c };
+                    resnets.push(take_resnet_bfl(
+                        &mut store,
+                        &format!("decoder.up.{bfl_i}.block.{ri}"),
+                        c_in,
+                        out_c,
+                        g,
+                    )?);
+                }
+                let upsampler = if bfl_i > 0 {
+                    Some(take_conv_u(
+                        &mut store,
+                        &format!("decoder.up.{bfl_i}.upsample.conv"),
+                        out_c,
+                        out_c,
+                        3,
+                    )?)
+                } else {
+                    None
+                };
+                prev_c = out_c;
+                up_blocks.push(UpDecoderBlock { resnets, upsampler });
+            }
+            let conv_norm_out = take_gn_u(&mut store, "decoder.norm_out", prev_c, g)?;
+            let conv_out = take_conv_u(&mut store, "decoder.conv_out", cfg.out_channels, prev_c, 3)?;
+            let tensors_loaded = store.finish_strict()?;
+            return Ok(Self {
+                config: cfg,
+                post_quant_conv: None,
+                conv_in,
+                mid_resnets: [mid_r0, mid_r1],
+                mid_attn,
+                up_blocks,
+                conv_norm_out,
+                conv_out,
+                tensors_loaded,
+            });
+        }
+
+        // Single-file diffusers layout
+        if store.contains("encoder.conv_in.weight") {
+            consume_encoder_unified(&mut store, &cfg)?;
+        }
+        if cfg.use_quant_conv {
+            let _ = take_conv_u(&mut store, "quant_conv", 2 * cfg.latent_channels, 2 * cfg.latent_channels, 1)?;
+        }
+        let post_quant_conv = if cfg.use_post_quant_conv {
+            Some(take_conv_u(&mut store, "post_quant_conv", cfg.latent_channels, cfg.latent_channels, 1)?)
+        } else {
+            None
+        };
+        let rev_channels: Vec<usize> = cfg.block_out_channels.iter().copied().rev().collect();
+        let first_c = rev_channels[0];
+        let conv_in = take_conv_u(&mut store, "decoder.conv_in", first_c, cfg.latent_channels, 3)?;
+        let mid_r0 = take_resnet_diffusers_u(&mut store, "decoder.mid_block.resnets.0", first_c, first_c, g)?;
+        let mid_attn = if cfg.mid_block_add_attention {
+            Some(take_mid_attn_diffusers_u(&mut store, "decoder.mid_block.attentions.0", first_c, g)?)
+        } else {
+            None
+        };
+        let mid_r1 = take_resnet_diffusers_u(&mut store, "decoder.mid_block.resnets.1", first_c, first_c, g)?;
+        let mut prev_c = first_c;
+        let mut up_blocks = Vec::with_capacity(rev_channels.len());
+        for (bi, &out_c) in rev_channels.iter().enumerate() {
+            let mut resnets = Vec::with_capacity(cfg.layers_per_block + 1);
+            for ri in 0..=cfg.layers_per_block {
+                let c_in = if ri == 0 { prev_c } else { out_c };
+                resnets.push(take_resnet_diffusers_u(
+                    &mut store,
+                    &format!("decoder.up_blocks.{bi}.resnets.{ri}"),
+                    c_in,
+                    out_c,
+                    g,
+                )?);
+            }
+            let upsampler = if bi + 1 < rev_channels.len() {
+                Some(take_conv_u(
+                    &mut store,
+                    &format!("decoder.up_blocks.{bi}.upsamplers.0.conv"),
+                    out_c,
+                    out_c,
+                    3,
+                )?)
+            } else {
+                None
+            };
+            prev_c = out_c;
+            up_blocks.push(UpDecoderBlock { resnets, upsampler });
+        }
+        let conv_norm_out = take_gn_u(&mut store, "decoder.conv_norm_out", prev_c, g)?;
+        let conv_out = take_conv_u(&mut store, "decoder.conv_out", cfg.out_channels, prev_c, 3)?;
+        let tensors_loaded = store.finish_strict()?;
+        Ok(Self {
+            config: cfg,
+            post_quant_conv,
+            conv_in,
+            mid_resnets: [mid_r0, mid_r1],
+            mid_attn,
+            up_blocks,
+            conv_norm_out,
+            conv_out,
+            tensors_loaded,
+        })
+    }
+
     /// Decodes raw latents `[latent_channels, h_lat, w_lat]` (BEFORE `scaling_factor`/`shift_factor` inverse)
     /// into `[out_channels, h_out, w_out]` matching `ZImagePipeline`.
     pub fn decode_scaled(&self, latents: &[f32], h_lat: usize, w_lat: usize) -> Result<(usize, usize, Vec<f32>), String> {
@@ -958,5 +1106,303 @@ fn consume_encoder(store: &mut TensorStore, cfg: &VaeConfig) -> Result<(), Strin
     let _ = ResnetBlock2D::take(store, "encoder.mid_block.resnets.1", last_c, last_c, g)?;
     let _ = GroupNorm::take(store, "encoder.conv_norm_out", last_c, g)?;
     let _ = Conv2d::take(store, "encoder.conv_out", 2 * cfg.latent_channels, last_c, 3)?;
+    Ok(())
+}
+
+fn infer_vae_config(
+    store: &super::formats::UnifiedTensorStore,
+    is_bfl_ae: bool,
+) -> Result<VaeConfig, String> {
+    let conv_in = store
+        .shape_of("decoder.conv_in.weight")
+        .ok_or("vae: missing decoder.conv_in.weight")?;
+    let conv_out = store
+        .shape_of("decoder.conv_out.weight")
+        .ok_or("vae: missing decoder.conv_out.weight")?;
+    let latent_channels = conv_in[1];
+    let out_channels = conv_out[0];
+    let in_channels = store
+        .shape_of("encoder.conv_in.weight")
+        .map_or(out_channels, |s| s[1]);
+    let mut block_out_channels = Vec::new();
+    let layers_per_block = if is_bfl_ae {
+        let mut levels = 0usize;
+        while store.contains(&format!("decoder.up.{levels}.block.0.conv1.weight")) {
+            let s = store
+                .shape_of(&format!("decoder.up.{levels}.block.0.conv1.weight"))
+                .unwrap();
+            block_out_channels.push(s[0]);
+            levels += 1;
+        }
+        if levels == 0 {
+            return Err("vae (BFL ae): found 0 decoder.up.* levels".into());
+        }
+        let mut n_res = 0usize;
+        while store.contains(&format!("decoder.up.0.block.{n_res}.conv1.weight")) {
+            n_res += 1;
+        }
+        n_res.saturating_sub(1)
+    } else {
+        let mut levels = 0usize;
+        while store.contains(&format!("decoder.up_blocks.{levels}.resnets.0.conv1.weight")) {
+            let s = store
+                .shape_of(&format!("decoder.up_blocks.{levels}.resnets.0.conv1.weight"))
+                .unwrap();
+            block_out_channels.push(s[0]);
+            levels += 1;
+        }
+        if levels == 0 {
+            return Err("vae: found 0 decoder.up_blocks.* levels".into());
+        }
+        block_out_channels.reverse();
+        let mut n_res = 0usize;
+        while store.contains(&format!("decoder.up_blocks.0.resnets.{n_res}.conv1.weight")) {
+            n_res += 1;
+        }
+        n_res.saturating_sub(1)
+    };
+    let min_c = *block_out_channels.first().unwrap();
+    let norm_num_groups = if min_c >= 32 && min_c.is_multiple_of(32) {
+        32
+    } else if min_c >= 4 && min_c.is_multiple_of(4) {
+        4
+    } else {
+        1
+    };
+    let mid_block_add_attention = if is_bfl_ae {
+        store.contains("decoder.mid.attn_1.norm.weight")
+    } else {
+        store.contains("decoder.mid_block.attentions.0.group_norm.weight")
+    };
+    Ok(VaeConfig {
+        in_channels,
+        out_channels,
+        latent_channels,
+        block_out_channels,
+        layers_per_block,
+        norm_num_groups,
+        mid_block_add_attention,
+        use_quant_conv: store.contains("quant_conv.weight"),
+        use_post_quant_conv: store.contains("post_quant_conv.weight"),
+        scaling_factor: 0.3611,
+        shift_factor: 0.1159,
+    })
+}
+
+fn take_conv_u(
+    store: &mut super::formats::UnifiedTensorStore,
+    prefix: &str,
+    c_out: usize,
+    c_in: usize,
+    k: usize,
+) -> Result<Conv2d, String> {
+    let (_, weight) = store.take_f32(&format!("{prefix}.weight"), Some(&[c_out, c_in, k, k]))?;
+    let bias = store.take_vec(&format!("{prefix}.bias"), c_out)?;
+    Ok(Conv2d {
+        key: format!("vae.{prefix}"),
+        c_in,
+        c_out,
+        kh: k,
+        kw: k,
+        weight,
+        bias,
+    })
+}
+
+fn take_gn_u(
+    store: &mut super::formats::UnifiedTensorStore,
+    prefix: &str,
+    channels: usize,
+    groups: usize,
+) -> Result<GroupNorm, String> {
+    let weight = store.take_vec(&format!("{prefix}.weight"), channels)?;
+    let bias = store.take_vec(&format!("{prefix}.bias"), channels)?;
+    Ok(GroupNorm {
+        key: format!("vae.{prefix}"),
+        channels,
+        groups,
+        weight,
+        bias,
+    })
+}
+
+fn take_resnet_bfl(
+    store: &mut super::formats::UnifiedTensorStore,
+    prefix: &str,
+    c_in: usize,
+    c_out: usize,
+    groups: usize,
+) -> Result<ResnetBlock2D, String> {
+    let norm1 = take_gn_u(store, &format!("{prefix}.norm1"), c_in, groups)?;
+    let conv1 = take_conv_u(store, &format!("{prefix}.conv1"), c_out, c_in, 3)?;
+    let norm2 = take_gn_u(store, &format!("{prefix}.norm2"), c_out, groups)?;
+    let conv2 = take_conv_u(store, &format!("{prefix}.conv2"), c_out, c_out, 3)?;
+    let conv_shortcut = if c_in != c_out {
+        Some(take_conv_u(store, &format!("{prefix}.nin_shortcut"), c_out, c_in, 1)?)
+    } else {
+        None
+    };
+    Ok(ResnetBlock2D {
+        norm1,
+        conv1,
+        norm2,
+        conv2,
+        conv_shortcut,
+    })
+}
+
+fn take_mid_attn_bfl(
+    store: &mut super::formats::UnifiedTensorStore,
+    prefix: &str,
+    c: usize,
+    groups: usize,
+) -> Result<MidAttention, String> {
+    let group_norm = take_gn_u(store, &format!("{prefix}.norm"), c, groups)?;
+    // BFL ae.safetensors stores q/k/v/proj_out as 1x1 convs [c, c, 1, 1] (identical memory to [c, c]).
+    let (_, to_q_w) = store.take_f32(&format!("{prefix}.q.weight"), Some(&[c, c, 1, 1]))?;
+    let to_q_b = store.take_vec(&format!("{prefix}.q.bias"), c)?;
+    let (_, to_k_w) = store.take_f32(&format!("{prefix}.k.weight"), Some(&[c, c, 1, 1]))?;
+    let to_k_b = store.take_vec(&format!("{prefix}.k.bias"), c)?;
+    let (_, to_v_w) = store.take_f32(&format!("{prefix}.v.weight"), Some(&[c, c, 1, 1]))?;
+    let to_v_b = store.take_vec(&format!("{prefix}.v.bias"), c)?;
+    let (_, to_out_w) = store.take_f32(&format!("{prefix}.proj_out.weight"), Some(&[c, c, 1, 1]))?;
+    let to_out_b = store.take_vec(&format!("{prefix}.proj_out.bias"), c)?;
+    Ok(MidAttention {
+        key: format!("vae.{prefix}"),
+        group_norm,
+        c,
+        to_q_w,
+        to_q_b,
+        to_k_w,
+        to_k_b,
+        to_v_w,
+        to_v_b,
+        to_out_w,
+        to_out_b,
+    })
+}
+
+fn consume_bfl_encoder(
+    store: &mut super::formats::UnifiedTensorStore,
+    cfg: &VaeConfig,
+) -> Result<(), String> {
+    let g = cfg.norm_num_groups;
+    let first_c = cfg.block_out_channels[0];
+    let _ = take_conv_u(store, "encoder.conv_in", first_c, cfg.in_channels, 3)?;
+    let mut prev_c = first_c;
+    for (bi, &out_c) in cfg.block_out_channels.iter().enumerate() {
+        for ri in 0..cfg.layers_per_block {
+            let c_in = if ri == 0 { prev_c } else { out_c };
+            let _ = take_resnet_bfl(store, &format!("encoder.down.{bi}.block.{ri}"), c_in, out_c, g)?;
+            prev_c = out_c;
+        }
+        if bi + 1 < cfg.block_out_channels.len() {
+            let _ = take_conv_u(store, &format!("encoder.down.{bi}.downsample.conv"), out_c, out_c, 3)?;
+        }
+    }
+    let last_c = *cfg.block_out_channels.last().unwrap();
+    let _ = take_resnet_bfl(store, "encoder.mid.block_1", last_c, last_c, g)?;
+    if store.contains("encoder.mid.attn_1.norm.weight") {
+        let _ = take_mid_attn_bfl(store, "encoder.mid.attn_1", last_c, g)?;
+    }
+    let _ = take_resnet_bfl(store, "encoder.mid.block_2", last_c, last_c, g)?;
+    let _ = take_gn_u(store, "encoder.norm_out", last_c, g)?;
+    let _ = take_conv_u(store, "encoder.conv_out", 2 * cfg.latent_channels, last_c, 3)?;
+    Ok(())
+}
+
+fn take_resnet_diffusers_u(
+    store: &mut super::formats::UnifiedTensorStore,
+    prefix: &str,
+    c_in: usize,
+    c_out: usize,
+    groups: usize,
+) -> Result<ResnetBlock2D, String> {
+    let norm1 = take_gn_u(store, &format!("{prefix}.norm1"), c_in, groups)?;
+    let conv1 = take_conv_u(store, &format!("{prefix}.conv1"), c_out, c_in, 3)?;
+    let norm2 = take_gn_u(store, &format!("{prefix}.norm2"), c_out, groups)?;
+    let conv2 = take_conv_u(store, &format!("{prefix}.conv2"), c_out, c_out, 3)?;
+    let conv_shortcut = if c_in != c_out {
+        Some(take_conv_u(store, &format!("{prefix}.conv_shortcut"), c_out, c_in, 1)?)
+    } else {
+        None
+    };
+    Ok(ResnetBlock2D {
+        norm1,
+        conv1,
+        norm2,
+        conv2,
+        conv_shortcut,
+    })
+}
+
+fn take_mid_attn_diffusers_u(
+    store: &mut super::formats::UnifiedTensorStore,
+    prefix: &str,
+    c: usize,
+    groups: usize,
+) -> Result<MidAttention, String> {
+    let group_norm = take_gn_u(store, &format!("{prefix}.group_norm"), c, groups)?;
+    let (_, to_q_w) = store.take_f32(&format!("{prefix}.to_q.weight"), Some(&[c, c]))?;
+    let to_q_b = store.take_vec(&format!("{prefix}.to_q.bias"), c)?;
+    let (_, to_k_w) = store.take_f32(&format!("{prefix}.to_k.weight"), Some(&[c, c]))?;
+    let to_k_b = store.take_vec(&format!("{prefix}.to_k.bias"), c)?;
+    let (_, to_v_w) = store.take_f32(&format!("{prefix}.to_v.weight"), Some(&[c, c]))?;
+    let to_v_b = store.take_vec(&format!("{prefix}.to_v.bias"), c)?;
+    let (_, to_out_w) = store.take_f32(&format!("{prefix}.to_out.0.weight"), Some(&[c, c]))?;
+    let to_out_b = store.take_vec(&format!("{prefix}.to_out.0.bias"), c)?;
+    Ok(MidAttention {
+        key: format!("vae.{prefix}"),
+        group_norm,
+        c,
+        to_q_w,
+        to_q_b,
+        to_k_w,
+        to_k_b,
+        to_v_w,
+        to_v_b,
+        to_out_w,
+        to_out_b,
+    })
+}
+
+fn consume_encoder_unified(
+    store: &mut super::formats::UnifiedTensorStore,
+    cfg: &VaeConfig,
+) -> Result<(), String> {
+    let g = cfg.norm_num_groups;
+    let first_c = cfg.block_out_channels[0];
+    let _ = take_conv_u(store, "encoder.conv_in", first_c, cfg.in_channels, 3)?;
+    let mut prev_c = first_c;
+    for (bi, &out_c) in cfg.block_out_channels.iter().enumerate() {
+        for ri in 0..cfg.layers_per_block {
+            let c_in = if ri == 0 { prev_c } else { out_c };
+            let _ = take_resnet_diffusers_u(
+                store,
+                &format!("encoder.down_blocks.{bi}.resnets.{ri}"),
+                c_in,
+                out_c,
+                g,
+            )?;
+            prev_c = out_c;
+        }
+        if bi + 1 < cfg.block_out_channels.len() {
+            let _ = take_conv_u(
+                store,
+                &format!("encoder.down_blocks.{bi}.downsamplers.0.conv"),
+                out_c,
+                out_c,
+                3,
+            )?;
+        }
+    }
+    let last_c = *cfg.block_out_channels.last().unwrap();
+    let _ = take_resnet_diffusers_u(store, "encoder.mid_block.resnets.0", last_c, last_c, g)?;
+    if cfg.mid_block_add_attention {
+        let _ = take_mid_attn_diffusers_u(store, "encoder.mid_block.attentions.0", last_c, g)?;
+    }
+    let _ = take_resnet_diffusers_u(store, "encoder.mid_block.resnets.1", last_c, last_c, g)?;
+    let _ = take_gn_u(store, "encoder.conv_norm_out", last_c, g)?;
+    let _ = take_conv_u(store, "encoder.conv_out", 2 * cfg.latent_channels, last_c, 3)?;
     Ok(())
 }

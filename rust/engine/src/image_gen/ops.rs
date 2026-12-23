@@ -12,7 +12,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 
 use fllm_checkpoint::{quantize_row, QType};
-use half::bf16;
+use half::{bf16, f16};
 use rayon::prelude::*;
 
 use crate::backend::{Backend, BackendError, DeviceBuffer, DeviceWeight, QuantType, RopeParams, Stream};
@@ -362,6 +362,14 @@ impl<'a> BackendSession<'a> {
         Ok(buf)
     }
 
+    /// Uploads a host `f32` slice into an existing device buffer.
+    pub fn upload_f32(&mut self, dst: &mut DeviceBuffer, data: &[f32]) -> Result<(), String> {
+        self.state
+            .stream
+            .upload(dst, f32_as_bytes(data))
+            .map_err(|e| format!("upload: {e}"))
+    }
+
     /// Downloads `elems` floats from a device buffer to host (use once per stage output).
     pub fn download_f32(&mut self, buf: &DeviceBuffer, elems: usize) -> Result<Vec<f32>, String> {
         let mut out = vec![0.0f32; elems];
@@ -455,26 +463,33 @@ impl<'a> BackendSession<'a> {
     ) -> Result<(), String> {
         self.ensure_linear(weight_key, linear)?;
         let dw = self.state.weights.get(weight_key).unwrap();
-        if runs_in_half_precision(dw.quant_type) && self.linear_half_range_dev(weight_key, x, batch, out)? {
-            return Ok(());
-        }
-        let dw = self.state.weights.get(weight_key).unwrap();
-        match self
-            .state
-            .stream
-            .quantized_linear(out, x, dw, dw.bias.as_ref())
-        {
-            Ok(()) => Ok(()),
-            Err(e) => {
-                self.record_fallback(&format!("quantized_linear({e})"));
-                let x_host = self.download_f32(x, batch * linear.weight.cols())?;
-                let y_host = linear.forward(&x_host, batch)?;
-                self.state
-                    .stream
-                    .upload(out, f32_as_bytes(&y_host))
-                    .map_err(|ue| format!("upload fallback: {ue}"))
+        let half_done =
+            runs_in_half_precision(dw.quant_type) && self.linear_half_range_dev(weight_key, x, batch, out)?;
+        if !half_done {
+            let dw = self.state.weights.get(weight_key).unwrap();
+            match self
+                .state
+                .stream
+                .quantized_linear(out, x, dw, dw.bias.as_ref())
+            {
+                Ok(()) => {}
+                Err(e) => {
+                    self.record_fallback(&format!("quantized_linear({e})"));
+                    let x_host = self.download_f32(x, batch * linear.weight.cols())?;
+                    let y_host = linear.weight.linear_cpu(&x_host, batch, linear.bias.as_deref())?;
+                    self.state
+                        .stream
+                        .upload(out, f32_as_bytes(&y_host))
+                        .map_err(|ue| format!("upload fallback: {ue}"))?;
+                }
             }
         }
+        if let Some(ls) = super::lora::current_loras() {
+            if ls.adapters_for(linear.weight.name()).is_some() {
+                ls.apply_dev(linear.weight.name(), x, batch, out, self)?;
+            }
+        }
+        Ok(())
     }
 
     /// `out = x * W^T + b` for weights whose fast GPU kernels take and return FP16 activations: the values of a diffusion transformer leave
@@ -575,7 +590,16 @@ impl<'a> BackendSession<'a> {
             })();
             self.return_scratch("half_range.x", small);
             match res {
-                Ok(()) => return Ok(()),
+                Ok(()) => {
+                    if let Some(ls) = super::lora::current_loras() {
+                        if projs.iter().any(|(_, lin, _)| ls.adapters_for(lin.weight.name()).is_some()) {
+                            for (_, lin, out) in projs.iter_mut() {
+                                ls.apply_dev(lin.weight.name(), x, batch, out, self)?;
+                            }
+                        }
+                    }
+                    return Ok(());
+                }
                 Err(BackendError::UnsupportedOperation(_) | BackendError::UnsupportedQuant(_)) => {}
                 Err(e) => return Err(format!("linear_group_dev: {e}")),
             }
@@ -1372,12 +1396,13 @@ impl<'a> BackendSession<'a> {
 /// Host payload storage that can be freed once a weight is resident on a non-host-sharing device.
 enum HostWeightData {
     F32(Vec<f32>),
+    F16(Vec<u16>),
     BF16(Vec<u16>),
-    Quantized { qtype: QType, raw: Vec<u8> },
+    Quantized { qtype: QuantType, raw: Vec<u8> },
     Released,
 }
 
-/// Matrix storage in exact `F32`, `BF16`, or GGML block-quantized `Q8_0` / `Q4_K`.
+/// Matrix storage in exact `F32`, `F16`, `BF16`, or any GGML block-quantized format (`Q4_K`, `Q8_0`, etc.).
 /// Host bytes live inside a `Mutex` so they can be dropped cleanly once uploaded to a discrete GPU.
 pub struct WeightMatrix {
     name: String,
@@ -1396,6 +1421,282 @@ impl WeightMatrix {
             cols,
             qtype: QuantType::BF16,
             host: Mutex::new(HostWeightData::BF16(data)),
+        }
+    }
+
+    pub fn from_f16_bits(name: &str, data: Vec<u16>, rows: usize, cols: usize) -> Self {
+        assert_eq!(data.len(), rows * cols);
+        Self {
+            name: name.to_owned(),
+            rows,
+            cols,
+            qtype: QuantType::F16,
+            host: Mutex::new(HostWeightData::F16(data)),
+        }
+    }
+
+    /// Wraps raw on-disk weight bytes in their exact native format (`F32`, `F16`, `BF16`, or any
+    /// GGML block-quantized format) without converting through FP32.
+    pub fn from_raw_quant(
+        name: &str,
+        qtype: QuantType,
+        raw: Vec<u8>,
+        rows: usize,
+        cols: usize,
+    ) -> Result<Self, String> {
+        let count = rows
+            .checked_mul(cols)
+            .ok_or_else(|| format!("weight '{name}': shape [{rows}, {cols}] overflows usize"))?;
+        match qtype {
+            QuantType::F32 => {
+                let expected = count * 4;
+                if raw.len() != expected {
+                    return Err(format!(
+                        "weight '{name}': F32 byte length {} != expected {expected}",
+                        raw.len()
+                    ));
+                }
+                let data: Vec<f32> = raw
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|c| f32::from_le_bytes(*c))
+                    .collect();
+                Ok(Self {
+                    name: name.to_owned(),
+                    rows,
+                    cols,
+                    qtype: QuantType::F32,
+                    host: Mutex::new(HostWeightData::F32(data)),
+                })
+            }
+            QuantType::F16 => {
+                let expected = count * 2;
+                if raw.len() != expected {
+                    return Err(format!(
+                        "weight '{name}': F16 byte length {} != expected {expected}",
+                        raw.len()
+                    ));
+                }
+                let data: Vec<u16> = raw
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|c| u16::from_le_bytes(*c))
+                    .collect();
+                Ok(Self::from_f16_bits(name, data, rows, cols))
+            }
+            QuantType::BF16 => {
+                let expected = count * 2;
+                if raw.len() != expected {
+                    return Err(format!(
+                        "weight '{name}': BF16 byte length {} != expected {expected}",
+                        raw.len()
+                    ));
+                }
+                let data: Vec<u16> = raw
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|c| u16::from_le_bytes(*c))
+                    .collect();
+                Ok(Self::from_bf16_bits(name, data, rows, cols))
+            }
+            other => {
+                let bs = other.block_size();
+                let bb = other.block_bytes();
+                if bs == 0 || bb == 0 || !cols.is_multiple_of(bs) {
+                    return Err(format!(
+                        "weight '{name}': cols={cols} is not divisible by {other:?} block_size={bs}"
+                    ));
+                }
+                let row_bytes = (cols / bs) * bb;
+                let expected = rows
+                    .checked_mul(row_bytes)
+                    .ok_or_else(|| format!("weight '{name}': byte length overflows usize"))?;
+                if raw.len() != expected {
+                    return Err(format!(
+                        "weight '{name}': {other:?} byte length {} != expected {expected} ({rows}x{cols})",
+                        raw.len()
+                    ));
+                }
+                Ok(Self {
+                    name: name.to_owned(),
+                    rows,
+                    cols,
+                    qtype: other,
+                    host: Mutex::new(HostWeightData::Quantized { qtype: other, raw }),
+                })
+            }
+        }
+    }
+
+    /// Bytes occupied by one contiguous row of length `self.cols()`.
+    pub fn row_bytes(&self) -> Result<usize, String> {
+        match self.qtype {
+            QuantType::F32 => Ok(self.cols * 4),
+            QuantType::F16 | QuantType::BF16 => Ok(self.cols * 2),
+            other => {
+                let bs = other.block_size();
+                let bb = other.block_bytes();
+                if bs == 0 || !self.cols.is_multiple_of(bs) {
+                    return Err(format!(
+                        "weight '{}': cols={} not divisible by {other:?} block_size={bs}",
+                        self.name, self.cols
+                    ));
+                }
+                Ok((self.cols / bs) * bb)
+            }
+        }
+    }
+
+    /// Zero-dequantization contiguous row slice `[start_row..start_row + row_count]` for splitting
+    /// fused `qkv` / `linear1` tensors in their native float or GGML quantized bytes.
+    pub fn slice_rows(
+        &self,
+        new_name: &str,
+        start_row: usize,
+        row_count: usize,
+    ) -> Result<Self, String> {
+        let end_row = start_row
+            .checked_add(row_count)
+            .ok_or_else(|| format!("weight '{}': row slice overflow", self.name))?;
+        if end_row > self.rows {
+            return Err(format!(
+                "weight '{}': row slice {start_row}..{end_row} exceeds rows={}",
+                self.name, self.rows
+            ));
+        }
+        let guard = self
+            .host
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let cols = self.cols;
+        match &*guard {
+            HostWeightData::F32(data) => Ok(Self {
+                name: new_name.to_owned(),
+                rows: row_count,
+                cols,
+                qtype: QuantType::F32,
+                host: Mutex::new(HostWeightData::F32(
+                    data[start_row * cols..end_row * cols].to_vec(),
+                )),
+            }),
+            HostWeightData::F16(data) => Ok(Self {
+                name: new_name.to_owned(),
+                rows: row_count,
+                cols,
+                qtype: QuantType::F16,
+                host: Mutex::new(HostWeightData::F16(
+                    data[start_row * cols..end_row * cols].to_vec(),
+                )),
+            }),
+            HostWeightData::BF16(data) => Ok(Self {
+                name: new_name.to_owned(),
+                rows: row_count,
+                cols,
+                qtype: QuantType::BF16,
+                host: Mutex::new(HostWeightData::BF16(
+                    data[start_row * cols..end_row * cols].to_vec(),
+                )),
+            }),
+            HostWeightData::Quantized { qtype, raw } => {
+                let rb = (cols / qtype.block_size()) * qtype.block_bytes();
+                Ok(Self {
+                    name: new_name.to_owned(),
+                    rows: row_count,
+                    cols,
+                    qtype: *qtype,
+                    host: Mutex::new(HostWeightData::Quantized {
+                        qtype: *qtype,
+                        raw: raw[start_row * rb..end_row * rb].to_vec(),
+                    }),
+                })
+            }
+            HostWeightData::Released => Err(format!(
+                "weight '{}': cannot slice rows after host copy was released",
+                self.name
+            )),
+        }
+    }
+
+    /// Zero-dequantization swap of row halves `[0..half]` and `[half..rows]` (used to convert
+    /// BFL/ComfyUI FLUX `final_layer.adaLN_modulation.1` `[shift, scale]` to diffusers
+    /// `norm_out.linear` `[scale, shift]`).
+    pub fn swap_row_halves(&self, new_name: &str) -> Result<Self, String> {
+        if !self.rows.is_multiple_of(2) {
+            return Err(format!(
+                "weight '{}': cannot swap row halves with odd rows={}",
+                self.name, self.rows
+            ));
+        }
+        let half = self.rows / 2;
+        let guard = self
+            .host
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let cols = self.cols;
+        match &*guard {
+            HostWeightData::F32(data) => {
+                let mid = half * cols;
+                let mut out = Vec::with_capacity(data.len());
+                out.extend_from_slice(&data[mid..]);
+                out.extend_from_slice(&data[..mid]);
+                Ok(Self {
+                    name: new_name.to_owned(),
+                    rows: self.rows,
+                    cols,
+                    qtype: QuantType::F32,
+                    host: Mutex::new(HostWeightData::F32(out)),
+                })
+            }
+            HostWeightData::F16(data) => {
+                let mid = half * cols;
+                let mut out = Vec::with_capacity(data.len());
+                out.extend_from_slice(&data[mid..]);
+                out.extend_from_slice(&data[..mid]);
+                Ok(Self {
+                    name: new_name.to_owned(),
+                    rows: self.rows,
+                    cols,
+                    qtype: QuantType::F16,
+                    host: Mutex::new(HostWeightData::F16(out)),
+                })
+            }
+            HostWeightData::BF16(data) => {
+                let mid = half * cols;
+                let mut out = Vec::with_capacity(data.len());
+                out.extend_from_slice(&data[mid..]);
+                out.extend_from_slice(&data[..mid]);
+                Ok(Self {
+                    name: new_name.to_owned(),
+                    rows: self.rows,
+                    cols,
+                    qtype: QuantType::BF16,
+                    host: Mutex::new(HostWeightData::BF16(out)),
+                })
+            }
+            HostWeightData::Quantized { qtype, raw } => {
+                let rb = (cols / qtype.block_size()) * qtype.block_bytes();
+                let mid = half * rb;
+                let mut out = Vec::with_capacity(raw.len());
+                out.extend_from_slice(&raw[mid..]);
+                out.extend_from_slice(&raw[..mid]);
+                Ok(Self {
+                    name: new_name.to_owned(),
+                    rows: self.rows,
+                    cols,
+                    qtype: *qtype,
+                    host: Mutex::new(HostWeightData::Quantized {
+                        qtype: *qtype,
+                        raw: out,
+                    }),
+                })
+            }
+            HostWeightData::Released => Err(format!(
+                "weight '{}': cannot swap row halves after host copy was released",
+                self.name
+            )),
         }
     }
 
@@ -1437,7 +1738,7 @@ impl WeightMatrix {
                     rows,
                     cols,
                     qtype: bq,
-                    host: Mutex::new(HostWeightData::Quantized { qtype: qt, raw }),
+                    host: Mutex::new(HostWeightData::Quantized { qtype: bq, raw }),
                 };
             }
         }
@@ -1474,7 +1775,7 @@ impl WeightMatrix {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let bytes = match &*guard {
             HostWeightData::F32(v) => v.len() * 4,
-            HostWeightData::BF16(v) => v.len() * 2,
+            HostWeightData::F16(v) | HostWeightData::BF16(v) => v.len() * 2,
             HostWeightData::Quantized { raw, .. } => raw.len(),
             HostWeightData::Released => 0,
         };
@@ -1499,7 +1800,7 @@ impl WeightMatrix {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         match &*guard {
             HostWeightData::F32(data) => Ok(f(f32_as_bytes(data))),
-            HostWeightData::BF16(data) => Ok(f(u16_as_bytes(data))),
+            HostWeightData::F16(data) | HostWeightData::BF16(data) => Ok(f(u16_as_bytes(data))),
             HostWeightData::Quantized { raw, .. } => Ok(f(raw)),
             HostWeightData::Released => Err(format!(
                 "weight '{}': host copy was already released after device upload",
@@ -1519,6 +1820,13 @@ impl WeightMatrix {
                 dst.copy_from_slice(&data[r * self.cols..(r + 1) * self.cols]);
                 Ok(())
             }
+            HostWeightData::F16(data) => {
+                let src = &data[r * self.cols..(r + 1) * self.cols];
+                for (d, &bits) in dst.iter_mut().zip(src.iter()) {
+                    *d = f16::from_bits(bits).to_f32();
+                }
+                Ok(())
+            }
             HostWeightData::BF16(data) => {
                 let src = &data[r * self.cols..(r + 1) * self.cols];
                 for (d, &bits) in dst.iter_mut().zip(src.iter()) {
@@ -1527,9 +1835,9 @@ impl WeightMatrix {
                 Ok(())
             }
             HostWeightData::Quantized { qtype, raw } => {
-                let rb = qtype.row_bytes(self.cols);
+                let rb = (self.cols / qtype.block_size()) * qtype.block_bytes();
                 let slice = &raw[r * rb..(r + 1) * rb];
-                let decoded = crate::compute::dequantize(slice, qtype.ggml_id(), self.cols)?;
+                let decoded = crate::compute::dequantize(slice, qtype.to_gguf_type_id(), self.cols)?;
                 dst.copy_from_slice(&decoded);
                 Ok(())
             }
@@ -1557,6 +1865,24 @@ impl WeightMatrix {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         match &*guard {
             HostWeightData::F32(data) => Ok(linear_f32_cpu(x, batch, data, rows, cols, bias)),
+            HostWeightData::F16(data) => {
+                let mut out = vec![0.0f32; batch * rows];
+                out.par_chunks_mut(rows).enumerate().for_each(|(b, out_row)| {
+                    let xb = &x[b * cols..(b + 1) * cols];
+                    for (r, o) in out_row.iter_mut().enumerate() {
+                        let wr = &data[r * cols..(r + 1) * cols];
+                        let mut acc = 0.0f32;
+                        for (&w, &xv) in wr.iter().zip(xb.iter()) {
+                            acc += f16::from_bits(w).to_f32() * xv;
+                        }
+                        if let Some(bs) = bias {
+                            acc += bs[r];
+                        }
+                        *o = acc;
+                    }
+                });
+                Ok(out)
+            }
             HostWeightData::BF16(data) => {
                 let mut out = vec![0.0f32; batch * rows];
                 out.par_chunks_mut(rows).enumerate().for_each(|(b, out_row)| {
@@ -1573,8 +1899,8 @@ impl WeightMatrix {
                 Ok(out)
             }
             HostWeightData::Quantized { qtype, raw } => {
-                let rb = qtype.row_bytes(cols);
-                let gid = qtype.ggml_id();
+                let rb = (cols / qtype.block_size()) * qtype.block_bytes();
+                let gid = qtype.to_gguf_type_id();
                 let row_results: Result<Vec<Vec<f32>>, String> = (0..rows)
                     .into_par_iter()
                     .map(|r| {
@@ -1637,7 +1963,15 @@ pub struct Linear {
 
 impl Linear {
     pub fn forward(&self, x: &[f32], batch: usize) -> Result<Vec<f32>, String> {
-        self.weight.linear_cpu(x, batch, self.bias.as_deref())
+        let mut out = self.weight.linear_cpu(x, batch, self.bias.as_deref())?;
+        super::lora::with_current_loras(|ls| {
+            if let Some(l) = ls {
+                l.apply_cpu(self.weight.name(), x, batch, &mut out)
+            } else {
+                Ok(())
+            }
+        })?;
+        Ok(out)
     }
 
     pub fn forward_dev(
