@@ -119,6 +119,32 @@ pub struct MemoryPlan {
     pub planned_max_seq: usize,
 }
 
+impl MemoryPlan {
+    /// The plan of a single-file model for another picture size and VAE tile; weights, quantization and offload mode stay.
+    fn for_file_size(self, width: u32, height: u32, tile: Option<usize>) -> Self {
+        let edge = |pixels: u32| (u64::from(pixels) / 8).min(tile.unwrap_or(vae::AutoencoderKl::DEFAULT_TILE_SIZE) as u64) * 8;
+        let vae_act = if width > 0 && height > 0 {
+            (3u64 * 256 + 128).saturating_mul(edge(height).max(1)).saturating_mul(edge(width).max(1)).saturating_mul(4)
+        } else {
+            0
+        };
+        let peak = if self.offload_text_encoder {
+            self.transformer_bytes.max(self.text_encoder_bytes).max(self.vae_bytes.saturating_add(vae_act))
+        } else {
+            self.total_host_bytes.saturating_add(vae_act)
+        };
+        Self {
+            vae_act_bytes: vae_act,
+            activation_bytes: vae_act,
+            peak_device_bytes: peak,
+            vae_tile_size: tile,
+            planned_width: width,
+            planned_height: height,
+            ..self
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 struct StageActivations {
     text_encoder: u64,
@@ -1208,6 +1234,23 @@ impl ImageEngineCache {
                         if fits {
                             return Ok((Arc::clone(&l.pipeline), l.plan.and_then(|p| p.vae_tile_size)));
                         }
+                        // a larger picture: only the plan changes as long as the loaded weights still fit beside it
+                        let budget = free_memory(device_label)
+                            .0
+                            .map(|free| (free.saturating_add(l.pipeline.device_bytes_held()) as f64 * 0.90) as u64);
+                        let replanned = l.plan.and_then(|plan| {
+                            vae_tile_candidates(u64::from(height) / 8, u64::from(width) / 8)
+                                .into_iter()
+                                .map(|tile| MemoryPlan { planned_max_seq: max_sequence_length, ..plan.for_file_size(width, height, tile) })
+                                .find(|p| budget.is_none_or(|b| p.peak_device_bytes <= b))
+                        });
+                        if let Some(plan) = replanned {
+                            let pipeline = Arc::clone(&l.pipeline);
+                            if let Some(l) = &mut self.loaded {
+                                l.plan = Some(plan);
+                            }
+                            return Ok((pipeline, plan.vae_tile_size));
+                        }
                     }
                 }
                 // Validate file header & family before dropping any currently loaded pipeline.
@@ -1241,42 +1284,7 @@ impl ImageEngineCache {
                     vec![None]
                 };
                 let dev_budget = dev_free.map(|df| (df as f64 * 0.90) as u64);
-                let mut chosen = (false, None, 0u64, 0u64);
-                'pick: for offload_te in [false, true] {
-                    for &tile in &tile_cands {
-                        let t_eff = tile.unwrap_or(vae::AutoencoderKl::DEFAULT_TILE_SIZE) as u64;
-                        let vae_act = if width > 0 && height > 0 {
-                            let s_h = (h_lat.min(t_eff) * 8).max(1);
-                            let s_w = (w_lat.min(t_eff) * 8).max(1);
-                            (3u64 * 256 + 128)
-                                .saturating_mul(s_h)
-                                .saturating_mul(s_w)
-                                .saturating_mul(4)
-                        } else {
-                            0
-                        };
-                        let peak_dev = if !offload_te {
-                            total_host.saturating_add(vae_act)
-                        } else {
-                            est_tr.max(est_te).max(est_vae.saturating_add(vae_act))
-                        };
-                        chosen = (offload_te, tile, vae_act, peak_dev);
-                        if dev_budget.is_none_or(|db| peak_dev <= db) {
-                            break 'pick;
-                        }
-                    }
-                }
-                let (offload, tile, vae_act, peak_dev) = chosen;
-                let pipeline: Arc<dyn ImagePipeline> = Arc::from(open_pipeline_file(
-                    &path,
-                    &label,
-                    text_encoder,
-                    text_encoder_2,
-                    vae,
-                    eff_quant,
-                    offload,
-                )?);
-                let plan = MemoryPlan {
+                let base = MemoryPlan {
                     quant: eff_quant,
                     text_encoder_bytes: est_te,
                     text_encoder_2_bytes: 0,
@@ -1285,16 +1293,35 @@ impl ImageEngineCache {
                     text_encoder_act_bytes: 0,
                     text_encoder_2_act_bytes: 0,
                     transformer_act_bytes: 0,
-                    vae_act_bytes: vae_act,
-                    activation_bytes: vae_act,
+                    vae_act_bytes: 0,
+                    activation_bytes: 0,
                     total_host_bytes: total_host,
-                    peak_device_bytes: peak_dev,
-                    offload_text_encoder: offload,
-                    vae_tile_size: tile,
+                    peak_device_bytes: 0,
+                    offload_text_encoder: false,
+                    vae_tile_size: None,
                     planned_width: width,
                     planned_height: height,
                     planned_max_seq: max_sequence_length,
                 };
+                let mut plan = base;
+                'pick: for offload_text_encoder in [false, true] {
+                    for &tile in &tile_cands {
+                        plan = MemoryPlan { offload_text_encoder, ..base }.for_file_size(width, height, tile);
+                        if dev_budget.is_none_or(|db| plan.peak_device_bytes <= db) {
+                            break 'pick;
+                        }
+                    }
+                }
+                let tile = plan.vae_tile_size;
+                let pipeline: Arc<dyn ImagePipeline> = Arc::from(open_pipeline_file(
+                    &path,
+                    &label,
+                    text_encoder,
+                    text_encoder_2,
+                    vae,
+                    eff_quant,
+                    plan.offload_text_encoder,
+                )?);
                 self.loaded = Some(LoadedPipeline {
                     dir: path,
                     extra_key,
@@ -1676,6 +1703,46 @@ mod tests {
                 .unwrap();
             old = Arc::downgrade(&new);
         }
+    }
+
+    #[test]
+    fn a_single_file_model_serves_a_larger_picture_without_loading_again() {
+        const MIB: u64 = 1 << 20;
+        let mut cache = ImageEngineCache::new(None);
+        let first = cache.get_or_load_with(&tiny_model(), None, "cuda:0", |_| ENOUGH).unwrap();
+        // the loaded model stands for one that came from a file; the file itself is no model, so loading it again fails
+        let file = std::env::temp_dir().join(format!("fllm_image_single_file_{}.safetensors", std::process::id()));
+        std::fs::write(&file, b"not a model").unwrap();
+        let l = cache.loaded.as_mut().unwrap();
+        l.dir = file.clone();
+        l.plan = Some(
+            MemoryPlan {
+                text_encoder_bytes: 500 * MIB,
+                transformer_bytes: 700 * MIB,
+                vae_bytes: 300 * MIB,
+                total_host_bytes: 1500 * MIB,
+                offload_text_encoder: true,
+                planned_max_seq: 256,
+                ..l.plan.unwrap()
+            }
+            .for_file_size(512, 512, None),
+        );
+        let mut request = |edge: u32, seq: usize, free_mib: u64| {
+            let got = cache.get_or_load_for_size_with(file.to_str().unwrap(), None, "cuda:0", None, edge, edge, seq, |_| (Some(free_mib * MIB), None));
+            (got, cache.loaded_plan().unwrap())
+        };
+        // the decoder of a 1024 x 1024 picture works in tiles of 64: 300 + 896 MiB, in tiles of 48: 300 + 504 MiB
+        for (edge, seq, free, tile, peak) in [(1024, 256, 1400, None, 1196), (1536, 256, 1000, Some(48), 804), (1536, 512, 1400, None, 1196)] {
+            let (got, plan) = request(edge, seq, free);
+            let (pipeline, got_tile) = got.unwrap();
+            assert!(Arc::ptr_eq(&first, &pipeline), "{edge} seq {seq}: loaded again");
+            assert_eq!((got_tile, plan.vae_tile_size, plan.peak_device_bytes / MIB), (tile, tile, peak), "{edge} seq {seq}");
+            assert_eq!((plan.planned_width, plan.planned_height, plan.planned_max_seq), (edge, edge, seq));
+            assert!(plan.offload_text_encoder);
+        }
+        // nothing fits beside the weights: the model is loaded again, which this file cannot do
+        assert!(request(2048, 512, 100).0.is_err());
+        std::fs::remove_file(&file).unwrap();
     }
 
     #[test]

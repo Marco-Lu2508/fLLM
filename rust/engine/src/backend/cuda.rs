@@ -2415,12 +2415,7 @@ impl Backend for CudaBackend {
             && !std::env::var("FLLM_BF16_AS_F16").is_ok_and(|v| v.trim() == "0")
         {
             log_once("cuda-bf16-as-f16", &format!("BF16 weights are stored as FP16 on this GPU (compute capability {} has no BF16 tensor cores; first: {name}); FLLM_BF16_AS_F16=0 keeps BF16", self.cc));
-            let mut halves = Vec::with_capacity(raw_bytes.len());
-            for pair in raw_bytes.as_chunks::<2>().0 {
-                let v = half::bf16::from_bits(u16::from_le_bytes([pair[0], pair[1]])).to_f32().clamp(-65504.0, 65504.0);
-                halves.extend_from_slice(&half::f16::from_f32(v).to_bits().to_le_bytes());
-            }
-            return self.upload_weight(name, &halves, QuantType::F16, rows, cols, bias);
+            return self.upload_weight(name, &super::bf16_bytes_as_f16(raw_bytes), QuantType::F16, rows, cols, bias);
         }
         let kind = quant_type.to_gguf_type_id();
         if fllm_gguf_probe::fp8b_type(kind) {

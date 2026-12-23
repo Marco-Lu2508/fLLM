@@ -1317,10 +1317,20 @@ fn download_file(
         }
         return Err(error);
     }
-    match fs::hard_link(&partial, destination) {
-        Ok(()) => {}
+    publish_download(&partial, destination, &info, gguf)
+}
+
+/// Gives a finished and verified download its final name. The checksum result goes with it, the file is the same one.
+fn publish_download(partial: &Path, destination: &Path, info: &FileInfo, gguf: bool) -> Result<(), String> {
+    let state = VERIFIED_FILES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(partial);
+    match fs::hard_link(partial, destination) {
+        Ok(()) => {
+            if let Some(state) = state {
+                VERIFIED_FILES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(destination.to_path_buf(), state);
+            }
+        }
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-            checked_file(destination, &info, gguf)?
+            checked_file(destination, info, gguf)?
         }
         Err(e) => return Err(format!("cannot publish download: {e}")),
     }
@@ -2316,7 +2326,15 @@ mod tests {
         // a failure is not remembered as a success
         write(b"good", start + Duration::from_secs(2));
         checked_file(&path, &info(b"good"), false).unwrap();
-        fs::remove_file(&path).unwrap();
+
+        // a finished download keeps its result under the final name and is not hashed a second time
+        let done = path.with_extension("done");
+        let _ = fs::remove_file(&done);
+        publish_download(&path, &done, &info(b"good"), false).unwrap();
+        assert!(!path.exists() && done.exists());
+        let known = |p: &Path| VERIFIED_FILES.lock().unwrap().contains_key(p);
+        assert!(known(&done) && !known(&path));
+        fs::remove_file(&done).unwrap();
     }
 
     #[test]

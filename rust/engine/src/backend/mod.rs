@@ -4129,6 +4129,47 @@ pub fn hip_ssm_enabled_for_env(hip_ssm: Option<&str>, hip_no_ssm: Option<&str>) 
     hip_ssm.is_none_or(|v| !v.starts_with('0'))
 }
 
+/// Little-endian BF16 values as FP16: round to nearest, saturating at +-65504. One table entry per possible value, on all cores: image models
+/// that are offloaded between their stages convert billions of weights for every picture.
+#[cfg(any(feature = "cuda", test))]
+pub(crate) fn bf16_bytes_as_f16(raw: &[u8]) -> Vec<u8> {
+    use rayon::prelude::*;
+    static TABLE: std::sync::LazyLock<Vec<[u8; 2]>> = std::sync::LazyLock::new(|| {
+        (0..=u16::MAX)
+            .map(|bits| {
+                let v = half::bf16::from_bits(bits).to_f32().clamp(-65504.0, 65504.0);
+                half::f16::from_f32(v).to_le_bytes()
+            })
+            .collect()
+    });
+    const CHUNK: usize = 1 << 20;
+    let table: &[[u8; 2]] = &TABLE;
+    let mut out = vec![0u8; raw.len() / 2 * 2];
+    out.par_chunks_mut(CHUNK).zip(raw.par_chunks(CHUNK)).for_each(|(out, raw)| {
+        for (o, r) in out.as_chunks_mut::<2>().0.iter_mut().zip(raw.as_chunks::<2>().0) {
+            *o = table[usize::from(u16::from_le_bytes(*r))];
+        }
+    });
+    out
+}
+
+#[cfg(test)]
+mod bf16_as_f16_tests {
+    #[test]
+    fn every_bf16_value_becomes_the_nearest_f16() {
+        // several parallel chunks, each value more than once
+        let raw: Vec<u8> = (0..20u32).flat_map(|_| 0..=u16::MAX).flat_map(u16::to_le_bytes).collect();
+        let got = super::bf16_bytes_as_f16(&raw);
+        assert_eq!(got.len(), raw.len());
+        for (g, r) in got.as_chunks::<2>().0.iter().zip(raw.as_chunks::<2>().0) {
+            let v = half::bf16::from_le_bytes(*r).to_f32();
+            let want = half::f16::from_f32(v.clamp(-65504.0, 65504.0));
+            assert_eq!(u16::from_le_bytes(*g), want.to_bits(), "{v}");
+        }
+        assert!(super::bf16_bytes_as_f16(&[]).is_empty());
+    }
+}
+
 #[cfg(test)]
 mod hip_ssm_tests {
     use super::hip_ssm_enabled_for_env;
