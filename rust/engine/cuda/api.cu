@@ -3053,3 +3053,278 @@ int fllm_cuda_attn_encoder(FllmStream *st, const float *q, const float *k, const
                                     total_tokens, heads, kv_heads, head_dim, scale, window,
                                     static_cast<const int32_t *>(d_globals), num_global);
 }
+
+// ---------------------------------------------------------------------------
+// Diffusion / image generation kernels (shared by CUDA and HIP via hip_compat.h)
+// ---------------------------------------------------------------------------
+
+namespace {
+
+__global__ void attn_encoder_causal_kernel(
+    const float *q, const float *k, const float *v, float *out,
+    int seq_len, int heads, int kv_heads, int head_dim, float scale,
+    const uint8_t *valid_mask, int has_mask) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int total = seq_len * heads;
+    if (idx >= total) return;
+    const int qi = idx / heads;
+    const int h = idx - qi * heads;
+    const int gqa = heads / kv_heads;
+    const int kh = h / gqa;
+    const float *q_vec = q + ((size_t)qi * heads + h) * head_dim;
+    float *dst = out + ((size_t)qi * heads + h) * head_dim;
+
+    // Two-pass softmax using O(1) registers (pass 1: max & sum_exp; pass 2: weighted V sum).
+    float max_s = -INFINITY;
+    for (int ki = 0; ki <= qi; ++ki) {
+        if (has_mask && valid_mask[ki] == 0) continue;
+        const float *k_vec = k + ((size_t)ki * kv_heads + kh) * head_dim;
+        float dot = 0.0f;
+        for (int d = 0; d < head_dim; ++d) dot += q_vec[d] * k_vec[d];
+        const float s = dot * scale;
+        if (s > max_s) max_s = s;
+    }
+    if (!isfinite(max_s)) {
+        for (int d = 0; d < head_dim; ++d) dst[d] = 0.0f;
+        return;
+    }
+    float sum_exp = 0.0f;
+    for (int d = 0; d < head_dim; ++d) dst[d] = 0.0f;
+    for (int ki = 0; ki <= qi; ++ki) {
+        if (has_mask && valid_mask[ki] == 0) continue;
+        const float *k_vec = k + ((size_t)ki * kv_heads + kh) * head_dim;
+        float dot = 0.0f;
+        for (int d = 0; d < head_dim; ++d) dot += q_vec[d] * k_vec[d];
+        const float p = expf(dot * scale - max_s);
+        sum_exp += p;
+        const float *v_vec = v + ((size_t)ki * kv_heads + kh) * head_dim;
+        for (int d = 0; d < head_dim; ++d) dst[d] += p * v_vec[d];
+    }
+    const float inv = (sum_exp > 0.0f) ? (1.0f / sum_exp) : 0.0f;
+    for (int d = 0; d < head_dim; ++d) dst[d] *= inv;
+}
+
+__global__ void adaln_modulate_kernel(
+    float *out, const float *x, const float *scale, size_t total, int dim) {
+    const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= total) return;
+    out[i] = x[i] * (1.0f + scale[i % (size_t)dim]);
+}
+
+__global__ void tanh_gate_residual_kernel(
+    float *x, const float *branch, const float *gate, size_t total, int dim) {
+    const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= total) return;
+    x[i] += tanhf(gate[i % (size_t)dim]) * branch[i];
+}
+
+__global__ void conv2d_nchw_kernel(
+    float *out, const float *x, const float *weight, const float *bias,
+    int c_in, int h, int w, int c_out, int kh, int kw, int pad, int h_out, int w_out) {
+    const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    const size_t hw_out = (size_t)h_out * w_out;
+    const size_t total = (size_t)c_out * hw_out;
+    if (idx >= total) return;
+    const int oc = (int)(idx / hw_out);
+    const size_t rem = idx - (size_t)oc * hw_out;
+    const int oy = (int)(rem / w_out);
+    const int ox = (int)(rem - (size_t)oy * w_out);
+    const size_t hw_in = (size_t)h * w;
+    const float *w_oc = weight + (size_t)oc * c_in * kh * kw;
+    float acc = bias[oc];
+    for (int ic = 0; ic < c_in; ++ic) {
+        const float *x_ic = x + (size_t)ic * hw_in;
+        const float *w_ic = w_oc + (size_t)ic * kh * kw;
+        for (int ky = 0; ky < kh; ++ky) {
+            const int iy = oy + ky - pad;
+            if (iy < 0 || iy >= h) continue;
+            for (int kx = 0; kx < kw; ++kx) {
+                const int ix = ox + kx - pad;
+                if (ix < 0 || ix >= w) continue;
+                acc += x_ic[(size_t)iy * w + ix] * w_ic[ky * kw + kx];
+            }
+        }
+    }
+    out[idx] = acc;
+}
+
+__global__ void group_norm_nchw_kernel(
+    float *out, const float *x, const float *weight, const float *bias,
+    int c, int h, int w, int num_groups, float eps) {
+    const int g = blockIdx.x;
+    if (g >= num_groups) return;
+    const int cpg = c / num_groups;
+    const int hw = h * w;
+    const size_t group_elems = (size_t)cpg * hw;
+    const int c0 = g * cpg;
+    const int c1 = c0 + cpg;
+
+    __shared__ double s_sum[256];
+    double local_sum = 0.0;
+    for (size_t i = threadIdx.x; i < group_elems; i += blockDim.x) {
+        const int ch = c0 + (int)(i / hw);
+        const int sp = (int)(i - (size_t)(ch - c0) * hw);
+        local_sum += (double)x[(size_t)ch * hw + sp];
+    }
+    s_sum[threadIdx.x] = local_sum;
+    __syncthreads();
+    for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+        if (threadIdx.x < stride) s_sum[threadIdx.x] += s_sum[threadIdx.x + stride];
+        __syncthreads();
+    }
+    const float mean = (float)(s_sum[0] / (double)group_elems);
+
+    double local_var = 0.0;
+    for (size_t i = threadIdx.x; i < group_elems; i += blockDim.x) {
+        const int ch = c0 + (int)(i / hw);
+        const int sp = (int)(i - (size_t)(ch - c0) * hw);
+        const double d = (double)(x[(size_t)ch * hw + sp] - mean);
+        local_var += d * d;
+    }
+    s_sum[threadIdx.x] = local_var;
+    __syncthreads();
+    for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+        if (threadIdx.x < stride) s_sum[threadIdx.x] += s_sum[threadIdx.x + stride];
+        __syncthreads();
+    }
+    const float inv = rsqrtf((float)(s_sum[0] / (double)group_elems) + eps);
+    for (int ch = c0; ch < c1; ++ch) {
+        const float gam = weight[ch];
+        const float bet = bias[ch];
+        const size_t base = (size_t)ch * hw;
+        for (int sp = threadIdx.x; sp < hw; sp += blockDim.x) {
+            out[base + sp] = (x[base + sp] - mean) * inv * gam + bet;
+        }
+    }
+}
+
+__global__ void upsample_nearest_2x_kernel(
+    float *out, const float *x, int c, int h, int w) {
+    const int h2 = h * 2;
+    const int w2 = w * 2;
+    const size_t total = (size_t)c * h2 * w2;
+    const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    const size_t hw2 = (size_t)h2 * w2;
+    const int ch = (int)(idx / hw2);
+    const size_t rem = idx - (size_t)ch * hw2;
+    const int y = (int)(rem / w2);
+    const int px = (int)(rem - (size_t)y * w2);
+    out[idx] = x[(size_t)ch * h * w + (size_t)(y / 2) * w + (px / 2)];
+}
+
+__global__ void transpose_2d_kernel(
+    float *out, const float *x, int rows, int cols) {
+    const size_t total = (size_t)rows * cols;
+    const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    const int r = (int)(idx / cols);
+    const int col = (int)(idx - (size_t)r * cols);
+    out[(size_t)col * rows + r] = x[idx];
+}
+
+}  // namespace
+
+extern "C" {
+
+int fllm_cuda_attn_encoder_causal(FllmStream *st, const float *q, const float *k, const float *v, float *out,
+                                  int seq_len, int heads, int kv_heads, int head_dim, float scale,
+                                  const uint8_t *valid_mask_host, int has_mask) {
+    PREP(st);
+    const uint8_t *d_mask = nullptr;
+    if (has_mask && valid_mask_host != nullptr && seq_len > 0) {
+        void *tmp = nullptr;
+        if (int e = stage(st, 4, valid_mask_host, (size_t)seq_len, &tmp)) return e;
+        d_mask = static_cast<const uint8_t *>(tmp);
+    }
+    const int total = seq_len * heads;
+    if (total == 0) return 0;
+    const int block = 128;
+    const int grid = (total + block - 1) / block;
+    attn_encoder_causal_kernel<<<grid, block, 0, st->s>>>(
+        q, k, v, out, seq_len, heads, kv_heads, head_dim, scale, d_mask, has_mask);
+    CHECK(cudaGetLastError(), "attn_encoder_causal");
+    return 0;
+}
+
+int fllm_cuda_adaln_modulate(FllmStream *st, float *out, const float *x, const float *scale, int rows, int dim) {
+    PREP(st);
+    const size_t total = (size_t)rows * dim;
+    if (total == 0) return 0;
+    const int block = 256;
+    const int grid = (int)((total + block - 1) / block);
+    adaln_modulate_kernel<<<grid, block, 0, st->s>>>(out, x, scale, total, dim);
+    CHECK(cudaGetLastError(), "adaln_modulate");
+    return 0;
+}
+
+int fllm_cuda_tanh_gate_residual(FllmStream *st, float *x, const float *branch, const float *gate, int rows, int dim) {
+    PREP(st);
+    const size_t total = (size_t)rows * dim;
+    if (total == 0) return 0;
+    const int block = 256;
+    const int grid = (int)((total + block - 1) / block);
+    tanh_gate_residual_kernel<<<grid, block, 0, st->s>>>(x, branch, gate, total, dim);
+    CHECK(cudaGetLastError(), "tanh_gate_residual");
+    return 0;
+}
+
+int fllm_cuda_conv2d_nchw(FllmStream *st, float *out, const float *x, const float *weight, const float *bias,
+                          int c_in, int h, int w, int c_out, int kh, int kw, int pad) {
+    PREP(st);
+    const int h_out = h + 2 * pad - kh + 1;
+    const int w_out = w + 2 * pad - kw + 1;
+    const size_t total = (size_t)c_out * h_out * w_out;
+    if (total == 0) return 0;
+    const int block = 256;
+    const int grid = (int)((total + block - 1) / block);
+    conv2d_nchw_kernel<<<grid, block, 0, st->s>>>(
+        out, x, weight, bias, c_in, h, w, c_out, kh, kw, pad, h_out, w_out);
+    CHECK(cudaGetLastError(), "conv2d_nchw");
+    return 0;
+}
+
+int fllm_cuda_group_norm_nchw(FllmStream *st, float *out, const float *x, const float *weight, const float *bias,
+                              int c, int h, int w, int num_groups, float eps) {
+    PREP(st);
+    if (num_groups <= 0) return 0;
+    group_norm_nchw_kernel<<<num_groups, 256, 0, st->s>>>(out, x, weight, bias, c, h, w, num_groups, eps);
+    CHECK(cudaGetLastError(), "group_norm_nchw");
+    return 0;
+}
+
+int fllm_cuda_upsample_nearest_2x(FllmStream *st, float *out, const float *x, int c, int h, int w) {
+    PREP(st);
+    const size_t total = (size_t)c * h * 2 * w * 2;
+    if (total == 0) return 0;
+    const int block = 256;
+    const int grid = (int)((total + block - 1) / block);
+    upsample_nearest_2x_kernel<<<grid, block, 0, st->s>>>(out, x, c, h, w);
+    CHECK(cudaGetLastError(), "upsample_nearest_2x");
+    return 0;
+}
+
+int fllm_cuda_copy_range(FllmStream *st, void *dst, size_t dst_off, const void *src, size_t src_off, size_t len) {
+    PREP(st);
+    if (len == 0) return 0;
+    CHECK(cudaMemcpyAsync(static_cast<uint8_t *>(dst) + dst_off,
+                          static_cast<const uint8_t *>(src) + src_off,
+                          len,
+                          cudaMemcpyDeviceToDevice,
+                          st->s),
+          "copy_range");
+    return 0;
+}
+
+int fllm_cuda_transpose_2d(FllmStream *st, float *out, const float *x, int rows, int cols) {
+    PREP(st);
+    const size_t total = (size_t)rows * cols;
+    if (total == 0) return 0;
+    const int block = 256;
+    const int grid = (int)((total + block - 1) / block);
+    transpose_2d_kernel<<<grid, block, 0, st->s>>>(out, x, rows, cols);
+    CHECK(cudaGetLastError(), "transpose_2d");
+    return 0;
+}
+
+}  // extern "C"

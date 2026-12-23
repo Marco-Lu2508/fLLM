@@ -1248,6 +1248,85 @@ extern "C" {
         global_tokens_host: *const i32,
         num_global: c_int,
     ) -> c_int;
+    fn fllm_cuda_attn_encoder_causal(
+        st: *mut RawStream,
+        q: *const f32,
+        k: *const f32,
+        v: *const f32,
+        out: *mut f32,
+        seq_len: c_int,
+        heads: c_int,
+        kv_heads: c_int,
+        head_dim: c_int,
+        scale: f32,
+        valid_mask_host: *const u8,
+        has_mask: c_int,
+    ) -> c_int;
+    fn fllm_cuda_adaln_modulate(
+        st: *mut RawStream,
+        out: *mut f32,
+        x: *const f32,
+        scale: *const f32,
+        rows: c_int,
+        dim: c_int,
+    ) -> c_int;
+    fn fllm_cuda_tanh_gate_residual(
+        st: *mut RawStream,
+        x: *mut f32,
+        branch: *const f32,
+        gate: *const f32,
+        rows: c_int,
+        dim: c_int,
+    ) -> c_int;
+    fn fllm_cuda_conv2d_nchw(
+        st: *mut RawStream,
+        out: *mut f32,
+        x: *const f32,
+        weight: *const f32,
+        bias: *const f32,
+        c_in: c_int,
+        h: c_int,
+        w: c_int,
+        c_out: c_int,
+        kh: c_int,
+        kw: c_int,
+        pad: c_int,
+    ) -> c_int;
+    fn fllm_cuda_group_norm_nchw(
+        st: *mut RawStream,
+        out: *mut f32,
+        x: *const f32,
+        weight: *const f32,
+        bias: *const f32,
+        c: c_int,
+        h: c_int,
+        w: c_int,
+        num_groups: c_int,
+        eps: f32,
+    ) -> c_int;
+    fn fllm_cuda_upsample_nearest_2x(
+        st: *mut RawStream,
+        out: *mut f32,
+        x: *const f32,
+        c: c_int,
+        h: c_int,
+        w: c_int,
+    ) -> c_int;
+    fn fllm_cuda_copy_range(
+        st: *mut RawStream,
+        dst: *mut c_void,
+        dst_off: usize,
+        src: *const c_void,
+        src_off: usize,
+        len: usize,
+    ) -> c_int;
+    fn fllm_cuda_transpose_2d(
+        st: *mut RawStream,
+        out: *mut f32,
+        x: *const f32,
+        rows: c_int,
+        cols: c_int,
+    ) -> c_int;
 
 fn fllm_cuda_attention(
         st: *mut RawStream,
@@ -8249,6 +8328,203 @@ impl Stream for CudaStream {
                 window.map_or(0, |w| w as c_int),
                 global_tokens.map_or(std::ptr::null(), |g| g.as_ptr()),
                 global_tokens.map_or(0, |g| g.len() as c_int),
+            )
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn attn_encoder_causal(
+        &mut self,
+        out: &mut DeviceBuffer,
+        q: &DeviceBuffer,
+        k: &DeviceBuffer,
+        v: &DeviceBuffer,
+        seq_len: usize,
+        heads: usize,
+        kv_heads: usize,
+        head_dim: usize,
+        scale: f32,
+        valid_mask: Option<&[u8]>,
+    ) -> Result<(), BackendError> {
+        check(unsafe {
+            fllm_cuda_attn_encoder_causal(
+                self.raw,
+                dev_ptr(q)?.cast(),
+                dev_ptr(k)?.cast(),
+                dev_ptr(v)?.cast(),
+                dev_ptr(out)?.cast(),
+                to_c(seq_len, "seq_len")?,
+                to_c(heads, "heads")?,
+                to_c(kv_heads, "kv_heads")?,
+                to_c(head_dim, "head_dim")?,
+                scale,
+                valid_mask.map_or(std::ptr::null(), |m| m.as_ptr()),
+                c_int::from(valid_mask.is_some()),
+            )
+        })
+    }
+
+    fn adaln_modulate(
+        &mut self,
+        out: &mut DeviceBuffer,
+        x: &DeviceBuffer,
+        scale: &DeviceBuffer,
+        rows: usize,
+        dim: usize,
+    ) -> Result<(), BackendError> {
+        check(unsafe {
+            fllm_cuda_adaln_modulate(
+                self.raw,
+                dev_ptr(out)?.cast(),
+                dev_ptr(x)?.cast(),
+                dev_ptr(scale)?.cast(),
+                to_c(rows, "rows")?,
+                to_c(dim, "dim")?,
+            )
+        })
+    }
+
+    fn tanh_gate_residual(
+        &mut self,
+        x: &mut DeviceBuffer,
+        branch: &DeviceBuffer,
+        gate: &DeviceBuffer,
+        rows: usize,
+        dim: usize,
+    ) -> Result<(), BackendError> {
+        check(unsafe {
+            fllm_cuda_tanh_gate_residual(
+                self.raw,
+                dev_ptr(x)?.cast(),
+                dev_ptr(branch)?.cast(),
+                dev_ptr(gate)?.cast(),
+                to_c(rows, "rows")?,
+                to_c(dim, "dim")?,
+            )
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn conv2d_nchw(
+        &mut self,
+        out: &mut DeviceBuffer,
+        x: &DeviceBuffer,
+        weight: &DeviceBuffer,
+        bias: &DeviceBuffer,
+        c_in: usize,
+        h: usize,
+        w: usize,
+        c_out: usize,
+        kh: usize,
+        kw: usize,
+        pad: usize,
+    ) -> Result<(), BackendError> {
+        check(unsafe {
+            fllm_cuda_conv2d_nchw(
+                self.raw,
+                dev_ptr(out)?.cast(),
+                dev_ptr(x)?.cast(),
+                dev_ptr(weight)?.cast(),
+                dev_ptr(bias)?.cast(),
+                to_c(c_in, "c_in")?,
+                to_c(h, "h")?,
+                to_c(w, "w")?,
+                to_c(c_out, "c_out")?,
+                to_c(kh, "kh")?,
+                to_c(kw, "kw")?,
+                to_c(pad, "pad")?,
+            )
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn group_norm_nchw(
+        &mut self,
+        out: &mut DeviceBuffer,
+        x: &DeviceBuffer,
+        weight: &DeviceBuffer,
+        bias: &DeviceBuffer,
+        c: usize,
+        h: usize,
+        w: usize,
+        num_groups: usize,
+        eps: f32,
+    ) -> Result<(), BackendError> {
+        check(unsafe {
+            fllm_cuda_group_norm_nchw(
+                self.raw,
+                dev_ptr(out)?.cast(),
+                dev_ptr(x)?.cast(),
+                dev_ptr(weight)?.cast(),
+                dev_ptr(bias)?.cast(),
+                to_c(c, "c")?,
+                to_c(h, "h")?,
+                to_c(w, "w")?,
+                to_c(num_groups, "num_groups")?,
+                eps,
+            )
+        })
+    }
+
+    fn upsample_nearest_2x(
+        &mut self,
+        out: &mut DeviceBuffer,
+        x: &DeviceBuffer,
+        c: usize,
+        h: usize,
+        w: usize,
+    ) -> Result<(), BackendError> {
+        check(unsafe {
+            fllm_cuda_upsample_nearest_2x(
+                self.raw,
+                dev_ptr(out)?.cast(),
+                dev_ptr(x)?.cast(),
+                to_c(c, "c")?,
+                to_c(h, "h")?,
+                to_c(w, "w")?,
+            )
+        })
+    }
+
+    fn copy_range(
+        &mut self,
+        dst: &mut DeviceBuffer,
+        dst_off: usize,
+        src: &DeviceBuffer,
+        src_off: usize,
+        len: usize,
+    ) -> Result<(), BackendError> {
+        if src_off.checked_add(len).is_none_or(|e| e > src.size)
+            || dst_off.checked_add(len).is_none_or(|e| e > dst.size)
+        {
+            return Err(invalid("copy_range out of bounds"));
+        }
+        check(unsafe {
+            fllm_cuda_copy_range(
+                self.raw,
+                dev_ptr(dst)?.cast(),
+                dst_off,
+                dev_ptr(src)?.cast(),
+                src_off,
+                len,
+            )
+        })
+    }
+
+    fn transpose_2d(
+        &mut self,
+        out: &mut DeviceBuffer,
+        x: &DeviceBuffer,
+        rows: usize,
+        cols: usize,
+    ) -> Result<(), BackendError> {
+        check(unsafe {
+            fllm_cuda_transpose_2d(
+                self.raw,
+                dev_ptr(out)?.cast(),
+                dev_ptr(x)?.cast(),
+                to_c(rows, "rows")?,
+                to_c(cols, "cols")?,
             )
         })
     }

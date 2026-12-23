@@ -3541,6 +3541,120 @@ pub trait Stream: Send {
         Err(BackendError::UnsupportedOperation("attn_encoder".into()))
     }
 
+    /// Causal self-attention without a KV cache, with optional per-key validity mask (`1` = valid, `0` = masked).
+    /// `q`: `[seq_len, heads, head_dim]`, `k`/`v`: `[seq_len, kv_heads, head_dim]`.
+    #[allow(clippy::too_many_arguments)]
+    fn attn_encoder_causal(
+        &mut self,
+        _out: &mut DeviceBuffer,
+        _q: &DeviceBuffer,
+        _k: &DeviceBuffer,
+        _v: &DeviceBuffer,
+        _seq_len: usize,
+        _heads: usize,
+        _kv_heads: usize,
+        _head_dim: usize,
+        _scale: f32,
+        _valid_mask: Option<&[u8]>,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::UnsupportedOperation("attn_encoder_causal".into()))
+    }
+
+    /// Broadcast AdaLN row modulation: `out[r, c] = x[r, c] * (1.0 + scale[c])` for `[rows, dim]`.
+    fn adaln_modulate(
+        &mut self,
+        _out: &mut DeviceBuffer,
+        _x: &DeviceBuffer,
+        _scale: &DeviceBuffer,
+        _rows: usize,
+        _dim: usize,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::UnsupportedOperation("adaln_modulate".into()))
+    }
+
+    /// In-place AdaLN gated residual: `x[r, c] += tanh(gate[c]) * branch[r, c]` for `[rows, dim]`.
+    fn tanh_gate_residual(
+        &mut self,
+        _x: &mut DeviceBuffer,
+        _branch: &DeviceBuffer,
+        _gate: &DeviceBuffer,
+        _rows: usize,
+        _dim: usize,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::UnsupportedOperation("tanh_gate_residual".into()))
+    }
+
+    /// 2D convolution on NCHW `[c_in, h, w]` (batch=1, stride=1, symmetric padding).
+    #[allow(clippy::too_many_arguments)]
+    fn conv2d_nchw(
+        &mut self,
+        _out: &mut DeviceBuffer,
+        _x: &DeviceBuffer,
+        _weight: &DeviceBuffer,
+        _bias: &DeviceBuffer,
+        _c_in: usize,
+        _h: usize,
+        _w: usize,
+        _c_out: usize,
+        _kh: usize,
+        _kw: usize,
+        _pad: usize,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::UnsupportedOperation("conv2d_nchw".into()))
+    }
+
+    /// Spatial GroupNorm on NCHW `[c, h, w]` (batch=1) with affine `weight` and `bias`.
+    #[allow(clippy::too_many_arguments)]
+    fn group_norm_nchw(
+        &mut self,
+        _out: &mut DeviceBuffer,
+        _x: &DeviceBuffer,
+        _weight: &DeviceBuffer,
+        _bias: &DeviceBuffer,
+        _c: usize,
+        _h: usize,
+        _w: usize,
+        _num_groups: usize,
+        _eps: f32,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::UnsupportedOperation("group_norm_nchw".into()))
+    }
+
+    /// Nearest-neighbor 2x spatial upsampling on NCHW `[c, h, w]` -> `[c, 2*h, 2*w]`.
+    fn upsample_nearest_2x(
+        &mut self,
+        _out: &mut DeviceBuffer,
+        _x: &DeviceBuffer,
+        _c: usize,
+        _h: usize,
+        _w: usize,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::UnsupportedOperation("upsample_nearest_2x".into()))
+    }
+
+    /// Device-to-device byte range copy: `dst[dst_off..dst_off+len] = src[src_off..src_off+len]`.
+    fn copy_range(
+        &mut self,
+        _dst: &mut DeviceBuffer,
+        _dst_off: usize,
+        _src: &DeviceBuffer,
+        _src_off: usize,
+        _len: usize,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::UnsupportedOperation("copy_range".into()))
+    }
+
+    /// 2D f32 matrix transpose: `out[c, r] = x[r, c]` for `[rows, cols]`.
+    fn transpose_2d(
+        &mut self,
+        _out: &mut DeviceBuffer,
+        _x: &DeviceBuffer,
+        _rows: usize,
+        _cols: usize,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::UnsupportedOperation("transpose_2d".into()))
+    }
+
     /// Row `r` reads the keys and values of positions `..lengths[r]` through block table row
     /// `r` of `block_tables`; the caller has already stored the current position with
     /// [`Stream::kv_cache_write`]. Prefill passes one row per token with increasing lengths.

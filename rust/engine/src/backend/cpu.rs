@@ -1417,6 +1417,208 @@ impl Stream for CpuStream {
         write_f32(out, &out_f32, "attn_encoder")
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn attn_encoder_causal(
+        &mut self,
+        out: &mut DeviceBuffer,
+        q: &DeviceBuffer,
+        k: &DeviceBuffer,
+        v: &DeviceBuffer,
+        seq_len: usize,
+        heads: usize,
+        kv_heads: usize,
+        head_dim: usize,
+        scale: f32,
+        valid_mask: Option<&[u8]>,
+    ) -> Result<(), BackendError> {
+        let q_f32 = read_f32(q)?;
+        let k_f32 = read_f32(k)?;
+        let v_f32 = read_f32(v)?;
+        let gqa = heads / kv_heads;
+        let mut out_f32 = vec![0.0f32; seq_len * heads * head_dim];
+        for qi in 0..seq_len {
+            for h in 0..heads {
+                let kh = h / gqa;
+                let q_vec = &q_f32[(qi * heads + h) * head_dim..(qi * heads + h + 1) * head_dim];
+                let dst = &mut out_f32[(qi * heads + h) * head_dim..(qi * heads + h + 1) * head_dim];
+                let mut m = f32::NEG_INFINITY;
+                let mut l = 0.0f32;
+                for ki in 0..=qi {
+                    if valid_mask.is_some_and(|mask| mask[ki] == 0) {
+                        continue;
+                    }
+                    let k_vec = &k_f32[(ki * kv_heads + kh) * head_dim..(ki * kv_heads + kh + 1) * head_dim];
+                    let score = crate::image_gen::ops::dot_f32(q_vec, k_vec) * scale;
+                    let v_vec = &v_f32[(ki * kv_heads + kh) * head_dim..(ki * kv_heads + kh + 1) * head_dim];
+                    if score > m {
+                        let alpha = if m.is_finite() { (m - score).exp() } else { 0.0 };
+                        l = l * alpha + 1.0;
+                        m = score;
+                        for (d, &vv) in dst.iter_mut().zip(v_vec.iter()) {
+                            *d = *d * alpha + vv;
+                        }
+                    } else {
+                        let p = (score - m).exp();
+                        l += p;
+                        for (d, &vv) in dst.iter_mut().zip(v_vec.iter()) {
+                            *d += p * vv;
+                        }
+                    }
+                }
+                if l > 0.0 {
+                    let inv = 1.0 / l;
+                    for d in dst.iter_mut() {
+                        *d *= inv;
+                    }
+                }
+            }
+        }
+        write_f32(out, &out_f32, "attn_encoder_causal")
+    }
+
+    fn adaln_modulate(
+        &mut self,
+        out: &mut DeviceBuffer,
+        x: &DeviceBuffer,
+        scale: &DeviceBuffer,
+        rows: usize,
+        dim: usize,
+    ) -> Result<(), BackendError> {
+        let xv = read_f32(x)?;
+        let sv = read_f32(scale)?;
+        if xv.len() < rows * dim || sv.len() < dim {
+            return Err(invalid("adaln_modulate buffer smaller than rows x dim / dim"));
+        }
+        let mut out_f32 = vec![0.0f32; rows * dim];
+        for r in 0..rows {
+            for c in 0..dim {
+                out_f32[r * dim + c] = xv[r * dim + c] * (1.0 + sv[c]);
+            }
+        }
+        write_f32(out, &out_f32, "adaln_modulate")
+    }
+
+    fn tanh_gate_residual(
+        &mut self,
+        x: &mut DeviceBuffer,
+        branch: &DeviceBuffer,
+        gate: &DeviceBuffer,
+        rows: usize,
+        dim: usize,
+    ) -> Result<(), BackendError> {
+        let bv = read_f32(branch)?;
+        let gv = read_f32(gate)?;
+        if bv.len() < rows * dim || gv.len() < dim {
+            return Err(invalid("tanh_gate_residual buffer smaller than rows x dim / dim"));
+        }
+        with_typed_mut::<f32, _>(x, |xv| {
+            if xv.len() < rows * dim {
+                return Err(invalid("tanh_gate_residual target smaller than rows x dim"));
+            }
+            for r in 0..rows {
+                for c in 0..dim {
+                    xv[r * dim + c] += gv[c].tanh() * bv[r * dim + c];
+                }
+            }
+            Ok(())
+        })?
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn conv2d_nchw(
+        &mut self,
+        out: &mut DeviceBuffer,
+        x: &DeviceBuffer,
+        weight: &DeviceBuffer,
+        bias: &DeviceBuffer,
+        c_in: usize,
+        h: usize,
+        w: usize,
+        c_out: usize,
+        kh: usize,
+        kw: usize,
+        pad: usize,
+    ) -> Result<(), BackendError> {
+        let xv = read_f32(x)?;
+        let wv = read_f32(weight)?;
+        let bv = read_f32(bias)?;
+        let res = crate::image_gen::ops::conv2d_nchw(&xv, c_in, h, w, &wv, &bv, c_out, kh, kw, pad);
+        write_f32(out, &res, "conv2d_nchw")
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn group_norm_nchw(
+        &mut self,
+        out: &mut DeviceBuffer,
+        x: &DeviceBuffer,
+        weight: &DeviceBuffer,
+        bias: &DeviceBuffer,
+        c: usize,
+        h: usize,
+        w: usize,
+        num_groups: usize,
+        eps: f32,
+    ) -> Result<(), BackendError> {
+        let xv = read_f32(x)?;
+        let wv = read_f32(weight)?;
+        let bv = read_f32(bias)?;
+        let res = crate::image_gen::ops::group_norm_nchw(&xv, c, h, w, num_groups, &wv, &bv, eps);
+        write_f32(out, &res, "group_norm_nchw")
+    }
+
+    fn upsample_nearest_2x(
+        &mut self,
+        out: &mut DeviceBuffer,
+        x: &DeviceBuffer,
+        c: usize,
+        h: usize,
+        w: usize,
+    ) -> Result<(), BackendError> {
+        let xv = read_f32(x)?;
+        let res = crate::image_gen::ops::upsample_nearest_2x(&xv, c, h, w);
+        write_f32(out, &res, "upsample_nearest_2x")
+    }
+
+    fn copy_range(
+        &mut self,
+        dst: &mut DeviceBuffer,
+        dst_off: usize,
+        src: &DeviceBuffer,
+        src_off: usize,
+        len: usize,
+    ) -> Result<(), BackendError> {
+        if src_off.checked_add(len).is_none_or(|e| e > src.size)
+            || dst_off.checked_add(len).is_none_or(|e| e > dst.size)
+        {
+            return Err(invalid("copy_range out of bounds"));
+        }
+        let s = read_bytes(src)?;
+        with_typed_mut::<u8, _>(dst, |d| {
+            d[dst_off..dst_off + len].copy_from_slice(&s[src_off..src_off + len]);
+            Ok(())
+        })?
+    }
+
+    fn transpose_2d(
+        &mut self,
+        out: &mut DeviceBuffer,
+        x: &DeviceBuffer,
+        rows: usize,
+        cols: usize,
+    ) -> Result<(), BackendError> {
+        let xv = read_f32(x)?;
+        if xv.len() < rows * cols {
+            return Err(invalid("transpose_2d input smaller than rows x cols"));
+        }
+        let mut out_f32 = vec![0.0f32; rows * cols];
+        for r in 0..rows {
+            for c in 0..cols {
+                out_f32[c * rows + r] = xv[r * cols + c];
+            }
+        }
+        write_f32(out, &out_f32, "transpose_2d")
+    }
+
 fn attention_paged(
         &mut self,
         out: &mut DeviceBuffer,

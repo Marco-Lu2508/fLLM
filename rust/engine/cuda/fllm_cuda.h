@@ -141,6 +141,19 @@ int fllm_cuda_dspark_prep(FllmStream *st, const float *state, const void *w1, in
 int fllm_cuda_dspark_gru(FllmStream *st, const float *jp_out, float *state, float *markov, int rank);
 int fllm_cuda_dspark_argmax_add(FllmStream *st, const float *a, const float *b, int vocab, int32_t *out_dev);
 
+int fllm_cuda_attn_encoder_causal(FllmStream *st, const float *q, const float *k, const float *v, float *out,
+                                  int seq_len, int heads, int kv_heads, int head_dim, float scale,
+                                  const uint8_t *valid_mask_host, int has_mask);
+int fllm_cuda_adaln_modulate(FllmStream *st, float *out, const float *x, const float *scale, int rows, int dim);
+int fllm_cuda_tanh_gate_residual(FllmStream *st, float *x, const float *branch, const float *gate, int rows, int dim);
+int fllm_cuda_conv2d_nchw(FllmStream *st, float *out, const float *x, const float *weight, const float *bias,
+                          int c_in, int h, int w, int c_out, int kh, int kw, int pad);
+int fllm_cuda_group_norm_nchw(FllmStream *st, float *out, const float *x, const float *weight, const float *bias,
+                              int c, int h, int w, int num_groups, float eps);
+int fllm_cuda_upsample_nearest_2x(FllmStream *st, float *out, const float *x, int c, int h, int w);
+int fllm_cuda_copy_range(FllmStream *st, void *dst, size_t dst_off, const void *src, size_t src_off, size_t len);
+int fllm_cuda_transpose_2d(FllmStream *st, float *out, const float *x, int rows, int cols);
+
 #ifdef __cplusplus
 }
 #endif
