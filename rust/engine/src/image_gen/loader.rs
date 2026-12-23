@@ -104,8 +104,10 @@ pub fn tensor_to_f32(t: &Tensor) -> Result<Vec<f32>, String> {
                 ));
             }
             Ok(bytes
-                .chunks_exact(4)
-                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| f32::from_le_bytes(*c))
                 .collect())
         }
         "F16" => {
@@ -118,8 +120,10 @@ pub fn tensor_to_f32(t: &Tensor) -> Result<Vec<f32>, String> {
                 ));
             }
             Ok(bytes
-                .chunks_exact(2)
-                .map(|c| f16::from_le_bytes([c[0], c[1]]).to_f32())
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| f16::from_le_bytes(*c).to_f32())
                 .collect())
         }
         "BF16" => {
@@ -132,8 +136,10 @@ pub fn tensor_to_f32(t: &Tensor) -> Result<Vec<f32>, String> {
                 ));
             }
             Ok(bytes
-                .chunks_exact(2)
-                .map(|c| bf16::from_le_bytes([c[0], c[1]]).to_f32())
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| bf16::from_le_bytes(*c).to_f32())
                 .collect())
         }
         other => Err(format!(
@@ -163,8 +169,10 @@ pub fn tensor_to_bf16(t: &Tensor) -> Result<Vec<u16>, String> {
                 ));
             }
             Ok(bytes
-                .chunks_exact(2)
-                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| u16::from_le_bytes(*c))
                 .collect())
         }
         "F16" => {
@@ -177,8 +185,10 @@ pub fn tensor_to_bf16(t: &Tensor) -> Result<Vec<u16>, String> {
                 ));
             }
             Ok(bytes
-                .chunks_exact(2)
-                .map(|c| bf16::from_f32(f16::from_le_bytes([c[0], c[1]]).to_f32()).to_bits())
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| bf16::from_f32(f16::from_le_bytes(*c).to_f32()).to_bits())
                 .collect())
         }
         "F32" => {
@@ -191,8 +201,10 @@ pub fn tensor_to_bf16(t: &Tensor) -> Result<Vec<u16>, String> {
                 ));
             }
             Ok(bytes
-                .chunks_exact(4)
-                .map(|c| bf16::from_f32(f32::from_le_bytes([c[0], c[1], c[2], c[3]])).to_bits())
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| bf16::from_f32(f32::from_le_bytes(*c)).to_bits())
                 .collect())
         }
         other => Err(format!(
@@ -253,9 +265,12 @@ fn validate_shard_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
+pub type ShardListing = (Vec<PathBuf>, Option<HashMap<String, String>>);
+pub type TensorData = (Vec<usize>, Vec<f32>);
+
 /// Returns the list of safetensors shard files for a component directory, supporting both
 /// `model.safetensors.index.json` and `diffusion_pytorch_model.safetensors.index.json`.
-pub fn component_safetensors_files(dir: &Path) -> Result<(Vec<PathBuf>, Option<HashMap<String, String>>), String> {
+pub fn component_safetensors_files(dir: &Path) -> Result<ShardListing, String> {
     if !dir.is_dir() {
         return Err(format!("component directory does not exist: '{}'", dir.display()));
     }
@@ -421,7 +436,7 @@ impl TensorStore {
         &mut self,
         name: &str,
         expected_shape: Option<&[usize]>,
-    ) -> Result<Option<(Vec<usize>, Vec<f32>)>, String> {
+    ) -> Result<Option<TensorData>, String> {
         if !self.contains(name) {
             return Ok(None);
         }

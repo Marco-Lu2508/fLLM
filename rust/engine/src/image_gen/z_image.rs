@@ -376,7 +376,7 @@ impl ZImageBlock {
                 }
             }
         } else {
-            match session.as_deref_mut() {
+            match session {
                 Some(s) => s.residual_add(x, &ffn_normed, 1.0)?,
                 None => {
                     for (dst, a) in x.iter_mut().zip(ffn_normed.iter()) {
@@ -559,6 +559,7 @@ impl ZImageTransformer {
     /// Runs one single-image forward pass matching `ZImageTransformer2DModel.forward` (basic mode).
     /// `latent`: `[in_channels, h_lat, w_lat]`, `cap_feats`: `[cap_tokens, cap_feat_dim]`,
     /// `t_norm`: `(1000 - t) / 1000`.
+    #[allow(clippy::too_many_arguments)]
     pub fn forward_single(
         &self,
         latent: &[f32],
@@ -603,7 +604,7 @@ impl ZImageTransformer {
         let c = cfg.in_channels;
         let p = cfg.patch_size;
         let pf = cfg.f_patch_size;
-        if h_lat % p != 0 || w_lat % p != 0 {
+        if !h_lat.is_multiple_of(p) || !w_lat.is_multiple_of(p) {
             return Err(format!(
                 "latent spatial dims ({h_lat}x{w_lat}) must be divisible by patch_size {p}"
             ));
@@ -828,7 +829,7 @@ impl ZImagePipeline {
         let vae_scale = self.vae.config.scale_factor() * self.transformer.config.patch_size;
         let w = req.width as usize;
         let h = req.height as usize;
-        if w % vae_scale != 0 || h % vae_scale != 0 {
+        if !w.is_multiple_of(vae_scale) || !h.is_multiple_of(vae_scale) {
             return Err(format!(
                 "width ({w}) and height ({h}) must be divisible by {vae_scale}"
             ));
@@ -978,7 +979,6 @@ impl ZImagePipeline {
                 .decode_scaled_with_session(&latents, h_lat, w_lat, session.as_mut(), &tracker)?;
         let vae_ms = t_vae.elapsed().as_millis() as u64;
 
-        drop(session);
         drop(dev_guard);
         let fallbacks = tracker.into_inner().unwrap_or_default().into_fallbacks();
         let stage_ms = StageTimings {

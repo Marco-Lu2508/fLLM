@@ -1193,6 +1193,7 @@ pub fn layer_norm_no_affine(x: &[f32], rows: usize, dim: usize, eps: f32) -> Vec
 }
 
 /// GroupNorm on NCHW `[c, h, w]` (batch=1) matching PyTorch `nn.GroupNorm`.
+#[allow(clippy::too_many_arguments)]
 pub fn group_norm_nchw(
     x: &[f32],
     c: usize,

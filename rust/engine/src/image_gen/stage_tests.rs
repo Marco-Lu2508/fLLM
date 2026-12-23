@@ -41,8 +41,10 @@ fn load_ref_i64(path: &Path, key: &str) -> Vec<i64> {
     assert_eq!(t.dtype, "I64");
     t.payload
         .as_slice()
-        .chunks_exact(8)
-        .map(|c| i64::from_le_bytes(c.try_into().unwrap()))
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|c| i64::from_le_bytes(*c))
         .collect()
 }
 
@@ -123,8 +125,8 @@ fn rewrite_safetensors(
         if let Some((target, delta)) = mutate {
             if t.name == target {
                 assert_eq!(t.dtype, "F32");
-                for chunk in bytes.chunks_exact_mut(4) {
-                    let v = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) + delta;
+                for chunk in bytes.as_chunks_mut::<4>().0 {
+                    let v = f32::from_le_bytes(*chunk) + delta;
                     chunk.copy_from_slice(&v.to_le_bytes());
                 }
             }
@@ -155,7 +157,7 @@ fn rewrite_safetensors(
         );
     }
     let mut hdr_bytes = serde_json::to_vec(&serde_json::Value::Object(header)).unwrap();
-    while hdr_bytes.len() % 8 != 0 {
+    while !hdr_bytes.len().is_multiple_of(8) {
         hdr_bytes.push(b' ');
     }
     let mut out = Vec::with_capacity(8 + hdr_bytes.len() + payload.len());
@@ -686,8 +688,7 @@ fn review_b_bf16_parity_memory_selection_oom_check_and_text_encoder_offload() {
     assert!(!big_plan.offload_text_encoder);
 
     let oom_err = super::select_weight_quant(&dir, None, Some(1024), 1024)
-        .err()
-        .expect("tiny memory budget must fail before loading");
+        .expect_err("tiny memory budget must fail before loading");
     assert!(
         oom_err.contains("exceeding"),
         "expected clear OOM error, got: {oom_err}"
@@ -827,8 +828,7 @@ fn review_f_transformer_rejects_mismatched_n_kv_heads() {
     let mut cfg = read_json(&dir.join("transformer/config.json")).unwrap();
     cfg["n_kv_heads"] = json!(2);
     let err = super::z_image::ZImageTransformerConfig::from_json(&cfg)
-        .err()
-        .expect("n_kv_heads != n_heads must be rejected");
+        .expect_err("n_kv_heads != n_heads must be rejected");
     assert!(
         err.contains("n_kv_heads") && err.contains("n_heads"),
         "expected error naming n_kv_heads and n_heads, got: {err}"

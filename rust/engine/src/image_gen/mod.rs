@@ -128,7 +128,7 @@ pub fn select_weight_quant(
         let host_ok = host_free_bytes == 0 || total_host <= host_budget;
         let (dev_ok, offload_te, peak_dev) = match dev_budget {
             None => (true, false, 0),
-            Some(db) if db == 0 => (true, false, both_dev),
+            Some(0) => (true, false, both_dev),
             Some(db) if both_dev <= db => (true, false, both_dev),
             Some(db) if peak_with_offload <= db => (true, true, peak_with_offload),
             Some(_) => (false, true, peak_with_offload),

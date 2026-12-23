@@ -164,7 +164,7 @@ impl ResnetBlock2D {
             Some(sc) => sc.forward(x, h, w, 0),
             None => x.to_vec(),
         };
-        match session.as_deref_mut() {
+        match session {
             Some(s) => s.residual_add(&mut hidden, &residual, 1.0)?,
             None => {
                 for (a, b) in hidden.iter_mut().zip(residual.iter()) {
@@ -262,7 +262,7 @@ impl MidAttention {
             }
         }
         let mut out = x.to_vec();
-        match session.as_deref_mut() {
+        match session {
             Some(s) => s.residual_add(&mut out, &res, 1.0)?,
             None => {
                 for (dst, &r) in out.iter_mut().zip(res.iter()) {
@@ -581,7 +581,7 @@ impl AutoencoderKl {
             }
         }
         x = self.conv_norm_out.forward(&x, h, w);
-        x = match session.as_deref_mut() {
+        x = match session {
             Some(s) => s.silu_vec(&x)?,
             None => x.into_iter().map(silu).collect(),
         };
