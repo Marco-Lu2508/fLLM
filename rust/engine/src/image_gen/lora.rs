@@ -664,29 +664,15 @@ pub fn map_lora_stem_for_family(
 
     // 2. Family-specific exact/ComfyUI/BFL keys.
     match family {
-        Some(LoraFamily::Flux) => {
-            if s == "x_embedder" || s == "img_in" {
-                return vec![("x_embedder".to_owned(), 0, out_features, false)];
-            }
-            if s == "final_layer.linear" {
-                return vec![("proj_out".to_owned(), 0, out_features, false)];
-            }
-            if s == "final_layer.adaLN_modulation.1" {
-                // BFL packs [shift, scale]; diffusers expects [scale, shift].
-                return vec![("norm_out.linear".to_owned(), 0, out_features, true)];
-            }
-            return map_flux_stem(s, out_features, in_features);
-        }
-        Some(LoraFamily::ZImage) => {
-            return map_z_image_stem(s, out_features, in_features);
-        }
+        Some(LoraFamily::Flux) => map_flux_stem(s, out_features, in_features),
+        Some(LoraFamily::ZImage) => map_z_image_stem(s, out_features, in_features),
         None => {
             // Best-effort when caller did not specify a family.
             let z = map_z_image_stem(s, out_features, in_features);
             if z.len() > 1 || z[0].0 != s {
                 return z;
             }
-            return map_flux_stem(s, out_features, in_features);
+            map_flux_stem(s, out_features, in_features)
         }
     }
 }

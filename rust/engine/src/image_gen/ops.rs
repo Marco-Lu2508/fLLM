@@ -55,6 +55,23 @@ fn runs_in_half_precision(quant: QuantType) -> bool {
     !matches!(quant, QuantType::F32 | QuantType::BF16)
 }
 
+/// Quantizes a row-major matrix on all cores. Rows are independent, so the bytes do not depend on the number of threads.
+fn quantize_rows(qt: QType, data: &[f32], cols: usize) -> Vec<u8> {
+    const ROWS_PER_TASK: usize = 16;
+    let row_bytes = qt.row_bytes(cols);
+    let mut raw = vec![0u8; data.len() / cols * row_bytes];
+    raw.par_chunks_mut(row_bytes * ROWS_PER_TASK)
+        .zip(data.par_chunks(cols * ROWS_PER_TASK))
+        .for_each(|(out, rows)| {
+            let mut bytes = Vec::with_capacity(out.len());
+            for row in rows.chunks_exact(cols) {
+                quantize_row(qt, row, &mut bytes);
+            }
+            out.copy_from_slice(&bytes);
+        });
+    raw
+}
+
 type RopeTablePair = (Arc<Vec<f32>>, Arc<Vec<f32>>);
 
 /// Persistent device state owned by a loaded pipeline so weights, norm vectors, pad tokens,
@@ -1808,7 +1825,7 @@ impl WeightMatrix {
     pub fn from_f32(name: &str, data: Vec<f32>, rows: usize, cols: usize, quant: WeightQuant) -> Self {
         assert_eq!(data.len(), rows * cols);
         if quant == WeightQuant::BF16 {
-            let bits = data.into_iter().map(|v| bf16::from_f32(v).to_bits()).collect();
+            let bits = data.par_iter().map(|&v| bf16::from_f32(v).to_bits()).collect();
             return Self::from_bf16_bits(name, bits, rows, cols);
         }
         let target = match quant {
@@ -1818,10 +1835,7 @@ impl WeightMatrix {
         };
         if let Some(qt) = target {
             if cols.is_multiple_of(qt.block_elements()) {
-                let mut raw = Vec::with_capacity(rows * qt.row_bytes(cols));
-                for r in 0..rows {
-                    quantize_row(qt, &data[r * cols..(r + 1) * cols], &mut raw);
-                }
+                let raw = quantize_rows(qt, &data, cols);
                 let bq = match qt {
                     QType::Q8_0 => QuantType::Q8_0,
                     QType::Q4K => QuantType::Q4_K,
@@ -2647,6 +2661,20 @@ pub fn multihead_attention(
 mod tests {
     use super::super::stage_tests::CountingBackend;
     use super::*;
+
+    #[test]
+    fn rows_quantized_on_all_cores_equal_rows_quantized_one_by_one() {
+        let (rows, cols) = (53, 512);
+        let data: Vec<f32> = (0..rows * cols).map(|i| ((i as f32) * 0.31).sin() * (1.0 + (i / cols) as f32)).collect();
+        for (quant, qt) in [(WeightQuant::Q8_0, QType::Q8_0), (WeightQuant::Q4K, QType::Q4K)] {
+            let mut want = Vec::new();
+            for row in data.chunks_exact(cols) {
+                quantize_row(qt, row, &mut want);
+            }
+            let got = WeightMatrix::from_f32("w", data.clone(), rows, cols, quant).with_raw_bytes(<[u8]>::to_vec).unwrap();
+            assert!(got == want, "{quant:?}");
+        }
+    }
 
     /// A device whose linear kernels take and return FP16, like the fast CUDA kernels for quantized weights.
     #[test]

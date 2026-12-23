@@ -1406,6 +1406,9 @@ impl ImageEngineCache {
     }
 }
 
+/// Asks for the free memory of (device, host); the argument is the device label.
+type MemoryProbe<'a> = dyn FnMut(&str) -> (Option<u64>, Option<u64>) + 'a;
+
 /// Runs image generation using the cache. Returns an explicit error if no real model can be loaded.
 pub fn generate_with_cache(
     req: &ImageRequest,
@@ -1472,7 +1475,7 @@ pub(crate) fn generate_with_cache_and_memory(
                     r: &ImageRequest,
                     acc: &Option<(String, Arc<dyn Backend>)>,
                     plan_opt: Option<MemoryPlan>,
-                    probe: &mut dyn FnMut(&str) -> (Option<u64>, Option<u64>)|
+                    probe: &mut MemoryProbe<'_>|
      -> Result<ImageOutput, String> {
         let (active_loras, lora_report) = if r.loras.is_empty() {
             (None, lora::LoraReport::default())
@@ -1498,7 +1501,7 @@ pub(crate) fn generate_with_cache_and_memory(
                             let total_budget = (df.saturating_add(held) as f64 * 0.90) as u64;
                             if plan.peak_device_bytes.saturating_add(lora_bytes) > total_budget {
                                 return Err(format!(
-                                    "model + LoRA weights need ~{:.2} MiB on device '{label}' (plan {:.2} MiB + LoRA {:.2} MiB), exceeding budget {:.2} MiB",
+                                    "out of memory: model + LoRA weights need ~{:.2} MiB on device '{label}' (plan {:.2} MiB + LoRA {:.2} MiB), exceeding budget {:.2} MiB",
                                     plan.peak_device_bytes.saturating_add(lora_bytes) as f64 / (1024.0 * 1024.0),
                                     plan.peak_device_bytes as f64 / (1024.0 * 1024.0),
                                     lora_bytes as f64 / (1024.0 * 1024.0),
@@ -1507,7 +1510,7 @@ pub(crate) fn generate_with_cache_and_memory(
                             }
                         } else if lora_bytes > (df as f64 * 0.90) as u64 {
                             return Err(format!(
-                                "LoRA weights need {:.2} MiB on device '{label}', exceeding available free memory ({:.2} MiB)",
+                                "out of memory: LoRA weights need {:.2} MiB on device '{label}', exceeding available free memory ({:.2} MiB)",
                                 lora_bytes as f64 / (1024.0 * 1024.0),
                                 df as f64 / (1024.0 * 1024.0),
                             ));
@@ -1630,6 +1633,9 @@ pub(crate) fn generate_with_cache_and_memory(
         Err(err) => Err(err),
     }
 }
+
+#[cfg(test)]
+mod lora_tests;
 
 #[cfg(test)]
 mod stage_tests;

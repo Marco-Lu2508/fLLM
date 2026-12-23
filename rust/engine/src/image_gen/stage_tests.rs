@@ -1467,7 +1467,7 @@ fn point_6_release_host_weights_keeps_device_generation_working() {
 }
 
 #[derive(Default)]
-struct BudgetState {
+pub(super) struct BudgetState {
     cap_bytes: AtomicU64,
     used_bytes: AtomicU64,
     peak_bytes: AtomicU64,
@@ -1476,7 +1476,7 @@ struct BudgetState {
 }
 
 impl BudgetState {
-    fn new(cap_bytes: u64) -> Self {
+    pub(super) fn new(cap_bytes: u64) -> Self {
         Self {
             cap_bytes: AtomicU64::new(cap_bytes),
             ..Default::default()
@@ -1537,20 +1537,20 @@ impl BudgetState {
         self.used_bytes.fetch_sub(bytes, Ordering::SeqCst);
     }
 
-    fn free_bytes(&self) -> u64 {
+    pub(super) fn free_bytes(&self) -> u64 {
         let cap = self.cap_bytes.load(Ordering::Relaxed);
         let used = self.used_bytes.load(Ordering::Relaxed);
         cap.saturating_sub(used)
     }
 }
 
-struct BudgetBackend {
+pub(super) struct BudgetBackend {
     inner: CpuBackend,
     state: Arc<BudgetState>,
 }
 
 impl BudgetBackend {
-    fn new(cap_bytes: u64) -> (Self, Arc<BudgetState>) {
+    pub(super) fn new(cap_bytes: u64) -> (Self, Arc<BudgetState>) {
         let state = Arc::new(BudgetState::new(cap_bytes));
         (
             Self {

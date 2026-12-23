@@ -108,7 +108,7 @@ pub(crate) fn write_gguf(
     fs::write(path, out).unwrap();
 }
 
-fn load_st_f32_map(dir: &Path) -> BTreeMap<String, (Vec<u64>, Vec<f32>)> {
+pub(super) fn load_st_f32_map(dir: &Path) -> BTreeMap<String, (Vec<u64>, Vec<f32>)> {
     let mut map = BTreeMap::new();
     for entry in fs::read_dir(dir).unwrap() {
         let p = entry.unwrap().path();
@@ -122,7 +122,7 @@ fn load_st_f32_map(dir: &Path) -> BTreeMap<String, (Vec<u64>, Vec<f32>)> {
     map
 }
 
-fn f32_to_bytes(v: &[f32]) -> Vec<u8> {
+pub(super) fn f32_to_bytes(v: &[f32]) -> Vec<u8> {
     let mut out = Vec::with_capacity(v.len() * 4);
     for &x in v {
         out.extend_from_slice(&x.to_le_bytes());
@@ -148,7 +148,7 @@ fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
 
 /// Converts a diffusers Z-Image transformer map to ComfyUI / `lumina2` keys (fused `qkv`,
 /// `out`, `q_norm`/`k_norm`, `x_embedder`, `final_layer`).
-fn convert_z_image_to_comfy(
+pub(super) fn convert_z_image_to_comfy(
     src: &BTreeMap<String, (Vec<u64>, Vec<f32>)>,
     prefix: &str,
 ) -> Vec<(String, Vec<u64>, Vec<f32>)> {
@@ -201,7 +201,7 @@ fn convert_z_image_to_comfy(
 
 /// Converts a diffusers FLUX transformer map to original BFL/ComfyUI/`city96` keys
 /// (fused `qkv`, fused `linear1`, and swapped `[shift, scale]` in `final_layer.adaLN_modulation.1`).
-fn convert_flux_to_bfl(
+pub(super) fn convert_flux_to_bfl(
     src: &BTreeMap<String, (Vec<u64>, Vec<f32>)>,
     prefix: &str,
 ) -> Vec<(String, Vec<u64>, Vec<f32>)> {
