@@ -111,7 +111,11 @@ int fllm_check_launch(const char *what) {
     profile_all(what);
     return 0;
 }
-static int fail(const char *what, cudaError_t e) { return fllm_set_error("%s: %s", what, cudaGetErrorString(e)); }
+static int fail(const char *what, cudaError_t e) {
+    // Clear a caught allocation failure so the sticky thread error cannot poison the next unrelated fllm_check_launch (e.g. embedding).
+    if (e == cudaErrorMemoryAllocation) cudaGetLastError();
+    return fllm_set_error("%s: %s", what, cudaGetErrorString(e));
+}
 #define CHECK(call, what)                    \
     do {                                     \
         const cudaError_t e_ = (call);       \
@@ -1106,6 +1110,7 @@ int fllm_cuda_linear_nvfp4(FllmStream *st, const void *w, const float *x, float 
     return fllm_check_launch("nvfp4");
 }
 int fllm_cuda_embedding(FllmStream *st, const void *w, int kind, const int64_t *ids, int n, float *out, int cols) {
+    if (n <= 0) return 0;
     PREP(st);
     void *d = nullptr;
     if (int e = stage(st, -1, ids, (size_t)n * sizeof(int64_t), &d)) return e;

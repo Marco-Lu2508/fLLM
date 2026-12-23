@@ -591,10 +591,10 @@ impl<'a> BackendSession<'a> {
                 for (t, &id) in ids.iter().enumerate() {
                     table.row_f32(id as usize, &mut host[t * hidden..(t + 1) * hidden])?;
                 }
-                let _ = self
-                    .state
+                self.state
                     .stream
-                    .upload(&mut out_buf, f32_as_bytes(&host));
+                    .upload(&mut out_buf, f32_as_bytes(&host))
+                    .map_err(|ue| format!("embedding_lookup fallback upload: {ue}"))?;
                 Ok(out_buf)
             }
         }
