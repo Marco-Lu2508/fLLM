@@ -1,9 +1,16 @@
 //! Pure-Rust diffusers `AutoencoderKL` decoder (strictly validates all encoder & decoder tensors).
+//!
+//! - Uses parallel SIMD projections and streaming online-softmax `MidAttention` on CPU.
+//! - Supports automatic tiled decode with linear overlap feathering for large latent grids.
+//! - On the device path, activations stay on the device from `conv_in` to `conv_out`:
+//!   1 upload of scaled latents and 1 download of decoded pixels per tile.
 
 use std::path::Path;
 use std::sync::Mutex;
 
 use serde_json::Value;
+
+use crate::backend::DeviceBuffer;
 
 use super::loader::{read_json, TensorStore};
 use super::ops::{
@@ -62,6 +69,7 @@ impl VaeConfig {
 }
 
 struct Conv2d {
+    key: String,
     c_in: usize,
     c_out: usize,
     kh: usize,
@@ -75,6 +83,7 @@ impl Conv2d {
         let (_, weight) = store.take_f32(&format!("{prefix}.weight"), Some(&[c_out, c_in, k, k]))?;
         let bias = store.take_vec(&format!("{prefix}.bias"), c_out)?;
         Ok(Self {
+            key: format!("vae.{prefix}"),
             c_in,
             c_out,
             kh: k,
@@ -84,12 +93,42 @@ impl Conv2d {
         })
     }
 
-    fn forward(&self, x: &[f32], h: usize, w: usize, pad: usize) -> Vec<f32> {
+    fn forward_cpu(&self, x: &[f32], h: usize, w: usize, pad: usize) -> Vec<f32> {
         conv2d_nchw(x, self.c_in, h, w, &self.weight, &self.bias, self.c_out, self.kh, self.kw, pad)
+    }
+
+    fn forward_dev(
+        &self,
+        x: &DeviceBuffer,
+        h: usize,
+        w: usize,
+        pad: usize,
+        s: &mut BackendSession<'_>,
+    ) -> Result<DeviceBuffer, String> {
+        let h_out = h + 2 * pad - self.kh + 1;
+        let w_out = w + 2 * pad - self.kw + 1;
+        let mut out = s.alloc_buf(self.c_out * h_out * w_out)?;
+        s.conv2d_nchw_dev(
+            &format!("{}.w", self.key),
+            &self.weight,
+            &format!("{}.b", self.key),
+            &self.bias,
+            x,
+            self.c_in,
+            h,
+            w,
+            self.c_out,
+            self.kh,
+            self.kw,
+            pad,
+            &mut out,
+        )?;
+        Ok(out)
     }
 }
 
 struct GroupNorm {
+    key: String,
     channels: usize,
     groups: usize,
     weight: Vec<f32>,
@@ -101,6 +140,7 @@ impl GroupNorm {
         let weight = store.take_vec(&format!("{prefix}.weight"), channels)?;
         let bias = store.take_vec(&format!("{prefix}.bias"), channels)?;
         Ok(Self {
+            key: format!("vae.{prefix}"),
             channels,
             groups,
             weight,
@@ -108,8 +148,32 @@ impl GroupNorm {
         })
     }
 
-    fn forward(&self, x: &[f32], h: usize, w: usize) -> Vec<f32> {
+    fn forward_cpu(&self, x: &[f32], h: usize, w: usize) -> Vec<f32> {
         group_norm_nchw(x, self.channels, h, w, self.groups, &self.weight, &self.bias, 1e-6)
+    }
+
+    fn forward_dev(
+        &self,
+        x: &DeviceBuffer,
+        h: usize,
+        w: usize,
+        s: &mut BackendSession<'_>,
+    ) -> Result<DeviceBuffer, String> {
+        let mut out = s.alloc_buf(self.channels * h * w)?;
+        s.group_norm_nchw_dev(
+            &format!("{}.w", self.key),
+            &self.weight,
+            &format!("{}.b", self.key),
+            &self.bias,
+            x,
+            self.channels,
+            h,
+            w,
+            self.groups,
+            1e-6,
+            &mut out,
+        )?;
+        Ok(out)
     }
 }
 
@@ -147,36 +211,65 @@ impl ResnetBlock2D {
         })
     }
 
-    fn forward(&self, x: &[f32], h: usize, w: usize, mut session: Option<&mut BackendSession<'_>>) -> Result<Vec<f32>, String> {
-        let mut hidden = self.norm1.forward(x, h, w);
-        hidden = match session.as_deref_mut() {
-            Some(s) => s.silu_vec(&hidden)?,
-            None => hidden.into_iter().map(silu).collect(),
-        };
-        hidden = self.conv1.forward(&hidden, h, w, 1);
-        hidden = self.norm2.forward(&hidden, h, w);
-        hidden = match session.as_deref_mut() {
-            Some(s) => s.silu_vec(&hidden)?,
-            None => hidden.into_iter().map(silu).collect(),
-        };
-        hidden = self.conv2.forward(&hidden, h, w, 1);
+    fn forward_cpu(&self, x: &[f32], h: usize, w: usize) -> Vec<f32> {
+        let mut hidden = self.norm1.forward_cpu(x, h, w);
+        for v in &mut hidden {
+            *v = silu(*v);
+        }
+        hidden = self.conv1.forward_cpu(&hidden, h, w, 1);
+        hidden = self.norm2.forward_cpu(&hidden, h, w);
+        for v in &mut hidden {
+            *v = silu(*v);
+        }
+        hidden = self.conv2.forward_cpu(&hidden, h, w, 1);
         let residual = match &self.conv_shortcut {
-            Some(sc) => sc.forward(x, h, w, 0),
+            Some(sc) => sc.forward_cpu(x, h, w, 0),
             None => x.to_vec(),
         };
-        match session {
-            Some(s) => s.residual_add(&mut hidden, &residual, 1.0)?,
-            None => {
-                for (a, b) in hidden.iter_mut().zip(residual.iter()) {
-                    *a += *b;
-                }
-            }
+        for (a, b) in hidden.iter_mut().zip(residual.iter()) {
+            *a += *b;
         }
-        Ok(hidden)
+        hidden
+    }
+
+    fn forward_dev(
+        &self,
+        x: &DeviceBuffer,
+        h: usize,
+        w: usize,
+        s: &mut BackendSession<'_>,
+    ) -> Result<DeviceBuffer, String> {
+        let n1 = self.norm1.forward_dev(x, h, w, s)?;
+        let mut a1 = s.alloc_buf(self.norm1.channels * h * w)?;
+        s.silu_dev(&n1, self.norm1.channels * h * w, &mut a1)?;
+        s.free_buf(n1);
+
+        let c1 = self.conv1.forward_dev(&a1, h, w, 1, s)?;
+        s.free_buf(a1);
+
+        let n2 = self.norm2.forward_dev(&c1, h, w, s)?;
+        s.free_buf(c1);
+
+        let mut a2 = s.alloc_buf(self.norm2.channels * h * w)?;
+        s.silu_dev(&n2, self.norm2.channels * h * w, &mut a2)?;
+        s.free_buf(n2);
+
+        let mut c2 = self.conv2.forward_dev(&a2, h, w, 1, s)?;
+        s.free_buf(a2);
+
+        if let Some(sc) = &self.conv_shortcut {
+            let res = sc.forward_dev(x, h, w, 0, s)?;
+            s.residual_add_dev(&mut c2, &res, self.conv2.c_out * h * w, 1.0)?;
+            s.free_buf(res);
+        } else {
+            s.residual_add_dev(&mut c2, x, self.conv2.c_out * h * w, 1.0)?;
+        }
+        Ok(c2)
     }
 }
 
 struct MidAttention {
+    key: String,
     group_norm: GroupNorm,
     c: usize,
     to_q_w: Vec<f32>,
@@ -201,6 +294,7 @@ impl MidAttention {
         let (_, to_out_w) = store.take_f32(&format!("{prefix}.to_out.0.weight"), Some(&[c, c]))?;
         let to_out_b = store.take_vec(&format!("{prefix}.to_out.0.bias"), c)?;
         Ok(Self {
+            key: format!("vae.{prefix}"),
             group_norm,
             c,
             to_q_w,
@@ -214,63 +308,69 @@ impl MidAttention {
         })
     }
 
-    fn proj(
-        name: &str,
-        x: &[f32],
-        seq: usize,
-        c: usize,
-        w: &[f32],
-        b: &[f32],
-        session: Option<&mut BackendSession<'_>>,
-    ) -> Result<Vec<f32>, String> {
-        if let Some(s) = session {
-            return s.raw_linear(name, w, b, c, c, x, seq);
-        }
-        Ok(linear_f32_cpu(x, seq, w, c, c, Some(b)))
-    }
-
-    fn forward(
-        &self,
-        x: &[f32],
-        h: usize,
-        w: usize,
-        mut session: Option<&mut BackendSession<'_>>,
-    ) -> Result<Vec<f32>, String> {
+    fn forward_cpu(&self, x: &[f32], h: usize, w: usize) -> Vec<f32> {
         let c = self.c;
         let hw = h * w;
-        let normed = self.group_norm.forward(x, h, w);
-        // Transpose NCHW [c, hw] -> [hw, c]
+        let normed = self.group_norm.forward_cpu(x, h, w);
         let mut seq_in = vec![0.0f32; hw * c];
         for ch in 0..c {
             for i in 0..hw {
                 seq_in[i * c + ch] = normed[ch * hw + i];
             }
         }
-        let q = Self::proj("vae.mid_attn.to_q", &seq_in, hw, c, &self.to_q_w, &self.to_q_b, session.as_deref_mut())?;
-        let k = Self::proj("vae.mid_attn.to_k", &seq_in, hw, c, &self.to_k_w, &self.to_k_b, session.as_deref_mut())?;
-        let v = Self::proj("vae.mid_attn.to_v", &seq_in, hw, c, &self.to_v_w, &self.to_v_b, session.as_deref_mut())?;
-        let attn = match session.as_deref_mut() {
-            Some(s) => s.attn_bidirectional(&q, &k, &v, hw, 1, 1, c)?,
-            None => multihead_attention(&q, &k, &v, hw, 1, 1, c, None, false),
-        };
-        let out_seq = Self::proj("vae.mid_attn.to_out", &attn, hw, c, &self.to_out_w, &self.to_out_b, session.as_deref_mut())?;
-        // Transpose back to [c, hw] and add residual
-        let mut res = vec![0.0f32; c * hw];
+        let q = linear_f32_cpu(&seq_in, hw, &self.to_q_w, c, c, Some(&self.to_q_b));
+        let k = linear_f32_cpu(&seq_in, hw, &self.to_k_w, c, c, Some(&self.to_k_b));
+        let v = linear_f32_cpu(&seq_in, hw, &self.to_v_w, c, c, Some(&self.to_v_b));
+        let attn = multihead_attention(&q, &k, &v, hw, 1, 1, c, None, false);
+        let out_seq = linear_f32_cpu(&attn, hw, &self.to_out_w, c, c, Some(&self.to_out_b));
+        let mut out = x.to_vec();
         for ch in 0..c {
             for i in 0..hw {
-                res[ch * hw + i] = out_seq[i * c + ch];
+                out[ch * hw + i] += out_seq[i * c + ch];
             }
         }
-        let mut out = x.to_vec();
-        match session {
-            Some(s) => s.residual_add(&mut out, &res, 1.0)?,
-            None => {
-                for (dst, &r) in out.iter_mut().zip(res.iter()) {
-                    *dst += r;
-                }
-            }
-        }
-        Ok(out)
+        out
+    }
+
+    fn forward_dev(
+        &self,
+        x: &DeviceBuffer,
+        h: usize,
+        w: usize,
+        s: &mut BackendSession<'_>,
+    ) -> Result<DeviceBuffer, String> {
+        let c = self.c;
+        let hw = h * w;
+        let elems = c * hw;
+        let normed = self.group_norm.forward_dev(x, h, w, s)?;
+        let mut seq_in = s.alloc_buf(elems)?;
+        s.transpose_2d_dev(&normed, c, hw, &mut seq_in)?;
+        s.free_buf(normed);
+
+        let mut q = s.alloc_buf(elems)?;
+        let mut k = s.alloc_buf(elems)?;
+        let mut v = s.alloc_buf(elems)?;
+        s.raw_linear_dev(&format!("{}.to_q", self.key), &self.to_q_w, &self.to_q_b, c, c, &seq_in, hw, &mut q)?;
+        s.raw_linear_dev(&format!("{}.to_k", self.key), &self.to_k_w, &self.to_k_b, c, c, &seq_in, hw, &mut k)?;
+        s.raw_linear_dev(&format!("{}.to_v", self.key), &self.to_v_w, &self.to_v_b, c, c, &seq_in, hw, &mut v)?;
+        s.free_buf(seq_in);
+
+        let mut attn = s.alloc_buf(elems)?;
+        s.attn_bidirectional_dev(&q, &k, &v, hw, 1, 1, c, &mut attn)?;
+        s.free_buf(q);
+        s.free_buf(k);
+        s.free_buf(v);
+
+        let mut out_seq = s.alloc_buf(elems)?;
+        s.raw_linear_dev(&format!("{}.to_out", self.key), &self.to_out_w, &self.to_out_b, c, c, &attn, hw, &mut out_seq)?;
+        s.free_buf(attn);
+
+        let mut res = s.alloc_buf(elems)?;
+        s.transpose_2d_dev(&out_seq, hw, c, &mut res)?;
+        s.free_buf(out_seq);
+
+        s.residual_add_dev(&mut res, x, elems, 1.0)?;
+        Ok(res)
     }
 }
 
@@ -293,6 +393,10 @@ pub struct AutoencoderKl {
 }
 
 impl AutoencoderKl {
+    /// Default latent-space tile threshold (above `64 * 64 = 4096` latent tokens, tiled decode activates).
+    pub const DEFAULT_TILE_SIZE: usize = 64;
+    pub const DEFAULT_TILE_OVERLAP: usize = 8;
+
     pub fn load(dir: &Path) -> Result<Self, String> {
         let cfg = VaeConfig::from_json(&read_json(&dir.join("config.json"))?)?;
         let mut store = TensorStore::open_component(dir, "vae")?;
@@ -366,7 +470,7 @@ impl AutoencoderKl {
     }
 
     /// Decodes raw latents `[latent_channels, h_lat, w_lat]` (BEFORE `scaling_factor`/`shift_factor` inverse)
-    /// into `[out_channels, h_out, w_out]` matching `ZImagePipeline` lines 593-595.
+    /// into `[out_channels, h_out, w_out]` matching `ZImagePipeline`.
     pub fn decode_scaled(&self, latents: &[f32], h_lat: usize, w_lat: usize) -> Result<(usize, usize, Vec<f32>), String> {
         let scaled: Vec<f32> = latents
             .iter()
@@ -375,12 +479,6 @@ impl AutoencoderKl {
         self.decode(&scaled, h_lat, w_lat)
     }
 
-    /// Default latent-space tile threshold (above `64 * 64 = 4096` latent tokens, tiled decode activates).
-    pub const DEFAULT_TILE_SIZE: usize = 64;
-    pub const DEFAULT_TILE_OVERLAP: usize = 8;
-
-    /// Like [`Self::decode_scaled`] but routes supported ops (`MidAttention` linear + `attn_encoder`,
-    /// `activation` SiLU, `residual_add`) through `session` and reports only missing spatial ops.
     /// Automatically switches to tiled decoding for large latent grids (`> 64x64`).
     pub fn decode_scaled_with_session(
         &self,
@@ -408,8 +506,7 @@ impl AutoencoderKl {
         self.decode_with_session(&scaled, h_lat, w_lat, session, tracker)
     }
 
-    /// Tiled VAE decode in latent space with linear feather blending across overlaps so
-    /// `MidAttention` never becomes quadratic on high-resolution images (e.g. 1024x1024).
+    /// Tiled VAE decode in latent space with linear feather blending across overlaps.
     #[allow(clippy::too_many_arguments)]
     pub fn decode_tiled_scaled_with_session(
         &self,
@@ -538,8 +635,8 @@ impl AutoencoderKl {
         latents: &[f32],
         h_lat: usize,
         w_lat: usize,
-        mut session: Option<&mut BackendSession<'_>>,
-        tracker: &Mutex<DeviceTracker>,
+        session: Option<&mut BackendSession<'_>>,
+        _tracker: &Mutex<DeviceTracker>,
     ) -> Result<(usize, usize, Vec<f32>), String> {
         let c_lat = self.config.latent_channels;
         if latents.len() != c_lat * h_lat * w_lat {
@@ -549,43 +646,97 @@ impl AutoencoderKl {
                 latents.len()
             ));
         }
-        // `Backend::Stream` does not define spatial `conv2d`, `group_norm`, or `upsample_nearest_2x`.
-        if let Ok(mut tr) = tracker.lock() {
-            tr.record_cpu_fallback("vae.conv2d");
-            tr.record_cpu_fallback("vae.group_norm");
-            if self.up_blocks.iter().any(|b| b.upsampler.is_some()) {
-                tr.record_cpu_fallback("vae.upsample_nearest_2x");
+
+        if let Some(s) = session {
+            // Fully device-resident VAE decode: 1 upload, 1 download.
+            let mut h = h_lat;
+            let mut w = w_lat;
+            let z_in = s.upload_new(latents)?;
+            let mut x = if let Some(pq) = &self.post_quant_conv {
+                let y = pq.forward_dev(&z_in, h, w, 0, s)?;
+                s.free_buf(z_in);
+                y
+            } else {
+                z_in
+            };
+            let next = self.conv_in.forward_dev(&x, h, w, 1, s)?;
+            s.free_buf(x);
+            x = next;
+
+            let next = self.mid_resnets[0].forward_dev(&x, h, w, s)?;
+            s.free_buf(x);
+            x = next;
+
+            if let Some(attn) = &self.mid_attn {
+                let next = attn.forward_dev(&x, h, w, s)?;
+                s.free_buf(x);
+                x = next;
             }
+
+            let next = self.mid_resnets[1].forward_dev(&x, h, w, s)?;
+            s.free_buf(x);
+            x = next;
+
+            for block in &self.up_blocks {
+                for r in &block.resnets {
+                    let next = r.forward_dev(&x, h, w, s)?;
+                    s.free_buf(x);
+                    x = next;
+                }
+                if let Some(up) = &block.upsampler {
+                    let mut up_buf = s.alloc_buf(up.c_in * (h * 2) * (w * 2))?;
+                    s.upsample_nearest_2x_dev(&x, up.c_in, h, w, &mut up_buf)?;
+                    s.free_buf(x);
+                    h *= 2;
+                    w *= 2;
+                    let next = up.forward_dev(&up_buf, h, w, 1, s)?;
+                    s.free_buf(up_buf);
+                    x = next;
+                }
+            }
+
+            let normed = self.conv_norm_out.forward_dev(&x, h, w, s)?;
+            s.free_buf(x);
+            let mut act = s.alloc_buf(self.conv_norm_out.channels * h * w)?;
+            s.silu_dev(&normed, self.conv_norm_out.channels * h * w, &mut act)?;
+            s.free_buf(normed);
+            let out_dev = self.conv_out.forward_dev(&act, h, w, 1, s)?;
+            s.free_buf(act);
+
+            let pixels = s.download_f32(&out_dev, self.config.out_channels * h * w)?;
+            s.free_buf(out_dev);
+            return Ok((h, w, pixels));
         }
+
+        // Pure CPU reference path.
         let z = match &self.post_quant_conv {
-            Some(c) => c.forward(latents, h_lat, w_lat, 0),
+            Some(c) => c.forward_cpu(latents, h_lat, w_lat, 0),
             None => latents.to_vec(),
         };
         let mut h = h_lat;
         let mut w = w_lat;
-        let mut x = self.conv_in.forward(&z, h, w, 1);
-        x = self.mid_resnets[0].forward(&x, h, w, session.as_deref_mut())?;
+        let mut x = self.conv_in.forward_cpu(&z, h, w, 1);
+        x = self.mid_resnets[0].forward_cpu(&x, h, w);
         if let Some(attn) = &self.mid_attn {
-            x = attn.forward(&x, h, w, session.as_deref_mut())?;
+            x = attn.forward_cpu(&x, h, w);
         }
-        x = self.mid_resnets[1].forward(&x, h, w, session.as_deref_mut())?;
+        x = self.mid_resnets[1].forward_cpu(&x, h, w);
         for block in &self.up_blocks {
             for r in &block.resnets {
-                x = r.forward(&x, h, w, session.as_deref_mut())?;
+                x = r.forward_cpu(&x, h, w);
             }
             if let Some(up) = &block.upsampler {
                 x = upsample_nearest_2x(&x, up.c_in, h, w);
                 h *= 2;
                 w *= 2;
-                x = up.forward(&x, h, w, 1);
+                x = up.forward_cpu(&x, h, w, 1);
             }
         }
-        x = self.conv_norm_out.forward(&x, h, w);
-        x = match session {
-            Some(s) => s.silu_vec(&x)?,
-            None => x.into_iter().map(silu).collect(),
-        };
-        x = self.conv_out.forward(&x, h, w, 1);
+        x = self.conv_norm_out.forward_cpu(&x, h, w);
+        for v in &mut x {
+            *v = silu(*v);
+        }
+        x = self.conv_out.forward_cpu(&x, h, w, 1);
         Ok((h, w, x))
     }
 }

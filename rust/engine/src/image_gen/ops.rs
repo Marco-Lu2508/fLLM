@@ -1,6 +1,12 @@
 //! Reference CPU tensor operations (SIMD + Rayon, online-softmax attention) and persistent
-//! `Backend`-trait execution state that uploads each weight once, reuses one stream and scratch
-//! buffers across steps/requests, frees everything on drop, and explicitly reports missing ops.
+//! device-resident `Backend`-trait execution state:
+//! - Uploads each weight, norm vector, pad token, and RoPE table ONCE per pipeline.
+//! - Reuses a single `Stream` and exact-size scratch `DeviceBuffer`s across layers and steps.
+//! - Keeps activations resident on the device across entire forward passes (constant uploads/downloads
+//!   per step, independent of layer count).
+//! - Allows dropping host copies of weights once resident on a non-host-sharing device.
+//! - Frees every device allocation cleanly on `Drop` (or `release_prefix`).
+//! - Falls back to CPU per op only if the active backend lacks that primitive, reporting it explicitly.
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
@@ -39,16 +45,18 @@ impl DeviceTracker {
     }
 }
 
-/// Persistent device state owned by a loaded pipeline so weights are uploaded once,
-/// a single stream and growable scratch buffers are reused across steps/requests, and
-/// every device allocation is freed cleanly on drop.
+type RopeTablePair = (Arc<Vec<f32>>, Arc<Vec<f32>>);
+
+/// Persistent device state owned by a loaded pipeline so weights, norm vectors, pad tokens,
+/// and RoPE tables are uploaded once, a single stream and scratch buffers are reused across
+/// steps/requests, and every device allocation is freed cleanly on drop.
 pub struct DeviceState {
     backend: Arc<dyn Backend>,
     device_label: String,
     stream: Box<dyn Stream>,
     weights: HashMap<String, DeviceWeight>,
-    /// Keyed by `(slot, exact_bytes)` so `Backend::Stream` ops that infer tensor width/count
-    /// from `DeviceBuffer::size` (e.g. `rms_norm`, `layer_norm`, `swiglu`) always see the exact shape.
+    vectors: HashMap<String, DeviceBuffer>,
+    rope_tables: HashMap<String, RopeTablePair>,
     scratch: HashMap<(&'static str, usize), DeviceBuffer>,
 }
 
@@ -62,6 +70,8 @@ impl DeviceState {
             device_label: device_label.to_owned(),
             stream,
             weights: HashMap::new(),
+            vectors: HashMap::new(),
+            rope_tables: HashMap::new(),
             scratch: HashMap::new(),
         })
     }
@@ -70,15 +80,26 @@ impl DeviceState {
         self.device_label == device_label && Arc::ptr_eq(&self.backend, backend)
     }
 
-    /// Returns a reusable scratch buffer of the exact byte size `bytes`.
+    pub fn shares_host_memory(&self) -> bool {
+        self.backend.shares_host_memory()
+    }
+
+    pub fn alloc_exact(&self, bytes: usize) -> Result<DeviceBuffer, String> {
+        self.backend
+            .allocate_buffer(bytes.max(4))
+            .map_err(|e| format!("alloc({bytes}): {e}"))
+    }
+
+    pub fn free_buf(&self, buf: DeviceBuffer) {
+        let _ = self.backend.free_buffer(buf);
+    }
+
     fn scratch_buf(&mut self, slot: &'static str, bytes: usize) -> Result<DeviceBuffer, String> {
         let need = bytes.max(4);
         if let Some(existing) = self.scratch.remove(&(slot, need)) {
             return Ok(existing);
         }
-        self.backend
-            .allocate_buffer(need)
-            .map_err(|e| format!("alloc({slot}): {e}"))
+        self.alloc_exact(need)
     }
 
     fn return_scratch(&mut self, slot: &'static str, buf: DeviceBuffer) {
@@ -92,21 +113,34 @@ impl DeviceState {
         let _ = self.backend.free_buffer(w.buffer);
     }
 
-    /// Frees every cached weight whose key starts with `prefix` (e.g. `"text_encoder."`).
+    /// Frees every cached weight, vector, and RoPE table whose key starts with `prefix`.
     pub fn release_prefix(&mut self, prefix: &str) -> usize {
         let mut freed = 0usize;
-        let keys: Vec<String> = self
+        let wkeys: Vec<String> = self
             .weights
             .keys()
             .filter(|k| k.starts_with(prefix))
             .cloned()
             .collect();
-        for k in keys {
+        for k in wkeys {
             if let Some(w) = self.weights.remove(&k) {
                 self.free_device_weight(w);
                 freed += 1;
             }
         }
+        let vkeys: Vec<String> = self
+            .vectors
+            .keys()
+            .filter(|k| k.starts_with(prefix))
+            .cloned()
+            .collect();
+        for k in vkeys {
+            if let Some(b) = self.vectors.remove(&k) {
+                let _ = self.backend.free_buffer(b);
+                freed += 1;
+            }
+        }
+        self.rope_tables.retain(|k, _| !k.starts_with(prefix));
         freed
     }
 
@@ -114,7 +148,18 @@ impl DeviceState {
         self.weights.len()
     }
 
-    /// Ensures a weight is uploaded once and returns its cached handle key.
+    pub fn cached_vector_count(&self) -> usize {
+        self.vectors.len()
+    }
+
+    pub fn has_weight(&self, key: &str) -> bool {
+        self.weights.contains_key(key)
+    }
+
+    pub fn has_vector(&self, key: &str) -> bool {
+        self.vectors.contains_key(key)
+    }
+
     fn ensure_weight(
         &mut self,
         cache_key: &str,
@@ -135,22 +180,32 @@ impl DeviceState {
         Ok(())
     }
 
-    /// Uploads a raw float buffer into a reusable scratch slot.
-    fn upload_scratch(&mut self, slot: &'static str, data: &[f32]) -> Result<DeviceBuffer, String> {
-        let mut buf = self.scratch_buf(slot, data.len() * 4)?;
+    fn ensure_vector(&mut self, cache_key: &str, data: &[f32]) -> Result<(), String> {
+        if self.vectors.contains_key(cache_key) {
+            return Ok(());
+        }
+        let mut buf = self.alloc_exact(data.len() * 4)?;
         if let Err(e) = self.stream.upload(&mut buf, f32_as_bytes(data)) {
             let _ = self.backend.free_buffer(buf);
-            return Err(format!("upload({slot}): {e}"));
+            return Err(format!("upload_vector({cache_key}): {e}"));
         }
-        Ok(buf)
+        self.vectors.insert(cache_key.to_owned(), buf);
+        Ok(())
     }
 
-    fn download_scratch(&mut self, buf: &DeviceBuffer, elems: usize) -> Result<Vec<f32>, String> {
-        let mut out = vec![0.0f32; elems];
-        self.stream
-            .download(f32_as_bytes_mut(&mut out), buf)
-            .map_err(|e| format!("download: {e}"))?;
-        Ok(out)
+    fn ensure_rope_tables(
+        &mut self,
+        cache_key: &str,
+        cos: &[f32],
+        sin: &[f32],
+    ) -> (Arc<Vec<f32>>, Arc<Vec<f32>>) {
+        if let Some(pair) = self.rope_tables.get(cache_key) {
+            return (Arc::clone(&pair.0), Arc::clone(&pair.1));
+        }
+        let pair = (Arc::new(cos.to_vec()), Arc::new(sin.to_vec()));
+        self.rope_tables
+            .insert(cache_key.to_owned(), (Arc::clone(&pair.0), Arc::clone(&pair.1)));
+        pair
     }
 }
 
@@ -160,6 +215,10 @@ impl Drop for DeviceState {
         for w in weights {
             self.free_device_weight(w);
         }
+        let vecs: Vec<DeviceBuffer> = self.vectors.drain().map(|(_, b)| b).collect();
+        for b in vecs {
+            let _ = self.backend.free_buffer(b);
+        }
         let bufs: Vec<DeviceBuffer> = self.scratch.drain().map(|(_, b)| b).collect();
         for b in bufs {
             let _ = self.backend.free_buffer(b);
@@ -168,6 +227,7 @@ impl Drop for DeviceState {
 }
 
 /// Borrowed execution session backed by a persistent [`DeviceState`].
+/// Provides device-resident tensor operations that avoid host↔device round trips.
 pub struct BackendSession<'a> {
     state: &'a mut DeviceState,
     tracker: &'a Mutex<DeviceTracker>,
@@ -178,270 +238,272 @@ impl<'a> BackendSession<'a> {
         Self { state, tracker }
     }
 
+    pub fn shares_host_memory(&self) -> bool {
+        self.state.shares_host_memory()
+    }
+
     pub fn release_prefix(&mut self, prefix: &str) -> usize {
         self.state.release_prefix(prefix)
     }
 
-    fn record_fallback(&self, op: &str) {
+    pub fn record_fallback(&self, op: &str) {
         if let Ok(mut tr) = self.tracker.lock() {
             tr.record_cpu_fallback(op);
         }
     }
 
-    pub fn linear(
-        &mut self,
-        cache_key: &str,
-        linear: &Linear,
-        x: &[f32],
-        batch: usize,
-    ) -> Result<Vec<f32>, String> {
+    pub fn alloc_buf(&mut self, elems: usize) -> Result<DeviceBuffer, String> {
+        self.state.alloc_exact(elems * 4)
+    }
+
+    pub fn free_buf(&mut self, buf: DeviceBuffer) {
+        self.state.free_buf(buf);
+    }
+
+    pub fn scratch_buf(&mut self, slot: &'static str, elems: usize) -> Result<DeviceBuffer, String> {
+        self.state.scratch_buf(slot, elems * 4)
+    }
+
+    pub fn return_scratch(&mut self, slot: &'static str, buf: DeviceBuffer) {
+        self.state.return_scratch(slot, buf);
+    }
+
+    /// Uploads a host `f32` slice into a newly allocated device buffer (use once per stage input).
+    pub fn upload_new(&mut self, data: &[f32]) -> Result<DeviceBuffer, String> {
+        let mut buf = self.state.alloc_exact(data.len() * 4)?;
+        if let Err(e) = self.state.stream.upload(&mut buf, f32_as_bytes(data)) {
+            self.state.free_buf(buf);
+            return Err(format!("upload: {e}"));
+        }
+        Ok(buf)
+    }
+
+    /// Downloads `elems` floats from a device buffer to host (use once per stage output).
+    pub fn download_f32(&mut self, buf: &DeviceBuffer, elems: usize) -> Result<Vec<f32>, String> {
+        let mut out = vec![0.0f32; elems];
+        self.state
+            .stream
+            .download(f32_as_bytes_mut(&mut out), buf)
+            .map_err(|e| format!("download: {e}"))?;
+        Ok(out)
+    }
+
+    /// Ensures a static weight vector (norm weight, conv weight/bias, pad token, ones) is uploaded once.
+    pub fn ensure_vec(&mut self, key: &str, data: &[f32]) -> Result<(), String> {
+        self.state.ensure_vector(key, data)
+    }
+
+    /// Ensures a static `Linear` weight is uploaded once (works even if host bytes were already dropped).
+    pub fn ensure_linear(&mut self, key: &str, linear: &Linear) -> Result<(), String> {
+        if self.state.has_weight(key) {
+            return Ok(());
+        }
         let rows = linear.weight.rows();
         let cols = linear.weight.cols();
         let qtype = linear.weight.backend_quant_type();
-        let res = (|| -> Result<Vec<f32>, String> {
-            self.state.ensure_weight(
-                cache_key,
-                linear.weight.raw_bytes(),
-                qtype,
-                rows,
-                cols,
-                linear.bias.as_deref(),
-            )?;
-            let x_buf = self.state.upload_scratch("x", x)?;
-            let mut out_buf = match self.state.scratch_buf("out", batch * rows * 4) {
-                Ok(b) => b,
-                Err(e) => {
-                    self.state.return_scratch("x", x_buf);
-                    return Err(e);
-                }
-            };
-            let dw = self.state.weights.get(cache_key).unwrap();
-            let inner = self
-                .state
-                .stream
-                .quantized_linear(&mut out_buf, &x_buf, dw, dw.bias.as_ref())
-                .map_err(|e| format!("{e}"))
-                .and_then(|()| self.state.download_scratch(&out_buf, batch * rows));
-            self.state.return_scratch("x", x_buf);
-            self.state.return_scratch("out", out_buf);
-            inner
-        })();
+        linear.weight.with_raw_bytes(|bytes| {
+            self.state
+                .ensure_weight(key, bytes, qtype, rows, cols, linear.bias.as_deref())
+        })?
+    }
+
+    /// Ensures an embedding table weight is uploaded once.
+    pub fn ensure_weight_matrix(&mut self, key: &str, mat: &WeightMatrix) -> Result<(), String> {
+        if self.state.has_weight(key) {
+            return Ok(());
+        }
+        let rows = mat.rows();
+        let cols = mat.cols();
+        let qtype = mat.backend_quant_type();
+        mat.with_raw_bytes(|bytes| self.state.ensure_weight(key, bytes, qtype, rows, cols, None))?
+    }
+
+    pub fn ensure_rope_tables(
+        &mut self,
+        key: &str,
+        cos: &[f32],
+        sin: &[f32],
+    ) -> (Arc<Vec<f32>>, Arc<Vec<f32>>) {
+        self.state.ensure_rope_tables(key, cos, sin)
+    }
+
+    /// Device-resident embedding lookup (zero float activation upload).
+    pub fn embedding_lookup_dev(
+        &mut self,
+        weight_key: &str,
+        table: &WeightMatrix,
+        ids: &[u32],
+    ) -> Result<DeviceBuffer, String> {
+        let hidden = table.cols();
+        let ids_i64: Vec<i64> = ids.iter().map(|&id| i64::from(id)).collect();
+        self.ensure_weight_matrix(weight_key, table)?;
+        let mut out_buf = self.alloc_buf(ids.len() * hidden)?;
+        let dw = self.state.weights.get(weight_key).unwrap();
+        let res = self
+            .state
+            .stream
+            .embedding_lookup(&mut out_buf, &ids_i64, dw);
         match res {
-            Ok(y) => Ok(y),
-            Err(reason) => {
-                self.record_fallback(&format!("quantized_linear({reason})"));
-                linear.forward(x, batch)
+            Ok(()) => Ok(out_buf),
+            Err(e) => {
+                self.record_fallback(&format!("embedding_lookup({e})"));
+                let mut host = vec![0.0f32; ids.len() * hidden];
+                for (t, &id) in ids.iter().enumerate() {
+                    table.row_f32(id as usize, &mut host[t * hidden..(t + 1) * hidden])?;
+                }
+                let _ = self
+                    .state
+                    .stream
+                    .upload(&mut out_buf, f32_as_bytes(&host));
+                Ok(out_buf)
             }
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn raw_linear(
+    /// Device-resident linear projection: `out = x * W^T + b`.
+    pub fn linear_dev(
         &mut self,
-        cache_key: &str,
+        weight_key: &str,
+        linear: &Linear,
+        x: &DeviceBuffer,
+        batch: usize,
+        out: &mut DeviceBuffer,
+    ) -> Result<(), String> {
+        self.ensure_linear(weight_key, linear)?;
+        let dw = self.state.weights.get(weight_key).unwrap();
+        match self
+            .state
+            .stream
+            .quantized_linear(out, x, dw, dw.bias.as_ref())
+        {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                self.record_fallback(&format!("quantized_linear({e})"));
+                let x_host = self.download_f32(x, batch * linear.weight.cols())?;
+                let y_host = linear.forward(&x_host, batch)?;
+                self.state
+                    .stream
+                    .upload(out, f32_as_bytes(&y_host))
+                    .map_err(|ue| format!("upload fallback: {ue}"))
+            }
+        }
+    }
+
+    /// Device-resident linear projection using raw `f32` weight/bias slices cached under `weight_key`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn raw_linear_dev(
+        &mut self,
+        weight_key: &str,
         weight: &[f32],
         bias: &[f32],
         rows: usize,
         cols: usize,
-        x: &[f32],
+        x: &DeviceBuffer,
         batch: usize,
-    ) -> Result<Vec<f32>, String> {
-        let res = (|| -> Result<Vec<f32>, String> {
+        out: &mut DeviceBuffer,
+    ) -> Result<(), String> {
+        if !self.state.has_weight(weight_key) {
             self.state.ensure_weight(
-                cache_key,
+                weight_key,
                 f32_as_bytes(weight),
                 QuantType::F32,
                 rows,
                 cols,
                 Some(bias),
             )?;
-            let x_buf = self.state.upload_scratch("x", x)?;
-            let mut out_buf = match self.state.scratch_buf("out", batch * rows * 4) {
-                Ok(b) => b,
-                Err(e) => {
-                    self.state.return_scratch("x", x_buf);
-                    return Err(e);
-                }
-            };
-            let dw = self.state.weights.get(cache_key).unwrap();
-            let inner = self
-                .state
-                .stream
-                .quantized_linear(&mut out_buf, &x_buf, dw, dw.bias.as_ref())
-                .map_err(|e| format!("{e}"))
-                .and_then(|()| self.state.download_scratch(&out_buf, batch * rows));
-            self.state.return_scratch("x", x_buf);
-            self.state.return_scratch("out", out_buf);
-            inner
-        })();
-        match res {
-            Ok(y) => Ok(y),
-            Err(reason) => {
-                self.record_fallback(&format!("quantized_linear({reason})"));
-                Ok(linear_f32_cpu(x, batch, weight, rows, cols, Some(bias)))
+        }
+        let dw = self.state.weights.get(weight_key).unwrap();
+        match self
+            .state
+            .stream
+            .quantized_linear(out, x, dw, dw.bias.as_ref())
+        {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                self.record_fallback(&format!("quantized_linear({e})"));
+                let x_host = self.download_f32(x, batch * cols)?;
+                let y_host = linear_f32_cpu(&x_host, batch, weight, rows, cols, Some(bias));
+                self.state
+                    .stream
+                    .upload(out, f32_as_bytes(&y_host))
+                    .map_err(|ue| format!("upload fallback: {ue}"))
             }
         }
     }
 
-    pub fn embedding_lookup(
-        &mut self,
-        cache_key: &str,
-        table: &WeightMatrix,
-        ids: &[u32],
-    ) -> Result<Vec<f32>, String> {
-        let vocab_size = table.rows();
-        let hidden = table.cols();
-        let ids_i64: Vec<i64> = ids.iter().map(|&id| i64::from(id)).collect();
-        let res = (|| -> Result<Vec<f32>, String> {
-            self.state.ensure_weight(
-                cache_key,
-                table.raw_bytes(),
-                table.backend_quant_type(),
-                vocab_size,
-                hidden,
-                None,
-            )?;
-            let mut out_buf = self.state.scratch_buf("out", ids.len() * hidden * 4)?;
-            let dw = self.state.weights.get(cache_key).unwrap();
-            let inner = self
-                .state
-                .stream
-                .embedding_lookup(&mut out_buf, &ids_i64, dw)
-                .map_err(|e| format!("{e}"))
-                .and_then(|()| self.state.download_scratch(&out_buf, ids.len() * hidden));
-            self.state.return_scratch("out", out_buf);
-            inner
-        })();
-        match res {
-            Ok(out) => Ok(out),
-            Err(reason) => {
-                self.record_fallback(&format!("embedding_lookup({reason})"));
-                let mut out = vec![0.0f32; ids.len() * hidden];
-                for (t, &id) in ids.iter().enumerate() {
-                    let idx = id as usize;
-                    if idx >= vocab_size {
-                        return Err(format!(
-                            "text_encoder: token id {idx} >= vocab_size {vocab_size}"
-                        ));
-                    }
-                    table.row_f32(idx, &mut out[t * hidden..(t + 1) * hidden])?;
-                }
-                Ok(out)
-            }
-        }
-    }
-
-    pub fn rms_norm(
-        &mut self,
-        x: &[f32],
-        rows: usize,
-        dim: usize,
-        weight: Option<&[f32]>,
-        eps: f32,
-    ) -> Result<Vec<f32>, String> {
-        let ones;
-        let w = match weight {
-            Some(w) => w,
-            None => {
-                ones = vec![1.0f32; dim];
-                &ones
-            }
-        };
-        let res = (|| -> Result<Vec<f32>, String> {
-            let x_buf = self.state.upload_scratch("x", x)?;
-            let w_buf = match self.state.upload_scratch("norm_w", w) {
-                Ok(b) => b,
-                Err(e) => {
-                    self.state.return_scratch("x", x_buf);
-                    return Err(e);
-                }
-            };
-            let mut out_buf = match self.state.scratch_buf("out", rows * dim * 4) {
-                Ok(b) => b,
-                Err(e) => {
-                    self.state.return_scratch("x", x_buf);
-                    self.state.return_scratch("norm_w", w_buf);
-                    return Err(e);
-                }
-            };
-            let inner = self
-                .state
-                .stream
-                .rms_norm(&mut out_buf, &x_buf, &w_buf, eps)
-                .map_err(|e| format!("{e}"))
-                .and_then(|()| self.state.download_scratch(&out_buf, rows * dim));
-            self.state.return_scratch("x", x_buf);
-            self.state.return_scratch("norm_w", w_buf);
-            self.state.return_scratch("out", out_buf);
-            inner
-        })();
-        match res {
-            Ok(out) => Ok(out),
-            Err(reason) => {
-                self.record_fallback(&format!("rms_norm({reason})"));
-                Ok(rms_norm(x, rows, dim, weight, eps))
-            }
-        }
-    }
-
-    pub fn layer_norm_no_affine(
-        &mut self,
-        x: &[f32],
-        rows: usize,
-        dim: usize,
-        eps: f32,
-    ) -> Result<Vec<f32>, String> {
-        let ones = vec![1.0f32; dim];
-        let res = (|| -> Result<Vec<f32>, String> {
-            let x_buf = self.state.upload_scratch("x", x)?;
-            let w_buf = match self.state.upload_scratch("ones", &ones) {
-                Ok(b) => b,
-                Err(e) => {
-                    self.state.return_scratch("x", x_buf);
-                    return Err(e);
-                }
-            };
-            let mut out_buf = match self.state.scratch_buf("out", rows * dim * 4) {
-                Ok(b) => b,
-                Err(e) => {
-                    self.state.return_scratch("x", x_buf);
-                    self.state.return_scratch("ones", w_buf);
-                    return Err(e);
-                }
-            };
-            let inner = self
-                .state
-                .stream
-                .layer_norm(&mut out_buf, &x_buf, &w_buf, None, eps)
-                .map_err(|e| format!("{e}"))
-                .and_then(|()| self.state.download_scratch(&out_buf, rows * dim));
-            self.state.return_scratch("x", x_buf);
-            self.state.return_scratch("ones", w_buf);
-            self.state.return_scratch("out", out_buf);
-            inner
-        })();
-        match res {
-            Ok(out) => Ok(out),
-            Err(reason) => {
-                self.record_fallback(&format!("layer_norm({reason})"));
-                Ok(layer_norm_no_affine(x, rows, dim, eps))
-            }
-        }
-    }
-
+    /// Device-resident RMSNorm with cached weight vector.
     #[allow(clippy::too_many_arguments)]
-    pub fn rope_qk(
+    pub fn rms_norm_dev(
         &mut self,
-        q: &mut [f32],
-        k: &mut [f32],
+        w_key: &str,
+        weight: &[f32],
+        x: &DeviceBuffer,
+        rows: usize,
+        dim: usize,
+        eps: f32,
+        out: &mut DeviceBuffer,
+    ) -> Result<(), String> {
+        self.ensure_vec(w_key, weight)?;
+        let w_buf = self.state.vectors.get(w_key).unwrap();
+        match self.state.stream.rms_norm(out, x, w_buf, eps) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                self.record_fallback(&format!("rms_norm({e})"));
+                let x_host = self.download_f32(x, rows * dim)?;
+                let y_host = rms_norm(&x_host, rows, dim, Some(weight), eps);
+                self.state
+                    .stream
+                    .upload(out, f32_as_bytes(&y_host))
+                    .map_err(|ue| format!("upload fallback: {ue}"))
+            }
+        }
+    }
+
+    /// Device-resident non-affine LayerNorm using a cached ones vector.
+    pub fn layer_norm_no_affine_dev(
+        &mut self,
+        ones_key: &str,
+        x: &DeviceBuffer,
+        rows: usize,
+        dim: usize,
+        eps: f32,
+        out: &mut DeviceBuffer,
+    ) -> Result<(), String> {
+        if !self.state.has_vector(ones_key) {
+            let ones = vec![1.0f32; dim];
+            self.ensure_vec(ones_key, &ones)?;
+        }
+        let w_buf = self.state.vectors.get(ones_key).unwrap();
+        match self.state.stream.layer_norm(out, x, w_buf, None, eps) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                self.record_fallback(&format!("layer_norm({e})"));
+                let x_host = self.download_f32(x, rows * dim)?;
+                let y_host = layer_norm_no_affine(&x_host, rows, dim, eps);
+                self.state
+                    .stream
+                    .upload(out, f32_as_bytes(&y_host))
+                    .map_err(|ue| format!("upload fallback: {ue}"))
+            }
+        }
+    }
+
+    /// Device-resident RoPE on `q` and `k` in-place with cached `(cos, sin)` tables.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rope_qk_dev(
+        &mut self,
+        rope_key: &str,
+        cos: &[f32],
+        sin: &[f32],
+        q: &mut DeviceBuffer,
+        k: &mut DeviceBuffer,
         seq_len: usize,
         heads: usize,
         kv_heads: usize,
         head_dim: usize,
         neox: bool,
-        cos: &[f32],
-        sin: &[f32],
     ) -> Result<(), String> {
+        let (cos_arc, sin_arc) = self.ensure_rope_tables(rope_key, cos, sin);
         let positions: Vec<usize> = (0..seq_len).collect();
         let params = RopeParams {
             heads,
@@ -449,272 +511,487 @@ impl<'a> BackendSession<'a> {
             dim: head_dim,
             rope_dim: head_dim,
             neox,
-            cos: Arc::new(cos.to_vec()),
-            sin: Arc::new(sin.to_vec()),
+            cos: cos_arc,
+            sin: sin_arc,
         };
-        let res = (|| -> Result<(Vec<f32>, Vec<f32>), String> {
-            let mut q_buf = self.state.upload_scratch("q", q)?;
-            let mut k_buf = match self.state.upload_scratch("k", k) {
-                Ok(b) => b,
-                Err(e) => {
-                    self.state.return_scratch("q", q_buf);
-                    return Err(e);
-                }
-            };
-            let inner = self
-                .state
-                .stream
-                .rope(&mut q_buf, &mut k_buf, &positions, &params)
-                .map_err(|e| format!("{e}"))
-                .and_then(|()| {
-                    let q_out = self.state.download_scratch(&q_buf, q.len())?;
-                    let k_out = self.state.download_scratch(&k_buf, k.len())?;
-                    Ok((q_out, k_out))
-                });
-            self.state.return_scratch("q", q_buf);
-            self.state.return_scratch("k", k_buf);
-            inner
-        })();
-        match res {
-            Ok((q_out, k_out)) => {
-                q.copy_from_slice(&q_out);
-                k.copy_from_slice(&k_out);
-                Ok(())
-            }
-            Err(reason) => {
-                self.record_fallback(&format!("rope({reason})"));
+        match self.state.stream.rope(q, k, &positions, &params) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                self.record_fallback(&format!("rope({e})"));
+                let mut qh = self.download_f32(q, seq_len * heads * head_dim)?;
+                let mut kh = self.download_f32(k, seq_len * kv_heads * head_dim)?;
                 if neox {
-                    apply_neox_rope(q, seq_len, heads, head_dim, cos, sin);
-                    apply_neox_rope(k, seq_len, kv_heads, head_dim, cos, sin);
+                    apply_neox_rope(&mut qh, seq_len, heads, head_dim, cos, sin);
+                    apply_neox_rope(&mut kh, seq_len, kv_heads, head_dim, cos, sin);
                 } else {
-                    apply_complex_rope(q, seq_len, heads, head_dim, cos, sin);
-                    apply_complex_rope(k, seq_len, kv_heads, head_dim, cos, sin);
+                    apply_complex_rope(&mut qh, seq_len, heads, head_dim, cos, sin);
+                    apply_complex_rope(&mut kh, seq_len, kv_heads, head_dim, cos, sin);
                 }
-                Ok(())
-            }
-        }
-    }
-
-    pub fn swiglu(&mut self, gate: &[f32], up: &[f32]) -> Result<Vec<f32>, String> {
-        let n = gate.len();
-        let res = (|| -> Result<Vec<f32>, String> {
-            let g_buf = self.state.upload_scratch("gate", gate)?;
-            let u_buf = match self.state.upload_scratch("up", up) {
-                Ok(b) => b,
-                Err(e) => {
-                    self.state.return_scratch("gate", g_buf);
-                    return Err(e);
-                }
-            };
-            let mut out_buf = match self.state.scratch_buf("out", n * 4) {
-                Ok(b) => b,
-                Err(e) => {
-                    self.state.return_scratch("gate", g_buf);
-                    self.state.return_scratch("up", u_buf);
-                    return Err(e);
-                }
-            };
-            let inner = self
-                .state
-                .stream
-                .swiglu(&mut out_buf, &g_buf, &u_buf)
-                .map_err(|e| format!("{e}"))
-                .and_then(|()| self.state.download_scratch(&out_buf, n));
-            self.state.return_scratch("gate", g_buf);
-            self.state.return_scratch("up", u_buf);
-            self.state.return_scratch("out", out_buf);
-            inner
-        })();
-        match res {
-            Ok(out) => Ok(out),
-            Err(reason) => {
-                self.record_fallback(&format!("swiglu({reason})"));
-                let mut g = gate.to_vec();
-                crate::cpu_elementwise::swiglu(&mut g, up);
-                Ok(g)
-            }
-        }
-    }
-
-    pub fn silu_vec(&mut self, x: &[f32]) -> Result<Vec<f32>, String> {
-        if !self.state.stream.supports_arch_ops() {
-            self.record_fallback("activation.silu(supports_arch_ops=false)");
-            return Ok(x.iter().map(|&v| silu(v)).collect());
-        }
-        let n = x.len();
-        let res = (|| -> Result<Vec<f32>, String> {
-            let x_buf = self.state.upload_scratch("x", x)?;
-            let mut out_buf = match self.state.scratch_buf("out", n * 4) {
-                Ok(b) => b,
-                Err(e) => {
-                    self.state.return_scratch("x", x_buf);
-                    return Err(e);
-                }
-            };
-            let inner = self
-                .state
-                .stream
-                .activation(&mut out_buf, &x_buf, 0)
-                .map_err(|e| format!("{e}"))
-                .and_then(|()| self.state.download_scratch(&out_buf, n));
-            self.state.return_scratch("x", x_buf);
-            self.state.return_scratch("out", out_buf);
-            inner
-        })();
-        match res {
-            Ok(out) => Ok(out),
-            Err(reason) => {
-                self.record_fallback(&format!("activation.silu({reason})"));
-                Ok(x.iter().map(|&v| silu(v)).collect())
-            }
-        }
-    }
-
-    pub fn residual_add(&mut self, x: &mut [f32], residual: &[f32], scale: f32) -> Result<(), String> {
-        let n = x.len();
-        let res = (|| -> Result<Vec<f32>, String> {
-            let mut x_buf = self.state.upload_scratch("x", x)?;
-            let r_buf = match self.state.upload_scratch("res", residual) {
-                Ok(b) => b,
-                Err(e) => {
-                    self.state.return_scratch("x", x_buf);
-                    return Err(e);
-                }
-            };
-            let inner = self
-                .state
-                .stream
-                .residual_add(&mut x_buf, &r_buf, scale)
-                .map_err(|e| format!("{e}"))
-                .and_then(|()| self.state.download_scratch(&x_buf, n));
-            self.state.return_scratch("x", x_buf);
-            self.state.return_scratch("res", r_buf);
-            inner
-        })();
-        match res {
-            Ok(out) => {
-                x.copy_from_slice(&out);
-                Ok(())
-            }
-            Err(reason) => {
-                self.record_fallback(&format!("residual_add({reason})"));
-                for (dst, &r) in x.iter_mut().zip(residual.iter()) {
-                    *dst += r * scale;
-                }
-                Ok(())
+                self.state
+                    .stream
+                    .upload(q, f32_as_bytes(&qh))
+                    .map_err(|ue| format!("upload fallback: {ue}"))?;
+                self.state
+                    .stream
+                    .upload(k, f32_as_bytes(&kh))
+                    .map_err(|ue| format!("upload fallback: {ue}"))
             }
         }
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn attn_bidirectional(
+    pub fn attn_bidirectional_dev(
         &mut self,
-        q: &[f32],
-        k: &[f32],
-        v: &[f32],
+        q: &DeviceBuffer,
+        k: &DeviceBuffer,
+        v: &DeviceBuffer,
         seq_len: usize,
         n_heads: usize,
         n_kv_heads: usize,
         head_dim: usize,
-    ) -> Result<Vec<f32>, String> {
+        out: &mut DeviceBuffer,
+    ) -> Result<(), String> {
         let scale = 1.0 / (head_dim as f32).sqrt();
         let cu = [0i32, seq_len as i32];
-        let elems = seq_len * n_heads * head_dim;
-        let res = (|| -> Result<Vec<f32>, String> {
-            let q_buf = self.state.upload_scratch("q", q)?;
-            let k_buf = match self.state.upload_scratch("k", k) {
-                Ok(b) => b,
-                Err(e) => {
-                    self.state.return_scratch("q", q_buf);
-                    return Err(e);
+        match self.state.stream.attn_encoder(
+            out, q, k, v, &cu, 1, seq_len, n_heads, n_kv_heads, head_dim, scale, None, None,
+        ) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                self.record_fallback(&format!("attn_encoder({e})"));
+                let qh = self.download_f32(q, seq_len * n_heads * head_dim)?;
+                let kh = self.download_f32(k, seq_len * n_kv_heads * head_dim)?;
+                let vh = self.download_f32(v, seq_len * n_kv_heads * head_dim)?;
+                let yh = multihead_attention(&qh, &kh, &vh, seq_len, n_heads, n_kv_heads, head_dim, None, false);
+                self.state
+                    .stream
+                    .upload(out, f32_as_bytes(&yh))
+                    .map_err(|ue| format!("upload fallback: {ue}"))
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn attn_causal_dev(
+        &mut self,
+        q: &DeviceBuffer,
+        k: &DeviceBuffer,
+        v: &DeviceBuffer,
+        seq_len: usize,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        valid_mask: Option<&[bool]>,
+        out: &mut DeviceBuffer,
+    ) -> Result<(), String> {
+        let scale = 1.0 / (head_dim as f32).sqrt();
+        let mask_u8: Option<Vec<u8>> = valid_mask.map(|m| m.iter().map(|&b| u8::from(b)).collect());
+        match self.state.stream.attn_encoder_causal(
+            out,
+            q,
+            k,
+            v,
+            seq_len,
+            n_heads,
+            n_kv_heads,
+            head_dim,
+            scale,
+            mask_u8.as_deref(),
+        ) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                self.record_fallback(&format!("attn_encoder_causal({e})"));
+                let qh = self.download_f32(q, seq_len * n_heads * head_dim)?;
+                let kh = self.download_f32(k, seq_len * n_kv_heads * head_dim)?;
+                let vh = self.download_f32(v, seq_len * n_kv_heads * head_dim)?;
+                let yh = multihead_attention(
+                    &qh, &kh, &vh, seq_len, n_heads, n_kv_heads, head_dim, valid_mask, true,
+                );
+                self.state
+                    .stream
+                    .upload(out, f32_as_bytes(&yh))
+                    .map_err(|ue| format!("upload fallback: {ue}"))
+            }
+        }
+    }
+
+    pub fn swiglu_dev(
+        &mut self,
+        gate: &DeviceBuffer,
+        up: &DeviceBuffer,
+        elems: usize,
+        out: &mut DeviceBuffer,
+    ) -> Result<(), String> {
+        match self.state.stream.swiglu(out, gate, up) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                self.record_fallback(&format!("swiglu({e})"));
+                let mut g = self.download_f32(gate, elems)?;
+                let u = self.download_f32(up, elems)?;
+                crate::cpu_elementwise::swiglu(&mut g, &u);
+                self.state
+                    .stream
+                    .upload(out, f32_as_bytes(&g))
+                    .map_err(|ue| format!("upload fallback: {ue}"))
+            }
+        }
+    }
+
+    pub fn silu_dev(
+        &mut self,
+        x: &DeviceBuffer,
+        elems: usize,
+        out: &mut DeviceBuffer,
+    ) -> Result<(), String> {
+        if self.state.stream.supports_arch_ops() {
+            match self.state.stream.activation(out, x, 0) {
+                Ok(()) => return Ok(()),
+                Err(e) => self.record_fallback(&format!("activation.silu({e})")),
+            }
+        } else {
+            self.record_fallback("activation.silu(supports_arch_ops=false)");
+        }
+        let mut h = self.download_f32(x, elems)?;
+        for v in &mut h {
+            *v = silu(*v);
+        }
+        self.state
+            .stream
+            .upload(out, f32_as_bytes(&h))
+            .map_err(|ue| format!("upload fallback: {ue}"))
+    }
+
+    pub fn residual_add_dev(
+        &mut self,
+        x: &mut DeviceBuffer,
+        residual: &DeviceBuffer,
+        elems: usize,
+        scale: f32,
+    ) -> Result<(), String> {
+        match self.state.stream.residual_add(x, residual, scale) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                self.record_fallback(&format!("residual_add({e})"));
+                let mut xh = self.download_f32(x, elems)?;
+                let rh = self.download_f32(residual, elems)?;
+                for (a, &b) in xh.iter_mut().zip(rh.iter()) {
+                    *a += b * scale;
                 }
-            };
-            let v_buf = match self.state.upload_scratch("v", v) {
-                Ok(b) => b,
-                Err(e) => {
-                    self.state.return_scratch("q", q_buf);
-                    self.state.return_scratch("k", k_buf);
-                    return Err(e);
+                self.state
+                    .stream
+                    .upload(x, f32_as_bytes(&xh))
+                    .map_err(|ue| format!("upload fallback: {ue}"))
+            }
+        }
+    }
+
+    /// Device-resident AdaLN row modulation: `out[r, c] = x[r, c] * (1.0 + scale[c])`.
+    pub fn adaln_modulate_dev(
+        &mut self,
+        out: &mut DeviceBuffer,
+        x: &DeviceBuffer,
+        scale: &DeviceBuffer,
+        rows: usize,
+        dim: usize,
+    ) -> Result<(), String> {
+        match self.state.stream.adaln_modulate(out, x, scale, rows, dim) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                self.record_fallback(&format!("adaln_modulate({e})"));
+                let mut xh = self.download_f32(x, rows * dim)?;
+                let sh = self.download_f32(scale, dim)?;
+                for r in 0..rows {
+                    for c in 0..dim {
+                        xh[r * dim + c] *= 1.0 + sh[c];
+                    }
                 }
-            };
-            let mut out_buf = match self.state.scratch_buf("out", elems * 4) {
-                Ok(b) => b,
-                Err(e) => {
-                    self.state.return_scratch("q", q_buf);
-                    self.state.return_scratch("k", k_buf);
-                    self.state.return_scratch("v", v_buf);
-                    return Err(e);
+                self.state
+                    .stream
+                    .upload(out, f32_as_bytes(&xh))
+                    .map_err(|ue| format!("upload fallback: {ue}"))
+            }
+        }
+    }
+
+    /// Device-resident in-place AdaLN gated residual: `x[r, c] += tanh(gate[c]) * branch[r, c]`.
+    pub fn tanh_gate_residual_dev(
+        &mut self,
+        x: &mut DeviceBuffer,
+        branch: &DeviceBuffer,
+        gate: &DeviceBuffer,
+        rows: usize,
+        dim: usize,
+    ) -> Result<(), String> {
+        match self
+            .state
+            .stream
+            .tanh_gate_residual(x, branch, gate, rows, dim)
+        {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                self.record_fallback(&format!("tanh_gate_residual({e})"));
+                let mut xh = self.download_f32(x, rows * dim)?;
+                let bh = self.download_f32(branch, rows * dim)?;
+                let gh = self.download_f32(gate, dim)?;
+                for r in 0..rows {
+                    for c in 0..dim {
+                        xh[r * dim + c] += gh[c].tanh() * bh[r * dim + c];
+                    }
                 }
-            };
-            let inner = self
+                self.state
+                    .stream
+                    .upload(x, f32_as_bytes(&xh))
+                    .map_err(|ue| format!("upload fallback: {ue}"))
+            }
+        }
+    }
+
+    /// Device-resident 2D convolution on NCHW `[c_in, h, w]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn conv2d_nchw_dev(
+        &mut self,
+        w_key: &str,
+        weight: &[f32],
+        b_key: &str,
+        bias: &[f32],
+        x: &DeviceBuffer,
+        c_in: usize,
+        h: usize,
+        w: usize,
+        c_out: usize,
+        kh: usize,
+        kw: usize,
+        pad: usize,
+        out: &mut DeviceBuffer,
+    ) -> Result<(), String> {
+        self.ensure_vec(w_key, weight)?;
+        self.ensure_vec(b_key, bias)?;
+        let wb = self.state.vectors.get(w_key).unwrap();
+        let bb = self.state.vectors.get(b_key).unwrap();
+        match self
+            .state
+            .stream
+            .conv2d_nchw(out, x, wb, bb, c_in, h, w, c_out, kh, kw, pad)
+        {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                self.record_fallback(&format!("conv2d_nchw({e})"));
+                let xh = self.download_f32(x, c_in * h * w)?;
+                let yh = conv2d_nchw(&xh, c_in, h, w, weight, bias, c_out, kh, kw, pad);
+                self.state
+                    .stream
+                    .upload(out, f32_as_bytes(&yh))
+                    .map_err(|ue| format!("upload fallback: {ue}"))
+            }
+        }
+    }
+
+    /// Device-resident GroupNorm on NCHW `[c, h, w]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn group_norm_nchw_dev(
+        &mut self,
+        w_key: &str,
+        weight: &[f32],
+        b_key: &str,
+        bias: &[f32],
+        x: &DeviceBuffer,
+        c: usize,
+        h: usize,
+        w: usize,
+        num_groups: usize,
+        eps: f32,
+        out: &mut DeviceBuffer,
+    ) -> Result<(), String> {
+        self.ensure_vec(w_key, weight)?;
+        self.ensure_vec(b_key, bias)?;
+        let wb = self.state.vectors.get(w_key).unwrap();
+        let bb = self.state.vectors.get(b_key).unwrap();
+        match self
+            .state
+            .stream
+            .group_norm_nchw(out, x, wb, bb, c, h, w, num_groups, eps)
+        {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                self.record_fallback(&format!("group_norm_nchw({e})"));
+                let xh = self.download_f32(x, c * h * w)?;
+                let yh = group_norm_nchw(&xh, c, h, w, num_groups, weight, bias, eps);
+                self.state
+                    .stream
+                    .upload(out, f32_as_bytes(&yh))
+                    .map_err(|ue| format!("upload fallback: {ue}"))
+            }
+        }
+    }
+
+    /// Device-resident nearest-neighbor 2x upsampling on NCHW `[c, h, w]`.
+    pub fn upsample_nearest_2x_dev(
+        &mut self,
+        x: &DeviceBuffer,
+        c: usize,
+        h: usize,
+        w: usize,
+        out: &mut DeviceBuffer,
+    ) -> Result<(), String> {
+        match self.state.stream.upsample_nearest_2x(out, x, c, h, w) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                self.record_fallback(&format!("upsample_nearest_2x({e})"));
+                let xh = self.download_f32(x, c * h * w)?;
+                let yh = upsample_nearest_2x(&xh, c, h, w);
+                self.state
+                    .stream
+                    .upload(out, f32_as_bytes(&yh))
+                    .map_err(|ue| format!("upload fallback: {ue}"))
+            }
+        }
+    }
+
+    /// Device-resident copy of a float range (`dst[dst_elem..dst_elem+count] = src[src_elem..src_elem+count]`).
+    pub fn copy_f32_range(
+        &mut self,
+        dst: &mut DeviceBuffer,
+        dst_elem: usize,
+        src: &DeviceBuffer,
+        src_elem: usize,
+        count: usize,
+    ) -> Result<(), String> {
+        if count == 0 {
+            return Ok(());
+        }
+        match self
+            .state
+            .stream
+            .copy_range(dst, dst_elem * 4, src, src_elem * 4, count * 4)
+        {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                self.record_fallback(&format!("copy_range({e})"));
+                let mut dst_h = self.download_f32(dst, dst.size / 4)?;
+                let src_h = self.download_f32(src, src.size / 4)?;
+                dst_h[dst_elem..dst_elem + count]
+                    .copy_from_slice(&src_h[src_elem..src_elem + count]);
+                self.state
+                    .stream
+                    .upload(dst, f32_as_bytes(&dst_h))
+                    .map_err(|ue| format!("upload fallback: {ue}"))
+            }
+        }
+    }
+
+    /// Overwrites rows `start_row..end_row` of `dst` with a cached device vector `vec_key`.
+    pub fn fill_rows_from_cached(
+        &mut self,
+        dst: &mut DeviceBuffer,
+        start_row: usize,
+        end_row: usize,
+        row_dim: usize,
+        vec_key: &str,
+        vec_data: &[f32],
+    ) -> Result<(), String> {
+        if start_row >= end_row {
+            return Ok(());
+        }
+        self.ensure_vec(vec_key, vec_data)?;
+        let src = self.state.vectors.get(vec_key).unwrap();
+        for r in start_row..end_row {
+            match self
                 .state
                 .stream
-                .attn_encoder(
-                    &mut out_buf,
-                    &q_buf,
-                    &k_buf,
-                    &v_buf,
-                    &cu,
-                    1,
-                    seq_len,
-                    n_heads,
-                    n_kv_heads,
-                    head_dim,
-                    scale,
-                    None,
-                    None,
-                )
-                .map_err(|e| format!("{e}"))
-                .and_then(|()| self.state.download_scratch(&out_buf, elems));
-            self.state.return_scratch("q", q_buf);
-            self.state.return_scratch("k", k_buf);
-            self.state.return_scratch("v", v_buf);
-            self.state.return_scratch("out", out_buf);
-            inner
-        })();
-        match res {
-            Ok(out) => Ok(out),
-            Err(reason) => {
-                self.record_fallback(&format!("attn_encoder({reason})"));
-                Ok(multihead_attention(
-                    q, k, v, seq_len, n_heads, n_kv_heads, head_dim, None, false,
-                ))
+                .copy_range(dst, r * row_dim * 4, src, 0, row_dim * 4)
+            {
+                Ok(()) => {}
+                Err(e) => {
+                    self.record_fallback(&format!("copy_range({e})"));
+                    let mut dst_h = self.download_f32(dst, dst.size / 4)?;
+                    for rr in start_row..end_row {
+                        dst_h[rr * row_dim..(rr + 1) * row_dim].copy_from_slice(vec_data);
+                    }
+                    return self
+                        .state
+                        .stream
+                        .upload(dst, f32_as_bytes(&dst_h))
+                        .map_err(|ue| format!("upload fallback: {ue}"));
+                }
             }
+        }
+        Ok(())
+    }
+
+    /// Device-resident 2D float matrix transpose: `out[c, r] = x[r, c]`.
+    pub fn transpose_2d_dev(
+        &mut self,
+        x: &DeviceBuffer,
+        rows: usize,
+        cols: usize,
+        out: &mut DeviceBuffer,
+    ) -> Result<(), String> {
+        match self.state.stream.transpose_2d(out, x, rows, cols) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                self.record_fallback(&format!("transpose_2d({e})"));
+                let xh = self.download_f32(x, rows * cols)?;
+                let mut yh = vec![0.0f32; rows * cols];
+                for r in 0..rows {
+                    for c in 0..cols {
+                        yh[c * rows + r] = xh[r * cols + c];
+                    }
+                }
+                self.state
+                    .stream
+                    .upload(out, f32_as_bytes(&yh))
+                    .map_err(|ue| format!("upload fallback: {ue}"))
+            }
+        }
+    }
+
+    /// Device-resident slice of `rows` rows from `src` starting at row `row_off`, width `dim`.
+    /// Note: uses `copy_range` with zero host bounce.
+    pub fn slice_vec_dev(
+        &mut self,
+        src: &DeviceBuffer,
+        elem_off: usize,
+        count: usize,
+        out: &mut DeviceBuffer,
+    ) -> Result<(), String> {
+        self.copy_f32_range(out, 0, src, elem_off, count)
+    }
+
+    /// Drops host copies of `linear`'s weight bytes once uploaded into `DeviceState` on a non-host-sharing device.
+    pub fn maybe_drop_host_linear(&self, key: &str, linear: &Linear) {
+        if !self.shares_host_memory() && self.state.has_weight(key) {
+            linear.weight.release_host();
         }
     }
 }
 
+/// Host payload storage that can be freed once a weight is resident on a non-host-sharing device.
+enum HostWeightData {
+    F32(Vec<f32>),
+    BF16(Vec<u16>),
+    Quantized { qtype: QType, raw: Vec<u8> },
+    Released,
+}
+
 /// Matrix storage in exact `F32`, `BF16`, or GGML block-quantized `Q8_0` / `Q4_K`.
-pub enum WeightMatrix {
-    F32 {
-        name: String,
-        rows: usize,
-        cols: usize,
-        data: Vec<f32>,
-    },
-    BF16 {
-        name: String,
-        rows: usize,
-        cols: usize,
-        data: Vec<u16>,
-    },
-    Quantized {
-        name: String,
-        rows: usize,
-        cols: usize,
-        qtype: QType,
-        raw: Vec<u8>,
-    },
+/// Host bytes live inside a `Mutex` so they can be dropped cleanly once uploaded to a discrete GPU.
+pub struct WeightMatrix {
+    name: String,
+    rows: usize,
+    cols: usize,
+    qtype: QuantType,
+    host: Mutex<HostWeightData>,
 }
 
 impl WeightMatrix {
     pub fn from_bf16_bits(name: &str, data: Vec<u16>, rows: usize, cols: usize) -> Self {
         assert_eq!(data.len(), rows * cols);
-        Self::BF16 {
+        Self {
             name: name.to_owned(),
             rows,
             cols,
-            data,
+            qtype: QuantType::BF16,
+            host: Mutex::new(HostWeightData::BF16(data)),
         }
     }
 
@@ -724,133 +1001,159 @@ impl WeightMatrix {
         assert_eq!(data.len(), rows * cols);
         if quant == WeightQuant::BF16 {
             let bits = data.into_iter().map(|v| bf16::from_f32(v).to_bits()).collect();
-            return Self::BF16 {
-                name: name.to_owned(),
-                rows,
-                cols,
-                data: bits,
-            };
+            return Self::from_bf16_bits(name, bits, rows, cols);
         }
         let target = match quant {
             WeightQuant::F32 | WeightQuant::BF16 => None,
             WeightQuant::Q8_0 => Some(QType::Q8_0),
             WeightQuant::Q4K => Some(QType::Q4K),
         };
-        if let Some(qtype) = target {
-            if cols.is_multiple_of(qtype.block_elements()) {
-                let mut raw = Vec::with_capacity(rows * qtype.row_bytes(cols));
+        if let Some(qt) = target {
+            if cols.is_multiple_of(qt.block_elements()) {
+                let mut raw = Vec::with_capacity(rows * qt.row_bytes(cols));
                 for r in 0..rows {
-                    quantize_row(qtype, &data[r * cols..(r + 1) * cols], &mut raw);
+                    quantize_row(qt, &data[r * cols..(r + 1) * cols], &mut raw);
                 }
-                return Self::Quantized {
+                let bq = match qt {
+                    QType::Q8_0 => QuantType::Q8_0,
+                    QType::Q4K => QuantType::Q4_K,
+                    QType::Q4_0 => QuantType::Q4_0,
+                    QType::Q4_1 => QuantType::Q4_1,
+                    QType::Q5_0 => QuantType::Q5_0,
+                    QType::Q5_1 => QuantType::Q5_1,
+                    QType::Q2K => QuantType::Q2_K,
+                    QType::Q3K => QuantType::Q3_K,
+                    QType::Q5K => QuantType::Q5_K,
+                    QType::Q6K => QuantType::Q6_K,
+                    QType::Mxfp4 => QuantType::Mxfp4,
+                    QType::Nvfp4 => QuantType::NvFp4,
+                };
+                return Self {
                     name: name.to_owned(),
                     rows,
                     cols,
-                    qtype,
-                    raw,
+                    qtype: bq,
+                    host: Mutex::new(HostWeightData::Quantized { qtype: qt, raw }),
                 };
             }
         }
-        Self::F32 {
+        Self {
             name: name.to_owned(),
             rows,
             cols,
-            data,
+            qtype: QuantType::F32,
+            host: Mutex::new(HostWeightData::F32(data)),
         }
     }
 
     pub fn rows(&self) -> usize {
-        match self {
-            Self::F32 { rows, .. } | Self::BF16 { rows, .. } | Self::Quantized { rows, .. } => *rows,
-        }
+        self.rows
     }
 
     pub fn cols(&self) -> usize {
-        match self {
-            Self::F32 { cols, .. } | Self::BF16 { cols, .. } | Self::Quantized { cols, .. } => *cols,
-        }
+        self.cols
     }
 
     pub fn name(&self) -> &str {
-        match self {
-            Self::F32 { name, .. } | Self::BF16 { name, .. } | Self::Quantized { name, .. } => name,
-        }
+        &self.name
     }
 
     pub fn backend_quant_type(&self) -> QuantType {
-        match self {
-            Self::F32 { .. } => QuantType::F32,
-            Self::BF16 { .. } => QuantType::BF16,
-            Self::Quantized {
-                qtype: QType::Q8_0, ..
-            } => QuantType::Q8_0,
-            Self::Quantized {
-                qtype: QType::Q4K, ..
-            } => QuantType::Q4_K,
-            Self::Quantized { qtype, .. } => match qtype {
-                QType::Q4_0 => QuantType::Q4_0,
-                QType::Q4_1 => QuantType::Q4_1,
-                QType::Q5_0 => QuantType::Q5_0,
-                QType::Q5_1 => QuantType::Q5_1,
-                QType::Q2K => QuantType::Q2_K,
-                QType::Q3K => QuantType::Q3_K,
-                QType::Q5K => QuantType::Q5_K,
-                QType::Q6K => QuantType::Q6_K,
-                QType::Mxfp4 => QuantType::Mxfp4,
-                QType::Nvfp4 => QuantType::NvFp4,
-                QType::Q8_0 | QType::Q4K => unreachable!(),
-            },
-        }
+        self.qtype
     }
 
-    pub fn raw_bytes(&self) -> &[u8] {
-        match self {
-            Self::F32 { data, .. } => f32_as_bytes(data),
-            Self::BF16 { data, .. } => u16_as_bytes(data),
-            Self::Quantized { raw, .. } => raw,
+    /// Drops the host copy of this matrix (returns bytes freed). Returns 0 if already released.
+    pub fn release_host(&self) -> usize {
+        let mut guard = self
+            .host
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let bytes = match &*guard {
+            HostWeightData::F32(v) => v.len() * 4,
+            HostWeightData::BF16(v) => v.len() * 2,
+            HostWeightData::Quantized { raw, .. } => raw.len(),
+            HostWeightData::Released => 0,
+        };
+        *guard = HostWeightData::Released;
+        bytes
+    }
+
+    pub fn is_host_released(&self) -> bool {
+        matches!(
+            *self
+                .host
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            HostWeightData::Released
+        )
+    }
+
+    pub fn with_raw_bytes<R>(&self, f: impl FnOnce(&[u8]) -> R) -> Result<R, String> {
+        let guard = self
+            .host
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match &*guard {
+            HostWeightData::F32(data) => Ok(f(f32_as_bytes(data))),
+            HostWeightData::BF16(data) => Ok(f(u16_as_bytes(data))),
+            HostWeightData::Quantized { raw, .. } => Ok(f(raw)),
+            HostWeightData::Released => Err(format!(
+                "weight '{}': host copy was already released after device upload",
+                self.name
+            )),
         }
     }
 
     /// Dequantizes row `r` into `dst` (length `self.cols()`).
     pub fn row_f32(&self, r: usize, dst: &mut [f32]) -> Result<(), String> {
-        match self {
-            Self::F32 { cols, data, .. } => {
-                dst.copy_from_slice(&data[r * cols..(r + 1) * cols]);
+        let guard = self
+            .host
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match &*guard {
+            HostWeightData::F32(data) => {
+                dst.copy_from_slice(&data[r * self.cols..(r + 1) * self.cols]);
                 Ok(())
             }
-            Self::BF16 { cols, data, .. } => {
-                let src = &data[r * cols..(r + 1) * cols];
+            HostWeightData::BF16(data) => {
+                let src = &data[r * self.cols..(r + 1) * self.cols];
                 for (d, &bits) in dst.iter_mut().zip(src.iter()) {
                     *d = bf16::from_bits(bits).to_f32();
                 }
                 Ok(())
             }
-            Self::Quantized {
-                cols, qtype, raw, ..
-            } => {
-                let rb = qtype.row_bytes(*cols);
+            HostWeightData::Quantized { qtype, raw } => {
+                let rb = qtype.row_bytes(self.cols);
                 let slice = &raw[r * rb..(r + 1) * rb];
-                let decoded = crate::compute::dequantize(slice, qtype.ggml_id(), *cols)?;
+                let decoded = crate::compute::dequantize(slice, qtype.ggml_id(), self.cols)?;
                 dst.copy_from_slice(&decoded);
                 Ok(())
             }
+            HostWeightData::Released => Err(format!(
+                "weight '{}': host copy was already released after device upload",
+                self.name
+            )),
         }
     }
 
     /// Computes `out[b, r] = dot(x[b], W[r]) + bias[r]` for `x` shaped `[batch, cols]`.
     pub fn linear_cpu(&self, x: &[f32], batch: usize, bias: Option<&[f32]>) -> Result<Vec<f32>, String> {
-        let rows = self.rows();
-        let cols = self.cols();
+        let rows = self.rows;
+        let cols = self.cols;
         if x.len() != batch * cols {
             return Err(format!(
                 "linear '{}': input length {} != batch({batch}) * cols({cols})",
-                self.name(),
+                self.name,
                 x.len()
             ));
         }
-        match self {
-            Self::F32 { data, .. } => Ok(linear_f32_cpu(x, batch, data, rows, cols, bias)),
-            Self::BF16 { data, .. } => {
+        let guard = self
+            .host
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match &*guard {
+            HostWeightData::F32(data) => Ok(linear_f32_cpu(x, batch, data, rows, cols, bias)),
+            HostWeightData::BF16(data) => {
                 let mut out = vec![0.0f32; batch * rows];
                 out.par_chunks_mut(rows).enumerate().for_each(|(b, out_row)| {
                     let xb = &x[b * cols..(b + 1) * cols];
@@ -865,7 +1168,7 @@ impl WeightMatrix {
                 });
                 Ok(out)
             }
-            Self::Quantized { qtype, raw, .. } => {
+            HostWeightData::Quantized { qtype, raw } => {
                 let rb = qtype.row_bytes(cols);
                 let gid = qtype.ggml_id();
                 let row_results: Result<Vec<Vec<f32>>, String> = (0..rows)
@@ -890,6 +1193,10 @@ impl WeightMatrix {
                 }
                 Ok(out)
             }
+            HostWeightData::Released => Err(format!(
+                "linear '{}': host copy was already released after device upload",
+                self.name
+            )),
         }
     }
 }
@@ -929,18 +1236,15 @@ impl Linear {
         self.weight.linear_cpu(x, batch, self.bias.as_deref())
     }
 
-    /// Runs linear projection using the persistent [`BackendSession`] cache key when present.
-    pub fn forward_session(
+    pub fn forward_dev(
         &self,
         cache_key: &str,
-        x: &[f32],
+        x: &DeviceBuffer,
         batch: usize,
-        session: Option<&mut BackendSession<'_>>,
-    ) -> Result<Vec<f32>, String> {
-        match session {
-            Some(s) => s.linear(cache_key, self, x, batch),
-            None => self.forward(x, batch),
-        }
+        out: &mut DeviceBuffer,
+        session: &mut BackendSession<'_>,
+    ) -> Result<(), String> {
+        session.linear_dev(cache_key, self, x, batch, out)
     }
 }
 

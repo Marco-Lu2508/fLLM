@@ -1,14 +1,17 @@
 //! Pure-Rust Qwen3 text encoder for diffusion pipelines (`text_encoder/` in diffusers layout).
 //!
 //! Consumes and validates EVERY tensor in `text_encoder/` (`embed_tokens`, all transformer
-//! layers including Q/K RMSNorm, and `model.norm.weight`).
+//! layers including Q/K RMSNorm, and `norm.weight` / `model.norm.weight`).
 //!
 //! Matches `ZImagePipeline._encode_prompt`, which extracts `hidden_states[-2]` — the output
-//! of layer `num_hidden_layers - 2` (before the final layer and before `model.norm`), filtered
+//! of layer `num_hidden_layers - 2` (before the final layer and before final norm), filtered
 //! to tokens where `attention_mask == true`.
 //!
 //! With right padding (`[true..., false...]`) and causal masking, valid tokens never attend
 //! to trailing padding positions, so only the valid prefix is evaluated.
+//!
+//! On the device path, activations stay on the device across all layers: zero float uploads
+//! and exactly one download at the end of prompt encoding.
 
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -100,7 +103,10 @@ impl Qwen3TextEncoder {
         } else if store.contains("embed_tokens.weight") {
             ""
         } else {
-            return Err("text_encoder: missing required tensor 'model.embed_tokens.weight' (or 'embed_tokens.weight')".to_owned());
+            return Err(
+                "text_encoder: missing required tensor 'model.embed_tokens.weight' (or 'embed_tokens.weight')"
+                    .to_owned(),
+            );
         };
         let embed_quant = if quant == WeightQuant::BF16 {
             WeightQuant::BF16
@@ -164,6 +170,35 @@ impl Qwen3TextEncoder {
         })
     }
 
+    /// Drops host copies of all linear & embedding weight matrices (returns bytes freed).
+    /// Only call after the weights are resident on a non-host-sharing device.
+    pub fn release_host_weights(&self) -> usize {
+        let mut freed = self.embed_tokens.release_host();
+        for l in &self.layers {
+            freed += l.q_proj.weight.release_host();
+            freed += l.k_proj.weight.release_host();
+            freed += l.v_proj.weight.release_host();
+            freed += l.o_proj.weight.release_host();
+            freed += l.gate_proj.weight.release_host();
+            freed += l.up_proj.weight.release_host();
+            freed += l.down_proj.weight.release_host();
+        }
+        freed
+    }
+
+    pub fn is_host_released(&self) -> bool {
+        self.embed_tokens.is_host_released()
+            && self.layers.iter().all(|l| {
+                l.q_proj.weight.is_host_released()
+                    && l.k_proj.weight.is_host_released()
+                    && l.v_proj.weight.is_host_released()
+                    && l.o_proj.weight.is_host_released()
+                    && l.gate_proj.weight.is_host_released()
+                    && l.up_proj.weight.is_host_released()
+                    && l.down_proj.weight.is_host_released()
+            })
+    }
+
     /// Runs Qwen3 in NeoX (split-half) RoPE layout and returns `hidden_states[-2]`
     /// filtered to the valid (masked-in) positions, shaped `[valid_len, hidden_size]`.
     pub fn encode_penultimate(
@@ -178,15 +213,14 @@ impl Qwen3TextEncoder {
             None => None,
         };
         let mut session = dev.as_mut().map(|s| BackendSession::new(s, tracker));
-        self.encode_penultimate_with_session(input_ids, attention_mask, session.as_mut(), tracker)
+        self.encode_penultimate_with_session(input_ids, attention_mask, session.as_mut())
     }
 
     pub fn encode_penultimate_with_session(
         &self,
         input_ids: &[u32],
         attention_mask: &[bool],
-        mut session: Option<&mut BackendSession<'_>>,
-        tracker: &Mutex<DeviceTracker>,
+        session: Option<&mut BackendSession<'_>>,
     ) -> Result<(usize, Vec<f32>), String> {
         let cfg = &self.config;
         let full_len = input_ids.len();
@@ -197,8 +231,7 @@ impl Qwen3TextEncoder {
             ));
         }
 
-        // Trim trailing padding positions: under causal masking, tokens before trailing `false`
-        // entries can never attend to those padded positions.
+        // Trim trailing padding positions: under causal masking, valid tokens never attend to them.
         let active_len = attention_mask
             .iter()
             .rposition(|&keep| keep)
@@ -210,29 +243,6 @@ impl Qwen3TextEncoder {
         let active_mask = &attention_mask[..active_len];
         let all_valid = active_mask.iter().all(|&keep| keep);
         let mask_opt = if all_valid { None } else { Some(active_mask) };
-
-        let mut hidden = match session.as_deref_mut() {
-            Some(s) => s.embedding_lookup(
-                "text_encoder.embed_tokens",
-                &self.embed_tokens,
-                active_ids,
-            )?,
-            None => {
-                let mut h = vec![0.0f32; active_len * cfg.hidden_size];
-                for (t, &id) in active_ids.iter().enumerate() {
-                    let idx = id as usize;
-                    if idx >= cfg.vocab_size {
-                        return Err(format!(
-                            "text_encoder: token id {idx} >= vocab_size {}",
-                            cfg.vocab_size
-                        ));
-                    }
-                    self.embed_tokens
-                        .row_f32(idx, &mut h[t * cfg.hidden_size..(t + 1) * cfg.hidden_size])?;
-                }
-                h
-            }
-        };
 
         // Precompute split-half NeoX RoPE (cos, sin) matching HF Qwen3RotaryEmbedding.
         let half = cfg.head_dim / 2;
@@ -247,126 +257,217 @@ impl Qwen3TextEncoder {
             }
         }
 
-        // `Backend::Stream` has `attn_encoder` (bidirectional) and `attention_paged` (KV-cache),
-        // but no causal masked self-attention primitive without a KV cache.
-        if let Ok(mut tr) = tracker.lock() {
-            tr.record_cpu_fallback("text_encoder.attention_causal");
-        }
-
-        // `hidden_states[-2]` is the output of layer `num_hidden_layers - 2` (before last layer and model.norm).
         let stop_after = cfg.num_hidden_layers.saturating_sub(1);
-        for (li, layer) in self.layers[..stop_after].iter().enumerate() {
-            let p = format!("text_encoder.layer.{li}");
-            let norm1 = match session.as_deref_mut() {
-                Some(s) => s.rms_norm(
-                    &hidden,
-                    active_len,
-                    cfg.hidden_size,
-                    Some(&layer.input_layernorm),
-                    cfg.rms_norm_eps,
-                )?,
-                None => rms_norm(
-                    &hidden,
-                    active_len,
-                    cfg.hidden_size,
-                    Some(&layer.input_layernorm),
-                    cfg.rms_norm_eps,
-                ),
-            };
-            let mut q = layer.q_proj.forward_session(&format!("{p}.q_proj"), &norm1, active_len, session.as_deref_mut())?;
-            let mut k = layer.k_proj.forward_session(&format!("{p}.k_proj"), &norm1, active_len, session.as_deref_mut())?;
-            let v = layer.v_proj.forward_session(&format!("{p}.v_proj"), &norm1, active_len, session.as_deref_mut())?;
 
-            q = match session.as_deref_mut() {
-                Some(s) => s.rms_norm(&q, active_len * cfg.num_attention_heads, cfg.head_dim, Some(&layer.q_norm), cfg.rms_norm_eps)?,
-                None => rms_norm(&q, active_len * cfg.num_attention_heads, cfg.head_dim, Some(&layer.q_norm), cfg.rms_norm_eps),
-            };
-            k = match session.as_deref_mut() {
-                Some(s) => s.rms_norm(&k, active_len * cfg.num_key_value_heads, cfg.head_dim, Some(&layer.k_norm), cfg.rms_norm_eps)?,
-                None => rms_norm(&k, active_len * cfg.num_key_value_heads, cfg.head_dim, Some(&layer.k_norm), cfg.rms_norm_eps),
-            };
+        let hidden = if let Some(s) = session {
+            // Fully device-resident path: 0 float uploads, 1 download at the end.
+            let mut h_dev =
+                s.embedding_lookup_dev("text_encoder.embed_tokens", &self.embed_tokens, active_ids)?;
+            let q_dim = cfg.num_attention_heads * cfg.head_dim;
+            let kv_dim = cfg.num_key_value_heads * cfg.head_dim;
+            let rope_key = format!("text_encoder.rope.{active_len}.{}", cfg.head_dim);
 
-            match session.as_deref_mut() {
-                Some(s) => s.rope_qk(
-                    &mut q,
-                    &mut k,
+            let mut norm_dev = s.scratch_buf("te_norm", active_len * cfg.hidden_size)?;
+            let mut q_dev = s.scratch_buf("te_q", active_len * q_dim)?;
+            let mut k_dev = s.scratch_buf("te_k", active_len * kv_dim)?;
+            let mut v_dev = s.scratch_buf("te_v", active_len * kv_dim)?;
+            let mut attn_dev = s.scratch_buf("te_attn", active_len * q_dim)?;
+            let mut proj_dev = s.scratch_buf("te_proj", active_len * cfg.hidden_size)?;
+            let mut gate_dev = s.scratch_buf("te_gate", active_len * cfg.intermediate_size)?;
+            let mut up_dev = s.scratch_buf("te_up", active_len * cfg.intermediate_size)?;
+            let mut inter_dev = s.scratch_buf("te_inter", active_len * cfg.intermediate_size)?;
+
+            let run = (|| -> Result<Vec<f32>, String> {
+                for (li, layer) in self.layers[..stop_after].iter().enumerate() {
+                    let p = format!("text_encoder.layer.{li}");
+                    s.rms_norm_dev(
+                        &format!("{p}.input_layernorm"),
+                        &layer.input_layernorm,
+                        &h_dev,
+                        active_len,
+                        cfg.hidden_size,
+                        cfg.rms_norm_eps,
+                        &mut norm_dev,
+                    )?;
+                    layer
+                        .q_proj
+                        .forward_dev(&format!("{p}.q_proj"), &norm_dev, active_len, &mut q_dev, s)?;
+                    layer
+                        .k_proj
+                        .forward_dev(&format!("{p}.k_proj"), &norm_dev, active_len, &mut k_dev, s)?;
+                    layer
+                        .v_proj
+                        .forward_dev(&format!("{p}.v_proj"), &norm_dev, active_len, &mut v_dev, s)?;
+
+                    let mut q_normed = s.scratch_buf("te_qn", active_len * q_dim)?;
+                    let mut k_normed = s.scratch_buf("te_kn", active_len * kv_dim)?;
+                    s.rms_norm_dev(
+                        &format!("{p}.q_norm"),
+                        &layer.q_norm,
+                        &q_dev,
+                        active_len * cfg.num_attention_heads,
+                        cfg.head_dim,
+                        cfg.rms_norm_eps,
+                        &mut q_normed,
+                    )?;
+                    s.rms_norm_dev(
+                        &format!("{p}.k_norm"),
+                        &layer.k_norm,
+                        &k_dev,
+                        active_len * cfg.num_key_value_heads,
+                        cfg.head_dim,
+                        cfg.rms_norm_eps,
+                        &mut k_normed,
+                    )?;
+                    std::mem::swap(&mut q_dev, &mut q_normed);
+                    std::mem::swap(&mut k_dev, &mut k_normed);
+                    s.return_scratch("te_qn", q_normed);
+                    s.return_scratch("te_kn", k_normed);
+
+                    s.rope_qk_dev(
+                        &rope_key,
+                        &cos,
+                        &sin,
+                        &mut q_dev,
+                        &mut k_dev,
+                        active_len,
+                        cfg.num_attention_heads,
+                        cfg.num_key_value_heads,
+                        cfg.head_dim,
+                        true,
+                    )?;
+                    s.attn_causal_dev(
+                        &q_dev,
+                        &k_dev,
+                        &v_dev,
+                        active_len,
+                        cfg.num_attention_heads,
+                        cfg.num_key_value_heads,
+                        cfg.head_dim,
+                        mask_opt,
+                        &mut attn_dev,
+                    )?;
+                    layer
+                        .o_proj
+                        .forward_dev(&format!("{p}.o_proj"), &attn_dev, active_len, &mut proj_dev, s)?;
+                    s.residual_add_dev(&mut h_dev, &proj_dev, active_len * cfg.hidden_size, 1.0)?;
+
+                    s.rms_norm_dev(
+                        &format!("{p}.post_attention_layernorm"),
+                        &layer.post_attention_layernorm,
+                        &h_dev,
+                        active_len,
+                        cfg.hidden_size,
+                        cfg.rms_norm_eps,
+                        &mut norm_dev,
+                    )?;
+                    layer.gate_proj.forward_dev(
+                        &format!("{p}.gate_proj"),
+                        &norm_dev,
+                        active_len,
+                        &mut gate_dev,
+                        s,
+                    )?;
+                    layer.up_proj.forward_dev(
+                        &format!("{p}.up_proj"),
+                        &norm_dev,
+                        active_len,
+                        &mut up_dev,
+                        s,
+                    )?;
+                    s.swiglu_dev(
+                        &gate_dev,
+                        &up_dev,
+                        active_len * cfg.intermediate_size,
+                        &mut inter_dev,
+                    )?;
+                    layer.down_proj.forward_dev(
+                        &format!("{p}.down_proj"),
+                        &inter_dev,
+                        active_len,
+                        &mut proj_dev,
+                        s,
+                    )?;
+                    s.residual_add_dev(&mut h_dev, &proj_dev, active_len * cfg.hidden_size, 1.0)?;
+                }
+                s.download_f32(&h_dev, active_len * cfg.hidden_size)
+            })();
+
+            s.free_buf(h_dev);
+            s.return_scratch("te_norm", norm_dev);
+            s.return_scratch("te_q", q_dev);
+            s.return_scratch("te_k", k_dev);
+            s.return_scratch("te_v", v_dev);
+            s.return_scratch("te_attn", attn_dev);
+            s.return_scratch("te_proj", proj_dev);
+            s.return_scratch("te_gate", gate_dev);
+            s.return_scratch("te_up", up_dev);
+            s.return_scratch("te_inter", inter_dev);
+            run?
+        } else {
+            // Pure CPU reference path.
+            let mut h = vec![0.0f32; active_len * cfg.hidden_size];
+            for (t, &id) in active_ids.iter().enumerate() {
+                let idx = id as usize;
+                if idx >= cfg.vocab_size {
+                    return Err(format!(
+                        "text_encoder: token id {idx} >= vocab_size {}",
+                        cfg.vocab_size
+                    ));
+                }
+                self.embed_tokens
+                    .row_f32(idx, &mut h[t * cfg.hidden_size..(t + 1) * cfg.hidden_size])?;
+            }
+            for layer in &self.layers[..stop_after] {
+                let norm1 = rms_norm(&h, active_len, cfg.hidden_size, Some(&layer.input_layernorm), cfg.rms_norm_eps);
+                let mut q = layer.q_proj.forward(&norm1, active_len)?;
+                let mut k = layer.k_proj.forward(&norm1, active_len)?;
+                let v = layer.v_proj.forward(&norm1, active_len)?;
+
+                q = rms_norm(&q, active_len * cfg.num_attention_heads, cfg.head_dim, Some(&layer.q_norm), cfg.rms_norm_eps);
+                k = rms_norm(&k, active_len * cfg.num_key_value_heads, cfg.head_dim, Some(&layer.k_norm), cfg.rms_norm_eps);
+
+                apply_neox_rope(&mut q, active_len, cfg.num_attention_heads, cfg.head_dim, &cos, &sin);
+                apply_neox_rope(&mut k, active_len, cfg.num_key_value_heads, cfg.head_dim, &cos, &sin);
+
+                let attn = multihead_attention(
+                    &q,
+                    &k,
+                    &v,
                     active_len,
                     cfg.num_attention_heads,
                     cfg.num_key_value_heads,
                     cfg.head_dim,
+                    mask_opt,
                     true,
-                    &cos,
-                    &sin,
-                )?,
-                None => {
-                    apply_neox_rope(&mut q, active_len, cfg.num_attention_heads, cfg.head_dim, &cos, &sin);
-                    apply_neox_rope(&mut k, active_len, cfg.num_key_value_heads, cfg.head_dim, &cos, &sin);
+                );
+                let attn_out = layer.o_proj.forward(&attn, active_len)?;
+                for (dst, a) in h.iter_mut().zip(attn_out.iter()) {
+                    *dst += *a;
                 }
-            }
 
-            let attn = multihead_attention(
-                &q,
-                &k,
-                &v,
-                active_len,
-                cfg.num_attention_heads,
-                cfg.num_key_value_heads,
-                cfg.head_dim,
-                mask_opt,
-                true,
-            );
-            let attn_out = layer.o_proj.forward_session(&format!("{p}.o_proj"), &attn, active_len, session.as_deref_mut())?;
-            match session.as_deref_mut() {
-                Some(s) => s.residual_add(&mut hidden, &attn_out, 1.0)?,
-                None => {
-                    for (h, a) in hidden.iter_mut().zip(attn_out.iter()) {
-                        *h += *a;
-                    }
-                }
-            }
-
-            let norm2 = match session.as_deref_mut() {
-                Some(s) => s.rms_norm(
-                    &hidden,
+                let norm2 = rms_norm(
+                    &h,
                     active_len,
                     cfg.hidden_size,
                     Some(&layer.post_attention_layernorm),
                     cfg.rms_norm_eps,
-                )?,
-                None => rms_norm(
-                    &hidden,
-                    active_len,
-                    cfg.hidden_size,
-                    Some(&layer.post_attention_layernorm),
-                    cfg.rms_norm_eps,
-                ),
-            };
-            let gate = layer.gate_proj.forward_session(&format!("{p}.gate_proj"), &norm2, active_len, session.as_deref_mut())?;
-            let up = layer.up_proj.forward_session(&format!("{p}.up_proj"), &norm2, active_len, session.as_deref_mut())?;
-            let inter = match session.as_deref_mut() {
-                Some(s) => s.swiglu(&gate, &up)?,
-                None => {
-                    let mut g = gate;
-                    crate::cpu_elementwise::swiglu(&mut g, &up);
-                    g
-                }
-            };
-            let mlp_out = layer.down_proj.forward_session(&format!("{p}.down_proj"), &inter, active_len, session.as_deref_mut())?;
-            match session.as_deref_mut() {
-                Some(s) => s.residual_add(&mut hidden, &mlp_out, 1.0)?,
-                None => {
-                    for (h, m) in hidden.iter_mut().zip(mlp_out.iter()) {
-                        *h += *m;
-                    }
+                );
+                let mut gate = layer.gate_proj.forward(&norm2, active_len)?;
+                let up = layer.up_proj.forward(&norm2, active_len)?;
+                crate::cpu_elementwise::swiglu(&mut gate, &up);
+                let mlp_out = layer.down_proj.forward(&gate, active_len)?;
+                for (dst, m) in h.iter_mut().zip(mlp_out.iter()) {
+                    *dst += *m;
                 }
             }
-        }
+            h
+        };
 
         if all_valid {
             return Ok((active_len, hidden));
         }
 
-        // Select only unmasked tokens when interior holes exist.
         let mut filtered = Vec::new();
         let mut valid_len = 0usize;
         for (t, &keep) in active_mask.iter().enumerate() {
