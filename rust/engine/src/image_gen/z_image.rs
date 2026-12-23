@@ -1649,7 +1649,6 @@ impl ZImagePipeline {
             Ok((out_w as u32, out_h as u32, pixels, seed, stage_ms))
         })();
 
-        drop(session);
         if let Some(st) = dev_guard.as_mut() {
             st.end_request();
         }
