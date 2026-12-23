@@ -7,6 +7,8 @@ license = "Apache-2.0"
 repository = "https://github.com/Marco-Lu2508/fLLM"
 rust-version = "1.90"
 publish = false
+# the test files are modules of tests/all.rs (one program to link instead of one per file)
+autotests = false
 
 # not part of the engine workspace (like the old Tauri app that it replaced): the GUI has its own dependencies and lock file
 [workspace]
@@ -52,6 +54,29 @@ winresource = "0.1"
 [dev-dependencies]
 iced_test = "0.14"
 tempfile = "3"
+
+[[test]]
+name = "all"
+path = "tests/all.rs"
+
+[[test]]
+name = "chatlist"
+path = "tests/chatlist.rs"
+
+[[test]]
+name = "rich_blocks"
+path = "tests/rich_blocks.rs"
+
+[[test]]
+name = "sessions_window"
+path = "tests/sessions_window.rs"
+
+# the app is built for the tests on every push: line numbers in a panic are enough, full debug information doubles the time of the linker
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
 
 [profile.release]
 lto = "thin"
