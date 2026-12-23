@@ -957,7 +957,7 @@ fn single_file_encoders_and_bfl_ae_match_diffusers_dirs() {
 
 #[test]
 fn lora_diffusers_comfy_and_kohya_match_and_never_mutate_base() {
-    use crate::image_gen::lora::{with_active_loras, LoraSet};
+    use crate::image_gen::lora::{map_lora_stem_for_family, with_active_loras, LoraFamily, LoraSet};
     use std::sync::Arc;
 
     let tr_dir = testdata("z_image_tiny").join("transformer");
@@ -1014,10 +1014,15 @@ fn lora_diffusers_comfy_and_kohya_match_and_never_mutate_base() {
     assert_eq!(base_out, zero_out);
 
     // Non-zero strength changes output and all 3 conventions match identically
+    let z_layers = tr_f32.linear_layers();
     let mut outs = Vec::new();
     for p in [&diff_path, &comfy_path, &kohya_path] {
         let mut set = LoraSet::default();
-        assert_eq!(set.load_file(p, 0.8, "test").unwrap(), 1);
+        assert_eq!(
+            set.load_file_for_family(p, 0.8, "test", Some(LoraFamily::ZImage), &z_layers)
+                .unwrap(),
+            1
+        );
         let out = with_active_loras(Some(Arc::new(set)), || {
             tr_f32.forward_single(&latents, 4, 4, 0.5, &cap_feats, 5, None, &tracker).unwrap()
         });
@@ -1027,6 +1032,31 @@ fn lora_diffusers_comfy_and_kohya_match_and_never_mutate_base() {
     assert!(delta > 1e-4, "expected LoRA to change output, diff={delta}");
     assert!(max_abs_diff(&outs[0], &outs[1]) < 1e-6, "diffusers vs comfy mismatch");
     assert!(max_abs_diff(&outs[0], &outs[2]) < 1e-6, "diffusers vs kohya mismatch");
+
+    // Verify family-aware mapping: FLUX keeps x_embedder, maps final_layer.linear -> proj_out,
+    // and maps final_layer.adaLN_modulation.1 -> norm_out.linear with B halves swapped.
+    assert_eq!(
+        map_lora_stem_for_family(Some(LoraFamily::Flux), "transformer.x_embedder", 8, 4, None),
+        vec![("x_embedder".to_owned(), 0, 8, false)]
+    );
+    assert_eq!(
+        map_lora_stem_for_family(Some(LoraFamily::Flux), "final_layer.linear", 8, 4, None),
+        vec![("proj_out".to_owned(), 0, 8, false)]
+    );
+    assert_eq!(
+        map_lora_stem_for_family(
+            Some(LoraFamily::Flux),
+            "final_layer.adaLN_modulation.1",
+            8,
+            4,
+            None
+        ),
+        vec![("norm_out.linear".to_owned(), 0, 8, true)]
+    );
+    assert_eq!(
+        map_lora_stem_for_family(Some(LoraFamily::ZImage), "final_layer.linear", 8, 4, None),
+        vec![("all_final_layer.2-1.linear".to_owned(), 0, 8, false)]
+    );
 
     // Subsequent call without LoRA matches original base bit-identically (no mutation!)
     let after_out = tr_f32.forward_single(&latents, 4, 4, 0.5, &cap_feats, 5, None, &tracker).unwrap();

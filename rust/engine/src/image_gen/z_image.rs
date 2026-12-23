@@ -858,7 +858,15 @@ fn take_z_image_block_unified(
         )
     };
     let to_out = if store.contains(&format!("{prefix}.attention.out.weight")) {
-        store.take_linear(&format!("{prefix}.attention.out"), d, d, false, quant, preserve_native)?
+        store.take_linear_named(
+            &format!("{prefix}.attention.out"),
+            &format!("{prefix}.attention.to_out.0.weight"),
+            d,
+            d,
+            false,
+            quant,
+            preserve_native,
+        )?
     } else {
         store.take_linear(&format!("{prefix}.attention.to_out.0"), d, d, false, quant, preserve_native)?
     };
@@ -990,7 +998,15 @@ impl ZImageTransformer {
         let is_comfy = format == super::formats::TensorFormat::ZImageComfy;
 
         let x_embedder = if is_comfy && store.contains("x_embedder.weight") {
-            store.take_linear("x_embedder", cfg.dim, patch_dim, true, quant, preserve_native)?
+            store.take_linear_named(
+                "x_embedder",
+                &format!("all_x_embedder.{key}.weight"),
+                cfg.dim,
+                patch_dim,
+                true,
+                quant,
+                preserve_native,
+            )?
         } else {
             store.take_linear(
                 &format!("all_x_embedder.{key}"),
@@ -1007,16 +1023,18 @@ impl ZImageTransformer {
             format!("all_final_layer.{key}")
         };
         let final_layer = FinalLayer {
-            adaln_lin: store.take_linear(
+            adaln_lin: store.take_linear_named(
                 &format!("{final_prefix}.adaLN_modulation.1"),
+                &format!("all_final_layer.{key}.adaLN_modulation.1.weight"),
                 cfg.dim,
                 cfg.dim.min(ADALN_EMBED_DIM),
                 true,
                 quant,
                 preserve_native,
             )?,
-            linear: store.take_linear(
+            linear: store.take_linear_named(
                 &format!("{final_prefix}.linear"),
+                &format!("all_final_layer.{key}.linear.weight"),
                 patch_dim,
                 cfg.dim,
                 true,
@@ -1119,6 +1137,39 @@ impl ZImageTransformer {
             && self.cap_proj.weight.is_host_released()
             && self.final_layer.linear.weight.is_host_released()
             && self.layers.iter().all(|b| b.to_q.weight.is_host_released())
+    }
+
+    /// Returns `(canonical_key, in_features, out_features)` for every linear layer in the transformer.
+    pub fn linear_layers(&self) -> Vec<(String, usize, usize)> {
+        let mut out = Vec::new();
+        let mut push = |lin: &Linear| {
+            let k = super::lora::normalize_target_key(lin.weight.name());
+            out.push((k, lin.weight.cols(), lin.weight.rows()));
+        };
+        push(&self.x_embedder);
+        push(&self.cap_proj);
+        push(&self.t_embedder.mlp0);
+        push(&self.t_embedder.mlp2);
+        push(&self.final_layer.adaln_lin);
+        push(&self.final_layer.linear);
+        for b in self
+            .noise_refiner
+            .iter()
+            .chain(self.context_refiner.iter())
+            .chain(self.layers.iter())
+        {
+            push(&b.to_q);
+            push(&b.to_k);
+            push(&b.to_v);
+            push(&b.to_out);
+            push(&b.w1);
+            push(&b.w2);
+            push(&b.w3);
+            if let Some(a) = &b.adaln {
+                push(a);
+            }
+        }
+        out
     }
 
     fn patchify_padded(

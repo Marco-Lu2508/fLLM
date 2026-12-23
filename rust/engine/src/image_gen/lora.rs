@@ -77,12 +77,32 @@ impl LoraAdapter {
     }
 }
 
+/// Architecture family controlling LoRA key translation and row-layout transforms.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoraFamily {
+    ZImage,
+    Flux,
+}
+
+impl LoraFamily {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ZImage => "z-image",
+            Self::Flux => "flux",
+        }
+    }
+}
+
 /// Collection of active LoRA adapters keyed by canonical diffusers target name
 /// (e.g. `layers.0.attention.to_q`, `transformer_blocks.0.attn.to_q`, `single_transformer_blocks.0.proj_mlp`).
 #[derive(Debug, Default, Clone)]
 pub struct LoraSet {
     adapters: HashMap<String, Vec<LoraAdapter>>,
     pub files_loaded: Vec<String>,
+    /// Raw stems found across loaded LoRA files (used for diagnostics and skipped reporting).
+    pub raw_stems: Vec<String>,
+    /// Stems recognized as text-encoder LoRAs (`lora_te1_`, `lora_te2_`, `text_encoder.`).
+    pub text_encoder_stems: Vec<String>,
 }
 
 impl LoraSet {
@@ -144,18 +164,35 @@ impl LoraSet {
     }
 
     /// Merges one LoRA `.safetensors` file (diffusers, ComfyUI, or kohya format) with `strength`.
-    /// Entries with `strength == 0.0` are validated as existing paths and skipped without overhead.
     pub fn load_file(&mut self, path: &Path, strength: f32, source_label: &str) -> Result<usize, String> {
+        self.load_file_for_family(path, strength, source_label, None, &[])
+    }
+
+    /// Family-aware LoRA loader generating kohya aliases from the real linear layers of the model.
+    pub fn load_file_for_family(
+        &mut self,
+        path: &Path,
+        strength: f32,
+        source_label: &str,
+        family: Option<LoraFamily>,
+        real_layers: &[(String, usize, usize)],
+    ) -> Result<usize, String> {
+        if !strength.is_finite() {
+            return Err(format!(
+                "LoRA '{}': strength must be finite, got {strength}",
+                path.display()
+            ));
+        }
         if !path.is_file() {
             return Err(format!("LoRA file does not exist: '{}'", path.display()));
         }
         if strength == 0.0 {
             return Ok(0);
         }
+        let aliases = family.map(|f| build_kohya_aliases(f, real_layers));
         let mut store = UnifiedTensorStore::open_file(path, "lora")?;
         let all_names: Vec<String> = store.tensor_shapes().into_iter().map(|(n, _)| n).collect();
 
-        // Discover paired (stem, a_key, b_key, alpha_key) entries across all 3 conventions.
         #[derive(Default)]
         struct LoraStemKeys {
             a: Option<String>,
@@ -205,7 +242,7 @@ impl LoraSet {
                 ));
             };
             let (a_shape, a_data) = store.take_f32(&a_key, None)?;
-            let (b_shape, b_data) = store.take_f32(&b_key, None)?;
+            let (b_shape, mut b_data) = store.take_f32(&b_key, None)?;
             if a_shape.len() != 2 || b_shape.len() != 2 {
                 return Err(format!(
                     "lora '{}': '{raw_stem}' matrices must be 2D, got A={a_shape:?}, B={b_shape:?}",
@@ -226,15 +263,33 @@ impl LoraSet {
                     if av.len() != 1 {
                         return Err(format!("lora '{}': alpha '{ak}' must have 1 element", path.display()));
                     }
+                    if !av[0].is_finite() {
+                        return Err(format!("lora '{}': alpha '{ak}' must be finite, got {}", path.display(), av[0]));
+                    }
                     av[0]
                 }
                 None => rank as f32,
             };
 
-            let targets = map_lora_stem_to_diffusers(&raw_stem, out_f, in_f);
+            self.raw_stems.push(raw_stem.clone());
+            if is_text_encoder_lora_stem(&raw_stem) {
+                self.text_encoder_stems.push(raw_stem);
+                continue;
+            }
+
+            let targets = map_lora_stem_for_family(
+                family,
+                &raw_stem,
+                out_f,
+                in_f,
+                aliases.as_ref(),
+            );
             if targets.len() == 1 {
-                let target = targets[0].0.clone();
-                self.adapters.entry(target).or_default().push(LoraAdapter {
+                let (target, _, _, swap_halves) = &targets[0];
+                if *swap_halves && out_f.is_multiple_of(2) {
+                    swap_matrix_row_halves(&mut b_data, out_f, rank);
+                }
+                self.adapters.entry(target.clone()).or_default().push(LoraAdapter {
                     rank,
                     in_features: in_f,
                     out_features: out_f,
@@ -246,8 +301,12 @@ impl LoraSet {
                 added += 1;
             } else {
                 // Split fused B rows (`[out_total, rank]`) into per-projection adapters.
-                for (target, row_start, row_count) in targets {
-                    let b_slice = b_data[row_start * rank..(row_start + row_count) * rank].to_vec();
+                for (target, row_start, row_count, swap_halves) in targets {
+                    let mut b_slice =
+                        b_data[row_start * rank..(row_start + row_count) * rank].to_vec();
+                    if swap_halves && row_count.is_multiple_of(2) {
+                        swap_matrix_row_halves(&mut b_slice, row_count, rank);
+                    }
                     self.adapters.entry(target).or_default().push(LoraAdapter {
                         rank,
                         in_features: in_f,
@@ -268,20 +327,50 @@ impl LoraSet {
 
     /// Loads all `LoraSpec` entries into a single `LoraSet`. Returns `None` if no active adapter applies.
     pub fn from_specs(specs: &[LoraSpec]) -> Result<Option<Arc<Self>>, String> {
+        Self::from_specs_for_family(specs, None, &[])
+    }
+
+    /// Family-aware loader for `LoraSpec` entries.
+    pub fn from_specs_for_family(
+        specs: &[LoraSpec],
+        family: Option<LoraFamily>,
+        real_layers: &[(String, usize, usize)],
+    ) -> Result<Option<Arc<Self>>, String> {
         let mut set = Self::default();
         for spec in specs {
             if spec.path.trim().is_empty() {
                 return Err("LoRA path must not be empty".into());
             }
+            if !spec.strength.is_finite() {
+                return Err(format!(
+                    "LoRA '{}': strength must be finite, got {}",
+                    spec.path, spec.strength
+                ));
+            }
             let (local, label) = crate::hub::resolve_hf_file(&spec.path, None, false)?;
-            set.load_file(&local, spec.strength, &label)?;
+            set.load_file_for_family(&local, spec.strength, &label, family, real_layers)?;
         }
-        if set.is_empty() {
+        if set.is_empty() && set.text_encoder_stems.is_empty() {
             Ok(None)
         } else {
             Ok(Some(Arc::new(set)))
         }
     }
+}
+
+/// Returns true for common kohya / diffusers text-encoder LoRA keys.
+pub fn is_text_encoder_lora_stem(raw_stem: &str) -> bool {
+    raw_stem.starts_with("lora_te1_")
+        || raw_stem.starts_with("lora_te2_")
+        || raw_stem.starts_with("lora_te_")
+        || raw_stem.starts_with("text_encoder.")
+        || raw_stem.starts_with("text_encoder_2.")
+}
+
+fn swap_matrix_row_halves(b: &mut [f32], rows: usize, cols: usize) {
+    let half = (rows / 2) * cols;
+    let (first, second) = b.split_at_mut(half);
+    first.swap_with_slice(&mut second[..half]);
 }
 
 /// Normalizes a `WeightMatrix` name (e.g. `layers.0.attention.to_q.weight` or
@@ -296,70 +385,271 @@ pub fn normalize_target_key(name: &str) -> String {
     s.strip_suffix(".weight").unwrap_or(s).to_owned()
 }
 
-/// Maps a LoRA stem from `diffusers`, `ComfyUI`, or `kohya` naming into one or more
-/// `(canonical_diffusers_key, row_start, row_count)` targets (splitting fused `qkv` / `linear1`).
-pub fn map_lora_stem_to_diffusers(
+/// Generates kohya underscore aliases (`lora_unet_*` / `lora_transformer_*`) directly from the
+/// real canonical linear layers of the loaded model (plus their ComfyUI/BFL equivalents) instead
+/// of applying a fragile chain of string `.replace(...)` calls.
+pub fn build_kohya_aliases(
+    family: LoraFamily,
+    real_layers: &[(String, usize, usize)],
+) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    let to_kohya = |s: &str| s.replace(['.', '-'], "_");
+    let insert = |m: &mut HashMap<String, String>, alias: String, canonical: &str| {
+        m.entry(to_kohya(&alias)).or_insert_with(|| canonical.to_owned());
+        m.entry(alias).or_insert_with(|| canonical.to_owned());
+    };
+    for (canon, _, _) in real_layers {
+        insert(&mut map, canon.clone(), canon);
+        match family {
+            LoraFamily::ZImage => {
+                if canon.starts_with("all_x_embedder.") {
+                    insert(&mut map, "x_embedder".to_owned(), canon);
+                } else if let Some(rest) = canon.strip_prefix("all_final_layer.") {
+                    if let Some((_, tail)) = rest.split_once('.') {
+                        insert(&mut map, format!("final_layer.{tail}"), canon);
+                    }
+                } else if let Some(prefix) = canon.strip_suffix(".attention.to_out.0") {
+                    insert(&mut map, format!("{prefix}.attention.out"), canon);
+                }
+            }
+            LoraFamily::Flux => {
+                match canon.as_str() {
+                    "x_embedder" => insert(&mut map, "img_in".to_owned(), canon),
+                    "context_embedder" => insert(&mut map, "txt_in".to_owned(), canon),
+                    "time_text_embed.timestep_embedder.linear_1" => {
+                        insert(&mut map, "time_in.in_layer".to_owned(), canon);
+                    }
+                    "time_text_embed.timestep_embedder.linear_2" => {
+                        insert(&mut map, "time_in.out_layer".to_owned(), canon);
+                    }
+                    "time_text_embed.guidance_embedder.linear_1" => {
+                        insert(&mut map, "guidance_in.in_layer".to_owned(), canon);
+                    }
+                    "time_text_embed.guidance_embedder.linear_2" => {
+                        insert(&mut map, "guidance_in.out_layer".to_owned(), canon);
+                    }
+                    "time_text_embed.text_embedder.linear_1" => {
+                        insert(&mut map, "vector_in.in_layer".to_owned(), canon);
+                    }
+                    "time_text_embed.text_embedder.linear_2" => {
+                        insert(&mut map, "vector_in.out_layer".to_owned(), canon);
+                    }
+                    "norm_out.linear" => {
+                        insert(&mut map, "final_layer.adaLN_modulation.1".to_owned(), canon);
+                    }
+                    "proj_out" => {
+                        insert(&mut map, "final_layer.linear".to_owned(), canon);
+                    }
+                    _ => {}
+                }
+                if let Some(rest) = canon.strip_prefix("transformer_blocks.") {
+                    if let Some((idx, tail)) = rest.split_once('.') {
+                        let bfl_tail = match tail {
+                            "attn.to_out.0" => Some("img_attn.proj"),
+                            "attn.to_add_out" => Some("txt_attn.proj"),
+                            "norm1.linear" => Some("img_mod.lin"),
+                            "norm1_context.linear" => Some("txt_mod.lin"),
+                            "ff.net.0.proj" => Some("img_mlp.0"),
+                            "ff.net.2" => Some("img_mlp.2"),
+                            "ff_context.net.0.proj" => Some("txt_mlp.0"),
+                            "ff_context.net.2" => Some("txt_mlp.2"),
+                            _ => None,
+                        };
+                        if let Some(bt) = bfl_tail {
+                            insert(&mut map, format!("double_blocks.{idx}.{bt}"), canon);
+                        }
+                    }
+                } else if let Some(rest) = canon.strip_prefix("single_transformer_blocks.") {
+                    if let Some((idx, tail)) = rest.split_once('.') {
+                        let bfl_tail = match tail {
+                            "proj_out" => Some("linear2"),
+                            "norm.linear" => Some("modulation.lin"),
+                            _ => None,
+                        };
+                        if let Some(bt) = bfl_tail {
+                            insert(&mut map, format!("single_blocks.{idx}.{bt}"), canon);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    map
+}
+
+/// Maps a LoRA stem from `diffusers`, `ComfyUI`/`BFL`, or `kohya` naming into one or more
+/// `(canonical_diffusers_key, row_start, row_count, swap_b_halves)` targets.
+pub fn map_lora_stem_for_family(
+    family: Option<LoraFamily>,
     raw_stem: &str,
     out_features: usize,
     in_features: usize,
-) -> Vec<(String, usize, usize)> {
+    aliases: Option<&HashMap<String, String>>,
+) -> Vec<(String, usize, usize, bool)> {
     let s = strip_diffusion_prefix(raw_stem);
     let s = s.strip_prefix("diffusion_model.").unwrap_or(s);
     let s = s.strip_prefix("transformer.").unwrap_or(s);
 
-    // Handle kohya underscore conventions (`lora_unet_...` / `lora_transformer_...`).
+    // 1. Kohya underscore stems (`lora_unet_*` / `lora_transformer_*`).
     if let Some(rest) = s
         .strip_prefix("lora_unet_")
         .or_else(|| s.strip_prefix("lora_transformer_"))
     {
-        return map_kohya_stem(rest, out_features, in_features);
+        // Fused kohya keys first (these expand to multiple canonical layers).
+        if let Some(fused) = map_fused_kohya_stem(family, rest, out_features, in_features) {
+            return fused;
+        }
+        if let Some(canon) = aliases.and_then(|m| m.get(rest)) {
+            let swap = matches!(family, Some(LoraFamily::Flux))
+                && canon == "norm_out.linear"
+                && rest == "final_layer_adaLN_modulation_1";
+            return vec![(canon.clone(), 0, out_features, swap)];
+        }
+        return vec![(rest.to_owned(), 0, out_features, false)];
     }
 
-    // Z-Image ComfyUI keys (`x_embedder`, `final_layer.*`, `*.attention.qkv`, `*.attention.out`)
+    // 2. Family-specific exact/ComfyUI/BFL keys.
+    match family {
+        Some(LoraFamily::Flux) => {
+            if s == "x_embedder" || s == "img_in" {
+                return vec![("x_embedder".to_owned(), 0, out_features, false)];
+            }
+            if s == "final_layer.linear" {
+                return vec![("proj_out".to_owned(), 0, out_features, false)];
+            }
+            if s == "final_layer.adaLN_modulation.1" {
+                // BFL packs [shift, scale]; diffusers expects [scale, shift].
+                return vec![("norm_out.linear".to_owned(), 0, out_features, true)];
+            }
+            return map_flux_stem(s, out_features, in_features);
+        }
+        Some(LoraFamily::ZImage) => {
+            return map_z_image_stem(s, out_features, in_features);
+        }
+        None => {
+            // Best-effort when caller did not specify a family.
+            let z = map_z_image_stem(s, out_features, in_features);
+            if z.len() > 1 || z[0].0 != s {
+                return z;
+            }
+            return map_flux_stem(s, out_features, in_features);
+        }
+    }
+}
+
+fn map_fused_kohya_stem(
+    family: Option<LoraFamily>,
+    rest: &str,
+    out_features: usize,
+    in_features: usize,
+) -> Option<Vec<(String, usize, usize, bool)>> {
+    let d = in_features;
+    if !matches!(family, Some(LoraFamily::Flux)) {
+        for p in ["layers_", "noise_refiner_", "context_refiner_"] {
+            if let Some(tail) = rest.strip_prefix(p) {
+                if let Some((idx, sub)) = tail.split_once('_') {
+                    if sub == "attention_qkv" && out_features == 3 * d {
+                        let dot = p.trim_end_matches('_');
+                        return Some(vec![
+                            (format!("{dot}.{idx}.attention.to_q"), 0, d, false),
+                            (format!("{dot}.{idx}.attention.to_k"), d, d, false),
+                            (format!("{dot}.{idx}.attention.to_v"), 2 * d, d, false),
+                        ]);
+                    }
+                }
+            }
+        }
+    }
+    if !matches!(family, Some(LoraFamily::ZImage)) {
+        if let Some(tail) = rest.strip_prefix("double_blocks_") {
+            if let Some((idx, sub)) = tail.split_once('_') {
+                let dp = format!("transformer_blocks.{idx}");
+                if sub == "img_attn_qkv" && out_features == 3 * d {
+                    return Some(vec![
+                        (format!("{dp}.attn.to_q"), 0, d, false),
+                        (format!("{dp}.attn.to_k"), d, d, false),
+                        (format!("{dp}.attn.to_v"), 2 * d, d, false),
+                    ]);
+                }
+                if sub == "txt_attn_qkv" && out_features == 3 * d {
+                    return Some(vec![
+                        (format!("{dp}.attn.add_q_proj"), 0, d, false),
+                        (format!("{dp}.attn.add_k_proj"), d, d, false),
+                        (format!("{dp}.attn.add_v_proj"), 2 * d, d, false),
+                    ]);
+                }
+            }
+        }
+        if let Some(tail) = rest.strip_prefix("single_blocks_") {
+            if let Some((idx, sub)) = tail.split_once('_') {
+                if sub == "linear1" && out_features > 3 * d {
+                    let dp = format!("single_transformer_blocks.{idx}");
+                    return Some(vec![
+                        (format!("{dp}.attn.to_q"), 0, d, false),
+                        (format!("{dp}.attn.to_k"), d, d, false),
+                        (format!("{dp}.attn.to_v"), 2 * d, d, false),
+                        (format!("{dp}.proj_mlp"), 3 * d, out_features - 3 * d, false),
+                    ]);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn map_z_image_stem(s: &str, out_features: usize, in_features: usize) -> Vec<(String, usize, usize, bool)> {
     if s == "x_embedder" {
-        return vec![("all_x_embedder.2-1".to_owned(), 0, out_features)];
+        return vec![("all_x_embedder.2-1".to_owned(), 0, out_features, false)];
     }
     if let Some(tail) = s.strip_prefix("final_layer.") {
-        return vec![(format!("all_final_layer.2-1.{tail}"), 0, out_features)];
+        return vec![(format!("all_final_layer.2-1.{tail}"), 0, out_features, false)];
     }
     if let Some(prefix) = s.strip_suffix(".attention.qkv") {
         if out_features == 3 * in_features {
             let d = in_features;
             return vec![
-                (format!("{prefix}.attention.to_q"), 0, d),
-                (format!("{prefix}.attention.to_k"), d, d),
-                (format!("{prefix}.attention.to_v"), 2 * d, d),
+                (format!("{prefix}.attention.to_q"), 0, d, false),
+                (format!("{prefix}.attention.to_k"), d, d, false),
+                (format!("{prefix}.attention.to_v"), 2 * d, d, false),
             ];
         }
     }
     if let Some(prefix) = s.strip_suffix(".attention.out") {
-        return vec![(format!("{prefix}.attention.to_out.0"), 0, out_features)];
+        return vec![(format!("{prefix}.attention.to_out.0"), 0, out_features, false)];
     }
+    vec![(s.to_owned(), 0, out_features, false)]
+}
 
-    // FLUX BFL/ComfyUI keys (`double_blocks.*`, `single_blocks.*`, `img_in`, `txt_in`, etc.)
+fn map_flux_stem(s: &str, out_features: usize, in_features: usize) -> Vec<(String, usize, usize, bool)> {
     if s == "img_in" {
-        return vec![("x_embedder".to_owned(), 0, out_features)];
+        return vec![("x_embedder".to_owned(), 0, out_features, false)];
     }
     if s == "txt_in" {
-        return vec![("context_embedder".to_owned(), 0, out_features)];
+        return vec![("context_embedder".to_owned(), 0, out_features, false)];
     }
     if s == "time_in.in_layer" {
-        return vec![("time_text_embed.timestep_embedder.linear_1".to_owned(), 0, out_features)];
+        return vec![("time_text_embed.timestep_embedder.linear_1".to_owned(), 0, out_features, false)];
     }
     if s == "time_in.out_layer" {
-        return vec![("time_text_embed.timestep_embedder.linear_2".to_owned(), 0, out_features)];
+        return vec![("time_text_embed.timestep_embedder.linear_2".to_owned(), 0, out_features, false)];
     }
     if s == "guidance_in.in_layer" {
-        return vec![("time_text_embed.guidance_embedder.linear_1".to_owned(), 0, out_features)];
+        return vec![("time_text_embed.guidance_embedder.linear_1".to_owned(), 0, out_features, false)];
     }
     if s == "guidance_in.out_layer" {
-        return vec![("time_text_embed.guidance_embedder.linear_2".to_owned(), 0, out_features)];
+        return vec![("time_text_embed.guidance_embedder.linear_2".to_owned(), 0, out_features, false)];
     }
     if s == "vector_in.in_layer" {
-        return vec![("time_text_embed.text_embedder.linear_1".to_owned(), 0, out_features)];
+        return vec![("time_text_embed.text_embedder.linear_1".to_owned(), 0, out_features, false)];
     }
     if s == "vector_in.out_layer" {
-        return vec![("time_text_embed.text_embedder.linear_2".to_owned(), 0, out_features)];
+        return vec![("time_text_embed.text_embedder.linear_2".to_owned(), 0, out_features, false)];
+    }
+    if s == "final_layer.linear" {
+        return vec![("proj_out".to_owned(), 0, out_features, false)];
+    }
+    if s == "final_layer.adaLN_modulation.1" {
+        return vec![("norm_out.linear".to_owned(), 0, out_features, true)];
     }
     if let Some(rest) = s.strip_prefix("double_blocks.") {
         if let Some((idx, tail)) = rest.split_once('.') {
@@ -367,24 +657,24 @@ pub fn map_lora_stem_to_diffusers(
             let d = in_features;
             return match tail {
                 "img_attn.qkv" if out_features == 3 * d => vec![
-                    (format!("{dp}.attn.to_q"), 0, d),
-                    (format!("{dp}.attn.to_k"), d, d),
-                    (format!("{dp}.attn.to_v"), 2 * d, d),
+                    (format!("{dp}.attn.to_q"), 0, d, false),
+                    (format!("{dp}.attn.to_k"), d, d, false),
+                    (format!("{dp}.attn.to_v"), 2 * d, d, false),
                 ],
                 "txt_attn.qkv" if out_features == 3 * d => vec![
-                    (format!("{dp}.attn.add_q_proj"), 0, d),
-                    (format!("{dp}.attn.add_k_proj"), d, d),
-                    (format!("{dp}.attn.add_v_proj"), 2 * d, d),
+                    (format!("{dp}.attn.add_q_proj"), 0, d, false),
+                    (format!("{dp}.attn.add_k_proj"), d, d, false),
+                    (format!("{dp}.attn.add_v_proj"), 2 * d, d, false),
                 ],
-                "img_attn.proj" => vec![(format!("{dp}.attn.to_out.0"), 0, out_features)],
-                "txt_attn.proj" => vec![(format!("{dp}.attn.to_add_out"), 0, out_features)],
-                "img_mod.lin" => vec![(format!("{dp}.norm1.linear"), 0, out_features)],
-                "txt_mod.lin" => vec![(format!("{dp}.norm1_context.linear"), 0, out_features)],
-                "img_mlp.0" => vec![(format!("{dp}.ff.net.0.proj"), 0, out_features)],
-                "img_mlp.2" => vec![(format!("{dp}.ff.net.2"), 0, out_features)],
-                "txt_mlp.0" => vec![(format!("{dp}.ff_context.net.0.proj"), 0, out_features)],
-                "txt_mlp.2" => vec![(format!("{dp}.ff_context.net.2"), 0, out_features)],
-                other => vec![(format!("{dp}.{other}"), 0, out_features)],
+                "img_attn.proj" => vec![(format!("{dp}.attn.to_out.0"), 0, out_features, false)],
+                "txt_attn.proj" => vec![(format!("{dp}.attn.to_add_out"), 0, out_features, false)],
+                "img_mod.lin" => vec![(format!("{dp}.norm1.linear"), 0, out_features, false)],
+                "txt_mod.lin" => vec![(format!("{dp}.norm1_context.linear"), 0, out_features, false)],
+                "img_mlp.0" => vec![(format!("{dp}.ff.net.0.proj"), 0, out_features, false)],
+                "img_mlp.2" => vec![(format!("{dp}.ff.net.2"), 0, out_features, false)],
+                "txt_mlp.0" => vec![(format!("{dp}.ff_context.net.0.proj"), 0, out_features, false)],
+                "txt_mlp.2" => vec![(format!("{dp}.ff_context.net.2"), 0, out_features, false)],
+                other => vec![(format!("{dp}.{other}"), 0, out_features, false)],
             };
         }
     }
@@ -394,76 +684,18 @@ pub fn map_lora_stem_to_diffusers(
             let d = in_features;
             return match tail {
                 "linear1" if out_features > 3 * d => vec![
-                    (format!("{dp}.attn.to_q"), 0, d),
-                    (format!("{dp}.attn.to_k"), d, d),
-                    (format!("{dp}.attn.to_v"), 2 * d, d),
-                    (format!("{dp}.proj_mlp"), 3 * d, out_features - 3 * d),
+                    (format!("{dp}.attn.to_q"), 0, d, false),
+                    (format!("{dp}.attn.to_k"), d, d, false),
+                    (format!("{dp}.attn.to_v"), 2 * d, d, false),
+                    (format!("{dp}.proj_mlp"), 3 * d, out_features - 3 * d, false),
                 ],
-                "linear2" => vec![(format!("{dp}.proj_out"), 0, out_features)],
-                "modulation.lin" => vec![(format!("{dp}.norm.linear"), 0, out_features)],
-                other => vec![(format!("{dp}.{other}"), 0, out_features)],
+                "linear2" => vec![(format!("{dp}.proj_out"), 0, out_features, false)],
+                "modulation.lin" => vec![(format!("{dp}.norm.linear"), 0, out_features, false)],
+                other => vec![(format!("{dp}.{other}"), 0, out_features, false)],
             };
         }
     }
-
-    vec![(s.to_owned(), 0, out_features)]
-}
-
-fn map_kohya_stem(rest: &str, out_features: usize, in_features: usize) -> Vec<(String, usize, usize)> {
-    // Common kohya underscore prefixes for FLUX and Z-Image.
-    for (prefix, dot_prefix) in [
-        ("layers_", "layers."),
-        ("noise_refiner_", "noise_refiner."),
-        ("context_refiner_", "context_refiner."),
-        ("double_blocks_", "double_blocks."),
-        ("single_blocks_", "single_blocks."),
-        ("transformer_blocks_", "transformer_blocks."),
-        ("single_transformer_blocks_", "single_transformer_blocks."),
-    ] {
-        if let Some(tail) = rest.strip_prefix(prefix) {
-            if let Some((idx, sub)) = tail.split_once('_') {
-                if idx.bytes().all(|b| b.is_ascii_digit()) {
-                    let dotted_sub = sub
-                        .replace("attention_to_out_0", "attention.to_out.0")
-                        .replace("attention_to_q", "attention.to_q")
-                        .replace("attention_to_k", "attention.to_k")
-                        .replace("attention_to_v", "attention.to_v")
-                        .replace("attention_qkv", "attention.qkv")
-                        .replace("attention_out", "attention.out")
-                        .replace("feed_forward_w", "feed_forward.w")
-                        .replace("adaLN_modulation_0", "adaLN_modulation.0")
-                        .replace("img_attn_qkv", "img_attn.qkv")
-                        .replace("txt_attn_qkv", "txt_attn.qkv")
-                        .replace("img_attn_proj", "img_attn.proj")
-                        .replace("txt_attn_proj", "txt_attn.proj")
-                        .replace("img_mod_lin", "img_mod.lin")
-                        .replace("txt_mod_lin", "txt_mod.lin")
-                        .replace("img_mlp_0", "img_mlp.0")
-                        .replace("img_mlp_2", "img_mlp.2")
-                        .replace("txt_mlp_0", "txt_mlp.0")
-                        .replace("txt_mlp_2", "txt_mlp.2")
-                        .replace("modulation_lin", "modulation.lin")
-                        .replace("attn_to_out_0", "attn.to_out.0")
-                        .replace("attn_to_add_out", "attn.to_add_out")
-                        .replace("attn_add_q_proj", "attn.add_q_proj")
-                        .replace("attn_add_k_proj", "attn.add_k_proj")
-                        .replace("attn_add_v_proj", "attn.add_v_proj")
-                        .replace("attn_to_q", "attn.to_q")
-                        .replace("attn_to_k", "attn.to_k")
-                        .replace("attn_to_v", "attn.to_v")
-                        .replace("ff_context_net_0_proj", "ff_context.net.0.proj")
-                        .replace("ff_context_net_2", "ff_context.net.2")
-                        .replace("ff_net_0_proj", "ff.net.0.proj")
-                        .replace("ff_net_2", "ff.net.2")
-                        .replace("norm1_context_linear", "norm1_context.linear")
-                        .replace("norm1_linear", "norm1.linear")
-                        .replace("norm_linear", "norm.linear");
-                    return map_lora_stem_to_diffusers(&format!("{dot_prefix}{idx}.{dotted_sub}"), out_features, in_features);
-                }
-            }
-        }
-    }
-    vec![(rest.to_owned(), 0, out_features)]
+    vec![(s.to_owned(), 0, out_features, false)]
 }
 
 thread_local! {

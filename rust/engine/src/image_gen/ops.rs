@@ -1837,6 +1837,10 @@ impl WeightMatrix {
         &self.name
     }
 
+    pub fn set_name(&mut self, name: &str) {
+        self.name = name.to_owned();
+    }
+
     pub fn backend_quant_type(&self) -> QuantType {
         self.qtype
     }

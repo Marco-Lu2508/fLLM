@@ -938,24 +938,88 @@ fn take_flux_double_bfl(
     )?;
     Ok(FluxDoubleBlock {
         key_prefix: format!("flux.{dp}"),
-        norm1_lin: store.take_linear(&format!("{p}.img_mod.lin"), 6 * d, d, true, quant, preserve_native)?,
-        norm1_ctx_lin: store.take_linear(&format!("{p}.txt_mod.lin"), 6 * d, d, true, quant, preserve_native)?,
+        norm1_lin: store.take_linear_named(
+            &format!("{p}.img_mod.lin"),
+            &format!("{dp}.norm1.linear.weight"),
+            6 * d,
+            d,
+            true,
+            quant,
+            preserve_native,
+        )?,
+        norm1_ctx_lin: store.take_linear_named(
+            &format!("{p}.txt_mod.lin"),
+            &format!("{dp}.norm1_context.linear.weight"),
+            6 * d,
+            d,
+            true,
+            quant,
+            preserve_native,
+        )?,
         to_q,
         to_k,
         to_v,
-        to_out: store.take_linear(&format!("{p}.img_attn.proj"), d, d, true, quant, preserve_native)?,
+        to_out: store.take_linear_named(
+            &format!("{p}.img_attn.proj"),
+            &format!("{dp}.attn.to_out.0.weight"),
+            d,
+            d,
+            true,
+            quant,
+            preserve_native,
+        )?,
         norm_q: store.take_vec(&format!("{p}.img_attn.norm.query_norm.scale"), hd)?,
         norm_k: store.take_vec(&format!("{p}.img_attn.norm.key_norm.scale"), hd)?,
         add_q,
         add_k,
         add_v,
-        to_add_out: store.take_linear(&format!("{p}.txt_attn.proj"), d, d, true, quant, preserve_native)?,
+        to_add_out: store.take_linear_named(
+            &format!("{p}.txt_attn.proj"),
+            &format!("{dp}.attn.to_add_out.weight"),
+            d,
+            d,
+            true,
+            quant,
+            preserve_native,
+        )?,
         norm_added_q: store.take_vec(&format!("{p}.txt_attn.norm.query_norm.scale"), hd)?,
         norm_added_k: store.take_vec(&format!("{p}.txt_attn.norm.key_norm.scale"), hd)?,
-        ff0: store.take_linear(&format!("{p}.img_mlp.0"), ffd, d, true, quant, preserve_native)?,
-        ff2: store.take_linear(&format!("{p}.img_mlp.2"), d, ffd, true, quant, preserve_native)?,
-        ff_ctx0: store.take_linear(&format!("{p}.txt_mlp.0"), ffd, d, true, quant, preserve_native)?,
-        ff_ctx2: store.take_linear(&format!("{p}.txt_mlp.2"), d, ffd, true, quant, preserve_native)?,
+        ff0: store.take_linear_named(
+            &format!("{p}.img_mlp.0"),
+            &format!("{dp}.ff.net.0.proj.weight"),
+            ffd,
+            d,
+            true,
+            quant,
+            preserve_native,
+        )?,
+        ff2: store.take_linear_named(
+            &format!("{p}.img_mlp.2"),
+            &format!("{dp}.ff.net.2.weight"),
+            d,
+            ffd,
+            true,
+            quant,
+            preserve_native,
+        )?,
+        ff_ctx0: store.take_linear_named(
+            &format!("{p}.txt_mlp.0"),
+            &format!("{dp}.ff_context.net.0.proj.weight"),
+            ffd,
+            d,
+            true,
+            quant,
+            preserve_native,
+        )?,
+        ff_ctx2: store.take_linear_named(
+            &format!("{p}.txt_mlp.2"),
+            &format!("{dp}.ff_context.net.2.weight"),
+            d,
+            ffd,
+            true,
+            quant,
+            preserve_native,
+        )?,
     })
 }
 
@@ -987,9 +1051,25 @@ fn take_flux_single_bfl(
     Ok(FluxSingleBlock {
         key_prefix: format!("flux.{dp}"),
         mlp_dim,
-        norm_lin: store.take_linear(&format!("{p}.modulation.lin"), 3 * d, d, true, quant, preserve_native)?,
+        norm_lin: store.take_linear_named(
+            &format!("{p}.modulation.lin"),
+            &format!("{dp}.norm.linear.weight"),
+            3 * d,
+            d,
+            true,
+            quant,
+            preserve_native,
+        )?,
         proj_mlp,
-        proj_out: store.take_linear(&format!("{p}.linear2"), d, d + mlp_dim, true, quant, preserve_native)?,
+        proj_out: store.take_linear_named(
+            &format!("{p}.linear2"),
+            &format!("{dp}.proj_out.weight"),
+            d,
+            d + mlp_dim,
+            true,
+            quant,
+            preserve_native,
+        )?,
         to_q,
         to_k,
         to_v,
@@ -1138,27 +1218,90 @@ impl FluxTransformer {
         let is_bfl = format == super::formats::TensorFormat::FluxBfl;
 
         if is_bfl {
-            let x_embedder = store.take_linear("img_in", d, cfg.in_channels, true, quant, preserve_native)?;
-            let context_embedder =
-                store.take_linear("txt_in", d, cfg.joint_attention_dim, true, quant, preserve_native)?;
+            let x_embedder = store.take_linear_named(
+                "img_in",
+                "x_embedder.weight",
+                d,
+                cfg.in_channels,
+                true,
+                quant,
+                preserve_native,
+            )?;
+            let context_embedder = store.take_linear_named(
+                "txt_in",
+                "context_embedder.weight",
+                d,
+                cfg.joint_attention_dim,
+                true,
+                quant,
+                preserve_native,
+            )?;
             let timestep_embedder = Mlp2 {
                 key_prefix: "flux.time_text_embed.timestep_embedder".to_owned(),
-                linear_1: store.take_linear("time_in.in_layer", d, TIMESTEP_FREQ_DIM, true, quant, preserve_native)?,
-                linear_2: store.take_linear("time_in.out_layer", d, d, true, quant, preserve_native)?,
+                linear_1: store.take_linear_named(
+                    "time_in.in_layer",
+                    "time_text_embed.timestep_embedder.linear_1.weight",
+                    d,
+                    TIMESTEP_FREQ_DIM,
+                    true,
+                    quant,
+                    preserve_native,
+                )?,
+                linear_2: store.take_linear_named(
+                    "time_in.out_layer",
+                    "time_text_embed.timestep_embedder.linear_2.weight",
+                    d,
+                    d,
+                    true,
+                    quant,
+                    preserve_native,
+                )?,
             };
             let guidance_embedder = if cfg.guidance_embeds {
                 Some(Mlp2 {
                     key_prefix: "flux.time_text_embed.guidance_embedder".to_owned(),
-                    linear_1: store.take_linear("guidance_in.in_layer", d, TIMESTEP_FREQ_DIM, true, quant, preserve_native)?,
-                    linear_2: store.take_linear("guidance_in.out_layer", d, d, true, quant, preserve_native)?,
+                    linear_1: store.take_linear_named(
+                        "guidance_in.in_layer",
+                        "time_text_embed.guidance_embedder.linear_1.weight",
+                        d,
+                        TIMESTEP_FREQ_DIM,
+                        true,
+                        quant,
+                        preserve_native,
+                    )?,
+                    linear_2: store.take_linear_named(
+                        "guidance_in.out_layer",
+                        "time_text_embed.guidance_embedder.linear_2.weight",
+                        d,
+                        d,
+                        true,
+                        quant,
+                        preserve_native,
+                    )?,
                 })
             } else {
                 None
             };
             let text_embedder = Mlp2 {
                 key_prefix: "flux.time_text_embed.text_embedder".to_owned(),
-                linear_1: store.take_linear("vector_in.in_layer", d, cfg.pooled_projection_dim, true, quant, preserve_native)?,
-                linear_2: store.take_linear("vector_in.out_layer", d, d, true, quant, preserve_native)?,
+                linear_1: store.take_linear_named(
+                    "vector_in.in_layer",
+                    "time_text_embed.text_embedder.linear_1.weight",
+                    d,
+                    cfg.pooled_projection_dim,
+                    true,
+                    quant,
+                    preserve_native,
+                )?,
+                linear_2: store.take_linear_named(
+                    "vector_in.out_layer",
+                    "time_text_embed.text_embedder.linear_2.weight",
+                    d,
+                    d,
+                    true,
+                    quant,
+                    preserve_native,
+                )?,
             };
 
             let mut transformer_blocks = Vec::with_capacity(cfg.num_layers);
@@ -1178,7 +1321,15 @@ impl FluxTransformer {
                 quant,
                 preserve_native,
             )?;
-            let proj_out = store.take_linear("final_layer.linear", cfg.out_channels, d, true, quant, preserve_native)?;
+            let proj_out = store.take_linear_named(
+                "final_layer.linear",
+                "proj_out.weight",
+                cfg.out_channels,
+                d,
+                true,
+                quant,
+                preserve_native,
+            )?;
             let tensors_loaded = store.finish_strict()?;
             return Ok(Self {
                 config: cfg,
@@ -1261,6 +1412,52 @@ impl FluxTransformer {
             freed += b.release_host_weights();
         }
         freed
+    }
+
+    /// Returns `(canonical_key, in_features, out_features)` for every linear layer in the transformer.
+    pub fn linear_layers(&self) -> Vec<(String, usize, usize)> {
+        let mut out = Vec::new();
+        let mut push = |lin: &Linear| {
+            let k = super::lora::normalize_target_key(lin.weight.name());
+            out.push((k, lin.weight.cols(), lin.weight.rows()));
+        };
+        push(&self.x_embedder);
+        push(&self.context_embedder);
+        push(&self.timestep_embedder.linear_1);
+        push(&self.timestep_embedder.linear_2);
+        push(&self.text_embedder.linear_1);
+        push(&self.text_embedder.linear_2);
+        if let Some(g) = &self.guidance_embedder {
+            push(&g.linear_1);
+            push(&g.linear_2);
+        }
+        for b in &self.transformer_blocks {
+            push(&b.norm1_lin);
+            push(&b.norm1_ctx_lin);
+            push(&b.to_q);
+            push(&b.to_k);
+            push(&b.to_v);
+            push(&b.to_out);
+            push(&b.add_q);
+            push(&b.add_k);
+            push(&b.add_v);
+            push(&b.to_add_out);
+            push(&b.ff0);
+            push(&b.ff2);
+            push(&b.ff_ctx0);
+            push(&b.ff_ctx2);
+        }
+        for b in &self.single_transformer_blocks {
+            push(&b.norm_lin);
+            push(&b.proj_mlp);
+            push(&b.proj_out);
+            push(&b.to_q);
+            push(&b.to_k);
+            push(&b.to_v);
+        }
+        push(&self.norm_out_lin);
+        push(&self.proj_out);
+        out
     }
 
     pub fn is_host_released(&self) -> bool {

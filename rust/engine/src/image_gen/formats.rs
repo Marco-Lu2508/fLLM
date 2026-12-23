@@ -815,6 +815,31 @@ impl UnifiedTensorStore {
         Ok(Linear { weight, bias })
     }
 
+    /// Loads a linear layer from `{prefix}.weight` (and optional `.bias`) while assigning
+    /// `canonical_weight_name` (e.g. `transformer_blocks.0.attn.to_out.0.weight`) so all file
+    /// layouts share one canonical name per layer for LoRA targeting.
+    #[allow(clippy::too_many_arguments)]
+    pub fn take_linear_named(
+        &mut self,
+        prefix: &str,
+        canonical_weight_name: &str,
+        out_features: usize,
+        in_features: usize,
+        has_bias: bool,
+        quant: WeightQuant,
+        preserve_native: bool,
+    ) -> Result<Linear, String> {
+        let w_name = format!("{prefix}.weight");
+        let mut weight = self.take_weight_matrix(&w_name, out_features, in_features, quant, preserve_native)?;
+        weight.set_name(canonical_weight_name);
+        let bias = if has_bias {
+            Some(self.take_vec(&format!("{prefix}.bias"), out_features)?)
+        } else {
+            None
+        };
+        Ok(Linear { weight, bias })
+    }
+
     /// Consumes a fused `qkv` weight (and optional bias) of shape `[3 * dim, dim]` and slices it
     /// into `(to_q, to_k, to_v)` without dequantizing GGML quantized bytes.
     pub fn take_fused_qkv(
