@@ -407,7 +407,7 @@ impl TensorStore {
         self.tensors.contains_key(name)
     }
 
-    fn take_raw(&mut self, name: &str, expected_shape: Option<&[usize]>) -> Result<Tensor, String> {
+    pub(super) fn take_raw(&mut self, name: &str, expected_shape: Option<&[usize]>) -> Result<Tensor, String> {
         let t = self
             .tensors
             .remove(name)

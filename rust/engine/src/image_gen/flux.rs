@@ -1,0 +1,1495 @@
+// Copyright 2024 Black Forest Labs and The HuggingFace Team. All rights reserved.
+// Ported to pure Rust for fLLM from huggingface/diffusers
+// `src/diffusers/pipelines/flux/pipeline_flux.py` and
+// `src/diffusers/models/transformers/transformer_flux.py` (Apache-2.0).
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at http://www.apache.org/licenses/LICENSE-2.0
+
+//! Pure-Rust FLUX.1 (`FluxPipeline`: `dev` and `schnell`) implementation.
+//!
+//! Reuses the shared diffusers loader, tensor ops, `FlowMatchEulerDiscreteScheduler`,
+//! `DiffusersTokenizer`, and `AutoencoderKL` decoder. Adds `ClipTextEncoder` (`text_encoder/`),
+//! `T5Encoder` (`text_encoder_2/`), and `FluxTransformer2DModel` (`transformer/`).
+
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use serde_json::Value;
+
+use crate::backend::{Backend, DeviceBuffer};
+
+use super::clip_encoder::ClipTextEncoder;
+use super::loader::{read_json, ModelIndex, TensorStore};
+use super::ops::{
+    apply_complex_rope, gelu_tanh, layer_norm_no_affine, multihead_attention, rms_norm, silu,
+    BackendSession, DeviceState, DeviceTracker, Linear,
+};
+use super::scheduler::{calculate_shift, default_z_image_sigmas, FlowMatchEulerConfig, FlowMatchEulerScheduler};
+use super::t5_encoder::T5Encoder;
+use super::tokenizer::DiffusersTokenizer;
+use super::vae::AutoencoderKl;
+use super::z_image::{gaussian_latents, pixels_nchw_to_png};
+use super::{random_seed, ImageOutput, ImagePipeline, ImageRequest, StageTimings, WeightQuant};
+
+const TIMESTEP_FREQ_DIM: usize = 256;
+const FLUX_NORM_EPS: f32 = 1e-6;
+const FLUX_ROPE_THETA: f64 = 10_000.0;
+const DEFAULT_GUIDANCE_DEV: f32 = 3.5;
+
+#[derive(Debug, Clone)]
+pub struct FluxTransformerConfig {
+    pub patch_size: usize,
+    pub in_channels: usize,
+    pub out_channels: usize,
+    pub num_layers: usize,
+    pub num_single_layers: usize,
+    pub attention_head_dim: usize,
+    pub num_attention_heads: usize,
+    pub joint_attention_dim: usize,
+    pub pooled_projection_dim: usize,
+    pub guidance_embeds: bool,
+    pub axes_dims_rope: [usize; 3],
+}
+
+impl FluxTransformerConfig {
+    pub fn inner_dim(&self) -> usize {
+        self.num_attention_heads * self.attention_head_dim
+    }
+
+    pub fn from_json(v: &Value) -> Result<Self, String> {
+        let req_u = |k: &str| {
+            v.get(k)
+                .and_then(Value::as_u64)
+                .map(|x| x as usize)
+                .ok_or_else(|| format!("transformer/config.json missing integer '{k}'"))
+        };
+        let in_channels = req_u("in_channels")?;
+        let out_channels = v
+            .get("out_channels")
+            .and_then(Value::as_u64)
+            .map(|x| x as usize)
+            .unwrap_or(in_channels);
+        let attention_head_dim = req_u("attention_head_dim")?;
+        let axes_dims_rope = if let Some(arr) = v.get("axes_dims_rope").and_then(Value::as_array) {
+            if arr.len() != 3 {
+                return Err(format!(
+                    "transformer/config.json 'axes_dims_rope' must have length 3, got {}",
+                    arr.len()
+                ));
+            }
+            [
+                arr[0].as_u64().ok_or("invalid int in axes_dims_rope")? as usize,
+                arr[1].as_u64().ok_or("invalid int in axes_dims_rope")? as usize,
+                arr[2].as_u64().ok_or("invalid int in axes_dims_rope")? as usize,
+            ]
+        } else {
+            [16, 56, 56]
+        };
+        let rope_sum: usize = axes_dims_rope.iter().sum();
+        if rope_sum != attention_head_dim {
+            return Err(format!(
+                "transformer/config.json: sum(axes_dims_rope)={rope_sum} != attention_head_dim={attention_head_dim}"
+            ));
+        }
+        Ok(Self {
+            patch_size: v.get("patch_size").and_then(Value::as_u64).unwrap_or(1) as usize,
+            in_channels,
+            out_channels,
+            num_layers: req_u("num_layers")?,
+            num_single_layers: req_u("num_single_layers")?,
+            attention_head_dim,
+            num_attention_heads: req_u("num_attention_heads")?,
+            joint_attention_dim: req_u("joint_attention_dim")?,
+            pooled_projection_dim: req_u("pooled_projection_dim")?,
+            guidance_embeds: v.get("guidance_embeds").and_then(Value::as_bool).unwrap_or(false),
+            axes_dims_rope,
+        })
+    }
+}
+
+/// Sinusoidal timestep/guidance projection matching `diffusers.models.embeddings.Timesteps`
+/// (`flip_sin_to_cos=True`, `downscale_freq_shift=0`).
+fn sinusoidal_embedding(val: f32, dim: usize) -> Vec<f32> {
+    let half = dim / 2;
+    let ln_max = 10_000.0f32.ln();
+    let mut emb = vec![0.0f32; dim];
+    for i in 0..half {
+        let freq = (-ln_max * (i as f32) / (half as f32)).exp();
+        let arg = val * freq;
+        emb[i] = arg.cos();
+        emb[half + i] = arg.sin();
+    }
+    emb
+}
+
+/// Builds interleaved 3D RoPE `(cos, sin)` tables matching `FluxPosEmbed`.
+fn build_flux_rope(ids: &[[usize; 3]], theta: f64, axes_dims: [usize; 3]) -> (Vec<f32>, Vec<f32>) {
+    let total_half: usize = axes_dims.iter().map(|d| d / 2).sum();
+    let mut out_c = Vec::with_capacity(ids.len() * total_half);
+    let mut out_s = Vec::with_capacity(ids.len() * total_half);
+    let freqs: [Vec<f64>; 3] = std::array::from_fn(|ax| {
+        let d = axes_dims[ax];
+        (0..d / 2)
+            .map(|i| 1.0f64 / theta.powf((2 * i) as f64 / (d as f64)))
+            .collect()
+    });
+    for &[p0, p1, p2] in ids {
+        let coords = [p0 as f64, p1 as f64, p2 as f64];
+        for ax in 0..3 {
+            let p = coords[ax];
+            for &f in &freqs[ax] {
+                let ang = p * f;
+                out_c.push(ang.cos() as f32);
+                out_s.push(ang.sin() as f32);
+            }
+        }
+    }
+    (out_c, out_s)
+}
+
+/// Packs NCHW `[C, H, W]` latents into `[H/2 * W/2, C * 4]` matching `FluxPipeline._pack_latents`.
+pub fn pack_latents(latents: &[f32], c: usize, h_lat: usize, w_lat: usize) -> Result<Vec<f32>, String> {
+    if !h_lat.is_multiple_of(2) || !w_lat.is_multiple_of(2) {
+        return Err(format!("FLUX latent dims ({h_lat}x{w_lat}) must be divisible by 2"));
+    }
+    if latents.len() != c * h_lat * w_lat {
+        return Err(format!(
+            "FLUX pack_latents: length {} != {c}*{h_lat}*{w_lat}",
+            latents.len()
+        ));
+    }
+    let hp = h_lat / 2;
+    let wp = w_lat / 2;
+    let patch_c = c * 4;
+    let mut out = vec![0.0f32; hp * wp * patch_c];
+    for hy in 0..hp {
+        for wx in 0..wp {
+            let tok = hy * wp + wx;
+            for ch in 0..c {
+                for dy in 0..2 {
+                    for dx in 0..2 {
+                        let y = hy * 2 + dy;
+                        let x = wx * 2 + dx;
+                        let dst_c = (ch * 2 + dy) * 2 + dx;
+                        out[tok * patch_c + dst_c] = latents[ch * h_lat * w_lat + y * w_lat + x];
+                    }
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Unpacks `[H/2 * W/2, C * 4]` latents into NCHW `[C, H, W]` matching `FluxPipeline._unpack_latents`.
+pub fn unpack_latents(packed: &[f32], c: usize, h_lat: usize, w_lat: usize) -> Result<Vec<f32>, String> {
+    let hp = h_lat / 2;
+    let wp = w_lat / 2;
+    let patch_c = c * 4;
+    if packed.len() != hp * wp * patch_c {
+        return Err(format!(
+            "FLUX unpack_latents: length {} != {hp}*{wp}*{patch_c}",
+            packed.len()
+        ));
+    }
+    let mut out = vec![0.0f32; c * h_lat * w_lat];
+    for hy in 0..hp {
+        for wx in 0..wp {
+            let tok = hy * wp + wx;
+            for ch in 0..c {
+                for dy in 0..2 {
+                    for dx in 0..2 {
+                        let y = hy * 2 + dy;
+                        let x = wx * 2 + dx;
+                        let src_c = (ch * 2 + dy) * 2 + dx;
+                        out[ch * h_lat * w_lat + y * w_lat + x] = packed[tok * patch_c + src_c];
+                    }
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn build_flux_ids(txt_len: usize, h_p: usize, w_p: usize) -> Vec<[usize; 3]> {
+    let mut ids = Vec::with_capacity(txt_len + h_p * w_p);
+    for _ in 0..txt_len {
+        ids.push([0, 0, 0]);
+    }
+    for hy in 0..h_p {
+        for wx in 0..w_p {
+            ids.push([0, hy, wx]);
+        }
+    }
+    ids
+}
+
+struct Mlp2 {
+    key_prefix: String,
+    linear_1: Linear,
+    linear_2: Linear,
+}
+
+impl Mlp2 {
+    fn take(
+        store: &mut TensorStore,
+        prefix: &str,
+        in_dim: usize,
+        out_dim: usize,
+        quant: WeightQuant,
+    ) -> Result<Self, String> {
+        let linear_1 = store.take_linear(&format!("{prefix}.linear_1"), out_dim, in_dim, true, quant)?;
+        let linear_2 = store.take_linear(&format!("{prefix}.linear_2"), out_dim, out_dim, true, quant)?;
+        Ok(Self {
+            key_prefix: format!("flux.{prefix}"),
+            linear_1,
+            linear_2,
+        })
+    }
+
+    fn release_host_weights(&self) -> usize {
+        self.linear_1.weight.release_host() + self.linear_2.weight.release_host()
+    }
+
+    fn forward_cpu(&self, x: &[f32]) -> Result<Vec<f32>, String> {
+        let mut h = self.linear_1.forward(x, 1)?;
+        for v in &mut h {
+            *v = silu(*v);
+        }
+        self.linear_2.forward(&h, 1)
+    }
+
+    fn forward_dev(&self, x: &DeviceBuffer, s: &mut BackendSession<'_>) -> Result<DeviceBuffer, String> {
+        let d = self.linear_1.weight.rows();
+        let mut h = s.scratch_buf("fl_mlp_h", d)?;
+        let mut act = s.scratch_buf("fl_mlp_act", d)?;
+        let mut out = s.alloc_buf(d)?;
+        let res = (|| -> Result<(), String> {
+            self.linear_1
+                .forward_dev(&format!("{}.linear_1", self.key_prefix), x, 1, &mut h, s)?;
+            s.silu_dev(&h, d, &mut act)?;
+            self.linear_2
+                .forward_dev(&format!("{}.linear_2", self.key_prefix), &act, 1, &mut out, s)
+        })();
+        s.return_scratch("fl_mlp_h", h);
+        s.return_scratch("fl_mlp_act", act);
+        if let Err(e) = res {
+            s.free_buf(out);
+            return Err(e);
+        }
+        Ok(out)
+    }
+}
+
+struct FluxDoubleBlock {
+    key_prefix: String,
+    norm1_lin: Linear,
+    norm1_ctx_lin: Linear,
+    to_q: Linear,
+    to_k: Linear,
+    to_v: Linear,
+    to_out: Linear,
+    norm_q: Vec<f32>,
+    norm_k: Vec<f32>,
+    add_q: Linear,
+    add_k: Linear,
+    add_v: Linear,
+    to_add_out: Linear,
+    norm_added_q: Vec<f32>,
+    norm_added_k: Vec<f32>,
+    ff0: Linear,
+    ff2: Linear,
+    ff_ctx0: Linear,
+    ff_ctx2: Linear,
+}
+
+impl FluxDoubleBlock {
+    fn take(store: &mut TensorStore, idx: usize, cfg: &FluxTransformerConfig, quant: WeightQuant) -> Result<Self, String> {
+        let p = format!("transformer_blocks.{idx}");
+        let d = cfg.inner_dim();
+        let hd = cfg.attention_head_dim;
+        let ffd = d * 4;
+        Ok(Self {
+            key_prefix: format!("flux.{p}"),
+            norm1_lin: store.take_linear(&format!("{p}.norm1.linear"), 6 * d, d, true, quant)?,
+            norm1_ctx_lin: store.take_linear(&format!("{p}.norm1_context.linear"), 6 * d, d, true, quant)?,
+            to_q: store.take_linear(&format!("{p}.attn.to_q"), d, d, true, quant)?,
+            to_k: store.take_linear(&format!("{p}.attn.to_k"), d, d, true, quant)?,
+            to_v: store.take_linear(&format!("{p}.attn.to_v"), d, d, true, quant)?,
+            to_out: store.take_linear(&format!("{p}.attn.to_out.0"), d, d, true, quant)?,
+            norm_q: store.take_vec(&format!("{p}.attn.norm_q.weight"), hd)?,
+            norm_k: store.take_vec(&format!("{p}.attn.norm_k.weight"), hd)?,
+            add_q: store.take_linear(&format!("{p}.attn.add_q_proj"), d, d, true, quant)?,
+            add_k: store.take_linear(&format!("{p}.attn.add_k_proj"), d, d, true, quant)?,
+            add_v: store.take_linear(&format!("{p}.attn.add_v_proj"), d, d, true, quant)?,
+            to_add_out: store.take_linear(&format!("{p}.attn.to_add_out"), d, d, true, quant)?,
+            norm_added_q: store.take_vec(&format!("{p}.attn.norm_added_q.weight"), hd)?,
+            norm_added_k: store.take_vec(&format!("{p}.attn.norm_added_k.weight"), hd)?,
+            ff0: store.take_linear(&format!("{p}.ff.net.0.proj"), ffd, d, true, quant)?,
+            ff2: store.take_linear(&format!("{p}.ff.net.2"), d, ffd, true, quant)?,
+            ff_ctx0: store.take_linear(&format!("{p}.ff_context.net.0.proj"), ffd, d, true, quant)?,
+            ff_ctx2: store.take_linear(&format!("{p}.ff_context.net.2"), d, ffd, true, quant)?,
+        })
+    }
+
+    fn release_host_weights(&self) -> usize {
+        self.norm1_lin.weight.release_host()
+            + self.norm1_ctx_lin.weight.release_host()
+            + self.to_q.weight.release_host()
+            + self.to_k.weight.release_host()
+            + self.to_v.weight.release_host()
+            + self.to_out.weight.release_host()
+            + self.add_q.weight.release_host()
+            + self.add_k.weight.release_host()
+            + self.add_v.weight.release_host()
+            + self.to_add_out.weight.release_host()
+            + self.ff0.weight.release_host()
+            + self.ff2.weight.release_host()
+            + self.ff_ctx0.weight.release_host()
+            + self.ff_ctx2.weight.release_host()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_cpu(
+        &self,
+        img: &mut [f32],
+        txt: &mut [f32],
+        img_len: usize,
+        txt_len: usize,
+        temb_silu: &[f32],
+        cfg: &FluxTransformerConfig,
+        cos: &[f32],
+        sin: &[f32],
+    ) -> Result<(), String> {
+        let d = cfg.inner_dim();
+        let h = cfg.num_attention_heads;
+        let hd = cfg.attention_head_dim;
+        let u_len = txt_len + img_len;
+
+        let m_img = self.norm1_lin.forward(temb_silu, 1)?;
+        let m_txt = self.norm1_ctx_lin.forward(temb_silu, 1)?;
+        // AdaLayerNormZero order: shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp.
+        let mut n_img = layer_norm_no_affine(img, img_len, d, FLUX_NORM_EPS);
+        apply_shift_scale_cpu(&mut n_img, img_len, d, &m_img[0..d], &m_img[d..2 * d]);
+        let mut n_txt = layer_norm_no_affine(txt, txt_len, d, FLUX_NORM_EPS);
+        apply_shift_scale_cpu(&mut n_txt, txt_len, d, &m_txt[0..d], &m_txt[d..2 * d]);
+
+        let iq = rms_norm(&self.to_q.forward(&n_img, img_len)?, img_len * h, hd, Some(&self.norm_q), FLUX_NORM_EPS);
+        let ik = rms_norm(&self.to_k.forward(&n_img, img_len)?, img_len * h, hd, Some(&self.norm_k), FLUX_NORM_EPS);
+        let iv = self.to_v.forward(&n_img, img_len)?;
+        let tq = rms_norm(&self.add_q.forward(&n_txt, txt_len)?, txt_len * h, hd, Some(&self.norm_added_q), FLUX_NORM_EPS);
+        let tk = rms_norm(&self.add_k.forward(&n_txt, txt_len)?, txt_len * h, hd, Some(&self.norm_added_k), FLUX_NORM_EPS);
+        let tv = self.add_v.forward(&n_txt, txt_len)?;
+
+        let mut jq = Vec::with_capacity(u_len * d);
+        jq.extend_from_slice(&tq);
+        jq.extend_from_slice(&iq);
+        let mut jk = Vec::with_capacity(u_len * d);
+        jk.extend_from_slice(&tk);
+        jk.extend_from_slice(&ik);
+        let mut jv = Vec::with_capacity(u_len * d);
+        jv.extend_from_slice(&tv);
+        jv.extend_from_slice(&iv);
+
+        apply_complex_rope(&mut jq, u_len, h, hd, cos, sin);
+        apply_complex_rope(&mut jk, u_len, h, hd, cos, sin);
+
+        let j_attn = multihead_attention(&jq, &jk, &jv, u_len, h, h, hd, None, false);
+        let txt_attn = &j_attn[..txt_len * d];
+        let img_attn = &j_attn[txt_len * d..];
+
+        let img_ao = self.to_out.forward(img_attn, img_len)?;
+        apply_gate_res_cpu(img, &img_ao, &m_img[2 * d..3 * d], img_len, d);
+        let mut img_f = layer_norm_no_affine(img, img_len, d, FLUX_NORM_EPS);
+        apply_shift_scale_cpu(&mut img_f, img_len, d, &m_img[3 * d..4 * d], &m_img[4 * d..5 * d]);
+        let mut img_fh = self.ff0.forward(&img_f, img_len)?;
+        for v in &mut img_fh {
+            *v = gelu_tanh(*v);
+        }
+        let img_fo = self.ff2.forward(&img_fh, img_len)?;
+        apply_gate_res_cpu(img, &img_fo, &m_img[5 * d..6 * d], img_len, d);
+
+        let txt_ao = self.to_add_out.forward(txt_attn, txt_len)?;
+        apply_gate_res_cpu(txt, &txt_ao, &m_txt[2 * d..3 * d], txt_len, d);
+        let mut txt_f = layer_norm_no_affine(txt, txt_len, d, FLUX_NORM_EPS);
+        apply_shift_scale_cpu(&mut txt_f, txt_len, d, &m_txt[3 * d..4 * d], &m_txt[4 * d..5 * d]);
+        let mut txt_fh = self.ff_ctx0.forward(&txt_f, txt_len)?;
+        for v in &mut txt_fh {
+            *v = gelu_tanh(*v);
+        }
+        let txt_fo = self.ff_ctx2.forward(&txt_fh, txt_len)?;
+        apply_gate_res_cpu(txt, &txt_fo, &m_txt[5 * d..6 * d], txt_len, d);
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_dev(
+        &self,
+        img: &mut DeviceBuffer,
+        txt: &mut DeviceBuffer,
+        img_len: usize,
+        txt_len: usize,
+        temb_silu: &DeviceBuffer,
+        cfg: &FluxTransformerConfig,
+        rope_key: &str,
+        cos: &[f32],
+        sin: &[f32],
+        s: &mut BackendSession<'_>,
+    ) -> Result<(), String> {
+        let d = cfg.inner_dim();
+        let h = cfg.num_attention_heads;
+        let hd = cfg.attention_head_dim;
+        let ffd = d * 4;
+        let u_len = txt_len + img_len;
+        let p = &self.key_prefix;
+
+        let mut m_img = s.scratch_buf("fl_db_mi", 6 * d)?;
+        let mut m_txt = s.scratch_buf("fl_db_mt", 6 * d)?;
+        let mut sb = s.scratch_buf("fl_db_slice", d)?;
+        let mut ln_img = s.scratch_buf("fl_db_lni", img_len * d)?;
+        let mut n_img = s.scratch_buf("fl_db_ni", img_len * d)?;
+        let mut ln_txt = s.scratch_buf("fl_db_lnt", txt_len * d)?;
+        let mut n_txt = s.scratch_buf("fl_db_nt", txt_len * d)?;
+        let mut iq = s.scratch_buf("fl_db_iq", img_len * d)?;
+        let mut ik = s.scratch_buf("fl_db_ik", img_len * d)?;
+        let mut iv = s.scratch_buf("fl_db_iv", img_len * d)?;
+        let mut tq = s.scratch_buf("fl_db_tq", txt_len * d)?;
+        let mut tk = s.scratch_buf("fl_db_tk", txt_len * d)?;
+        let mut tv = s.scratch_buf("fl_db_tv", txt_len * d)?;
+        let mut jq = s.scratch_buf("fl_db_jq", u_len * d)?;
+        let mut jk = s.scratch_buf("fl_db_jk", u_len * d)?;
+        let mut jv = s.scratch_buf("fl_db_jv", u_len * d)?;
+        let mut j_attn = s.scratch_buf("fl_db_ja", u_len * d)?;
+        let mut i_attn = s.scratch_buf("fl_db_ia", img_len * d)?;
+        let mut t_attn = s.scratch_buf("fl_db_ta", txt_len * d)?;
+        let mut i_out = s.scratch_buf("fl_db_io", img_len * d)?;
+        let mut t_out = s.scratch_buf("fl_db_to", txt_len * d)?;
+        let mut i_ff = s.scratch_buf("fl_db_iff", img_len * ffd)?;
+        let mut i_ffa = s.scratch_buf("fl_db_iffa", img_len * ffd)?;
+        let mut t_ff = s.scratch_buf("fl_db_tff", txt_len * ffd)?;
+        let mut t_ffa = s.scratch_buf("fl_db_tffa", txt_len * ffd)?;
+
+        let run = (|| -> Result<(), String> {
+            self.norm1_lin.forward_dev(&format!("{p}.norm1"), temb_silu, 1, &mut m_img, s)?;
+            self.norm1_ctx_lin
+                .forward_dev(&format!("{p}.norm1_ctx"), temb_silu, 1, &mut m_txt, s)?;
+
+            // AdaLayerNormZero for image
+            s.layer_norm_no_affine_dev("flux.ln_ones", img, img_len, d, FLUX_NORM_EPS, &mut ln_img)?;
+            s.slice_vec_dev(&m_img, d, d, &mut sb)?;
+            s.adaln_modulate_dev(&mut n_img, &ln_img, &sb, img_len, d)?;
+            s.slice_vec_dev(&m_img, 0, d, &mut sb)?;
+            s.row_add_broadcast_dev(&mut n_img, &sb, img_len, d)?;
+
+            // AdaLayerNormZero for text
+            s.layer_norm_no_affine_dev("flux.ln_ones", txt, txt_len, d, FLUX_NORM_EPS, &mut ln_txt)?;
+            s.slice_vec_dev(&m_txt, d, d, &mut sb)?;
+            s.adaln_modulate_dev(&mut n_txt, &ln_txt, &sb, txt_len, d)?;
+            s.slice_vec_dev(&m_txt, 0, d, &mut sb)?;
+            s.row_add_broadcast_dev(&mut n_txt, &sb, txt_len, d)?;
+
+            // Projections + QK RMSNorm
+            self.to_q.forward_dev(&format!("{p}.to_q"), &n_img, img_len, &mut iq, s)?;
+            self.to_k.forward_dev(&format!("{p}.to_k"), &n_img, img_len, &mut ik, s)?;
+            self.to_v.forward_dev(&format!("{p}.to_v"), &n_img, img_len, &mut iv, s)?;
+            let mut tmp_i = s.scratch_buf("fl_db_qki", img_len * d)?;
+            let r1 = s.rms_norm_dev(&format!("{p}.norm_q"), &self.norm_q, &iq, img_len * h, hd, FLUX_NORM_EPS, &mut tmp_i);
+            if r1.is_ok() {
+                std::mem::swap(&mut iq, &mut tmp_i);
+            }
+            let r2 = r1.and_then(|()| s.rms_norm_dev(&format!("{p}.norm_k"), &self.norm_k, &ik, img_len * h, hd, FLUX_NORM_EPS, &mut tmp_i));
+            if r2.is_ok() {
+                std::mem::swap(&mut ik, &mut tmp_i);
+            }
+            s.return_scratch("fl_db_qki", tmp_i);
+            r2?;
+
+            self.add_q.forward_dev(&format!("{p}.add_q"), &n_txt, txt_len, &mut tq, s)?;
+            self.add_k.forward_dev(&format!("{p}.add_k"), &n_txt, txt_len, &mut tk, s)?;
+            self.add_v.forward_dev(&format!("{p}.add_v"), &n_txt, txt_len, &mut tv, s)?;
+            let mut tmp_t = s.scratch_buf("fl_db_qkt", txt_len * d)?;
+            let rt1 = s.rms_norm_dev(&format!("{p}.norm_added_q"), &self.norm_added_q, &tq, txt_len * h, hd, FLUX_NORM_EPS, &mut tmp_t);
+            if rt1.is_ok() {
+                std::mem::swap(&mut tq, &mut tmp_t);
+            }
+            let rt2 = rt1.and_then(|()| s.rms_norm_dev(&format!("{p}.norm_added_k"), &self.norm_added_k, &tk, txt_len * h, hd, FLUX_NORM_EPS, &mut tmp_t));
+            if rt2.is_ok() {
+                std::mem::swap(&mut tk, &mut tmp_t);
+            }
+            s.return_scratch("fl_db_qkt", tmp_t);
+            rt2?;
+
+            // Concat [txt, img] on device
+            s.copy_f32_range(&mut jq, 0, &tq, 0, txt_len * d)?;
+            s.copy_f32_range(&mut jq, txt_len * d, &iq, 0, img_len * d)?;
+            s.copy_f32_range(&mut jk, 0, &tk, 0, txt_len * d)?;
+            s.copy_f32_range(&mut jk, txt_len * d, &ik, 0, img_len * d)?;
+            s.copy_f32_range(&mut jv, 0, &tv, 0, txt_len * d)?;
+            s.copy_f32_range(&mut jv, txt_len * d, &iv, 0, img_len * d)?;
+
+            s.rope_qk_dev(rope_key, cos, sin, &mut jq, &mut jk, u_len, h, h, hd, false)?;
+            s.attn_bidirectional_dev(&jq, &jk, &jv, u_len, h, h, hd, &mut j_attn)?;
+
+            // Split [txt, img]
+            s.slice_vec_dev(&j_attn, 0, txt_len * d, &mut t_attn)?;
+            s.slice_vec_dev(&j_attn, txt_len * d, img_len * d, &mut i_attn)?;
+
+            // Image residual + FFN
+            self.to_out.forward_dev(&format!("{p}.to_out"), &i_attn, img_len, &mut i_out, s)?;
+            s.slice_vec_dev(&m_img, 2 * d, d, &mut sb)?;
+            s.row_gate_residual_dev(img, &i_out, &sb, img_len, d)?;
+            s.layer_norm_no_affine_dev("flux.ln_ones", img, img_len, d, FLUX_NORM_EPS, &mut ln_img)?;
+            s.slice_vec_dev(&m_img, 4 * d, d, &mut sb)?;
+            s.adaln_modulate_dev(&mut n_img, &ln_img, &sb, img_len, d)?;
+            s.slice_vec_dev(&m_img, 3 * d, d, &mut sb)?;
+            s.row_add_broadcast_dev(&mut n_img, &sb, img_len, d)?;
+            self.ff0.forward_dev(&format!("{p}.ff0"), &n_img, img_len, &mut i_ff, s)?;
+            s.gelu_tanh_dev(&i_ff, img_len * ffd, &mut i_ffa)?;
+            self.ff2.forward_dev(&format!("{p}.ff2"), &i_ffa, img_len, &mut i_out, s)?;
+            s.slice_vec_dev(&m_img, 5 * d, d, &mut sb)?;
+            s.row_gate_residual_dev(img, &i_out, &sb, img_len, d)?;
+
+            // Text residual + FFN
+            self.to_add_out
+                .forward_dev(&format!("{p}.to_add_out"), &t_attn, txt_len, &mut t_out, s)?;
+            s.slice_vec_dev(&m_txt, 2 * d, d, &mut sb)?;
+            s.row_gate_residual_dev(txt, &t_out, &sb, txt_len, d)?;
+            s.layer_norm_no_affine_dev("flux.ln_ones", txt, txt_len, d, FLUX_NORM_EPS, &mut ln_txt)?;
+            s.slice_vec_dev(&m_txt, 4 * d, d, &mut sb)?;
+            s.adaln_modulate_dev(&mut n_txt, &ln_txt, &sb, txt_len, d)?;
+            s.slice_vec_dev(&m_txt, 3 * d, d, &mut sb)?;
+            s.row_add_broadcast_dev(&mut n_txt, &sb, txt_len, d)?;
+            self.ff_ctx0
+                .forward_dev(&format!("{p}.ff_ctx0"), &n_txt, txt_len, &mut t_ff, s)?;
+            s.gelu_tanh_dev(&t_ff, txt_len * ffd, &mut t_ffa)?;
+            self.ff_ctx2
+                .forward_dev(&format!("{p}.ff_ctx2"), &t_ffa, txt_len, &mut t_out, s)?;
+            s.slice_vec_dev(&m_txt, 5 * d, d, &mut sb)?;
+            s.row_gate_residual_dev(txt, &t_out, &sb, txt_len, d)?;
+            Ok(())
+        })();
+
+        s.return_scratch("fl_db_mi", m_img);
+        s.return_scratch("fl_db_mt", m_txt);
+        s.return_scratch("fl_db_slice", sb);
+        s.return_scratch("fl_db_lni", ln_img);
+        s.return_scratch("fl_db_ni", n_img);
+        s.return_scratch("fl_db_lnt", ln_txt);
+        s.return_scratch("fl_db_nt", n_txt);
+        s.return_scratch("fl_db_iq", iq);
+        s.return_scratch("fl_db_ik", ik);
+        s.return_scratch("fl_db_iv", iv);
+        s.return_scratch("fl_db_tq", tq);
+        s.return_scratch("fl_db_tk", tk);
+        s.return_scratch("fl_db_tv", tv);
+        s.return_scratch("fl_db_jq", jq);
+        s.return_scratch("fl_db_jk", jk);
+        s.return_scratch("fl_db_jv", jv);
+        s.return_scratch("fl_db_ja", j_attn);
+        s.return_scratch("fl_db_ia", i_attn);
+        s.return_scratch("fl_db_ta", t_attn);
+        s.return_scratch("fl_db_io", i_out);
+        s.return_scratch("fl_db_to", t_out);
+        s.return_scratch("fl_db_iff", i_ff);
+        s.return_scratch("fl_db_iffa", i_ffa);
+        s.return_scratch("fl_db_tff", t_ff);
+        s.return_scratch("fl_db_tffa", t_ffa);
+        run
+    }
+}
+
+struct FluxSingleBlock {
+    key_prefix: String,
+    mlp_dim: usize,
+    norm_lin: Linear,
+    proj_mlp: Linear,
+    proj_out: Linear,
+    to_q: Linear,
+    to_k: Linear,
+    to_v: Linear,
+    norm_q: Vec<f32>,
+    norm_k: Vec<f32>,
+}
+
+impl FluxSingleBlock {
+    fn take(store: &mut TensorStore, idx: usize, cfg: &FluxTransformerConfig, quant: WeightQuant) -> Result<Self, String> {
+        let p = format!("single_transformer_blocks.{idx}");
+        let d = cfg.inner_dim();
+        let hd = cfg.attention_head_dim;
+        let mlp_dim = d * 4;
+        Ok(Self {
+            key_prefix: format!("flux.{p}"),
+            mlp_dim,
+            norm_lin: store.take_linear(&format!("{p}.norm.linear"), 3 * d, d, true, quant)?,
+            proj_mlp: store.take_linear(&format!("{p}.proj_mlp"), mlp_dim, d, true, quant)?,
+            proj_out: store.take_linear(&format!("{p}.proj_out"), d, d + mlp_dim, true, quant)?,
+            to_q: store.take_linear(&format!("{p}.attn.to_q"), d, d, true, quant)?,
+            to_k: store.take_linear(&format!("{p}.attn.to_k"), d, d, true, quant)?,
+            to_v: store.take_linear(&format!("{p}.attn.to_v"), d, d, true, quant)?,
+            norm_q: store.take_vec(&format!("{p}.attn.norm_q.weight"), hd)?,
+            norm_k: store.take_vec(&format!("{p}.attn.norm_k.weight"), hd)?,
+        })
+    }
+
+    fn release_host_weights(&self) -> usize {
+        self.norm_lin.weight.release_host()
+            + self.proj_mlp.weight.release_host()
+            + self.proj_out.weight.release_host()
+            + self.to_q.weight.release_host()
+            + self.to_k.weight.release_host()
+            + self.to_v.weight.release_host()
+    }
+
+    fn forward_cpu(
+        &self,
+        x: &mut [f32],
+        u_len: usize,
+        temb_silu: &[f32],
+        cfg: &FluxTransformerConfig,
+        cos: &[f32],
+        sin: &[f32],
+    ) -> Result<(), String> {
+        let d = cfg.inner_dim();
+        let h = cfg.num_attention_heads;
+        let hd = cfg.attention_head_dim;
+        let m = self.norm_lin.forward(temb_silu, 1)?;
+        // AdaLayerNormZeroSingle order: shift, scale, gate.
+        let mut nx = layer_norm_no_affine(x, u_len, d, FLUX_NORM_EPS);
+        apply_shift_scale_cpu(&mut nx, u_len, d, &m[0..d], &m[d..2 * d]);
+
+        let mut mlp_h = self.proj_mlp.forward(&nx, u_len)?;
+        for v in &mut mlp_h {
+            *v = gelu_tanh(*v);
+        }
+        let mut q = rms_norm(&self.to_q.forward(&nx, u_len)?, u_len * h, hd, Some(&self.norm_q), FLUX_NORM_EPS);
+        let mut k = rms_norm(&self.to_k.forward(&nx, u_len)?, u_len * h, hd, Some(&self.norm_k), FLUX_NORM_EPS);
+        let v = self.to_v.forward(&nx, u_len)?;
+        apply_complex_rope(&mut q, u_len, h, hd, cos, sin);
+        apply_complex_rope(&mut k, u_len, h, hd, cos, sin);
+        let attn = multihead_attention(&q, &k, &v, u_len, h, h, hd, None, false);
+
+        let cat_dim = d + self.mlp_dim;
+        let mut cat = Vec::with_capacity(u_len * cat_dim);
+        for r in 0..u_len {
+            cat.extend_from_slice(&attn[r * d..(r + 1) * d]);
+            cat.extend_from_slice(&mlp_h[r * self.mlp_dim..(r + 1) * self.mlp_dim]);
+        }
+        let out = self.proj_out.forward(&cat, u_len)?;
+        apply_gate_res_cpu(x, &out, &m[2 * d..3 * d], u_len, d);
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_dev(
+        &self,
+        x: &mut DeviceBuffer,
+        u_len: usize,
+        temb_silu: &DeviceBuffer,
+        cfg: &FluxTransformerConfig,
+        rope_key: &str,
+        cos: &[f32],
+        sin: &[f32],
+        s: &mut BackendSession<'_>,
+    ) -> Result<(), String> {
+        let d = cfg.inner_dim();
+        let h = cfg.num_attention_heads;
+        let hd = cfg.attention_head_dim;
+        let cat_dim = d + self.mlp_dim;
+        let p = &self.key_prefix;
+
+        let mut mod_buf = s.scratch_buf("fl_sb_mod", 3 * d)?;
+        let mut sb = s.scratch_buf("fl_sb_slice", d)?;
+        let mut ln = s.scratch_buf("fl_sb_ln", u_len * d)?;
+        let mut nx = s.scratch_buf("fl_sb_nx", u_len * d)?;
+        let mut mlp = s.scratch_buf("fl_sb_mlp", u_len * self.mlp_dim)?;
+        let mut mlp_a = s.scratch_buf("fl_sb_mlpa", u_len * self.mlp_dim)?;
+        let mut q = s.scratch_buf("fl_sb_q", u_len * d)?;
+        let mut k = s.scratch_buf("fl_sb_k", u_len * d)?;
+        let mut v = s.scratch_buf("fl_sb_v", u_len * d)?;
+        let mut attn = s.scratch_buf("fl_sb_attn", u_len * d)?;
+        let mut cat = s.scratch_buf("fl_sb_cat", u_len * cat_dim)?;
+        let mut out = s.scratch_buf("fl_sb_out", u_len * d)?;
+
+        let run = (|| -> Result<(), String> {
+            self.norm_lin
+                .forward_dev(&format!("{p}.norm"), temb_silu, 1, &mut mod_buf, s)?;
+            s.layer_norm_no_affine_dev("flux.ln_ones", x, u_len, d, FLUX_NORM_EPS, &mut ln)?;
+            s.slice_vec_dev(&mod_buf, d, d, &mut sb)?;
+            s.adaln_modulate_dev(&mut nx, &ln, &sb, u_len, d)?;
+            s.slice_vec_dev(&mod_buf, 0, d, &mut sb)?;
+            s.row_add_broadcast_dev(&mut nx, &sb, u_len, d)?;
+
+            self.proj_mlp
+                .forward_dev(&format!("{p}.proj_mlp"), &nx, u_len, &mut mlp, s)?;
+            s.gelu_tanh_dev(&mlp, u_len * self.mlp_dim, &mut mlp_a)?;
+
+            self.to_q.forward_dev(&format!("{p}.to_q"), &nx, u_len, &mut q, s)?;
+            self.to_k.forward_dev(&format!("{p}.to_k"), &nx, u_len, &mut k, s)?;
+            self.to_v.forward_dev(&format!("{p}.to_v"), &nx, u_len, &mut v, s)?;
+            let mut tmp = s.scratch_buf("fl_sb_qk", u_len * d)?;
+            let r1 = s.rms_norm_dev(&format!("{p}.norm_q"), &self.norm_q, &q, u_len * h, hd, FLUX_NORM_EPS, &mut tmp);
+            if r1.is_ok() {
+                std::mem::swap(&mut q, &mut tmp);
+            }
+            let r2 = r1.and_then(|()| s.rms_norm_dev(&format!("{p}.norm_k"), &self.norm_k, &k, u_len * h, hd, FLUX_NORM_EPS, &mut tmp));
+            if r2.is_ok() {
+                std::mem::swap(&mut k, &mut tmp);
+            }
+            s.return_scratch("fl_sb_qk", tmp);
+            r2?;
+            s.rope_qk_dev(rope_key, cos, sin, &mut q, &mut k, u_len, h, h, hd, false)?;
+            s.attn_bidirectional_dev(&q, &k, &v, u_len, h, h, hd, &mut attn)?;
+
+            for r in 0..u_len {
+                s.copy_f32_range(&mut cat, r * cat_dim, &attn, r * d, d)?;
+                s.copy_f32_range(&mut cat, r * cat_dim + d, &mlp_a, r * self.mlp_dim, self.mlp_dim)?;
+            }
+            self.proj_out
+                .forward_dev(&format!("{p}.proj_out"), &cat, u_len, &mut out, s)?;
+            s.slice_vec_dev(&mod_buf, 2 * d, d, &mut sb)?;
+            s.row_gate_residual_dev(x, &out, &sb, u_len, d)
+        })();
+
+        s.return_scratch("fl_sb_mod", mod_buf);
+        s.return_scratch("fl_sb_slice", sb);
+        s.return_scratch("fl_sb_ln", ln);
+        s.return_scratch("fl_sb_nx", nx);
+        s.return_scratch("fl_sb_mlp", mlp);
+        s.return_scratch("fl_sb_mlpa", mlp_a);
+        s.return_scratch("fl_sb_q", q);
+        s.return_scratch("fl_sb_k", k);
+        s.return_scratch("fl_sb_v", v);
+        s.return_scratch("fl_sb_attn", attn);
+        s.return_scratch("fl_sb_cat", cat);
+        s.return_scratch("fl_sb_out", out);
+        run
+    }
+}
+
+#[inline]
+fn apply_shift_scale_cpu(x: &mut [f32], rows: usize, dim: usize, shift: &[f32], scale: &[f32]) {
+    for r in 0..rows {
+        let row = &mut x[r * dim..(r + 1) * dim];
+        for i in 0..dim {
+            row[i] = row[i] * (1.0 + scale[i]) + shift[i];
+        }
+    }
+}
+
+#[inline]
+fn apply_gate_res_cpu(x: &mut [f32], branch: &[f32], gate: &[f32], rows: usize, dim: usize) {
+    for r in 0..rows {
+        let dst = &mut x[r * dim..(r + 1) * dim];
+        let src = &branch[r * dim..(r + 1) * dim];
+        for i in 0..dim {
+            dst[i] += gate[i] * src[i];
+        }
+    }
+}
+
+/// Loaded `FluxTransformer2DModel` supporting both `dev` (`guidance_embeds=true`) and `schnell` (`false`).
+pub struct FluxTransformer {
+    pub config: FluxTransformerConfig,
+    x_embedder: Linear,
+    context_embedder: Linear,
+    timestep_embedder: Mlp2,
+    guidance_embedder: Option<Mlp2>,
+    text_embedder: Mlp2,
+    transformer_blocks: Vec<FluxDoubleBlock>,
+    single_transformer_blocks: Vec<FluxSingleBlock>,
+    norm_out_lin: Linear,
+    proj_out: Linear,
+    pub tensors_loaded: usize,
+}
+
+impl FluxTransformer {
+    pub fn load(dir: &Path, quant: WeightQuant) -> Result<Self, String> {
+        let cfg = FluxTransformerConfig::from_json(&read_json(&dir.join("config.json"))?)?;
+        let mut store = TensorStore::open_component(dir, "transformer")?;
+        let d = cfg.inner_dim();
+        let x_embedder = store.take_linear("x_embedder", d, cfg.in_channels, true, quant)?;
+        let context_embedder =
+            store.take_linear("context_embedder", d, cfg.joint_attention_dim, true, quant)?;
+        let timestep_embedder = Mlp2::take(&mut store, "time_text_embed.timestep_embedder", TIMESTEP_FREQ_DIM, d, quant)?;
+        let guidance_embedder = if cfg.guidance_embeds {
+            Some(Mlp2::take(
+                &mut store,
+                "time_text_embed.guidance_embedder",
+                TIMESTEP_FREQ_DIM,
+                d,
+                quant,
+            )?)
+        } else {
+            None
+        };
+        let text_embedder = Mlp2::take(
+            &mut store,
+            "time_text_embed.text_embedder",
+            cfg.pooled_projection_dim,
+            d,
+            quant,
+        )?;
+        let mut transformer_blocks = Vec::with_capacity(cfg.num_layers);
+        for i in 0..cfg.num_layers {
+            transformer_blocks.push(FluxDoubleBlock::take(&mut store, i, &cfg, quant)?);
+        }
+        let mut single_transformer_blocks = Vec::with_capacity(cfg.num_single_layers);
+        for i in 0..cfg.num_single_layers {
+            single_transformer_blocks.push(FluxSingleBlock::take(&mut store, i, &cfg, quant)?);
+        }
+        let norm_out_lin = store.take_linear("norm_out.linear", 2 * d, d, true, quant)?;
+        let proj_out = store.take_linear("proj_out", cfg.out_channels, d, true, quant)?;
+        let tensors_loaded = store.finish_strict()?;
+        Ok(Self {
+            config: cfg,
+            x_embedder,
+            context_embedder,
+            timestep_embedder,
+            guidance_embedder,
+            text_embedder,
+            transformer_blocks,
+            single_transformer_blocks,
+            norm_out_lin,
+            proj_out,
+            tensors_loaded,
+        })
+    }
+
+    pub fn release_host_weights(&self) -> usize {
+        let mut freed = self.x_embedder.weight.release_host()
+            + self.context_embedder.weight.release_host()
+            + self.timestep_embedder.release_host_weights()
+            + self.text_embedder.release_host_weights()
+            + self.norm_out_lin.weight.release_host()
+            + self.proj_out.weight.release_host();
+        if let Some(g) = &self.guidance_embedder {
+            freed += g.release_host_weights();
+        }
+        for b in &self.transformer_blocks {
+            freed += b.release_host_weights();
+        }
+        for b in &self.single_transformer_blocks {
+            freed += b.release_host_weights();
+        }
+        freed
+    }
+
+    pub fn is_host_released(&self) -> bool {
+        self.x_embedder.weight.is_host_released()
+            && self.context_embedder.weight.is_host_released()
+            && self.proj_out.weight.is_host_released()
+            && self.transformer_blocks.iter().all(|b| b.to_q.weight.is_host_released())
+            && self.single_transformer_blocks.iter().all(|b| b.to_q.weight.is_host_released())
+    }
+
+    /// Runs one single-image forward pass matching `FluxTransformer2DModel.forward`.
+    /// `hidden_states`: `[img_len, in_channels]` (packed), `encoder_hidden_states`: `[txt_len, joint_attention_dim]`,
+    /// `pooled_projections`: `[pooled_projection_dim]`, `timestep_norm`: `t / 1000.0`,
+    /// `guidance`: `guidance_scale` (when `guidance_embeds=true`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_single(
+        &self,
+        hidden_states: &[f32],
+        h_p: usize,
+        w_p: usize,
+        encoder_hidden_states: &[f32],
+        txt_len: usize,
+        pooled_projections: &[f32],
+        timestep_norm: f32,
+        guidance: Option<f32>,
+        backend: Option<&Arc<dyn Backend>>,
+        tracker: &Mutex<DeviceTracker>,
+    ) -> Result<Vec<f32>, String> {
+        let mut dev = match backend {
+            Some(b) => Some(DeviceState::open(Arc::clone(b), "device")?),
+            None => None,
+        };
+        let mut session = dev.as_mut().map(|s| BackendSession::new(s, tracker));
+        if let Some(s) = session.as_mut() {
+            let prep = self.prepare_prompt_dev(encoder_hidden_states, txt_len, pooled_projections, guidance, s)?;
+            let ids = build_flux_ids(txt_len, h_p, w_p);
+            let (cos, sin) = build_flux_rope(&ids, FLUX_ROPE_THETA, self.config.axes_dims_rope);
+            let rope_key = format!("flux.rope.{h_p}x{w_p}.t{txt_len}");
+            let res = self.forward_step_dev(hidden_states, h_p * w_p, timestep_norm, &prep, &rope_key, &cos, &sin, s);
+            s.free_buf(prep.txt_dev);
+            s.free_buf(prep.base_cond_dev);
+            return res;
+        }
+        self.forward_single_cpu(
+            hidden_states,
+            h_p,
+            w_p,
+            encoder_hidden_states,
+            txt_len,
+            pooled_projections,
+            timestep_norm,
+            guidance,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_single_cpu(
+        &self,
+        hidden_states: &[f32],
+        h_p: usize,
+        w_p: usize,
+        encoder_hidden_states: &[f32],
+        txt_len: usize,
+        pooled_projections: &[f32],
+        timestep_norm: f32,
+        guidance: Option<f32>,
+    ) -> Result<Vec<f32>, String> {
+        let cfg = &self.config;
+        let d = cfg.inner_dim();
+        let img_len = h_p * w_p;
+        let u_len = txt_len + img_len;
+        let mut img = self.x_embedder.forward(hidden_states, img_len)?;
+        let mut txt = self.context_embedder.forward(encoder_hidden_states, txt_len)?;
+
+        let mut temb = self
+            .timestep_embedder
+            .forward_cpu(&sinusoidal_embedding(timestep_norm * 1000.0, TIMESTEP_FREQ_DIM))?;
+        if let Some(ge) = &self.guidance_embedder {
+            let g_val = guidance.unwrap_or(DEFAULT_GUIDANCE_DEV);
+            let g_emb = ge.forward_cpu(&sinusoidal_embedding(g_val * 1000.0, TIMESTEP_FREQ_DIM))?;
+            for (dst, &gv) in temb.iter_mut().zip(g_emb.iter()) {
+                *dst += gv;
+            }
+        }
+        let pooled_emb = self.text_embedder.forward_cpu(pooled_projections)?;
+        for (dst, &pv) in temb.iter_mut().zip(pooled_emb.iter()) {
+            *dst += pv;
+        }
+        let temb_silu: Vec<f32> = temb.iter().map(|&v| silu(v)).collect();
+
+        let ids = build_flux_ids(txt_len, h_p, w_p);
+        let (cos, sin) = build_flux_rope(&ids, FLUX_ROPE_THETA, cfg.axes_dims_rope);
+
+        for block in &self.transformer_blocks {
+            block.forward_cpu(&mut img, &mut txt, img_len, txt_len, &temb_silu, cfg, &cos, &sin)?;
+        }
+
+        let mut unified = Vec::with_capacity(u_len * d);
+        unified.extend_from_slice(&txt);
+        unified.extend_from_slice(&img);
+        for block in &self.single_transformer_blocks {
+            block.forward_cpu(&mut unified, u_len, &temb_silu, cfg, &cos, &sin)?;
+        }
+        let final_img = &unified[txt_len * d..];
+        let norm_m = self.norm_out_lin.forward(&temb_silu, 1)?;
+        // AdaLayerNormContinuous order: scale, shift (opposite of AdaLayerNormZero!).
+        let mut out_h = layer_norm_no_affine(final_img, img_len, d, FLUX_NORM_EPS);
+        apply_shift_scale_cpu(&mut out_h, img_len, d, &norm_m[d..2 * d], &norm_m[0..d]);
+        self.proj_out.forward(&out_h, img_len)
+    }
+
+    /// Uploads and projects T5 `txt`, CLIP `pooled`, and optional `guidance` ONCE per prompt.
+    fn prepare_prompt_dev(
+        &self,
+        t5_embeds: &[f32],
+        txt_len: usize,
+        pooled: &[f32],
+        guidance: Option<f32>,
+        s: &mut BackendSession<'_>,
+    ) -> Result<PreparedFluxPromptDev, String> {
+        let d = self.config.inner_dim();
+        let t5_in = s.upload_new(t5_embeds)?;
+        let mut txt_dev = s.alloc_buf(txt_len * d)?;
+        let tr = self
+            .context_embedder
+            .forward_dev("flux.context_embedder", &t5_in, txt_len, &mut txt_dev, s);
+        s.free_buf(t5_in);
+        if let Err(e) = tr {
+            s.free_buf(txt_dev);
+            return Err(e);
+        }
+
+        let pooled_in = s.upload_new(pooled)?;
+        let base_cond_res = self.text_embedder.forward_dev(&pooled_in, s);
+        s.free_buf(pooled_in);
+        let mut base_cond_dev = match base_cond_res {
+            Ok(b) => b,
+            Err(e) => {
+                s.free_buf(txt_dev);
+                return Err(e);
+            }
+        };
+
+        if let Some(ge) = &self.guidance_embedder {
+            let g_val = guidance.unwrap_or(DEFAULT_GUIDANCE_DEV);
+            let g_in = match s.upload_new(&sinusoidal_embedding(g_val * 1000.0, TIMESTEP_FREQ_DIM)) {
+                Ok(b) => b,
+                Err(e) => {
+                    s.free_buf(txt_dev);
+                    s.free_buf(base_cond_dev);
+                    return Err(e);
+                }
+            };
+            let g_res = ge.forward_dev(&g_in, s);
+            s.free_buf(g_in);
+            let g_dev = match g_res {
+                Ok(b) => b,
+                Err(e) => {
+                    s.free_buf(txt_dev);
+                    s.free_buf(base_cond_dev);
+                    return Err(e);
+                }
+            };
+            let add_r = s.residual_add_dev(&mut base_cond_dev, &g_dev, d, 1.0);
+            s.free_buf(g_dev);
+            if let Err(e) = add_r {
+                s.free_buf(txt_dev);
+                s.free_buf(base_cond_dev);
+                return Err(e);
+            }
+        }
+
+        Ok(PreparedFluxPromptDev {
+            txt_dev,
+            txt_len,
+            base_cond_dev,
+        })
+    }
+
+    /// Runs one denoising step entirely on device with EXACTLY 2 uploads (`packed_latents` + `t_emb`)
+    /// and 1 download (`img_len * out_channels`), independent of `num_layers` / `num_single_layers`.
+    #[allow(clippy::too_many_arguments)]
+    fn forward_step_dev(
+        &self,
+        packed_latents: &[f32],
+        img_len: usize,
+        timestep_norm: f32,
+        prep: &PreparedFluxPromptDev,
+        rope_key: &str,
+        cos: &[f32],
+        sin: &[f32],
+        s: &mut BackendSession<'_>,
+    ) -> Result<Vec<f32>, String> {
+        let cfg = &self.config;
+        let d = cfg.inner_dim();
+        let txt_len = prep.txt_len;
+        let u_len = txt_len + img_len;
+
+        let lat_in = s.upload_new(packed_latents)?;
+        let t_in = match s.upload_new(&sinusoidal_embedding(timestep_norm * 1000.0, TIMESTEP_FREQ_DIM)) {
+            Ok(b) => b,
+            Err(e) => {
+                s.free_buf(lat_in);
+                return Err(e);
+            }
+        };
+        let mut img_dev = s.scratch_buf("fl_img", img_len * d)?;
+        let mut txt_dev = s.scratch_buf("fl_txt", txt_len * d)?;
+        let mut u_dev = s.scratch_buf("fl_u", u_len * d)?;
+        let mut final_img = s.scratch_buf("fl_fimg", img_len * d)?;
+        let mut ln_out = s.scratch_buf("fl_lno", img_len * d)?;
+        let mut mod_out = s.scratch_buf("fl_modo", 2 * d)?;
+        let mut sb = s.scratch_buf("fl_out_sb", d)?;
+        let mut temb_silu = s.scratch_buf("fl_tsilu", d)?;
+        let mut out_h = s.scratch_buf("fl_outh", img_len * d)?;
+        let mut proj_dev = s.scratch_buf("fl_proj", img_len * cfg.out_channels)?;
+
+        let run = (|| -> Result<Vec<f32>, String> {
+            self.x_embedder
+                .forward_dev("flux.x_embedder", &lat_in, img_len, &mut img_dev, s)?;
+            s.copy_f32_range(&mut txt_dev, 0, &prep.txt_dev, 0, txt_len * d)?;
+
+            let mut temb = self.timestep_embedder.forward_dev(&t_in, s)?;
+            let r_add = s.residual_add_dev(&mut temb, &prep.base_cond_dev, d, 1.0);
+            let r_silu = r_add.and_then(|()| s.silu_dev(&temb, d, &mut temb_silu));
+            s.free_buf(temb);
+            r_silu?;
+
+            for block in &self.transformer_blocks {
+                block.forward_dev(
+                    &mut img_dev,
+                    &mut txt_dev,
+                    img_len,
+                    txt_len,
+                    &temb_silu,
+                    cfg,
+                    rope_key,
+                    cos,
+                    sin,
+                    s,
+                )?;
+            }
+
+            s.copy_f32_range(&mut u_dev, 0, &txt_dev, 0, txt_len * d)?;
+            s.copy_f32_range(&mut u_dev, txt_len * d, &img_dev, 0, img_len * d)?;
+            for block in &self.single_transformer_blocks {
+                block.forward_dev(&mut u_dev, u_len, &temb_silu, cfg, rope_key, cos, sin, s)?;
+            }
+
+            s.slice_vec_dev(&u_dev, txt_len * d, img_len * d, &mut final_img)?;
+            self.norm_out_lin
+                .forward_dev("flux.norm_out", &temb_silu, 1, &mut mod_out, s)?;
+            s.layer_norm_no_affine_dev("flux.ln_ones", &final_img, img_len, d, FLUX_NORM_EPS, &mut ln_out)?;
+            // AdaLayerNormContinuous order: scale, shift.
+            s.slice_vec_dev(&mod_out, 0, d, &mut sb)?;
+            s.adaln_modulate_dev(&mut out_h, &ln_out, &sb, img_len, d)?;
+            s.slice_vec_dev(&mod_out, d, d, &mut sb)?;
+            s.row_add_broadcast_dev(&mut out_h, &sb, img_len, d)?;
+            self.proj_out
+                .forward_dev("flux.proj_out", &out_h, img_len, &mut proj_dev, s)?;
+            s.download_f32(&proj_dev, img_len * cfg.out_channels)
+        })();
+
+        s.free_buf(lat_in);
+        s.free_buf(t_in);
+        s.return_scratch("fl_img", img_dev);
+        s.return_scratch("fl_txt", txt_dev);
+        s.return_scratch("fl_u", u_dev);
+        s.return_scratch("fl_fimg", final_img);
+        s.return_scratch("fl_lno", ln_out);
+        s.return_scratch("fl_modo", mod_out);
+        s.return_scratch("fl_out_sb", sb);
+        s.return_scratch("fl_tsilu", temb_silu);
+        s.return_scratch("fl_outh", out_h);
+        s.return_scratch("fl_proj", proj_dev);
+        run
+    }
+}
+
+struct PreparedFluxPromptDev {
+    txt_dev: DeviceBuffer,
+    txt_len: usize,
+    base_cond_dev: DeviceBuffer,
+}
+
+fn tracker_needs_host_weights(tracker: &Mutex<DeviceTracker>) -> bool {
+    tracker.lock().map_or(true, |tr| {
+        tr.cpu_fallbacks.iter().any(|op| {
+            op.starts_with("quantized_linear(") || op.starts_with("embedding_lookup(")
+        })
+    })
+}
+
+/// Complete pure-Rust `FluxPipeline` (`FLUX.1-dev` and `FLUX.1-schnell`).
+pub struct FluxPipeline {
+    source_label: String,
+    model_id: String,
+    weight_quant: WeightQuant,
+    offload_text_encoder: bool,
+    pub tokenizer: DiffusersTokenizer,
+    pub tokenizer_2: DiffusersTokenizer,
+    pub text_encoder: ClipTextEncoder,
+    pub text_encoder_2: T5Encoder,
+    pub transformer: FluxTransformer,
+    pub vae: AutoencoderKl,
+    pub scheduler_config: FlowMatchEulerConfig,
+    device_state: Mutex<Option<DeviceState>>,
+    total_tensors: usize,
+}
+
+impl FluxPipeline {
+    pub fn load(dir: &Path, quant: WeightQuant) -> Result<Self, String> {
+        Self::load_with_offload(dir, quant, false)
+    }
+
+    pub fn load_with_offload(
+        dir: &Path,
+        quant: WeightQuant,
+        offload_text_encoder: bool,
+    ) -> Result<Self, String> {
+        let index = ModelIndex::load(dir)?;
+        index.require_component("transformer", Some("FluxTransformer2DModel"))?;
+        index.require_component("text_encoder", Some("CLIPTextModel"))?;
+        index.require_component("text_encoder_2", Some("T5EncoderModel"))?;
+        index.require_component("vae", Some("AutoencoderKL"))?;
+        index.require_component("scheduler", Some("FlowMatchEulerDiscreteScheduler"))?;
+
+        let tokenizer = DiffusersTokenizer::load_with_options(&dir.join("tokenizer"), false)?;
+        let tokenizer_2 = DiffusersTokenizer::load_with_options(&dir.join("tokenizer_2"), false)?;
+        let text_encoder = ClipTextEncoder::load(&dir.join("text_encoder"), quant)?;
+        let text_encoder_2 = T5Encoder::load(&dir.join("text_encoder_2"), quant)?;
+        let transformer = FluxTransformer::load(&dir.join("transformer"), quant)?;
+        let vae = AutoencoderKl::load(&dir.join("vae"))?;
+        let scheduler_config = FlowMatchEulerConfig::load(&dir.join("scheduler/scheduler_config.json"))?;
+        let total_tensors = text_encoder.tensors_loaded
+            + text_encoder_2.tensors_loaded
+            + transformer.tensors_loaded
+            + vae.tensors_loaded;
+        let model_id = dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("flux")
+            .to_owned();
+        Ok(Self {
+            source_label: dir.display().to_string(),
+            model_id,
+            weight_quant: quant,
+            offload_text_encoder,
+            tokenizer,
+            tokenizer_2,
+            text_encoder,
+            text_encoder_2,
+            transformer,
+            vae,
+            scheduler_config,
+            device_state: Mutex::new(None),
+            total_tensors,
+        })
+    }
+
+    pub fn release_host_weights(&self) -> usize {
+        let mut freed = self.transformer.release_host_weights();
+        if !self.offload_text_encoder {
+            freed += self.text_encoder.release_host_weights();
+            freed += self.text_encoder_2.release_host_weights();
+        }
+        freed
+    }
+
+    /// Runs the full FLUX.1 pipeline returning `(width, height, pixels_nchw, seed, fallbacks, stage_ms)`.
+    #[allow(clippy::type_complexity)]
+    pub fn generate_pixels_detailed(
+        &self,
+        req: &ImageRequest,
+        backend: Option<&Arc<dyn Backend>>,
+        device_label: &str,
+    ) -> Result<(u32, u32, Vec<f32>, u64, Vec<String>, StageTimings), String> {
+        let t_total = Instant::now();
+        let vae_scale = self.vae.config.scale_factor();
+        let mult = vae_scale * 2;
+        let w = req.width as usize;
+        let h = req.height as usize;
+        if !w.is_multiple_of(mult) || !h.is_multiple_of(mult) {
+            return Err(format!("width ({w}) and height ({h}) must be divisible by {mult}"));
+        }
+        let h_lat = h / vae_scale;
+        let w_lat = w / vae_scale;
+        let h_p = h_lat / 2;
+        let w_p = w_lat / 2;
+        let c_lat = self.vae.config.latent_channels;
+        let lat_len = c_lat * h_lat * w_lat;
+
+        let tracker = Mutex::new(DeviceTracker::new(device_label));
+        let mut dev_guard = self
+            .device_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match backend {
+            Some(b) => {
+                let needs_open = dev_guard
+                    .as_ref()
+                    .is_none_or(|st| !st.matches(b, device_label));
+                if needs_open {
+                    *dev_guard = Some(DeviceState::open(Arc::clone(b), device_label)?);
+                }
+            }
+            None => {
+                if dev_guard.is_some() {
+                    *dev_guard = None;
+                }
+            }
+        }
+        let mut session = dev_guard.as_mut().map(|st| BackendSession::new(st, &tracker));
+
+        // 1. Tokenize (CLIP-L max 77, T5-XXL max_sequence_length).
+        let t_tok = Instant::now();
+        let clip_max = self.text_encoder.config.max_position_embeddings;
+        let clip_tok = self.tokenizer.encode_prompt_checked(&req.prompt, clip_max, false, false)?;
+        let t5_tok = self
+            .tokenizer_2
+            .encode_prompt_checked(&req.prompt, req.max_sequence_length, false, false)?;
+        let tokenize_ms = t_tok.elapsed().as_millis() as u64;
+
+        // 2. Text encoders (CLIP-L pooled + T5-XXL hidden states)
+        let t_te = Instant::now();
+        let pooled = self
+            .text_encoder
+            .encode_pooled_with_session(&clip_tok.input_ids, session.as_mut())?;
+        if let Some(s) = session.as_mut() {
+            if self.offload_text_encoder {
+                let _ = s.release_prefix("text_encoder.");
+            } else if !s.shares_host_memory() && !tracker_needs_host_weights(&tracker) {
+                let _ = self.text_encoder.release_host_weights();
+            }
+        }
+        let t5_embeds = self
+            .text_encoder_2
+            .encode_with_session(&t5_tok.input_ids, session.as_mut())?;
+        if let Some(s) = session.as_mut() {
+            if self.offload_text_encoder {
+                let _ = s.release_prefix("text_encoder_2.");
+            } else if !s.shares_host_memory() && !tracker_needs_host_weights(&tracker) {
+                let _ = self.text_encoder_2.release_host_weights();
+            }
+        }
+        let text_encoder_ms = t_te.elapsed().as_millis() as u64;
+
+        // 3. Initial latents & pack into [H_lat/2 * W_lat/2, C_lat * 4]
+        let seed = req.seed.unwrap_or_else(random_seed);
+        let raw_latents = match &req.initial_latents {
+            Some(fixed) => {
+                if fixed.len() != lat_len {
+                    return Err(format!(
+                        "initial_latents length {} != expected {lat_len}",
+                        fixed.len()
+                    ));
+                }
+                fixed.clone()
+            }
+            None => gaussian_latents(seed, lat_len),
+        };
+        let mut packed = pack_latents(&raw_latents, c_lat, h_lat, w_lat)?;
+
+        // 4. Scheduler & denoising loop
+        let t_tr = Instant::now();
+        let image_seq_len = h_p * w_p;
+        let mu = if self.scheduler_config.use_dynamic_shifting {
+            Some(calculate_shift(
+                image_seq_len,
+                self.scheduler_config.base_image_seq_len,
+                self.scheduler_config.max_image_seq_len,
+                self.scheduler_config.base_shift,
+                self.scheduler_config.max_shift,
+            ))
+        } else {
+            None
+        };
+        let mut scheduler = FlowMatchEulerScheduler::new(self.scheduler_config.clone());
+        let raw_sigmas = default_z_image_sigmas(req.steps as usize);
+        scheduler.set_timesteps(&raw_sigmas, mu)?;
+        let timesteps = scheduler.timesteps.clone();
+        let guidance = if self.transformer.config.guidance_embeds {
+            Some(if req.cfg_scale > 0.0 {
+                req.cfg_scale
+            } else {
+                DEFAULT_GUIDANCE_DEV
+            })
+        } else {
+            None
+        };
+        let txt_len = t5_tok.input_ids.len();
+
+        if let Some(s) = session.as_mut() {
+            let prep = self
+                .transformer
+                .prepare_prompt_dev(&t5_embeds, txt_len, &pooled, guidance, s)?;
+            let ids = build_flux_ids(txt_len, h_p, w_p);
+            let (cos, sin) = build_flux_rope(&ids, FLUX_ROPE_THETA, self.transformer.config.axes_dims_rope);
+            let rope_key = format!("flux.rope.{h_p}x{w_p}.t{txt_len}");
+
+            let loop_res = (|| -> Result<(), String> {
+                for (step_idx, &t) in timesteps.iter().enumerate() {
+                    let pred = self.transformer.forward_step_dev(
+                        &packed,
+                        image_seq_len,
+                        t / 1000.0,
+                        &prep,
+                        &rope_key,
+                        &cos,
+                        &sin,
+                        s,
+                    )?;
+                    if step_idx == 0
+                        && !s.shares_host_memory()
+                        && !tracker_needs_host_weights(&tracker)
+                    {
+                        let _ = self.transformer.release_host_weights();
+                    }
+                    packed = scheduler.step(&pred, step_idx, &packed)?;
+                }
+                Ok(())
+            })();
+            s.free_buf(prep.txt_dev);
+            s.free_buf(prep.base_cond_dev);
+            loop_res?;
+        } else {
+            for (step_idx, &t) in timesteps.iter().enumerate() {
+                let pred = self.transformer.forward_single_cpu(
+                    &packed,
+                    h_p,
+                    w_p,
+                    &t5_embeds,
+                    txt_len,
+                    &pooled,
+                    t / 1000.0,
+                    guidance,
+                )?;
+                packed = scheduler.step(&pred, step_idx, &packed)?;
+            }
+        }
+        let transformer_ms = t_tr.elapsed().as_millis() as u64;
+
+        // 5. Unpack & VAE decode (reusing AutoencoderKL)
+        let t_vae = Instant::now();
+        let latents = unpack_latents(&packed, c_lat, h_lat, w_lat)?;
+        let (out_h, out_w, pixels) =
+            self.vae
+                .decode_scaled_with_session(&latents, h_lat, w_lat, session.as_mut(), &tracker)?;
+        let vae_ms = t_vae.elapsed().as_millis() as u64;
+
+        drop(dev_guard);
+        let fallbacks = tracker.into_inner().unwrap_or_default().into_fallbacks();
+        let stage_ms = StageTimings {
+            tokenize_ms,
+            text_encoder_ms,
+            transformer_ms,
+            vae_ms,
+            total_ms: t_total.elapsed().as_millis() as u64,
+        };
+        Ok((out_w as u32, out_h as u32, pixels, seed, fallbacks, stage_ms))
+    }
+
+    pub fn generate_pixels(
+        &self,
+        req: &ImageRequest,
+        backend: Option<&Arc<dyn Backend>>,
+        device_label: &str,
+    ) -> Result<(u32, u32, Vec<f32>, Vec<String>), String> {
+        let (w, h, px, _seed, fb, _stages) =
+            self.generate_pixels_detailed(req, backend, device_label)?;
+        Ok((w, h, px, fb))
+    }
+}
+
+impl ImagePipeline for FluxPipeline {
+    fn family(&self) -> &str {
+        if self.transformer.config.guidance_embeds {
+            "flux-dev"
+        } else {
+            "flux-schnell"
+        }
+    }
+
+    fn source_label(&self) -> &str {
+        &self.source_label
+    }
+
+    fn tensors_loaded(&self) -> usize {
+        self.total_tensors
+    }
+
+    fn generate(
+        &self,
+        req: &ImageRequest,
+        backend: Option<&Arc<dyn Backend>>,
+        device_label: &str,
+    ) -> Result<ImageOutput, String> {
+        let (w, h, pixels, seed, cpu_fallbacks, stage_ms) =
+            self.generate_pixels_detailed(req, backend, device_label)?;
+        let png_bytes = pixels_nchw_to_png(&pixels, w, h)?;
+        Ok(ImageOutput {
+            png_bytes,
+            width: w,
+            height: h,
+            steps: req.steps,
+            seed,
+            family: self.family().to_owned(),
+            model_id: self.model_id.clone(),
+            weight_source: self.source_label.clone(),
+            weight_quant: self.weight_quant.as_str().to_owned(),
+            device_used: device_label.to_owned(),
+            cpu_fallbacks,
+            text_encoder_offloaded: self.offload_text_encoder,
+            elapsed_ms: stage_ms.total_ms,
+            stage_ms,
+            tensors_loaded: self.total_tensors,
+        })
+    }
+}

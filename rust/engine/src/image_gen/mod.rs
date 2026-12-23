@@ -5,9 +5,12 @@
 //! tensors are missing or unexpected, or a pipeline class is not implemented, an explicit
 //! error is returned.
 
+pub mod clip_encoder;
+pub mod flux;
 pub mod loader;
 pub mod ops;
 pub mod scheduler;
+pub mod t5_encoder;
 pub mod text_encoder;
 pub mod tokenizer;
 pub mod vae;
@@ -78,12 +81,13 @@ impl WeightQuant {
 pub struct MemoryPlan {
     pub quant: WeightQuant,
     pub text_encoder_bytes: u64,
+    pub text_encoder_2_bytes: u64,
     pub transformer_bytes: u64,
     pub vae_bytes: u64,
     pub total_host_bytes: u64,
     pub peak_device_bytes: u64,
-    /// True when the device cannot hold text encoder and transformer simultaneously, so the
-    /// text encoder's device weights are freed (or kept off-device) before denoising runs.
+    /// True when the device cannot hold text encoder(s) and transformer simultaneously, so the
+    /// text encoder(s)' device weights are freed sequentially before denoising runs.
     pub offload_text_encoder: bool,
 }
 
@@ -99,7 +103,8 @@ fn component_estimated_bytes(dir: &Path, quant: WeightQuant, quantizable: bool) 
     mat_bytes.saturating_add(other_elems.saturating_mul(4))
 }
 
-/// Estimates memory needed for a diffusers directory and picks the best `WeightQuant` that fits.
+/// Estimates memory needed for a diffusers directory (including optional `text_encoder_2`,
+/// e.g. T5-XXL for FLUX.1) and picks the best `WeightQuant` that fits.
 ///
 /// Pass `None` when a memory pool's free size is unknown (e.g. `device_free_bytes = None` on CPU).
 /// `Some(0)` is treated as zero free memory and returns an error.
@@ -129,19 +134,31 @@ pub fn select_weight_quant(
     let host_budget = host_free_bytes.map(|b| (b as f64 * 0.90) as u64);
     let dev_budget = device_free_bytes.map(|b| (b as f64 * 0.90) as u64);
 
+    let te2_dir = dir.join("text_encoder_2");
+    let has_te2 = te2_dir.is_dir();
+
     let mut last_err = String::new();
     for q in candidates {
         let te = component_estimated_bytes(&dir.join("text_encoder"), q, true);
+        let te2 = if has_te2 {
+            component_estimated_bytes(&te2_dir, q, true)
+        } else {
+            0
+        };
         let tr = component_estimated_bytes(&dir.join("transformer"), q, true);
         let vae = component_estimated_bytes(&dir.join("vae"), q, false);
-        let total_host = te.saturating_add(tr).saturating_add(vae);
-        let both_dev = te.saturating_add(tr).saturating_add(vae);
-        let peak_with_offload = te.max(tr).saturating_add(vae);
+        let total_host = te
+            .saturating_add(te2)
+            .saturating_add(tr)
+            .saturating_add(vae);
+        let all_dev = total_host;
+        // Text encoders run and can be released sequentially before denoising starts.
+        let peak_with_offload = te.max(te2).max(tr).saturating_add(vae);
 
         let host_ok = host_budget.is_none_or(|hb| total_host <= hb);
         let (dev_ok, offload_te, peak_dev) = match dev_budget {
             None => (true, false, 0),
-            Some(db) if both_dev <= db => (true, false, both_dev),
+            Some(db) if all_dev <= db => (true, false, all_dev),
             Some(db) if peak_with_offload <= db => (true, true, peak_with_offload),
             Some(_) => (false, true, peak_with_offload),
         };
@@ -150,6 +167,7 @@ pub fn select_weight_quant(
             return Ok(MemoryPlan {
                 quant: q,
                 text_encoder_bytes: te,
+                text_encoder_2_bytes: te2,
                 transformer_bytes: tr,
                 vae_bytes: vae,
                 total_host_bytes: total_host,
@@ -158,9 +176,14 @@ pub fn select_weight_quant(
             });
         }
         let gib = |b: u64| b as f64 / (1024.0 * 1024.0 * 1024.0);
+        let te2_part = if has_te2 {
+            format!(", text_encoder_2 {:.2} GiB", gib(te2))
+        } else {
+            String::new()
+        };
         last_err = match dev_budget {
             Some(db) if !dev_ok => format!(
-                "image model '{}' with quant={} needs ~{:.2} GiB peak device memory (transformer {:.2} GiB, text_encoder {:.2} GiB, vae {:.2} GiB), exceeding device budget {:.2} GiB (free {:.2} GiB)",
+                "image model '{}' with quant={} needs ~{:.2} GiB peak device memory (transformer {:.2} GiB, text_encoder {:.2} GiB{te2_part}, vae {:.2} GiB), exceeding device budget {:.2} GiB (free {:.2} GiB)",
                 dir.display(),
                 q.as_str(),
                 gib(peak_dev),
@@ -171,7 +194,7 @@ pub fn select_weight_quant(
                 gib(device_free_bytes.unwrap_or(0)),
             ),
             _ => format!(
-                "image model '{}' with quant={} needs ~{:.2} GiB host RAM (transformer {:.2} GiB, text_encoder {:.2} GiB, vae {:.2} GiB), exceeding available budget {:.2} GiB (free {:.2} GiB)",
+                "image model '{}' with quant={} needs ~{:.2} GiB host RAM (transformer {:.2} GiB, text_encoder {:.2} GiB{te2_part}, vae {:.2} GiB), exceeding available budget {:.2} GiB (free {:.2} GiB)",
                 dir.display(),
                 q.as_str(),
                 gib(total_host),
@@ -315,7 +338,7 @@ pub fn missing_model_error(req_model: Option<&str>) -> String {
 }
 
 /// Supported diffusers `_class_name` values.
-pub const SUPPORTED_PIPELINE_CLASSES: &[&str] = &["ZImagePipeline"];
+pub const SUPPORTED_PIPELINE_CLASSES: &[&str] = &["ZImagePipeline", "FluxPipeline"];
 
 /// Resolves a model reference (local directory or HF repo id) via [`crate::hub::resolve_diffusers`].
 pub fn resolve_model_dir(reference: &str) -> Result<PathBuf, String> {
@@ -339,6 +362,11 @@ pub fn open_pipeline_dir_with_plan(
     let index = loader::ModelIndex::load(dir)?;
     match index.class_name.as_str() {
         "ZImagePipeline" => Ok(Box::new(z_image::ZImagePipeline::load_with_offload(
+            dir,
+            quant,
+            offload_text_encoder,
+        )?)),
+        "FluxPipeline" => Ok(Box::new(flux::FluxPipeline::load_with_offload(
             dir,
             quant,
             offload_text_encoder,
@@ -476,6 +504,9 @@ pub fn generate_with_cache(
 
 #[cfg(test)]
 mod stage_tests;
+
+#[cfg(test)]
+mod flux_tests;
 
 #[cfg(test)]
 mod tests {

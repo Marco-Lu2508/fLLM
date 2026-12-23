@@ -957,6 +957,213 @@ impl<'a> BackendSession<'a> {
         self.copy_f32_range(out, 0, src, elem_off, count)
     }
 
+    pub fn has_vec(&self, key: &str) -> bool {
+        self.state.has_vector(key)
+    }
+
+    /// Device-resident affine LayerNorm with cached weight and bias vectors.
+    #[allow(clippy::too_many_arguments)]
+    pub fn layer_norm_affine_dev(
+        &mut self,
+        w_key: &str,
+        weight: &[f32],
+        b_key: &str,
+        bias: &[f32],
+        x: &DeviceBuffer,
+        rows: usize,
+        dim: usize,
+        eps: f32,
+        out: &mut DeviceBuffer,
+    ) -> Result<(), String> {
+        self.ensure_vec(w_key, weight)?;
+        self.ensure_vec(b_key, bias)?;
+        let w_buf = self.state.vectors.get(w_key).unwrap();
+        let b_buf = self.state.vectors.get(b_key).unwrap();
+        match self.state.stream.layer_norm(out, x, w_buf, Some(b_buf), eps) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                self.record_fallback(&format!("layer_norm({e})"));
+                let x_host = self.download_f32(x, rows * dim)?;
+                let y_host = layer_norm_affine(&x_host, rows, dim, weight, bias, eps);
+                self.state
+                    .stream
+                    .upload(out, f32_as_bytes(&y_host))
+                    .map_err(|ue| format!("upload fallback: {ue}"))
+            }
+        }
+    }
+
+    /// Device-resident GELU (tanh approximation, `Stream::activation` mode 1).
+    pub fn gelu_tanh_dev(
+        &mut self,
+        x: &DeviceBuffer,
+        elems: usize,
+        out: &mut DeviceBuffer,
+    ) -> Result<(), String> {
+        if self.state.stream.supports_arch_ops() {
+            match self.state.stream.activation(out, x, 1) {
+                Ok(()) => return Ok(()),
+                Err(e) => self.record_fallback(&format!("activation.gelu_tanh({e})")),
+            }
+        } else {
+            self.record_fallback("activation.gelu_tanh(supports_arch_ops=false)");
+        }
+        let mut h = self.download_f32(x, elems)?;
+        for v in &mut h {
+            *v = gelu_tanh(*v);
+        }
+        self.state
+            .stream
+            .upload(out, f32_as_bytes(&h))
+            .map_err(|ue| format!("upload fallback: {ue}"))
+    }
+
+    /// Device-resident GeGLU (`gelu_tanh(gate) * up`).
+    pub fn geglu_dev(
+        &mut self,
+        gate: &DeviceBuffer,
+        up: &DeviceBuffer,
+        elems: usize,
+        out: &mut DeviceBuffer,
+    ) -> Result<(), String> {
+        match self.state.stream.geglu(out, gate, up) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                self.record_fallback(&format!("geglu({e})"));
+                let g = self.download_f32(gate, elems)?;
+                let u = self.download_f32(up, elems)?;
+                let y: Vec<f32> = g.iter().zip(u.iter()).map(|(&a, &b)| gelu_tanh(a) * b).collect();
+                self.state
+                    .stream
+                    .upload(out, f32_as_bytes(&y))
+                    .map_err(|ue| format!("upload fallback: {ue}"))
+            }
+        }
+    }
+
+    /// Device-resident QuickGELU (`x * sigmoid(1.702 * x)`).
+    pub fn quick_gelu_dev(
+        &mut self,
+        x: &DeviceBuffer,
+        elems: usize,
+        out: &mut DeviceBuffer,
+    ) -> Result<(), String> {
+        match self.state.stream.quick_gelu(out, x) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                self.record_fallback(&format!("quick_gelu({e})"));
+                let mut h = self.download_f32(x, elems)?;
+                for v in &mut h {
+                    *v = quick_gelu(*v);
+                }
+                self.state
+                    .stream
+                    .upload(out, f32_as_bytes(&h))
+                    .map_err(|ue| format!("upload fallback: {ue}"))
+            }
+        }
+    }
+
+    /// Device-resident in-place broadcast row add: `x[r, c] += bias[c]`.
+    pub fn row_add_broadcast_dev(
+        &mut self,
+        x: &mut DeviceBuffer,
+        bias: &DeviceBuffer,
+        rows: usize,
+        dim: usize,
+    ) -> Result<(), String> {
+        match self.state.stream.row_add_broadcast(x, bias, rows, dim) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                self.record_fallback(&format!("row_add_broadcast({e})"));
+                let mut xh = self.download_f32(x, rows * dim)?;
+                let bh = self.download_f32(bias, dim)?;
+                for r in 0..rows {
+                    for (dst, &b) in xh[r * dim..(r + 1) * dim].iter_mut().zip(bh.iter()) {
+                        *dst += b;
+                    }
+                }
+                self.state
+                    .stream
+                    .upload(x, f32_as_bytes(&xh))
+                    .map_err(|ue| format!("upload fallback: {ue}"))
+            }
+        }
+    }
+
+    /// Device-resident in-place un-tanh'd gated residual: `x[r, c] += gate[c] * branch[r, c]`.
+    pub fn row_gate_residual_dev(
+        &mut self,
+        x: &mut DeviceBuffer,
+        branch: &DeviceBuffer,
+        gate: &DeviceBuffer,
+        rows: usize,
+        dim: usize,
+    ) -> Result<(), String> {
+        match self
+            .state
+            .stream
+            .row_gate_residual(x, branch, gate, rows, dim)
+        {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                self.record_fallback(&format!("row_gate_residual({e})"));
+                let mut xh = self.download_f32(x, rows * dim)?;
+                let bh = self.download_f32(branch, rows * dim)?;
+                let gh = self.download_f32(gate, dim)?;
+                for r in 0..rows {
+                    for c in 0..dim {
+                        xh[r * dim + c] += gh[c] * bh[r * dim + c];
+                    }
+                }
+                self.state
+                    .stream
+                    .upload(x, f32_as_bytes(&xh))
+                    .map_err(|ue| format!("upload fallback: {ue}"))
+            }
+        }
+    }
+
+    /// Device-resident bidirectional self-attention with cached per-head additive bias `[heads, seq_len, seq_len]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attn_bias_dev(
+        &mut self,
+        bias_key: &str,
+        bias_host: &[f32],
+        q: &DeviceBuffer,
+        k: &DeviceBuffer,
+        v: &DeviceBuffer,
+        seq_len: usize,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        scale: f32,
+        out: &mut DeviceBuffer,
+    ) -> Result<(), String> {
+        self.ensure_vec(bias_key, bias_host)?;
+        let b_buf = self.state.vectors.get(bias_key).unwrap();
+        match self
+            .state
+            .stream
+            .attn_bias(out, q, k, v, b_buf, seq_len, n_heads, n_kv_heads, head_dim, scale)
+        {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                self.record_fallback(&format!("attn_bias({e})"));
+                let qh = self.download_f32(q, seq_len * n_heads * head_dim)?;
+                let kh = self.download_f32(k, seq_len * n_kv_heads * head_dim)?;
+                let vh = self.download_f32(v, seq_len * n_kv_heads * head_dim)?;
+                let yh = multihead_attention_bias(
+                    &qh, &kh, &vh, bias_host, seq_len, n_heads, n_kv_heads, head_dim, scale,
+                );
+                self.state
+                    .stream
+                    .upload(out, f32_as_bytes(&yh))
+                    .map_err(|ue| format!("upload fallback: {ue}"))
+            }
+        }
+    }
+
     /// Drops host copies of `linear`'s weight bytes once uploaded into `DeviceState` on a non-host-sharing device.
     pub fn maybe_drop_host_linear(&self, key: &str, linear: &Linear) {
         if !self.shares_host_memory() && self.state.has_weight(key) {
@@ -1435,6 +1642,16 @@ pub fn silu(x: f32) -> f32 {
     x / (1.0 + (-x).exp())
 }
 
+#[inline]
+pub fn gelu_tanh(x: f32) -> f32 {
+    0.5 * x * (1.0 + (0.797_884_6 * (x + 0.044_715 * x * x * x)).tanh())
+}
+
+#[inline]
+pub fn quick_gelu(x: f32) -> f32 {
+    x / (1.0 + (-1.702 * x).exp())
+}
+
 /// RMSNorm across the last dimension (`dim`), with optional learned weight.
 pub fn rms_norm(x: &[f32], rows: usize, dim: usize, weight: Option<&[f32]>, eps: f32) -> Vec<f32> {
     let mut out = vec![0.0f32; rows * dim];
@@ -1468,6 +1685,84 @@ pub fn layer_norm_no_affine(x: &[f32], rows: usize, dim: usize, eps: f32) -> Vec
         let inv = 1.0 / (var + eps).sqrt();
         for i in 0..dim {
             dst[i] = (src[i] - mean) * inv;
+        }
+    });
+    out
+}
+
+/// Affine LayerNorm across the last dimension (`dim`).
+pub fn layer_norm_affine(
+    x: &[f32],
+    rows: usize,
+    dim: usize,
+    weight: &[f32],
+    bias: &[f32],
+    eps: f32,
+) -> Vec<f32> {
+    let mut out = vec![0.0f32; rows * dim];
+    out.par_chunks_mut(dim).enumerate().for_each(|(r, dst)| {
+        let src = &x[r * dim..(r + 1) * dim];
+        let mean = src.iter().sum::<f32>() / (dim as f32);
+        let var = src.iter().map(|&v| (v - mean) * (v - mean)).sum::<f32>() / (dim as f32);
+        let inv = 1.0 / (var + eps).sqrt();
+        for i in 0..dim {
+            dst[i] = (src[i] - mean) * inv * weight[i] + bias[i];
+        }
+    });
+    out
+}
+
+/// Online-softmax bidirectional multi-head attention with per-head additive bias `[heads, seq_len, seq_len]`.
+#[allow(clippy::too_many_arguments)]
+pub fn multihead_attention_bias(
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    bias: &[f32],
+    seq_len: usize,
+    n_heads: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    scale: f32,
+) -> Vec<f32> {
+    let gqa = n_heads / n_kv_heads;
+    let q_stride = n_heads * head_dim;
+    let kv_stride = n_kv_heads * head_dim;
+    let mut out = vec![0.0f32; seq_len * q_stride];
+    out.par_chunks_mut(q_stride).enumerate().for_each(|(qi, out_row)| {
+        let q_row = &q[qi * q_stride..(qi + 1) * q_stride];
+        for h in 0..n_heads {
+            let kh = h / gqa;
+            let q_vec = &q_row[h * head_dim..(h + 1) * head_dim];
+            let dst = &mut out_row[h * head_dim..(h + 1) * head_dim];
+            let b_row = &bias[(h * seq_len + qi) * seq_len..(h * seq_len + qi + 1) * seq_len];
+            let mut m = f32::NEG_INFINITY;
+            let mut l = 0.0f32;
+            for (ki, &b) in b_row.iter().enumerate() {
+                let k_vec = &k[ki * kv_stride + kh * head_dim..ki * kv_stride + (kh + 1) * head_dim];
+                let score = dot_f32(q_vec, k_vec) * scale + b;
+                let v_vec = &v[ki * kv_stride + kh * head_dim..ki * kv_stride + (kh + 1) * head_dim];
+                if score > m {
+                    let alpha = if m.is_finite() { (m - score).exp() } else { 0.0 };
+                    l = l * alpha + 1.0;
+                    m = score;
+                    for (d, &vv) in dst.iter_mut().zip(v_vec.iter()) {
+                        *d = *d * alpha + vv;
+                    }
+                } else {
+                    let p = (score - m).exp();
+                    l += p;
+                    for (d, &vv) in dst.iter_mut().zip(v_vec.iter()) {
+                        *d += p * vv;
+                    }
+                }
+            }
+            if l > 0.0 {
+                let inv = 1.0 / l;
+                for d in dst.iter_mut() {
+                    *d *= inv;
+                }
+            }
         }
     });
     out
