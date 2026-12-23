@@ -9,6 +9,7 @@
 
 #include "common.cuh"
 #include "fllm_cuda_internal.h"
+#include "mma_util.cuh"
 
 #define ENC_WARPS 4
 #define ENC_MAX_D 512
@@ -304,6 +305,323 @@ __global__ void __launch_bounds__(BR * FLLM_WARP) encoder_attention_tiled_kernel
     }
 }
 
+#if !defined(__HIPCC__)
+__device__ __forceinline__ uint32_t enc_pack_h2(float lo, float hi) {
+    const __half2 h = __floats2half2_rn(lo, hi);
+    return *reinterpret_cast<const uint32_t *>(&h);
+}
+
+// FlashAttention-style bidirectional attention on tensor cores (sm_75+, Turing via two m16n8k8 in mma_util.cuh).
+// BR=64 queries/CTA (4 warps x 16 rows), BC=32 keys/tile, Q/S/P kept in registers (no SxS or S/P smem round-trip).
+// Per-row Q scale and per-tile K/V scale keep all FP16 operands inside [-16, 16] with FP32 online softmax & accumulation.
+template <int D_PAD>
+__global__ void __launch_bounds__(128) encoder_attention_tc_kernel(EncoderAttnArgs a) {
+#if FLLM_TC
+    constexpr int WARPS = 4;
+    constexpr int BR = 64;
+    constexpr int BC = 32;
+    constexpr int DT = D_PAD / 16;
+    constexpr int K_LD = D_PAD + 8;  // 16B-aligned padded stride (half)
+    constexpr int V_LD = BC + 8;     // 40 halfs = 80 bytes (16B-aligned)
+
+    __shared__ __align__(16) __half s_k[BC][K_LD];
+    __shared__ __align__(16) __half s_vt[D_PAD][V_LD];
+    __shared__ float s_q_scale[BR];
+    __shared__ float s_kmax[WARPS];
+    __shared__ float s_vmax[WARPS];
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int g = lane >> 2;
+    const int t = lane & 3;
+    const int q_block = blockIdx.x;
+    const int head_id = blockIdx.y;
+    if (head_id >= a.heads) return;
+
+    const int qi_base = q_block * BR;
+    const int kh = head_id / (a.heads / a.kv_heads);
+    const size_t q_stride = (size_t)a.heads * a.head_dim;
+    const size_t kv_stride = (size_t)a.kv_heads * a.head_dim;
+    const size_t q_head_off = (size_t)head_id * a.head_dim;
+    const size_t kv_head_off = (size_t)kh * a.head_dim;
+
+    // Load Q [64, D_PAD] into per-warp register fragments qf[DT][4] using s_k [32, K_LD] as 2-chunk staging.
+    uint32_t qf[DT][4];
+    #pragma unroll
+    for (int chunk = 0; chunk < 2; ++chunk) {
+        for (int row_in_chunk = warp; row_in_chunk < 32; row_in_chunk += WARPS) {
+            const int r_local = chunk * 32 + row_in_chunk;
+            const int qi = qi_base + r_local;
+            float qv[D_PAD / 32];
+            float rmax = 0.f;
+            #pragma unroll
+            for (int i = 0; i < D_PAD / 32; ++i) {
+                const int d = i * 32 + lane;
+                float val = 0.f;
+                if (qi < a.total_tokens && d < a.head_dim) {
+                    val = a.q[(size_t)qi * q_stride + q_head_off + d];
+                }
+                qv[i] = val;
+                rmax = fmaxf(rmax, fabsf(val));
+            }
+            rmax = warp_max(rmax);
+            const float q_s = (rmax > 1e-30f) ? (rmax * (1.f / 16.f)) : 1.f;
+            const float inv_qs = (rmax > 1e-30f) ? (16.f / rmax) : 0.f;
+            if (lane == 0) s_q_scale[r_local] = q_s;
+            #pragma unroll
+            for (int i = 0; i < D_PAD / 32; ++i) {
+                const int d = i * 32 + lane;
+                s_k[row_in_chunk][d] = __float2half_rn(qv[i] * inv_qs);
+            }
+        }
+        __syncthreads();
+        if ((warp >> 1) == chunk) {
+            const int s_row_off = (warp & 1) * 16;
+            #pragma unroll
+            for (int dt = 0; dt < DT; ++dt) {
+                ldmatrix4(qf[dt][0], qf[dt][1], qf[dt][2], qf[dt][3],
+                          &s_k[s_row_off + (lane & 15)][dt * 16 + (lane >> 4) * 8]);
+            }
+        }
+        __syncthreads();
+    }
+
+    const int r0 = qi_base + warp * 16 + g;
+    const int r1 = r0 + 8;
+    const bool act0 = r0 < a.total_tokens;
+    const bool act1 = r1 < a.total_tokens;
+    const float scale_log2 = a.scale * ENC_LOG2E;
+    const float s0_scale = s_q_scale[warp * 16 + g] * scale_log2;
+    const float s1_scale = s_q_scale[warp * 16 + g + 8] * scale_log2;
+
+    int seq_s0 = 0, seq_e0 = a.total_tokens;
+    int seq_s1 = 0, seq_e1 = a.total_tokens;
+    int tile_start = 0, tile_end = a.total_tokens;
+    if (a.batch_size > 1) {
+        if (act0) {
+            int b = 0;
+            while (b < a.batch_size && a.cu_seqlens[b + 1] <= r0) b++;
+            seq_s0 = a.cu_seqlens[b];
+            seq_e0 = a.cu_seqlens[b + 1];
+        }
+        if (act1) {
+            int b = 0;
+            while (b < a.batch_size && a.cu_seqlens[b + 1] <= r1) b++;
+            seq_s1 = a.cu_seqlens[b];
+            seq_e1 = a.cu_seqlens[b + 1];
+        }
+        int b0 = 0;
+        while (b0 < a.batch_size && a.cu_seqlens[b0 + 1] <= qi_base) b0++;
+        int last_q = qi_base + BR - 1;
+        if (last_q >= a.total_tokens) last_q = a.total_tokens - 1;
+        int b1 = b0;
+        while (b1 < a.batch_size && a.cu_seqlens[b1 + 1] <= last_q) b1++;
+        tile_start = a.cu_seqlens[b0];
+        tile_end = a.cu_seqlens[b1 + 1];
+    }
+
+    float m0 = -1e38f, m1 = -1e38f;
+    bool has_m0 = false, has_m1 = false;
+    float l0 = 0.f, l1 = 0.f;
+    float acc[2 * DT][4];
+    #pragma unroll
+    for (int dn = 0; dn < 2 * DT; ++dn)
+        #pragma unroll
+        for (int c = 0; c < 4; ++c) acc[dn][c] = 0.f;
+
+    for (int j0 = tile_start; j0 < tile_end; j0 += BC) {
+        const int tile_len = (tile_end - j0 < BC) ? (tile_end - j0) : BC;
+        const int total_kv = tile_len * a.head_dim;
+
+        // Pass 1: find per-tile max(|K|) and max(|V|) (L1-resident for the scaled FP16 load right after).
+        float lkmax = 0.f, lvmax = 0.f;
+        for (int idx = tid; idx < total_kv; idx += 128) {
+            const int tj = idx / a.head_dim;
+            const int d = idx - tj * a.head_dim;
+            const size_t off = (size_t)(j0 + tj) * kv_stride + kv_head_off + d;
+            lkmax = fmaxf(lkmax, fabsf(a.k[off]));
+            lvmax = fmaxf(lvmax, fabsf(a.v[off]));
+        }
+        lkmax = warp_max(lkmax);
+        lvmax = warp_max(lvmax);
+        if (lane == 0) {
+            s_kmax[warp] = lkmax;
+            s_vmax[warp] = lvmax;
+        }
+        __syncthreads();
+
+        float kmax = fmaxf(fmaxf(s_kmax[0], s_kmax[1]), fmaxf(s_kmax[2], s_kmax[3]));
+        float vmax = fmaxf(fmaxf(s_vmax[0], s_vmax[1]), fmaxf(s_vmax[2], s_vmax[3]));
+        const float k_s = (kmax > 1e-30f) ? (kmax * (1.f / 16.f)) : 1.f;
+        const float inv_ks = (kmax > 1e-30f) ? (16.f / kmax) : 0.f;
+        const float v_s = (vmax > 1e-30f) ? (vmax * (1.f / 16.f)) : 1.f;
+        const float inv_vs = (vmax > 1e-30f) ? (16.f / vmax) : 0.f;
+
+        // Pass 2: load scaled K -> s_k[tj][d] and transposed scaled V -> s_vt[d][tj] (zero-padded).
+        const __half zero_h = __float2half_rn(0.f);
+        for (int idx = tid; idx < BC * D_PAD; idx += 128) {
+            const int tj = idx / D_PAD;
+            const int d = idx - tj * D_PAD;
+            if (tj < tile_len && d < a.head_dim) {
+                const size_t off = (size_t)(j0 + tj) * kv_stride + kv_head_off + d;
+                s_k[tj][d] = __float2half_rn(a.k[off] * inv_ks);
+                s_vt[d][tj] = __float2half_rn(a.v[off] * inv_vs);
+            } else {
+                s_k[tj][d] = zero_h;
+                s_vt[d][tj] = zero_h;
+            }
+        }
+        __syncthreads();
+
+        // S = Q @ K^T -> s_acc[4][4] (16 rows x 32 keys per warp, exact mma16816 C layout).
+        float s_acc[4][4];
+        #pragma unroll
+        for (int nt = 0; nt < 4; ++nt)
+            #pragma unroll
+            for (int c = 0; c < 4; ++c) s_acc[nt][c] = 0.f;
+        #pragma unroll
+        for (int dt = 0; dt < DT; ++dt) {
+            uint32_t kf[4][2];
+            #pragma unroll
+            for (int np = 0; np < 2; ++np) {
+                ldmatrix4(kf[np * 2][0], kf[np * 2][1], kf[np * 2 + 1][0], kf[np * 2 + 1][1],
+                          &s_k[np * 16 + (lane & 7) + ((lane >> 4) << 3)][dt * 16 + ((lane >> 3) & 1) * 8]);
+            }
+            #pragma unroll
+            for (int nt = 0; nt < 4; ++nt) {
+                mma16816(s_acc[nt], qf[dt], kf[nt][0], kf[nt][1]);
+            }
+        }
+
+        // Register-resident online softmax over 4 lanes (t = 0..3) per query row.
+        const float sc0 = s0_scale * k_s;
+        const float sc1 = s1_scale * k_s;
+        float tm0 = -1e38f, tm1 = -1e38f;
+        bool val0[4][2], val1[4][2];
+        #pragma unroll
+        for (int nt = 0; nt < 4; ++nt) {
+            #pragma unroll
+            for (int c = 0; c < 2; ++c) {
+                const int tj = nt * 8 + 2 * t + c;
+                const int j = j0 + tj;
+                const bool ok0 = act0 && tj < tile_len && j >= seq_s0 && j < seq_e0;
+                const bool ok1 = act1 && tj < tile_len && j >= seq_s1 && j < seq_e1;
+                val0[nt][c] = ok0;
+                val1[nt][c] = ok1;
+                const float v0 = s_acc[nt][c] * sc0;
+                const float v1 = s_acc[nt][c + 2] * sc1;
+                s_acc[nt][c] = v0;
+                s_acc[nt][c + 2] = v1;
+                if (ok0) tm0 = fmaxf(tm0, v0);
+                if (ok1) tm1 = fmaxf(tm1, v1);
+            }
+        }
+        tm0 = fmaxf(tm0, __shfl_xor_sync(0xffffffffu, tm0, 1));
+        tm0 = fmaxf(tm0, __shfl_xor_sync(0xffffffffu, tm0, 2));
+        tm1 = fmaxf(tm1, __shfl_xor_sync(0xffffffffu, tm1, 1));
+        tm1 = fmaxf(tm1, __shfl_xor_sync(0xffffffffu, tm1, 2));
+        const bool ht0 = tm0 > -1e37f;
+        const bool ht1 = tm1 > -1e37f;
+
+        float m0_new = m0, m1_new = m1;
+        float alpha0 = 1.f, alpha1 = 1.f;
+        if (ht0) {
+            m0_new = has_m0 ? fmaxf(m0, tm0) : tm0;
+            alpha0 = has_m0 ? exp2f(m0 - m0_new) : 0.f;
+            m0 = m0_new;
+            has_m0 = true;
+        }
+        if (ht1) {
+            m1_new = has_m1 ? fmaxf(m1, tm1) : tm1;
+            alpha1 = has_m1 ? exp2f(m1 - m1_new) : 0.f;
+            m1 = m1_new;
+            has_m1 = true;
+        }
+
+        #pragma unroll
+        for (int dn = 0; dn < 2 * DT; ++dn) {
+            acc[dn][0] *= alpha0;
+            acc[dn][1] *= alpha0;
+            acc[dn][2] *= alpha1;
+            acc[dn][3] *= alpha1;
+        }
+
+        float p0[4][2], p1[4][2];
+        float tl0 = 0.f, tl1 = 0.f;
+        #pragma unroll
+        for (int nt = 0; nt < 4; ++nt) {
+            #pragma unroll
+            for (int c = 0; c < 2; ++c) {
+                const float e0 = val0[nt][c] ? exp2f(s_acc[nt][c] - m0_new) : 0.f;
+                const float e1 = val1[nt][c] ? exp2f(s_acc[nt][c + 2] - m1_new) : 0.f;
+                p0[nt][c] = e0;
+                p1[nt][c] = e1;
+                tl0 += e0;
+                tl1 += e1;
+            }
+        }
+        tl0 += __shfl_xor_sync(0xffffffffu, tl0, 1);
+        tl0 += __shfl_xor_sync(0xffffffffu, tl0, 2);
+        tl1 += __shfl_xor_sync(0xffffffffu, tl1, 1);
+        tl1 += __shfl_xor_sync(0xffffffffu, tl1, 2);
+        if (ht0) l0 = l0 * alpha0 + tl0;
+        if (ht1) l1 = l1 * alpha1 + tl1;
+
+        // Pack P [16, 32] directly into mma16816 A operand registers pf[2][4] (zero smem round-trip).
+        uint32_t pf[2][4];
+        pf[0][0] = enc_pack_h2(p0[0][0], p0[0][1]);
+        pf[0][1] = enc_pack_h2(p1[0][0], p1[0][1]);
+        pf[0][2] = enc_pack_h2(p0[1][0], p0[1][1]);
+        pf[0][3] = enc_pack_h2(p1[1][0], p1[1][1]);
+        pf[1][0] = enc_pack_h2(p0[2][0], p0[2][1]);
+        pf[1][1] = enc_pack_h2(p1[2][0], p1[2][1]);
+        pf[1][2] = enc_pack_h2(p0[3][0], p0[3][1]);
+        pf[1][3] = enc_pack_h2(p1[3][0], p1[3][1]);
+
+        // acc += (P @ V_scaled) * v_s
+        #pragma unroll
+        for (int dp = 0; dp < DT; ++dp) {
+            float ot0[4] = {0.f, 0.f, 0.f, 0.f};
+            float ot1[4] = {0.f, 0.f, 0.f, 0.f};
+            #pragma unroll
+            for (int kp = 0; kp < 2; ++kp) {
+                uint32_t vf0[2], vf1[2];
+                ldmatrix4(vf0[0], vf0[1], vf1[0], vf1[1],
+                          &s_vt[dp * 16 + (lane & 7) + ((lane >> 4) << 3)][kp * 16 + ((lane >> 3) & 1) * 8]);
+                mma16816(ot0, pf[kp], vf0[0], vf0[1]);
+                mma16816(ot1, pf[kp], vf1[0], vf1[1]);
+            }
+            #pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                acc[dp * 2][c] += ot0[c] * v_s;
+                acc[dp * 2 + 1][c] += ot1[c] * v_s;
+            }
+        }
+        __syncthreads();
+    }
+
+    const float inv_l0 = (l0 > 0.f) ? (1.f / l0) : 0.f;
+    const float inv_l1 = (l1 > 0.f) ? (1.f / l1) : 0.f;
+    const size_t out0 = (size_t)r0 * q_stride + q_head_off;
+    const size_t out1 = (size_t)r1 * q_stride + q_head_off;
+    #pragma unroll
+    for (int dn = 0; dn < 2 * DT; ++dn) {
+        const int d0 = dn * 8 + 2 * t;
+        const int d1 = d0 + 1;
+        if (act0) {
+            if (d0 < a.head_dim) a.out[out0 + d0] = acc[dn][0] * inv_l0;
+            if (d1 < a.head_dim) a.out[out0 + d1] = acc[dn][1] * inv_l0;
+        }
+        if (act1) {
+            if (d0 < a.head_dim) a.out[out1 + d0] = acc[dn][2] * inv_l1;
+            if (d1 < a.head_dim) a.out[out1 + d1] = acc[dn][3] * inv_l1;
+        }
+    }
+#endif
+}
+#endif  // !__HIPCC__
+
 int fllm_attn_encoder_launch(cudaStream_t s, const float *q, const float *k, const float *v, float *out,
                              const int32_t *cu_seqlens, int batch_size, int total_tokens,
                              int heads, int kv_heads, int head_dim, float scale, int window,
@@ -327,8 +645,25 @@ int fllm_attn_encoder_launch(cudaStream_t s, const float *q, const float *k, con
     a.global_tokens = global_tokens;
     a.num_global = num_global;
 
-    // Fast tiled path for full bidirectional attention (Z-Image, FLUX, VAE MidAttention).
+    // Fast bidirectional attention (Z-Image, FLUX, VAE MidAttention).
     if (window <= 0 && num_global <= 0) {
+#if !defined(__HIPCC__)
+        static const bool no_tc = getenv("FLLM_CUDA_NO_ATTN_TC") != nullptr;
+        if (!no_tc && fllm_cc() >= 75 && !fllm_exact_math() && head_dim <= 128 && kv_heads > 0 && (heads % kv_heads) == 0) {
+            constexpr int BR = 64;
+            dim3 grid((total_tokens + BR - 1) / BR, heads);
+            if (head_dim <= 64) {
+                encoder_attention_tc_kernel<64><<<grid, 128, 0, s>>>(a);
+            } else {
+                encoder_attention_tc_kernel<128><<<grid, 128, 0, s>>>(a);
+            }
+            cudaError_t status = cudaGetLastError();
+            if (status != cudaSuccess) {
+                return fllm_set_error("encoder_attention_tc_kernel: %s", cudaGetErrorString(status));
+            }
+            return 0;
+        }
+#endif
         if (head_dim <= 128) {
             constexpr int BR = 8;
             dim3 grid((total_tokens + BR - 1) / BR, heads);
