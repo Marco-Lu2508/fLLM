@@ -3102,6 +3102,116 @@ impl<'a> Tester<'a> {
             let r = self.img_attn_bias(seq, heads, kv_heads, hd, scale);
             self.record("attn_bias", &format!("s={seq} h={heads}/{kv_heads} d={hd} scale={scale:.3}"), r);
         }
+
+        // 13. Timing group (runs on GPU devices or when FLLM_SELFTEST_BENCH=1).
+        if !self.device.name().eq_ignore_ascii_case("cpu") || std::env::var_os("FLLM_SELFTEST_BENCH").is_some() {
+            self.image_bench_cases();
+        }
+    }
+
+    fn image_bench_cases(&mut self) {
+        let Ok(mut stream) = self.device.create_stream() else {
+            println!("  [image-bench] skipped: create_stream failed");
+            return;
+        };
+        println!("  [image-bench] timing (1 warmup + 3 timed runs, device={}):", self.device.name());
+
+        // Bidirectional attention at 1024, 4096, and 16384 tokens (16 heads x head_dim 128).
+        for seq in [1024usize, 4096, 16384] {
+            let (heads, kv_heads, hd) = (16usize, 16usize, 128usize);
+            let n = seq * heads * hd;
+            let scale = 1.0 / (hd as f32).sqrt();
+            let cu = [0i32, seq as i32];
+            let res = (|| -> Result<f64, BackendError> {
+                let q = self.rng.vector(n.min(65536), 0.5);
+                let k = self.rng.vector(n.min(65536), 0.5);
+                let v = self.rng.vector(n.min(65536), 0.5);
+                let q_buf = self.device.allocate_buffer(n * 4)?;
+                let k_buf = self.device.allocate_buffer(n * 4)?;
+                let v_buf = self.device.allocate_buffer(n * 4)?;
+                let mut out_buf = self.device.allocate_buffer(n * 4)?;
+                // Fill buffers cleanly (repeating seed chunk avoids huge host RNG cost on 16384).
+                let mut qb = q_buf.clone();
+                let mut kb = k_buf.clone();
+                let mut vb = v_buf.clone();
+                stream.upload(&mut qb, &q.iter().cycle().take(n).flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>())?;
+                stream.upload(&mut kb, &k.iter().cycle().take(n).flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>())?;
+                stream.upload(&mut vb, &v.iter().cycle().take(n).flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>())?;
+                // Warmup
+                stream.attn_encoder(&mut out_buf, &q_buf, &k_buf, &v_buf, &cu, 1, seq, heads, kv_heads, hd, scale, None, None)?;
+                stream.synchronize()?;
+                let mut total_ms = 0.0f64;
+                let iters = 3usize;
+                for _ in 0..iters {
+                    let mut ms = 0.0f64;
+                    timed(&mut ms, stream.as_mut(), |s| {
+                        s.attn_encoder(&mut out_buf, &q_buf, &k_buf, &v_buf, &cu, 1, seq, heads, kv_heads, hd, scale, None, None)
+                    })?;
+                    total_ms += ms;
+                }
+                let _ = self.device.free_buffer(q_buf);
+                let _ = self.device.free_buffer(k_buf);
+                let _ = self.device.free_buffer(v_buf);
+                let _ = self.device.free_buffer(out_buf);
+                Ok(total_ms / iters as f64)
+            })();
+            match res {
+                Ok(ms) => {
+                    let flops = 4.0 * (seq as f64) * (seq as f64) * (heads as f64) * (hd as f64);
+                    let tflops = flops / (ms * 1e-3) / 1e12;
+                    println!("    attn_encoder  s={seq:<5} h={heads} d={hd}   {ms:8.2} ms   ({tflops:6.2} TFLOP/s)");
+                }
+                Err(e) => {
+                    println!("    attn_encoder  s={seq:<5} h={heads} d={hd}   ERROR: {e}");
+                }
+            }
+        }
+
+        // Conv2d 3x3 (pad=1) at 512x512 with 256 and 128 channels.
+        for c in [256usize, 128] {
+            let (h, w, k, pad) = (512usize, 512usize, 3usize, 1usize);
+            let x_len = c * h * w;
+            let w_len = c * c * k * k;
+            let res = (|| -> Result<f64, BackendError> {
+                let x_seed = self.rng.vector(x_len.min(65536), 0.5);
+                let w_seed = self.rng.vector(w_len.min(65536), 0.2);
+                let b_vec = self.rng.vector(c, 0.1);
+                let mut x_buf = self.device.allocate_buffer(x_len * 4)?;
+                let mut w_buf = self.device.allocate_buffer(w_len * 4)?;
+                let mut b_buf = self.device.allocate_buffer(c * 4)?;
+                let mut out_buf = self.device.allocate_buffer(x_len * 4)?;
+                stream.upload(&mut x_buf, &x_seed.iter().cycle().take(x_len).flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>())?;
+                stream.upload(&mut w_buf, &w_seed.iter().cycle().take(w_len).flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>())?;
+                stream.upload(&mut b_buf, &b_vec.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>())?;
+                // Warmup
+                stream.conv2d_nchw(&mut out_buf, &x_buf, &w_buf, &b_buf, c, h, w, c, k, k, pad)?;
+                stream.synchronize()?;
+                let mut total_ms = 0.0f64;
+                let iters = 3usize;
+                for _ in 0..iters {
+                    let mut ms = 0.0f64;
+                    timed(&mut ms, stream.as_mut(), |s| {
+                        s.conv2d_nchw(&mut out_buf, &x_buf, &w_buf, &b_buf, c, h, w, c, k, k, pad)
+                    })?;
+                    total_ms += ms;
+                }
+                let _ = self.device.free_buffer(x_buf);
+                let _ = self.device.free_buffer(w_buf);
+                let _ = self.device.free_buffer(b_buf);
+                let _ = self.device.free_buffer(out_buf);
+                Ok(total_ms / iters as f64)
+            })();
+            match res {
+                Ok(ms) => {
+                    let flops = 2.0 * (c as f64) * (c as f64) * (k as f64) * (k as f64) * (h as f64) * (w as f64);
+                    let tflops = flops / (ms * 1e-3) / 1e12;
+                    println!("    conv2d_nchw   {c}x{h}x{w}->{c} k=3x3 p=1   {ms:8.2} ms   ({tflops:6.2} TFLOP/s)");
+                }
+                Err(e) => {
+                    println!("    conv2d_nchw   {c}x{h}x{w}->{c} k=3x3 p=1   ERROR: {e}");
+                }
+            }
+        }
     }
 
     fn img_attn_encoder_causal(
