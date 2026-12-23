@@ -267,32 +267,52 @@ fn estimate_vae_act_bytes(dir: &Path, width: u32, height: u32, tile_size: Option
     if channels.is_empty() {
         return (0, 0, 0);
     }
+    let mid_attn = cfg
+        .get("mid_block_add_attention")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(true);
     let scale = 1u64 << channels.len().saturating_sub(1);
     let h_lat = (height as u64) / scale;
     let w_lat = (width as u64) / scale;
     let tile = tile_size.unwrap_or(vae::AutoencoderKl::DEFAULT_TILE_SIZE) as u64;
     let mut cur_h = h_lat.min(tile);
     let mut cur_w = w_lat.min(tile);
+    let mut prev_c = *channels.last().unwrap();
     let mut peak_elems = 0u64;
     let mut max_im2col_bytes = 0u64;
     const MAX_COL_BYTES: u64 = 128 << 20;
-    // Decoder walks block_out_channels in reverse; each stage peaks at ~5 live feature maps
-    // (ResnetBlock2D residual + norm + conv + shortcut, or MidAttention q/k/v/attn/seq_in),
-    // plus the chunked im2col scratch buffer used by 3x3 conv2d_nchw on CUDA/HIP.
+    // Decoder walks block_out_channels in reverse. After each upsampler the next stage's
+    // resnets[0] runs at the NEW (upsampled) resolution with the PREVIOUS stage's channel
+    // count (`prev_c`) across cur + vae_t1 + vae_t2 plus `c` for out_slot.
     for (i, &c) in channels.iter().rev().enumerate() {
-        let stage_elems = c
-            .saturating_mul(cur_h)
-            .saturating_mul(cur_w)
-            .saturating_mul(5);
-        peak_elems = peak_elems.max(stage_elems);
-        let k_dim = c.saturating_mul(9);
         let hw = cur_h.saturating_mul(cur_w);
-        if hw.saturating_mul(c).saturating_mul(k_dim) >= 16_384 && k_dim > 0 {
+        let resnet0_elems = prev_c.saturating_mul(3).saturating_add(c).saturating_mul(hw);
+        let resnet_elems = c.saturating_mul(4).saturating_mul(hw);
+        let attn_elems = if i == 0 && mid_attn {
+            c.saturating_mul(7).saturating_mul(hw)
+        } else {
+            0
+        };
+        // Upsampler holds cur (c*hw) + up_buf (4*c*hw) + next (4*c*hw) + idle vae_t2 (prev_c*hw).
+        let upsampler_elems = if i + 1 < channels.len() {
+            c.saturating_mul(9).saturating_add(prev_c).saturating_mul(hw)
+        } else {
+            0
+        };
+        peak_elems = peak_elems
+            .max(resnet0_elems)
+            .max(resnet_elems)
+            .max(attn_elems)
+            .max(upsampler_elems);
+        let c_in_max = prev_c.max(c);
+        let k_dim = c_in_max.saturating_mul(9);
+        if hw.saturating_mul(c_in_max).saturating_mul(k_dim) >= 16_384 && k_dim > 0 {
             let max_chunk = (MAX_COL_BYTES / (k_dim.saturating_mul(4)))
                 .clamp(256, 32_768)
                 .min(hw);
             max_im2col_bytes = max_im2col_bytes.max(k_dim.saturating_mul(max_chunk).saturating_mul(4));
         }
+        prev_c = c;
         if i + 1 < channels.len() {
             cur_h = cur_h.saturating_mul(2);
             cur_w = cur_w.saturating_mul(2);

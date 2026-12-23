@@ -1919,3 +1919,27 @@ fn scratch_slot_reuses_and_replaces_without_overlap() {
     assert_eq!(bstate.live_buffers.load(Ordering::SeqCst), 0);
     assert_eq!(bstate.used_bytes.load(Ordering::SeqCst), 0);
 }
+
+#[test]
+fn estimate_vae_act_bytes_tracks_prev_c_at_upsampled_res() {
+    let tmp = std::env::temp_dir().join(format!("fllm_vae_est_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    std::fs::write(
+        tmp.join("config.json"),
+        r#"{"block_out_channels":[128,256,512,512],"mid_block_add_attention":true}"#,
+    )
+    .unwrap();
+    let (h_lat, w_lat, vae_bytes) = super::estimate_vae_act_bytes(&tmp, 512, 512, None);
+    let _ = std::fs::remove_dir_all(&tmp);
+    assert_eq!((h_lat, w_lat), (64, 64));
+    // Stage 3 runs resnets[0] with prev_c=256 and out_c=128 at 512x512:
+    // 3 * 256 MiB + 128 MiB = 896 MiB feature maps (+ <= 128 MiB im2col).
+    let expected_maps = (3u64 * 256 + 128) * 512 * 512 * 4;
+    assert!(vae_bytes >= expected_maps, "vae_bytes={vae_bytes} < expected_maps={expected_maps}");
+    assert!(
+        vae_bytes <= expected_maps + (128 << 20),
+        "vae_bytes={vae_bytes} exceeds maps + 128 MiB im2col"
+    );
+}
+

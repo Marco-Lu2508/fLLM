@@ -963,6 +963,9 @@ impl AutoencoderKl {
                     let ns = next_slot(cur_slot);
                     let next_r = attn.forward_dev(&cur, h, w, ns, s);
                     s.return_scratch(cur_slot, cur);
+                    let _ = s.release_scratch_prefix("vae_q");
+                    let _ = s.release_scratch_prefix("vae_k");
+                    let _ = s.release_scratch_prefix("vae_v");
                     cur_slot = ns;
                     x = Some(next_r?);
                 }
