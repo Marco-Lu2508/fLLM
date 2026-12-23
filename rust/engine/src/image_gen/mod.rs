@@ -101,19 +101,32 @@ fn component_estimated_bytes(dir: &Path, quant: WeightQuant, quantizable: bool) 
 
 /// Estimates memory needed for a diffusers directory and picks the best `WeightQuant` that fits.
 ///
-/// Pass `device_free_bytes = None` when running strictly on CPU.
+/// Pass `None` when a memory pool's free size is unknown (e.g. `device_free_bytes = None` on CPU).
+/// `Some(0)` is treated as zero free memory and returns an error.
 pub fn select_weight_quant(
     dir: &Path,
     requested: Option<WeightQuant>,
     device_free_bytes: Option<u64>,
-    host_free_bytes: u64,
+    host_free_bytes: Option<u64>,
 ) -> Result<MemoryPlan, String> {
+    if device_free_bytes == Some(0) {
+        return Err(format!(
+            "image model '{}': device reports 0 bytes free memory",
+            dir.display()
+        ));
+    }
+    if host_free_bytes == Some(0) {
+        return Err(format!(
+            "image model '{}': host reports 0 bytes free memory",
+            dir.display()
+        ));
+    }
     let candidates: Vec<WeightQuant> = match requested {
         Some(q) => vec![q],
         None => vec![WeightQuant::BF16, WeightQuant::Q8_0, WeightQuant::Q4K],
     };
     // Reserve modest headroom for activations/OS so we don't OOM at the exact boundary.
-    let host_budget = (host_free_bytes as f64 * 0.90) as u64;
+    let host_budget = host_free_bytes.map(|b| (b as f64 * 0.90) as u64);
     let dev_budget = device_free_bytes.map(|b| (b as f64 * 0.90) as u64);
 
     let mut last_err = String::new();
@@ -125,10 +138,9 @@ pub fn select_weight_quant(
         let both_dev = te.saturating_add(tr).saturating_add(vae);
         let peak_with_offload = te.max(tr).saturating_add(vae);
 
-        let host_ok = host_free_bytes == 0 || total_host <= host_budget;
+        let host_ok = host_budget.is_none_or(|hb| total_host <= hb);
         let (dev_ok, offload_te, peak_dev) = match dev_budget {
             None => (true, false, 0),
-            Some(0) => (true, false, both_dev),
             Some(db) if both_dev <= db => (true, false, both_dev),
             Some(db) if peak_with_offload <= db => (true, true, peak_with_offload),
             Some(_) => (false, true, peak_with_offload),
@@ -166,8 +178,8 @@ pub fn select_weight_quant(
                 gib(tr),
                 gib(te),
                 gib(vae),
-                gib(host_budget),
-                gib(host_free_bytes),
+                gib(host_budget.unwrap_or(0)),
+                gib(host_free_bytes.unwrap_or(0)),
             ),
         };
     }
@@ -416,7 +428,8 @@ impl ImageEngineCache {
     ) -> Result<Arc<dyn ImagePipeline>, String> {
         let dir = resolve_model_dir(model_ref)?;
         let dev_free = device_free_bytes_for_label(device_label);
-        let host_free = crate::devices::host_free_memory_bytes();
+        let raw_host_free = crate::devices::host_free_memory_bytes();
+        let host_free = (raw_host_free > 0).then_some(raw_host_free);
         let plan = select_weight_quant(&dir, requested_quant, dev_free, host_free)?;
         let key = format!(
             "{}::{}::offload={}",

@@ -50,8 +50,6 @@ pub struct DeviceState {
     /// Keyed by `(slot, exact_bytes)` so `Backend::Stream` ops that infer tensor width/count
     /// from `DeviceBuffer::size` (e.g. `rms_norm`, `layer_norm`, `swiglu`) always see the exact shape.
     scratch: HashMap<(&'static str, usize), DeviceBuffer>,
-    /// Tracks whether `embedding_lookup` / `quantized_linear` fell back to F32 for BF16 weights.
-    cached_f32_fallbacks: HashMap<String, DeviceWeight>,
 }
 
 impl DeviceState {
@@ -65,7 +63,6 @@ impl DeviceState {
             stream,
             weights: HashMap::new(),
             scratch: HashMap::new(),
-            cached_f32_fallbacks: HashMap::new(),
         })
     }
 
@@ -110,23 +107,11 @@ impl DeviceState {
                 freed += 1;
             }
         }
-        let fkeys: Vec<String> = self
-            .cached_f32_fallbacks
-            .keys()
-            .filter(|k| k.starts_with(prefix))
-            .cloned()
-            .collect();
-        for k in fkeys {
-            if let Some(w) = self.cached_f32_fallbacks.remove(&k) {
-                self.free_device_weight(w);
-                freed += 1;
-            }
-        }
         freed
     }
 
     pub fn cached_weight_count(&self) -> usize {
-        self.weights.len() + self.cached_f32_fallbacks.len()
+        self.weights.len()
     }
 
     /// Ensures a weight is uploaded once and returns its cached handle key.
@@ -173,14 +158,6 @@ impl Drop for DeviceState {
     fn drop(&mut self) {
         let weights: Vec<DeviceWeight> = self.weights.drain().map(|(_, w)| w).collect();
         for w in weights {
-            self.free_device_weight(w);
-        }
-        let fweights: Vec<DeviceWeight> = self
-            .cached_f32_fallbacks
-            .drain()
-            .map(|(_, w)| w)
-            .collect();
-        for w in fweights {
             self.free_device_weight(w);
         }
         let bufs: Vec<DeviceBuffer> = self.scratch.drain().map(|(_, b)| b).collect();

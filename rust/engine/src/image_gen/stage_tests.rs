@@ -683,11 +683,19 @@ fn review_b_bf16_parity_memory_selection_oom_check_and_text_encoder_offload() {
     assert!(diff < 0.05, "BF16 pipeline diff too large: {diff}");
 
     // Auto quant selection & pre-load OOM rejection
-    let big_plan = super::select_weight_quant(&dir, None, Some(64 * 1024 * 1024), 64 * 1024 * 1024).unwrap();
+    let big_plan = super::select_weight_quant(&dir, None, Some(64 * 1024 * 1024), Some(64 * 1024 * 1024)).unwrap();
     assert_eq!(big_plan.quant, WeightQuant::BF16);
     assert!(!big_plan.offload_text_encoder);
 
-    let oom_err = super::select_weight_quant(&dir, None, Some(1024), 1024)
+    let zero_dev_err = super::select_weight_quant(&dir, None, Some(0), Some(64 * 1024 * 1024))
+        .expect_err("device with 0 free bytes must error");
+    assert!(zero_dev_err.contains("0 bytes free"), "got: {zero_dev_err}");
+
+    let zero_host_err = super::select_weight_quant(&dir, None, None, Some(0))
+        .expect_err("host with 0 free bytes must error");
+    assert!(zero_host_err.contains("0 bytes free"), "got: {zero_host_err}");
+
+    let oom_err = super::select_weight_quant(&dir, None, Some(1024), Some(1024))
         .expect_err("tiny memory budget must fail before loading");
     assert!(
         oom_err.contains("exceeding"),
@@ -695,10 +703,10 @@ fn review_b_bf16_parity_memory_selection_oom_check_and_text_encoder_offload() {
     );
 
     // Tight device budget where text encoder + transformer don't fit together triggers offload_text_encoder.
-    let f32_plan = super::select_weight_quant(&dir, Some(WeightQuant::F32), None, 64 * 1024 * 1024).unwrap();
+    let f32_plan = super::select_weight_quant(&dir, Some(WeightQuant::F32), None, Some(64 * 1024 * 1024)).unwrap();
     let tight_dev = ((f32_plan.transformer_bytes + f32_plan.vae_bytes) as f64 * 1.15) as u64;
     let offload_plan =
-        super::select_weight_quant(&dir, Some(WeightQuant::F32), Some(tight_dev), 64 * 1024 * 1024)
+        super::select_weight_quant(&dir, Some(WeightQuant::F32), Some(tight_dev), Some(64 * 1024 * 1024))
             .unwrap();
     assert!(
         offload_plan.offload_text_encoder,
