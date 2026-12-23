@@ -513,6 +513,96 @@ pub fn resolve(reference: &str, revision: Option<&str>, offline: bool) -> Result
     resolve_impl(reference, revision, offline, false)
 }
 
+/// Resolves a diffusers pipeline directory (local path or Hugging Face repo id) using `RepoSession`.
+/// Downloads `model_index.json` and every config/tokenizer/index/safetensors shard for its components.
+pub fn resolve_diffusers(reference: &str, revision: Option<&str>, offline: bool) -> Result<PathBuf, String> {
+    let trimmed = reference.trim();
+    if trimmed.is_empty() {
+        return Err("empty diffusers model reference".into());
+    }
+    let local = Path::new(trimmed);
+    if local.exists() {
+        return Ok(local.to_path_buf());
+    }
+    let normalized = normalize_reference(trimmed);
+    if !normalized.starts_with("hf://") {
+        return Err(format!("diffusers directory does not exist: '{trimmed}'"));
+    }
+    let parsed = parse_reference(&normalized)?;
+    let session = RepoSession::open(&parsed, revision.unwrap_or("main"), offline)?;
+    let siblings: Vec<String> = session.names().into_iter().map(str::to_owned).collect();
+    if !siblings.iter().any(|s| s == "model_index.json") {
+        return Err(format!(
+            "Hugging Face repository '{}/{}' does not contain model_index.json",
+            parsed.owner, parsed.repo
+        ));
+    }
+    let snapshot = session.snapshot.clone();
+    if offline {
+        if !snapshot.join("model_index.json").is_file() {
+            return Err("diffusers repository is not complete in the local cache".into());
+        }
+        return Ok(snapshot);
+    }
+    session.download("model_index.json")?;
+    let idx_raw = fs::read_to_string(snapshot.join("model_index.json")).map_err(|e| e.to_string())?;
+    let idx_val: Value = serde_json::from_str(&idx_raw).map_err(|e| format!("invalid model_index.json: {e}"))?;
+    let idx_obj = idx_val.as_object().ok_or("model_index.json must be a JSON object")?;
+    let mut components = Vec::new();
+    for (k, v) in idx_obj {
+        if !k.starts_with('_') && v.is_array() {
+            components.push(k.clone());
+        }
+    }
+    for comp in components {
+        let prefix = format!("{comp}/");
+        let comp_files: Vec<&String> = siblings.iter().filter(|s| s.starts_with(&prefix)).collect();
+        // Download all metadata/config/tokenizer files in this component folder.
+        let mut index_file: Option<&str> = None;
+        for f in &comp_files {
+            if f.ends_with(".safetensors.index.json") {
+                session.download(f)?;
+                index_file = Some(f.as_str());
+            } else if !f.ends_with(".safetensors")
+                && !f.ends_with(".bin")
+                && !f.ends_with(".pt")
+                && !f.ends_with(".pth")
+                && !f.ends_with(".onnx")
+            {
+                session.download(f)?;
+            }
+        }
+        if let Some(idx_rel) = index_file {
+            let raw = fs::read_to_string(snapshot.join(idx_rel)).map_err(|e| e.to_string())?;
+            let iv: Value = serde_json::from_str(&raw).map_err(|e| format!("invalid {idx_rel}: {e}"))?;
+            let wm = iv
+                .get("weight_map")
+                .and_then(Value::as_object)
+                .ok_or_else(|| format!("{idx_rel} missing weight_map"))?;
+            let mut shards = std::collections::BTreeSet::new();
+            for val in wm.values() {
+                if let Some(name) = val.as_str() {
+                    shards.insert(format!("{comp}/{name}"));
+                }
+            }
+            for shard in shards {
+                if !siblings.iter().any(|s| s == &shard) {
+                    return Err(format!("{idx_rel} references missing file '{shard}' in Hub repo"));
+                }
+                session.download(&shard)?;
+            }
+        } else {
+            for f in &comp_files {
+                if f.ends_with(".safetensors") {
+                    session.download(f)?;
+                }
+            }
+        }
+    }
+    session.record_revision()?;
+    Ok(snapshot)
+}
+
 fn resolve_impl(reference: &str, revision: Option<&str>, offline: bool, prefer_gguf: bool) -> Result<PathBuf, String> {
     let reference = normalize_reference(reference);
     if !reference.starts_with("hf://") {
