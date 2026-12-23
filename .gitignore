@@ -5,6 +5,8 @@ target/
 *.safetensors
 # tiny synthetic fixtures of the checkpoint importer tests
 !rust/checkpoint/testdata/**/*.safetensors
+# tiny synthetic fixtures of the Z-Image-Turbo diffusers tests
+!rust/engine/testdata/z_image_tiny/**/*.safetensors
 *.bin
 *.pt
 *.pth
