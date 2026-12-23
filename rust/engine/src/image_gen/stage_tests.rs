@@ -365,17 +365,9 @@ fn backend_trait_path_matches_cpu_and_reports_only_missing_ops() {
     let err = max_abs_diff(&cpu_px, &dev_px);
     assert!(err < 1e-4, "Backend-trait path differs from CPU ref: {err}");
 
-    let expected_missing = vec![
-        "text_encoder.attention_causal".to_owned(),
-        "transformer.adaln_modulate".to_owned(),
-        "transformer.tanh_gate_residual".to_owned(),
-        "vae.conv2d".to_owned(),
-        "vae.group_norm".to_owned(),
-        "vae.upsample_nearest_2x".to_owned(),
-    ];
-    assert_eq!(
-        dev_fb, expected_missing,
-        "unexpected cpu_fallbacks reported by Backend path: {dev_fb:?}"
+    assert!(
+        dev_fb.is_empty(),
+        "expected no cpu_fallbacks on CpuBackend now that all 8 image_gen ops are in Backend::Stream, got: {dev_fb:?}"
     );
 }
 
@@ -513,8 +505,8 @@ fn negative_loader_rejects_missing_and_extra_tensors_and_bad_dirs() {
 // ---------------------------------------------------------------------------
 
 use crate::backend::{
-    BackendCapabilities, BackendError, DeviceBuffer, DeviceKvCache, DeviceWeight, QuantType,
-    Stream,
+    AttentionParams, BackendCapabilities, BackendError, DeviceBuffer, DeviceKvCache, DeviceWeight,
+    QuantType, RopeParams, SamplingParams, Stream,
 };
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -525,7 +517,303 @@ struct BackendCounts {
     allocate_buffer: AtomicUsize,
     free_buffer: AtomicUsize,
     live_buffers: AtomicUsize,
+    uploads: AtomicUsize,
+    downloads: AtomicUsize,
+    upload_bytes: AtomicUsize,
+    download_bytes: AtomicUsize,
     uploaded_keys: Mutex<Vec<String>>,
+}
+
+impl BackendCounts {
+    fn reset_transfers(&self) {
+        self.uploads.store(0, Ordering::Relaxed);
+        self.downloads.store(0, Ordering::Relaxed);
+        self.upload_bytes.store(0, Ordering::Relaxed);
+        self.download_bytes.store(0, Ordering::Relaxed);
+    }
+}
+
+struct CountingStream {
+    inner: Box<dyn Stream>,
+    counts: Arc<BackendCounts>,
+}
+
+impl Stream for CountingStream {
+    fn synchronize(&mut self) -> Result<(), BackendError> {
+        self.inner.synchronize()
+    }
+    fn upload(&mut self, dst: &mut DeviceBuffer, src: &[u8]) -> Result<(), BackendError> {
+        self.counts.uploads.fetch_add(1, Ordering::Relaxed);
+        self.counts.upload_bytes.fetch_add(src.len(), Ordering::Relaxed);
+        self.inner.upload(dst, src)
+    }
+    fn download(&mut self, dst: &mut [u8], src: &DeviceBuffer) -> Result<(), BackendError> {
+        self.counts.downloads.fetch_add(1, Ordering::Relaxed);
+        self.counts.download_bytes.fetch_add(dst.len(), Ordering::Relaxed);
+        self.inner.download(dst, src)
+    }
+    fn copy_buffer(&mut self, dst: &mut DeviceBuffer, src: &DeviceBuffer) -> Result<(), BackendError> {
+        self.inner.copy_buffer(dst, src)
+    }
+    fn embedding_lookup(
+        &mut self,
+        out: &mut DeviceBuffer,
+        ids: &[i64],
+        weight: &DeviceWeight,
+    ) -> Result<(), BackendError> {
+        self.inner.embedding_lookup(out, ids, weight)
+    }
+    fn rms_norm(
+        &mut self,
+        out: &mut DeviceBuffer,
+        x: &DeviceBuffer,
+        weight: &DeviceBuffer,
+        eps: f32,
+    ) -> Result<(), BackendError> {
+        self.inner.rms_norm(out, x, weight, eps)
+    }
+    fn layer_norm(
+        &mut self,
+        out: &mut DeviceBuffer,
+        x: &DeviceBuffer,
+        weight: &DeviceBuffer,
+        bias: Option<&DeviceBuffer>,
+        eps: f32,
+    ) -> Result<(), BackendError> {
+        self.inner.layer_norm(out, x, weight, bias, eps)
+    }
+    fn rope(
+        &mut self,
+        q: &mut DeviceBuffer,
+        k: &mut DeviceBuffer,
+        positions: &[usize],
+        params: &RopeParams,
+    ) -> Result<(), BackendError> {
+        self.inner.rope(q, k, positions, params)
+    }
+    fn quantized_linear(
+        &mut self,
+        out: &mut DeviceBuffer,
+        x: &DeviceBuffer,
+        weight: &DeviceWeight,
+        bias: Option<&DeviceBuffer>,
+    ) -> Result<(), BackendError> {
+        self.inner.quantized_linear(out, x, weight, bias)
+    }
+    fn swiglu(
+        &mut self,
+        out: &mut DeviceBuffer,
+        gate: &DeviceBuffer,
+        up: &DeviceBuffer,
+    ) -> Result<(), BackendError> {
+        self.inner.swiglu(out, gate, up)
+    }
+    fn geglu(
+        &mut self,
+        out: &mut DeviceBuffer,
+        gate: &DeviceBuffer,
+        up: &DeviceBuffer,
+    ) -> Result<(), BackendError> {
+        self.inner.geglu(out, gate, up)
+    }
+    fn supports_arch_ops(&self) -> bool {
+        self.inner.supports_arch_ops()
+    }
+    fn activation(
+        &mut self,
+        out: &mut DeviceBuffer,
+        x: &DeviceBuffer,
+        mode: i32,
+    ) -> Result<(), BackendError> {
+        self.inner.activation(out, x, mode)
+    }
+    fn residual_add(
+        &mut self,
+        x: &mut DeviceBuffer,
+        residual: &DeviceBuffer,
+        scale: f32,
+    ) -> Result<(), BackendError> {
+        self.inner.residual_add(x, residual, scale)
+    }
+    fn attn_encoder(
+        &mut self,
+        out: &mut DeviceBuffer,
+        q: &DeviceBuffer,
+        k: &DeviceBuffer,
+        v: &DeviceBuffer,
+        cu_seqlens: &[i32],
+        batch_size: usize,
+        total_tokens: usize,
+        heads: usize,
+        kv_heads: usize,
+        head_dim: usize,
+        scale: f32,
+        window: Option<usize>,
+        global_tokens: Option<&[i32]>,
+    ) -> Result<(), BackendError> {
+        self.inner.attn_encoder(
+            out, q, k, v, cu_seqlens, batch_size, total_tokens, heads, kv_heads, head_dim, scale,
+            window, global_tokens,
+        )
+    }
+    fn attn_encoder_causal(
+        &mut self,
+        out: &mut DeviceBuffer,
+        q: &DeviceBuffer,
+        k: &DeviceBuffer,
+        v: &DeviceBuffer,
+        seq_len: usize,
+        heads: usize,
+        kv_heads: usize,
+        head_dim: usize,
+        scale: f32,
+        valid_mask: Option<&[u8]>,
+    ) -> Result<(), BackendError> {
+        self.inner.attn_encoder_causal(
+            out, q, k, v, seq_len, heads, kv_heads, head_dim, scale, valid_mask,
+        )
+    }
+    fn adaln_modulate(
+        &mut self,
+        out: &mut DeviceBuffer,
+        x: &DeviceBuffer,
+        scale: &DeviceBuffer,
+        rows: usize,
+        dim: usize,
+    ) -> Result<(), BackendError> {
+        self.inner.adaln_modulate(out, x, scale, rows, dim)
+    }
+    fn tanh_gate_residual(
+        &mut self,
+        x: &mut DeviceBuffer,
+        branch: &DeviceBuffer,
+        gate: &DeviceBuffer,
+        rows: usize,
+        dim: usize,
+    ) -> Result<(), BackendError> {
+        self.inner.tanh_gate_residual(x, branch, gate, rows, dim)
+    }
+    fn conv2d_nchw(
+        &mut self,
+        out: &mut DeviceBuffer,
+        x: &DeviceBuffer,
+        weight: &DeviceBuffer,
+        bias: &DeviceBuffer,
+        c_in: usize,
+        h: usize,
+        w: usize,
+        c_out: usize,
+        kh: usize,
+        kw: usize,
+        pad: usize,
+    ) -> Result<(), BackendError> {
+        self.inner
+            .conv2d_nchw(out, x, weight, bias, c_in, h, w, c_out, kh, kw, pad)
+    }
+    fn group_norm_nchw(
+        &mut self,
+        out: &mut DeviceBuffer,
+        x: &DeviceBuffer,
+        weight: &DeviceBuffer,
+        bias: &DeviceBuffer,
+        c: usize,
+        h: usize,
+        w: usize,
+        num_groups: usize,
+        eps: f32,
+    ) -> Result<(), BackendError> {
+        self.inner
+            .group_norm_nchw(out, x, weight, bias, c, h, w, num_groups, eps)
+    }
+    fn upsample_nearest_2x(
+        &mut self,
+        out: &mut DeviceBuffer,
+        x: &DeviceBuffer,
+        c: usize,
+        h: usize,
+        w: usize,
+    ) -> Result<(), BackendError> {
+        self.inner.upsample_nearest_2x(out, x, c, h, w)
+    }
+    fn copy_range(
+        &mut self,
+        dst: &mut DeviceBuffer,
+        dst_off: usize,
+        src: &DeviceBuffer,
+        src_off: usize,
+        len: usize,
+    ) -> Result<(), BackendError> {
+        self.inner.copy_range(dst, dst_off, src, src_off, len)
+    }
+    fn transpose_2d(
+        &mut self,
+        out: &mut DeviceBuffer,
+        x: &DeviceBuffer,
+        rows: usize,
+        cols: usize,
+    ) -> Result<(), BackendError> {
+        self.inner.transpose_2d(out, x, rows, cols)
+    }
+    fn attention_paged(
+        &mut self,
+        out: &mut DeviceBuffer,
+        q: &DeviceBuffer,
+        kv: &DeviceKvCache,
+        block_tables: &[i64],
+        lengths: &[i64],
+        layer_idx: usize,
+        params: &AttentionParams,
+    ) -> Result<(), BackendError> {
+        self.inner
+            .attention_paged(out, q, kv, block_tables, lengths, layer_idx, params)
+    }
+    fn kv_cache_write(
+        &mut self,
+        kv: &DeviceKvCache,
+        layer_idx: usize,
+        slots: &[usize],
+        k: &DeviceBuffer,
+        v: &DeviceBuffer,
+    ) -> Result<(), BackendError> {
+        self.inner.kv_cache_write(kv, layer_idx, slots, k, v)
+    }
+    fn moe_route(
+        &mut self,
+        weights_out: &mut DeviceBuffer,
+        indices_out: &mut DeviceBuffer,
+        router_logits: &DeviceBuffer,
+        num_experts: usize,
+        top_k: usize,
+    ) -> Result<(), BackendError> {
+        self.inner
+            .moe_route(weights_out, indices_out, router_logits, num_experts, top_k)
+    }
+    fn moe_expert_gemm(
+        &mut self,
+        out: &mut DeviceBuffer,
+        x: &DeviceBuffer,
+        expert_weights: &[DeviceWeight],
+        expert_indices: &DeviceBuffer,
+        expert_weights_buf: &DeviceBuffer,
+        top_k: usize,
+    ) -> Result<(), BackendError> {
+        self.inner.moe_expert_gemm(
+            out,
+            x,
+            expert_weights,
+            expert_indices,
+            expert_weights_buf,
+            top_k,
+        )
+    }
+    fn sampling_logits(
+        &mut self,
+        token_ids_out: &mut [u32],
+        logits: &DeviceBuffer,
+        params: &SamplingParams,
+    ) -> Result<(), BackendError> {
+        self.inner.sampling_logits(token_ids_out, logits, params)
+    }
 }
 
 struct CountingBackend {
@@ -558,7 +846,11 @@ impl Backend for CountingBackend {
     }
     fn create_stream(&self) -> Result<Box<dyn Stream>, BackendError> {
         self.counts.create_stream.fetch_add(1, Ordering::Relaxed);
-        self.inner.create_stream()
+        let inner = self.inner.create_stream()?;
+        Ok(Box::new(CountingStream {
+            inner,
+            counts: Arc::clone(&self.counts),
+        }))
     }
     fn allocate_buffer(&self, size: usize) -> Result<DeviceBuffer, BackendError> {
         let buf = self.inner.allocate_buffer(size)?;
@@ -872,3 +1164,228 @@ fn review_h_omitted_seed_is_random_and_returned() {
     assert_eq!(d2.seed, 123456);
     assert_eq!(d1.png_bytes, d2.png_bytes);
 }
+
+fn clone_transformer_with_extra_layers(src: &Path, dst: &Path, target_layers: usize) {
+    copy_dir_recursive(src, dst);
+    let cfg_path = dst.join("transformer/config.json");
+    let mut cfg = read_json(&cfg_path).unwrap();
+    let orig_layers = cfg["n_layers"].as_u64().unwrap() as usize;
+    assert!(target_layers > orig_layers);
+    cfg["n_layers"] = json!(target_layers);
+    fs::write(&cfg_path, serde_json::to_vec_pretty(&cfg).unwrap()).unwrap();
+
+    let st_path = dst.join("transformer/diffusion_pytorch_model.safetensors");
+    let tensors = safetensors::read_file(&st_path).unwrap();
+    let mut header = serde_json::Map::new();
+    let mut payload = Vec::<u8>::new();
+    for t in &tensors {
+        let start = payload.len();
+        payload.extend_from_slice(t.payload.as_slice());
+        let end = payload.len();
+        header.insert(
+            t.name.clone(),
+            json!({
+                "dtype": t.dtype,
+                "shape": t.shape,
+                "data_offsets": [start, end],
+            }),
+        );
+    }
+    for new_i in orig_layers..target_layers {
+        let src_i = new_i % orig_layers;
+        let src_prefix = format!("layers.{src_i}.");
+        let dst_prefix = format!("layers.{new_i}.");
+        for t in &tensors {
+            if let Some(rest) = t.name.strip_prefix(&src_prefix) {
+                let start = payload.len();
+                payload.extend_from_slice(t.payload.as_slice());
+                let end = payload.len();
+                header.insert(
+                    format!("{dst_prefix}{rest}"),
+                    json!({
+                        "dtype": t.dtype,
+                        "shape": t.shape,
+                        "data_offsets": [start, end],
+                    }),
+                );
+            }
+        }
+    }
+    let mut hdr_bytes = serde_json::to_vec(&serde_json::Value::Object(header)).unwrap();
+    while !hdr_bytes.len().is_multiple_of(8) {
+        hdr_bytes.push(b' ');
+    }
+    let mut out = Vec::with_capacity(8 + hdr_bytes.len() + payload.len());
+    out.extend_from_slice(&(hdr_bytes.len() as u64).to_le_bytes());
+    out.extend_from_slice(&hdr_bytes);
+    out.extend_from_slice(&payload);
+    fs::write(st_path, out).unwrap();
+}
+
+fn measure_transfers_for_layers(dir: &Path, expected_n_layers: usize) -> (usize, usize, usize, usize) {
+    let pipe = ZImagePipeline::load(dir, WeightQuant::F32).unwrap();
+    assert_eq!(pipe.transformer.config.n_layers, expected_n_layers);
+    let (fake, counts) = CountingBackend::new();
+    let backend: Arc<dyn Backend> = Arc::new(fake);
+    let base_req = ImageRequest {
+        prompt: "red cat".into(),
+        width: 16,
+        height: 16,
+        steps: 1,
+        cfg_scale: 0.0,
+        max_sequence_length: 32,
+        seed: Some(42),
+        ..Default::default()
+    };
+
+    // Warm-up call uploads weights, norm vectors, pad tokens, and creates 1 stream.
+    let (_, _, _, fb0) = pipe
+        .generate_pixels(&base_req, Some(&backend), "counting-cpu:0")
+        .unwrap();
+    assert!(fb0.is_empty(), "expected zero fallbacks on CountingBackend, got {fb0:?}");
+    let streams_after_warm = counts.create_stream.load(Ordering::Relaxed);
+    let weights_after_warm = counts.upload_weight.load(Ordering::Relaxed);
+    assert_eq!(streams_after_warm, 1);
+
+    // 1 denoising step
+    counts.reset_transfers();
+    let mut r1 = base_req.clone();
+    r1.steps = 1;
+    let _ = pipe
+        .generate_pixels(&r1, Some(&backend), "counting-cpu:0")
+        .unwrap();
+    let up1 = counts.uploads.load(Ordering::Relaxed);
+    let dl1 = counts.downloads.load(Ordering::Relaxed);
+
+    // 4 denoising steps
+    counts.reset_transfers();
+    let mut r4 = base_req;
+    r4.steps = 4;
+    let _ = pipe
+        .generate_pixels(&r4, Some(&backend), "counting-cpu:0")
+        .unwrap();
+    let up4 = counts.uploads.load(Ordering::Relaxed);
+    let dl4 = counts.downloads.load(Ordering::Relaxed);
+
+    assert_eq!(counts.create_stream.load(Ordering::Relaxed), streams_after_warm);
+    assert_eq!(counts.upload_weight.load(Ordering::Relaxed), weights_after_warm);
+
+    drop(pipe);
+    assert_eq!(counts.live_buffers.load(Ordering::Relaxed), 0);
+    (up1, dl1, up4, dl4)
+}
+
+#[test]
+fn point_4_constant_uploads_and_downloads_per_denoising_step() {
+    let dir = fixture_dir();
+    let orig_layers = read_json(&dir.join("transformer/config.json")).unwrap()["n_layers"]
+        .as_u64()
+        .unwrap() as usize;
+    let doubled = TempDir::new("doubled_layers");
+    clone_transformer_with_extra_layers(&dir, doubled.path(), orig_layers * 2);
+
+    // Measure original and doubled layer counts: transfers per step must be identical & constant.
+    let (up1_a, dl1_a, up4_a, dl4_a) = measure_transfers_for_layers(&dir, orig_layers);
+    let (up1_b, dl1_b, up4_b, dl4_b) = measure_transfers_for_layers(doubled.path(), orig_layers * 2);
+
+    // Per call with cfg_scale=0:
+    //   text_encoder: 0 float uploads, 1 download
+    //   prepare_caption_dev: 1 upload, 0 downloads
+    //   per denoising step: 2 uploads (t_emb + x_padded), 1 download (unpatchified output)
+    //   vae: 1 upload, 1 download
+    assert_eq!((up1_a, dl1_a), (4, 3), "1-step full pipeline transfers ({orig_layers} layers)");
+    assert_eq!((up4_a, dl4_a), (10, 6), "4-step full pipeline transfers ({orig_layers} layers)");
+    assert_eq!((up4_a - up1_a) / 3, 2, "uploads per step must be 2");
+    assert_eq!((dl4_a - dl1_a) / 3, 1, "downloads per step must be 1");
+
+    assert_eq!(
+        (up1_b, dl1_b, up4_b, dl4_b),
+        (up1_a, dl1_a, up4_a, dl4_a),
+        "doubling n_layers from {orig_layers} to {} must not increase uploads/downloads",
+        orig_layers * 2
+    );
+
+    // Also verify standalone text_encoder (0 uploads, 1 download) and vae (1 upload, 1 download).
+    let pipe = ZImagePipeline::load(&dir, WeightQuant::F32).unwrap();
+    let (fake, counts) = CountingBackend::new();
+    let backend: Arc<dyn Backend> = Arc::new(fake);
+    let tok = pipe.tokenizer.encode_prompt_checked("red cat", 32, true, true).unwrap();
+    let mut state = super::ops::DeviceState::open(Arc::clone(&backend), "counting-cpu:0").unwrap();
+    let tracker = Mutex::new(DeviceTracker::new("counting-cpu:0"));
+    {
+        let mut s = super::ops::BackendSession::new(&mut state, &tracker);
+        // Warm up static norm/conv weights.
+        let _ = pipe.text_encoder.encode_penultimate_with_session(&tok.input_ids, &tok.attention_mask, Some(&mut s)).unwrap();
+        let dummy_lat = vec![0.0f32; pipe.vae.config.latent_channels * 2 * 2];
+        let _ = pipe.vae.decode_with_session(&dummy_lat, 2, 2, Some(&mut s), &tracker).unwrap();
+
+        counts.reset_transfers();
+        let _ = pipe.text_encoder.encode_penultimate_with_session(&tok.input_ids, &tok.attention_mask, Some(&mut s)).unwrap();
+        assert_eq!(counts.uploads.load(Ordering::Relaxed), 0, "text_encoder must do 0 float uploads");
+        assert_eq!(counts.downloads.load(Ordering::Relaxed), 1, "text_encoder must do 1 download");
+
+        counts.reset_transfers();
+        let _ = pipe.vae.decode_with_session(&dummy_lat, 2, 2, Some(&mut s), &tracker).unwrap();
+        assert_eq!(counts.uploads.load(Ordering::Relaxed), 1, "vae must do 1 upload");
+        assert_eq!(counts.downloads.load(Ordering::Relaxed), 1, "vae must do 1 download");
+    }
+    drop(state);
+    assert_eq!(counts.live_buffers.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn point_6_release_host_weights_keeps_device_generation_working() {
+    let dir = fixture_dir();
+    let req = ImageRequest {
+        prompt: "red cat".into(),
+        width: 16,
+        height: 16,
+        steps: 2,
+        cfg_scale: 0.0,
+        max_sequence_length: 32,
+        seed: Some(99),
+        ..Default::default()
+    };
+
+    // 1. Non-offloaded discrete backend: both text_encoder and transformer host copies drop automatically.
+    let pipe = ZImagePipeline::load(&dir, WeightQuant::F32).unwrap();
+    let (fake, counts) = CountingBackend::new();
+    let backend: Arc<dyn Backend> = Arc::new(fake);
+    let (_, _, px1, fb1) = pipe.generate_pixels(&req, Some(&backend), "counting-cpu:0").unwrap();
+    assert!(fb1.is_empty());
+    assert!(pipe.transformer.is_host_released(), "transformer host copy should be released after device upload");
+    assert!(pipe.text_encoder.is_host_released(), "text_encoder host copy should be released when offload=false");
+    assert_eq!(pipe.release_host_weights(), 0, "second release_host_weights must report 0 bytes");
+
+    let uploads_after_1 = counts.upload_weight.load(Ordering::Relaxed);
+    let (_, _, px2, fb2) = pipe.generate_pixels(&req, Some(&backend), "counting-cpu:0").unwrap();
+    assert!(fb2.is_empty());
+    assert_eq!(counts.upload_weight.load(Ordering::Relaxed), uploads_after_1);
+    assert!(max_abs_diff(&px1, &px2) < 1e-5, "device generation after host release must match identically");
+
+    // Switching back to CPU after host release must fail explicitly instead of silently miscomputing.
+    let err = pipe
+        .generate_pixels(&req, None, "cpu")
+        .expect_err("CPU execution after releasing host weight copies must error");
+    assert!(
+        err.contains("host copy was already released"),
+        "expected clear released-host error, got: {err}"
+    );
+    drop(pipe);
+    assert_eq!(counts.live_buffers.load(Ordering::Relaxed), 0);
+
+    // 2. With offload_text_encoder=true, transformer host copy is released while text_encoder stays in host RAM.
+    let p_off = ZImagePipeline::load_with_offload(&dir, WeightQuant::F32, true).unwrap();
+    let (fake2, counts2) = CountingBackend::new();
+    let backend2: Arc<dyn Backend> = Arc::new(fake2);
+    let _ = p_off.generate_pixels(&req, Some(&backend2), "counting-cpu:0").unwrap();
+    assert!(p_off.transformer.is_host_released());
+    assert!(
+        !p_off.text_encoder.is_host_released(),
+        "offloaded text_encoder must retain host weights so it can re-upload on the next prompt"
+    );
+    let _ = p_off.generate_pixels(&req, Some(&backend2), "counting-cpu:0").unwrap();
+    drop(p_off);
+    assert_eq!(counts2.live_buffers.load(Ordering::Relaxed), 0);
+}
+
