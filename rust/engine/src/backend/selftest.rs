@@ -3246,6 +3246,98 @@ impl<'a> Tester<'a> {
                 }
             }
         }
+
+        // Linear layers at Z-Image-Turbo shapes (512x512 -> 1056 tokens, 1024x1024 -> 4128 tokens)
+        // uploaded with upload_linear_weight so CUDA Q4_K uses Q4_K_Marlin alone (no plain blocks).
+        let shapes = [(3840usize, 3840usize), (10240, 3840), (3840, 10240)];
+        let kinds = [
+            (1u32, "F16"),
+            (30u32, "BF16"),
+            (8u32, "Q8_0"),
+            (12u32, "Q4_K"),
+        ];
+        for (kind, kname) in kinds {
+            let quant = QuantType::from_gguf_type_id(kind);
+            if !self.device.capabilities().supports_quant(quant) {
+                println!("    linear        {kname:<4} skipped (unsupported)");
+                continue;
+            }
+            for (rows, cols) in shapes {
+                let row_chunk = 64usize;
+                let seed_w = random_kind(&mut self.rng, kind, row_chunk, cols);
+                let mut w_bytes = Vec::with_capacity(seed_w.len() * (rows / row_chunk));
+                for _ in 0..(rows / row_chunk) {
+                    w_bytes.extend_from_slice(&seed_w);
+                }
+                let weight = match self.device.upload_linear_weight("image_bench", &w_bytes, quant, rows, cols, None) {
+                    Ok(w) => w,
+                    Err(e) => {
+                        println!("    linear        {kname:<4} {rows}x{cols}   UPLOAD ERROR: {e}");
+                        continue;
+                    }
+                };
+                for batch in [1056usize, 4128usize] {
+                    let x_len = batch * cols;
+                    let y_len = batch * rows;
+                    let res = (|| -> Result<(f64, Option<f64>), BackendError> {
+                        let x_seed = self.rng.vector(x_len.min(65536), 0.5);
+                        let mut x_buf = self.device.allocate_buffer(x_len * 4)?;
+                        let mut y_buf = self.device.allocate_buffer(y_len * 4)?;
+                        let x_raw: Vec<u8> = x_seed.iter().cycle().take(x_len).flat_map(|v| v.to_le_bytes()).collect();
+                        stream.upload(&mut x_buf, &x_raw)?;
+                        // Warmup + timed quantized_linear
+                        stream.quantized_linear(&mut y_buf, &x_buf, &weight, None)?;
+                        stream.synchronize()?;
+                        let iters = 3usize;
+                        let mut total_ms = 0.0f64;
+                        for _ in 0..iters {
+                            let mut ms = 0.0f64;
+                            timed(&mut ms, stream.as_mut(), |s| {
+                                s.quantized_linear(&mut y_buf, &x_buf, &weight, None)
+                            })?;
+                            total_ms += ms;
+                        }
+                        let mut scaled_ms = None;
+                        if matches!(weight.quant_type, QuantType::F16 | QuantType::BF16)
+                            && stream.linear_half_scaled(&mut y_buf, &x_buf, &weight, None, 1.0 / 64.0, 64.0)?
+                        {
+                            stream.synchronize()?;
+                            let mut stotal = 0.0f64;
+                            for _ in 0..iters {
+                                let mut ms = 0.0f64;
+                                timed(&mut ms, stream.as_mut(), |s| {
+                                    let _ = s.linear_half_scaled(&mut y_buf, &x_buf, &weight, None, 1.0 / 64.0, 64.0)?;
+                                    Ok(())
+                                })?;
+                                stotal += ms;
+                            }
+                            scaled_ms = Some(stotal / iters as f64);
+                        }
+                        let _ = self.device.free_buffer(x_buf);
+                        let _ = self.device.free_buffer(y_buf);
+                        Ok((total_ms / iters as f64, scaled_ms))
+                    })();
+                    let flops = 2.0 * (rows as f64) * (cols as f64) * (batch as f64);
+                    match res {
+                        Ok((ms, scaled)) => {
+                            let tflops = flops / (ms * 1e-3) / 1e12;
+                            println!("    linear        {kname:<4} {rows:>5}x{cols:<5} b={batch:<4}  {ms:8.2} ms   ({tflops:6.2} TFLOP/s)  [{:?}]", weight.quant_type);
+                            if let Some(sms) = scaled {
+                                let stflops = flops / (sms * 1e-3) / 1e12;
+                                println!("    linear-scaled {kname:<4} {rows:>5}x{cols:<5} b={batch:<4}  {sms:8.2} ms   ({stflops:6.2} TFLOP/s)  [{:?}]", weight.quant_type);
+                            }
+                        }
+                        Err(e) => {
+                            println!("    linear        {kname:<4} {rows:>5}x{cols:<5} b={batch:<4}  ERROR: {e}");
+                        }
+                    }
+                }
+                let _ = self.device.free_buffer(weight.buffer);
+                if let Some(b) = weight.bias {
+                    let _ = self.device.free_buffer(b);
+                }
+            }
+        }
     }
 
     fn img_attn_encoder_causal(

@@ -133,6 +133,19 @@ extern "C" {
         cols: c_int,
         batch: c_int,
     ) -> c_int;
+    fn fllm_cuda_linear_scaled(
+        st: *mut RawStream,
+        w: *const c_void,
+        kind: c_int,
+        x: *const f32,
+        y: *mut f32,
+        bias: *const f32,
+        rows: c_int,
+        cols: c_int,
+        batch: c_int,
+        x_scale: f32,
+        y_scale: f32,
+    ) -> c_int;
     fn fllm_cuda_linear_q4z(
         st: *mut RawStream,
         w: *const c_void,
@@ -4960,6 +4973,54 @@ impl Stream for CudaStream {
             fllm_cuda_marlin_q4k_alone(0);
             rc
         })
+    }
+
+    fn linear_half_scaled(
+        &mut self,
+        out: &mut DeviceBuffer,
+        x: &DeviceBuffer,
+        weight: &DeviceWeight,
+        bias: Option<&DeviceBuffer>,
+        x_scale: f32,
+        y_scale: f32,
+    ) -> Result<bool, BackendError> {
+        if self.act.is_narrow() || !matches!(weight.quant_type, QuantType::F16 | QuantType::BF16) {
+            return Ok(false);
+        }
+        let (rows, cols) = (weight.rows, weight.cols);
+        if rows == 0 || cols == 0 || !x.size.is_multiple_of(cols * 4) {
+            return Ok(false);
+        }
+        let batch = x.size / (cols * 4);
+        if batch < 9 || out.size < batch * rows * 4 {
+            return Ok(false);
+        }
+        let bias_ptr = match bias {
+            Some(b) if b.size >= rows * 4 => dev_ptr(b)?.cast(),
+            Some(_) => return Err(invalid("bias buffer smaller than output rows")),
+            None => std::ptr::null(),
+        };
+        let kind = weight.quant_type.to_gguf_type_id() as c_int;
+        let rc = unsafe {
+            fllm_cuda_linear_scaled(
+                self.raw,
+                dev_ptr(&weight.buffer)?.cast(),
+                kind,
+                dev_ptr(x)?.cast(),
+                dev_ptr(out)?.cast(),
+                bias_ptr,
+                to_c(rows, "rows")?,
+                to_c(cols, "cols")?,
+                to_c(batch, "batch")?,
+                x_scale,
+                y_scale,
+            )
+        };
+        if rc < 0 {
+            Ok(false)
+        } else {
+            check(rc).map(|()| true)
+        }
     }
 
     fn linear_f16_out(&mut self, out16: &mut DeviceBuffer, x: &DeviceBuffer, weight: &DeviceWeight) -> Result<bool, BackendError> {

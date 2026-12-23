@@ -19,6 +19,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <mutex>
+#include <string>
 #include <tuple>
 
 #include <cuda_bf16.h>
@@ -117,18 +119,51 @@ struct Context {
     void *w16 = nullptr;
     size_t w16_bytes = 0;
     std::map<std::tuple<int, int, int, int, int, int>, Plan> plans;  // (rows, cols, batch, kind, with bias, c_ld)
-    // what x16 holds: the conversion of this input (pointer, count, kind) as of this generation of the activations (fllm_x_gen); 0: nothing usable
+    // what x16 holds: the conversion of this input (pointer, count, kind, scale) as of this generation of the activations (fllm_x_gen); 0: nothing usable
     const float *tag_x = nullptr;
     size_t tag_n = 0;
     int tag_kind = -1;
+    float tag_scale = 1.f;
     uint64_t tag_gen = 0;
+    size_t workspace_bytes = 0;
 };
 
-__global__ void to_half_kernel(const float *__restrict__ x, __half *__restrict__ y, size_t n) {
-    for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x * blockDim.x) y[i] = __float2half_rn(x[i]);
+void log_lt_once(const char *tag, const char *msg) {
+    static std::mutex mu;
+    static std::map<std::string, bool> seen;
+    std::lock_guard<std::mutex> lock(mu);
+    if (seen[tag]) return;
+    seen[tag] = true;
+    fprintf(stderr, "[fllm-cublaslt] %s\n", msg);
 }
-__global__ void to_bf16_kernel(const float *__restrict__ x, __nv_bfloat16 *__restrict__ y, size_t n) {
-    for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x * blockDim.x) y[i] = __float2bfloat16_rn(x[i]);
+
+__global__ void to_half_vec_kernel(const float4 *__restrict__ x, uint2 *__restrict__ y, size_t n4, float scale) {
+    for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n4; i += (size_t)gridDim.x * blockDim.x) {
+        const float4 v = x[i];
+        const __half2 lo = __floats2half2_rn(v.x * scale, v.y * scale);
+        const __half2 hi = __floats2half2_rn(v.z * scale, v.w * scale);
+        uint2 r;
+        r.x = *reinterpret_cast<const uint32_t *>(&lo);
+        r.y = *reinterpret_cast<const uint32_t *>(&hi);
+        y[i] = r;
+    }
+}
+__global__ void to_bf16_vec_kernel(const float4 *__restrict__ x, uint2 *__restrict__ y, size_t n4, float scale) {
+    for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n4; i += (size_t)gridDim.x * blockDim.x) {
+        const float4 v = x[i];
+        const __nv_bfloat162 lo = __floats2bfloat162_rn(v.x * scale, v.y * scale);
+        const __nv_bfloat162 hi = __floats2bfloat162_rn(v.z * scale, v.w * scale);
+        uint2 r;
+        r.x = *reinterpret_cast<const uint32_t *>(&lo);
+        r.y = *reinterpret_cast<const uint32_t *>(&hi);
+        y[i] = r;
+    }
+}
+__global__ void to_half_kernel(const float *__restrict__ x, __half *__restrict__ y, size_t n, float scale) {
+    for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x * blockDim.x) y[i] = __float2half_rn(x[i] * scale);
+}
+__global__ void to_bf16_kernel(const float *__restrict__ x, __nv_bfloat16 *__restrict__ y, size_t n, float scale) {
+    for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x * blockDim.x) y[i] = __float2bfloat16_rn(x[i] * scale);
 }
 // out = 16-bit(glu(gate, up)), four values per thread (the count is a multiple of four, all three arrays 16-byte aligned): the gated activation of a
 // feed-forward block goes straight into the GEMM's input, without the FP32 array in between
@@ -178,10 +213,10 @@ Context &context_for(int dev) {
     return contexts[dev];
 }
 
-bool make_plan(const Api &api, Context &ctx, Plan &p, int rows, int cols, int batch, cudaDataType in, bool biased, bool narrow_out = false,
-               cudaStream_t s = nullptr, const void *W = nullptr, const void *X_buf = nullptr, void *Y = nullptr, const float *bias = nullptr, int c_ld = 0) {
+bool make_plan_with_compute(const Api &api, Context &ctx, Plan &p, cublasComputeType_t compute, int rows, int cols, int batch, cudaDataType in,
+                            bool biased, bool narrow_out, cudaStream_t s, const void *W, const void *X_buf, void *Y, const float *bias, int c_ld) {
     if (c_ld <= 0) c_ld = rows;
-    if (api.desc_create(&p.desc, CUBLAS_COMPUTE_32F, CUDA_R_32F) != CUBLAS_STATUS_SUCCESS) return false;
+    if (api.desc_create(&p.desc, compute, CUDA_R_32F) != CUBLAS_STATUS_SUCCESS) return false;
     const cublasOperation_t trans = CUBLAS_OP_T, none = CUBLAS_OP_N;
     if (api.desc_set(p.desc, CUBLASLT_MATMUL_DESC_TRANSA, &trans, sizeof trans) != CUBLAS_STATUS_SUCCESS ||
         api.desc_set(p.desc, CUBLASLT_MATMUL_DESC_TRANSB, &none, sizeof none) != CUBLAS_STATUS_SUCCESS)
@@ -201,10 +236,12 @@ bool make_plan(const Api &api, Context &ctx, Plan &p, int rows, int cols, int ba
         return false;
     cublasLtMatmulPreference_t pref = nullptr;
     if (api.pref_create(&pref) != CUBLAS_STATUS_SUCCESS) return false;
-    const uint64_t ws = kWorkspace;
+    const uint64_t ws = ctx.workspace ? ctx.workspace_bytes : 0;
     cublasLtMatmulHeuristicResult_t results[8];
     int found = 0;
-    const int want = (batch <= 64 && W && X_buf && Y) ? 8 : 1;
+    // Benchmark up to 8 heuristic candidates once per shape for ALL prompt/diffusion batches (not just <= 64):
+    // on Turing (sm_75) results[0] for FP16xFP16->FP32 at 1056..4128 rows can pick a suboptimal tile/split-K.
+    const int want = (W && X_buf && Y) ? 8 : 1;
     bool ok = api.pref_set(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws, sizeof ws) == CUBLAS_STATUS_SUCCESS &&
               api.heuristic(ctx.handle, p.desc, p.a, p.b, p.c, p.c, pref, want, results, &found) == CUBLAS_STATUS_SUCCESS && found > 0 &&
               results[0].state == CUBLAS_STATUS_SUCCESS;
@@ -245,6 +282,39 @@ bool make_plan(const Api &api, Context &ctx, Plan &p, int rows, int cols, int ba
     p.algo = results[best].algo;
     p.workspace = results[best].workspaceSize;
     return true;
+}
+
+bool make_plan(const Api &api, Context &ctx, Plan &p, int rows, int cols, int batch, cudaDataType in, bool biased, bool narrow_out = false,
+               cudaStream_t s = nullptr, const void *W = nullptr, const void *X_buf = nullptr, void *Y = nullptr, const float *bias = nullptr, int c_ld = 0) {
+    if (make_plan_with_compute(api, ctx, p, CUBLAS_COMPUTE_32F, rows, cols, batch, in, biased, narrow_out, s, W, X_buf, Y, bias, c_ld)) {
+        return true;
+    }
+    if (p.desc) api.desc_destroy(p.desc);
+    if (p.a) api.layout_destroy(p.a);
+    if (p.b) api.layout_destroy(p.b);
+    if (p.c) api.layout_destroy(p.c);
+    p = Plan();
+    if (in == CUDA_R_16F && make_plan_with_compute(api, ctx, p, CUBLAS_COMPUTE_32F_FAST_16F, rows, cols, batch, in, biased, narrow_out, s, W, X_buf, Y, bias, c_ld)) {
+        log_lt_once("fast16f", "using CUBLAS_COMPUTE_32F_FAST_16F fallback for FP16 GEMM");
+        return true;
+    }
+    return false;
+}
+
+bool ensure_workspace(Context &ctx) {
+    if (ctx.workspace) return true;
+    const size_t tries[] = {kWorkspace, (size_t)4 << 20};
+    for (size_t sz : tries) {
+        if (cudaMalloc(&ctx.workspace, sz) == cudaSuccess) {
+            ctx.workspace_bytes = sz;
+            return true;
+        }
+        cudaGetLastError();
+    }
+    ctx.workspace = nullptr;
+    ctx.workspace_bytes = 0;
+    log_lt_once("ws-oom", "workspace allocation failed; continuing with zero-workspace cuBLASLt heuristic");
+    return false;
 }
 
 }  // namespace
@@ -302,6 +372,7 @@ void fllm_cublaslt_x16_tag(const void *x, size_t n, int kind, uint64_t gen) {
     ctx.tag_x = static_cast<const float *>(x);
     ctx.tag_n = n;
     ctx.tag_kind = kind;
+    ctx.tag_scale = 1.f;
     ctx.tag_gen = gen;
 }
 
@@ -378,7 +449,9 @@ int fllm_cublaslt_gemm_narrow_try(cudaStream_t s, const void *W, int kind, const
 void fllm_cublaslt_set_mode(int mode_value) { g_mode.store(mode_value < -1 || mode_value > 1 ? -1 : mode_value); }
 
 // Returns 0 when the product was computed, -1 when the caller has to use another kernel, > 0 on a launch error.
-int fllm_cublaslt_gemm_try_strided(cudaStream_t s, const void *W, int kind, const float *X, float *Y, const float *bias, int rows, int cols, int batch, int c_ld) {
+static int cublaslt_gemm_scaled_strided_impl(cudaStream_t s, const void *W, int kind, const float *X, float *Y, const float *bias,
+                                             int rows, int cols, int batch, int c_ld, float x_scale, float y_scale,
+                                             void *x16_fallback, size_t x16_fallback_bytes) {
     if (c_ld <= 0) c_ld = rows;
     const int m = mode();
     if (m == 0 || g_failed.load() || (kind != KIND_F16 && kind != KIND_BF16) || fllm_exact_math() || fllm_cc() < 75 || (fllm_cc() < 80 && kind == KIND_BF16)) return -1;
@@ -386,10 +459,11 @@ int fllm_cublaslt_gemm_try_strided(cudaStream_t s, const void *W, int kind, cons
     // a pending gated activation (X = gate, fllm_glu_up = up) is folded into the conversion of the activations; the caller computes it itself when this
     // function declines or fails (the pending state stays set until the product has been launched)
     const bool glu = fllm_glu_up != nullptr;
-    if (glu && (fllm_glu_half || (reinterpret_cast<uintptr_t>(fllm_glu_up) & 15) != 0)) return -1;
+    if (glu && (fllm_glu_half || x_scale != 1.f || (reinterpret_cast<uintptr_t>(fllm_glu_up) & 15) != 0)) return -1;
     if ((reinterpret_cast<uintptr_t>(W) & 15) != 0 || (reinterpret_cast<uintptr_t>(X) & 15) != 0 || (reinterpret_cast<uintptr_t>(Y) & 15) != 0) return -1;
     const Api &lt = api();
     if (!lt.ok) {
+        log_lt_once("dlopen", "libcublasLt.so could not be loaded (or is missing required symbols); falling back to built-in GEMM");
         g_failed = true;
         return -1;
     }
@@ -400,26 +474,44 @@ int fllm_cublaslt_gemm_try_strided(cudaStream_t s, const void *W, int kind, cons
     const bool capturing = cudaStreamIsCapturing(s, &cap) != cudaSuccess || cap != cudaStreamCaptureStatusNone;
     cudaGetLastError();
     const size_t x_bytes = (size_t)batch * cols * 2;
-    if (!ctx.handle || !ctx.workspace || x_bytes > ctx.x16_bytes) {
-        if (capturing) return -1;  // allocation and library start-up are not allowed inside a graph capture; the first uncaptured call does them
+    void *x16_ptr = ctx.x16;
+    bool using_fallback_x16 = false;
+    if (!ctx.handle || (!ctx.workspace && ctx.workspace_bytes == 0) || x_bytes > ctx.x16_bytes) {
+        if (capturing && (!ctx.handle || x_bytes > ctx.x16_bytes)) return -1;
         if (!ctx.handle && lt.create(&ctx.handle) != CUBLAS_STATUS_SUCCESS) {
+            log_lt_once("create", "cublasLtCreate failed; falling back to built-in GEMM");
             g_failed = true;
             return -1;
         }
-        if (!ctx.workspace && cudaMalloc(&ctx.workspace, kWorkspace) != cudaSuccess) {
-            cudaGetLastError();
-            return -1;
+        if (!capturing && !ctx.workspace) {
+            ensure_workspace(ctx);
         }
         if (x_bytes > ctx.x16_bytes) {
-            // not freed: a captured graph may hold the old pointer
+            // Try reusing caller's already-allocated stream x16 scratch if ctx.x16 cannot grow under tight VRAM.
             void *p = nullptr;
             const size_t want = x_bytes > 2 * ctx.x16_bytes ? x_bytes : 2 * ctx.x16_bytes;
-            if (cudaMalloc(&p, want) != cudaSuccess) {
+            if (cudaMalloc(&p, want) == cudaSuccess) {
+                ctx.x16 = p;
+                ctx.x16_bytes = want;
+                x16_ptr = p;
+            } else {
                 cudaGetLastError();
-                return -1;
+                if (want > x_bytes && cudaMalloc(&p, x_bytes) == cudaSuccess) {
+                    ctx.x16 = p;
+                    ctx.x16_bytes = x_bytes;
+                    x16_ptr = p;
+                } else {
+                    cudaGetLastError();
+                    if (x16_fallback && x16_fallback_bytes >= x_bytes) {
+                        x16_ptr = x16_fallback;
+                        using_fallback_x16 = true;
+                        log_lt_once("x16-fallback", "ctx.x16 allocation failed; reusing stream x16 scratch");
+                    } else {
+                        log_lt_once("x16-oom", "x16 scratch allocation failed; falling back to built-in GEMM");
+                        return -1;
+                    }
+                }
             }
-            ctx.x16 = p;
-            ctx.x16_bytes = want;
         }
     }
     // (the epilogue needs a 16-byte aligned bias; FLLM_CUBLASLT_NO_BIAS_EPILOGUE keeps the separate kernel)
@@ -436,51 +528,65 @@ int fllm_cublaslt_gemm_try_strided(cudaStream_t s, const void *W, int kind, cons
     const char *y_lo = reinterpret_cast<const char *>(Y), *y_hi = y_lo + (size_t)batch * c_ld * sizeof(float);
     const char *x_lo = reinterpret_cast<const char *>(X), *x_hi = x_lo + n * sizeof(float);
     const bool overlap = y_lo < x_hi && x_lo < y_hi;
-    const bool tracked = fllm_x_gen != 0;  // set by fllm_cuda_linear only
-    const bool reuse = !glu && !no_reuse && tracked && !overlap && ctx.tag_gen == fllm_x_gen && ctx.tag_x == X && ctx.tag_n == n && ctx.tag_kind == kind;
+    const bool tracked = fllm_x_gen != 0 && !using_fallback_x16;
+    const bool reuse = !glu && !no_reuse && tracked && !overlap && ctx.tag_gen == fllm_x_gen && ctx.tag_x == X && ctx.tag_n == n &&
+                       ctx.tag_kind == kind && ctx.tag_scale == x_scale;
     ctx.tag_gen = 0;
     if (reuse) {
         // (nothing to convert)
     } else if (glu) {
         const unsigned g4 = (unsigned)((n / 4 + 255) / 256 > 4096 ? 4096 : (n / 4 + 255) / 256);
-        if (kind == KIND_F16) glu_to16_kernel<false><<<g4, 256, 0, s>>>(reinterpret_cast<const float4 *>(X), reinterpret_cast<const float4 *>(fllm_glu_up), static_cast<uint2 *>(ctx.x16), n / 4, fllm_glu_mode);
-        else glu_to16_kernel<true><<<g4, 256, 0, s>>>(reinterpret_cast<const float4 *>(X), reinterpret_cast<const float4 *>(fllm_glu_up), static_cast<uint2 *>(ctx.x16), n / 4, fllm_glu_mode);
+        if (kind == KIND_F16) glu_to16_kernel<false><<<g4, 256, 0, s>>>(reinterpret_cast<const float4 *>(X), reinterpret_cast<const float4 *>(fllm_glu_up), static_cast<uint2 *>(x16_ptr), n / 4, fllm_glu_mode);
+        else glu_to16_kernel<true><<<g4, 256, 0, s>>>(reinterpret_cast<const float4 *>(X), reinterpret_cast<const float4 *>(fllm_glu_up), static_cast<uint2 *>(x16_ptr), n / 4, fllm_glu_mode);
+    } else if ((n & 3) == 0) {
+        const size_t n4 = n / 4;
+        const unsigned g4 = (unsigned)((n4 + 255) / 256 > 4096 ? 4096 : (n4 + 255) / 256);
+        if (kind == KIND_F16) to_half_vec_kernel<<<g4, 256, 0, s>>>(reinterpret_cast<const float4 *>(X), static_cast<uint2 *>(x16_ptr), n4, x_scale);
+        else to_bf16_vec_kernel<<<g4, 256, 0, s>>>(reinterpret_cast<const float4 *>(X), static_cast<uint2 *>(x16_ptr), n4, x_scale);
     } else if (kind == KIND_F16) {
-        to_half_kernel<<<grid, 256, 0, s>>>(X, static_cast<__half *>(ctx.x16), n);
+        to_half_kernel<<<grid, 256, 0, s>>>(X, static_cast<__half *>(x16_ptr), n, x_scale);
     } else {
-        to_bf16_kernel<<<grid, 256, 0, s>>>(X, static_cast<__nv_bfloat16 *>(ctx.x16), n);
+        to_bf16_kernel<<<grid, 256, 0, s>>>(X, static_cast<__nv_bfloat16 *>(x16_ptr), n, x_scale);
     }
     if (!glu && !overlap && tracked) {
         ctx.tag_x = X;
         ctx.tag_n = n;
         ctx.tag_kind = kind;
+        ctx.tag_scale = x_scale;
         ctx.tag_gen = fllm_x_gen;
     }
     if (it == ctx.plans.end()) {
         Plan p;
         const cudaDataType in = kind == KIND_F16 ? CUDA_R_16F : CUDA_R_16BF;
-        if (!make_plan(lt, ctx, p, rows, cols, batch, in, want_bias, false, s, W, ctx.x16, Y, bias, c_ld)) {
+        if (!make_plan(lt, ctx, p, rows, cols, batch, in, want_bias, false, s, W, x16_ptr, Y, bias, c_ld)) {
             // no algorithm with the epilogue: the plan without it and the separate bias kernel; no algorithm at all: remember that with an empty plan
             if (want_bias) {
                 if (p.desc) lt.desc_destroy(p.desc);
                 p = Plan();
-                if (!make_plan(lt, ctx, p, rows, cols, batch, in, false, false, s, W, ctx.x16, Y, nullptr, c_ld)) p.desc = nullptr;
+                if (!make_plan(lt, ctx, p, rows, cols, batch, in, false, false, s, W, x16_ptr, Y, nullptr, c_ld)) p.desc = nullptr;
             } else {
                 p.desc = nullptr;
             }
+        }
+        if (!p.desc) {
+            log_lt_once("no-plan", "cuBLASLt returned no algorithm for FP16/BF16 GEMM shape; falling back to built-in GEMM");
         }
         it = ctx.plans.emplace(key, p).first;
     }
     const Plan &p = it->second;
     if (!p.desc) return -1;
     if (p.biased && lt.desc_set(p.desc, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &bias, sizeof bias) != CUBLAS_STATUS_SUCCESS) {
+        log_lt_once("bias-ptr", "cublasLtMatmulDescSetAttribute(BIAS_POINTER) failed; falling back to built-in GEMM");
         g_failed = true;
         return -1;
     }
-    const float alpha = 1.f, beta = 0.f;
-    const cublasStatus_t st = lt.matmul(ctx.handle, p.desc, &alpha, W, p.a, ctx.x16, p.b, &beta, Y, p.c, Y, p.c, &p.algo,
+    const float alpha = y_scale, beta = 0.f;
+    const cublasStatus_t st = lt.matmul(ctx.handle, p.desc, &alpha, W, p.a, x16_ptr, p.b, &beta, Y, p.c, Y, p.c, &p.algo,
                                         p.workspace ? ctx.workspace : nullptr, p.workspace, s);
     if (st != CUBLAS_STATUS_SUCCESS) {
+        char msg[128];
+        snprintf(msg, sizeof msg, "cublasLtMatmul failed (status=%d, rows=%d, cols=%d, batch=%d); falling back to built-in GEMM", (int)st, rows, cols, batch);
+        log_lt_once("matmul-fail", msg);
         cudaGetLastError();
         g_failed = true;
         return -1;
@@ -493,8 +599,17 @@ int fllm_cublaslt_gemm_try_strided(cudaStream_t s, const void *W, int kind, cons
     return fllm_check_launch("cublasLt gemm");
 }
 
+int fllm_cublaslt_gemm_try_strided(cudaStream_t s, const void *W, int kind, const float *X, float *Y, const float *bias, int rows, int cols, int batch, int c_ld) {
+    return cublaslt_gemm_scaled_strided_impl(s, W, kind, X, Y, bias, rows, cols, batch, c_ld, 1.f, 1.f, nullptr, 0);
+}
+
+int fllm_cublaslt_gemm_scaled_try(cudaStream_t s, const void *W, int kind, const float *X, float *Y, const float *bias, int rows, int cols, int batch,
+                                  float x_scale, float y_scale, void *x16_fallback, size_t x16_fallback_bytes) {
+    return cublaslt_gemm_scaled_strided_impl(s, W, kind, X, Y, bias, rows, cols, batch, rows, x_scale, y_scale, x16_fallback, x16_fallback_bytes);
+}
+
 int fllm_cublaslt_gemm_try(cudaStream_t s, const void *W, int kind, const float *X, float *Y, const float *bias, int rows, int cols, int batch) {
-    return fllm_cublaslt_gemm_try_strided(s, W, kind, X, Y, bias, rows, cols, batch, rows);
+    return cublaslt_gemm_scaled_strided_impl(s, W, kind, X, Y, bias, rows, cols, batch, rows, 1.f, 1.f, nullptr, 0);
 }
 
 // Column-major FP32 SGEMM: C[m, n] = A[m, k] * B[k, n] + beta * C[m, n] (no transposes).

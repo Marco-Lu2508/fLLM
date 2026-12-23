@@ -67,6 +67,7 @@ void *fllm_cublaslt_x16_buffer(cudaStream_t, size_t) { return nullptr; }
 void *fllm_cublaslt_w16_buffer(cudaStream_t, size_t) { return nullptr; }
 bool fllm_dense_skinny_narrow_try(cudaStream_t, bool, const void *, const void *, void *, const float *, int, int, int) { return false; }
 int fllm_cublaslt_gemm_narrow_try(cudaStream_t, const void *, int, const void *, void *, const float *, int, int, int) { return -1; }
+int fllm_cublaslt_gemm_scaled_try(cudaStream_t, const void *, int, const float *, float *, const float *, int, int, int, float, float, void *, size_t) { return -1; }
 int fllm_cublaslt_gemm_try_strided(cudaStream_t, const void *, int, const float *, float *, const float *, int, int, int, int) { return -1; }
 int fllm_cublaslt_sgemm_nn_try(cudaStream_t, const float *, int, const float *, int, float *, int, int, int, int, float) { return -1; }
 void fllm_cublaslt_x16_tag(const void *, size_t, int, uint64_t) {}

@@ -65,6 +65,8 @@ void *fllm_cublaslt_x16_buffer(cudaStream_t s, size_t bytes);
 // FLLM_ACT_DTYPE, dense 16-bit weights on narrow activations (linear.cu, cublaslt_gemm.cu): true / 0 when the product was computed
 bool fllm_dense_skinny_narrow_try(cudaStream_t s, bool bf16, const void *W, const void *X, void *Y, const float *bias, int rows, int cols, int batch);
 int fllm_cublaslt_gemm_narrow_try(cudaStream_t s, const void *W, int kind, const void *X, void *Y, const float *bias, int rows, int cols, int batch);
+int fllm_cublaslt_gemm_scaled_try(cudaStream_t s, const void *W, int kind, const float *X, float *Y, const float *bias, int rows, int cols, int batch,
+                                  float x_scale, float y_scale, void *x16_fallback, size_t x16_fallback_bytes);
 void fllm_cublaslt_x16_tag(const void *x, size_t n, int kind, uint64_t gen);
 extern thread_local float *fllm_skinny_part;
 extern thread_local size_t fllm_skinny_part_bytes;

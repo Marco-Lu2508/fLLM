@@ -110,35 +110,44 @@ __device__ __forceinline__ void store16(__half *dst, const float *v) {
     d[1] = b;
 }
 
-template <uint32_t KIND>
-__global__ void __launch_bounds__(TC_NT, TC_MINB)
+template <uint32_t KIND, int BM = TC_BM, int BN = TC_BN, int BK = TC_BK, int WM = TC_WM, int WN = TC_WN>
+__global__ void __launch_bounds__(WM * WN * 32, TC_MINB)
 tc_gemm_kernel(const uint8_t *__restrict__ W, const float *__restrict__ X, float *__restrict__ Y,
                const float *__restrict__ bias, int rows, int cols, int batch) {
 #if FLLM_TC
+    constexpr int LD = BK + 8;
+    constexpr int NT = WM * WN * 32;
+    constexpr int MI = BM / WM / 16;
+    constexpr int NI = BN / WN / 8;
+    constexpr int APT = BM * BK / 16 / NT;
+    constexpr int BPT = BN * BK / 16 / NT;
+    constexpr int RPK = BK / 16;
+    static_assert(APT >= 1 && BPT >= 1, "tile too small for the thread count");
+    static_assert(NI % 2 == 0 && BK % 16 == 0 && MI >= 1, "tile shape");
     extern __shared__ __align__(16) unsigned char tc_smem[];
-    __half *As = reinterpret_cast<__half *>(tc_smem);                       // [2][TC_BM][TC_LD]
-    __half *Bs = As + (size_t)2 * TC_BM * TC_LD;                            // [2][TC_BN][TC_LD]
+    __half *As = reinterpret_cast<__half *>(tc_smem);                       // [2][BM][LD]
+    __half *Bs = As + (size_t)2 * BM * LD;                                  // [2][BN][LD]
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
-    const int wm = warp % TC_WM, wn = warp / TC_WM;
-    const int m0 = blockIdx.x * TC_BM, n0 = blockIdx.y * TC_BN;
+    const int wm = warp % WM, wn = warp / WM;
+    const int m0 = blockIdx.x * BM, n0 = blockIdx.y * BN;
     const size_t row_bytes = kind_row_bytes(KIND, cols);
-    const int ktiles = (cols + TC_BK - 1) / TC_BK;
+    const int ktiles = (cols + BK - 1) / BK;
 
-    float acc[TC_MI][TC_NI][4];
+    float acc[MI][NI][4];
 #pragma unroll
-    for (int a = 0; a < TC_MI; a++)
+    for (int a = 0; a < MI; a++)
 #pragma unroll
-        for (int b = 0; b < TC_NI; b++)
+        for (int b = 0; b < NI; b++)
 #pragma unroll
             for (int c = 0; c < 4; c++) acc[a][b][c] = 0.f;
 
-    float wv[TC_APT][16], xv[TC_BPT][16];
+    float wv[APT][16], xv[BPT][16];
     auto fetch = [&](int kt) {
 #pragma unroll
-        for (int i = 0; i < TC_APT; i++) {
-            const int run = tid + i * TC_NT;
-            const int m = m0 + run / TC_RPK;
-            const int k = kt * TC_BK + (run % TC_RPK) * 16;
+        for (int i = 0; i < APT; i++) {
+            const int run = tid + i * NT;
+            const int m = m0 + run / RPK;
+            const int k = kt * BK + (run % RPK) * 16;
             if (m < rows) {
                 decode16<(uint32_t)KIND>(W + (size_t)m * row_bytes, k >> 4, cols, wv[i]);
             } else {
@@ -147,10 +156,10 @@ tc_gemm_kernel(const uint8_t *__restrict__ W, const float *__restrict__ X, float
             }
         }
 #pragma unroll
-        for (int i = 0; i < TC_BPT; i++) {
-            const int run = tid + i * TC_NT;
-            const int n = n0 + run / TC_RPK;
-            const int k = kt * TC_BK + (run % TC_RPK) * 16;
+        for (int i = 0; i < BPT; i++) {
+            const int run = tid + i * NT;
+            const int n = n0 + run / RPK;
+            const int k = kt * BK + (run % RPK) * 16;
             if (n < batch) {
                 load16_x(X + (size_t)n * cols, k, cols, xv[i]);
             } else {
@@ -161,14 +170,14 @@ tc_gemm_kernel(const uint8_t *__restrict__ W, const float *__restrict__ X, float
     };
     auto stash = [&](int buf) {
 #pragma unroll
-        for (int i = 0; i < TC_APT; i++) {
-            const int run = tid + i * TC_NT;
-            store16(As + ((size_t)buf * TC_BM + run / TC_RPK) * TC_LD + (run % TC_RPK) * 16, wv[i]);
+        for (int i = 0; i < APT; i++) {
+            const int run = tid + i * NT;
+            store16(As + ((size_t)buf * BM + run / RPK) * LD + (run % RPK) * 16, wv[i]);
         }
 #pragma unroll
-        for (int i = 0; i < TC_BPT; i++) {
-            const int run = tid + i * TC_NT;
-            store16(Bs + ((size_t)buf * TC_BN + run / TC_RPK) * TC_LD + (run % TC_RPK) * 16, xv[i]);
+        for (int i = 0; i < BPT; i++) {
+            const int run = tid + i * NT;
+            store16(Bs + ((size_t)buf * BN + run / RPK) * LD + (run % RPK) * 16, xv[i]);
         }
     };
 
@@ -178,24 +187,24 @@ tc_gemm_kernel(const uint8_t *__restrict__ W, const float *__restrict__ X, float
     for (int kt = 0; kt < ktiles; kt++) {
         const int buf = kt & 1;
         if (kt + 1 < ktiles) fetch(kt + 1);
-        const __half *a_base = As + (size_t)buf * TC_BM * TC_LD;
-        const __half *b_base = Bs + (size_t)buf * TC_BN * TC_LD;
+        const __half *a_base = As + (size_t)buf * BM * LD;
+        const __half *b_base = Bs + (size_t)buf * BN * LD;
 #pragma unroll
-        for (int kk = 0; kk < TC_BK; kk += 16) {
-            uint32_t af[TC_MI][4], bf[TC_NI][2];
+        for (int kk = 0; kk < BK; kk += 16) {
+            uint32_t af[MI][4], bf[NI][2];
 #pragma unroll
-            for (int mi = 0; mi < TC_MI; mi++)
+            for (int mi = 0; mi < MI; mi++)
                 ldmatrix_x4(af[mi][0], af[mi][1], af[mi][2], af[mi][3],
-                            a_base + (size_t)(wm * (TC_BM / TC_WM) + mi * 16 + (lane & 15)) * TC_LD + kk + (lane >> 4) * 8);
+                            a_base + (size_t)(wm * (BM / WM) + mi * 16 + (lane & 15)) * LD + kk + (lane >> 4) * 8);
 #pragma unroll
-            for (int np = 0; np < TC_NI / 2; np++)
+            for (int np = 0; np < NI / 2; np++)
                 ldmatrix_x4(bf[np * 2][0], bf[np * 2][1], bf[np * 2 + 1][0], bf[np * 2 + 1][1],
-                            b_base + (size_t)(wn * (TC_BN / TC_WN) + np * 16 + (lane & 7) + ((lane >> 4) << 3)) * TC_LD +
+                            b_base + (size_t)(wn * (BN / WN) + np * 16 + (lane & 7) + ((lane >> 4) << 3)) * LD +
                                 kk + ((lane >> 3) & 1) * 8);
 #pragma unroll
-            for (int mi = 0; mi < TC_MI; mi++)
+            for (int mi = 0; mi < MI; mi++)
 #pragma unroll
-                for (int ni = 0; ni < TC_NI; ni++) mma_16816(acc[mi][ni], af[mi], bf[ni][0], bf[ni][1]);
+                for (int ni = 0; ni < NI; ni++) mma_16816(acc[mi][ni], af[mi], bf[ni][0], bf[ni][1]);
         }
         if (kt + 1 < ktiles) stash(buf ^ 1);
         __syncthreads();
@@ -203,13 +212,13 @@ tc_gemm_kernel(const uint8_t *__restrict__ W, const float *__restrict__ X, float
 
     const int g = lane >> 2, t = lane & 3;
 #pragma unroll
-    for (int mi = 0; mi < TC_MI; mi++)
+    for (int mi = 0; mi < MI; mi++)
 #pragma unroll
-        for (int ni = 0; ni < TC_NI; ni++)
+        for (int ni = 0; ni < NI; ni++)
 #pragma unroll
             for (int c = 0; c < 4; c++) {
-                const int m = m0 + wm * (TC_BM / TC_WM) + mi * 16 + g + (c >> 1) * 8;
-                const int n = n0 + wn * (TC_BN / TC_WN) + ni * 8 + 2 * t + (c & 1);
+                const int m = m0 + wm * (BM / WM) + mi * 16 + g + (c >> 1) * 8;
+                const int n = n0 + wn * (BN / WN) + ni * 8 + 2 * t + (c & 1);
                 if (m < rows && n < batch) Y[(size_t)n * rows + m] = acc[mi][ni][c] + (bias ? bias[m] : 0.f);
             }
 #endif
@@ -333,22 +342,35 @@ static int run(cudaStream_t s, const uint8_t *W, const float *X, float *Y, const
 #if defined(__HIPCC__) && !defined(FLLM_HIP_ROCWMMA)
     return 0;  // no rocWMMA kernel in this build: the caller uses the FP32 kernels
 #else
-    if (TC_SMEM > (size_t)fllm_smem_limit()) return 0;
-    static uint32_t configured_devs = 0;
-    int dev = 0;
-    cudaGetDevice(&dev);
-    const uint32_t bit = (dev >= 0 && dev < 32) ? (1u << dev) : 0u;
-    if (!bit || (configured_devs & bit) == 0) {
-        cudaFuncSetAttribute(tc_gemm_kernel<KIND>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)TC_SMEM);
-        configured_devs |= bit;
-    }
-    const dim3 grid((rows + TC_BM - 1) / TC_BM, (batch + TC_BN - 1) / TC_BN), block(TC_NT);
+    const size_t smem_lim = (size_t)fllm_smem_limit();
+    if (TC_SMEM <= smem_lim) {
+        static uint32_t configured_devs = 0;
+        int dev = 0;
+        cudaGetDevice(&dev);
+        const uint32_t bit = (dev >= 0 && dev < 32) ? (1u << dev) : 0u;
+        if (!bit || (configured_devs & bit) == 0) {
+            cudaFuncSetAttribute(tc_gemm_kernel<KIND>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)TC_SMEM);
+            configured_devs |= bit;
+        }
+        const dim3 grid((rows + TC_BM - 1) / TC_BM, (batch + TC_BN - 1) / TC_BN), block(TC_NT);
 #if defined(__HIPCC__)
-    tc_gemm_wmma_kernel<KIND><<<grid, block, TC_SMEM + TC_EPI_BYTES, s>>>(W, X, Y, bias, rows, cols, batch);
+        tc_gemm_wmma_kernel<KIND><<<grid, block, TC_SMEM + TC_EPI_BYTES, s>>>(W, X, Y, bias, rows, cols, batch);
 #else
-    tc_gemm_kernel<KIND><<<grid, block, TC_SMEM, s>>>(W, X, Y, bias, rows, cols, batch);
+        tc_gemm_kernel<KIND><<<grid, block, TC_SMEM, s>>>(W, X, Y, bias, rows, cols, batch);
 #endif
-    return 1;
+        return 1;
+    }
+#if !defined(__HIPCC__)
+    // Turing (sm_75, 64 KiB smem): 128x128x64 needs 72 KiB and declines. Use a 64x64x64 (36 KiB) tile so
+    // FP16/quantized GEMMs stay on tensor cores instead of falling through to scalar FP32 gemm_kernel.
+    constexpr size_t TC_SMEM_SMALL = (size_t)2 * (64 + 64) * (64 + 8) * sizeof(__half);
+    if (TC_SMEM_SMALL <= smem_lim) {
+        const dim3 grid((rows + 63) / 64, (batch + 63) / 64), block(128);
+        tc_gemm_kernel<KIND, 64, 64, 64, 2, 2><<<grid, block, TC_SMEM_SMALL, s>>>(W, X, Y, bias, rows, cols, batch);
+        return 1;
+    }
+#endif
+    return 0;
 #endif  // rocWMMA
 }
 

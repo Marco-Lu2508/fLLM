@@ -29,6 +29,10 @@ int fllm_cuda_copy(FllmStream *st, void *dst, const void *src, size_t bytes);
 
 int fllm_cuda_linear(FllmStream *st, const void *w, int kind, const float *x, float *y, const float *bias, int rows,
                      int cols, int batch);
+// Dense FP16/BF16 linear with fused input/output scaling through cuBLASLt: y = y_scale * (x * x_scale) * W^T + bias.
+// Returns 0 on success, -1 when cuBLASLt declines (caller should use the fallback path), > 0 on launch error.
+int fllm_cuda_linear_scaled(FllmStream *st, const void *w, int kind, const float *x, float *y, const float *bias, int rows,
+                            int cols, int batch, float x_scale, float y_scale);
 // Packed ExLlamaV2 / ExLlamaV3 weights (GGUF types 0x80000030 / 0x80000031), read in place without expansion (exl.cu)
 int fllm_cuda_linear_exl(FllmStream *st, const void *w, int kind, const float *x, float *y, const float *bias, int rows, int cols, int batch);
 int fllm_cuda_linear_nvfp4(FllmStream *st, const void *w, const float *x, float *y, const float *bias, float gscale,

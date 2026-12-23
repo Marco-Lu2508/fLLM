@@ -761,6 +761,24 @@ int fllm_cuda_linear(FllmStream *st, const void *w, int kind, const float *x, fl
     return rc;
 }
 
+int fllm_cuda_linear_scaled(FllmStream *st, const void *w, int kind, const float *x, float *y, const float *bias, int rows,
+                            int cols, int batch, float x_scale, float y_scale) {
+    CHECK(cudaSetDevice(st->dev), "cudaSetDevice");
+    if ((kind != (int)KIND_F16 && kind != (int)KIND_BF16) || batch < 9 || fllm_exact_math()) return -1;
+    if (int e = flush_add(st)) return e;
+    if (int e = flush_glu(st)) return e;
+    st->q4z_ready = false;
+    st->fp4_ready = false;
+    fllm_x_gen = st->x_gen;
+    const int rc = fllm_cublaslt_gemm_scaled_try(st->s, w, kind, x, y, bias, rows, cols, batch, x_scale, y_scale, st->x16, st->x16_bytes);
+    fllm_x_gen = 0;
+    if (rc == 0) {
+        st->x16_ready = false;
+        st->x8_ready = false;
+    }
+    return rc;
+}
+
 // Two or three projections of the same activations (q, k, v; gate, up) in one launch of the tensor-core GEMV (linear.cu). 1: launched, 0: the shapes or the
 // alignment are not the ones that kernel takes (nothing was launched, the caller runs the projections one by one), negative: error.
 int fllm_cuda_linear_group(FllmStream *st, int dt, int kind, int n, const void *const *w, void *const *y, const void *const *bias, const int *rows, int cols,

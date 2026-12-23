@@ -2060,6 +2060,22 @@ pub trait Stream: Send {
         bias: Option<&DeviceBuffer>,
     ) -> Result<(), BackendError>;
 
+    /// Optional fused scaled dense FP16/BF16 linear projection:
+    /// `out = y_scale * (x * x_scale) * weight^T + bias`.
+    /// Returns `Ok(true)` if executed, `Ok(false)` if declined (caller falls back to unfused scaling).
+    #[allow(clippy::too_many_arguments)]
+    fn linear_half_scaled(
+        &mut self,
+        _out: &mut DeviceBuffer,
+        _x: &DeviceBuffer,
+        _weight: &DeviceWeight,
+        _bias: Option<&DeviceBuffer>,
+        _x_scale: f32,
+        _y_scale: f32,
+    ) -> Result<bool, BackendError> {
+        Ok(false)
+    }
+
     /// Whether [`Stream::host_linear`] handles weights of this format.
     fn supports_host_linear(&self, _quant_type: QuantType) -> bool {
         false
