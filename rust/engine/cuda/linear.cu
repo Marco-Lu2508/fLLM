@@ -899,6 +899,8 @@ static int launch_kind(cudaStream_t s, const uint8_t *W, const float *X, float *
     if (KIND == KIND_Q4_K_MARLIN && !fllm_exact_math() &&
         fllm_marlin_q4k_try(s, W, X, Y, bias, rows, cols, batch, x16, x16_bytes))
         return fllm_check_launch("linear");
+    if (KIND == KIND_Q4_K_MARLIN && fllm_marlin_q4k_alone)
+        return fllm_set_error("linear: the Marlin Q4_K GEMM declined %d x %d, batch %d, and the weight has no other layout", rows, cols, batch);
     if (KIND == KIND_Q4_K_MARLIN) {
         // The GEMM declined (a shape it does not tile, an alignment, too little scratch room for a tall projection): the dual layout holds the plain
         // Q4_K blocks in front of the Marlin ones (`W` points behind them, backend/cuda.rs), so run the Q4_K kernels on those. Failing the step here took

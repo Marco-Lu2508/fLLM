@@ -36,6 +36,7 @@ static inline uint64_t next_x_gen() { return g_x_gen.fetch_add(1, std::memory_or
 thread_local bool fllm_fp4_acc = false;
 thread_local float fllm_fp4_acc_scale = 0.f;
 thread_local bool fllm_fp4_f16out = false;
+thread_local bool fllm_marlin_q4k_alone = false;
 thread_local bool fllm_glu_half = false;
 // FLLM_FUSE_NVFP4_ATTN_OUT / FLLM_FUSE_NVFP4_NORM (see fllm_cuda_internal.h): off unless set to something other than 0
 thread_local FllmPendingAttn fllm_pending_attn;
@@ -708,7 +709,8 @@ int fllm_cuda_linear(FllmStream *st, const void *w, int kind, const float *x, fl
     // activations as FP16 (256-byte aligned) plus room for split-K partials of narrow batches
     // (kind 41, the Marlin Q4_K GEMM, also keeps split-K partials of 32 KiB per 256 output rows and the locks of its tiles here: 4 MiB held 128 of
     // them, and a tall projection such as the output head of a 262k vocabulary made it decline)
-    const size_t marlin_room = kind == 41 ? (size_t)(rows / 256) * ((size_t)32 << 10) + ((size_t)(rows / 256) * 64 + 255) : 0;
+    // (without the plain blocks there is nothing to fall back to: the full room that the GEMM asks for, 128 KiB per 256 rows)
+    const size_t marlin_room = kind == 41 ? (size_t)(rows / 256) * ((size_t)(fllm_marlin_q4k_alone ? 128 : 32) << 10) + ((size_t)(rows / 256) * 64 + 255) : 0;
     const size_t need = (((size_t)batch * pad256(cols) * 2 + 255) & ~size_t(255)) + (batch <= 64 ? (size_t)4 << 20 : (size_t)16 << 20) + marlin_room;
     if (need > st->x16_bytes && !fllm_exact_math()) {
         CHECK(cudaStreamSynchronize(st->s), "cudaStreamSynchronize");
@@ -1226,6 +1228,10 @@ int fllm_cuda_graph_launch(FllmStream *st, int id) {
 int fllm_cuda_nvfp4_accumulate(int on, float scale) {
     fllm_fp4_acc = on != 0;
     fllm_fp4_acc_scale = scale;
+    return 0;
+}
+int fllm_cuda_marlin_q4k_alone(int on) {
+    fllm_marlin_q4k_alone = on != 0;
     return 0;
 }
 int fllm_cuda_nvfp4_f16out(int on) {

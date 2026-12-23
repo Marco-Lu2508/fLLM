@@ -339,14 +339,18 @@ impl DeviceState {
         rows: usize,
         cols: usize,
         bias: Option<&[f32]>,
+        embedding: bool,
     ) -> Result<(), String> {
         if self.weights.contains_key(cache_key) {
             return Ok(());
         }
-        let dw = self
-            .backend
-            .upload_weight(cache_key, raw_bytes, qtype, rows, cols, bias)
-            .map_err(|e| format!("upload_weight({cache_key}): {e}"))?;
+        // embedding tables are read by other operations than the matrix product
+        let uploaded = if embedding {
+            self.backend.upload_weight(cache_key, raw_bytes, qtype, rows, cols, bias)
+        } else {
+            self.backend.upload_linear_weight(cache_key, raw_bytes, qtype, rows, cols, bias)
+        };
+        let dw = uploaded.map_err(|e| format!("upload_weight({cache_key}): {e}"))?;
         self.weights.insert(cache_key.to_owned(), dw);
         Ok(())
     }
@@ -502,7 +506,7 @@ impl<'a> BackendSession<'a> {
         let qtype = linear.weight.backend_quant_type();
         linear.weight.with_raw_bytes(|bytes| {
             self.state
-                .ensure_weight(key, bytes, qtype, rows, cols, linear.bias.as_deref())
+                .ensure_weight(key, bytes, qtype, rows, cols, linear.bias.as_deref(), false)
         })?
     }
 
@@ -514,7 +518,7 @@ impl<'a> BackendSession<'a> {
         let rows = mat.rows();
         let cols = mat.cols();
         let qtype = mat.backend_quant_type();
-        mat.with_raw_bytes(|bytes| self.state.ensure_weight(key, bytes, qtype, rows, cols, None))?
+        mat.with_raw_bytes(|bytes| self.state.ensure_weight(key, bytes, qtype, rows, cols, None, true))?
     }
 
     /// Uploads a raw `f32` matrix `[rows, cols]` once into the persistent weight cache and runs
@@ -532,7 +536,7 @@ impl<'a> BackendSession<'a> {
     ) -> Result<(), String> {
         if !self.state.has_weight(key) {
             self.state
-                .ensure_weight(key, f32_as_bytes(data), QuantType::F32, rows, cols, None)?;
+                .ensure_weight(key, f32_as_bytes(data), QuantType::F32, rows, cols, None, false)?;
         }
         let dw = self.state.weights.get(key).unwrap();
         match self.state.stream.quantized_linear(out, x, dw, None) {
@@ -767,6 +771,7 @@ impl<'a> BackendSession<'a> {
                 rows,
                 cols,
                 Some(bias),
+                false,
             )?;
         }
         let dw = self.state.weights.get(weight_key).unwrap();

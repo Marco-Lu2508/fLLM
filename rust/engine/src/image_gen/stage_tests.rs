@@ -1666,6 +1666,81 @@ fn memory_cuda_device_weight_bytes_matches_real_layouts() {
     assert_eq!(cuda_device_weight_bytes(QuantType::F32, rows, cols, 89, false, false, true, true), (rows * cols * 4) as u64);
 }
 
+/// A device that stores a matrix in half the bytes when nothing but matrix products read it.
+struct LinearOnlyBackend(CpuBackend, Mutex<Vec<(String, bool)>>);
+
+impl Backend for LinearOnlyBackend {
+    fn name(&self) -> &str {
+        "linear-only"
+    }
+    fn device_id(&self) -> usize {
+        0
+    }
+    fn capabilities(&self) -> &BackendCapabilities {
+        self.0.capabilities()
+    }
+    fn create_stream(&self) -> Result<Box<dyn Stream>, BackendError> {
+        self.0.create_stream()
+    }
+    fn allocate_buffer(&self, size: usize) -> Result<DeviceBuffer, BackendError> {
+        self.0.allocate_buffer(size)
+    }
+    fn free_buffer(&self, buffer: DeviceBuffer) -> Result<(), BackendError> {
+        self.0.free_buffer(buffer)
+    }
+    fn device_weight_bytes(&self, _: QuantType, rows: usize, cols: usize) -> u64 {
+        (rows * cols * 2) as u64
+    }
+    fn device_linear_weight_bytes(&self, _: QuantType, rows: usize, cols: usize) -> u64 {
+        (rows * cols) as u64
+    }
+    fn upload_weight(&self, name: &str, raw: &[u8], quant: QuantType, rows: usize, cols: usize, bias: Option<&[f32]>) -> Result<DeviceWeight, BackendError> {
+        self.1.lock().unwrap().push((name.to_owned(), false));
+        self.0.upload_weight(name, raw, quant, rows, cols, bias)
+    }
+    fn upload_linear_weight(&self, name: &str, raw: &[u8], quant: QuantType, rows: usize, cols: usize, bias: Option<&[f32]>) -> Result<DeviceWeight, BackendError> {
+        self.1.lock().unwrap().push((name.to_owned(), true));
+        self.0.upload_weight(name, raw, quant, rows, cols, bias)
+    }
+    fn allocate_kv_cache(&self, layers: usize, blocks: usize, size: usize, heads: usize, dim: usize, value_dim: usize, kind: i32) -> Result<DeviceKvCache, BackendError> {
+        self.0.allocate_kv_cache(layers, blocks, size, heads, dim, value_dim, kind)
+    }
+}
+
+#[test]
+fn only_the_token_embeddings_are_uploaded_and_planned_with_every_layout() {
+    let dir = fixture_dir();
+    let backend = Arc::new(LinearOnlyBackend(CpuBackend::new(), Mutex::new(Vec::new())));
+    let req = ImageRequest {
+        prompt: "red cat".into(),
+        width: 16,
+        height: 16,
+        steps: 1,
+        cfg_scale: 0.0,
+        max_sequence_length: 32,
+        seed: Some(3),
+        ..Default::default()
+    };
+    let device: Arc<dyn Backend> = backend.clone();
+    ZImagePipeline::load(&dir, WeightQuant::F32).unwrap().generate_pixels(&req, Some(&device), "linear-only:0").unwrap();
+    let uploads = backend.1.lock().unwrap().clone();
+    let full: Vec<&str> = uploads.iter().filter(|(_, linear)| !linear).map(|(name, _)| name.as_str()).collect();
+    assert_eq!(full, ["text_encoder.embed_tokens"]);
+    assert!(uploads.len() > 20, "{uploads:?}");
+
+    let elements = |part: &str, embedding: bool| -> u64 {
+        let shapes = super::loader::component_tensor_shapes(&dir.join(part)).unwrap();
+        shapes.iter().filter(|(n, s)| s.len() == 2 && n.contains("embed_tokens") == embedding).map(|(_, s)| (s[0] * s[1]) as u64).sum()
+    };
+    let vectors = |part: &str| -> u64 {
+        let shapes = super::loader::component_tensor_shapes(&dir.join(part)).unwrap();
+        shapes.iter().filter(|(_, s)| s.len() != 2).map(|(_, s)| 4 * s.iter().product::<usize>() as u64).sum()
+    };
+    let plan = super::plan_image_memory(&dir, Some(WeightQuant::F32), None, None, Some(device.as_ref()), 16, 16, 32).unwrap();
+    assert_eq!(plan.text_encoder_bytes, elements("text_encoder", false) + 2 * elements("text_encoder", true) + vectors("text_encoder"));
+    assert_eq!(plan.transformer_bytes, elements("transformer", false) + vectors("transformer"));
+}
+
 #[test]
 fn memory_activation_planning_selects_tiling_offload_and_smaller_quant() {
     let dir = fixture_dir();

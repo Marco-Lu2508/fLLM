@@ -89,7 +89,7 @@ pub const GROUPS: &[(&str, &str)] = &[
     ("moebench", "timing of the device MoE operations in microseconds per call at the shapes of real models (only when asked for: --only moebench)"),
     ("fuse", "fused decode kernels against the unfused sequence: residual add + norm (+ activation conversion), rotary + cache write, gated activation + int8 quantization"),
     ("encoder", "bidirectional variable-length encoder attention, ModernBERT local/global window, pooling"),
-    ("image", "image_gen primitives: attn_encoder_causal, adaln_modulate, tanh_gate_residual, conv2d_nchw, group_norm_nchw, upsample_nearest_2x, copy_range, transpose_2d, row_add_broadcast, row_gate_residual, quick_gelu, attn_bias"),
+    ("image", "image_gen primitives: attn_encoder_causal, adaln_modulate, tanh_gate_residual, conv2d_nchw, group_norm_nchw, upsample_nearest_2x, copy_range, transpose_2d, row_add_broadcast, row_gate_residual, quick_gelu, attn_bias; fast pass: weights uploaded for matrix products only"),
     ("prefill", "CUDA prompt speed-ups: per-step attention cache, norm and attention FP16 fusions, Marlin M tail (each variant against the plain one)"),
     ("actdtype", "CUDA narrow activations (FLLM_ACT_DTYPE f16/bf16): norm, residual, GLU, rope, KV write, Marlin GEMM, FFN chain, attention against the FP32 pipeline"),
     ("smallm", "CUDA Marlin small-M GEMV (1 to 4 rows) against the Marlin GEMM and the reference; prints us per call of both"),
@@ -775,6 +775,8 @@ struct Tester<'a> {
     printed_group: &'static str,
     /// Weight format of the check that runs now; `record` uses it to tell "unsupported" from "claimed but unsupported".
     claim: Option<u32>,
+    /// Upload the weights of the linear checks with [`Backend::upload_linear_weight`].
+    linear_only: bool,
     /// Run the `sampling`, `host` and `moe` groups in the exact pass too (set when no fast pass follows, see [`run_backend_pass`]).
     extra_groups: bool,
     records: Vec<CheckRecord>,
@@ -1112,6 +1114,7 @@ impl<'a> Tester<'a> {
             group: "",
             printed_group: "",
             claim: None,
+            linear_only: false,
             extra_groups: false,
             records: Vec::new(),
         }
@@ -1284,6 +1287,9 @@ impl<'a> Tester<'a> {
         }
         if self.enter("fuse") {
             self.fuse_cases();
+        }
+        if self.enter("image") {
+            self.image_linear_cases();
         }
         #[cfg(feature = "cuda")]
         if self.enter("prefill") {
@@ -1593,6 +1599,34 @@ impl<'a> Tester<'a> {
                 );
             }
         }
+    }
+
+    /// Weights that are uploaded for matrix products only, in the shapes of Z-Image and FLUX: one row (modulation), a few text tokens, one tile of
+    /// 64 rows and its neighbours. On CUDA a Q4_K weight has no plain blocks then, so a batch that the Marlin GEMM declines is an error here.
+    fn image_linear_cases(&mut self) {
+        self.linear_only = true;
+        for kind in [12u32, 8] {
+            for (rows, cols, batches) in [
+                (256, 256, &[1usize, 5, 16, 17, 64, 65, 300][..]),
+                (3840, 3840, &[1, 48, 129][..]),
+                (3072, 12288, &[7, 80][..]),
+                (18432, 3072, &[1, 3][..]),
+            ] {
+                for &batch in batches {
+                    let bias = batch % 2 == 1;
+                    let r = self.linear(kind, rows, cols, batch, bias).map(|mut o| {
+                        o.tol = o.tol.max(Self::FAST_TOL);
+                        o
+                    });
+                    self.record(
+                        &format!("matrix only {}", format_name(kind)),
+                        &format!("{rows}x{cols} batch {batch}{}", if bias { " +bias" } else { "" }),
+                        r,
+                    );
+                }
+            }
+        }
+        self.linear_only = false;
     }
 
     /// Greedy sampling on the device.
@@ -3795,6 +3829,7 @@ impl<'a> Tester<'a> {
         with_bias: bool,
     ) -> Result<Outcome, BackendError> {
         self.claim = Some(kind);
+        let linear_only = self.linear_only;
         let x = self.rng.vector(batch * cols, 1.0);
         let bias = with_bias.then(|| self.rng.vector(rows, 1.0));
         let w = crate::compute::dequantize(&weights, kind, rows * cols)
@@ -3824,16 +3859,13 @@ impl<'a> Tester<'a> {
                   stream: &mut dyn Stream,
                   ms: &mut f64|
          -> Result<Vec<f32>, BackendError> {
-            // NVFP4 weights carry a per-tensor factor; the scaled upload is the one that may pick the Marlin kernel
-            let weight = backend.upload_weight_scaled(
-                "selftest",
-                &weights,
-                QuantType::from_gguf_type_id(kind),
-                rows,
-                cols,
-                bias.as_deref(),
-                1.0,
-            )?;
+            let quant = QuantType::from_gguf_type_id(kind);
+            let weight = if linear_only {
+                backend.upload_linear_weight("selftest", &weights, quant, rows, cols, bias.as_deref())?
+            } else {
+                // NVFP4 weights carry a per-tensor factor; the scaled upload is the one that may pick the Marlin kernel
+                backend.upload_weight_scaled("selftest", &weights, quant, rows, cols, bias.as_deref(), 1.0)?
+            };
             let xb = put(backend, stream, &x)?;
             let mut out = backend.allocate_buffer(batch * rows * 4)?;
             timed(ms, stream, |s| {

@@ -274,6 +274,16 @@ pub fn detect_family(tensors: &[(String, Vec<usize>)]) -> Result<(ImageFamily, T
     ))
 }
 
+/// Device bytes of the matrix `name`: every matrix of these models but the token embeddings is only used in matrix products.
+pub(super) fn matrix_device_bytes(backend: Option<&dyn Backend>, name: &str, quant: QuantType, rows: usize, cols: usize) -> u64 {
+    let embedding = ["embed_tokens", "token_embd", "token_embedding", "shared.weight"].iter().any(|part| name.contains(part));
+    match backend {
+        Some(b) if embedding => b.device_weight_bytes(quant, rows, cols),
+        Some(b) => b.device_linear_weight_bytes(quant, rows, cols),
+        None => crate::backend::default_device_weight_bytes(quant, rows, cols),
+    }
+}
+
 /// Estimates resident device weight bytes from a single file's header only.
 pub fn estimate_file_weight_bytes(
     path: &Path,
@@ -294,11 +304,7 @@ pub fn estimate_file_weight_bytes(
                 if t.dimensions.len() == 2 {
                     let cols = t.dimensions[0] as usize;
                     let rows = t.dimensions[1] as usize;
-                    let b = match backend {
-                        Some(bk) => bk.device_weight_bytes(qt, rows, cols),
-                        None => crate::backend::default_device_weight_bytes(qt, rows, cols),
-                    };
-                    total = total.saturating_add(b);
+                    total = total.saturating_add(matrix_device_bytes(backend, &t.name, qt, rows, cols));
                 } else {
                     let elems = t
                         .dimensions
@@ -328,11 +334,7 @@ pub fn estimate_file_weight_bytes(
                         "BF16" | "F8_E4M3" | "F8_E5M2" => QuantType::BF16,
                         _ => quant.effective_quant_type(cols),
                     };
-                    let b = match backend {
-                        Some(bk) => bk.device_weight_bytes(qt, rows, cols),
-                        None => crate::backend::default_device_weight_bytes(qt, rows, cols),
-                    };
-                    total = total.saturating_add(b);
+                    total = total.saturating_add(matrix_device_bytes(backend, &t.name, qt, rows, cols));
                 } else {
                     total = total.saturating_add(elems.saturating_mul(4));
                 }

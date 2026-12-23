@@ -163,6 +163,7 @@ extern "C" {
     fn fllm_cuda_q4z_f16out(on: c_int) -> c_int;
     fn fllm_cuda_nvfp4_accumulate(on: c_int, scale: f32) -> c_int;
     fn fllm_cuda_nvfp4_f16out(on: c_int) -> c_int;
+    fn fllm_cuda_marlin_q4k_alone(on: c_int) -> c_int;
     fn fllm_cuda_glu_f16(st: *mut RawStream, gate16: *const c_void, up16: *const c_void, out: *mut f32, count: usize, mode: c_int) -> c_int;
     fn fllm_cuda_nvfp4_cutlass_ok(x: *const f32, y: *const f32, bias: *const f32, rows: c_int, cols: c_int, batch: c_int, mode: c_int) -> c_int;
     fn fllm_cuda_rope_kv_f16(
@@ -1873,6 +1874,17 @@ impl CudaBackend {
         })
     }
 
+    /// Whether the Marlin GEMM takes every batch of a `rows x cols` Q4_K weight, so that the plain blocks can stay off the device.
+    fn q4k_marlin_alone(&self, rows: usize, cols: usize) -> bool {
+        !self.rocm
+            && self.cc >= 75
+            && rows.is_multiple_of(256)
+            && cols.is_multiple_of(256)
+            && !self.act().is_narrow()
+            && is_marlin_q4k_enabled()
+            && !is_exact_math()
+    }
+
     fn act(&self) -> ActDtype {
         match self.act.load(Ordering::Relaxed) {
             1 => ActDtype::F16,
@@ -2345,6 +2357,43 @@ impl Backend for CudaBackend {
             is_marlin_q4k_enabled(),
             marlin_q8,
         )
+    }
+    fn device_linear_weight_bytes(&self, quant_type: QuantType, rows: usize, cols: usize) -> u64 {
+        if quant_type == QuantType::Q4_K && self.q4k_marlin_alone(rows, cols) {
+            q4k_marlin_bytes(rows, cols) as u64
+        } else {
+            self.device_weight_bytes(quant_type, rows, cols)
+        }
+    }
+
+    fn upload_linear_weight(
+        &self,
+        name: &str,
+        raw_bytes: &[u8],
+        quant_type: QuantType,
+        rows: usize,
+        cols: usize,
+        bias: Option<&[f32]>,
+    ) -> Result<DeviceWeight, BackendError> {
+        if quant_type != QuantType::Q4_K || !self.q4k_marlin_alone(rows, cols) || raw_bytes.len() != rows * (cols / 256) * 144 {
+            return self.upload_weight(name, raw_bytes, quant_type, rows, cols, bias);
+        }
+        if let Some(b) = bias.filter(|b| b.len() != rows) {
+            return Err(invalid(format!("{name}: bias has {} values for {rows} rows", b.len())));
+        }
+        let words = q4_k_marlin_device_layout(raw_bytes, rows, cols);
+        let buffer = self.alloc(words.len())?;
+        self.upload_sync(&buffer, &words)?;
+        let bias = match bias {
+            Some(b) => {
+                let buf = self.alloc(b.len() * 4)?;
+                let raw: Vec<u8> = b.iter().flat_map(|v| v.to_le_bytes()).collect();
+                self.upload_sync(&buf, &raw)?;
+                Some(buf)
+            }
+            None => None,
+        };
+        Ok(DeviceWeight { name: name.to_string(), buffer, quant_type: QuantType::Q4_K_Marlin, rows, cols, bias, scale: 1.0, perm: None })
     }
 
     fn upload_weight(
@@ -4903,19 +4952,18 @@ impl Stream for CudaStream {
             let cuda_kind = if raw_q4z { kind & !0x200 } else { kind };
             (dev_ptr(&weight.buffer)? as *const std::ffi::c_void, cuda_kind as c_int)
         };
-        // SAFETY: sizes checked above.
+        let alone = weight.quant_type == QuantType::Q4_K_Marlin;
+        if alone && weight.buffer.size < q4k_marlin_bytes(rows, cols) {
+            return Err(invalid("Marlin Q4_K weight smaller than its shape"));
+        }
+        let (x_ptr, out_ptr) = (dev_ptr(x)?, dev_ptr(out)?);
+        let (rows, cols, batch) = (to_c(rows, "rows")?, to_c(cols, "cols")?, to_c(batch, "batch")?);
+        // SAFETY: sizes checked above; the setter only changes a thread-local flag of the CUDA library, which is off again after the call.
         check(unsafe {
-            fllm_cuda_linear(
-                self.raw,
-                weight_ptr,
-                effective_kind,
-                dev_ptr(x)?.cast(),
-                dev_ptr(out)?.cast(),
-                bias_ptr,
-                to_c(rows, "rows")?,
-                to_c(cols, "cols")?,
-                to_c(batch, "batch")?,
-            )
+            fllm_cuda_marlin_q4k_alone(c_int::from(alone));
+            let rc = fllm_cuda_linear(self.raw, weight_ptr, effective_kind, x_ptr.cast(), out_ptr.cast(), bias_ptr, rows, cols, batch);
+            fllm_cuda_marlin_q4k_alone(0);
+            rc
         })
     }
 
@@ -9061,6 +9109,11 @@ static TOTAL_REPACK_US: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomic
 
 pub fn total_repack_ms() -> f64 {
     TOTAL_REPACK_US.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1000.0
+}
+
+/// Size of [`q4_k_marlin_device_layout`]: 4 bits per weight, an FP16 scale and an FP16 minimum per 32 weights.
+fn q4k_marlin_bytes(rows: usize, cols: usize) -> usize {
+    rows * cols / 8 * 5
 }
 
 fn q4_k_marlin_device_layout(raw: &[u8], rows: usize, cols: usize) -> Vec<u8> {

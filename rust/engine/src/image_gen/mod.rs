@@ -146,7 +146,7 @@ fn component_estimated_bytes_with_backend(
         return 0;
     };
     let mut total = 0u64;
-    for (_, shape) in shapes {
+    for (name, shape) in shapes {
         if shape.len() == 2 {
             let (rows, cols) = (shape[0], shape[1]);
             let qt = if quantizable {
@@ -154,11 +154,7 @@ fn component_estimated_bytes_with_backend(
             } else {
                 crate::backend::QuantType::F32
             };
-            let bytes = match backend {
-                Some(b) => b.device_weight_bytes(qt, rows, cols),
-                None => crate::backend::default_device_weight_bytes(qt, rows, cols),
-            };
-            total = total.saturating_add(bytes);
+            total = total.saturating_add(formats::matrix_device_bytes(backend, &name, qt, rows, cols));
         } else {
             let elems = shape
                 .iter()

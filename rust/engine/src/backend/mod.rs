@@ -3877,6 +3877,11 @@ pub trait Backend: Send + Sync {
         default_device_weight_bytes(quant_type, rows, cols)
     }
 
+    /// [`Self::device_weight_bytes`] of a weight uploaded with [`Self::upload_linear_weight`].
+    fn device_linear_weight_bytes(&self, quant_type: QuantType, rows: usize, cols: usize) -> u64 {
+        self.device_weight_bytes(quant_type, rows, cols)
+    }
+
     /// Allocate raw memory on the device.
     fn allocate_buffer(&self, size: usize) -> Result<DeviceBuffer, BackendError>;
 
@@ -3897,6 +3902,20 @@ pub trait Backend: Send + Sync {
         cols: usize,
         bias: Option<&[f32]>,
     ) -> Result<DeviceWeight, BackendError>;
+
+    /// Like `upload_weight` for a weight that only `quantized_linear` reads, mostly with many rows at once (diffusion transformers). A backend
+    /// that keeps a second copy of the weight for single tokens or other operations leaves it out.
+    fn upload_linear_weight(
+        &self,
+        name: &str,
+        raw_bytes: &[u8],
+        quant_type: QuantType,
+        rows: usize,
+        cols: usize,
+        bias: Option<&[f32]>,
+    ) -> Result<DeviceWeight, BackendError> {
+        self.upload_weight(name, raw_bytes, quant_type, rows, cols, bias)
+    }
 
     /// Like `upload_weight` for a weight whose outputs are multiplied by `scale` (the per-tensor scale
     /// of NVFP4 checkpoints). The default folds the scale into F32 weights; backends with native

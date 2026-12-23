@@ -375,6 +375,8 @@ extern thread_local bool fllm_fp4_acc;
 extern thread_local float fllm_fp4_acc_scale;
 // set by fllm_cuda_nvfp4_f16out: the next NVFP4 GEMM (CUTLASS only) leaves FP16 results in y (batch x rows halves)
 extern thread_local bool fllm_fp4_f16out;
+// set by fllm_cuda_marlin_q4k_alone: the Marlin Q4_K weight of the next linear has no plain Q4_K blocks in front of it, a declined GEMM is an error
+extern thread_local bool fllm_marlin_q4k_alone;
 // FLLM_FUSE_NVFP4_ATTN_OUT: the FP16 result of a FlashInfer prompt attention that has not been expanded to the FP32 buffer `out` yet. The next NVFP4
 // CUTLASS GEMM that reads `out` quantizes the halves directly (fllm_x_half); any other operation expands them first (flush_glu in api.cu).
 struct FllmPendingAttn {
