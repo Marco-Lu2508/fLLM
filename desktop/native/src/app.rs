@@ -1384,6 +1384,7 @@ pub enum Message {
     /// The messages box and the button of the second card (`jinjaMessagesInput`, `btnRenderJinja`).
     JinjaReq(iced::widget::text_editor::Action),
     JinjaRender,
+    JinjaRenderIds,
     JinjaRendered(Result<String, String>),
     /// The line of the statistics and its Refresh button (`detailsPrometheusLog`).
     MetricsOpen,
@@ -4306,6 +4307,18 @@ impl App {
                 match serde_json::from_str::<serde_json::Value>(&self.jinja_messages.text()) {
                     Ok(messages) => Task::perform(
                         crate::localapi::apply_template(self.base.clone(), messages),
+                        Message::JinjaRendered,
+                    ),
+                    Err(e) => {
+                        self.jinja_out = format!("Invalid JSON: {e}");
+                        Task::none()
+                    }
+                }
+            }
+            Message::JinjaRenderIds => {
+                match serde_json::from_str::<serde_json::Value>(&self.jinja_messages.text()) {
+                    Ok(messages) => Task::perform(
+                        crate::localapi::render_template_ids(self.base.clone(), messages),
                         Message::JinjaRendered,
                     ),
                     Err(e) => {
@@ -11188,9 +11201,16 @@ impl App {
                 self.models.picker.path = value.clone();
                 if value.is_empty() {
                     self.models.picker.facts = None;
+                    self.models.picker.hf_files.clear();
+                    self.models.picker.hf_files_repo.clear();
+                    self.models.picker.selected_hf_file = None;
                     return Task::none();
                 }
                 self.models.picker.busy = true;
+                self.models.picker.hf_files.clear();
+                self.models.picker.hf_files_repo.clear();
+                self.models.picker.hf_files_note.clear();
+                self.models.picker.selected_hf_file = None;
                 Task::perform(mp::inspect(base, value.clone()), move |r| Message::Mp(MpMsg::Checked(value.clone(), r)))
             }
             MpMsg::Checked(path, result) => {
@@ -11198,10 +11218,52 @@ impl App {
                     return Task::none(); // an older check
                 }
                 self.models.picker.busy = false;
-                self.models.picker.facts = Some(match result {
+                let facts = match result {
                     Ok(f) => f,
                     Err(e) => Facts { ok: false, kind: "not_a_model".into(), problem: format!("The model could not be checked: {e}"), fix: "The server may be restarting. Try again in a moment.".into(), ..Default::default() },
-                });
+                };
+                let task = if facts.kind == "repo" {
+                    if let Some(repo) = mp::hf_repo_name(&facts.path).or_else(|| mp::hf_repo_name(&path)) {
+                        self.models.picker.hf_files_repo = repo.clone();
+                        self.models.picker.hf_files_busy = true;
+                        self.models.picker.hf_files_note.clear();
+                        let repo_for_msg = repo.clone();
+                        Task::perform(mp::fetch_hf_files(base, repo), move |r| Message::Mp(MpMsg::HfFilesLoaded(repo_for_msg.clone(), r)))
+                    } else {
+                        Task::none()
+                    }
+                } else {
+                    Task::none()
+                };
+                self.models.picker.facts = Some(facts);
+                task
+            }
+            MpMsg::HfFilesLoaded(repo, result) => {
+                if repo != self.models.picker.hf_files_repo {
+                    return Task::none();
+                }
+                self.models.picker.hf_files_busy = false;
+                match result {
+                    Ok(files) => {
+                        if files.is_empty() {
+                            self.models.picker.hf_files_note = "No GGUF files listed in this repository.".into();
+                        }
+                        self.models.picker.hf_files = files;
+                    }
+                    Err(e) => {
+                        self.models.picker.hf_files_note = format!("Could not list repository files: {e}");
+                    }
+                }
+                Task::none()
+            }
+            MpMsg::SelectHfFile(filename) => {
+                if !self.models.picker.hf_files_repo.is_empty() {
+                    self.models.picker.path = format!("hf://{}/{}", self.models.picker.hf_files_repo, filename);
+                    if let Some(f) = &mut self.models.picker.facts {
+                        f.path = self.models.picker.path.clone();
+                    }
+                }
+                self.models.picker.selected_hf_file = Some(filename);
                 Task::none()
             }
             MpMsg::Pick(kind) => Task::perform(mp::pick(base, kind), |r| Message::Mp(MpMsg::Picked(r))),

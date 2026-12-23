@@ -326,6 +326,47 @@ pub async fn apply_template(base: String, messages: serde_json::Value) -> Result
     })
 }
 
+/// Formats the answer of `POST /v1/chat/completions/render` (`[conversation, [{"prompt", "prompt_token_ids"}]]`)
+/// with prompt text, token count, and exact token IDs.
+pub fn format_render_ids(answer: &serde_json::Value) -> String {
+    let entry = answer
+        .pointer("/1/0")
+        .or_else(|| answer.is_object().then_some(answer));
+    let Some(entry) = entry else {
+        return serde_json::to_string_pretty(answer).unwrap_or_default();
+    };
+    let prompt = entry.get("prompt").and_then(serde_json::Value::as_str).unwrap_or_default();
+    let ids = entry
+        .get("prompt_token_ids")
+        .or_else(|| entry.get("token_ids"))
+        .or_else(|| entry.get("tokens"))
+        .and_then(serde_json::Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_u64().map(|n| n.to_string()).or_else(|| v.as_str().map(str::to_owned)))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    if ids.is_empty() && prompt.is_empty() {
+        return serde_json::to_string_pretty(answer).unwrap_or_default();
+    }
+    let count = entry.get("token_count").and_then(serde_json::Value::as_u64).unwrap_or(ids.len() as u64);
+    format!("Tokens: {count}\nIDs: [{}]\n\n{prompt}", ids.join(", "))
+}
+
+/// `POST /v1/chat/completions/render` with the messages of the box (`btnRenderTokens` of `shell.html`).
+pub async fn render_template_ids(base: String, messages: serde_json::Value) -> Result<String, String> {
+    let body = serde_json::json!({ "messages": messages });
+    let answer: serde_json::Value = crate::models::post_fallback(
+        &base,
+        "/v1/chat/completions/render",
+        body,
+        "The token IDs could not be rendered.",
+    )
+    .await?;
+    Ok(format_render_ids(&answer))
+}
+
 /// What the settings page needs for the two cards of `spane-local-api-server`.
 #[derive(Clone, Copy)]
 pub struct ServerView<'a> {
@@ -369,24 +410,33 @@ pub fn server_card<'a>(t: Tokens, v: ServerView<'a>) -> Element<'a, Message> {
     let mut head = column![text(SERVER_HELP).size(13).color(t.fg_soft)].spacing(8);
     if v.running {
         head = head.push(
-            container(
-                row![
-                    container(Space::new().width(6).height(6)).style(move |_| container::Style {
-                        background: Some(iced::Background::Color(t.ok)),
-                        border: iced::border::rounded(99),
-                        ..Default::default()
-                    }),
-                    text("Running").size(12).color(t.fg_soft),
-                ]
-                .spacing(6)
-                .align_y(Alignment::Center),
-            )
-            .padding([3, 8])
-            .style(move |_| container::Style {
-                background: Some(iced::Background::Color(t.surface_2)),
-                border: iced::Border { radius: 999.0.into(), width: 1.0, color: t.separator },
-                ..Default::default()
-            }),
+            row![
+                container(
+                    row![
+                        container(Space::new().width(6).height(6)).style(move |_| container::Style {
+                            background: Some(iced::Background::Color(t.ok)),
+                            border: iced::border::rounded(99),
+                            ..Default::default()
+                        }),
+                        text("Running").size(12).color(t.fg_soft),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
+                )
+                .padding([3, 8])
+                .style(move |_| container::Style {
+                    background: Some(iced::Background::Color(t.surface_2)),
+                    border: iced::Border { radius: 999.0.into(), width: 1.0, color: t.separator },
+                    ..Default::default()
+                }),
+                Space::new().width(Length::Fill),
+                button(text("Unload model now").size(12))
+                    .on_press(Message::UnloadModel)
+                    .padding([4, 10])
+                    .style(crate::app::starter_style(t)),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
         );
     }
     body = body.push(head);
@@ -849,11 +899,16 @@ pub fn jinja_card<'a>(t: Tokens, v: TokenizerView<'a>) -> Element<'a, Message> {
     body = body.push(
         row![
             Space::new().width(Length::Fill),
+            button(text("Render IDs").size(13))
+                .on_press(Message::JinjaRenderIds)
+                .padding([6, 14])
+                .style(theme::secondary_button(t)),
             button(text("Show the text").size(13))
                 .on_press(Message::JinjaRender)
                 .padding([6, 14])
                 .style(theme::primary_button(t)),
-        ],
+        ]
+        .spacing(8),
     );
     card(t, "See the text the model receives for a chat", body.into())
 }
@@ -861,6 +916,16 @@ pub fn jinja_card<'a>(t: Tokens, v: TokenizerView<'a>) -> Element<'a, Message> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn format_render_ids_shows_count_ids_and_prompt() {
+        let out = format_render_ids(&serde_json::json!([
+            [{"role": "user", "content": "hi"}],
+            [{"prompt": "<|im_start|>user\nhi<|im_end|>", "prompt_token_ids": [151644, 872, 198, 6151, 151645]}]
+        ]));
+        assert!(out.starts_with("Tokens: 5\nIDs: [151644, 872, 198, 6151, 151645]\n\n"));
+        assert!(out.contains("<|im_start|>user\nhi<|im_end|>"));
+    }
 
     /// The text of the box (`refreshLogs` of `models.js`): the lines joined, and the sentence
     /// for a log that has nothing in it yet.

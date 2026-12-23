@@ -367,6 +367,8 @@ pub enum ModelsToolMsg {
     AutoTuneDone(Result<(Value, String), String>),
     ToggleConvert,
     ConvField(&'static str, String),
+    PickField(&'static str, &'static str),
+    FieldPicked(&'static str, Result<Option<String>, String>),
     StartConvert,
     ConvertStarted(Result<String, String>),
     PollConvert,
@@ -1913,6 +1915,25 @@ pub fn update_tools(s: &mut ModelsState, base: &str, msg: ModelsToolMsg) -> iced
             }
             iced::Task::none()
         }
+        ModelsToolMsg::PickField(field, kind) => {
+            iced::Task::perform(crate::modelpicker::pick(base.to_owned(), kind), move |r| {
+                Message::ModelsTool(ModelsToolMsg::FieldPicked(field, r))
+            })
+        }
+        ModelsToolMsg::FieldPicked(field, Ok(Some(path))) => {
+            match field {
+                "draft_model" => s.opts.draft_model = path,
+                "lora" => s.opts.lora = path,
+                "source" => s.convert.source = path,
+                _ => {}
+            }
+            iced::Task::none()
+        }
+        ModelsToolMsg::FieldPicked(_, Ok(None)) => iced::Task::none(),
+        ModelsToolMsg::FieldPicked(_, Err(e)) => {
+            s.error = Some(e);
+            iced::Task::none()
+        }
         ModelsToolMsg::StartConvert => {
             if s.convert.busy || s.convert.source.trim().is_empty() { return iced::Task::none(); }
             s.convert.busy = true;
@@ -2305,8 +2326,8 @@ pub fn page<'a>(s: &'a ModelsState, t: Tokens, nothing_loaded: bool) -> Element<
             ].spacing(8))
             .push(row![
                 column![text("Speculative").size(11).color(t.muted), opt_input("off / mtp / lookup", &s.opts.speculative, "speculative")].spacing(4).width(Length::Fill),
-                column![text("Draft model").size(11).color(t.muted), opt_input("optional path", &s.opts.draft_model, "draft_model")].spacing(4).width(Length::Fill),
-                column![text("LoRA").size(11).color(t.muted), opt_input("optional adapter", &s.opts.lora, "lora")].spacing(4).width(Length::Fill),
+                column![text("Draft model").size(11).color(t.muted), row![opt_input("optional path", &s.opts.draft_model, "draft_model"), small_button(t, "…", Some(Message::ModelsTool(ModelsToolMsg::PickField("draft_model", "model"))), false)].spacing(4)].spacing(4).width(Length::Fill),
+                column![text("LoRA").size(11).color(t.muted), row![opt_input("optional adapter", &s.opts.lora, "lora"), small_button(t, "…", Some(Message::ModelsTool(ModelsToolMsg::PickField("lora", "file"))), false)].spacing(4)].spacing(4).width(Length::Fill),
                 column![text("Max seqs").size(11).color(t.muted), opt_input("auto", &s.opts.max_seqs, "max_seqs")].spacing(4).width(Length::Fill),
             ].spacing(8))
             .push(row![
@@ -2335,7 +2356,7 @@ pub fn page<'a>(s: &'a ModelsState, t: Tokens, nothing_loaded: bool) -> Element<
     if s.show_convert {
         conv_col = conv_col
             .push(row![
-                column![text("Source folder or GGUF").size(11).color(t.muted), conv_input("/path/to/hf-model-or.gguf", &s.convert.source, "source")].spacing(4).width(Length::Fill),
+                column![text("Source folder or GGUF").size(11).color(t.muted), row![conv_input("/path/to/hf-model-or.gguf", &s.convert.source, "source"), small_button(t, "File…", Some(Message::ModelsTool(ModelsToolMsg::PickField("source", "model"))), false), small_button(t, "Dir…", Some(Message::ModelsTool(ModelsToolMsg::PickField("source", "folder"))), false)].spacing(4)].spacing(4).width(Length::Fill),
                 column![text("Output GGUF (optional)").size(11).color(t.muted), conv_input("auto-named in models dir", &s.convert.output, "output")].spacing(4).width(Length::Fill),
             ].spacing(8))
             .push(row![

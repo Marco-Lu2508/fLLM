@@ -219,77 +219,7 @@ impl TokenizerBundle {
             .filter(|(token, _)| !token.chars().all(char::is_whitespace))
             .map(|(_, id)| *id)
             .collect();
-        let mut eos_ids = ["tokenizer.ggml.eos_token_id", "tokenizer.ggml.eot_token_id"]
-            .into_iter()
-            .filter_map(|key| metadata.get(key).and_then(Value::as_u64))
-            .filter_map(|id| u32::try_from(id).ok())
-            .collect::<Vec<_>>();
-        if let Some(value) = metadata.get("tokenizer.huggingface.eos_token_ids") {
-            let ids = value
-                .as_array()
-                .ok_or("HF EOS token IDs must be an array")?;
-            for value in ids {
-                let id = value
-                    .as_u64()
-                    .and_then(|id| u32::try_from(id).ok())
-                    .filter(|&id| (id as usize) < tokens.len())
-                    .ok_or("HF EOS token ID is outside the vocabulary")?;
-                if !eos_ids.contains(&id) {
-                    eos_ids.push(id);
-                }
-            }
-        }
-        // Chat templates end a turn with a dedicated token that GGUF files often leave out of
-        // `eos_token_id` (llama.cpp calls these end-of-generation tokens). Avoid adding unrelated
-        // tokens (like `<|endoftext|>` when `<|im_end|>` is the configured chat EOS) unless no
-        // explicit EOS is configured or the token actually appears in the chat template.
-        let chat_template = metadata
-            .get("tokenizer.chat_template")
-            .or_else(|| metadata.get("tokenizer.ggml.chat_template"))
-            .and_then(Value::as_str);
-        let had_explicit_eos = !eos_ids.is_empty();
-        for (id, token) in tokens.iter().enumerate() {
-            if END_OF_GENERATION_TOKENS.contains(&token.as_str()) {
-                let template_uses = chat_template.is_some_and(|tpl| tpl.contains(token.as_str()));
-                if !had_explicit_eos || template_uses {
-                    if let Ok(id) = u32::try_from(id) {
-                        if !eos_ids.contains(&id) {
-                            eos_ids.push(id);
-                        }
-                    }
-                }
-            }
-        }
-        if let Some(bad) = eos_ids.iter().find(|&&id| id as usize >= tokens.len()) {
-            return Err(format!(
-                "EOS token ID {bad} is outside the GGUF vocabulary of {} tokens",
-                tokens.len()
-            ));
-        }
-        // `tokenizer.ggml.add_eos_token` is written by the checkpoint converter; it appends the
-        // EOS token on `encode` exactly like llama.cpp does for `add_special` tokenization.
-        let add_eos = metadata
-            .get("tokenizer.ggml.add_eos_token")
-            .and_then(Value::as_bool)
-            .unwrap_or(false)
-            && !eos_ids.is_empty();
-        let eos_ids = if eos_ids.is_empty() { vec![0] } else { eos_ids };
-        let mut bos_ids: Vec<u32> = metadata
-            .get("tokenizer.ggml.bos_token_id")
-            .and_then(Value::as_u64)
-            .and_then(|id| u32::try_from(id).ok())
-            .into_iter()
-            .collect();
-        // Falcon3 files name only EOS = 11 and are prompted with it in front; never treat ordinary
-        // byte-level BPE tokens at ID 11 (such as `,` in Qwen/GPT-2 vocabularies) as BOS.
-        if bos_ids.is_empty()
-            && eos_ids == [11]
-            && special_ids.contains(&11)
-            && metadata.get("tokenizer.ggml.model").and_then(Value::as_str) == Some("gpt2")
-            && tokens.len() > 11
-        {
-            bos_ids.push(11);
-        }
+        let (eos_ids, bos_ids, add_eos) = resolve_eos_bos(&metadata, &tokens, &special_ids)?;
         let add_bos = metadata
             .get("tokenizer.ggml.add_bos_token")
             .and_then(Value::as_bool)
@@ -1333,6 +1263,86 @@ fn plain_call_markers(grammar_bytes: &mut [Vec<u8>], literals: &[&str]) {
     }
 }
 
+/// Resolves `(eos_ids, bos_ids, add_eos)` from GGUF metadata, token strings, and special token IDs.
+fn resolve_eos_bos(
+    metadata: &serde_json::Map<String, Value>,
+    tokens: &[String],
+    special_ids: &[u32],
+) -> Result<(Vec<u32>, Vec<u32>, bool), String> {
+    let mut eos_ids = ["tokenizer.ggml.eos_token_id", "tokenizer.ggml.eot_token_id"]
+        .into_iter()
+        .filter_map(|key| metadata.get(key).and_then(Value::as_u64))
+        .filter_map(|id| u32::try_from(id).ok())
+        .collect::<Vec<_>>();
+    if let Some(value) = metadata.get("tokenizer.huggingface.eos_token_ids") {
+        let ids = value
+            .as_array()
+            .ok_or("HF EOS token IDs must be an array")?;
+        for value in ids {
+            let id = value
+                .as_u64()
+                .and_then(|id| u32::try_from(id).ok())
+                .filter(|&id| (id as usize) < tokens.len())
+                .ok_or("HF EOS token ID is outside the vocabulary")?;
+            if !eos_ids.contains(&id) {
+                eos_ids.push(id);
+            }
+        }
+    }
+    // Chat templates end a turn with a dedicated token that GGUF files often leave out of
+    // `eos_token_id` (llama.cpp calls these end-of-generation tokens). Avoid adding unrelated
+    // tokens (like `<|endoftext|>` when `<|im_end|>` is the configured chat EOS) unless no
+    // explicit EOS is configured or the token actually appears in the chat template.
+    let chat_template = metadata
+        .get("tokenizer.chat_template")
+        .or_else(|| metadata.get("tokenizer.ggml.chat_template"))
+        .and_then(Value::as_str);
+    let had_explicit_eos = !eos_ids.is_empty();
+    for (id, token) in tokens.iter().enumerate() {
+        if END_OF_GENERATION_TOKENS.contains(&token.as_str()) {
+            let template_uses = chat_template.is_some_and(|tpl| tpl.contains(token.as_str()));
+            if !had_explicit_eos || template_uses {
+                if let Ok(id) = u32::try_from(id) {
+                    if !eos_ids.contains(&id) {
+                        eos_ids.push(id);
+                    }
+                }
+            }
+        }
+    }
+    if let Some(bad) = eos_ids.iter().find(|&&id| id as usize >= tokens.len()) {
+        return Err(format!(
+            "EOS token ID {bad} is outside the GGUF vocabulary of {} tokens",
+            tokens.len()
+        ));
+    }
+    // `tokenizer.ggml.add_eos_token` is written by the checkpoint converter; it appends the
+    // EOS token on `encode` exactly like llama.cpp does for `add_special` tokenization.
+    let add_eos = metadata
+        .get("tokenizer.ggml.add_eos_token")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+        && !eos_ids.is_empty();
+    let eos_ids = if eos_ids.is_empty() { vec![0] } else { eos_ids };
+    let mut bos_ids: Vec<u32> = metadata
+        .get("tokenizer.ggml.bos_token_id")
+        .and_then(Value::as_u64)
+        .and_then(|id| u32::try_from(id).ok())
+        .into_iter()
+        .collect();
+    // Falcon3 files name only EOS = 11 and are prompted with it in front; never treat ordinary
+    // byte-level BPE tokens at ID 11 (such as `,` in Qwen/GPT-2 vocabularies) as BOS.
+    if bos_ids.is_empty()
+        && eos_ids == [11]
+        && special_ids.contains(&11)
+        && metadata.get("tokenizer.ggml.model").and_then(Value::as_str) == Some("gpt2")
+        && tokens.len() > 11
+    {
+        bos_ids.push(11);
+    }
+    Ok((eos_ids, bos_ids, add_eos))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1518,5 +1528,55 @@ mod tests {
         assert!(pre_patterns("qwen3_5").is_some());
         assert!(pre_patterns("qwen3.5").is_some());
         assert!(pre_patterns("smollm3").is_some());
+    }
+
+    #[test]
+    fn eos_bos_guards_prevent_comma_bos_and_unused_endoftext_eos() {
+        let mut tokens: Vec<String> = (b'!'..=b'~').map(|b| (b as char).to_string()).collect();
+        assert_eq!(tokens[11], ",");
+        let endo_id = tokens.len() as u32;
+        tokens.push("<|endoftext|>".into());
+        let im_end_id = tokens.len() as u32;
+        tokens.push("<|im_end|>".into());
+
+        // Qwen3.5 case: explicit <|im_end|> EOS, template uses only <|im_end|>, token 11 is ',' (non-special)
+        let specials = [endo_id, im_end_id];
+        let qwen_meta = json!({
+            "tokenizer.ggml.model": "gpt2",
+            "tokenizer.ggml.eos_token_id": im_end_id,
+            "tokenizer.chat_template": "{{ messages }}<|im_end|>",
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let (eos, bos, add_eos) = resolve_eos_bos(&qwen_meta, &tokens, &specials).unwrap();
+        assert_eq!(eos, vec![im_end_id]);
+        assert!(bos.is_empty(), "comma token at ID 11 must never become BOS");
+        assert!(!add_eos);
+
+        // Template explicitly references <|endoftext|> -> it IS included as EOS
+        let mut meta_with_endo = qwen_meta.clone();
+        meta_with_endo.insert("tokenizer.chat_template".into(), json!("{{ messages }}<|im_end|><|endoftext|>"));
+        let (eos, _, _) = resolve_eos_bos(&meta_with_endo, &tokens, &specials).unwrap();
+        assert_eq!(eos, vec![im_end_id, endo_id]);
+
+        // Falcon3 case: gpt2 with only special EOS=11 -> BOS=11 allowed
+        let falcon_meta = json!({
+            "tokenizer.ggml.model": "gpt2",
+            "tokenizer.ggml.eos_token_id": 11,
+            "tokenizer.ggml.add_eos_token": true,
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let falcon_specials = [11u32];
+        let (eos, bos, add_eos) = resolve_eos_bos(&falcon_meta, &tokens, &falcon_specials).unwrap();
+        assert_eq!(eos, vec![11]);
+        assert_eq!(bos, vec![11]);
+        assert!(add_eos);
+
+        // Non-special EOS=11 must still NOT become BOS
+        let (_, bos_plain, _) = resolve_eos_bos(&falcon_meta, &tokens, &[]).unwrap();
+        assert!(bos_plain.is_empty());
     }
 }

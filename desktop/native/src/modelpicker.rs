@@ -189,6 +189,71 @@ pub fn parse_listing(v: &Value) -> Listing {
     }
 }
 
+// ---- Hugging Face files & quantizations (`/api/studio/hf-files`) -----------------------------------------------
+
+/// One GGUF file in a Hugging Face repository.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HfFile {
+    pub filename: String,
+    pub size_bytes: u64,
+    pub quant: String,
+    pub fits: Option<bool>,
+}
+
+/// Extracts `owner/repo` from a Hugging Face reference such as `owner/repo`, `hf://owner/repo:Q4_K_M`,
+/// or `https://huggingface.co/owner/repo/blob/main/model.gguf`.
+pub fn hf_repo_name(input: &str) -> Option<String> {
+    let mut s = input.trim();
+    if s.starts_with(['/', '\\', '~'])
+        || (s.len() >= 2 && s.as_bytes()[1] == b':' && s.as_bytes()[0].is_ascii_alphabetic())
+    {
+        return None;
+    }
+    for prefix in ["https://huggingface.co/", "http://huggingface.co/", "huggingface.co/", "hf://", "hf.co/"] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            s = rest;
+            break;
+        }
+    }
+    let s = s.split('?').next().unwrap_or(s).trim_matches('/');
+    let mut parts = s.split('/');
+    let owner = parts.next()?.trim();
+    let repo_raw = parts.next()?.trim();
+    let repo = repo_raw.split(':').next().unwrap_or(repo_raw).trim();
+    if owner.is_empty() || repo.is_empty() || owner.contains('.') || owner.contains('\\') {
+        return None;
+    }
+    Some(format!("{owner}/{repo}"))
+}
+
+/// Parses `GET /api/studio/hf-files?repo=owner/name`.
+pub fn parse_hf_files(v: &Value) -> Vec<HfFile> {
+    v.get("gguf_files")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|f| {
+                    let filename = f.get("filename").and_then(Value::as_str)?.trim();
+                    if filename.is_empty() {
+                        return None;
+                    }
+                    Some(HfFile {
+                        filename: filename.to_owned(),
+                        size_bytes: f.get("size_bytes").and_then(Value::as_u64).unwrap_or(0),
+                        quant: f.get("quant").and_then(Value::as_str).unwrap_or_default().to_owned(),
+                        fits: f.get("fits").and_then(Value::as_bool),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+pub async fn fetch_hf_files(base: String, repo: String) -> Result<Vec<HfFile>, String> {
+    let v = crate::models::get_json(&base, &format!("/api/studio/hf-files?repo={}", urlencode(&repo))).await?;
+    Ok(parse_hf_files(&v))
+}
+
 // ---- the dialog's state --------------------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Default)]
@@ -201,6 +266,12 @@ pub struct Picker {
     pub listing: Option<Listing>,
     /// What the list of folders says when it has no list (reading, or why it failed).
     pub list_note: String,
+    /// Available GGUF files/quantizations for a Hugging Face repository.
+    pub hf_files_repo: String,
+    pub hf_files: Vec<HfFile>,
+    pub hf_files_busy: bool,
+    pub hf_files_note: String,
+    pub selected_hf_file: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -213,6 +284,8 @@ pub enum MpMsg {
     CheckPath(String),
     Check,
     Checked(String, Result<Facts, String>),
+    HfFilesLoaded(String, Result<Vec<HfFile>, String>),
+    SelectHfFile(String),
     /// The system's dialog for `file` or `folder`.
     Pick(&'static str),
     Picked(Result<Option<String>, String>),
@@ -405,6 +478,59 @@ pub fn view<'a>(t: Tokens, p: &'a Picker) -> Element<'a, Message> {
             }
             body = body.push(cands);
         }
+        if f.kind == "repo" {
+            let mut qcol = column![
+                text("Available GGUF quantizations").size(12).font(Font { weight: iced::font::Weight::Bold, ..Font::default() }),
+            ]
+            .spacing(4);
+            if p.hf_files_busy {
+                qcol = qcol.push(text("Listing repository files…").size(12).color(t.muted));
+            } else if !p.hf_files.is_empty() {
+                let mut list = column![].spacing(2);
+                for hf in &p.hf_files {
+                    let selected = p.selected_hf_file.as_deref() == Some(hf.filename.as_str());
+                    let fit_txt = match hf.fits {
+                        Some(true) => "fits",
+                        Some(false) => "too big",
+                        None => "",
+                    };
+                    let fit_col = match hf.fits {
+                        Some(true) => t.ok,
+                        Some(false) => t.danger,
+                        None => t.muted,
+                    };
+                    let meta = if hf.quant.is_empty() {
+                        format_bytes(hf.size_bytes as f64)
+                    } else {
+                        format!("{} · {}", hf.quant, format_bytes(hf.size_bytes as f64))
+                    };
+                    let label = if selected { format!("● {}", hf.filename) } else { hf.filename.clone() };
+                    list = list.push(
+                        button(
+                            row![
+                                text(label).size(12).font(Font::MONOSPACE).color(if selected { t.primary } else { t.fg }).width(Length::Fill),
+                                text(meta).size(11).color(t.muted),
+                                text(fit_txt).size(11).color(fit_col),
+                            ]
+                            .spacing(8)
+                            .align_y(Alignment::Center),
+                        )
+                        .on_press(mp(MpMsg::SelectHfFile(hf.filename.clone())))
+                        .width(Length::Fill)
+                        .padding([4, 8])
+                        .style(theme::ghost_button(t)),
+                    );
+                }
+                qcol = qcol.push(container(scrollable(list).height(Length::Fixed(180.0))).padding(4).style(move |_| container::Style {
+                    background: Some(iced::Background::Color(t.surface_2)),
+                    border: iced::Border { width: 1.0, color: t.separator, radius: 8.0.into() },
+                    ..Default::default()
+                }));
+            } else if !p.hf_files_note.is_empty() {
+                qcol = qcol.push(text(p.hf_files_note.as_str()).size(12).color(t.muted));
+            }
+            body = body.push(qcol);
+        }
     }
 
     let actions = row![
@@ -423,4 +549,30 @@ pub fn view<'a>(t: Tokens, p: &'a Picker) -> Element<'a, Message> {
         .max_height(680)
         .style(theme::card(t, theme::R_LG, false));
     container(iced::widget::opaque(window)).center_x(Length::Fill).center_y(Length::Fill).width(Length::Fill).height(Length::Fill).padding(24).into()
+}
+
+#[cfg(test)]
+mod hf_tests {
+    use super::*;
+
+    #[test]
+    fn hf_repo_name_handles_urls_prefixes_and_quant_suffixes() {
+        assert_eq!(hf_repo_name("unsloth/Qwen3.5-9B-GGUF").as_deref(), Some("unsloth/Qwen3.5-9B-GGUF"));
+        assert_eq!(hf_repo_name("hf://Nanbeige/Nanbeige4.3-3B-GGUF:Q4_K_M").as_deref(), Some("Nanbeige/Nanbeige4.3-3B-GGUF"));
+        assert_eq!(hf_repo_name("https://huggingface.co/owner/repo/blob/main/m.gguf?download=1").as_deref(), Some("owner/repo"));
+        assert_eq!(hf_repo_name("/local/models/m.gguf"), None);
+    }
+
+    #[test]
+    fn parse_hf_files_reads_gguf_entries_and_skips_empty_names() {
+        let v = json!({"gguf_files": [
+            {"filename": "model-Q4_K_M.gguf", "size_bytes": 5_000_000_000u64, "quant": "Q4_K_M", "fits": true},
+            {"filename": "", "size_bytes": 100},
+            {"filename": "model-Q8_0.gguf", "size_bytes": 9_000_000_000u64, "quant": "Q8_0", "fits": false}
+        ]});
+        let files = parse_hf_files(&v);
+        assert_eq!(files.len(), 2);
+        assert_eq!((files[0].quant.as_str(), files[0].fits), ("Q4_K_M", Some(true)));
+        assert_eq!((files[1].quant.as_str(), files[1].fits), ("Q8_0", Some(false)));
+    }
 }

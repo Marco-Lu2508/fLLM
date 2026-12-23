@@ -10,6 +10,7 @@ use base64::Engine as _;
 use iced::widget::{button, column, container, image as img_widget, row, scrollable, text, text_input, Space};
 use iced::{Alignment, Element, Font, Length, Task};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CreateTab {
@@ -26,6 +27,8 @@ pub enum CreateMsg {
     Prompt(String),
     NegativePrompt(String),
     CheckpointPath(String),
+    PickCheckpoint,
+    CheckpointPicked(Result<Option<String>, String>),
     Size(String),
     Steps(String),
     Cfg(String),
@@ -35,12 +38,18 @@ pub enum CreateMsg {
     Generate,
     Generated(Result<GeneratedMedia, String>),
     GalleryLoaded(Result<Vec<GalleryItem>, String>),
+    ThumbLoaded(String, Result<Vec<u8>, String>),
+    ExportMedia(String),
+    ExportPreview,
+    MediaExported(Result<String, String>),
     DeleteMedia(String),
     ArenaPrompt(String),
     ArenaModelA(String),
     ArenaTempA(String),
     ArenaModelB(String),
     ArenaTempB(String),
+    RefreshArenaModels,
+    ArenaModelsLoaded(Result<Vec<ArenaProviderModel>, String>),
     RunArena,
     ArenaDone(Result<(ArenaSide, ArenaSide), String>),
     ArenaPick(&'static str),
@@ -50,6 +59,10 @@ pub enum CreateMsg {
     RecipeSaveAs(String),
     RecipeSystem(String),
     RecipePath(String),
+    PickRecipeFile,
+    RecipeFilePicked(Result<Option<String>, String>),
+    ExtractRecipeFile,
+    RecipeExtracted(Result<(String, String), String>),
     RecipeText(String),
     BuildRecipe,
     RecipeDone(Result<RecipeOutput, String>),
@@ -57,6 +70,15 @@ pub enum CreateMsg {
     LoadDataset(String),
     DatasetTextLoaded(Result<String, String>),
     DeleteDataset(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArenaProviderModel {
+    pub provider: String,
+    pub provider_name: String,
+    pub id: String,
+    pub spec: String,
+    pub label: String,
 }
 
 #[derive(Debug, Clone)]
@@ -70,12 +92,13 @@ pub struct DatasetItem {
 pub struct GeneratedMedia {
     pub kind: String,
     pub png_bytes: Vec<u8>,
+    pub file: Option<String>,
     pub summary: String,
     pub gif_url: Option<String>,
     pub avi_url: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GalleryItem {
     pub id: String,
     pub file: String,
@@ -83,6 +106,9 @@ pub struct GalleryItem {
     pub prompt: String,
     pub size: String,
     pub family: String,
+    pub url: String,
+    pub preview_url: String,
+    pub avi_url: String,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -116,14 +142,21 @@ pub struct CreateState {
     pub fps: String,
     pub busy: bool,
     pub error: Option<String>,
+    pub media_status: Option<String>,
     pub preview: Option<img_widget::Handle>,
+    pub preview_bytes: Option<Vec<u8>>,
+    pub preview_file: Option<String>,
     pub preview_info: Option<String>,
     pub gallery: Vec<GalleryItem>,
+    pub gallery_thumbs: HashMap<String, img_widget::Handle>,
     pub arena_prompt: String,
     pub arena_model_a: String,
     pub arena_temp_a: String,
     pub arena_model_b: String,
     pub arena_temp_b: String,
+    pub arena_providers: Vec<ArenaProviderModel>,
+    pub arena_models_busy: bool,
+    pub arena_models_note: Option<String>,
     pub arena_blind: bool,
     pub arena_busy: bool,
     pub arena_a: Option<ArenaSide>,
@@ -137,6 +170,8 @@ pub struct CreateState {
     pub recipe_system: String,
     pub recipe_path: String,
     pub recipe_text: String,
+    pub recipe_extract_busy: bool,
+    pub recipe_status: Option<String>,
     pub recipe_busy: bool,
     pub recipe_out: Option<RecipeOutput>,
     pub datasets: Vec<DatasetItem>,
@@ -157,14 +192,21 @@ impl Default for CreateState {
             fps: "12".into(),
             busy: false,
             error: None,
+            media_status: None,
             preview: None,
+            preview_bytes: None,
+            preview_file: None,
             preview_info: None,
             gallery: Vec::new(),
+            gallery_thumbs: HashMap::new(),
             arena_prompt: "Write a concise Rust function that computes top-k softmax probabilities.".into(),
             arena_model_a: "default".into(),
             arena_temp_a: "0.2".into(),
             arena_model_b: "default".into(),
             arena_temp_b: "0.9".into(),
+            arena_providers: Vec::new(),
+            arena_models_busy: false,
+            arena_models_note: None,
             arena_blind: false,
             arena_busy: false,
             arena_a: None,
@@ -178,6 +220,8 @@ impl Default for CreateState {
             recipe_system: String::new(),
             recipe_path: String::new(),
             recipe_text: "Q: How does fLLM run Qwen 4?\nA: fLLM translates Qwen4 GGUFs into its pure-Rust DeltaNet + Hyper-Connection + PLE decoder.\n\nData Recipe Example\nPlace knowledge blocks separated by blank lines to export clean JSONL.".into(),
+            recipe_extract_busy: false,
+            recipe_status: None,
             recipe_busy: false,
             recipe_out: None,
             datasets: Vec::new(),
@@ -193,6 +237,10 @@ pub fn update(state: &mut CreateState, base: &str, msg: CreateMsg) -> Task<Messa
             if matches!(t, CreateTab::Image | CreateTab::Video) {
                 return Task::perform(fetch_gallery(base.to_owned()), |r| Message::Create(CreateMsg::GalleryLoaded(r)));
             }
+            if t == CreateTab::Arena {
+                state.arena_models_busy = true;
+                return Task::perform(fetch_provider_models(base.to_owned()), |r| Message::Create(CreateMsg::ArenaModelsLoaded(r)));
+            }
             if t == CreateTab::Recipes {
                 return Task::perform(fetch_datasets(base.to_owned()), |r| Message::Create(CreateMsg::DatasetsLoaded(r)));
             }
@@ -201,6 +249,18 @@ pub fn update(state: &mut CreateState, base: &str, msg: CreateMsg) -> Task<Messa
         CreateMsg::Prompt(v) => { state.prompt = v; Task::none() }
         CreateMsg::NegativePrompt(v) => { state.negative_prompt = v; Task::none() }
         CreateMsg::CheckpointPath(v) => { state.checkpoint_path = v; Task::none() }
+        CreateMsg::PickCheckpoint => {
+            Task::perform(crate::modelpicker::pick(base.to_owned(), "model"), |r| Message::Create(CreateMsg::CheckpointPicked(r)))
+        }
+        CreateMsg::CheckpointPicked(Ok(Some(path))) => {
+            state.checkpoint_path = path;
+            Task::none()
+        }
+        CreateMsg::CheckpointPicked(Ok(None)) => Task::none(),
+        CreateMsg::CheckpointPicked(Err(e)) => {
+            state.error = Some(e);
+            Task::none()
+        }
         CreateMsg::Size(v) => { state.size = v; Task::none() }
         CreateMsg::Steps(v) => { state.steps = v; Task::none() }
         CreateMsg::Cfg(v) => { state.cfg_scale = v; Task::none() }
@@ -226,6 +286,7 @@ pub fn update(state: &mut CreateState, base: &str, msg: CreateMsg) -> Task<Messa
             }
             state.busy = true;
             state.error = None;
+            state.media_status = None;
             let req = build_media_body(state);
             let is_video = state.tab == CreateTab::Video;
             let url = base.to_owned();
@@ -235,7 +296,9 @@ pub fn update(state: &mut CreateState, base: &str, msg: CreateMsg) -> Task<Messa
             state.busy = false;
             match res {
                 Ok(out) => {
-                    state.preview = Some(img_widget::Handle::from_bytes(out.png_bytes));
+                    state.preview = Some(img_widget::Handle::from_bytes(out.png_bytes.clone()));
+                    state.preview_bytes = Some(out.png_bytes);
+                    state.preview_file = out.file;
                     let extra = match (&out.gif_url, &out.avi_url) {
                         (Some(g), Some(a)) => format!(" · GIF: {g} · AVI: {a}"),
                         _ => String::new(),
@@ -248,12 +311,60 @@ pub fn update(state: &mut CreateState, base: &str, msg: CreateMsg) -> Task<Messa
             Task::none()
         }
         CreateMsg::GalleryLoaded(Ok(items)) => {
+            let mut tasks = Vec::new();
+            for item in items.iter().take(6) {
+                if !state.gallery_thumbs.contains_key(&item.file) {
+                    if let Some(path) = thumb_path_for(item) {
+                        let key = item.file.clone();
+                        let b = base.to_owned();
+                        tasks.push(Task::perform(fetch_bytes(b, path), move |r| {
+                            Message::Create(CreateMsg::ThumbLoaded(key.clone(), r))
+                        }));
+                    }
+                }
+            }
+            // Drop cached thumbs for deleted entries so memory stays bounded.
+            state.gallery_thumbs.retain(|k, _| items.iter().any(|it| it.file == *k));
             state.gallery = items;
-            Task::none()
+            Task::batch(tasks)
         }
         CreateMsg::GalleryLoaded(Err(_)) => Task::none(),
+        CreateMsg::ThumbLoaded(file, Ok(bytes)) => {
+            state.gallery_thumbs.insert(file, img_widget::Handle::from_bytes(bytes));
+            Task::none()
+        }
+        CreateMsg::ThumbLoaded(_, Err(_)) => Task::none(),
+        CreateMsg::ExportMedia(file) => {
+            state.error = None;
+            state.media_status = None;
+            Task::perform(download_media_to_disk(base.to_owned(), file), |r| Message::Create(CreateMsg::MediaExported(r)))
+        }
+        CreateMsg::ExportPreview => {
+            state.error = None;
+            state.media_status = None;
+            let Some(bytes) = state.preview_bytes.clone() else {
+                return Task::none();
+            };
+            let name = state
+                .preview_file
+                .clone()
+                .filter(|f| !f.trim().is_empty())
+                .unwrap_or_else(|| "fllm_preview.png".to_owned());
+            Task::perform(async move { save_media_bytes(&downloads_dir(), &name, &bytes) }, |r| {
+                Message::Create(CreateMsg::MediaExported(r))
+            })
+        }
+        CreateMsg::MediaExported(Ok(path)) => {
+            state.media_status = Some(format!("Saved to {path}"));
+            Task::none()
+        }
+        CreateMsg::MediaExported(Err(e)) => {
+            state.error = Some(e);
+            Task::none()
+        }
         CreateMsg::DeleteMedia(file) => {
             let url = base.to_owned();
+            state.gallery_thumbs.remove(&file);
             Task::perform(delete_gallery_item(url, file), |r| Message::Create(CreateMsg::GalleryLoaded(r)))
         }
         CreateMsg::ArenaPrompt(v) => { state.arena_prompt = v; Task::none() }
@@ -261,6 +372,29 @@ pub fn update(state: &mut CreateState, base: &str, msg: CreateMsg) -> Task<Messa
         CreateMsg::ArenaTempA(v) => { state.arena_temp_a = v; Task::none() }
         CreateMsg::ArenaModelB(v) => { state.arena_model_b = v; Task::none() }
         CreateMsg::ArenaTempB(v) => { state.arena_temp_b = v; Task::none() }
+        CreateMsg::RefreshArenaModels => {
+            if state.arena_models_busy {
+                return Task::none();
+            }
+            state.arena_models_busy = true;
+            state.arena_models_note = None;
+            Task::perform(fetch_provider_models(base.to_owned()), |r| Message::Create(CreateMsg::ArenaModelsLoaded(r)))
+        }
+        CreateMsg::ArenaModelsLoaded(Ok(models)) => {
+            state.arena_models_busy = false;
+            state.arena_models_note = Some(if models.is_empty() {
+                "No cloud/external provider models configured. Configure them in Settings -> Providers or use 'default' for the loaded local model.".into()
+            } else {
+                format!("{} external provider model(s) ready — click a chip below to assign Side A or Side B.", models.len())
+            });
+            state.arena_providers = models;
+            Task::none()
+        }
+        CreateMsg::ArenaModelsLoaded(Err(e)) => {
+            state.arena_models_busy = false;
+            state.arena_models_note = Some(format!("Could not load provider models: {e}"));
+            Task::none()
+        }
         CreateMsg::ArenaBlind(v) => { state.arena_blind = v; Task::none() }
         CreateMsg::RunArena => {
             if state.arena_busy || state.arena_prompt.trim().is_empty() {
@@ -311,6 +445,40 @@ pub fn update(state: &mut CreateState, base: &str, msg: CreateMsg) -> Task<Messa
         CreateMsg::RecipeSaveAs(v) => { state.recipe_save_as = v; Task::none() }
         CreateMsg::RecipeSystem(v) => { state.recipe_system = v; Task::none() }
         CreateMsg::RecipePath(v) => { state.recipe_path = v; Task::none() }
+        CreateMsg::PickRecipeFile => {
+            Task::perform(crate::modelpicker::pick(base.to_owned(), "file"), |r| Message::Create(CreateMsg::RecipeFilePicked(r)))
+        }
+        CreateMsg::RecipeFilePicked(Ok(Some(path))) => {
+            state.recipe_path = path;
+            state.recipe_status = None;
+            Task::none()
+        }
+        CreateMsg::RecipeFilePicked(Ok(None)) => Task::none(),
+        CreateMsg::RecipeFilePicked(Err(e)) => {
+            state.error = Some(e);
+            Task::none()
+        }
+        CreateMsg::ExtractRecipeFile => {
+            if state.recipe_extract_busy || state.recipe_path.trim().is_empty() {
+                return Task::none();
+            }
+            state.recipe_extract_busy = true;
+            state.error = None;
+            state.recipe_status = None;
+            let path = state.recipe_path.trim().to_owned();
+            Task::perform(extract_recipe_file(base.to_owned(), path), |r| Message::Create(CreateMsg::RecipeExtracted(r)))
+        }
+        CreateMsg::RecipeExtracted(Ok((text, note))) => {
+            state.recipe_extract_busy = false;
+            state.recipe_text = text;
+            state.recipe_status = Some(note);
+            Task::none()
+        }
+        CreateMsg::RecipeExtracted(Err(e)) => {
+            state.recipe_extract_busy = false;
+            state.error = Some(e);
+            Task::none()
+        }
         CreateMsg::RecipeText(v) => { state.recipe_text = v; Task::none() }
         CreateMsg::BuildRecipe => {
             if state.recipe_busy {
@@ -388,6 +556,59 @@ pub fn build_media_body(state: &CreateState) -> Value {
     body
 }
 
+/// Relative server URL of the PNG thumbnail for a gallery item, if any.
+pub fn thumb_path_for(item: &GalleryItem) -> Option<String> {
+    if !item.preview_url.trim().is_empty() {
+        return Some(item.preview_url.clone());
+    }
+    if item.kind == "image" && !item.url.trim().is_empty() {
+        return Some(item.url.clone());
+    }
+    if item.kind == "image" && !item.file.trim().is_empty() {
+        return Some(format!("/api/studio/media/file/{}", crate::modelpicker::urlencode(&item.file)));
+    }
+    None
+}
+
+fn downloads_dir() -> std::path::PathBuf {
+    dirs::download_dir().or_else(dirs::home_dir).unwrap_or_else(|| std::path::PathBuf::from("."))
+}
+
+/// Writes `bytes` into `dir/name`, stripping any directory components from `name`.
+pub fn save_media_bytes(dir: &std::path::Path, name: &str, bytes: &[u8]) -> Result<String, String> {
+    let clean = std::path::Path::new(name)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty() && !s.contains(".."))
+        .ok_or_else(|| "invalid filename".to_owned())?;
+    std::fs::create_dir_all(dir).map_err(|e| format!("cannot create folder {}: {e}", dir.display()))?;
+    let path = dir.join(clean);
+    std::fs::write(&path, bytes).map_err(|e| format!("cannot save {}: {e}", path.display()))?;
+    Ok(path.display().to_string())
+}
+
+async fn fetch_bytes(base: String, rel_path: String) -> Result<Vec<u8>, String> {
+    let url = if rel_path.starts_with("http://") || rel_path.starts_with("https://") {
+        rel_path
+    } else {
+        format!("{base}{rel_path}")
+    };
+    let resp = reqwest::Client::new()
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| format!("no server at {base}: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("the server answered {}", resp.status()));
+    }
+    resp.bytes().await.map(|b| b.to_vec()).map_err(|e| e.to_string())
+}
+
+async fn download_media_to_disk(base: String, file: String) -> Result<String, String> {
+    let bytes = fetch_bytes(base, format!("/api/studio/media/file/{}", crate::modelpicker::urlencode(&file))).await?;
+    save_media_bytes(&downloads_dir(), &file, &bytes)
+}
+
 async fn run_generate(base: String, video: bool, body: Value) -> Result<GeneratedMedia, String> {
     let endpoint = if video { "/v1/videos/generations" } else { "/v1/images/generations" };
     let v = crate::models::post(&base, endpoint, body).await?;
@@ -406,6 +627,11 @@ async fn run_generate(base: String, video: bool, body: Value) -> Result<Generate
     let dev = first.get("device").and_then(Value::as_str).unwrap_or("auto");
     let ms = first.get("elapsed_ms").and_then(Value::as_u64).unwrap_or(0);
     let seed = first.get("seed").and_then(Value::as_u64).unwrap_or(0);
+    let file = first
+        .get("url")
+        .and_then(Value::as_str)
+        .and_then(|u| u.rsplit('/').next())
+        .map(str::to_owned);
     let summary = if video {
         let frames = first.get("frames").and_then(Value::as_u64).unwrap_or(0);
         let fps = first.get("fps").and_then(Value::as_u64).unwrap_or(0);
@@ -416,6 +642,7 @@ async fn run_generate(base: String, video: bool, body: Value) -> Result<Generate
     Ok(GeneratedMedia {
         kind: if video { "video".into() } else { "image".into() },
         png_bytes,
+        file,
         summary,
         gif_url: first.get("url").and_then(Value::as_str).map(str::to_owned),
         avi_url: first.get("avi_url").and_then(Value::as_str).map(str::to_owned),
@@ -437,6 +664,9 @@ async fn fetch_gallery(base: String) -> Result<Vec<GalleryItem>, String> {
             prompt: it["prompt"].as_str().unwrap_or_default().to_owned(),
             size: format!("{}x{}", it["width"].as_u64().unwrap_or(0), it["height"].as_u64().unwrap_or(0)),
             family: it["family"].as_str().unwrap_or_default().to_owned(),
+            url: it["url"].as_str().unwrap_or_default().to_owned(),
+            preview_url: it["preview_url"].as_str().unwrap_or_default().to_owned(),
+            avi_url: it["avi_url"].as_str().unwrap_or_default().to_owned(),
         })
         .collect();
     Ok(items)
@@ -455,18 +685,73 @@ async fn delete_gallery_item(base: String, file: String) -> Result<Vec<GalleryIt
     fetch_gallery(base).await
 }
 
-async fn call_arena_one(base: String, label: String, model: String, temp: f64, prompt: String) -> Result<ArenaSide, String> {
-    let started = std::time::Instant::now();
-    let mut body = json!({
+/// Parses `GET /api/studio/providers/models` into selectable Arena entries.
+pub fn parse_provider_models(v: &Value) -> Vec<ArenaProviderModel> {
+    v.get("models")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|m| {
+                    let provider = m.get("provider").and_then(Value::as_str)?.trim();
+                    let id = m.get("id").and_then(Value::as_str)?.trim();
+                    if provider.is_empty() || id.is_empty() {
+                        return None;
+                    }
+                    let provider_name = m
+                        .get("provider_name")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or(provider);
+                    Some(ArenaProviderModel {
+                        provider: provider.to_owned(),
+                        provider_name: provider_name.to_owned(),
+                        id: id.to_owned(),
+                        spec: format!("provider:{provider}:{id}"),
+                        label: format!("{provider_name} · {id}"),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Resolves an Arena model specifier into `(endpoint_path, request_body)`.
+/// Values starting with `provider:<provider_id>:<model_id>` route through `/api/studio/providers/chat`;
+/// everything else goes to the local `/v1/chat/completions` server.
+pub fn arena_request_spec(model: &str, temp: f64, prompt: &str) -> (&'static str, Value) {
+    let trimmed = model.trim();
+    let mut inner = json!({
         "messages": [{"role": "user", "content": prompt}],
         "temperature": temp,
         "max_tokens": 512,
         "stream": false
     });
-    if !model.trim().is_empty() && model.trim() != "default" {
-        body["model"] = json!(model.trim());
+    if let Some(rest) = trimmed.strip_prefix("provider:") {
+        if let Some((provider_id, model_id)) = rest.split_once(':') {
+            if !provider_id.is_empty() && !model_id.is_empty() {
+                inner["model"] = json!(model_id);
+                return (
+                    "/api/studio/providers/chat",
+                    json!({ "provider": provider_id, "request": inner }),
+                );
+            }
+        }
     }
-    let resp = crate::models::post(&base, "/v1/chat/completions", body).await?;
+    if !trimmed.is_empty() && trimmed != "default" {
+        inner["model"] = json!(trimmed);
+    }
+    ("/v1/chat/completions", inner)
+}
+
+async fn fetch_provider_models(base: String) -> Result<Vec<ArenaProviderModel>, String> {
+    let v = crate::models::get_json(&base, "/api/studio/providers/models").await?;
+    Ok(parse_provider_models(&v))
+}
+
+async fn call_arena_one(base: String, label: String, model: String, temp: f64, prompt: String) -> Result<ArenaSide, String> {
+    let started = std::time::Instant::now();
+    let (endpoint, body) = arena_request_spec(&model, temp, &prompt);
+    let resp = crate::models::post(&base, endpoint, body).await?;
     let text = resp
         .pointer("/choices/0/message/content")
         .and_then(Value::as_str)
@@ -491,6 +776,51 @@ async fn run_arena(
         call_arena_one(base, format!("Side B ({mb}, T={tb:.2})"), mb, tb, prompt),
     );
     Ok((ra?, rb?))
+}
+
+/// Formats a human-readable summary of `/api/studio/extract`.
+pub fn format_extract_status(name: &str, v: &Value) -> String {
+    let pages = v.get("pages").and_then(Value::as_u64);
+    let truncated = v.get("truncated").and_then(Value::as_bool).unwrap_or(false);
+    let chars = v.get("text").and_then(Value::as_str).map(|s| s.len()).unwrap_or(0);
+    let mut parts = vec![format!("Extracted {chars} chars from {name}")];
+    if let Some(p) = pages {
+        parts.push(format!("{p} page(s)"));
+    }
+    if truncated {
+        parts.push("truncated to server limit".into());
+    }
+    parts.join(" · ")
+}
+
+async fn extract_recipe_file(base: String, path: String) -> Result<(String, String), String> {
+    let bytes = std::fs::read(&path).map_err(|e| format!("cannot read {path}: {e}"))?;
+    let name = std::path::Path::new(&path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("document.txt")
+        .to_owned();
+    let url = format!("{base}/api/studio/extract?name={}", crate::modelpicker::urlencode(&name));
+    let resp = reqwest::Client::new()
+        .post(url)
+        .body(bytes)
+        .send()
+        .await
+        .map_err(|e| format!("no server at {base}: {e}"))?;
+    let status = resp.status();
+    let data: Value = resp.json().await.unwrap_or(Value::Null);
+    if !status.is_success() {
+        let msg = data
+            .pointer("/error/message")
+            .and_then(Value::as_str)
+            .or_else(|| data.get("error").and_then(Value::as_str));
+        return Err(msg.map(str::to_string).unwrap_or_else(|| format!("extract failed ({status})")));
+    }
+    let text = data.get("text").and_then(Value::as_str).unwrap_or_default().to_owned();
+    if text.trim().is_empty() {
+        return Err(format!("no text could be extracted from {name}"));
+    }
+    Ok((text, format_extract_status(&name, &data)))
 }
 
 async fn run_recipe(base: String, body: Value) -> Result<RecipeOutput, String> {
@@ -631,8 +961,13 @@ fn media_view<'a>(state: &'a CreateState, t: Tokens) -> Element<'a, Message> {
         row![
             input_field(t, "Negative prompt", &state.negative_prompt, CreateMsg::NegativePrompt),
             input_field(t, "Checkpoint path (empty = built-in Flow DiT)", &state.checkpoint_path, CreateMsg::CheckpointPath),
+            button(text("Browse…").size(12).color(t.fg_soft))
+                .on_press(Message::Create(CreateMsg::PickCheckpoint))
+                .padding([8, 12])
+                .style(theme::secondary_button(t)),
         ]
-        .spacing(10),
+        .spacing(10)
+        .align_y(Alignment::Center),
         row![
             column![text("Size").size(11).color(t.muted), input_field(t, "512x512", &state.size, CreateMsg::Size)].spacing(4).width(Length::Fill),
             column![text("Steps").size(11).color(t.muted), input_field(t, "8", &state.steps, CreateMsg::Steps)].spacing(4).width(80),
@@ -666,6 +1001,9 @@ fn media_view<'a>(state: &'a CreateState, t: Tokens) -> Element<'a, Message> {
         .padding([10, 18])
         .style(theme::primary_button(t));
     controls = controls.push(go_btn);
+    if let Some(status) = &state.media_status {
+        controls = controls.push(text(status.as_str()).size(12).color(t.ok));
+    }
 
     let form_card = card(
         t,
@@ -681,6 +1019,14 @@ fn media_view<'a>(state: &'a CreateState, t: Tokens) -> Element<'a, Message> {
         if let Some(info) = &state.preview_info {
             inner = inner.push(text(info.as_str()).size(12).color(t.muted));
         }
+        if state.preview_bytes.is_some() {
+            inner = inner.push(
+                button(text("Save PNG to Downloads").size(12).color(t.fg_soft))
+                    .on_press(Message::Create(CreateMsg::ExportPreview))
+                    .padding([6, 12])
+                    .style(theme::secondary_button(t)),
+            );
+        }
         card(t, "Preview", inner.into())
     } else {
         card(
@@ -693,32 +1039,106 @@ fn media_view<'a>(state: &'a CreateState, t: Tokens) -> Element<'a, Message> {
         )
     };
 
-    let gallery_rows = state.gallery.iter().take(6).fold(column![].spacing(6), |col, g| {
-        col.push(
-            row![
-                text(format!("[{}] {} ({}) · {}", g.kind, g.size, g.family, g.prompt))
-                    .size(12)
-                    .color(t.fg_soft)
-                    .width(Length::Fill),
-                button(text("Delete").size(11).color(t.danger))
-                    .on_press(Message::Create(CreateMsg::DeleteMedia(g.file.clone())))
-                    .padding([4, 8])
-                    .style(theme::secondary_button(t)),
-            ]
-            .align_y(Alignment::Center),
-        )
-    });
+    let gallery_rows: Element<'_, Message> = if state.gallery.is_empty() {
+        text("No generated images or videos yet.").size(12).color(t.muted).into()
+    } else {
+        state
+            .gallery
+            .iter()
+            .take(6)
+            .fold(column![].spacing(8), |col, g| {
+                let thumb: Element<'_, Message> = if let Some(handle) = state.gallery_thumbs.get(&g.file) {
+                    img_widget(handle.clone()).width(Length::Fixed(64.0)).height(Length::Fixed(64.0)).into()
+                } else {
+                    container(text(if g.kind == "video" { "VID" } else { "IMG" }).size(10).color(t.muted))
+                        .center_x(Length::Fixed(64.0))
+                        .center_y(Length::Fixed(64.0))
+                        .style(theme::inset(t))
+                        .into()
+                };
+                let mut btns = row![].spacing(6).align_y(Alignment::Center);
+                if !g.file.is_empty() {
+                    btns = btns.push(
+                        button(text("Save").size(11).color(t.fg_soft))
+                            .on_press(Message::Create(CreateMsg::ExportMedia(g.file.clone())))
+                            .padding([4, 8])
+                            .style(theme::secondary_button(t)),
+                    );
+                }
+                if !g.avi_url.is_empty() {
+                    if let Some(avi_file) = g.avi_url.rsplit('/').next().filter(|s| !s.is_empty()) {
+                        btns = btns.push(
+                            button(text("Save AVI").size(11).color(t.fg_soft))
+                                .on_press(Message::Create(CreateMsg::ExportMedia(avi_file.to_owned())))
+                                .padding([4, 8])
+                                .style(theme::secondary_button(t)),
+                        );
+                    }
+                }
+                btns = btns.push(
+                    button(text("Delete").size(11).color(t.danger))
+                        .on_press(Message::Create(CreateMsg::DeleteMedia(g.file.clone())))
+                        .padding([4, 8])
+                        .style(theme::secondary_button(t)),
+                );
+                col.push(
+                    row![
+                        thumb,
+                        column![
+                            text(format!("[{}] {} ({})", g.kind, g.size, g.family)).size(12).color(t.fg),
+                            text(g.prompt.as_str()).size(11).color(t.muted),
+                        ]
+                        .spacing(2)
+                        .width(Length::Fill),
+                        btns,
+                    ]
+                    .spacing(10)
+                    .align_y(Alignment::Center),
+                )
+            })
+            .into()
+    };
 
     column![
         form_card,
         preview_card,
-        card(t, "Recent Creations", gallery_rows.into()),
+        card(t, "Recent Creations", gallery_rows),
     ]
     .spacing(14)
     .into()
 }
 
 fn arena_view<'a>(state: &'a CreateState, t: Tokens) -> Element<'a, Message> {
+    let mut provider_rows = column![].spacing(6);
+    if let Some(note) = &state.arena_models_note {
+        provider_rows = provider_rows.push(text(note.as_str()).size(11).color(t.muted));
+    }
+    if !state.arena_providers.is_empty() {
+        let mut chips = row![].spacing(6);
+        for pm in state.arena_providers.iter().take(6) {
+            chips = chips.push(
+                container(
+                    row![
+                        text(pm.label.as_str()).size(11).color(t.fg_soft),
+                        button(text("A").size(10).color(t.primary))
+                            .on_press(Message::Create(CreateMsg::ArenaModelA(pm.spec.clone())))
+                            .padding([2, 6])
+                            .style(theme::secondary_button(t)),
+                        button(text("B").size(10).color(t.primary))
+                            .on_press(Message::Create(CreateMsg::ArenaModelB(pm.spec.clone())))
+                            .padding([2, 6])
+                            .style(theme::secondary_button(t)),
+                    ]
+                    .spacing(4)
+                    .align_y(Alignment::Center),
+                )
+                .padding([3, 6])
+                .style(theme::inset(t)),
+            );
+        }
+        provider_rows = provider_rows.push(chips.wrap());
+    }
+
     let setup = card(
         t,
         "Side-by-Side Model & Sampling Arena",
@@ -726,7 +1146,7 @@ fn arena_view<'a>(state: &'a CreateState, t: Tokens) -> Element<'a, Message> {
             input_field(t, "Enter prompt to race Side A vs Side B…", &state.arena_prompt, CreateMsg::ArenaPrompt),
             row![
                 column![
-                    text("Side A Model").size(11).color(t.muted),
+                    text("Side A Model ('default', local id, or provider:id:model)").size(11).color(t.muted),
                     input_field(t, "default", &state.arena_model_a, CreateMsg::ArenaModelA),
                     text("Temp A").size(11).color(t.muted),
                     input_field(t, "0.2", &state.arena_temp_a, CreateMsg::ArenaTempA),
@@ -734,7 +1154,7 @@ fn arena_view<'a>(state: &'a CreateState, t: Tokens) -> Element<'a, Message> {
                 .spacing(6)
                 .width(Length::Fill),
                 column![
-                    text("Side B Model").size(11).color(t.muted),
+                    text("Side B Model ('default', local id, or provider:id:model)").size(11).color(t.muted),
                     input_field(t, "default", &state.arena_model_b, CreateMsg::ArenaModelB),
                     text("Temp B").size(11).color(t.muted),
                     input_field(t, "0.9", &state.arena_temp_b, CreateMsg::ArenaTempB),
@@ -743,6 +1163,7 @@ fn arena_view<'a>(state: &'a CreateState, t: Tokens) -> Element<'a, Message> {
                 .width(Length::Fill),
             ]
             .spacing(12),
+            provider_rows,
             row![
                 button(text(if state.arena_busy { "Running Arena…" } else { "Race Both Sides" }).size(14).color(t.on_primary))
                     .on_press_maybe((!state.arena_busy).then_some(Message::Create(CreateMsg::RunArena)))
@@ -751,6 +1172,10 @@ fn arena_view<'a>(state: &'a CreateState, t: Tokens) -> Element<'a, Message> {
                 button(text(if state.arena_blind { "Blind A/B: On" } else { "Blind A/B: Off" }).size(13).color(t.fg_soft))
                     .on_press(Message::Create(CreateMsg::ArenaBlind(!state.arena_blind)))
                     .padding([9, 14])
+                    .style(theme::secondary_button(t)),
+                button(text(if state.arena_models_busy { "Loading models…" } else { "Refresh provider models" }).size(12).color(t.fg_soft))
+                    .on_press_maybe((!state.arena_models_busy).then_some(Message::Create(CreateMsg::RefreshArenaModels)))
+                    .padding([9, 12])
                     .style(theme::secondary_button(t)),
             ]
             .spacing(10),
@@ -810,29 +1235,46 @@ fn arena_view<'a>(state: &'a CreateState, t: Tokens) -> Element<'a, Message> {
 }
 
 fn recipe_view<'a>(state: &'a CreateState, t: Tokens) -> Element<'a, Message> {
-    let form = card(
-        t,
-        "Fine-Tuning Data Recipes (.jsonl Builder)",
-        column![
-            row![
-                column![text("Format (chatml | alpaca | sharegpt)").size(11).color(t.muted), input_field(t, "chatml", &state.recipe_format, CreateMsg::RecipeFormat)].spacing(4).width(Length::Fill),
-                column![text("Save JSONL Name").size(11).color(t.muted), input_field(t, "custom_dataset.jsonl", &state.recipe_save_as, CreateMsg::RecipeSaveAs)].spacing(4).width(Length::Fill),
-            ]
-            .spacing(10),
-            text("Optional System Prompt").size(11).color(t.muted),
-            input_field(t, "You are a helpful assistant.", &state.recipe_system, CreateMsg::RecipeSystem),
-            text("Optional Input File Path (.pdf, .docx, .md, .txt, .json — leave blank to use text below)").size(11).color(t.muted),
-            input_field(t, "/path/to/notes.md", &state.recipe_path, CreateMsg::RecipePath),
-            text("Source Q&A / TAB Pairs / Knowledge Blocks (blank line separates examples)").size(11).color(t.muted),
-            input_field(t, "Q: ... / A: ... or prompt<TAB>completion (blank line separates blocks)", &state.recipe_text, CreateMsg::RecipeText),
+    let path_row = row![
+        input_field(t, "/path/to/notes.pdf", &state.recipe_path, CreateMsg::RecipePath),
+        button(text("Browse…").size(12).color(t.fg_soft))
+            .on_press(Message::Create(CreateMsg::PickRecipeFile))
+            .padding([8, 12])
+            .style(theme::secondary_button(t)),
+        button(text(if state.recipe_extract_busy { "Extracting…" } else { "Extract text" }).size(12).color(t.fg_soft))
+            .on_press_maybe((!state.recipe_extract_busy && !state.recipe_path.trim().is_empty()).then_some(Message::Create(CreateMsg::ExtractRecipeFile)))
+            .padding([8, 12])
+            .style(theme::secondary_button(t)),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center);
+
+    let mut form_col = column![
+        row![
+            column![text("Format (chatml | alpaca | sharegpt)").size(11).color(t.muted), input_field(t, "chatml", &state.recipe_format, CreateMsg::RecipeFormat)].spacing(4).width(Length::Fill),
+            column![text("Save JSONL Name").size(11).color(t.muted), input_field(t, "custom_dataset.jsonl", &state.recipe_save_as, CreateMsg::RecipeSaveAs)].spacing(4).width(Length::Fill),
+        ]
+        .spacing(10),
+        text("Optional System Prompt").size(11).color(t.muted),
+        input_field(t, "You are a helpful assistant.", &state.recipe_system, CreateMsg::RecipeSystem),
+        text("Optional Input File Path (.pdf, .docx, .md, .txt, .json — click Extract text to inspect or leave blank to use text below)").size(11).color(t.muted),
+        path_row,
+    ]
+    .spacing(10);
+    if let Some(status) = &state.recipe_status {
+        form_col = form_col.push(text(status.as_str()).size(12).color(t.ok));
+    }
+    form_col = form_col
+        .push(text("Source Q&A / TAB Pairs / Knowledge Blocks (blank line separates examples)").size(11).color(t.muted))
+        .push(input_field(t, "Q: ... / A: ... or prompt<TAB>completion (blank line separates blocks)", &state.recipe_text, CreateMsg::RecipeText))
+        .push(
             button(text(if state.recipe_busy { "Building Dataset…" } else { "Build .jsonl Dataset Recipe" }).size(14).color(t.on_primary))
                 .on_press_maybe((!state.recipe_busy).then_some(Message::Create(CreateMsg::BuildRecipe)))
                 .padding([9, 18])
                 .style(theme::primary_button(t)),
-        ]
-        .spacing(10)
-        .into(),
-    );
+        );
+
+    let form = card(t, "Fine-Tuning Data Recipes (.jsonl Builder)", form_col.into());
 
     let out_card: Element<'_, Message> = if let Some(out) = &state.recipe_out {
         card(
@@ -849,7 +1291,7 @@ fn recipe_view<'a>(state: &'a CreateState, t: Tokens) -> Element<'a, Message> {
         card(
             t,
             "Generated Recipe",
-            text("Convert local markdown, notes, or Q&A text into clean ChatML / Alpaca / ShareGPT .jsonl datasets without Python.").size(13).color(t.muted).into(),
+            text("Convert local markdown, notes, PDFs, or Q&A text into clean ChatML / Alpaca / ShareGPT .jsonl datasets without Python.").size(13).color(t.muted).into(),
         )
     };
 
@@ -908,5 +1350,64 @@ mod tests {
         assert_eq!(s.steps, "16");
         let _ = update(&mut s, "http://127.0.0.1:9", CreateMsg::ArenaBlind(true));
         assert!(s.arena_blind);
+    }
+
+    #[test]
+    fn gallery_thumb_path_prefers_preview_url_then_image_url_then_file() {
+        let vid = GalleryItem {
+            id: "1".into(),
+            file: "clip.gif".into(),
+            kind: "video".into(),
+            prompt: "p".into(),
+            size: "512x512".into(),
+            family: "flow".into(),
+            url: "/api/studio/media/file/clip.gif".into(),
+            preview_url: "/api/studio/media/file/clip.png".into(),
+            avi_url: "/api/studio/media/file/clip.avi".into(),
+        };
+        assert_eq!(thumb_path_for(&vid).as_deref(), Some("/api/studio/media/file/clip.png"));
+        let img = GalleryItem { preview_url: String::new(), kind: "image".into(), url: String::new(), file: "a b.png".into(), ..vid.clone() };
+        assert_eq!(thumb_path_for(&img).as_deref(), Some("/api/studio/media/file/a%20b.png"));
+        let vid_no_preview = GalleryItem { preview_url: String::new(), ..vid };
+        assert_eq!(thumb_path_for(&vid_no_preview), None);
+    }
+
+    #[test]
+    fn save_media_bytes_strips_traversal_and_writes_clean_file() {
+        let dir = std::env::temp_dir().join(format!("fllm-media-export-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let saved = save_media_bytes(&dir, "../evil/shot.png", b"PNG").unwrap();
+        assert!(saved.ends_with("shot.png"));
+        assert_eq!(std::fs::read(&saved).unwrap(), b"PNG");
+        assert!(save_media_bytes(&dir, "..", b"PNG").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn arena_routes_provider_models_and_parses_provider_list() {
+        let list = json!({"models": [
+            {"provider": "openrouter", "provider_name": "OpenRouter", "id": "qwen/qwen3-coder"},
+            {"provider": "", "id": "bad"},
+            {"provider": "openai", "id": "gpt-4o-mini"}
+        ]});
+        let parsed = parse_provider_models(&list);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].spec, "provider:openrouter:qwen/qwen3-coder");
+        assert_eq!(parsed[1].label, "openai · gpt-4o-mini");
+
+        let (ep_cloud, body_cloud) = arena_request_spec("provider:openrouter:qwen/qwen3-coder", 0.3, "hi");
+        assert_eq!(ep_cloud, "/api/studio/providers/chat");
+        assert_eq!(body_cloud["provider"], "openrouter");
+        assert_eq!(body_cloud["request"]["model"], "qwen/qwen3-coder");
+
+        let (ep_local, body_local) = arena_request_spec("default", 0.7, "hi");
+        assert_eq!(ep_local, "/v1/chat/completions");
+        assert!(body_local.get("model").is_none());
+    }
+
+    #[test]
+    fn format_extract_status_reports_chars_pages_and_truncation() {
+        let msg = format_extract_status("spec.pdf", &json!({"text": "hello", "pages": 3, "truncated": true}));
+        assert_eq!(msg, "Extracted 5 chars from spec.pdf · 3 page(s) · truncated to server limit");
     }
 }
