@@ -567,15 +567,18 @@
             <div id="createPane-image" style="display:flex;flex-direction:column;gap:12px;">
               <div class="app-card">
                 <div class="app-card-title">Pure-Rust Image Generation (Diffusers Checkpoint Required)</div>
-                <p class="app-item-desc">Runs natively inside <code>fllm-rs</code> without Python using all weights of a real diffusers checkpoint. Supported: <code>Tongyi-MAI/Z-Image-Turbo</code> (local directory or Hugging Face repo id). There is no built-in formula fallback.</p>
+                <p class="app-item-desc">Runs natively inside <code>fllm-rs</code> without Python. Accepts a diffusers directory, a single <code>.safetensors</code> (ComfyUI/BFL/FP8), or a <code>.gguf</code> file (local path, <code>owner/repo:file</code>, or <code>hf://owner/repo/file</code>). Family is auto-detected from tensor names &amp; shapes; missing encoders/VAE use documented ungated defaults.</p>
                 <div style="display:flex;flex-direction:column;gap:8px;margin-top:8px;">
                   <input type="text" id="imgPrompt" class="ui-input" placeholder="Prompt: cinematic mountain lake at golden hour, volumetric mist">
                   <input type="text" id="imgNegPrompt" class="ui-input" placeholder="Negative prompt (optional; ignored when CFG scale is 0)">
                   <div style="display:flex;gap:8px;flex-wrap:wrap;">
                     <select id="imgPresetSel" class="ui-select" style="flex:1;min-width:180px;">
                       <option value="Tongyi-MAI/Z-Image-Turbo">Tongyi-MAI/Z-Image-Turbo (Diffusers)</option>
+                      <option value="jayn7/Z-Image-Turbo-GGUF:z_image_turbo-Q4_K_M.gguf">Z-Image-Turbo Q4_K_M (GGUF)</option>
+                      <option value="Comfy-Org/z_image_turbo:split_files/diffusion_models/z_image_turbo_bf16.safetensors">Z-Image-Turbo BF16 (ComfyUI ST)</option>
+                      <option value="city96/FLUX.1-schnell-gguf:flux1-schnell-Q4_K_S.gguf">FLUX.1-schnell Q4_K_S (GGUF)</option>
                     </select>
-                    <input type="text" id="imgCheckpoint" class="ui-input mono" style="flex:2;min-width:200px;" placeholder="Diffusers directory or HF repo id (required)">
+                    <input type="text" id="imgCheckpoint" class="ui-input mono" style="flex:2;min-width:200px;" placeholder="Diffusers dir, .safetensors, .gguf, or owner/repo:file (required)">
                     <button type="button" class="btn btn-outline" id="btnBrowseImgCkpt">Choose…</button>
                   </div>
                   <div class="create-grid-4">
@@ -586,9 +589,21 @@
                       <option value="768x768">768x768</option>
                     </select>
                     <input type="number" id="imgSteps" class="ui-input" value="8" min="1" max="64" title="Denoising steps (1..64)">
-                    <input type="number" id="imgCfg" class="ui-input" value="0.0" step="0.5" title="CFG scale (0 for Z-Image-Turbo)">
-                    <input type="number" id="imgSeed" class="ui-input" value="42" title="Seed">
+                    <input type="number" id="imgCfg" class="ui-input" value="0.0" step="0.5" title="CFG scale (0 for Z-Image-Turbo / schnell)">
+                    <input type="number" id="imgSeed" class="ui-input" placeholder="Random seed" title="Seed (leave empty for random)">
                   </div>
+                  <details style="font-size:12px;color:var(--muted-foreground);">
+                    <summary style="cursor:pointer;">Optional component overrides &amp; LoRA</summary>
+                    <div style="display:flex;flex-direction:column;gap:6px;margin-top:6px;">
+                      <input type="text" id="imgTextEncoder" class="ui-input mono" placeholder="text_encoder (optional: Qwen3-4B / clip_l path or owner/repo:file)">
+                      <input type="text" id="imgTextEncoder2" class="ui-input mono" placeholder="text_encoder_2 (optional: T5-XXL fp16 / fp8 / GGUF for FLUX)">
+                      <input type="text" id="imgVae" class="ui-input mono" placeholder="vae (optional: ae.safetensors path or owner/repo:file)">
+                      <div style="display:flex;gap:8px;">
+                        <input type="text" id="imgLoraPath" class="ui-input mono" style="flex:3;" placeholder="LoRA .safetensors (diffusers / ComfyUI / kohya)">
+                        <input type="number" id="imgLoraStrength" class="ui-input" style="flex:1;" value="1.0" step="0.1" title="LoRA strength">
+                      </div>
+                    </div>
+                  </details>
                   <div>
                     <button class="btn btn-primary" id="imgGenerateBtn">Generate Image</button>
                   </div>

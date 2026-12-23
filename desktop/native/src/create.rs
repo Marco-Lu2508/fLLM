@@ -33,6 +33,11 @@ pub enum CreateMsg {
     Steps(String),
     Cfg(String),
     Seed(String),
+    TextEncoder(String),
+    TextEncoder2(String),
+    Vae(String),
+    LoraPath(String),
+    LoraStrength(String),
     Frames(String),
     Fps(String),
     Generate,
@@ -138,6 +143,11 @@ pub struct CreateState {
     pub steps: String,
     pub cfg_scale: String,
     pub seed: String,
+    pub text_encoder: String,
+    pub text_encoder_2: String,
+    pub vae: String,
+    pub lora_path: String,
+    pub lora_strength: String,
     pub frames: String,
     pub fps: String,
     pub busy: bool,
@@ -188,6 +198,11 @@ impl Default for CreateState {
             steps: "8".into(),
             cfg_scale: "3.5".into(),
             seed: String::new(),
+            text_encoder: String::new(),
+            text_encoder_2: String::new(),
+            vae: String::new(),
+            lora_path: String::new(),
+            lora_strength: "1.0".into(),
             frames: "12".into(),
             fps: "12".into(),
             busy: false,
@@ -265,6 +280,11 @@ pub fn update(state: &mut CreateState, base: &str, msg: CreateMsg) -> Task<Messa
         CreateMsg::Steps(v) => { state.steps = v; Task::none() }
         CreateMsg::Cfg(v) => { state.cfg_scale = v; Task::none() }
         CreateMsg::Seed(v) => { state.seed = v; Task::none() }
+        CreateMsg::TextEncoder(v) => { state.text_encoder = v; Task::none() }
+        CreateMsg::TextEncoder2(v) => { state.text_encoder_2 = v; Task::none() }
+        CreateMsg::Vae(v) => { state.vae = v; Task::none() }
+        CreateMsg::LoraPath(v) => { state.lora_path = v; Task::none() }
+        CreateMsg::LoraStrength(v) => { state.lora_strength = v; Task::none() }
         CreateMsg::Frames(v) => { state.frames = v; Task::none() }
         CreateMsg::Fps(v) => { state.fps = v; Task::none() }
         CreateMsg::ApplyMediaPreset(preset) => {
@@ -553,6 +573,19 @@ pub fn build_media_body(state: &CreateState) -> Value {
     if let Ok(seed) = state.seed.trim().parse::<u64>() {
         body["seed"] = json!(seed);
     }
+    if !state.text_encoder.trim().is_empty() {
+        body["text_encoder"] = json!(state.text_encoder.trim());
+    }
+    if !state.text_encoder_2.trim().is_empty() {
+        body["text_encoder_2"] = json!(state.text_encoder_2.trim());
+    }
+    if !state.vae.trim().is_empty() {
+        body["vae"] = json!(state.vae.trim());
+    }
+    if !state.lora_path.trim().is_empty() {
+        let strength = state.lora_strength.trim().parse::<f64>().unwrap_or(1.0);
+        body["loras"] = json!([{ "path": state.lora_path.trim(), "strength": strength }]);
+    }
     if state.tab == CreateTab::Video {
         body["frames"] = json!(state.frames.trim().parse::<u64>().unwrap_or(12));
         body["fps"] = json!(state.fps.trim().parse::<u64>().unwrap_or(12));
@@ -652,7 +685,22 @@ async fn run_generate(base: String, video: bool, body: Value) -> Result<Generate
         .and_then(Value::as_str)
         .and_then(|u| u.rsplit('/').next())
         .map(str::to_owned);
-    let summary = format!("Image · {family} ({source}, {quant}) · {dev}{fb_note} · seed {seed} · {ms} ms");
+    let files_used = first
+        .get("files_used")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(", ")
+        })
+        .unwrap_or_default();
+    let files_note = if files_used.is_empty() {
+        String::new()
+    } else {
+        format!(" · files=[{files_used}]")
+    };
+    let summary = format!("Image · {family} ({source}, {quant}) · {dev}{fb_note} · seed {seed} · {ms} ms{files_note}");
     Ok(GeneratedMedia {
         kind: if video { "video".into() } else { "image".into() },
         png_bytes,
@@ -999,6 +1047,18 @@ fn media_view<'a>(state: &'a CreateState, t: Tokens) -> Element<'a, Message> {
             column![text("Steps").size(11).color(t.muted), input_field(t, "8", &state.steps, CreateMsg::Steps)].spacing(4).width(80),
             column![text("CFG").size(11).color(t.muted), input_field(t, "0.0", &state.cfg_scale, CreateMsg::Cfg)].spacing(4).width(80),
             column![text("Seed").size(11).color(t.muted), input_field(t, "random", &state.seed, CreateMsg::Seed)].spacing(4).width(120),
+        ]
+        .spacing(10),
+        text("Optional Component Overrides & LoRA (leave blank for ungated defaults)").size(11).color(t.muted),
+        row![
+            input_field(t, "text_encoder (Qwen3-4B / clip_l)", &state.text_encoder, CreateMsg::TextEncoder),
+            input_field(t, "text_encoder_2 (T5-XXL for FLUX)", &state.text_encoder_2, CreateMsg::TextEncoder2),
+            input_field(t, "vae (ae.safetensors)", &state.vae, CreateMsg::Vae),
+        ]
+        .spacing(10),
+        row![
+            input_field(t, "LoRA .safetensors (diffusers / ComfyUI / kohya)", &state.lora_path, CreateMsg::LoraPath),
+            input_field(t, "1.0", &state.lora_strength, CreateMsg::LoraStrength),
         ]
         .spacing(10),
     ]

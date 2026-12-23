@@ -94,6 +94,53 @@ pub(in crate::server) async fn images_generations(
     let cfg_scale = body["cfg_scale"].as_f64().unwrap_or(0.0) as f32;
     let max_sequence_length = body["max_sequence_length"].as_u64().unwrap_or(512).clamp(1, 4096) as usize;
     let base_seed = body["seed"].as_u64();
+    let text_encoder = body["text_encoder"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let text_encoder_2 = body["text_encoder_2"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let vae = body["vae"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let mut loras = Vec::new();
+    if let Some(arr) = body["loras"].as_array() {
+        for item in arr {
+            if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                loras.push(crate::image_gen::lora::LoraSpec {
+                    path: s.to_owned(),
+                    strength: 1.0,
+                });
+            } else if let Some(obj) = item.as_object() {
+                let Some(path) = obj
+                    .get("path")
+                    .or_else(|| obj.get("model"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    return api_error(StatusCode::BAD_REQUEST, "each lora entry must include a non-empty 'path'");
+                };
+                let strength = obj
+                    .get("strength")
+                    .or_else(|| obj.get("scale"))
+                    .and_then(Value::as_f64)
+                    .unwrap_or(1.0) as f32;
+                loras.push(crate::image_gen::lora::LoraSpec {
+                    path: path.to_owned(),
+                    strength,
+                });
+            } else {
+                return api_error(StatusCode::BAD_REQUEST, "each lora entry must be a string or {path, strength}");
+            }
+        }
+    }
     let response_format = body["response_format"].as_str().unwrap_or("b64_json").to_owned();
     let cache = Arc::clone(&state.image_cache);
 
@@ -117,6 +164,10 @@ pub(in crate::server) async fn images_generations(
                 max_sequence_length,
                 initial_latents: None,
                 vae_tile_size: None,
+                text_encoder: text_encoder.clone(),
+                text_encoder_2: text_encoder_2.clone(),
+                vae: vae.clone(),
+                loras: loras.clone(),
             };
             let out = crate::image_gen::generate_with_cache(&req, &mut guard)?;
             let id = format!("img_{}", new_id("gen"));
@@ -140,6 +191,7 @@ pub(in crate::server) async fn images_generations(
                     "model_id": out.model_id,
                     "weight_source": out.weight_source,
                     "weight_quant": out.weight_quant,
+                    "files_used": out.files_used,
                     "device": out.device_used,
                     "cpu_fallbacks": out.cpu_fallbacks,
                     "text_encoder_offloaded": out.text_encoder_offloaded,
@@ -159,6 +211,7 @@ pub(in crate::server) async fn images_generations(
                 "model_id": out.model_id,
                 "weight_source": out.weight_source,
                 "weight_quant": out.weight_quant,
+                "files_used": out.files_used,
                 "device": out.device_used,
                 "cpu_fallbacks": out.cpu_fallbacks,
                 "text_encoder_offloaded": out.text_encoder_offloaded,
@@ -222,8 +275,22 @@ pub(in crate::server) async fn list_media() -> Response {
     Json(json!({
         "items": items,
         "presets": [
-            {"id": "Tongyi-MAI/Z-Image-Turbo", "name": "Tongyi-MAI/Z-Image-Turbo (Diffusers)", "kind": "image", "note": "Local diffusers directory or Hugging Face repo id"}
+            {"id": "Tongyi-MAI/Z-Image-Turbo", "name": "Tongyi-MAI/Z-Image-Turbo (Diffusers)", "kind": "image", "note": "Local diffusers directory or Hugging Face repo id"},
+            {"id": "jayn7/Z-Image-Turbo-GGUF:z_image_turbo-Q4_K_M.gguf", "name": "Z-Image-Turbo Q4_K_M (GGUF)", "kind": "image", "note": "Single GGUF file + ungated Comfy-Org Qwen3-4B & ae.safetensors defaults"},
+            {"id": "Comfy-Org/z_image_turbo:split_files/diffusion_models/z_image_turbo_bf16.safetensors", "name": "Z-Image-Turbo BF16 (ComfyUI safetensors)", "kind": "image", "note": "Single ComfyUI safetensors + ungated defaults"},
+            {"id": "city96/FLUX.1-schnell-gguf:flux1-schnell-Q4_K_S.gguf", "name": "FLUX.1-schnell Q4_K_S (GGUF)", "kind": "image", "note": "Single city96 GGUF + ungated CLIP-L, T5-XXL FP8, and ae.safetensors defaults"}
         ],
+        "defaults": {
+            "z_image": {
+                "text_encoder": crate::image_gen::DEFAULT_Z_IMAGE_TEXT_ENCODER,
+                "vae": crate::image_gen::DEFAULT_Z_IMAGE_VAE
+            },
+            "flux": {
+                "text_encoder": crate::image_gen::DEFAULT_FLUX_CLIP,
+                "text_encoder_2": crate::image_gen::DEFAULT_FLUX_T5,
+                "vae": crate::image_gen::DEFAULT_FLUX_VAE
+            }
+        },
         "video_supported": false
     }))
     .into_response()
