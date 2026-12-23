@@ -1914,7 +1914,6 @@ fn scratch_slot_reuses_and_replaces_without_overlap() {
     s.return_scratch("vae_t1", b);
     let _narrow = s.scratch_buf("vae_t1", 128).unwrap();
     s.return_scratch("vae_t1", _narrow);
-    drop(s);
     drop(ds);
     assert_eq!(bstate.live_buffers.load(Ordering::SeqCst), 0);
     assert_eq!(bstate.used_bytes.load(Ordering::SeqCst), 0);
@@ -2297,7 +2296,6 @@ fn memory_stage_hwm_matches_plan_for_512_and_1024_all_quants() {
                 if let Some(b) = tr_w_buf.take() {
                     s.free_buf(b);
                 }
-                drop(s);
                 drop(ds);
                 assert_eq!(acct.used_bytes.load(Ordering::SeqCst), 0);
 
