@@ -1784,6 +1784,8 @@ impl ZImagePipeline {
                 None
             };
             if let Some(s) = session.as_mut() {
+                let _ = s.release_scratch_prefix("te_");
+                let _ = s.release_scratch_prefix("half_range.");
                 if self.offload_text_encoder {
                     let _ = s.release_prefix("text_encoder.");
                 } else if !s.shares_host_memory() && !tracker_needs_host_weights(&tracker) {
@@ -1954,10 +1956,11 @@ impl ZImagePipeline {
 
             // 5. VAE decode (auto-tiled for large latent grids or planner override)
             let t_vae = Instant::now();
-            if self.offload_text_encoder {
-                if let Some(s) = session.as_mut() {
+            if let Some(s) = session.as_mut() {
+                let _ = s.release_scratch_prefix("tr_");
+                let _ = s.release_scratch_prefix("half_range.");
+                if self.offload_text_encoder {
                     let _ = s.release_prefix("transformer.");
-                    let _ = s.release_scratch_prefix("tr_");
                 }
             }
             let (out_h, out_w, pixels) = self.vae.decode_scaled_with_session_tiled(
@@ -1968,6 +1971,9 @@ impl ZImagePipeline {
                 session.as_mut(),
                 &tracker,
             )?;
+            if let Some(s) = session.as_mut() {
+                let _ = s.release_scratch_prefix("vae_");
+            }
             let vae_ms = t_vae.elapsed().as_millis() as u64;
 
             let stage_ms = StageTimings {

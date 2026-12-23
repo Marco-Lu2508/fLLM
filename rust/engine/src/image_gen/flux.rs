@@ -1744,6 +1744,8 @@ impl FluxPipeline {
                 .text_encoder
                 .encode_pooled_with_session(&clip_tok.input_ids, session.as_mut())?;
             if let Some(s) = session.as_mut() {
+                let _ = s.release_scratch_prefix("clip_");
+                let _ = s.release_scratch_prefix("half_range.");
                 if self.offload_text_encoder {
                     let _ = s.release_prefix("text_encoder.");
                 } else if !s.shares_host_memory() && !tracker_needs_host_weights(&tracker) {
@@ -1754,6 +1756,8 @@ impl FluxPipeline {
                 .text_encoder_2
                 .encode_with_session(&t5_tok.input_ids, session.as_mut())?;
             if let Some(s) = session.as_mut() {
+                let _ = s.release_scratch_prefix("t5_");
+                let _ = s.release_scratch_prefix("half_range.");
                 if self.offload_text_encoder {
                     let _ = s.release_prefix("text_encoder_2.");
                 } else if !s.shares_host_memory() && !tracker_needs_host_weights(&tracker) {
@@ -1861,10 +1865,11 @@ impl FluxPipeline {
 
             // 5. Unpack & VAE decode (reusing AutoencoderKL)
             let t_vae = Instant::now();
-            if self.offload_text_encoder {
-                if let Some(s) = session.as_mut() {
+            if let Some(s) = session.as_mut() {
+                let _ = s.release_scratch_prefix("fl_");
+                let _ = s.release_scratch_prefix("half_range.");
+                if self.offload_text_encoder {
                     let _ = s.release_prefix("transformer.");
-                    let _ = s.release_scratch_prefix("fl_");
                 }
             }
             let latents = unpack_latents(&packed, c_lat, h_lat, w_lat)?;
@@ -1876,6 +1881,9 @@ impl FluxPipeline {
                 session.as_mut(),
                 &tracker,
             )?;
+            if let Some(s) = session.as_mut() {
+                let _ = s.release_scratch_prefix("vae_");
+            }
             let vae_ms = t_vae.elapsed().as_millis() as u64;
 
             let stage_ms = StageTimings {
