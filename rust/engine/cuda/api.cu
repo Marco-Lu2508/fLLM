@@ -3111,11 +3111,19 @@ __global__ void adaln_modulate_kernel(
     out[i] = x[i] * (1.0f + scale[i % (size_t)dim]);
 }
 
+// tanhf becomes the hardware approximation (about 11 bits) under --use_fast_math on compute capability 8.0 and newer; the gates of a
+// diffusion block scale every value of a layer, so they are computed to float precision.
+static __device__ __forceinline__ float tanh_precise(float v) {
+    const float c = fminf(fmaxf(v, -9.0f), 9.0f);
+    const float e = expm1f(2.0f * c);
+    return e / (e + 2.0f);
+}
+
 __global__ void tanh_gate_residual_kernel(
     float *x, const float *branch, const float *gate, size_t total, int dim) {
     const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= total) return;
-    x[i] += tanhf(gate[i % (size_t)dim]) * branch[i];
+    x[i] += tanh_precise(gate[i % (size_t)dim]) * branch[i];
 }
 
 __global__ void conv2d_nchw_kernel(

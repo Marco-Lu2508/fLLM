@@ -16,7 +16,6 @@ pub mod tokenizer;
 pub mod vae;
 pub mod z_image;
 
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -349,6 +348,24 @@ pub fn resolve_model_dir(reference: &str) -> Result<PathBuf, String> {
     crate::hub::resolve_diffusers(trimmed, None, false)
 }
 
+fn unsupported_class_error(class: &str, dir: &Path) -> String {
+    format!(
+        "unsupported diffusers pipeline class '{class}' in '{}'; supported classes: {}",
+        dir.display(),
+        SUPPORTED_PIPELINE_CLASSES.join(", ")
+    )
+}
+
+/// Reads `model_index.json` only and fails when no family of this build can load the directory.
+fn check_pipeline_class(dir: &Path) -> Result<(), String> {
+    let index = loader::ModelIndex::load(dir)?;
+    if SUPPORTED_PIPELINE_CLASSES.contains(&index.class_name.as_str()) {
+        Ok(())
+    } else {
+        Err(unsupported_class_error(&index.class_name, dir))
+    }
+}
+
 /// Loads an [`ImagePipeline`] from a resolved diffusers directory by dispatching on `model_index.json`'s `_class_name`.
 pub fn open_pipeline_dir(dir: &Path, quant: WeightQuant) -> Result<Box<dyn ImagePipeline>, String> {
     open_pipeline_dir_with_plan(dir, quant, false)
@@ -371,11 +388,7 @@ pub fn open_pipeline_dir_with_plan(
             quant,
             offload_text_encoder,
         )?)),
-        other => Err(format!(
-            "unsupported diffusers pipeline class '{other}' in '{}'; supported classes: {}",
-            dir.display(),
-            SUPPORTED_PIPELINE_CLASSES.join(", ")
-        )),
+        other => Err(unsupported_class_error(other, dir)),
     }
 }
 
@@ -390,17 +403,28 @@ fn device_free_bytes_for_label(label: &str) -> Option<u64> {
         .map(|d| d.budget_bytes)
 }
 
-/// Runtime cache holding an optional accelerator backend and loaded image pipelines.
+/// The image model in memory and what it was loaded for.
+struct LoadedPipeline {
+    dir: PathBuf,
+    quant: WeightQuant,
+    device_label: String,
+    pipeline: Arc<dyn ImagePipeline>,
+}
+
+/// Runtime cache holding an optional accelerator backend and the loaded image pipeline.
+///
+/// One pipeline at a time: an image model takes most of a card, so another model, weight format or
+/// device replaces the loaded one instead of being planned into the memory that is left beside it.
 pub struct ImageEngineCache {
     pub backend: Option<AcceleratorBackend>,
-    pipelines: HashMap<String, Arc<dyn ImagePipeline>>,
+    loaded: Option<LoadedPipeline>,
 }
 
 impl ImageEngineCache {
     pub fn new(backend: Option<AcceleratorBackend>) -> Self {
         Self {
             backend,
-            pipelines: HashMap::new(),
+            loaded: None,
         }
     }
 
@@ -454,23 +478,40 @@ impl ImageEngineCache {
         requested_quant: Option<WeightQuant>,
         device_label: &str,
     ) -> Result<Arc<dyn ImagePipeline>, String> {
+        self.get_or_load_with(model_ref, requested_quant, device_label, |label| {
+            let host_free = crate::devices::host_free_memory_bytes();
+            (device_free_bytes_for_label(label), (host_free > 0).then_some(host_free))
+        })
+    }
+
+    /// [`Self::get_or_load`] with the free memory of (device, host) from `free_memory`. It is asked only when a model has to be
+    /// loaded, and after the old one is gone: the memory of the loaded model is not free, but it is not missing either.
+    fn get_or_load_with(
+        &mut self,
+        model_ref: &str,
+        requested_quant: Option<WeightQuant>,
+        device_label: &str,
+        free_memory: impl FnOnce(&str) -> (Option<u64>, Option<u64>),
+    ) -> Result<Arc<dyn ImagePipeline>, String> {
         let dir = resolve_model_dir(model_ref)?;
-        let dev_free = device_free_bytes_for_label(device_label);
-        let raw_host_free = crate::devices::host_free_memory_bytes();
-        let host_free = (raw_host_free > 0).then_some(raw_host_free);
-        let plan = select_weight_quant(&dir, requested_quant, dev_free, host_free)?;
-        let key = format!(
-            "{}::{}::offload={}",
-            dir.display(),
-            plan.quant.as_str(),
-            plan.offload_text_encoder
-        );
-        if let Some(existing) = self.pipelines.get(&key) {
-            return Ok(Arc::clone(existing));
+        if let Some(l) = &self.loaded {
+            if l.dir == dir && l.device_label == device_label && requested_quant.is_none_or(|q| q == l.quant) {
+                return Ok(Arc::clone(&l.pipeline));
+            }
         }
+        // a directory that cannot be loaded at all must not cost the model that works
+        check_pipeline_class(&dir)?;
+        self.loaded = None;
+        let (dev_free, host_free) = free_memory(device_label);
+        let plan = select_weight_quant(&dir, requested_quant, dev_free, host_free)?;
         let pipeline: Arc<dyn ImagePipeline> =
             Arc::from(open_pipeline_dir_with_plan(&dir, plan.quant, plan.offload_text_encoder)?);
-        self.pipelines.insert(key, Arc::clone(&pipeline));
+        self.loaded = Some(LoadedPipeline {
+            dir,
+            quant: plan.quant,
+            device_label: device_label.to_owned(),
+            pipeline: Arc::clone(&pipeline),
+        });
         Ok(pipeline)
     }
 }
@@ -511,6 +552,58 @@ mod flux_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn tiny_model() -> String {
+        concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/z_image_tiny").to_owned()
+    }
+
+    const ENOUGH: (Option<u64>, Option<u64>) = (Some(64 << 20), Some(64 << 20));
+
+    #[test]
+    fn a_loaded_model_is_reused_although_it_has_filled_the_card() {
+        let mut cache = ImageEngineCache::new(None);
+        let first = cache.get_or_load_with(&tiny_model(), None, "cuda:0", |_| ENOUGH).unwrap();
+        let again = cache
+            .get_or_load_with(&tiny_model(), None, "cuda:0", |_| panic!("the memory is planned for a model that is loaded"))
+            .unwrap();
+        assert!(Arc::ptr_eq(&first, &again));
+        let named = cache
+            .get_or_load_with(&tiny_model(), Some(WeightQuant::BF16), "cuda:0", |_| panic!("bf16 is what is loaded"))
+            .unwrap();
+        assert!(Arc::ptr_eq(&first, &named));
+    }
+
+    #[test]
+    fn another_format_or_device_replaces_the_model_before_the_memory_is_measured() {
+        let mut cache = ImageEngineCache::new(None);
+        let mut old = Arc::downgrade(&cache.get_or_load_with(&tiny_model(), None, "cuda:0", |_| ENOUGH).unwrap());
+        for (quant, device) in [(Some(WeightQuant::Q8_0), "cuda:0"), (Some(WeightQuant::Q8_0), "cuda:1"), (None, "cpu")] {
+            let new = cache
+                .get_or_load_with(&tiny_model(), quant, device, |_| {
+                    assert!(old.upgrade().is_none(), "{quant:?} on {device}: the old model still holds its memory");
+                    ENOUGH
+                })
+                .unwrap();
+            old = Arc::downgrade(&new);
+        }
+    }
+
+    #[test]
+    fn a_directory_that_cannot_be_loaded_keeps_the_model_that_works() {
+        let mut cache = ImageEngineCache::new(None);
+        let first = cache.get_or_load_with(&tiny_model(), None, "cuda:0", |_| ENOUGH).unwrap();
+        let other = std::env::temp_dir().join(format!("fllm_image_unknown_class_{}", std::process::id()));
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("model_index.json"), r#"{"_class_name": "SomethingPipeline"}"#).unwrap();
+        let err = cache
+            .get_or_load_with(other.to_str().unwrap(), None, "cuda:0", |_| ENOUGH)
+            .err()
+            .expect("an unknown class must fail");
+        std::fs::remove_dir_all(&other).unwrap();
+        assert!(err.contains("SomethingPipeline"), "got: {err}");
+        let again = cache.get_or_load_with(&tiny_model(), None, "cuda:0", |_| ENOUGH).unwrap();
+        assert!(Arc::ptr_eq(&first, &again));
+    }
 
     #[test]
     fn missing_or_nonexistent_model_returns_error() {
