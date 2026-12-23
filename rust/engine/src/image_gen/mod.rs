@@ -646,6 +646,10 @@ pub trait ImagePipeline: Send + Sync {
     fn family(&self) -> &str;
     fn source_label(&self) -> &str;
     fn tensors_loaded(&self) -> usize;
+    /// Total bytes currently held on the accelerator by this pipeline's persistent `DeviceState`.
+    fn device_bytes_held(&self) -> u64 {
+        0
+    }
     fn generate(
         &self,
         req: &ImageRequest,
@@ -1134,20 +1138,30 @@ impl ImageEngineCache {
                             }
                             let (dev_free, _) = free_memory(device_label);
                             let (h_lat, w_lat, _) = estimate_vae_act_bytes(&dir.join("vae"), width, height, None);
-                            let old_peak = plan.activation_bytes;
                             let tile_cands = vae_tile_candidates(h_lat, w_lat);
                             if let Some(df) = dev_free {
-                                let budget = (df as f64 * 0.90) as u64;
+                                let held = l.pipeline.device_bytes_held();
+                                let total_budget = (df.saturating_add(held) as f64 * 0.90) as u64;
                                 for &tile in &tile_cands {
                                     let acts = estimate_stage_activations(&dir, width, height, max_sequence_length, tile);
                                     let new_peak = acts.peak();
-                                    if new_peak.saturating_sub(old_peak) <= budget {
+                                    let full_peak = if !plan.offload_text_encoder {
+                                        plan.total_host_bytes.saturating_add(new_peak)
+                                    } else {
+                                        plan.text_encoder_bytes
+                                            .saturating_add(acts.text_encoder)
+                                            .max(plan.text_encoder_2_bytes.saturating_add(acts.text_encoder_2))
+                                            .max(plan.transformer_bytes.saturating_add(acts.transformer))
+                                            .max(plan.vae_bytes.saturating_add(acts.vae))
+                                    };
+                                    if full_peak <= total_budget {
                                         let mut updated = plan;
                                         updated.text_encoder_act_bytes = acts.text_encoder;
                                         updated.text_encoder_2_act_bytes = acts.text_encoder_2;
                                         updated.transformer_act_bytes = acts.transformer;
                                         updated.vae_act_bytes = acts.vae;
                                         updated.activation_bytes = new_peak;
+                                        updated.peak_device_bytes = full_peak;
                                         updated.vae_tile_size = tile;
                                         updated.planned_width = width;
                                         updated.planned_height = height;

@@ -1934,6 +1934,14 @@ impl ImagePipeline for FluxPipeline {
         self.total_tensors
     }
 
+    fn device_bytes_held(&self) -> u64 {
+        self.device_state
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(DeviceState::allocated_bytes))
+            .unwrap_or(0)
+    }
+
     fn generate(
         &self,
         req: &ImageRequest,
