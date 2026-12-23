@@ -3655,6 +3655,57 @@ pub trait Stream: Send {
         Err(BackendError::UnsupportedOperation("transpose_2d".into()))
     }
 
+    /// In-place broadcast row addition: `x[r, c] += bias[c]` for `[rows, dim]`.
+    fn row_add_broadcast(
+        &mut self,
+        _x: &mut DeviceBuffer,
+        _bias: &DeviceBuffer,
+        _rows: usize,
+        _dim: usize,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::UnsupportedOperation("row_add_broadcast".into()))
+    }
+
+    /// In-place un-tanh'd broadcast gated residual: `x[r, c] += gate[c] * branch[r, c]` for `[rows, dim]`.
+    fn row_gate_residual(
+        &mut self,
+        _x: &mut DeviceBuffer,
+        _branch: &DeviceBuffer,
+        _gate: &DeviceBuffer,
+        _rows: usize,
+        _dim: usize,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::UnsupportedOperation("row_gate_residual".into()))
+    }
+
+    /// Elementwise QuickGELU: `out[i] = x[i] / (1 + exp(-1.702 * x[i]))`.
+    fn quick_gelu(
+        &mut self,
+        _out: &mut DeviceBuffer,
+        _x: &DeviceBuffer,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::UnsupportedOperation("quick_gelu".into()))
+    }
+
+    /// Bidirectional self-attention with per-head additive bias `[heads, seq_len, seq_len]`
+    /// (used by T5-XXL relative attention bias).
+    #[allow(clippy::too_many_arguments)]
+    fn attn_bias(
+        &mut self,
+        _out: &mut DeviceBuffer,
+        _q: &DeviceBuffer,
+        _k: &DeviceBuffer,
+        _v: &DeviceBuffer,
+        _bias: &DeviceBuffer,
+        _seq_len: usize,
+        _heads: usize,
+        _kv_heads: usize,
+        _head_dim: usize,
+        _scale: f32,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::UnsupportedOperation("attn_bias".into()))
+    }
+
     /// Row `r` reads the keys and values of positions `..lengths[r]` through block table row
     /// `r` of `block_tables`; the caller has already stored the current position with
     /// [`Stream::kv_cache_write`]. Prefill passes one row per token with increasing lengths.

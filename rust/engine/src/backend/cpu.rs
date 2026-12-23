@@ -1619,6 +1619,127 @@ impl Stream for CpuStream {
         write_f32(out, &out_f32, "transpose_2d")
     }
 
+    fn row_add_broadcast(
+        &mut self,
+        x: &mut DeviceBuffer,
+        bias: &DeviceBuffer,
+        rows: usize,
+        dim: usize,
+    ) -> Result<(), BackendError> {
+        let bv = read_f32(bias)?;
+        if bv.len() < dim {
+            return Err(invalid("row_add_broadcast bias smaller than dim"));
+        }
+        with_typed_mut::<f32, _>(x, |xv| {
+            if xv.len() < rows * dim {
+                return Err(invalid("row_add_broadcast target smaller than rows x dim"));
+            }
+            for r in 0..rows {
+                for c in 0..dim {
+                    xv[r * dim + c] += bv[c];
+                }
+            }
+            Ok(())
+        })?
+    }
+
+    fn row_gate_residual(
+        &mut self,
+        x: &mut DeviceBuffer,
+        branch: &DeviceBuffer,
+        gate: &DeviceBuffer,
+        rows: usize,
+        dim: usize,
+    ) -> Result<(), BackendError> {
+        let bv = read_f32(branch)?;
+        let gv = read_f32(gate)?;
+        if bv.len() < rows * dim || gv.len() < dim {
+            return Err(invalid("row_gate_residual buffer smaller than rows x dim / dim"));
+        }
+        with_typed_mut::<f32, _>(x, |xv| {
+            if xv.len() < rows * dim {
+                return Err(invalid("row_gate_residual target smaller than rows x dim"));
+            }
+            for r in 0..rows {
+                for c in 0..dim {
+                    xv[r * dim + c] += gv[c] * bv[r * dim + c];
+                }
+            }
+            Ok(())
+        })?
+    }
+
+    fn quick_gelu(
+        &mut self,
+        out: &mut DeviceBuffer,
+        x: &DeviceBuffer,
+    ) -> Result<(), BackendError> {
+        let xv = read_f32(x)?;
+        let y: Vec<f32> = xv.iter().map(|&v| v / (1.0 + (-1.702 * v).exp())).collect();
+        write_f32(out, &y, "quick_gelu")
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn attn_bias(
+        &mut self,
+        out: &mut DeviceBuffer,
+        q: &DeviceBuffer,
+        k: &DeviceBuffer,
+        v: &DeviceBuffer,
+        bias: &DeviceBuffer,
+        seq_len: usize,
+        heads: usize,
+        kv_heads: usize,
+        head_dim: usize,
+        scale: f32,
+    ) -> Result<(), BackendError> {
+        let qf = read_f32(q)?;
+        let kf = read_f32(k)?;
+        let vf = read_f32(v)?;
+        let bf = read_f32(bias)?;
+        if bf.len() < heads * seq_len * seq_len {
+            return Err(invalid("attn_bias bias smaller than heads x seq_len x seq_len"));
+        }
+        let gqa = heads / kv_heads;
+        let mut out_f32 = vec![0.0f32; seq_len * heads * head_dim];
+        for qi in 0..seq_len {
+            for h in 0..heads {
+                let kh = h / gqa;
+                let q_vec = &qf[(qi * heads + h) * head_dim..(qi * heads + h + 1) * head_dim];
+                let dst = &mut out_f32[(qi * heads + h) * head_dim..(qi * heads + h + 1) * head_dim];
+                let b_row = &bf[(h * seq_len + qi) * seq_len..(h * seq_len + qi + 1) * seq_len];
+                let mut m = f32::NEG_INFINITY;
+                let mut l = 0.0f32;
+                for ki in 0..seq_len {
+                    let k_vec = &kf[(ki * kv_heads + kh) * head_dim..(ki * kv_heads + kh + 1) * head_dim];
+                    let score = crate::image_gen::ops::dot_f32(q_vec, k_vec) * scale + b_row[ki];
+                    let v_vec = &vf[(ki * kv_heads + kh) * head_dim..(ki * kv_heads + kh + 1) * head_dim];
+                    if score > m {
+                        let alpha = if m.is_finite() { (m - score).exp() } else { 0.0 };
+                        l = l * alpha + 1.0;
+                        m = score;
+                        for (d, &vv) in dst.iter_mut().zip(v_vec.iter()) {
+                            *d = *d * alpha + vv;
+                        }
+                    } else {
+                        let p = (score - m).exp();
+                        l += p;
+                        for (d, &vv) in dst.iter_mut().zip(v_vec.iter()) {
+                            *d += p * vv;
+                        }
+                    }
+                }
+                if l > 0.0 {
+                    let inv = 1.0 / l;
+                    for d in dst.iter_mut() {
+                        *d *= inv;
+                    }
+                }
+            }
+        }
+        write_f32(out, &out_f32, "attn_bias")
+    }
+
 fn attention_paged(
         &mut self,
         out: &mut DeviceBuffer,

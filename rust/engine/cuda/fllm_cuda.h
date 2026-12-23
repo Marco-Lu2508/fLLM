@@ -153,6 +153,11 @@ int fllm_cuda_group_norm_nchw(FllmStream *st, float *out, const float *x, const 
 int fllm_cuda_upsample_nearest_2x(FllmStream *st, float *out, const float *x, int c, int h, int w);
 int fllm_cuda_copy_range(FllmStream *st, void *dst, size_t dst_off, const void *src, size_t src_off, size_t len);
 int fllm_cuda_transpose_2d(FllmStream *st, float *out, const float *x, int rows, int cols);
+int fllm_cuda_row_add_broadcast(FllmStream *st, float *x, const float *bias, int rows, int dim);
+int fllm_cuda_row_gate_residual(FllmStream *st, float *x, const float *branch, const float *gate, int rows, int dim);
+int fllm_cuda_quick_gelu(FllmStream *st, float *out, const float *x, size_t n);
+int fllm_cuda_attn_bias(FllmStream *st, float *out, const float *q, const float *k, const float *v,
+                        const float *bias, int seq_len, int heads, int kv_heads, int head_dim, float scale);
 
 #ifdef __cplusplus
 }

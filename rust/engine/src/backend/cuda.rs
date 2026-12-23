@@ -1327,6 +1327,40 @@ extern "C" {
         rows: c_int,
         cols: c_int,
     ) -> c_int;
+    fn fllm_cuda_row_add_broadcast(
+        st: *mut RawStream,
+        x: *mut f32,
+        bias: *const f32,
+        rows: c_int,
+        dim: c_int,
+    ) -> c_int;
+    fn fllm_cuda_row_gate_residual(
+        st: *mut RawStream,
+        x: *mut f32,
+        branch: *const f32,
+        gate: *const f32,
+        rows: c_int,
+        dim: c_int,
+    ) -> c_int;
+    fn fllm_cuda_quick_gelu(
+        st: *mut RawStream,
+        out: *mut f32,
+        x: *const f32,
+        n: usize,
+    ) -> c_int;
+    fn fllm_cuda_attn_bias(
+        st: *mut RawStream,
+        out: *mut f32,
+        q: *const f32,
+        k: *const f32,
+        v: *const f32,
+        bias: *const f32,
+        seq_len: c_int,
+        heads: c_int,
+        kv_heads: c_int,
+        head_dim: c_int,
+        scale: f32,
+    ) -> c_int;
 
 fn fllm_cuda_attention(
         st: *mut RawStream,
@@ -8525,6 +8559,90 @@ impl Stream for CudaStream {
                 dev_ptr(x)?.cast(),
                 to_c(rows, "rows")?,
                 to_c(cols, "cols")?,
+            )
+        })
+    }
+
+    fn row_add_broadcast(
+        &mut self,
+        x: &mut DeviceBuffer,
+        bias: &DeviceBuffer,
+        rows: usize,
+        dim: usize,
+    ) -> Result<(), BackendError> {
+        check(unsafe {
+            fllm_cuda_row_add_broadcast(
+                self.raw,
+                dev_ptr(x)?.cast(),
+                dev_ptr(bias)?.cast(),
+                to_c(rows, "rows")?,
+                to_c(dim, "dim")?,
+            )
+        })
+    }
+
+    fn row_gate_residual(
+        &mut self,
+        x: &mut DeviceBuffer,
+        branch: &DeviceBuffer,
+        gate: &DeviceBuffer,
+        rows: usize,
+        dim: usize,
+    ) -> Result<(), BackendError> {
+        check(unsafe {
+            fllm_cuda_row_gate_residual(
+                self.raw,
+                dev_ptr(x)?.cast(),
+                dev_ptr(branch)?.cast(),
+                dev_ptr(gate)?.cast(),
+                to_c(rows, "rows")?,
+                to_c(dim, "dim")?,
+            )
+        })
+    }
+
+    fn quick_gelu(
+        &mut self,
+        out: &mut DeviceBuffer,
+        x: &DeviceBuffer,
+    ) -> Result<(), BackendError> {
+        check(unsafe {
+            fllm_cuda_quick_gelu(
+                self.raw,
+                dev_ptr(out)?.cast(),
+                dev_ptr(x)?.cast(),
+                x.size / 4,
+            )
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn attn_bias(
+        &mut self,
+        out: &mut DeviceBuffer,
+        q: &DeviceBuffer,
+        k: &DeviceBuffer,
+        v: &DeviceBuffer,
+        bias: &DeviceBuffer,
+        seq_len: usize,
+        heads: usize,
+        kv_heads: usize,
+        head_dim: usize,
+        scale: f32,
+    ) -> Result<(), BackendError> {
+        check(unsafe {
+            fllm_cuda_attn_bias(
+                self.raw,
+                dev_ptr(out)?.cast(),
+                dev_ptr(q)?.cast(),
+                dev_ptr(k)?.cast(),
+                dev_ptr(v)?.cast(),
+                dev_ptr(bias)?.cast(),
+                to_c(seq_len, "seq_len")?,
+                to_c(heads, "heads")?,
+                to_c(kv_heads, "kv_heads")?,
+                to_c(head_dim, "head_dim")?,
+                scale,
             )
         })
     }

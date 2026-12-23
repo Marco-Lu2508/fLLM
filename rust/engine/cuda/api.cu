@@ -3329,3 +3329,114 @@ int fllm_cuda_transpose_2d(FllmStream *st, float *out, const float *x, int rows,
 }
 
 }  // extern "C"
+
+namespace {
+
+__global__ void row_add_broadcast_kernel(float *x, const float *bias, size_t total, int dim) {
+    const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= total) return;
+    x[i] += bias[i % (size_t)dim];
+}
+
+__global__ void row_gate_residual_kernel(float *x, const float *branch, const float *gate, size_t total, int dim) {
+    const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= total) return;
+    x[i] += gate[i % (size_t)dim] * branch[i];
+}
+
+__global__ void quick_gelu_kernel(float *out, const float *x, size_t n) {
+    const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const float v = x[i];
+    out[i] = v / (1.0f + expf(-1.702f * v));
+}
+
+__global__ void attn_bias_kernel(
+    const float *q, const float *k, const float *v, const float *bias, float *out,
+    int seq_len, int heads, int kv_heads, int head_dim, float scale) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= seq_len * heads) return;
+    const int qi = idx / heads;
+    const int h = idx - qi * heads;
+    const int gqa = heads / kv_heads;
+    const int kh = h / gqa;
+    const float *q_vec = q + ((size_t)qi * heads + h) * head_dim;
+    const float *b_row = bias + ((size_t)h * seq_len + qi) * seq_len;
+    float *dst = out + ((size_t)qi * heads + h) * head_dim;
+
+    float max_s = -INFINITY;
+    for (int ki = 0; ki < seq_len; ++ki) {
+        const float *k_vec = k + ((size_t)ki * kv_heads + kh) * head_dim;
+        float dot = 0.0f;
+        for (int d = 0; d < head_dim; ++d) dot += q_vec[d] * k_vec[d];
+        const float s = dot * scale + b_row[ki];
+        if (s > max_s) max_s = s;
+    }
+    if (!isfinite(max_s)) {
+        for (int d = 0; d < head_dim; ++d) dst[d] = 0.0f;
+        return;
+    }
+    float sum_exp = 0.0f;
+    for (int d = 0; d < head_dim; ++d) dst[d] = 0.0f;
+    for (int ki = 0; ki < seq_len; ++ki) {
+        const float *k_vec = k + ((size_t)ki * kv_heads + kh) * head_dim;
+        float dot = 0.0f;
+        for (int d = 0; d < head_dim; ++d) dot += q_vec[d] * k_vec[d];
+        const float p = expf(dot * scale + b_row[ki] - max_s);
+        sum_exp += p;
+        const float *v_vec = v + ((size_t)ki * kv_heads + kh) * head_dim;
+        for (int d = 0; d < head_dim; ++d) dst[d] += p * v_vec[d];
+    }
+    const float inv = (sum_exp > 0.0f) ? (1.0f / sum_exp) : 0.0f;
+    for (int d = 0; d < head_dim; ++d) dst[d] *= inv;
+}
+
+}  // namespace
+
+extern "C" {
+
+int fllm_cuda_row_add_broadcast(FllmStream *st, float *x, const float *bias, int rows, int dim) {
+    PREP(st);
+    const size_t total = (size_t)rows * dim;
+    if (total == 0) return 0;
+    const int block = 256;
+    const int grid = (int)((total + block - 1) / block);
+    row_add_broadcast_kernel<<<grid, block, 0, st->s>>>(x, bias, total, dim);
+    CHECK(cudaGetLastError(), "row_add_broadcast");
+    return 0;
+}
+
+int fllm_cuda_row_gate_residual(FllmStream *st, float *x, const float *branch, const float *gate, int rows, int dim) {
+    PREP(st);
+    const size_t total = (size_t)rows * dim;
+    if (total == 0) return 0;
+    const int block = 256;
+    const int grid = (int)((total + block - 1) / block);
+    row_gate_residual_kernel<<<grid, block, 0, st->s>>>(x, branch, gate, total, dim);
+    CHECK(cudaGetLastError(), "row_gate_residual");
+    return 0;
+}
+
+int fllm_cuda_quick_gelu(FllmStream *st, float *out, const float *x, size_t n) {
+    PREP(st);
+    if (n == 0) return 0;
+    const int block = 256;
+    const int grid = (int)((n + block - 1) / block);
+    quick_gelu_kernel<<<grid, block, 0, st->s>>>(out, x, n);
+    CHECK(cudaGetLastError(), "quick_gelu");
+    return 0;
+}
+
+int fllm_cuda_attn_bias(FllmStream *st, float *out, const float *q, const float *k, const float *v,
+                        const float *bias, int seq_len, int heads, int kv_heads, int head_dim, float scale) {
+    PREP(st);
+    const int total = seq_len * heads;
+    if (total == 0) return 0;
+    const int block = 128;
+    const int grid = (total + block - 1) / block;
+    attn_bias_kernel<<<grid, block, 0, st->s>>>(q, k, v, bias, out, seq_len, heads, kv_heads, head_dim, scale);
+    CHECK(cudaGetLastError(), "attn_bias");
+    return 0;
+}
+
+}  // extern "C"
