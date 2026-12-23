@@ -197,6 +197,24 @@ impl DeviceState {
         freed
     }
 
+    /// Frees every cached scratch buffer whose slot name starts with `prefix`.
+    pub fn release_scratch_prefix(&mut self, prefix: &str) -> usize {
+        let keys: Vec<(&'static str, usize)> = self
+            .scratch
+            .keys()
+            .filter(|(slot, _)| slot.starts_with(prefix))
+            .copied()
+            .collect();
+        let mut freed = 0usize;
+        for k in keys {
+            if let Some((buf, _)) = self.scratch.remove(&k) {
+                let _ = self.backend.free_buffer(buf);
+                freed += 1;
+            }
+        }
+        freed
+    }
+
     pub fn cached_weight_count(&self) -> usize {
         self.weights.len()
     }
@@ -301,6 +319,10 @@ impl<'a> BackendSession<'a> {
 
     pub fn release_prefix(&mut self, prefix: &str) -> usize {
         self.state.release_prefix(prefix)
+    }
+
+    pub fn release_scratch_prefix(&mut self, prefix: &str) -> usize {
+        self.state.release_scratch_prefix(prefix)
     }
 
     pub fn record_fallback(&self, op: &str) {
@@ -486,6 +508,77 @@ impl<'a> BackendSession<'a> {
             Err(BackendError::UnsupportedOperation(_) | BackendError::UnsupportedQuant(_)) => Ok(false),
             Err(e) => Err(format!("linear {weight_key}: {e}")),
         }
+    }
+
+    /// Runs multiple linear projections sharing the exact same input buffer `x` (`batch x cols`).
+    /// When the projections run in half-precision quantized kernels (`Q4_K`/`Q8_0`), `x / HALF_RANGE`
+    /// is computed ONCE instead of once per projection (eliminating 2 extra conversions for Q/K/V
+    /// and 1 extra conversion for gate/up).
+    pub fn linear_group_dev(
+        &mut self,
+        x: &DeviceBuffer,
+        batch: usize,
+        projs: &mut [(&str, &Linear, &mut DeviceBuffer)],
+    ) -> Result<(), String> {
+        if projs.is_empty() {
+            return Ok(());
+        }
+        if projs.len() == 1 {
+            let (k, lin, out) = &mut projs[0];
+            return self.linear_dev(k, lin, x, batch, out);
+        }
+        for (k, lin, _) in projs.iter() {
+            self.ensure_linear(k, lin)?;
+        }
+        let cols = projs[0].1.weight.cols();
+        let all_half = projs.iter().all(|(k, lin, _)| {
+            lin.weight.cols() == cols
+                && self
+                    .state
+                    .weights
+                    .get(*k)
+                    .is_some_and(|dw| runs_in_half_precision(dw.quant_type))
+        });
+        if all_half {
+            let down_key = format!("half_range.down.{cols}");
+            self.ensure_vec(&down_key, &vec![1.0 / HALF_RANGE - 1.0; cols])?;
+            for (k, _, _) in projs.iter() {
+                let rows = self.state.weights[*k].rows;
+                let up_key = format!("half_range.up.{rows}");
+                self.ensure_vec(&up_key, &vec![HALF_RANGE - 1.0; rows])?;
+            }
+            let mut small = self.scratch_buf("half_range.x", batch * cols)?;
+            let state = &mut *self.state;
+            let res = (|| -> Result<(), BackendError> {
+                state
+                    .stream
+                    .adaln_modulate(&mut small, x, &state.vectors[&down_key], batch, cols)?;
+                for (k, _, out) in projs.iter_mut() {
+                    let dw = &state.weights[*k];
+                    let rows = dw.rows;
+                    let up_key = format!("half_range.up.{rows}");
+                    state.stream.quantized_linear(out, &small, dw, None)?;
+                    let product = out.clone();
+                    state
+                        .stream
+                        .adaln_modulate(out, &product, &state.vectors[&up_key], batch, rows)?;
+                    if let Some(bias) = &dw.bias {
+                        state.stream.row_add_broadcast(out, bias, batch, rows)?;
+                    }
+                }
+                Ok(())
+            })();
+            self.return_scratch("half_range.x", small);
+            match res {
+                Ok(()) => return Ok(()),
+                Err(BackendError::UnsupportedOperation(_) | BackendError::UnsupportedQuant(_)) => {}
+                Err(e) => return Err(format!("linear_group_dev: {e}")),
+            }
+        }
+        for (k, lin, out) in projs.iter_mut() {
+            self.linear_dev(k, lin, x, batch, out)?;
+        }
+        Ok(())
     }
 
     /// Device-resident linear projection using raw `f32` weight/bias slices cached under `weight_key`.

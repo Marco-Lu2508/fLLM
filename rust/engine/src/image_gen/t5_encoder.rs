@@ -341,9 +341,16 @@ impl T5Encoder {
                         cfg.layer_norm_epsilon,
                         &mut norm_dev,
                     )?;
-                    b.q.forward_dev(&format!("{p}.q"), &norm_dev, seq_len, &mut q_dev, s)?;
-                    b.k.forward_dev(&format!("{p}.k"), &norm_dev, seq_len, &mut k_dev, s)?;
-                    b.v.forward_dev(&format!("{p}.v"), &norm_dev, seq_len, &mut v_dev, s)?;
+                    let (qk, kk, vk) = (format!("{p}.q"), format!("{p}.k"), format!("{p}.v"));
+                    s.linear_group_dev(
+                        &norm_dev,
+                        seq_len,
+                        &mut [
+                            (qk.as_str(), &b.q, &mut q_dev),
+                            (kk.as_str(), &b.k, &mut k_dev),
+                            (vk.as_str(), &b.v, &mut v_dev),
+                        ],
+                    )?;
                     // T5Attention uses unscaled dot products (`scaling = 1.0`).
                     s.attn_bias_dev(
                         &bias_key,
@@ -370,8 +377,15 @@ impl T5Encoder {
                         cfg.layer_norm_epsilon,
                         &mut norm_dev,
                     )?;
-                    b.wi_0.forward_dev(&format!("{p}.wi_0"), &norm_dev, seq_len, &mut wi0_dev, s)?;
-                    b.wi_1.forward_dev(&format!("{p}.wi_1"), &norm_dev, seq_len, &mut wi1_dev, s)?;
+                    let (w0k, w1k) = (format!("{p}.wi_0"), format!("{p}.wi_1"));
+                    s.linear_group_dev(
+                        &norm_dev,
+                        seq_len,
+                        &mut [
+                            (w0k.as_str(), &b.wi_0, &mut wi0_dev),
+                            (w1k.as_str(), &b.wi_1, &mut wi1_dev),
+                        ],
+                    )?;
                     s.geglu_dev(&wi0_dev, &wi1_dev, seq_len * cfg.d_ff, &mut inter_dev)?;
                     b.wo.forward_dev(&format!("{p}.wo"), &inter_dev, seq_len, &mut proj_dev, s)?;
                     s.residual_add_dev(&mut h_dev, &proj_dev, seq_len * d, 1.0)?;

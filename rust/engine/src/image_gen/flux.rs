@@ -490,10 +490,16 @@ impl FluxDoubleBlock {
             s.slice_vec_dev(&m_txt, 0, d, &mut sb)?;
             s.row_add_broadcast_dev(&mut n_txt, &sb, txt_len, d)?;
 
-            // Projections + QK RMSNorm
-            self.to_q.forward_dev(&format!("{p}.to_q"), &n_img, img_len, &mut iq, s)?;
-            self.to_k.forward_dev(&format!("{p}.to_k"), &n_img, img_len, &mut ik, s)?;
-            self.to_v.forward_dev(&format!("{p}.to_v"), &n_img, img_len, &mut iv, s)?;
+            let (iq_k, ik_k, iv_k) = (format!("{p}.to_q"), format!("{p}.to_k"), format!("{p}.to_v"));
+            s.linear_group_dev(
+                &n_img,
+                img_len,
+                &mut [
+                    (iq_k.as_str(), &self.to_q, &mut iq),
+                    (ik_k.as_str(), &self.to_k, &mut ik),
+                    (iv_k.as_str(), &self.to_v, &mut iv),
+                ],
+            )?;
             let mut tmp_i = s.scratch_buf("fl_db_qki", img_len * d)?;
             let r1 = s.rms_norm_dev(&format!("{p}.norm_q"), &self.norm_q, &iq, img_len * h, hd, FLUX_NORM_EPS, &mut tmp_i);
             if r1.is_ok() {
@@ -506,9 +512,16 @@ impl FluxDoubleBlock {
             s.return_scratch("fl_db_qki", tmp_i);
             r2?;
 
-            self.add_q.forward_dev(&format!("{p}.add_q"), &n_txt, txt_len, &mut tq, s)?;
-            self.add_k.forward_dev(&format!("{p}.add_k"), &n_txt, txt_len, &mut tk, s)?;
-            self.add_v.forward_dev(&format!("{p}.add_v"), &n_txt, txt_len, &mut tv, s)?;
+            let (tq_k, tk_k, tv_k) = (format!("{p}.add_q"), format!("{p}.add_k"), format!("{p}.add_v"));
+            s.linear_group_dev(
+                &n_txt,
+                txt_len,
+                &mut [
+                    (tq_k.as_str(), &self.add_q, &mut tq),
+                    (tk_k.as_str(), &self.add_k, &mut tk),
+                    (tv_k.as_str(), &self.add_v, &mut tv),
+                ],
+            )?;
             let mut tmp_t = s.scratch_buf("fl_db_qkt", txt_len * d)?;
             let rt1 = s.rms_norm_dev(&format!("{p}.norm_added_q"), &self.norm_added_q, &tq, txt_len * h, hd, FLUX_NORM_EPS, &mut tmp_t);
             if rt1.is_ok() {
@@ -721,13 +734,23 @@ impl FluxSingleBlock {
             s.slice_vec_dev(&mod_buf, 0, d, &mut sb)?;
             s.row_add_broadcast_dev(&mut nx, &sb, u_len, d)?;
 
-            self.proj_mlp
-                .forward_dev(&format!("{p}.proj_mlp"), &nx, u_len, &mut mlp, s)?;
+            let (mlpk, qk, kk, vk) = (
+                format!("{p}.proj_mlp"),
+                format!("{p}.to_q"),
+                format!("{p}.to_k"),
+                format!("{p}.to_v"),
+            );
+            s.linear_group_dev(
+                &nx,
+                u_len,
+                &mut [
+                    (mlpk.as_str(), &self.proj_mlp, &mut mlp),
+                    (qk.as_str(), &self.to_q, &mut q),
+                    (kk.as_str(), &self.to_k, &mut k),
+                    (vk.as_str(), &self.to_v, &mut v),
+                ],
+            )?;
             s.gelu_tanh_dev(&mlp, u_len * self.mlp_dim, &mut mlp_a)?;
-
-            self.to_q.forward_dev(&format!("{p}.to_q"), &nx, u_len, &mut q, s)?;
-            self.to_k.forward_dev(&format!("{p}.to_k"), &nx, u_len, &mut k, s)?;
-            self.to_v.forward_dev(&format!("{p}.to_v"), &nx, u_len, &mut v, s)?;
             let mut tmp = s.scratch_buf("fl_sb_qk", u_len * d)?;
             let r1 = s.rms_norm_dev(&format!("{p}.norm_q"), &self.norm_q, &q, u_len * h, hd, FLUX_NORM_EPS, &mut tmp);
             if r1.is_ok() {
@@ -1309,6 +1332,7 @@ impl FluxPipeline {
                 if let Some(s) = session.as_mut() {
                     let _ = s.release_prefix("transformer.");
                     let _ = s.release_prefix("vae.");
+                    let _ = s.release_scratch_prefix("vae_");
                 }
             }
             let pooled = self
@@ -1435,6 +1459,7 @@ impl FluxPipeline {
             if self.offload_text_encoder {
                 if let Some(s) = session.as_mut() {
                     let _ = s.release_prefix("transformer.");
+                    let _ = s.release_scratch_prefix("fl_");
                 }
             }
             let latents = unpack_latents(&packed, c_lat, h_lat, w_lat)?;

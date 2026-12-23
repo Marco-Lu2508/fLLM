@@ -297,9 +297,20 @@ impl ClipTextEncoder {
                         cfg.layer_norm_eps,
                         &mut norm_dev,
                     )?;
-                    layer.q_proj.forward_dev(&format!("{p}.q_proj"), &norm_dev, seq_len, &mut q_dev, s)?;
-                    layer.k_proj.forward_dev(&format!("{p}.k_proj"), &norm_dev, seq_len, &mut k_dev, s)?;
-                    layer.v_proj.forward_dev(&format!("{p}.v_proj"), &norm_dev, seq_len, &mut v_dev, s)?;
+                    let (qk, kk, vk) = (
+                        format!("{p}.q_proj"),
+                        format!("{p}.k_proj"),
+                        format!("{p}.v_proj"),
+                    );
+                    s.linear_group_dev(
+                        &norm_dev,
+                        seq_len,
+                        &mut [
+                            (qk.as_str(), &layer.q_proj, &mut q_dev),
+                            (kk.as_str(), &layer.k_proj, &mut k_dev),
+                            (vk.as_str(), &layer.v_proj, &mut v_dev),
+                        ],
+                    )?;
                     s.attn_causal_dev(
                         &q_dev,
                         &k_dev,

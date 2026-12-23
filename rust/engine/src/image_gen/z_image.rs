@@ -445,9 +445,16 @@ impl ZImageBlock {
             } else {
                 &norm_buf
             };
-            self.to_q.forward_dev(&format!("{p}.to_q"), attn_in, seq_len, &mut q_buf, s)?;
-            self.to_k.forward_dev(&format!("{p}.to_k"), attn_in, seq_len, &mut k_buf, s)?;
-            self.to_v.forward_dev(&format!("{p}.to_v"), attn_in, seq_len, &mut v_buf, s)?;
+            let (q_key, k_key, v_key) = (format!("{p}.to_q"), format!("{p}.to_k"), format!("{p}.to_v"));
+            s.linear_group_dev(
+                attn_in,
+                seq_len,
+                &mut [
+                    (q_key.as_str(), &self.to_q, &mut q_buf),
+                    (k_key.as_str(), &self.to_k, &mut k_buf),
+                    (v_key.as_str(), &self.to_v, &mut v_buf),
+                ],
+            )?;
 
             if let Some(nq) = &self.norm_q {
                 let mut qn = s.scratch_buf("tr_qn", seq_d)?;
@@ -546,8 +553,15 @@ impl ZImageBlock {
             } else {
                 &norm_buf
             };
-            self.w1.forward_dev(&format!("{p}.w1"), ffn_in, seq_len, &mut g1_buf, s)?;
-            self.w3.forward_dev(&format!("{p}.w3"), ffn_in, seq_len, &mut g3_buf, s)?;
+            let (w1k, w3k) = (format!("{p}.w1"), format!("{p}.w3"));
+            s.linear_group_dev(
+                ffn_in,
+                seq_len,
+                &mut [
+                    (w1k.as_str(), &self.w1, &mut g1_buf),
+                    (w3k.as_str(), &self.w3, &mut g3_buf),
+                ],
+            )?;
             s.swiglu_dev(&g1_buf, &g3_buf, seq_h, &mut gated_buf)?;
             self.w2
                 .forward_dev(&format!("{p}.w2"), &gated_buf, seq_len, &mut out_buf, s)?;
@@ -1421,6 +1435,7 @@ impl ZImagePipeline {
                 if let Some(s) = session.as_mut() {
                     let _ = s.release_prefix("transformer.");
                     let _ = s.release_prefix("vae.");
+                    let _ = s.release_scratch_prefix("vae_");
                 }
             }
             let (pos_len, pos_emb) = self.text_encoder.encode_penultimate_with_session(
@@ -1611,6 +1626,7 @@ impl ZImagePipeline {
             if self.offload_text_encoder {
                 if let Some(s) = session.as_mut() {
                     let _ = s.release_prefix("transformer.");
+                    let _ = s.release_scratch_prefix("tr_");
                 }
             }
             let (out_h, out_w, pixels) = self.vae.decode_scaled_with_session_tiled(

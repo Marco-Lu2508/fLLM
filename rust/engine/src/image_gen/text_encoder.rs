@@ -289,15 +289,20 @@ impl Qwen3TextEncoder {
                         cfg.rms_norm_eps,
                         &mut norm_dev,
                     )?;
-                    layer
-                        .q_proj
-                        .forward_dev(&format!("{p}.q_proj"), &norm_dev, active_len, &mut q_dev, s)?;
-                    layer
-                        .k_proj
-                        .forward_dev(&format!("{p}.k_proj"), &norm_dev, active_len, &mut k_dev, s)?;
-                    layer
-                        .v_proj
-                        .forward_dev(&format!("{p}.v_proj"), &norm_dev, active_len, &mut v_dev, s)?;
+                    let (qk, kk, vk) = (
+                        format!("{p}.q_proj"),
+                        format!("{p}.k_proj"),
+                        format!("{p}.v_proj"),
+                    );
+                    s.linear_group_dev(
+                        &norm_dev,
+                        active_len,
+                        &mut [
+                            (qk.as_str(), &layer.q_proj, &mut q_dev),
+                            (kk.as_str(), &layer.k_proj, &mut k_dev),
+                            (vk.as_str(), &layer.v_proj, &mut v_dev),
+                        ],
+                    )?;
 
                     let mut q_normed = s.scratch_buf("te_qn", active_len * q_dim)?;
                     let mut k_normed = s.scratch_buf("te_kn", active_len * kv_dim)?;
@@ -361,19 +366,14 @@ impl Qwen3TextEncoder {
                         cfg.rms_norm_eps,
                         &mut norm_dev,
                     )?;
-                    layer.gate_proj.forward_dev(
-                        &format!("{p}.gate_proj"),
+                    let (gk, uk) = (format!("{p}.gate_proj"), format!("{p}.up_proj"));
+                    s.linear_group_dev(
                         &norm_dev,
                         active_len,
-                        &mut gate_dev,
-                        s,
-                    )?;
-                    layer.up_proj.forward_dev(
-                        &format!("{p}.up_proj"),
-                        &norm_dev,
-                        active_len,
-                        &mut up_dev,
-                        s,
+                        &mut [
+                            (gk.as_str(), &layer.gate_proj, &mut gate_dev),
+                            (uk.as_str(), &layer.up_proj, &mut up_dev),
+                        ],
                     )?;
                     s.swiglu_dev(
                         &gate_dev,
