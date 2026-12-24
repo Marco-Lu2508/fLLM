@@ -931,29 +931,52 @@ fn shard_name(name: &str) -> Option<(&str, usize, usize)> {
     Some((prefix, number.parse().ok()?, total.parse().ok()?))
 }
 
-fn select_gguf<'a>(files: &[&'a str], quant: Option<&str>) -> Result<&'a str, String> {
-    let selector = quant.map(str::to_ascii_lowercase);
-    let mut candidates = files
+/// The GGUF files of a repository that hold a model, one per model (the first part of a split file). Vision projectors and imatrix
+/// data never count. Draft models and prediction heads are left out when the repository also holds a full model: a repository
+/// that offers nothing else is one for `--speculative-model`, and there they are what the reference means.
+pub(crate) fn model_ggufs<'a>(files: &[&'a str]) -> Vec<&'a str> {
+    let marked = |name: &str, marks: &[&str]| {
+        let lower = name.to_ascii_lowercase();
+        lower.trim_end_matches(".gguf").split(['/', '-', '_', '.']).any(|part| marks.contains(&part))
+    };
+    let models: Vec<&str> = files
         .iter()
         .copied()
         .filter(|name| {
             name.to_ascii_lowercase().ends_with(".gguf")
-                && selector
-                    .as_ref()
-                    .is_none_or(|q| name.to_ascii_lowercase().contains(q))
+                && !marked(name, &["mmproj", "imatrix"])
                 && shard_name(name).is_none_or(|(_, number, _)| number == 1)
         })
-        .collect::<Vec<_>>();
+        .collect();
+    let full: Vec<&str> = models.iter().copied().filter(|name| !marked(name, &["mtp", "draft"])).collect();
+    if full.is_empty() { models } else { full }
+}
+
+/// Whether `quant` (lower case) stands in the name as a whole: `q2_k` is in `m-Q2_K.gguf`, not in `m-Q2_K_L.gguf`.
+fn names_quant(name: &str, quant: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    let part = |c: Option<char>| c.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+    lower.match_indices(quant).any(|(at, _)| !part(lower[..at].chars().next_back()) && !part(lower[at + quant.len()..].chars().next()))
+}
+
+fn select_gguf<'a>(files: &[&'a str], quant: Option<&str>) -> Result<&'a str, String> {
+    let mut candidates = model_ggufs(files);
+    if let Some(quant) = quant.map(str::to_ascii_lowercase) {
+        candidates.retain(|name| name.to_ascii_lowercase().contains(&quant));
+        if candidates.iter().any(|name| names_quant(name, &quant)) {
+            candidates.retain(|name| names_quant(name, &quant));
+        }
+    }
     candidates.sort();
     candidates.dedup();
     match candidates.as_slice() {
         [file] => Ok(file),
-        [] => Err(format!("no GGUF matches {}; available GGUF files:\n{}", quant.unwrap_or("the requested model"), files.iter().filter(|s| s.to_ascii_lowercase().ends_with(".gguf")).copied().collect::<Vec<_>>().join("\n"))),
+        [] => Err(format!("no GGUF matches {}; the repository has:\n{}", quant.unwrap_or("the requested model"), model_ggufs(files).join("\n"))),
         _ => Err(format!("GGUF selection is ambiguous; choose a filename or a more specific :QUANT. Candidates:\n{}", candidates.join("\n"))),
     }
 }
 
-fn gguf_shards(file: &str, inventory: &[&str]) -> Result<Vec<String>, String> {
+pub(crate) fn gguf_shards(file: &str, inventory: &[&str]) -> Result<Vec<String>, String> {
     let Some((prefix, number, total)) = shard_name(file) else {
         return Ok(vec![file.into()]);
     };
@@ -2291,6 +2314,23 @@ pub fn search_models(query: &str, limit: usize) -> Result<Vec<Value>, String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_selection_names_the_model_and_not_a_file_beside_it() {
+        let vision = ["Qwen3.5-9B-Q4_K_M.gguf", "Qwen3.5-9B-Q8_0.gguf", "mmproj-F16.gguf", "mmproj-F32.gguf", "imatrix_unsloth.gguf"];
+        assert_eq!(super::model_ggufs(&vision), ["Qwen3.5-9B-Q4_K_M.gguf", "Qwen3.5-9B-Q8_0.gguf"]);
+        assert!(super::select_gguf(&vision, Some("F32")).is_err());
+        // a split model in a folder, with prediction heads beside it
+        let split = ["MTP/mtp-Big-Q4_K_M.gguf", "Q4_K_M/Big-Q4_K_M-00001-of-00002.gguf", "Q4_K_M/Big-Q4_K_M-00002-of-00002.gguf", "MTP/mtp-Big-Q8_0.gguf"];
+        assert_eq!(super::select_gguf(&split, Some("Q4_K_M")), Ok("Q4_K_M/Big-Q4_K_M-00001-of-00002.gguf"));
+        assert!(super::select_gguf(&split, Some("Q8_0")).is_err(), "a head is no substitute for a missing quantization");
+        // a repository of heads or draft models is used by --speculative-model
+        assert_eq!(super::select_gguf(&["Big-MTP-Q8_0.gguf"], None), Ok("Big-MTP-Q8_0.gguf"));
+        // the exact quantization wins over longer names
+        let near = ["D-Q2_K.gguf", "D-Q2_K_L.gguf", "D-UD-Q2_K_XL.gguf"];
+        assert_eq!(super::select_gguf(&near, Some("Q2_K")), Ok("D-Q2_K.gguf"));
+        assert_eq!(super::select_gguf(&["example-drafty-Q4_0.gguf"], None), Ok("example-drafty-Q4_0.gguf"));
+    }
+
     #[test]
     fn one_variant_of_the_weights_is_enough() {
         for (files, want) in [

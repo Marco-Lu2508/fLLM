@@ -352,54 +352,33 @@ fn human_bytes(bytes: u64) -> String {
     }
 }
 
+/// The quantizations that are chosen on their own, best first. The 16 and 32 bit files stand behind the 4 bit ones: they are larger
+/// than Q8_0 without a visible gain, but better than anything below 4 bits when a repository offers nothing in between.
 const QUANT_PRIORITY: &[&str] = &[
-    "Q8_0", "Q6_K", "Q5_K_M", "Q5_K_S", "Q5_0", "Q5_1", "Q4_K_M", "Q4_K_S", "Q4_0", "Q4_1",
-    "Q3_K_M", "Q3_K_S", "Q3_K_L", "Q2_K", "IQ4_XS", "IQ4_NL", "IQ3_M", "IQ3_XS", "IQ2_M",
-    "IQ2_S", "IQ2_XS", "BF16", "F16", "F32",
+    "Q8_0", "Q8_K_XL", "Q6_K_XL", "Q6_K", "Q5_K_XL", "Q5_K_M", "Q5_K_S", "Q5_1", "Q5_0", "Q4_K_XL", "Q4_K_M", "Q4_K_S", "IQ4_NL",
+    "IQ4_XS", "Q4_1", "Q4_0", "BF16", "F16", "F32", "Q3_K_XL", "Q3_K_L", "Q3_K_M", "IQ3_M", "Q3_K_S", "IQ3_XS", "IQ3_XXS",
+    "Q2_K_XL", "Q2_K_L", "Q2_K", "IQ2_M", "IQ2_S", "IQ2_XS",
 ];
 
+/// The best quantization of a repository that fits into the memory (80 % of what is left after 1 GiB), or the smallest one.
 pub fn choose_quant(repo: &str, available_memory: u64) -> Result<String, String> {
-    let files = hub::repository_files(repo)?;
-    let budget = available_memory.saturating_sub(1024 * 1024 * 1024) / 10 * 8; // 80% after 1 GiB reserve
-    let mut candidates: Vec<(String, u64)> = Vec::new();
-    for (name, size) in files {
-        let upper = name.to_ascii_uppercase();
-        if !upper.ends_with(".GGUF") {
-            continue;
-        }
-        let Some(quant) = quant_from_filename(&upper) else {
-            continue;
-        };
-        candidates.push((quant, size));
-    }
-    if candidates.is_empty() {
-        return Err(format!("no GGUF variants found for {repo}"));
-    }
-    // Deduplicate by quant, keeping the smallest file for that quant.
+    let budget = available_memory.saturating_sub(1024 * 1024 * 1024) / 10 * 8;
+    choose_from_variants(&quant_variants(&hub::repository_files(repo)?), budget).ok_or_else(|| format!("no GGUF variants found for {repo}"))
+}
+
+/// The quantizations among the files of a repository with their size, a split file with the sum of its parts. The smallest file
+/// stands for a quantization that exists more than once.
+fn quant_variants(files: &[(String, u64)]) -> Vec<(String, u64)> {
+    let names: Vec<&str> = files.iter().map(|(name, _)| name.as_str()).collect();
     let mut by_quant: BTreeMap<String, u64> = BTreeMap::new();
-    for (quant, size) in candidates {
-        by_quant
-            .entry(quant)
-            .and_modify(|old| {
-                if size < *old {
-                    *old = size;
-                }
-            })
-            .or_insert(size);
+    for model in hub::model_ggufs(&names) {
+        let Some(quant) = quant_from_filename(model) else { continue };
+        // a split file with a missing part cannot be loaded, so it is no candidate
+        let Ok(parts) = hub::gguf_shards(model, &names) else { continue };
+        let size: u64 = files.iter().filter(|(name, _)| parts.contains(name)).map(|(_, size)| size).sum();
+        by_quant.entry(quant).and_modify(|old| *old = size.min(*old)).or_insert(size);
     }
-    let fitting: Vec<(&String, &u64)> = by_quant
-        .iter()
-        .filter(|(_, size)| **size <= budget || budget == 0)
-        .collect();
-    let chosen = if !fitting.is_empty() {
-        fitting.into_iter().max_by_key(|(quant, _)| priority(quant)).map(|(q, _)| q.clone())
-    } else {
-        by_quant
-            .iter()
-            .min_by_key(|(_, size)| **size)
-            .map(|(q, _)| q.clone())
-    };
-    chosen.ok_or_else(|| format!("could not choose a quantization for {repo}"))
+    by_quant.into_iter().collect()
 }
 
 pub fn quant_from_filename(name: &str) -> Option<String> {
@@ -418,8 +397,7 @@ fn priority(quant: &str) -> usize {
         .unwrap_or(usize::MAX)
 }
 
-/// Pure helper used by unit tests: pick the highest-priority quantum from
-/// (quant, bytes) pairs that fits into `budget` bytes.
+/// The best of the (quantization, bytes) pairs that fits into `budget` bytes; the smallest when none does.
 pub fn choose_from_variants(variants: &[(String, u64)], budget: u64) -> Option<String> {
     let mut fitting: Vec<&str> = variants
         .iter()
@@ -478,6 +456,30 @@ quants = ["Q8_0", "Q4_K_M"]
             choose_from_variants(&variants, 9_000_000_000),
             Some("Q8_0".to_owned())
         );
+    }
+
+    #[test]
+    fn the_best_quant_that_fits_is_chosen_from_a_real_file_list() {
+        const GIB: f64 = 1073741824.0;
+        let list = |files: &[(&str, f64)]| files.iter().map(|(n, g)| ((*n).to_owned(), (g * GIB) as u64)).collect::<Vec<_>>();
+        // unsloth/Qwen3.5-9B-GGUF, shortened
+        let qwen = quant_variants(&list(&[
+            ("Qwen3.5-9B-BF16.gguf", 16.69), ("Qwen3.5-9B-IQ4_XS.gguf", 4.81), ("Qwen3.5-9B-Q3_K_M.gguf", 4.35), ("Qwen3.5-9B-Q4_K_M.gguf", 5.29),
+            ("Qwen3.5-9B-Q6_K.gguf", 6.95), ("Qwen3.5-9B-Q8_0.gguf", 8.87), ("Qwen3.5-9B-UD-IQ2_M.gguf", 3.40), ("Qwen3.5-9B-UD-Q2_K_XL.gguf", 3.84),
+            ("mmproj-BF16.gguf", 0.86), ("mmproj-F16.gguf", 0.86), ("mmproj-F32.gguf", 1.70),
+        ]));
+        let pick = |gib: f64| choose_from_variants(&qwen, (gib * GIB) as u64).unwrap();
+        for (gib, want) in [(40.0, "Q8_0"), (9.0, "Q8_0"), (8.0, "Q6_K"), (6.0, "Q4_K_M"), (5.0, "IQ4_XS"), (4.5, "Q3_K_M"), (4.0, "Q2_K_XL"), (3.5, "IQ2_M"), (1.0, "IQ2_M")] {
+            assert_eq!(pick(gib), want, "{gib} GiB");
+        }
+        // the first part of unsloth/Qwen3.8-Flash-Next-GGUF holds only metadata
+        let split = quant_variants(&list(&[
+            ("Q8_0/M-Q8_0-00001-of-00002.gguf", 0.01), ("Q8_0/M-Q8_0-00002-of-00002.gguf", 175.0),
+            ("UD-IQ4_XS/M-UD-IQ4_XS-00001-of-00002.gguf", 0.01), ("UD-IQ4_XS/M-UD-IQ4_XS-00002-of-00002.gguf", 87.0),
+            ("Q6_K/M-Q6_K-00001-of-00002.gguf", 0.01), ("MTP/mtp-M-Q8_0.gguf", 3.85),
+        ]));
+        assert_eq!(choose_from_variants(&split, (100.0 * GIB) as u64).as_deref(), Some("IQ4_XS"));
+        assert_eq!(split.len(), 2, "the incomplete Q6_K is no candidate: {split:?}");
     }
 
     #[test]
