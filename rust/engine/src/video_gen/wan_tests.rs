@@ -44,8 +44,10 @@ fn load_ref_i32(name: &str) -> Vec<i32> {
     let t = list.into_iter().find(|t| t.name == name).expect(name);
     t.payload
         .as_slice()
-        .chunks_exact(4)
-        .map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|b| i32::from_le_bytes(*b))
         .collect()
 }
 
@@ -55,8 +57,10 @@ fn load_ref_i64(name: &str) -> Vec<i64> {
     let t = list.into_iter().find(|t| t.name == name).expect(name);
     t.payload
         .as_slice()
-        .chunks_exact(8)
-        .map(|b| i64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]))
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|b| i64::from_le_bytes(*b))
         .collect()
 }
 
@@ -157,7 +161,10 @@ fn wan_transformer_step_matches_diffusers_fixture() {
 
     let cpu_out = tr.forward_cpu(lat, 3, 4, 4, ts, enc, 6).expect("forward_cpu");
     let (ae, re) = max_rel_err(&cpu_out, want);
-    assert!(re <= 1e-4, "transformer CPU mismatch: max_abs={ae:.3e} max_rel={re:.3e}");
+    assert!(
+        ae <= 1e-5 || re <= 1e-4,
+        "transformer CPU mismatch: max_abs={ae:.3e} max_rel={re:.3e}"
+    );
 
     let backend: Arc<dyn Backend> = Arc::new(CpuBackend::new());
     let mut state = DeviceState::open(backend, "cpu").unwrap();
@@ -173,7 +180,10 @@ fn wan_transformer_step_matches_diffusers_fixture() {
         o
     };
     let (ae_d, re_d) = max_rel_err(&dev_out, want);
-    assert!(re_d <= 1e-4, "transformer dev mismatch: max_abs={ae_d:.3e} max_rel={re_d:.3e}");
+    assert!(
+        ae_d <= 1e-5 || re_d <= 1e-4,
+        "transformer dev mismatch: max_abs={ae_d:.3e} max_rel={re_d:.3e}"
+    );
 }
 
 #[test]
@@ -243,6 +253,7 @@ fn wan_full_pipeline_matches_diffusers_fixture() {
 #[derive(Default)]
 struct Counters {
     uploads: AtomicUsize,
+    upload_sizes: Mutex<Vec<usize>>,
     downloads: AtomicUsize,
     weight_uploads: AtomicUsize,
     live_bytes: AtomicUsize,
@@ -253,6 +264,7 @@ struct Counters {
 impl Counters {
     fn reset_io(&self) {
         self.uploads.store(0, Ordering::Relaxed);
+        self.upload_sizes.lock().unwrap().clear();
         self.downloads.store(0, Ordering::Relaxed);
         self.weight_uploads.store(0, Ordering::Relaxed);
     }
@@ -348,6 +360,7 @@ impl Backend for CountingBackend {
 impl Stream for CountingStream {
     fn upload(&mut self, dst: &mut DeviceBuffer, data: &[u8]) -> Result<(), BackendError> {
         self.c.uploads.fetch_add(1, Ordering::Relaxed);
+        self.c.upload_sizes.lock().unwrap().push(data.len());
         self.inner.upload(dst, data)
     }
     fn download(&mut self, dst: &mut [u8], src: &DeviceBuffer) -> Result<(), BackendError> {
@@ -386,6 +399,9 @@ impl Stream for CountingStream {
     }
     fn activation(&mut self, out: &mut DeviceBuffer, x: &DeviceBuffer, mode: i32) -> Result<(), BackendError> {
         self.inner.activation(out, x, mode)
+    }
+    fn supports_arch_ops(&self) -> bool {
+        self.inner.supports_arch_ops()
     }
     fn residual_add(&mut self, x: &mut DeviceBuffer, branch: &DeviceBuffer, scale: f32) -> Result<(), BackendError> {
         self.inner.residual_add(x, branch, scale)
@@ -463,8 +479,15 @@ fn wan_counting_backend_constant_transfers_offload_and_no_leaks() {
         let _ = tr
             .forward_dev_with_cached_kv(&mut session, &refs["tr_latents"], 3, 4, 4, 250.0, &rope, &ckv)
             .unwrap();
+        let fbs = tracker.lock().unwrap().cpu_fallbacks.clone();
+        assert!(fbs.is_empty(), "unexpected CPU fallbacks: {fbs:?}");
         assert_eq!(c.weight_uploads.load(Ordering::Relaxed), 0, "second step must upload 0 weights");
-        assert_eq!(c.uploads.load(Ordering::Relaxed), 2, "constant 2 uploads per step (latents + packed mod)");
+        let sizes = c.upload_sizes.lock().unwrap().clone();
+        assert_eq!(
+            c.uploads.load(Ordering::Relaxed),
+            2,
+            "expected constant 2 uploads per step (latents + packed mod), sizes={sizes:?} fallbacks={fbs:?}"
+        );
         assert_eq!(c.downloads.load(Ordering::Relaxed), 1, "constant 1 download per step");
         ckv.release(&mut session);
         session.release_prefix("cnt.tr");

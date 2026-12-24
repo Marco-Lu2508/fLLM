@@ -55,6 +55,17 @@ Per-stage work (single CFG branch; CFG=2 doubles transformer compute):
 - `wan_causal_conv3d`: currently naive direct 3D conv (compute-bound without tensor-core im2col/GEMM; **optimization target after Milestone 1 correctness**).
 - `wan_modulate_token` / `wan_gate_residual_token`: bandwidth-bound elementwise.
 
+## Real Public Hugging Face Header Verification (HTTP Range Requests)
+
+| Repository | Component | Real tensors | Expected | Missing | Extra |
+| --- | --- | ---: | ---: | ---: | ---: |
+| `Wan-AI/Wan2.1-T2V-1.3B-Diffusers` | `transformer` (30L) | 825 | 825 | 0 | 0 |
+| `Wan-AI/Wan2.1-T2V-1.3B-Diffusers` | `text_encoder` (UMT5-XXL, 24L) | 242 | 242 | 0 | 0 |
+| `Wan-AI/Wan2.1-T2V-1.3B-Diffusers` | `vae` (`decoder.*` + `post_quant_conv.*`) | 108 (of 194 total) | 108 | 0 | 0 |
+| `Wan-AI/Wan2.2-TI2V-5B-Diffusers` | `transformer` (30L) | 825 | 825 | 0 | 0 |
+| `Wan-AI/Wan2.2-T2V-A14B-Diffusers` | `transformer` (40L) | 1095 | 1095 | 0 | 0 |
+| `Wan-AI/Wan2.2-T2V-A14B-Diffusers` | `transformer_2` (40L) | 1095 | 1095 | 0 | 0 |
+
 ### Next Milestones (Open)
 
 - **Milestone (2):** Wan2.2-TI2V-5B (48 latent channels, `is_residual` VAE + patchify + VAE encoder for I2V, `expand_timesteps` per-token modulation) + tiny fixture.

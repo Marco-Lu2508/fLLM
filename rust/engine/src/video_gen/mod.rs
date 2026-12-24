@@ -284,8 +284,8 @@ impl WanPipeline {
                     Some(&mut session),
                 )?;
                 if plan.offload_text_encoder {
-                    session.release_prefix("t5.");
-                    session.release_scratch_prefix("t5.");
+                    session.release_prefix("text_encoder_2.");
+                    session.release_scratch_prefix("t5_");
                 }
                 let _ = (pos_len, neg_len);
                 (p, n)

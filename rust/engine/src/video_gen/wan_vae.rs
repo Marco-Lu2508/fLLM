@@ -412,9 +412,9 @@ impl WanVae {
                 }
                 let norm = sq.sqrt().max(f64::from(WAN_RMS_EPS)) as f32;
                 let sc = sqrt_c / norm;
-                for ch in 0..c {
+                for (ch, &g) in gamma.iter().enumerate().take(c) {
                     let idx = ch * thw + tt * hw + s;
-                    out[idx] = x[idx] * sc * gamma[ch];
+                    out[idx] = x[idx] * sc * g;
                 }
             }
         }
@@ -560,6 +560,7 @@ impl WanVae {
         out
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run_upsampler_cpu(
         up: &Upsampler,
         x: &[f32],

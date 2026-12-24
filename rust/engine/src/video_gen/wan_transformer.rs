@@ -737,6 +737,7 @@ impl WanTransformer {
     }
 
     /// Reference pure-CPU FP32 forward pass (also accepts per-token `temb_override` for Wan2.2 TI2V).
+    #[allow(clippy::too_many_arguments)]
     pub fn forward_cpu(
         &self,
         latents: &[f32],

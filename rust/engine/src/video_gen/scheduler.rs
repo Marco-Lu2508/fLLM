@@ -238,6 +238,7 @@ impl UniPcScheduler {
         }
     }
 
+    #[allow(clippy::type_complexity)]
     fn compute_bh_coeffs(&self, h: f64, rks: &[f64], order: usize) -> Result<(f64, f64, Vec<f64>, Vec<Vec<f64>>), String> {
         let hh = if self.config.predict_x0 { -h } else { h };
         let h_phi_1 = hh.exp_m1();
