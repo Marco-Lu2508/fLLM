@@ -437,7 +437,7 @@ impl Panel {
 
     /// `pagePoint(e)`: a point of the preview as a point of the page.
     pub fn page_point(&self, client: (f64, f64), rect: Rect) -> Option<(f64, f64)> {
-        (rect.width != 0.0).then(|| ((client.0 - rect.left) / rect.width * self.view.0, (client.1 - rect.top) / rect.height * self.view.1))
+        (rect.width != 0.0).then_some(((client.0 - rect.left) / rect.width * self.view.0, (client.1 - rect.top) / rect.height * self.view.1))
     }
 
     fn live(&self) -> bool {

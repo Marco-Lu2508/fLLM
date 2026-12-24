@@ -213,142 +213,6 @@ claude --model {model}"#
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    /// The example of the first tab, written the way `updateCliAndSdkSnippets` writes it (the
-    /// line breaks, the quotes and the `Hello from fLLM!` of the Studio included).
-    #[test]
-    fn the_four_examples_are_the_ones_of_the_studio() {
-        let origin = "http://127.0.0.1:8000";
-        let key = "fllm-sk-local";
-        let model = "gpt-oss-20b";
-        assert_eq!(
-            snippet("claude", origin, key, model, 0.7),
-            "export ANTHROPIC_BASE_URL=\"http://127.0.0.1:8000\"\nexport ANTHROPIC_API_KEY=\"fllm-sk-local\"\n\n# Run Claude Code against your local fLLM Rust server:\nclaude --model gpt-oss-20b"
-        );
-        assert_eq!(
-            snippet("python", origin, key, model, 0.7),
-            "from openai import OpenAI\n\nclient = OpenAI(base_url=\"http://127.0.0.1:8000/v1\", api_key=\"fllm-sk-local\")\nres = client.chat.completions.create(\n    model=\"gpt-oss-20b\",\n    messages=[{\"role\": \"user\", \"content\": \"Hello from fLLM!\"}],\n    temperature=0.7,\n)\nprint(res.choices[0].message.content)"
-        );
-        assert_eq!(
-            snippet("ts", origin, key, model, 0.7),
-            "import OpenAI from 'openai';\n\nconst client = new OpenAI({ baseURL: 'http://127.0.0.1:8000/v1', apiKey: 'fllm-sk-local' });\nconst res = await client.chat.completions.create({\n  model: 'gpt-oss-20b',\n  messages: [{ role: 'user', content: 'Hello from fLLM!' }],\n});\nconsole.log(res.choices[0]?.message?.content);"
-        );
-        assert_eq!(
-            snippet("curl", origin, key, model, 0.7),
-            "curl http://127.0.0.1:8000/v1/chat/completions \\\n  -H \"Content-Type: application/json\" \\\n  -H \"Authorization: Bearer ***\" \\\n  -d '{\"model\":\"gpt-oss-20b\",\"messages\":[{\"role\":\"user\",\"content\":\"Hello!\"}]}'"
-        );
-        // the temperature is written the way a browser writes it in a template literal
-        assert!(
-            snippet("python", origin, key, model, 1.0).contains("temperature=1,"),
-            "{}",
-            snippet("python", origin, key, model, 1.0)
-        );
-    }
-
-    /// The line about the key: always the placeholder sentence, with the half of the Studio's
-    /// `statusLine` that fits the server (`state.apiKeyRequired` of the page).
-    #[test]
-    fn the_line_about_the_key_has_the_two_halves_of_the_studio() {
-        assert_eq!(
-            status_line(false),
-            "The key \"fllm\" is a placeholder: this server accepts any value."
-        );
-        assert_eq!(
-            status_line(true),
-            "The key \"fllm\" is a placeholder; this server wants a real key, put yours in its place."
-        );
-    }
-
-    /// The shell of the select: its label comes back to its name, and an unknown one is not
-    /// selected at all.
-    #[test]
-    fn the_shell_selects_by_its_label() {
-        assert_eq!(shell_id("bash / zsh"), "sh");
-        assert_eq!(shell_id("PowerShell"), "powershell");
-        assert_eq!(shell_id("cmd"), "cmd");
-        assert_eq!(shell_label("sh"), Some("bash / zsh"));
-        assert_eq!(shell_label("fish"), None);
-        // the page starts at PowerShell on Windows and at a shell of the family everywhere
-        // else — which one is checked here for the machine this test runs on
-        if cfg!(windows) {
-            assert_eq!(default_shell(), "powershell", "the page asks for PowerShell on Windows");
-        } else {
-            assert_eq!(default_shell(), "sh", "the page asks for sh away from Windows");
-        }
-    }
-
-    /// The blocks of the plan, in the order `render()` of `connect.js` builds them: notes first,
-    /// the environment of the shell that is chosen, every file, the snippet and *Start*.
-    #[test]
-    fn the_blocks_come_in_the_order_of_the_page() {
-        let plan: Plan = serde_json::from_value(json!({
-            "notes": ["first note", "second note"],
-            "env": {
-                "powershell": ["$env:FOO = 'bar'"],
-                "sh": ["export FOO=bar"],
-                "cmd": []
-            },
-            "files": [
-                {"path": ".claude/settings.local.json", "content": "{\"a\": 1}"},
-                {"path": "/etc/thing", "problem": "permission denied"}
-            ],
-            "snippet": {"title": "Settings", "text": "the program of the plan"},
-            "start": ["claude", "--model", "fllm"],
-            "tools": [{"id": "claude-code", "what": "Claude Code"}]
-        }))
-        .expect("a plan of the server");
-
-        let sh: Vec<(String, Kind)> = blocks(&plan, "sh")
-            .into_iter()
-            .map(|b| (b.title, b.kind))
-            .collect();
-        assert_eq!(
-            sh,
-            vec![
-                (String::new(), Kind::Plain),
-                ("Environment".into(), Kind::Strong),
-                (".claude/settings.local.json".into(), Kind::Card),
-                ("/etc/thing (cannot be created here)".into(), Kind::Card),
-                ("Settings".into(), Kind::Card),
-                ("Start".into(), Kind::Strong),
-            ],
-            "the titles and how they are drawn"
-        );
-
-        // the shell is chosen: cmd holds nothing, so its environment is not drawn
-        let cmd = blocks(&plan, "cmd");
-        assert!(
-            !cmd.iter().any(|b| b.title == "Environment"),
-            "an empty environment is not drawn"
-        );
-
-        let powershell = blocks(&plan, "powershell");
-        assert_eq!(powershell[1].body, "$env:FOO = 'bar'");
-
-        // the file that cannot be created carries its reason where its content would be
-        let failed = blocks(&plan, "sh").remove(3);
-        assert_eq!(failed.body, "permission denied");
-        // the notes are one line of text, and the program of the plan is copied as it came
-        let all = blocks(&plan, "sh");
-        assert_eq!(all[0].body, "first note\nsecond note");
-        assert_eq!(all[4].body, "the program of the plan");
-        assert_eq!(all[5].body, "claude\n--model\nfllm");
-    }
-
-    /// A plan with nothing in it still gives its notes, and the page writes *Not built in yet.*
-    #[test]
-    fn an_empty_plan_still_shows_its_notes() {
-        let plan = Plan::default();
-        let out = blocks(&plan, "sh");
-        assert_eq!(out.len(), 1, "only the notes: {}", out.len());
-        assert!(out[0].body.is_empty());
-    }
-}
-
 /// The data of both cards, read from the answer of the server and the store.
 #[derive(Clone, Copy)]
 pub struct ConnectView<'a> {
@@ -500,5 +364,141 @@ impl ConnectView<'_> {
     /// The example of the chosen tab.
     pub fn snippet(&self) -> String {
         snippet(self.sdk_lang, self.origin, "fllm-sk-local", self.model, self.temperature)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// The example of the first tab, written the way `updateCliAndSdkSnippets` writes it (the
+    /// line breaks, the quotes and the `Hello from fLLM!` of the Studio included).
+    #[test]
+    fn the_four_examples_are_the_ones_of_the_studio() {
+        let origin = "http://127.0.0.1:8000";
+        let key = "fllm-sk-local";
+        let model = "gpt-oss-20b";
+        assert_eq!(
+            snippet("claude", origin, key, model, 0.7),
+            "export ANTHROPIC_BASE_URL=\"http://127.0.0.1:8000\"\nexport ANTHROPIC_API_KEY=\"fllm-sk-local\"\n\n# Run Claude Code against your local fLLM Rust server:\nclaude --model gpt-oss-20b"
+        );
+        assert_eq!(
+            snippet("python", origin, key, model, 0.7),
+            "from openai import OpenAI\n\nclient = OpenAI(base_url=\"http://127.0.0.1:8000/v1\", api_key=\"fllm-sk-local\")\nres = client.chat.completions.create(\n    model=\"gpt-oss-20b\",\n    messages=[{\"role\": \"user\", \"content\": \"Hello from fLLM!\"}],\n    temperature=0.7,\n)\nprint(res.choices[0].message.content)"
+        );
+        assert_eq!(
+            snippet("ts", origin, key, model, 0.7),
+            "import OpenAI from 'openai';\n\nconst client = new OpenAI({ baseURL: 'http://127.0.0.1:8000/v1', apiKey: 'fllm-sk-local' });\nconst res = await client.chat.completions.create({\n  model: 'gpt-oss-20b',\n  messages: [{ role: 'user', content: 'Hello from fLLM!' }],\n});\nconsole.log(res.choices[0]?.message?.content);"
+        );
+        assert_eq!(
+            snippet("curl", origin, key, model, 0.7),
+            "curl http://127.0.0.1:8000/v1/chat/completions \\\n  -H \"Content-Type: application/json\" \\\n  -H \"Authorization: Bearer ***\" \\\n  -d '{\"model\":\"gpt-oss-20b\",\"messages\":[{\"role\":\"user\",\"content\":\"Hello!\"}]}'"
+        );
+        // the temperature is written the way a browser writes it in a template literal
+        assert!(
+            snippet("python", origin, key, model, 1.0).contains("temperature=1,"),
+            "{}",
+            snippet("python", origin, key, model, 1.0)
+        );
+    }
+
+    /// The line about the key: always the placeholder sentence, with the half of the Studio's
+    /// `statusLine` that fits the server (`state.apiKeyRequired` of the page).
+    #[test]
+    fn the_line_about_the_key_has_the_two_halves_of_the_studio() {
+        assert_eq!(
+            status_line(false),
+            "The key \"fllm\" is a placeholder: this server accepts any value."
+        );
+        assert_eq!(
+            status_line(true),
+            "The key \"fllm\" is a placeholder; this server wants a real key, put yours in its place."
+        );
+    }
+
+    /// The shell of the select: its label comes back to its name, and an unknown one is not
+    /// selected at all.
+    #[test]
+    fn the_shell_selects_by_its_label() {
+        assert_eq!(shell_id("bash / zsh"), "sh");
+        assert_eq!(shell_id("PowerShell"), "powershell");
+        assert_eq!(shell_id("cmd"), "cmd");
+        assert_eq!(shell_label("sh"), Some("bash / zsh"));
+        assert_eq!(shell_label("fish"), None);
+        // the page starts at PowerShell on Windows and at a shell of the family everywhere
+        // else — which one is checked here for the machine this test runs on
+        if cfg!(windows) {
+            assert_eq!(default_shell(), "powershell", "the page asks for PowerShell on Windows");
+        } else {
+            assert_eq!(default_shell(), "sh", "the page asks for sh away from Windows");
+        }
+    }
+
+    /// The blocks of the plan, in the order `render()` of `connect.js` builds them: notes first,
+    /// the environment of the shell that is chosen, every file, the snippet and *Start*.
+    #[test]
+    fn the_blocks_come_in_the_order_of_the_page() {
+        let plan: Plan = serde_json::from_value(json!({
+            "notes": ["first note", "second note"],
+            "env": {
+                "powershell": ["$env:FOO = 'bar'"],
+                "sh": ["export FOO=bar"],
+                "cmd": []
+            },
+            "files": [
+                {"path": ".claude/settings.local.json", "content": "{\"a\": 1}"},
+                {"path": "/etc/thing", "problem": "permission denied"}
+            ],
+            "snippet": {"title": "Settings", "text": "the program of the plan"},
+            "start": ["claude", "--model", "fllm"],
+            "tools": [{"id": "claude-code", "what": "Claude Code"}]
+        }))
+        .expect("a plan of the server");
+
+        let sh: Vec<(String, Kind)> = blocks(&plan, "sh")
+            .into_iter()
+            .map(|b| (b.title, b.kind))
+            .collect();
+        assert_eq!(
+            sh,
+            vec![
+                (String::new(), Kind::Plain),
+                ("Environment".into(), Kind::Strong),
+                (".claude/settings.local.json".into(), Kind::Card),
+                ("/etc/thing (cannot be created here)".into(), Kind::Card),
+                ("Settings".into(), Kind::Card),
+                ("Start".into(), Kind::Strong),
+            ],
+            "the titles and how they are drawn"
+        );
+
+        // the shell is chosen: cmd holds nothing, so its environment is not drawn
+        let cmd = blocks(&plan, "cmd");
+        assert!(
+            !cmd.iter().any(|b| b.title == "Environment"),
+            "an empty environment is not drawn"
+        );
+
+        let powershell = blocks(&plan, "powershell");
+        assert_eq!(powershell[1].body, "$env:FOO = 'bar'");
+
+        // the file that cannot be created carries its reason where its content would be
+        let failed = blocks(&plan, "sh").remove(3);
+        assert_eq!(failed.body, "permission denied");
+        // the notes are one line of text, and the program of the plan is copied as it came
+        let all = blocks(&plan, "sh");
+        assert_eq!(all[0].body, "first note\nsecond note");
+        assert_eq!(all[4].body, "the program of the plan");
+        assert_eq!(all[5].body, "claude\n--model\nfllm");
+    }
+
+    /// A plan with nothing in it still gives its notes, and the page writes *Not built in yet.*
+    #[test]
+    fn an_empty_plan_still_shows_its_notes() {
+        let plan = Plan::default();
+        let out = blocks(&plan, "sh");
+        assert_eq!(out.len(), 1, "only the notes: {}", out.len());
+        assert!(out[0].body.is_empty());
     }
 }

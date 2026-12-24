@@ -213,7 +213,7 @@ pub fn animated_frames(bytes: &[u8], max: usize) -> Result<Option<SampledFrames>
         .sum::<f64>()
         / take as f64;
     // the frames not selected stand in for the time between the selected ones
-    let fps = (delay_ms > 0.0).then(|| (1000.0 / delay_ms) as f32 * take as f32 / total as f32);
+    let fps = (delay_ms > 0.0).then_some((1000.0 / delay_ms) as f32 * take as f32 / total as f32);
     let mut out = Vec::with_capacity(take);
     for &i in &chosen {
         let mut png = Vec::new();

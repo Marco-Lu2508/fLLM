@@ -995,25 +995,6 @@ pub(in crate::server) async fn delete_key(
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::relaunch_args_from;
-
-    fn args(list: &[&str]) -> Vec<String> {
-        list.iter().map(|s| (*s).to_owned()).collect()
-    }
-
-    #[test]
-    fn a_model_change_keeps_every_other_option() {
-        let out = relaunch_args_from(&args(&["serve", "--model", "old.gguf", "--port", "9000", "--model-name", "old", "--ctx", "8192"]), "new.gguf");
-        assert_eq!(out, args(&["serve", "--port", "9000", "--ctx", "8192", "--model", "new.gguf"]));
-        let out = relaunch_args_from(&args(&["studio", "--model=old.gguf", "--model-name=x"]), "new.gguf");
-        assert_eq!(out, args(&["studio", "--model", "new.gguf"]));
-        let out = relaunch_args_from(&args(&["serve"]), "m.gguf");
-        assert_eq!(out, args(&["serve", "--model", "m.gguf"]));
-    }
-}
-
 // ------------------------------------------------------------------------------------------------------------------------------
 // Updates: the app asks GitHub for a newer release and can fetch and start its installer
 // ------------------------------------------------------------------------------------------------------------------------------
@@ -1183,4 +1164,23 @@ pub(in crate::server) async fn update_install() -> Response {
         return api_error(StatusCode::INTERNAL_SERVER_ERROR, "cannot start the download");
     }
     Json(json!({"status": "started"})).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::relaunch_args_from;
+
+    fn args(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn a_model_change_keeps_every_other_option() {
+        let out = relaunch_args_from(&args(&["serve", "--model", "old.gguf", "--port", "9000", "--model-name", "old", "--ctx", "8192"]), "new.gguf");
+        assert_eq!(out, args(&["serve", "--port", "9000", "--ctx", "8192", "--model", "new.gguf"]));
+        let out = relaunch_args_from(&args(&["studio", "--model=old.gguf", "--model-name=x"]), "new.gguf");
+        assert_eq!(out, args(&["studio", "--model", "new.gguf"]));
+        let out = relaunch_args_from(&args(&["serve"]), "m.gguf");
+        assert_eq!(out, args(&["serve", "--model", "m.gguf"]));
+    }
 }

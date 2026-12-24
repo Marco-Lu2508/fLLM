@@ -4,26 +4,6 @@
 use super::options::{HttpOptions, LogFormat};
 use tracing_subscriber::EnvFilter;
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn colour_codes_are_removed() {
-        assert_eq!(strip_ansi("\u{1b}[2m2026\u{1b}[0m \u{1b}[32m INFO\u{1b}[0m ready"), "2026  INFO ready");
-    }
-
-    #[test]
-    fn the_ring_keeps_whole_lines_and_the_last_rewrite_of_a_progress_line() {
-        ring_push(b"ring-test first\nring-test sec");
-        ring_push(b"ond\nring-test bar: 10%\rring-test bar: 90%\n");
-        let lines = recent_lines(RING_LINES);
-        let mine: Vec<&String> = lines.iter().filter(|l| l.starts_with("ring-test")).collect();
-        assert_eq!(mine, ["ring-test first", "ring-test second", "ring-test bar: 90%"]);
-        assert!(recent_lines(1).len() <= 1);
-    }
-}
-
 /// The most recent log lines, kept for the Studio's log view.
 const RING_LINES: usize = 2000;
 const MAX_LINE_CHARS: usize = 2000;
@@ -125,4 +105,24 @@ pub fn init(options: &HttpOptions) {
         LogFormat::Text => builder.try_init(),
         LogFormat::Json => builder.json().try_init(),
     };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn colour_codes_are_removed() {
+        assert_eq!(strip_ansi("\u{1b}[2m2026\u{1b}[0m \u{1b}[32m INFO\u{1b}[0m ready"), "2026  INFO ready");
+    }
+
+    #[test]
+    fn the_ring_keeps_whole_lines_and_the_last_rewrite_of_a_progress_line() {
+        ring_push(b"ring-test first\nring-test sec");
+        ring_push(b"ond\nring-test bar: 10%\rring-test bar: 90%\n");
+        let lines = recent_lines(RING_LINES);
+        let mine: Vec<&String> = lines.iter().filter(|l| l.starts_with("ring-test")).collect();
+        assert_eq!(mine, ["ring-test first", "ring-test second", "ring-test bar: 90%"]);
+        assert!(recent_lines(1).len() <= 1);
+    }
 }
