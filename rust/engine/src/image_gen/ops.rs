@@ -8,7 +8,8 @@
 //! - Frees every device allocation cleanly on `Drop` (or `release_prefix`).
 //! - Falls back to CPU per op only if the active backend lacks that primitive, reporting it explicitly.
 
-use std::collections::{BTreeSet, HashMap};
+use std::cell::RefCell;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use fllm_checkpoint::{quantize_row, QType};
@@ -105,6 +106,8 @@ pub struct DeviceState {
     /// smaller buffers are freed *before* allocating the larger replacement).
     scratch: HashMap<&'static str, (DeviceBuffer, u64)>,
     request_gen: u64,
+    /// Every buffer of [`Self::alloc_exact`] that was not released yet.
+    live: RefCell<HashMap<u64, DeviceBuffer>>,
 }
 
 fn restore_buf_capacity(buf: &mut DeviceBuffer) {
@@ -127,6 +130,7 @@ impl DeviceState {
             rope_tables: HashMap::new(),
             scratch: HashMap::new(),
             request_gen: 0,
+            live: RefCell::default(),
         })
     }
 
@@ -150,7 +154,7 @@ impl DeviceState {
         for k in stale_keys {
             if let Some((mut buf, _)) = self.scratch.remove(k) {
                 restore_buf_capacity(&mut buf);
-                let _ = self.backend.free_buffer(buf);
+                self.release(buf);
                 scratch_freed += 1;
             }
         }
@@ -204,14 +208,35 @@ impl DeviceState {
     }
 
     pub fn alloc_exact(&self, bytes: usize) -> Result<DeviceBuffer, String> {
-        self.backend
+        let buf = self
+            .backend
             .allocate_buffer(bytes.max(4))
-            .map_err(|e| format!("alloc({bytes}): {e}"))
+            .map_err(|e| format!("alloc({bytes}): {e}"))?;
+        self.live.borrow_mut().insert(buf.id, buf.clone());
+        Ok(buf)
+    }
+
+    /// Every buffer goes back to the backend through here.
+    fn release(&self, buf: DeviceBuffer) {
+        self.live.borrow_mut().remove(&buf.id);
+        let _ = self.backend.free_buffer(buf);
+    }
+
+    /// Frees the buffers that a failed request had in its hands: an error in the middle of a step returns past the code that gives
+    /// them back. Call it when no buffer of a request is in use. Returns their number.
+    pub fn reclaim_lost(&mut self) -> usize {
+        let kept: HashSet<u64> = self.vectors.values().chain(self.scratch.values().map(|(b, _)| b)).map(|b| b.id).collect();
+        let lost: Vec<DeviceBuffer> = self.live.borrow().values().filter(|b| !kept.contains(&b.id)).cloned().collect();
+        let count = lost.len();
+        for buf in lost {
+            self.release(buf);
+        }
+        count
     }
 
     pub fn free_buf(&self, mut buf: DeviceBuffer) {
         restore_buf_capacity(&mut buf);
-        let _ = self.backend.free_buffer(buf);
+        self.release(buf);
     }
 
     fn scratch_buf(&mut self, slot: &'static str, bytes: usize) -> Result<DeviceBuffer, String> {
@@ -227,7 +252,7 @@ impl DeviceState {
             // Free the undersized buffer *before* allocating the larger replacement so both never coexist.
             existing.capacity = cap;
             existing.size = cap;
-            let _ = self.backend.free_buffer(existing);
+            self.release(existing);
         }
         self.alloc_exact(need)
     }
@@ -237,23 +262,23 @@ impl DeviceState {
         let g = self.request_gen;
         if let Some((prev, _)) = self.scratch.get(slot) {
             if prev.capacity.max(prev.size) > buf.capacity.max(buf.size) {
-                let _ = self.backend.free_buffer(buf);
+                self.release(buf);
                 return;
             }
         }
         if let Some((mut prev, _)) = self.scratch.insert(slot, (buf, g)) {
             restore_buf_capacity(&mut prev);
-            let _ = self.backend.free_buffer(prev);
+            self.release(prev);
         }
     }
 
     fn free_device_weight(&self, mut w: DeviceWeight) {
         if let Some(mut b) = w.bias {
             restore_buf_capacity(&mut b);
-            let _ = self.backend.free_buffer(b);
+            self.release(b);
         }
         restore_buf_capacity(&mut w.buffer);
-        let _ = self.backend.free_buffer(w.buffer);
+        self.release(w.buffer);
     }
 
     /// Frees every cached weight, vector, and RoPE table whose key starts with `prefix`.
@@ -280,7 +305,7 @@ impl DeviceState {
         for k in vkeys {
             if let Some(mut b) = self.vectors.remove(&k) {
                 restore_buf_capacity(&mut b);
-                let _ = self.backend.free_buffer(b);
+                self.release(b);
                 freed += 1;
             }
         }
@@ -300,7 +325,7 @@ impl DeviceState {
         for k in keys {
             if let Some((mut buf, _)) = self.scratch.remove(k) {
                 restore_buf_capacity(&mut buf);
-                let _ = self.backend.free_buffer(buf);
+                self.release(buf);
                 freed += 1;
             }
         }
@@ -369,7 +394,7 @@ impl DeviceState {
         }
         let mut buf = self.alloc_exact(data.len() * 4)?;
         if let Err(e) = self.stream.upload(&mut buf, f32_as_bytes(data)) {
-            let _ = self.backend.free_buffer(buf);
+            self.release(buf);
             return Err(format!("upload_vector({cache_key}): {e}"));
         }
         self.vectors.insert(cache_key.to_owned(), buf);
@@ -400,6 +425,7 @@ impl Drop for DeviceState {
     fn drop(&mut self) {
         let _ = self.stream.synchronize();
         self.backend.release_conv_scratch();
+        self.reclaim_lost();
         let weights: Vec<DeviceWeight> = self.weights.drain().map(|(_, w)| w).collect();
         for w in weights {
             self.free_device_weight(w);
@@ -407,12 +433,12 @@ impl Drop for DeviceState {
         let vecs: Vec<DeviceBuffer> = self.vectors.drain().map(|(_, b)| b).collect();
         for mut b in vecs {
             restore_buf_capacity(&mut b);
-            let _ = self.backend.free_buffer(b);
+            self.release(b);
         }
         let bufs: Vec<DeviceBuffer> = self.scratch.drain().map(|(_, (b, _))| b).collect();
         for mut b in bufs {
             restore_buf_capacity(&mut b);
-            let _ = self.backend.free_buffer(b);
+            self.release(b);
         }
     }
 }
@@ -1131,6 +1157,19 @@ impl<'a> BackendSession<'a> {
                     .stream
                     .upload(x, f32_as_bytes(&xh))
                     .map_err(|ue| format!("upload fallback: {ue}"))
+            }
+        }
+    }
+
+    /// `sum |a - b| / sum |b|` over the first `elems` values, NaN when both sums are 0.
+    pub fn relative_l1_dev(&mut self, a: &DeviceBuffer, b: &DeviceBuffer, elems: usize) -> Result<f32, String> {
+        match self.state.stream.relative_l1(a, b, elems) {
+            Ok(d) => Ok(d),
+            Err(e) => {
+                self.record_fallback(&format!("relative_l1({e})"));
+                let ah = self.download_f32(a, elems)?;
+                let bh = self.download_f32(b, elems)?;
+                Ok(super::step_cache::relative_l1(&ah, &bh))
             }
         }
     }

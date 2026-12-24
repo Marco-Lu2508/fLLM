@@ -1342,6 +1342,7 @@ extern "C" {
         rows: c_int,
         cols: c_int,
     ) -> c_int;
+    fn fllm_cuda_relative_l1(st: *mut RawStream, a: *const f32, b: *const f32, n: usize, out: *mut f32) -> c_int;
     fn fllm_cuda_row_add_broadcast(
         st: *mut RawStream,
         x: *mut f32,
@@ -8687,6 +8688,16 @@ impl Stream for CudaStream {
                 to_c(cols, "cols")?,
             )
         })
+    }
+
+    fn relative_l1(&mut self, a: &DeviceBuffer, b: &DeviceBuffer, elems: usize) -> Result<f32, BackendError> {
+        if a.size / 4 < elems || b.size / 4 < elems {
+            return Err(invalid("relative_l1 buffer smaller than elems"));
+        }
+        let mut out = 0.0f32;
+        // SAFETY: sizes checked above; the call waits for the result.
+        check(unsafe { fllm_cuda_relative_l1(self.raw, dev_ptr(a)?.cast(), dev_ptr(b)?.cast(), elems, &mut out) })?;
+        Ok(out)
     }
 
     fn row_add_broadcast(

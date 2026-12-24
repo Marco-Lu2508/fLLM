@@ -89,7 +89,7 @@ pub const GROUPS: &[(&str, &str)] = &[
     ("moebench", "timing of the device MoE operations in microseconds per call at the shapes of real models (only when asked for: --only moebench)"),
     ("fuse", "fused decode kernels against the unfused sequence: residual add + norm (+ activation conversion), rotary + cache write, gated activation + int8 quantization"),
     ("encoder", "bidirectional variable-length encoder attention, ModernBERT local/global window, pooling"),
-    ("image", "image_gen primitives: attn_encoder_causal, adaln_modulate, tanh_gate_residual, conv2d_nchw, group_norm_nchw, upsample_nearest_2x, copy_range, transpose_2d, row_add_broadcast, row_gate_residual, quick_gelu, attn_bias; fast pass: weights uploaded for matrix products only, scaled 16-bit products, tensor-core attention, timing"),
+    ("image", "image_gen primitives: attn_encoder_causal, adaln_modulate, tanh_gate_residual, conv2d_nchw, group_norm_nchw, upsample_nearest_2x, copy_range, transpose_2d, relative_l1, row_add_broadcast, row_gate_residual, quick_gelu, attn_bias; fast pass: weights uploaded for matrix products only, scaled 16-bit products, tensor-core attention, timing"),
     ("prefill", "CUDA prompt speed-ups: per-step attention cache, norm and attention FP16 fusions, Marlin M tail (each variant against the plain one)"),
     ("actdtype", "CUDA narrow activations (FLLM_ACT_DTYPE f16/bf16): norm, residual, GLU, rope, KV write, Marlin GEMM, FFN chain, attention against the FP32 pipeline"),
     ("smallm", "CUDA Marlin small-M GEMV (1 to 4 rows) against the Marlin GEMM and the reference; prints us per call of both"),
@@ -3162,6 +3162,12 @@ impl<'a> Tester<'a> {
             self.record("row_add_broadcast", &format!("{rows}x{dim}"), r);
         }
 
+        // relative_l1 (step cache): one value, below and above one group of 256, more values than 1024 groups hold
+        for n in [1, 255, 257, 1_000_003] {
+            let r = self.img_relative_l1(n);
+            self.record("relative_l1", &format!("n={n}"), r);
+        }
+
         // 10. row_gate_residual (FLUX un-tanh'd gated residual)
         for (rows, dim) in [(1, 13), (17, 37), (513, 257)] {
             let r = self.img_row_gate_residual(rows, dim);
@@ -3786,6 +3792,38 @@ impl<'a> Tester<'a> {
         Ok(Outcome {
             device: worst(&device, &want, &err_scale),
             cpu: worst(&cpu, &want, &err_scale),
+            tol,
+            cpu_tol: tol,
+            ms,
+        })
+    }
+
+    fn img_relative_l1(&mut self, n: usize) -> Result<Outcome, BackendError> {
+        let a = self.rng.vector(n, 2.0);
+        let b = self.rng.vector(n, 1.5);
+        let (diff, base) = a.iter().zip(&b).fold((0.0f64, 0.0f64), |(d, m), (&x, &y)| {
+            (d + (f64::from(x) - f64::from(y)).abs(), m + f64::from(y).abs())
+        });
+        let want = [diff / base];
+        let op = |backend: &dyn Backend, stream: &mut dyn Stream, ms: &mut f64| -> Result<Vec<f32>, BackendError> {
+            // one value more than compared: a kernel that reads past `n` is seen
+            let (mut ax, mut bx) = (a.clone(), b.clone());
+            ax.push(1e6);
+            bx.push(-1e6);
+            let ab = put(backend, stream, &ax)?;
+            let bb = put(backend, stream, &bx)?;
+            let mut out = 0.0;
+            timed(ms, stream, |s| {
+                out = s.relative_l1(&ab, &bb, n)?;
+                Ok(())
+            })?;
+            Ok(vec![out])
+        };
+        let (device, cpu, ms) = self.both(&op)?;
+        let tol = 1e-5;
+        Ok(Outcome {
+            device: worst(&device, &want, &want),
+            cpu: worst(&cpu, &want, &want),
             tol,
             cpu_tol: tol,
             ms,
@@ -7220,6 +7258,7 @@ mod extra_group_tests {
             "upsample_nearest_2x",
             "copy_range",
             "transpose_2d",
+            "relative_l1",
             "row_add_broadcast",
             "row_gate_residual",
             "quick_gelu",

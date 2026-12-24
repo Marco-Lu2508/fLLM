@@ -3671,6 +3671,11 @@ pub trait Stream: Send {
         Err(BackendError::UnsupportedOperation("transpose_2d".into()))
     }
 
+    /// `sum |a - b| / sum |b|` over the first `elems` FP32 values, NaN when both sums are 0. Waits for the result.
+    fn relative_l1(&mut self, _a: &DeviceBuffer, _b: &DeviceBuffer, _elems: usize) -> Result<f32, BackendError> {
+        Err(BackendError::UnsupportedOperation("relative_l1".into()))
+    }
+
     /// In-place broadcast row addition: `x[r, c] += bias[c]` for `[rows, dim]`.
     fn row_add_broadcast(
         &mut self,

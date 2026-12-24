@@ -261,6 +261,12 @@ See [changes/spec.md](changes/spec.md) for the full list.
 - DFlash runs block-parallel decoding without a bridge or refinement tail and verifies against the target's LM head.
 - Both support stateful hybrid targets (such as Qwen3.5 / Qwen3.8 GatedDeltaNet + Attention) cleanly alongside pure attention targets.
 
+## Image models
+
+A diffusion model has no tokens to verify, so there is no exact speculation: a skipped or predicted step changes the picture. The counterpart is
+the step cache (`step_cache` of `/v1/images/generations`, off by default): the first block of the step is the check, and the remaining blocks run
+only when it differs too much from the last computed step. See [server-api.md](server-api.md#step-cache).
+
 ## Not implemented
 
 Tree verification of drafts (`speculative::verify_tree` is implemented and tested, while the decoder runs linear chains rather than tree attention masks), `n > 1` for models with recurrent layers, the stateful prefix cache, prompt log-probabilities / `echo` log-probabilities, and host-memory prefix-cache tiers. (Note: EAGLE, EAGLE-3, Medusa heads, and DSpine/DFlash chain speculation are wired via `--speculative` + `--speculative-model`.)

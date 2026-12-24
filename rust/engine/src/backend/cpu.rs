@@ -1619,6 +1619,14 @@ impl Stream for CpuStream {
         write_f32(out, &out_f32, "transpose_2d")
     }
 
+    fn relative_l1(&mut self, a: &DeviceBuffer, b: &DeviceBuffer, elems: usize) -> Result<f32, BackendError> {
+        let (av, bv) = (read_f32(a)?, read_f32(b)?);
+        if av.len() < elems || bv.len() < elems {
+            return Err(invalid("relative_l1 buffer smaller than elems"));
+        }
+        Ok(crate::image_gen::step_cache::relative_l1(&av[..elems], &bv[..elems]))
+    }
+
     fn row_add_broadcast(
         &mut self,
         x: &mut DeviceBuffer,

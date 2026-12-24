@@ -25,6 +25,7 @@ use super::ops::{
     DeviceState, DeviceTracker, Linear,
 };
 use super::scheduler::{calculate_shift, default_z_image_sigmas, FlowMatchEulerConfig, FlowMatchEulerScheduler};
+use super::step_cache::{StepCache, Z_IMAGE_SLOTS};
 use super::text_encoder::Qwen3TextEncoder;
 use super::tokenizer::DiffusersTokenizer;
 use super::vae::AutoencoderKl;
@@ -1385,6 +1386,7 @@ impl ZImageTransformer {
         layout: &StepLayout,
         adaln_input: &DeviceBuffer,
         cap_dev: &DeviceBuffer,
+        mut cache: Option<&mut StepCache>,
         s: &mut BackendSession<'_>,
     ) -> Result<Vec<f32>, String> {
         let cfg = &self.config;
@@ -1430,7 +1432,11 @@ impl ZImageTransformer {
             // Build unified sequence on device: [x, cap].
             s.copy_f32_range(&mut u_dev, 0, &x_dev, 0, layout.x_len * d)?;
             s.copy_f32_range(&mut u_dev, layout.x_len * d, cap_dev, 0, layout.cap_len * d)?;
-            for layer in &self.layers {
+            let mut reuse = false;
+            for (i, layer) in self.layers.iter().enumerate() {
+                if let (0, Some(c)) = (i, cache.as_deref_mut()) {
+                    c.before_first_block(s, &u_dev, u_len * d)?;
+                }
                 layer.forward_dev(
                     &mut u_dev,
                     u_len,
@@ -1441,10 +1447,19 @@ impl ZImageTransformer {
                     Some(adaln_input),
                     s,
                 )?;
+                if let (0, Some(c)) = (i, cache.as_deref_mut()) {
+                    reuse = c.after_first_block(s, &u_dev, u_len * d, layout.ori_x_len * d)?;
+                    if reuse {
+                        break;
+                    }
+                }
             }
 
             // Final layer is pointwise per token: slice `ori_x_len` image tokens before projecting.
             s.slice_vec_dev(&u_dev, 0, layout.ori_x_len * d, &mut x_final_in)?;
+            if let Some(c) = cache {
+                c.finish(s, &mut x_final_in, layout.ori_x_len * d, reuse)?;
+            }
             let proj_dev = self
                 .final_layer
                 .forward_dev(&x_final_in, layout.ori_x_len, d, adaln_input, s)?;
@@ -1520,13 +1535,14 @@ impl ZImageTransformer {
             t_norm,
             cap_feats,
             cap_tokens,
+            None,
             session.as_mut(),
             tracker,
         )
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn forward_single_with_session(
+    pub(super) fn forward_single_with_session(
         &self,
         latent: &[f32],
         h_lat: usize,
@@ -1534,6 +1550,7 @@ impl ZImageTransformer {
         t_norm: f32,
         cap_feats: &[f32],
         cap_tokens: usize,
+        mut cache: Option<&mut StepCache>,
         session: Option<&mut BackendSession<'_>>,
         _tracker: &Mutex<DeviceTracker>,
     ) -> Result<Vec<f32>, String> {
@@ -1545,7 +1562,7 @@ impl ZImageTransformer {
             let res = (|| -> Result<Vec<f32>, String> {
                 let layout = self.build_step_layout(h_lat, w_lat, prep.cap_len, &prep.cap_pos_ids)?;
                 let adaln = self.t_embedder.forward_dev(t_norm * cfg.t_scale, s)?;
-                let step = self.forward_step_dev(latent, &layout, &adaln, &prep.cap_dev, s);
+                let step = self.forward_step_dev(latent, &layout, &adaln, &prep.cap_dev, cache, s);
                 s.free_buf(adaln);
                 step
             })();
@@ -1595,7 +1612,12 @@ impl ZImageTransformer {
         let mut unified = Vec::with_capacity(u_len * cfg.dim);
         unified.extend_from_slice(&x);
         unified.extend_from_slice(&cap);
-        for layer in &self.layers {
+        let tail = layout.ori_x_len * cfg.dim;
+        let mut reuse = false;
+        for (i, layer) in self.layers.iter().enumerate() {
+            if let (0, Some(c)) = (i, cache.as_deref_mut()) {
+                c.before_first_block_cpu(&unified);
+            }
             layer.forward_cpu(
                 &mut unified,
                 u_len,
@@ -1604,6 +1626,15 @@ impl ZImageTransformer {
                 &layout.u_sin,
                 Some(&adaln_input),
             )?;
+            if let (0, Some(c)) = (i, cache.as_deref_mut()) {
+                reuse = c.after_first_block_cpu(&unified, tail);
+                if reuse {
+                    break;
+                }
+            }
+        }
+        if let Some(c) = cache {
+            c.finish_cpu(&mut unified[..tail], reuse);
         }
 
         let projected = self.final_layer.forward_cpu(
@@ -1887,6 +1918,8 @@ impl ZImagePipeline {
             let raw_sigmas = default_z_image_sigmas(req.steps as usize);
             scheduler.set_timesteps(&raw_sigmas, Some(mu))?;
             let timesteps = scheduler.timesteps.clone();
+            let mut pos_cache = StepCache::new(req.step_cache, Z_IMAGE_SLOTS[0]);
+            let mut neg_cache = StepCache::new(req.step_cache, Z_IMAGE_SLOTS[1]);
 
             if let Some(s) = session.as_mut() {
                 // Prepare & refine caption(s) ONCE per prompt on device.
@@ -1935,6 +1968,7 @@ impl ZImagePipeline {
                                 &pos_layout,
                                 &adaln,
                                 &pos_prep.cap_dev,
+                                pos_cache.as_mut(),
                                 s,
                             )?;
                             let pred = if let (Some(np), Some(nl)) = (&neg_prep, &neg_layout) {
@@ -1943,6 +1977,7 @@ impl ZImagePipeline {
                                     nl,
                                     &adaln,
                                     &np.cap_dev,
+                                    neg_cache.as_mut(),
                                     s,
                                 )?;
                                 pos_out
@@ -1988,6 +2023,7 @@ impl ZImagePipeline {
                         t_norm,
                         &pos_emb,
                         pos_len,
+                        pos_cache.as_mut(),
                         None,
                         &tracker,
                     )?;
@@ -1999,6 +2035,7 @@ impl ZImagePipeline {
                             t_norm,
                             neg_emb,
                             *neg_len,
+                            neg_cache.as_mut(),
                             None,
                             &tracker,
                         )?;
@@ -2017,6 +2054,7 @@ impl ZImagePipeline {
                 }
             }
             let transformer_ms = t_tr.elapsed().as_millis() as u64;
+            let steps_reused = pos_cache.iter().chain(&neg_cache).map(StepCache::reused).sum();
 
             // 5. VAE decode (auto-tiled for large latent grids or planner override)
             let t_vae = Instant::now();
@@ -2046,6 +2084,7 @@ impl ZImagePipeline {
                 transformer_ms,
                 vae_ms,
                 total_ms: t_total.elapsed().as_millis() as u64,
+                steps_reused,
             };
             Ok((out_w as u32, out_h as u32, pixels, seed, stage_ms))
         })();
@@ -2056,6 +2095,7 @@ impl ZImagePipeline {
             } else if let Some(st) = dev_guard.as_mut() {
                 let _ = st.release_prefix("lora.");
                 let _ = st.release_all_scratch();
+                st.reclaim_lost();
                 st.end_request();
                 if super::is_oom_error(err) {
                     let te_gone = self.te_host_released.load(std::sync::atomic::Ordering::Relaxed);
@@ -2154,6 +2194,7 @@ impl ImagePipeline for ZImagePipeline {
             cpu_fallbacks,
             text_encoder_offloaded: self.offload_text_encoder,
             elapsed_ms: stage_ms.total_ms,
+            steps_reused: stage_ms.steps_reused,
             stage_ms,
             tensors_loaded: self.total_tensors,
             files_used: self.files_used.clone(),

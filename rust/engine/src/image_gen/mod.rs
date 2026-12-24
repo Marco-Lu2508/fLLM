@@ -12,6 +12,7 @@ pub mod loader;
 pub mod lora;
 pub mod ops;
 pub mod scheduler;
+pub(crate) mod step_cache;
 pub mod t5_encoder;
 pub mod text_encoder;
 pub mod tokenizer;
@@ -23,6 +24,8 @@ mod formats_tests;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+pub use step_cache::check_threshold as check_step_cache;
 
 use crate::backend::Backend;
 use crate::devices::AcceleratorBackend;
@@ -991,6 +994,8 @@ pub struct StageTimings {
     pub transformer_ms: u64,
     pub vae_ms: u64,
     pub total_ms: u64,
+    /// Transformer passes that the step cache answered (not a time, not part of [`Self::to_json`]).
+    pub steps_reused: u32,
 }
 
 impl StageTimings {
@@ -1033,6 +1038,8 @@ pub struct ImageRequest {
     pub vae: Option<String>,
     /// Per-request LoRA overlays (applied dynamically without mutating base weights).
     pub loras: Vec<lora::LoraSpec>,
+    /// First Block Cache threshold (relative L1 distance, above 0 up to 1). `None` computes every step.
+    pub step_cache: Option<f32>,
 }
 
 impl Default for ImageRequest {
@@ -1055,6 +1062,7 @@ impl Default for ImageRequest {
             text_encoder_2: None,
             vae: None,
             loras: Vec::new(),
+            step_cache: None,
         }
     }
 }
@@ -1077,6 +1085,8 @@ pub struct ImageOutput {
     /// True when the text encoder was kept off-device or freed before denoising to fit memory.
     pub text_encoder_offloaded: bool,
     pub stage_ms: StageTimings,
+    /// Transformer passes answered by the step cache (two passes per step with guidance), 0 without `step_cache`.
+    pub steps_reused: u32,
     pub tensors_loaded: usize,
     pub elapsed_ms: u64,
     /// Exact files/sources resolved and used for this image (transformer, encoders, VAE, tokenizers, LoRAs).
@@ -1774,6 +1784,13 @@ pub(crate) fn generate_with_cache_and_memory(
     if req.prompt.trim().is_empty() {
         return Err("prompt is required".to_owned());
     }
+    step_cache::check_threshold(req.step_cache)?;
+    // the plan does not know the step cache: its buffers count as taken
+    let cache_bytes = step_cache::reserve_bytes(req);
+    let mut free_memory = |label: &str| {
+        let (device, host) = free_memory(label);
+        (device.map(|b| b.saturating_sub(cache_bytes).max(1)), host)
+    };
     let model_ref = req
         .model
         .as_deref()
@@ -1873,7 +1890,14 @@ pub(crate) fn generate_with_cache_and_memory(
         Ok(out)
     };
     let initial_plan = cache.loaded.as_ref().and_then(|l| l.plan);
-    match run_once(&pipeline, &eff_req, &accel, initial_plan, &mut free_memory) {
+    let mut first = run_once(&pipeline, &eff_req, &accel, initial_plan, &mut free_memory);
+    if eff_req.step_cache.is_some() && first.as_ref().is_err_and(|e| is_oom_error(e)) {
+        // the buffers of the step cache are the only memory that the picture does not need
+        tracing::warn!("image step cache off for this picture: no memory left for its buffers");
+        eff_req.step_cache = None;
+        first = run_once(&pipeline, &eff_req, &accel, initial_plan, &mut free_memory);
+    }
+    match first {
         Ok(out) => Ok(out),
         Err(first_err) if is_oom_error(&first_err) => {
             // Capture current plan details before dropping every device allocation.

@@ -509,3 +509,25 @@ fn flux_negative_mutating_each_component_and_bad_tensors() {
         .expect("extra transformer tensor must fail");
     assert!(err_e.contains("unexpected_flux_weight"), "got: {err_e}");
 }
+
+#[test]
+fn flux_step_cache_matches_first_block_cache_of_diffusers() {
+    for dir in [dev_dir(), schnell_dir()] {
+        let meta = read_json(&dir.join("refs/meta.json")).unwrap();
+        let mut refs = load_ref_f32(&dir.join("refs/pipeline.safetensors"));
+        let base = ImageRequest {
+            prompt: meta["prompt"].as_str().unwrap().to_owned(),
+            width: meta["width"].as_u64().unwrap() as u32,
+            height: meta["height"].as_u64().unwrap() as u32,
+            cfg_scale: meta["guidance_scale"].as_f64().unwrap() as f32,
+            max_sequence_length: meta["max_sequence_length"].as_u64().unwrap() as usize,
+            initial_latents: Some(refs.remove("initial_latents").unwrap().1),
+            ..Default::default()
+        };
+        let pipe = FluxPipeline::load(&dir, WeightQuant::F32).unwrap();
+        super::stage_tests::check_step_cache(&dir, &base, &|req, backend, label| {
+            let (_, _, px, _, fallbacks, stages) = pipe.generate_pixels_detailed(req, backend, label).unwrap();
+            (px, fallbacks, stages.steps_reused)
+        });
+    }
+}

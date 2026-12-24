@@ -119,6 +119,7 @@
       const seedRaw = $('imgSeed').value.trim();
       const seedVal = seedRaw === '' ? undefined : parseInt(seedRaw, 10);
       const cfgRaw = parseFloat($('imgCfg').value);
+      const stepCache = parseFloat($('imgStepCache')?.value);
       const textEncoder = $('imgTextEncoder')?.value?.trim() || undefined;
       const textEncoder2 = $('imgTextEncoder2')?.value?.trim() || undefined;
       const vae = $('imgVae')?.value?.trim() || undefined;
@@ -138,6 +139,7 @@
           size: $('imgSize').value,
           steps: parseInt($('imgSteps').value, 10) || 8,
           cfg_scale: Number.isNaN(cfgRaw) ? 0.0 : cfgRaw,
+          step_cache: stepCache > 0 ? stepCache : undefined,
           seed: seedVal !== undefined && !Number.isNaN(seedVal) ? seedVal : undefined,
           text_encoder: textEncoder,
           text_encoder_2: textEncoder2,
@@ -154,6 +156,7 @@
         const fallbacks = Array.isArray(item.cpu_fallbacks) && item.cpu_fallbacks.length
           ? ` · cpu_fallbacks=[${item.cpu_fallbacks.join(', ')}]`
           : '';
+        const reused = item.steps_reused ? ` · ${item.steps_reused} passes from the step cache` : '';
         const filesUsed = Array.isArray(item.files_used) && item.files_used.length
           ? `<div class="mono" style="font-size:11px;color:var(--muted-foreground);">files_used: ${escapeHtml(item.files_used.join(' · '))}</div>`
           : '';
@@ -161,7 +164,7 @@
           <div style="display:flex;flex-direction:column;gap:8px;align-items:flex-start;">
             ${imgSrc ? `<img src="${imgSrc}" alt="Generated image" style="max-width:100%;border-radius:var(--r-md);border:1px solid var(--border);">` : ''}
             <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-              <span class="mono" style="font-size:12px;">${escapeHtml(item.family || '')} · quant=${escapeHtml(item.weight_quant || 'f32')} · device=${escapeHtml(item.device || 'cpu')} · seed=${escapeHtml(String(item.seed ?? ''))}${escapeHtml(fallbacks)} · ${escapeHtml(String(item.elapsed_ms || 0))}ms</span>
+              <span class="mono" style="font-size:12px;">${escapeHtml(item.family || '')} · quant=${escapeHtml(item.weight_quant || 'f32')} · device=${escapeHtml(item.device || 'cpu')} · seed=${escapeHtml(String(item.seed ?? ''))}${escapeHtml(fallbacks)}${escapeHtml(reused)} · ${escapeHtml(String(item.elapsed_ms || 0))}ms</span>
               ${pngLink}
             </div>
             ${filesUsed}

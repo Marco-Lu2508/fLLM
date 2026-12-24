@@ -28,6 +28,7 @@ use super::ops::{
     BackendSession, DeviceState, DeviceTracker, Linear,
 };
 use super::scheduler::{calculate_shift, default_z_image_sigmas, FlowMatchEulerConfig, FlowMatchEulerScheduler};
+use super::step_cache::{StepCache, FLUX_SLOTS};
 use super::t5_encoder::T5Encoder;
 use super::tokenizer::DiffusersTokenizer;
 use super::vae::AutoencoderKl;
@@ -1501,7 +1502,7 @@ impl FluxTransformer {
             let ids = build_flux_ids(txt_len, h_p, w_p);
             let (cos, sin) = build_flux_rope(&ids, FLUX_ROPE_THETA, self.config.axes_dims_rope);
             let rope_key = format!("flux.rope.{h_p}x{w_p}.t{txt_len}");
-            let res = self.forward_step_dev(hidden_states, h_p * w_p, timestep_norm, &prep, &rope_key, &cos, &sin, s);
+            let res = self.forward_step_dev(hidden_states, h_p * w_p, timestep_norm, &prep, &rope_key, &cos, &sin, None, s);
             s.free_buf(prep.txt_dev);
             s.free_buf(prep.base_cond_dev);
             return res;
@@ -1515,6 +1516,7 @@ impl FluxTransformer {
             pooled_projections,
             timestep_norm,
             guidance,
+            None,
         )
     }
 
@@ -1529,6 +1531,7 @@ impl FluxTransformer {
         pooled_projections: &[f32],
         timestep_norm: f32,
         guidance: Option<f32>,
+        mut cache: Option<&mut StepCache>,
     ) -> Result<Vec<f32>, String> {
         let cfg = &self.config;
         let d = cfg.inner_dim();
@@ -1556,15 +1559,30 @@ impl FluxTransformer {
         let ids = build_flux_ids(txt_len, h_p, w_p);
         let (cos, sin) = build_flux_rope(&ids, FLUX_ROPE_THETA, cfg.axes_dims_rope);
 
-        for block in &self.transformer_blocks {
+        let mut reuse = false;
+        for (i, block) in self.transformer_blocks.iter().enumerate() {
+            if let (0, Some(c)) = (i, cache.as_deref_mut()) {
+                c.before_first_block_cpu(&img);
+            }
             block.forward_cpu(&mut img, &mut txt, img_len, txt_len, &temb_silu, cfg, &cos, &sin)?;
+            if let (0, Some(c)) = (i, cache.as_deref_mut()) {
+                reuse = c.after_first_block_cpu(&img, img_len * d);
+                if reuse {
+                    break;
+                }
+            }
         }
 
         let mut unified = Vec::with_capacity(u_len * d);
         unified.extend_from_slice(&txt);
         unified.extend_from_slice(&img);
-        for block in &self.single_transformer_blocks {
-            block.forward_cpu(&mut unified, u_len, &temb_silu, cfg, &cos, &sin)?;
+        if !reuse {
+            for block in &self.single_transformer_blocks {
+                block.forward_cpu(&mut unified, u_len, &temb_silu, cfg, &cos, &sin)?;
+            }
+        }
+        if let Some(c) = cache {
+            c.finish_cpu(&mut unified[txt_len * d..], reuse);
         }
         let final_img = &unified[txt_len * d..];
         let norm_m = self.norm_out_lin.forward(&temb_silu, 1)?;
@@ -1654,6 +1672,7 @@ impl FluxTransformer {
         rope_key: &str,
         cos: &[f32],
         sin: &[f32],
+        mut cache: Option<&mut StepCache>,
         s: &mut BackendSession<'_>,
     ) -> Result<Vec<f32>, String> {
         let cfg = &self.config;
@@ -1691,7 +1710,11 @@ impl FluxTransformer {
             s.free_buf(temb);
             r_silu?;
 
-            for block in &self.transformer_blocks {
+            let mut reuse = false;
+            for (i, block) in self.transformer_blocks.iter().enumerate() {
+                if let (0, Some(c)) = (i, cache.as_deref_mut()) {
+                    c.before_first_block(s, &img_dev, img_len * d)?;
+                }
                 block.forward_dev(
                     &mut img_dev,
                     &mut txt_dev,
@@ -1704,15 +1727,27 @@ impl FluxTransformer {
                     sin,
                     s,
                 )?;
+                if let (0, Some(c)) = (i, cache.as_deref_mut()) {
+                    reuse = c.after_first_block(s, &img_dev, img_len * d, img_len * d)?;
+                    if reuse {
+                        break;
+                    }
+                }
             }
 
-            s.copy_f32_range(&mut u_dev, 0, &txt_dev, 0, txt_len * d)?;
-            s.copy_f32_range(&mut u_dev, txt_len * d, &img_dev, 0, img_len * d)?;
-            for block in &self.single_transformer_blocks {
-                block.forward_dev(&mut u_dev, u_len, &temb_silu, cfg, rope_key, cos, sin, s)?;
+            if reuse {
+                s.copy_f32_range(&mut final_img, 0, &img_dev, 0, img_len * d)?;
+            } else {
+                s.copy_f32_range(&mut u_dev, 0, &txt_dev, 0, txt_len * d)?;
+                s.copy_f32_range(&mut u_dev, txt_len * d, &img_dev, 0, img_len * d)?;
+                for block in &self.single_transformer_blocks {
+                    block.forward_dev(&mut u_dev, u_len, &temb_silu, cfg, rope_key, cos, sin, s)?;
+                }
+                s.slice_vec_dev(&u_dev, txt_len * d, img_len * d, &mut final_img)?;
             }
-
-            s.slice_vec_dev(&u_dev, txt_len * d, img_len * d, &mut final_img)?;
+            if let Some(c) = cache {
+                c.finish(s, &mut final_img, img_len * d, reuse)?;
+            }
             self.norm_out_lin
                 .forward_dev("flux.norm_out", &temb_silu, 1, &mut mod_out, s)?;
             s.layer_norm_no_affine_dev("flux.ln_ones", &final_img, img_len, d, FLUX_NORM_EPS, &mut ln_out)?;
@@ -2013,6 +2048,7 @@ impl FluxPipeline {
             let raw_sigmas = default_z_image_sigmas(req.steps as usize);
             scheduler.set_timesteps(&raw_sigmas, mu)?;
             let timesteps = scheduler.timesteps.clone();
+            let mut cache = StepCache::new(req.step_cache, FLUX_SLOTS);
             let guidance = if self.transformer.config.guidance_embeds {
                 Some(if req.cfg_scale > 0.0 {
                     req.cfg_scale
@@ -2043,6 +2079,7 @@ impl FluxPipeline {
                             &rope_key,
                             &cos,
                             &sin,
+                            cache.as_mut(),
                             s,
                         )?;
                         if step_idx == 0
@@ -2071,11 +2108,13 @@ impl FluxPipeline {
                         &pooled,
                         t / 1000.0,
                         guidance,
+                        cache.as_mut(),
                     )?;
                     packed = scheduler.step(&pred, step_idx, &packed)?;
                 }
             }
             let transformer_ms = t_tr.elapsed().as_millis() as u64;
+            let steps_reused = cache.as_ref().map_or(0, StepCache::reused);
 
             // 5. Unpack & VAE decode (reusing AutoencoderKL)
             let t_vae = Instant::now();
@@ -2106,6 +2145,7 @@ impl FluxPipeline {
                 transformer_ms,
                 vae_ms,
                 total_ms: t_total.elapsed().as_millis() as u64,
+                steps_reused,
             };
             Ok((out_w as u32, out_h as u32, pixels, seed, stage_ms))
         })();
@@ -2116,6 +2156,7 @@ impl FluxPipeline {
             } else if let Some(st) = dev_guard.as_mut() {
                 let _ = st.release_prefix("lora.");
                 let _ = st.release_all_scratch();
+                st.reclaim_lost();
                 st.end_request();
                 if super::is_oom_error(err) {
                     let te_gone = self.te_host_released.load(std::sync::atomic::Ordering::Relaxed);
@@ -2221,6 +2262,7 @@ impl ImagePipeline for FluxPipeline {
             cpu_fallbacks,
             text_encoder_offloaded: self.offload_text_encoder,
             elapsed_ms: stage_ms.total_ms,
+            steps_reused: stage_ms.steps_reused,
             stage_ms,
             tensors_loaded: self.total_tensors,
             files_used: self.files_used.clone(),

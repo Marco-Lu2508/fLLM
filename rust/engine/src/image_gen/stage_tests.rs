@@ -837,6 +837,9 @@ impl Stream for CountingStream {
     ) -> Result<(), BackendError> {
         self.inner.sampling_logits(token_ids_out, logits, params)
     }
+    fn relative_l1(&mut self, a: &DeviceBuffer, b: &DeviceBuffer, elems: usize) -> Result<f32, BackendError> {
+        self.inner.relative_l1(a, b, elems)
+    }
     fn row_add_broadcast(
         &mut self,
         x: &mut DeviceBuffer,
@@ -2565,5 +2568,160 @@ fn is_oom_error_matches_whole_phrases_only() {
     }
 }
 
+/// (threshold, steps, reused passes, pixels with the cache, pixels without it) as diffusers computed them.
+pub(super) fn step_cache_reference(dir: &Path) -> (f32, u32, u32, Vec<f32>, Vec<f32>) {
+    let meta = read_json(&dir.join("refs/step_cache.json")).unwrap();
+    let mut refs = load_ref_f32(&dir.join("refs/step_cache.safetensors"));
+    (
+        meta["threshold"].as_f64().unwrap() as f32,
+        meta["steps"].as_u64().unwrap() as u32,
+        meta["reused"].as_u64().unwrap() as u32,
+        refs.remove("pixels").unwrap().1,
+        refs.remove("pixels_full").unwrap().1,
+    )
+}
 
+/// (request, backend, label) -> (pixels, fallbacks, reused passes)
+pub(super) type PictureFn<'a> = &'a dyn Fn(&ImageRequest, Option<&Arc<dyn Backend>>, &str) -> (Vec<f32>, Vec<String>, u32);
 
+/// Runs `run` with and without the cache on both paths and compares pictures and reused passes with diffusers.
+pub(super) fn check_step_cache(dir: &Path, base: &ImageRequest, run: PictureFn<'_>) {
+    let (threshold, steps, reused, expected, full) = step_cache_reference(dir);
+    let off = ImageRequest { steps, step_cache: None, ..base.clone() };
+    let on = ImageRequest { step_cache: Some(threshold), ..off.clone() };
+    let clamp = |px: &[f32]| px.iter().map(|v| v.clamp(-1.0, 1.0)).collect::<Vec<f32>>();
+    let backend: Arc<dyn Backend> = Arc::new(CpuBackend::new());
+    for (backend, label) in [(None, "cpu"), (Some(&backend), "backend-cpu-test")] {
+        // the cached request runs twice: nothing of the first run may be left for the second one
+        for (req, want, passes) in [(&on, &expected, reused), (&on, &expected, reused), (&off, &full, 0)] {
+            let (px, fallbacks, got) = run(req, backend, label);
+            assert!(fallbacks.is_empty(), "{label}: {fallbacks:?}");
+            assert_eq!(got, passes, "{label}: reused passes, threshold {:?}", req.step_cache);
+            let err = max_abs_diff(&clamp(&px), want);
+            assert!(err < 1e-4, "{label}: threshold {:?} differs from diffusers by {err}", req.step_cache);
+        }
+    }
+    assert!(max_abs_diff(&expected, &full) > 1e-3, "the reference must show the effect of the cache");
+}
+
+fn z_image_reference_request() -> ImageRequest {
+    let dir = fixture_dir();
+    let meta = read_json(&dir.join("refs/meta.json")).unwrap();
+    let mut refs = load_ref_f32(&dir.join("refs/pipeline.safetensors"));
+    ImageRequest {
+        prompt: meta["prompt"].as_str().unwrap().to_owned(),
+        width: meta["width"].as_u64().unwrap() as u32,
+        height: meta["height"].as_u64().unwrap() as u32,
+        max_sequence_length: meta["max_sequence_length"].as_u64().unwrap() as usize,
+        initial_latents: Some(refs.remove("initial_latents").unwrap().1),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn step_cache_matches_first_block_cache_of_diffusers() {
+    let dir = fixture_dir();
+    let pipe = ZImagePipeline::load(&dir, WeightQuant::F32).unwrap();
+    check_step_cache(&dir, &z_image_reference_request(), &|req, backend, label| {
+        let (_, _, px, _, fallbacks, stages) = pipe.generate_pixels_detailed(req, backend, label).unwrap();
+        (px, fallbacks, stages.steps_reused)
+    });
+}
+
+#[test]
+fn step_cache_keeps_a_state_per_guidance_branch() {
+    let pipe = ZImagePipeline::load(&fixture_dir(), WeightQuant::F32).unwrap();
+    let req = ImageRequest {
+        negative_prompt: "a quite different and longer text".into(),
+        cfg_scale: 3.0,
+        steps: 12,
+        ..z_image_reference_request()
+    };
+    let run = |step_cache, backend: Option<&Arc<dyn Backend>>, label| {
+        let req = ImageRequest { step_cache, ..req.clone() };
+        let (_, _, px, _, _, stages) = pipe.generate_pixels_detailed(&req, backend, label).unwrap();
+        (px, stages.steps_reused)
+    };
+    let backend: Arc<dyn Backend> = Arc::new(CpuBackend::new());
+    let (full, _) = run(None, None, "cpu");
+    // a threshold that nothing meets changes no bit and reuses nothing
+    let (px, reused) = run(Some(1e-9), None, "cpu");
+    assert_eq!((max_abs_diff(&px, &full), reused), (0.0, 0));
+    let (host, host_reused) = run(Some(0.9), None, "cpu");
+    let (dev, dev_reused) = run(Some(0.9), Some(&backend), "backend-cpu-test");
+    assert!(host_reused > 0 && host_reused < 24, "{host_reused}");
+    assert_eq!(host_reused, dev_reused);
+    let err = max_abs_diff(&host, &dev);
+    assert!(err < 1e-4, "device path differs from the host path by {err}");
+}
+
+#[test]
+fn step_cache_without_memory_is_dropped_before_anything_else() {
+    let off = ImageRequest {
+        model: Some(fixture_dir().to_str().unwrap().to_owned()),
+        quant: Some(WeightQuant::F32),
+        steps: 6,
+        ..z_image_reference_request()
+    };
+    let on = ImageRequest { step_cache: Some(1.0), ..off.clone() };
+    let run = |req: &ImageRequest, cap: u64| {
+        let (backend, state) = BudgetBackend::new(cap);
+        let mut cache = super::ImageEngineCache::new(Some(("budget-cpu:0".to_owned(), Arc::new(backend))));
+        let out = super::generate_with_cache_and_memory(req, &mut cache, |_| (Some(64 << 20), Some(64 << 20))).unwrap();
+        assert!(!out.text_encoder_offloaded, "the cache goes first, not the text encoder");
+        drop(cache);
+        assert_eq!(state.used_bytes.load(Ordering::SeqCst), 0, "every buffer is freed");
+        (out.png_bytes, out.steps_reused, state.peak_bytes.load(Ordering::Relaxed))
+    };
+    let (full, _, peak) = run(&off, 64 << 20);
+    let (cached, reused, _) = run(&on, 64 << 20);
+    assert!(reused > 0 && cached != full);
+    let (picture, reused, _) = run(&on, peak);
+    assert!(picture == full && reused == 0, "reused {reused}");
+}
+
+#[test]
+fn step_cache_threshold_is_checked_and_its_buffers_are_planned() {
+    let req = ImageRequest { prompt: "x".into(), model: Some("/nonexistent".into()), ..Default::default() };
+    for bad in [0.0, -0.1, 1.5, f32::NAN, f32::INFINITY] {
+        let req = ImageRequest { step_cache: Some(bad), ..req.clone() };
+        let err = super::generate_with_cache(&req, &mut super::ImageEngineCache::new(None)).unwrap_err();
+        assert!(err.contains("step_cache"), "{bad}: {err}");
+    }
+    assert_eq!(super::step_cache::reserve_bytes(&req), 0);
+    let on = ImageRequest { step_cache: Some(0.1), max_sequence_length: 512, ..req };
+    let one = super::step_cache::reserve_bytes(&on);
+    assert!(one >= 3 * 4 * (64 * 64 + 512) * 3840, "{one}");
+    assert_eq!(super::step_cache::reserve_bytes(&ImageRequest { cfg_scale: 4.0, ..on }), 2 * one);
+}
+
+/// A device that runs full in any allocation of a request keeps nothing of it: later requests get the same memory and picture.
+#[test]
+fn an_allocation_that_fails_anywhere_leaves_no_buffer_behind() {
+    let dir = fixture_dir();
+    let req = ImageRequest { steps: 2, step_cache: Some(0.5), ..z_image_reference_request() };
+    let (backend, state) = BudgetBackend::new(64 << 20);
+    let backend: Arc<dyn Backend> = Arc::new(backend);
+    let pipe = ZImagePipeline::load(&dir, WeightQuant::F32).unwrap();
+    let picture = |req: &ImageRequest| pipe.generate_pixels(req, Some(&backend), "budget-cpu:0");
+    let (_, _, want, _) = picture(&req).unwrap();
+    let held = state.used_bytes.load(Ordering::SeqCst);
+    let peak = state.peak_bytes.load(Ordering::Relaxed);
+    let mut failures = 0;
+    for part in 0..40 {
+        state.cap_bytes.store(held + (peak - held) * part / 40, Ordering::SeqCst);
+        if let Err(e) = picture(&req) {
+            assert!(super::is_oom_error(&e), "{e}");
+            failures += 1;
+            let left = state.used_bytes.load(Ordering::SeqCst);
+            assert!(left <= held, "limit {part}/40: {left} bytes left, {held} before");
+        }
+        state.cap_bytes.store(64 << 20, Ordering::SeqCst);
+        let (_, _, px, _) = picture(&req).unwrap();
+        assert_eq!(max_abs_diff(&px, &want), 0.0);
+        assert_eq!(state.used_bytes.load(Ordering::SeqCst), held);
+    }
+    assert!(failures > 10, "{failures}");
+    drop(pipe);
+    assert_eq!(state.used_bytes.load(Ordering::SeqCst), 0);
+}

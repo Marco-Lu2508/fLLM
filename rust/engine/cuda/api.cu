@@ -306,6 +306,7 @@ struct FllmStream {
     float *scan_ws = nullptr;  // scratch of the chunk-parallel scan of the recurrent layers (scan.cu), grown on demand
     void *enc_ws = nullptr;    // packed keys and values of the bidirectional attention (attn_encoder.cu), grown on demand
     size_t enc_ws_bytes = 0;
+    double *l1_out = nullptr;  // partial sums of fllm_cuda_relative_l1, allocated by its first call
     size_t scan_floats = 0;
     void *x16;        // FP16 copy of the activations for the tensor-core GEMM
     size_t x16_bytes;
@@ -461,6 +462,7 @@ void fllm_cuda_stream_destroy(FllmStream *st) {
     cudaFree(st->q4z_ws);
             st->epoch++;
     cudaFree(st->argmax_out);
+    cudaFree(st->l1_out);
     for (void *p : st->act_tmp) cudaFree(p);
     cudaFree(st->act_check);
     cudaFree(st->sample_scratch);
@@ -3614,6 +3616,36 @@ int fllm_cuda_transpose_2d(FllmStream *st, float *out, const float *x, int rows,
 
 namespace {
 
+constexpr int L1_BLOCKS = 1024;
+
+// Per block the sums of |a - b| and |b| over every gridDim.x-th group of 256 values; the host adds the blocks up.
+// Each thread adds few values in FP32 (64 for 16.8 million), the partial sums are FP64.
+__global__ void __launch_bounds__(256) relative_l1_kernel(double *out, const float *a, const float *b, size_t n) {
+    __shared__ double s[256][2];
+    const int tid = threadIdx.x;
+    const size_t stride = (size_t)gridDim.x * 256;
+    float diff = 0.f, base = 0.f;
+    for (size_t i = (size_t)blockIdx.x * 256 + tid; i < n; i += stride) {
+        const float y = b[i];
+        diff += fabsf(a[i] - y);
+        base += fabsf(y);
+    }
+    s[tid][0] = diff;
+    s[tid][1] = base;
+    __syncthreads();
+    for (int half = 128; half > 0; half >>= 1) {
+        if (tid < half) {
+            s[tid][0] += s[tid + half][0];
+            s[tid][1] += s[tid + half][1];
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        out[blockIdx.x * 2] = s[0][0];
+        out[blockIdx.x * 2 + 1] = s[0][1];
+    }
+}
+
 __global__ void row_add_broadcast_kernel(float *x, const float *bias, size_t total, int dim) {
     const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= total) return;
@@ -3738,6 +3770,26 @@ __global__ void attn_bias_kernel(
 }  // namespace
 
 extern "C" {
+
+int fllm_cuda_relative_l1(FllmStream *st, const float *a, const float *b, size_t n, float *host_out) {
+    PREP(st);
+    if (n == 0) return fllm_set_error("relative_l1: empty input");
+    if (!st->l1_out) CHECK(cudaMalloc(&st->l1_out, 2 * L1_BLOCKS * sizeof(double)), "cudaMalloc(relative_l1)");
+    const size_t groups = (n + 255) / 256;
+    const int grid = groups < (size_t)L1_BLOCKS ? (int)groups : L1_BLOCKS;
+    relative_l1_kernel<<<grid, 256, 0, st->s>>>(st->l1_out, a, b, n);
+    CHECK(cudaGetLastError(), "relative_l1");
+    double part[2 * L1_BLOCKS];
+    CHECK(cudaMemcpyAsync(part, st->l1_out, (size_t)grid * 2 * sizeof(double), cudaMemcpyDeviceToHost, st->s), "relative_l1 download");
+    CHECK(cudaStreamSynchronize(st->s), "relative_l1 sync");
+    double diff = 0.0, base = 0.0;
+    for (int i = 0; i < grid; ++i) {
+        diff += part[2 * i];
+        base += part[2 * i + 1];
+    }
+    *host_out = (float)(diff / base);
+    return 0;
+}
 
 int fllm_cuda_row_add_broadcast(FllmStream *st, float *x, const float *bias, int rows, int dim) {
     PREP(st);

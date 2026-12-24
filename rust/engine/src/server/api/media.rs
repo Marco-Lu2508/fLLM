@@ -94,6 +94,18 @@ pub(in crate::server) async fn images_generations(
     let cfg_scale = body["cfg_scale"].as_f64().unwrap_or(0.0) as f32;
     let max_sequence_length = body["max_sequence_length"].as_u64().unwrap_or(512).clamp(1, 4096) as usize;
     let base_seed = body["seed"].as_u64();
+    // absent, null, false or 0: every step is computed
+    let step_cache = match &body["step_cache"] {
+        Value::Null | Value::Bool(false) => None,
+        v => match v.as_f64() {
+            Some(0.0) => None,
+            Some(t) => Some(t as f32),
+            None => return api_error(StatusCode::BAD_REQUEST, "step_cache must be a number above 0 and at most 1 (0 or absent: off)"),
+        },
+    };
+    if let Err(msg) = crate::image_gen::check_step_cache(step_cache) {
+        return api_error(StatusCode::BAD_REQUEST, &msg);
+    }
     let text_encoder = body["text_encoder"]
         .as_str()
         .map(str::trim)
@@ -168,6 +180,7 @@ pub(in crate::server) async fn images_generations(
                 text_encoder_2: text_encoder_2.clone(),
                 vae: vae.clone(),
                 loras: loras.clone(),
+                step_cache,
             };
             let out = crate::image_gen::generate_with_cache(&req, &mut guard)?;
             let id = format!("img_{}", new_id("gen"));
@@ -198,6 +211,7 @@ pub(in crate::server) async fn images_generations(
                     "cpu_fallbacks": out.cpu_fallbacks,
                     "text_encoder_offloaded": out.text_encoder_offloaded,
                     "stage_ms": out.stage_ms.to_json(),
+                    "steps_reused": out.steps_reused,
                     "tensors_loaded": out.tensors_loaded,
                     "elapsed_ms": out.elapsed_ms,
                     "created": created,
@@ -220,6 +234,7 @@ pub(in crate::server) async fn images_generations(
                 "cpu_fallbacks": out.cpu_fallbacks,
                 "text_encoder_offloaded": out.text_encoder_offloaded,
                 "stage_ms": out.stage_ms.to_json(),
+                "steps_reused": out.steps_reused,
                 "tensors_loaded": out.tensors_loaded,
                 "elapsed_ms": out.elapsed_ms,
             });
