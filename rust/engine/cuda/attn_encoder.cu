@@ -709,6 +709,95 @@ __global__ void __launch_bounds__(WARPS * 32) encoder_attention_tc_kernel(Encode
     }
 #endif
 }
+
+// Heads of more than 128 values (the image decoder: one of 512): the scores of a chunk of queries with all keys, their softmax and the product with the
+// values are three steps over FP16 products of cuBLASLt. The activations are divided by 64 for FP16, as everywhere in the image models.
+constexpr float ENC_WIDE_SCALE = 64.f;
+template <bool TRANSPOSE>
+__global__ void enc_wide_half_kernel(const float *__restrict__ x, __half *__restrict__ out, int rows, int stride, int dim) {
+    const size_t total = (size_t)rows * dim;
+    for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < total; i += (size_t)gridDim.x * blockDim.x) {
+        const int major = (int)(i / (TRANSPOSE ? rows : dim)), minor = (int)(i - (size_t)major * (TRANSPOSE ? rows : dim));
+        const size_t at = TRANSPOSE ? (size_t)minor * stride + major : (size_t)major * stride + minor;
+        out[i] = __float2half_rn(x[at] * (1.f / ENC_WIDE_SCALE));
+    }
+}
+// p = exp(score - largest score of the row); inv_sum of the row scales the product with the values afterwards
+__global__ void __launch_bounds__(256) enc_wide_softmax_kernel(const float *__restrict__ score, __half *__restrict__ p, float *__restrict__ inv_sum, int keys) {
+    __shared__ float w[8];
+    const float *row = score + (size_t)blockIdx.x * keys;
+    __half *to = p + (size_t)blockIdx.x * keys;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    float m = -1e38f;
+    for (int i = threadIdx.x; i < keys; i += 256) m = fmaxf(m, row[i]);
+    m = warp_max(m);
+    if (lane == 0) w[warp] = m;
+    __syncthreads();
+    for (int i = 0; i < 8; ++i) m = fmaxf(m, w[i]);
+    __syncthreads();
+    float sum = 0.f;
+    for (int i = threadIdx.x; i < keys; i += 256) {
+        const float e = expf(row[i] - m);
+        sum += e;
+        to[i] = __float2half_rn(e);
+    }
+    sum = warp_sum(sum);
+    if (lane == 0) w[warp] = sum;
+    __syncthreads();
+    if (threadIdx.x != 0) return;
+    sum = 0.f;
+    for (int i = 0; i < 8; ++i) sum += w[i];
+    inv_sum[blockIdx.x] = 1.f / sum;
+}
+__global__ void enc_wide_scale_kernel(float *__restrict__ out, const float *__restrict__ factor, int rows, int stride, int dim) {
+    const size_t total = (size_t)rows * dim;
+    for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < total; i += (size_t)gridDim.x * blockDim.x) {
+        const int r = (int)(i / dim), d = (int)(i - (size_t)r * dim);
+        out[(size_t)r * stride + d] *= factor[r];
+    }
+}
+static bool encoder_wide(int total_tokens, int heads, int kv_heads, int head_dim, int window, int num_global) {
+    static const bool no_tc = getenv("FLLM_CUDA_NO_ATTN_TC") != nullptr;
+    return !no_tc && window <= 0 && num_global <= 0 && fllm_cc() >= 75 && !fllm_exact_math() && head_dim > 128 && head_dim <= ENC_MAX_D && head_dim % 8 == 0 &&
+           total_tokens >= 256 && kv_heads > 0 && heads % kv_heads == 0;
+}
+// Queries per chunk: at most 8 million scores (48 MB) at a time.
+static int encoder_wide_chunk(int total_tokens) {
+    const int rows = ((8 << 20) / total_tokens) & ~63;
+    return rows < 64 ? 64 : (rows > total_tokens ? total_tokens : rows);
+}
+static size_t encoder_wide_bytes(int total_tokens, int head_dim) {
+    const size_t chunk = encoder_wide_chunk(total_tokens), scores = chunk * total_tokens;
+    return 3 * (size_t)total_tokens * head_dim * sizeof(__half) + scores * (sizeof(float) + sizeof(__half)) + (chunk + 64) * sizeof(float);
+}
+// 0: done, -1: the library has no product for this (nothing was written), otherwise an error
+static int encoder_attention_wide(cudaStream_t s, const EncoderAttnArgs &a, void *ws) {
+    const int n = a.total_tokens, dim = a.head_dim, chunk = encoder_wide_chunk(n);
+    const size_t half_bytes = (size_t)n * dim;
+    float *score = static_cast<float *>(ws), *inv_sum = score + (size_t)chunk * n;  // (the larger types first: every part is aligned)
+    __half *qh = reinterpret_cast<__half *>(inv_sum + ((chunk + 63) & ~63)), *kt = qh + half_bytes, *vh = kt + half_bytes, *p = vh + half_bytes;
+    const auto grid = [](size_t values) { const size_t g = (values + 255) / 256; return (unsigned)(g > 65535 ? 65535 : g); };
+    const int q_stride = a.heads * dim, kv_stride = a.kv_heads * dim, per_kv = a.heads / a.kv_heads;
+    for (int h = 0; h < a.heads; ++h) {
+        const int kh = h / per_kv;
+        enc_wide_half_kernel<false><<<grid(half_bytes), 256, 0, s>>>(a.q + (size_t)h * dim, qh, n, q_stride, dim);
+        if (h % per_kv == 0) {
+            enc_wide_half_kernel<true><<<grid(half_bytes), 256, 0, s>>>(a.k + (size_t)kh * dim, kt, n, kv_stride, dim);
+            enc_wide_half_kernel<false><<<grid(half_bytes), 256, 0, s>>>(a.v + (size_t)kh * dim, vh, n, kv_stride, dim);
+        }
+        for (int from = 0; from < n; from += chunk) {
+            const int rows = n - from < chunk ? n - from : chunk;
+            float *out = a.out + (size_t)from * q_stride + (size_t)h * dim;
+            if (fllm_cublaslt_hgemm_nn_fp32_try(s, kt, n, qh + (size_t)from * dim, dim, score, n, n, rows, dim, a.scale * ENC_WIDE_SCALE * ENC_WIDE_SCALE, 0.f) != 0)
+                return h == 0 && from == 0 ? -1 : fllm_set_error("encoder attention: no product for %d x %d scores", rows, n);
+            enc_wide_softmax_kernel<<<rows, 256, 0, s>>>(score, p, inv_sum, n);
+            if (fllm_cublaslt_hgemm_nn_fp32_try(s, vh, dim, p, n, out, q_stride, dim, rows, n, ENC_WIDE_SCALE, 0.f) != 0)
+                return h == 0 && from == 0 ? -1 : fllm_set_error("encoder attention: no product for %d x %d values", rows, dim);
+            enc_wide_scale_kernel<<<grid((size_t)rows * dim), 256, 0, s>>>(out, inv_sum, rows, q_stride, dim);
+        }
+    }
+    return fllm_check_launch("encoder attention");
+}
 #endif  // !__HIPCC__
 
 // The tensor-core attention takes this call: full attention, heads of at most 128 values.
@@ -721,6 +810,9 @@ static size_t encoder_packed_values(int total_tokens, int kv_heads, int head_dim
     return (size_t)((total_tokens + 31) / 32) * 32 * kv_heads * (head_dim <= 64 ? 64 : 128);
 }
 size_t fllm_attn_encoder_ws_bytes(int total_tokens, int heads, int kv_heads, int head_dim, int window, int num_global) {
+#if !defined(__HIPCC__)
+    if (encoder_wide(total_tokens, heads, kv_heads, head_dim, window, num_global)) return encoder_wide_bytes(total_tokens, head_dim);
+#endif
     static const bool no_pack = getenv("FLLM_CUDA_NO_ATTN_PACK") != nullptr;
     // (up to 64 queries a tile is read once, packing it first would only add work)
     if (no_pack || total_tokens <= 64 || !encoder_tc(heads, kv_heads, head_dim, window, num_global)) return 0;
@@ -784,6 +876,10 @@ int fllm_attn_encoder_launch(cudaStream_t s, const float *q, const float *k, con
                 else encoder_attention_tc_kernel<128, false, W><<<grid, W * 32, 0, s>>>(a);
             }
             return fllm_check_launch("encoder attention");
+        }
+        if (batch_size == 1 && ws && encoder_wide(total_tokens, heads, kv_heads, head_dim, window, num_global) &&
+            ws_bytes >= encoder_wide_bytes(total_tokens, head_dim)) {
+            if (const int rc = encoder_attention_wide(s, a, ws); rc != -1) return rc;
         }
 #endif
         if (head_dim <= 128) {
