@@ -4274,8 +4274,18 @@ impl<'a> Tester<'a> {
             (19, 13, 8, 2, 64),
             (37, 29, 6, 6, 128),
             (9, 11, 2, 2, 192),
+            (70, 100, 4, 4, 64),
+            (300, 512, 12, 12, 128),
+            (1000, 33, 4, 2, 96),
         ] {
-            let r = self.vid_attn_cross(q_len, kv_len, heads, kv_heads, hd);
+            // (the fast pass runs it on tensor cores in FP16, as the self-attention of the image models)
+            let fast = self.pass == "fast";
+            let r = self.vid_attn_cross(q_len, kv_len, heads, kv_heads, hd).map(|mut o| {
+                if fast {
+                    o.tol = o.tol.max(Self::FAST_TOL);
+                }
+                o
+            });
             self.record(
                 "wan_attn_cross",
                 &format!("q={q_len} kv={kv_len} h={heads}/{kv_heads} d={hd}"),

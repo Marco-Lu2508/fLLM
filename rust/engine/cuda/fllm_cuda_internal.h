@@ -7,6 +7,10 @@ int fllm_attn_encoder_launch(cudaStream_t s, const float *q, const float *k, con
 // Bytes of the scratch `ws` with which fllm_attn_encoder_launch packs the keys and values as FP16 tiles once per call (0: this call does not use it).
 // Without the scratch every block of queries converts the tiles for itself.
 size_t fllm_attn_encoder_ws_bytes(int total_tokens, int heads, int kv_heads, int head_dim, int window, int num_global);
+// Queries of one sequence with the keys and values of another one on tensor cores; -1: not for these shapes or this card, nothing was launched.
+size_t fllm_attn_cross_ws_bytes(int kv_len, int heads, int kv_heads, int head_dim);
+int fllm_attn_cross_launch(cudaStream_t s, const float *q, const float *k, const float *v, float *out, int q_len, int kv_len, int heads, int kv_heads,
+                           int head_dim, float scale, void *ws, size_t ws_bytes);
 
 #if defined(__HIPCC__)
 #include "hip_compat.h"

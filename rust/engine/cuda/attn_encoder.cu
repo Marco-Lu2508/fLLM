@@ -23,7 +23,8 @@ struct EncoderAttnArgs {
     float *out;                  // [total_tokens, heads * head_dim]
     const int32_t *cu_seqlens;   // [batch_size + 1] on device
     int batch_size;
-    int total_tokens;
+    int total_tokens;            // queries, and keys unless kv_tokens says otherwise
+    int kv_tokens = 0;           // keys and values (the tensor-core kernel; one sequence when it differs from total_tokens)
     int heads;
     int kv_heads;
     int head_dim;
@@ -451,9 +452,9 @@ __global__ void __launch_bounds__(WARPS * 32) encoder_attention_tc_kernel(Encode
     const float s0_scale = s_q_scale[warp * 16 + g] * scale_log2;
     const float s1_scale = s_q_scale[warp * 16 + g + 8] * scale_log2;
 
-    int seq_s0 = 0, seq_e0 = a.total_tokens;
-    int seq_s1 = 0, seq_e1 = a.total_tokens;
-    int tile_start = 0, tile_end = a.total_tokens;
+    int seq_s0 = 0, seq_e0 = a.kv_tokens;
+    int seq_s1 = 0, seq_e1 = a.kv_tokens;
+    int tile_start = 0, tile_end = a.kv_tokens;
     if (a.batch_size > 1) {
         if (act0) {
             int b = 0;
@@ -489,7 +490,7 @@ __global__ void __launch_bounds__(WARPS * 32) encoder_attention_tc_kernel(Encode
     if constexpr (PACKED) tile_start &= ~(BC - 1);
     constexpr int CHUNKS = BC * D_PAD / 8 / THREADS;  // 16-byte pieces of a tile per thread
     int4 k_next[CHUNKS], v_next[CHUNKS];
-    const size_t head_tiles = (size_t)kh * ((a.total_tokens + BC - 1) / BC);
+    const size_t head_tiles = (size_t)kh * ((a.kv_tokens + BC - 1) / BC);
     auto fetch = [&](int j) {
         const int4 *ks = reinterpret_cast<const int4 *>(a.kp + (head_tiles + j / BC) * BC * D_PAD);
         const int4 *vs = reinterpret_cast<const int4 *>(a.vp + (head_tiles + j / BC) * BC * D_PAD);
@@ -819,6 +820,69 @@ size_t fllm_attn_encoder_ws_bytes(int total_tokens, int heads, int kv_heads, int
     return 2 * encoder_packed_values(total_tokens, kv_heads, head_dim) * sizeof(__half) + ((size_t)((total_tokens + 31) / 32) + 1) * kv_heads * sizeof(float);
 }
 
+#if !defined(__HIPCC__)
+// `ws`: room for the packed keys and values, nullptr: the attention kernel converts them itself.
+static int encoder_tc_launch(cudaStream_t s, EncoderAttnArgs a, void *ws) {
+    if (ws) {
+        const size_t n = encoder_packed_values(a.kv_tokens, a.kv_heads, a.head_dim);
+        __half *kp = static_cast<__half *>(ws), *vp = kp + n;
+        const dim3 tiles((a.kv_tokens + 31) / 32, a.kv_heads);
+        float *k_max = reinterpret_cast<float *>(vp + n), *v_max = k_max + (size_t)tiles.x * a.kv_heads;
+        cudaMemsetAsync(k_max, 0, ((size_t)tiles.x + 1) * a.kv_heads * sizeof(float), s);
+        EncoderAttnArgs kv = a;
+        kv.total_tokens = a.kv_tokens;
+        if (a.head_dim <= 64) {
+            encoder_pack_kv_kernel<64, true><<<tiles, 128, 0, s>>>(kv, kp, vp, k_max, v_max);
+            encoder_pack_kv_kernel<64, false><<<tiles, 128, 0, s>>>(kv, kp, vp, k_max, v_max);
+        } else {
+            encoder_pack_kv_kernel<128, true><<<tiles, 128, 0, s>>>(kv, kp, vp, k_max, v_max);
+            encoder_pack_kv_kernel<128, false><<<tiles, 128, 0, s>>>(kv, kp, vp, k_max, v_max);
+        }
+        a.kp = kp;
+        a.vp = vp;
+        a.k_max = k_max;
+        a.v_max = v_max;
+    }
+    constexpr int W = ENC_TC_WARPS, BR = W * 16;
+    dim3 grid((a.total_tokens + BR - 1) / BR, a.heads);
+    if (a.head_dim <= 64) {
+        if (ws) encoder_attention_tc_kernel<64, true, W><<<grid, W * 32, 0, s>>>(a);
+        else encoder_attention_tc_kernel<64, false, W><<<grid, W * 32, 0, s>>>(a);
+    } else {
+        if (ws) encoder_attention_tc_kernel<128, true, W><<<grid, W * 32, 0, s>>>(a);
+        else encoder_attention_tc_kernel<128, false, W><<<grid, W * 32, 0, s>>>(a);
+    }
+    return fllm_check_launch("encoder attention");
+}
+#endif
+
+// Every query with all keys of another sequence (text conditioning of a video model). -1: not for these shapes or this card, nothing was launched.
+size_t fllm_attn_cross_ws_bytes(int kv_len, int heads, int kv_heads, int head_dim) {
+    return head_dim > 128 ? 0 : fllm_attn_encoder_ws_bytes(kv_len > 64 ? kv_len : 65, heads, kv_heads, head_dim, 0, 0);
+}
+int fllm_attn_cross_launch(cudaStream_t s, const float *q, const float *k, const float *v, float *out, int q_len, int kv_len, int heads, int kv_heads,
+                           int head_dim, float scale, void *ws, size_t ws_bytes) {
+#if !defined(__HIPCC__)
+    if (q_len <= 0 || kv_len <= 0 || !encoder_tc(heads, kv_heads, head_dim, 0, 0)) return -1;
+    EncoderAttnArgs a{};
+    a.q = q;
+    a.k = k;
+    a.v = v;
+    a.out = out;
+    a.batch_size = 1;
+    a.total_tokens = q_len;
+    a.kv_tokens = kv_len;
+    a.heads = heads;
+    a.kv_heads = kv_heads;
+    a.head_dim = head_dim;
+    a.scale = scale;
+    const size_t need = fllm_attn_cross_ws_bytes(kv_len, heads, kv_heads, head_dim);
+    return encoder_tc_launch(s, a, need > 0 && ws_bytes >= need ? ws : nullptr);
+#else
+    return -1;
+#endif
+}
+
 int fllm_attn_encoder_launch(cudaStream_t s, const float *q, const float *k, const float *v, float *out,
                              const int32_t *cu_seqlens, int batch_size, int total_tokens,
                              int heads, int kv_heads, int head_dim, float scale, int window,
@@ -833,7 +897,7 @@ int fllm_attn_encoder_launch(cudaStream_t s, const float *q, const float *k, con
     a.out = out;
     a.cu_seqlens = cu_seqlens;
     a.batch_size = batch_size;
-    a.total_tokens = total_tokens;
+    a.total_tokens = a.kv_tokens = total_tokens;
     a.heads = heads;
     a.kv_heads = kv_heads;
     a.head_dim = head_dim;
@@ -847,35 +911,7 @@ int fllm_attn_encoder_launch(cudaStream_t s, const float *q, const float *k, con
 #if !defined(__HIPCC__)
         if (encoder_tc(heads, kv_heads, head_dim, window, num_global)) {
             const size_t need = fllm_attn_encoder_ws_bytes(total_tokens, heads, kv_heads, head_dim, window, num_global);
-            const bool packed = need > 0 && ws && ws_bytes >= need;
-            if (packed) {
-                const size_t n = encoder_packed_values(total_tokens, kv_heads, head_dim);
-                __half *kp = static_cast<__half *>(ws), *vp = kp + n;
-                const dim3 tiles((total_tokens + 31) / 32, kv_heads);
-                float *k_max = reinterpret_cast<float *>(vp + n), *v_max = k_max + (size_t)tiles.x * kv_heads;
-                cudaMemsetAsync(k_max, 0, ((size_t)tiles.x + 1) * kv_heads * sizeof(float), s);
-                if (head_dim <= 64) {
-                    encoder_pack_kv_kernel<64, true><<<tiles, 128, 0, s>>>(a, kp, vp, k_max, v_max);
-                    encoder_pack_kv_kernel<64, false><<<tiles, 128, 0, s>>>(a, kp, vp, k_max, v_max);
-                } else {
-                    encoder_pack_kv_kernel<128, true><<<tiles, 128, 0, s>>>(a, kp, vp, k_max, v_max);
-                    encoder_pack_kv_kernel<128, false><<<tiles, 128, 0, s>>>(a, kp, vp, k_max, v_max);
-                }
-                a.kp = kp;
-                a.vp = vp;
-                a.k_max = k_max;
-                a.v_max = v_max;
-            }
-            constexpr int W = ENC_TC_WARPS, BR = W * 16;
-            dim3 grid((total_tokens + BR - 1) / BR, heads);
-            if (head_dim <= 64) {
-                if (packed) encoder_attention_tc_kernel<64, true, W><<<grid, W * 32, 0, s>>>(a);
-                else encoder_attention_tc_kernel<64, false, W><<<grid, W * 32, 0, s>>>(a);
-            } else {
-                if (packed) encoder_attention_tc_kernel<128, true, W><<<grid, W * 32, 0, s>>>(a);
-                else encoder_attention_tc_kernel<128, false, W><<<grid, W * 32, 0, s>>>(a);
-            }
-            return fllm_check_launch("encoder attention");
+            return encoder_tc_launch(s, a, need > 0 && ws_bytes >= need ? ws : nullptr);
         }
         if (batch_size == 1 && ws && encoder_wide(total_tokens, heads, kv_heads, head_dim, window, num_global) &&
             ws_bytes >= encoder_wide_bytes(total_tokens, head_dim)) {

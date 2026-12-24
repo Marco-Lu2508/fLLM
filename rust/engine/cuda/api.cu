@@ -3121,18 +3121,8 @@ int fllm_cuda_spec_verify(FllmStream *st, const int32_t *draft, const int32_t *t
 
 }  // extern "C"
 
-int fllm_cuda_attn_encoder(FllmStream *st, const float *q, const float *k, const float *v, float *out,
-                           const int32_t *cu_seqlens_host, int batch_size, int total_tokens,
-                           int heads, int kv_heads, int head_dim, float scale, int window,
-                           const int32_t *global_tokens_host, int num_global) {
-    PREP(st);
-    void *d_cu = nullptr;
-    if (int e = stage(st, 4, cu_seqlens_host, (size_t)(batch_size + 1) * sizeof(int32_t), &d_cu)) return e;
-    void *d_globals = nullptr;
-    if (num_global > 0 && global_tokens_host != nullptr) {
-        if (int e = stage(st, 4, global_tokens_host, (size_t)num_global * sizeof(int32_t), &d_globals)) return e;
-    }
-    const size_t need = fllm_attn_encoder_ws_bytes(total_tokens, heads, kv_heads, head_dim, window, num_global);
+// Room for the packed keys and values of the attention kernels; without memory for it the stream keeps none and they work without.
+static int reserve_enc_ws(FllmStream *st, size_t need) {
     if (need > st->enc_ws_bytes && !st->capture) {
         CHECK(cudaStreamSynchronize(st->s), "cudaStreamSynchronize");
         cudaFree(st->enc_ws);
@@ -3146,6 +3136,22 @@ int fllm_cuda_attn_encoder(FllmStream *st, const float *q, const float *k, const
             st->enc_ws = nullptr;
         }
     }
+    return 0;
+}
+
+int fllm_cuda_attn_encoder(FllmStream *st, const float *q, const float *k, const float *v, float *out,
+                           const int32_t *cu_seqlens_host, int batch_size, int total_tokens,
+                           int heads, int kv_heads, int head_dim, float scale, int window,
+                           const int32_t *global_tokens_host, int num_global) {
+    PREP(st);
+    void *d_cu = nullptr;
+    if (int e = stage(st, 4, cu_seqlens_host, (size_t)(batch_size + 1) * sizeof(int32_t), &d_cu)) return e;
+    void *d_globals = nullptr;
+    if (num_global > 0 && global_tokens_host != nullptr) {
+        if (int e = stage(st, 4, global_tokens_host, (size_t)num_global * sizeof(int32_t), &d_globals)) return e;
+    }
+    const size_t need = fllm_attn_encoder_ws_bytes(total_tokens, heads, kv_heads, head_dim, window, num_global);
+    if (int e = reserve_enc_ws(st, need)) return e;
     return fllm_attn_encoder_launch(st->s, q, k, v, out, static_cast<const int32_t *>(d_cu), batch_size,
                                     total_tokens, heads, kv_heads, head_dim, scale, window,
                                     static_cast<const int32_t *>(d_globals), num_global, st->enc_ws, st->enc_ws_bytes);
@@ -4150,7 +4156,9 @@ int fllm_cuda_wan_rope_3d(FllmStream *st, float *x, const float *cos_t, const fl
 int fllm_cuda_wan_attn_cross(FllmStream *st, float *out, const float *q, const float *k, const float *v,
                              int q_len, int kv_len, int heads, int kv_heads, int head_dim, float scale) {
     PREP(st);
-    return fllm_wan_attn_cross_launch(st->s, q, k, v, out, q_len, kv_len, heads, kv_heads, head_dim, scale);
+    if (int e = reserve_enc_ws(st, fllm_attn_cross_ws_bytes(kv_len, heads, kv_heads, head_dim))) return e;
+    const int rc = fllm_attn_cross_launch(st->s, q, k, v, out, q_len, kv_len, heads, kv_heads, head_dim, scale, st->enc_ws, st->enc_ws_bytes);
+    return rc == -1 ? fllm_wan_attn_cross_launch(st->s, q, k, v, out, q_len, kv_len, heads, kv_heads, head_dim, scale) : rc;
 }
 
 int fllm_cuda_wan_rms_norm_channel(FllmStream *st, float *out, const float *x, const float *gamma,

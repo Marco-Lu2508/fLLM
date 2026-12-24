@@ -154,6 +154,8 @@ int fllm_attn_encoder_launch(cudaStream_t s, const float *q, const float *k, con
     return fllm_set_error("this kernel needs an NVIDIA GPU");
 }
 size_t fllm_attn_encoder_ws_bytes(int, int, int, int, int, int) { return 0; }
+size_t fllm_attn_cross_ws_bytes(int, int, int, int) { return 0; }
+int fllm_attn_cross_launch(cudaStream_t, const float *, const float *, const float *, float *, int, int, int, int, int, float, void *, size_t) { return -1; }
 
 // C entry points of the NVIDIA-only paths (narrow activations, Marlin small-m, PDL) that the Rust backend declares; AMD builds answer "unsupported".
 extern "C" {

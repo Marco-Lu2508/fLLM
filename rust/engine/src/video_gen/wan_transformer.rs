@@ -801,9 +801,15 @@ impl WanTransformer {
             let a1o = format!("{pfx}.b{i}.a1.o");
             let a1nq = format!("{pfx}.b{i}.a1.nq");
             let a1nk = format!("{pfx}.b{i}.a1.nk");
-            session.linear_dev(&a1q, &blk.attn1.to_q, &mod_buf, seq, &mut q_buf)?;
-            session.linear_dev(&a1k, &blk.attn1.to_k, &mod_buf, seq, &mut k_buf)?;
-            session.linear_dev(&a1v, &blk.attn1.to_v, &mod_buf, seq, &mut v_buf)?;
+            session.linear_group_dev(
+                &mod_buf,
+                seq,
+                &mut [
+                    (a1q.as_str(), &blk.attn1.to_q, &mut q_buf),
+                    (a1k.as_str(), &blk.attn1.to_k, &mut k_buf),
+                    (a1v.as_str(), &blk.attn1.to_v, &mut v_buf),
+                ],
+            )?;
             session.rms_norm_dev(&a1nq, &blk.attn1.norm_q, &q_buf, seq, dim, eps, &mut qn_buf)?;
             session.rms_norm_dev(&a1nk, &blk.attn1.norm_k, &k_buf, seq, dim, eps, &mut kn_buf)?;
             session.wan_rope_3d_dev(&cos_key, &sin_key, &rope.cos_half, &rope.sin_half, &mut qn_buf, seq, heads, hd)?;
@@ -1316,9 +1322,15 @@ impl WanTransformer {
             let a1o = format!("{pfx}.b{i}.a1.o");
             let a1nq = format!("{pfx}.b{i}.a1.nq");
             let a1nk = format!("{pfx}.b{i}.a1.nk");
-            session.linear_dev(&a1q, &blk.attn1.to_q, &mod_buf, seq, &mut q_buf)?;
-            session.linear_dev(&a1k, &blk.attn1.to_k, &mod_buf, seq, &mut k_buf)?;
-            session.linear_dev(&a1v, &blk.attn1.to_v, &mod_buf, seq, &mut v_buf)?;
+            session.linear_group_dev(
+                &mod_buf,
+                seq,
+                &mut [
+                    (a1q.as_str(), &blk.attn1.to_q, &mut q_buf),
+                    (a1k.as_str(), &blk.attn1.to_k, &mut k_buf),
+                    (a1v.as_str(), &blk.attn1.to_v, &mut v_buf),
+                ],
+            )?;
             session.rms_norm_dev(&a1nq, &blk.attn1.norm_q, &q_buf, seq, dim, eps, &mut qn_buf)?;
             session.rms_norm_dev(&a1nk, &blk.attn1.norm_k, &k_buf, seq, dim, eps, &mut kn_buf)?;
             session.wan_rope_3d_dev(&cos_key, &sin_key, &rope.cos_half, &rope.sin_half, &mut qn_buf, seq, heads, hd)?;
