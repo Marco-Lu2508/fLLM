@@ -15,11 +15,13 @@ use super::ImageRequest;
 pub(super) const Z_IMAGE_SLOTS: [[&str; 3]; 2] =
     [["tr_sc_cur", "tr_sc_prev", "tr_sc_tail"], ["tr_sc_neg_cur", "tr_sc_neg_prev", "tr_sc_neg_tail"]];
 pub(super) const FLUX_SLOTS: [&str; 3] = ["fl_sc_cur", "fl_sc_prev", "fl_sc_tail"];
+pub(crate) const WAN_SLOTS: [[&str; 3]; 2] =
+    [["wan_sc_cur", "wan_sc_prev", "wan_sc_tail"], ["wan_sc_neg_cur", "wan_sc_neg_prev", "wan_sc_neg_tail"]];
 
 /// Largest hidden size of the supported transformers, for [`reserve_bytes`].
 const MAX_DIM: u64 = 4096;
 
-pub(super) struct StepCache {
+pub(crate) struct StepCache {
     threshold: f32,
     slots: [&'static str; 3],
     /// The slots hold the residuals of a computed step.
@@ -57,7 +59,7 @@ pub(crate) fn relative_l1(a: &[f32], b: &[f32]) -> f32 {
 }
 
 impl StepCache {
-    pub(super) fn new(threshold: Option<f32>, slots: [&'static str; 3]) -> Option<Self> {
+    pub(crate) fn new(threshold: Option<f32>, slots: [&'static str; 3]) -> Option<Self> {
         threshold.map(|threshold| Self {
             threshold,
             slots,
@@ -68,7 +70,7 @@ impl StepCache {
     }
 
     /// Steps answered from the cache so far.
-    pub(super) fn reused(&self) -> u32 {
+    pub(crate) fn reused(&self) -> u32 {
         self.reused
     }
 
@@ -80,7 +82,7 @@ impl StepCache {
     }
 
     /// Keeps the input of the first block, `elems` values of `x`.
-    pub(super) fn before_first_block(&mut self, s: &mut BackendSession<'_>, x: &DeviceBuffer, elems: usize) -> Result<(), String> {
+    pub(crate) fn before_first_block(&mut self, s: &mut BackendSession<'_>, x: &DeviceBuffer, elems: usize) -> Result<(), String> {
         let mut cur = s.scratch_buf(self.slots[0], elems)?;
         let r = s.copy_f32_range(&mut cur, 0, x, 0, elems);
         s.return_scratch(self.slots[0], cur);
@@ -89,7 +91,7 @@ impl StepCache {
 
     /// Decides after the first block (`x`, `elems` values) whether the other blocks can be skipped.
     /// The first `tail_elems` values of `x` are the ones that [`Self::finish`] sees after the last block.
-    pub(super) fn after_first_block(
+    pub(crate) fn after_first_block(
         &mut self,
         s: &mut BackendSession<'_>,
         x: &DeviceBuffer,
@@ -125,7 +127,7 @@ impl StepCache {
 
     /// `out` holds the first `tail_elems` values after the last block, or after the first one for a skipped step: keeps the residual
     /// of the skipped part, or adds it.
-    pub(super) fn finish(&mut self, s: &mut BackendSession<'_>, out: &mut DeviceBuffer, tail_elems: usize, reuse: bool) -> Result<(), String> {
+    pub(crate) fn finish(&mut self, s: &mut BackendSession<'_>, out: &mut DeviceBuffer, tail_elems: usize, reuse: bool) -> Result<(), String> {
         let mut tail = s.scratch_buf(self.slots[2], tail_elems)?;
         let r = if reuse {
             s.residual_add_dev(out, &tail, tail_elems, -1.0)
@@ -138,13 +140,15 @@ impl StepCache {
     }
 
     /// [`Self::before_first_block`] for the path without a backend.
-    pub(super) fn before_first_block_cpu(&mut self, x: &[f32]) {
+    #[allow(dead_code)]
+    pub(crate) fn before_first_block_cpu(&mut self, x: &[f32]) {
         self.host[0].clear();
         self.host[0].extend_from_slice(x);
     }
 
     /// [`Self::after_first_block`] for the path without a backend.
-    pub(super) fn after_first_block_cpu(&mut self, x: &[f32], tail_elems: usize) -> bool {
+    #[allow(dead_code)]
+    pub(crate) fn after_first_block_cpu(&mut self, x: &[f32], tail_elems: usize) -> bool {
         for (c, &v) in self.host[0].iter_mut().zip(x) {
             *c -= v;
         }
@@ -159,7 +163,8 @@ impl StepCache {
     }
 
     /// [`Self::finish`] for the path without a backend.
-    pub(super) fn finish_cpu(&mut self, out: &mut [f32], reuse: bool) {
+    #[allow(dead_code)]
+    pub(crate) fn finish_cpu(&mut self, out: &mut [f32], reuse: bool) {
         for (o, t) in out.iter_mut().zip(self.host[2].iter_mut()) {
             if reuse {
                 *o -= *t;

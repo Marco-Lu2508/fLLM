@@ -101,6 +101,23 @@ The stages execute sequentially and offload between stages, so only one major co
 
 Overall planned peak on `14.5 GiB` free: **`~4.8–5.0 GiB`** (`~9.5 GiB` headroom).
 
+## `Wan2.2-TI2V-5B` Planned Device Peak Estimates (`14.5 GiB` free)
+
+All numbers below are **analytical estimates** computed from the real `Wan-AI/Wan2.2-TI2V-5B-Diffusers` configs
+(`num_layers=30, dim=3072, ffn_dim=14336, heads=24, head_dim=128, in_channels=48, patch=[1,2,2]`;
+VAE `base_dim=160, decoder_base_dim=256, scale_factor_spatial=16, scale_factor_temporal=4`).
+`expand_timesteps` modulation was fixed to upload once **per distinct timestep** (`2 × 182 × 3072 × 4 = 4.47 MB`
+for I2V pinned frame 0 + rest, instead of `61.0 GB` per-token).
+
+- **Stage 1 (UMT5-XXL `Q8_0`, offloaded):** `~4.75 GiB` (fits on `14.5 GiB`).
+- **Stage 3 (Residual VAE decode, tiled + `<= 64 MiB` FP16 `im2col`):** `~1.8–2.5 GiB` (est., fits on `14.5 GiB`).
+- **Stage 2 (Transformer + activations + cached cross-KV for 2 CFG branches = `0.70 GiB` + `4.47 MB` modulation):**
+
+| Resolution / Frames | Latent / Tokens (`S`) | Transformer Act (est.) | `BF16` (`9.35 GiB` w) | `Q8_0` (`5.00 GiB` w) | `Q4_K` Marlin (`3.00 GiB` w) |
+| --- | --- | ---: | --- | --- | --- |
+| `1280×704`, `121` f | `31×44×80` → `27,280` | `6.66 GiB` | `~16.7 GiB` (**does NOT fit** on `14.5 GiB`) | `~12.4 GiB` (fits, `~2.1 GiB` headroom, est.) | `~10.4 GiB` (fits, `~4.1 GiB` headroom, est.) |
+| `832×480`, `81` f | `21×30×52` → `8,190` | `2.00 GiB` | `~12.1 GiB` (fits, `~2.4 GiB` headroom, est.) | `~7.7 GiB` (fits, `~6.8 GiB` headroom, est.) | `~5.7 GiB` (fits, `~8.8 GiB` headroom, est.) |
+
 ## Real Public Hugging Face Header Verification (HTTP Range Requests)
 
 | Repository | Component | Real tensors | Expected | Missing | Extra |
@@ -142,6 +159,11 @@ Overall planned peak on `14.5 GiB` free: **`~4.8–5.0 GiB`** (`~9.5 GiB` headro
 
 - **Implemented:** `WanPipeline::with_second_transformer` + automatic switching at `boundary_ratio * num_train_timesteps` in `WanPipeline::generate_raw_with_ids_i2v`, releasing outgoing transformer weights and cached cross-attention K/V before uploading the incoming transformer.
 - **Proven on CPU fixtures:** `wan_a14b_boundary_switch_keeps_only_one_transformer_resident` proves with an `OverlapBackend` that both `wan.tr.` and `wan.tr2.` execute across the boundary, are **never** resident simultaneously, and leave 0 leaked weights on device after generation.
+
+### Step Cache (`FirstBlockCacheConfig`, off by default)
+
+- **Implemented:** Reuses `image_gen::step_cache::StepCache` (`WAN_SLOTS` for both CFG branches) in `WanTransformer::forward_dev_with_cached_kv` and `forward_dev_expanded_with_cached_kv`. Enabled via request field `step_cache` (`0 < t <= 1`, validated with `check_step_cache`); response reports `steps_reused`. For `Wan2.2-A14B`, both branch caches are accumulated and reset at the `boundary_ratio` switch.
+- **Proven on CPU fixtures:** `scripts/generate_wan_step_cache_refs.py` generates `wan21_tiny/reference/step_cache.{safetensors,json}` using real `diffusers` `FirstBlockCacheConfig` (`steps=8, guidance=3.5, threshold=0.397889, reused=12/14`). `wan_step_cache_matches_diffusers_ref` matches both `latents_full` and `latents_cached` within `1e-4` and matches exact `steps_reused == 12`. `wan_step_cache_a14b_reset_and_validation` verifies cache reset at the A14B switch (`16 - 4 = 12` reused) and rejects invalid thresholds.
 
 ### Open / Hardware Verification Pending
 

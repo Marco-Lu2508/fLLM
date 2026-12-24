@@ -89,6 +89,8 @@ pub struct VideoRequest {
     pub max_sequence_length: usize,
     /// Optional encoded image bytes (PNG/JPEG/WebP) for Wan2.2 TI2V image-to-video conditioning.
     pub image: Option<Vec<u8>>,
+    /// Optional First Block Cache threshold (0 < t <= 1). None disables caching (default).
+    pub step_cache: Option<f32>,
 }
 
 impl VideoRequest {
@@ -114,6 +116,7 @@ impl VideoRequest {
         if self.fps == 0 || self.fps > 120 {
             return Err(format!("fps ({}) must be in 1..=120", self.fps));
         }
+        crate::image_gen::check_step_cache(self.step_cache)?;
         Ok(())
     }
 }
@@ -135,6 +138,7 @@ pub struct VideoOutput {
     pub cpu_fallbacks: Vec<String>,
     pub timings: VideoStageTimings,
     pub plan: VideoMemoryPlan,
+    pub steps_reused: u32,
 }
 
 /// Clear error message returned when no loadable video model is configured.
@@ -307,7 +311,7 @@ impl WanPipeline {
         cancel: &AtomicBool,
         progress: &mut dyn FnMut(VideoProgress),
     ) -> Result<(Vec<f32>, Vec<f32>, VideoStageTimings), String> {
-        self.generate_raw_with_ids_i2v(
+        let (latents, video, timings, _) = self.generate_raw_with_ids_i2v(
             pos_ids,
             neg_ids,
             init_latents,
@@ -317,12 +321,14 @@ impl WanPipeline {
             steps,
             guidance_scale,
             None,
+            None,
             plan,
             device_state,
             tracker,
             cancel,
             progress,
-        )
+        )?;
+        Ok((latents, video, timings))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -337,17 +343,19 @@ impl WanPipeline {
         steps: usize,
         guidance_scale: f32,
         cond_first_frame: Option<&[f32]>,
+        step_cache: Option<f32>,
         plan: &VideoMemoryPlan,
         device_state: &mut DeviceState,
         tracker: &Mutex<DeviceTracker>,
         cancel: &AtomicBool,
         progress: &mut dyn FnMut(VideoProgress),
-    ) -> Result<(Vec<f32>, Vec<f32>, VideoStageTimings), String> {
+    ) -> Result<(Vec<f32>, Vec<f32>, VideoStageTimings, u32), String> {
+        crate::image_gen::check_step_cache(step_cache)?;
         let t_total = Instant::now();
         let mut timings = VideoStageTimings::default();
 
         device_state.begin_request();
-        let run = (|| -> Result<(Vec<f32>, Vec<f32>), String> {
+        let run = (|| -> Result<(Vec<f32>, Vec<f32>, u32), String> {
             // Stage 1: Text encoding (UMT5-XXL with per-layer bias & padding trimmed/zeroed).
             progress(VideoProgress { stage: "text_encode", step: 0, total_steps: steps });
             let t0 = Instant::now();
@@ -414,6 +422,7 @@ impl WanPipeline {
             }
             let [_, ph, pw] = self.transformer.config.patch_size;
             let first_frame_tokens = (h_lat / ph) * (w_lat / pw);
+            let mut total_reused = 0u32;
 
             {
                 let mut session = BackendSession::new(device_state, tracker);
@@ -424,6 +433,14 @@ impl WanPipeline {
                 } else {
                     None
                 };
+                let mut pos_sc = crate::image_gen::step_cache::StepCache::new(
+                    step_cache,
+                    crate::image_gen::step_cache::WAN_SLOTS[0],
+                );
+                let mut neg_sc = crate::image_gen::step_cache::StepCache::new(
+                    step_cache,
+                    crate::image_gen::step_cache::WAN_SLOTS[1],
+                );
 
                 for step_i in 0..steps {
                     if cancel.load(Ordering::Relaxed) {
@@ -433,6 +450,7 @@ impl WanPipeline {
                         if let Some(nkv) = neg_kv.take() {
                             nkv.release(&mut session);
                         }
+                        session.release_scratch_prefix("wan_sc");
                         if plan.offload_transformer || self.transformer_2.is_some() {
                             session.release_prefix("wan.tr");
                             session.release_scratch_prefix("wan.tr");
@@ -448,7 +466,23 @@ impl WanPipeline {
                         0
                     };
                     if want_idx != active_idx {
-                        // Release the outgoing transformer & its cached cross-KV BEFORE uploading the incoming one.
+                        // Release the outgoing transformer, its cached cross-KV, and reset both StepCaches
+                        // BEFORE uploading the incoming transformer (A14B uses one cache per transformer).
+                        if let Some(sc) = pos_sc.as_ref() {
+                            total_reused += sc.reused();
+                        }
+                        if let Some(sc) = neg_sc.as_ref() {
+                            total_reused += sc.reused();
+                        }
+                        session.release_scratch_prefix("wan_sc");
+                        pos_sc = crate::image_gen::step_cache::StepCache::new(
+                            step_cache,
+                            crate::image_gen::step_cache::WAN_SLOTS[0],
+                        );
+                        neg_sc = crate::image_gen::step_cache::StepCache::new(
+                            step_cache,
+                            crate::image_gen::step_cache::WAN_SLOTS[1],
+                        );
                         if let Some(pkv) = pos_kv.take() {
                             pkv.release(&mut session);
                         }
@@ -490,22 +524,54 @@ impl WanPipeline {
                     let noise_pos = if self.expand_timesteps {
                         let ts_vec = make_ts_vec();
                         active_tr.forward_dev_expanded_with_cached_kv(
-                            &mut session, &latents, t_lat, h_lat, w_lat, &ts_vec, &rope, pkv,
+                            &mut session,
+                            &latents,
+                            t_lat,
+                            h_lat,
+                            w_lat,
+                            &ts_vec,
+                            &rope,
+                            pkv,
+                            pos_sc.as_mut(),
                         )?
                     } else {
                         active_tr.forward_dev_with_cached_kv(
-                            &mut session, &latents, t_lat, h_lat, w_lat, ts, &rope, pkv,
+                            &mut session,
+                            &latents,
+                            t_lat,
+                            h_lat,
+                            w_lat,
+                            ts,
+                            &rope,
+                            pkv,
+                            pos_sc.as_mut(),
                         )?
                     };
                     let noise_pred = if let Some(ref nkv) = neg_kv {
                         let noise_neg = if self.expand_timesteps {
                             let ts_vec = make_ts_vec();
                             active_tr.forward_dev_expanded_with_cached_kv(
-                                &mut session, &latents, t_lat, h_lat, w_lat, &ts_vec, &rope, nkv,
+                                &mut session,
+                                &latents,
+                                t_lat,
+                                h_lat,
+                                w_lat,
+                                &ts_vec,
+                                &rope,
+                                nkv,
+                                neg_sc.as_mut(),
                             )?
                         } else {
                             active_tr.forward_dev_with_cached_kv(
-                                &mut session, &latents, t_lat, h_lat, w_lat, ts, &rope, nkv,
+                                &mut session,
+                                &latents,
+                                t_lat,
+                                h_lat,
+                                w_lat,
+                                ts,
+                                &rope,
+                                nkv,
+                                neg_sc.as_mut(),
                             )?
                         };
                         noise_neg
@@ -527,6 +593,13 @@ impl WanPipeline {
                     });
                 }
 
+                if let Some(sc) = pos_sc.as_ref() {
+                    total_reused += sc.reused();
+                }
+                if let Some(sc) = neg_sc.as_ref() {
+                    total_reused += sc.reused();
+                }
+                session.release_scratch_prefix("wan_sc");
                 if let Some(pkv) = pos_kv.take() {
                     pkv.release(&mut session);
                 }
@@ -549,13 +622,20 @@ impl WanPipeline {
             let t2 = Instant::now();
             let video = {
                 let mut session = BackendSession::new(device_state, tracker);
+                // (one piece without seams is worth an upload of what makes room for it)
+                let need = self.vae.decode_bytes(h_lat, w_lat);
+                for other in ["text_encoder_2.", "wan.tr"] {
+                    if session.free_bytes_for_large_buffers().is_some_and(|free| need > free) {
+                        session.release_prefix(other);
+                    }
+                }
                 let v = self.vae.decode_dev(&mut session, &latents, t_lat, h_lat, w_lat, plan.vae_tiling)?;
                 session.release_prefix("wan_vae.");
                 v
             };
             timings.vae_decode_ms = t2.elapsed().as_secs_f64() * 1000.0;
 
-            Ok((latents, video))
+            Ok((latents, video, total_reused))
         })();
 
         // Always reclaim unused scratch & RoPE buffers on both Ok and Err exit paths.
@@ -565,8 +645,8 @@ impl WanPipeline {
         }
         device_state.end_request();
         timings.total_ms = t_total.elapsed().as_secs_f64() * 1000.0;
-        let (latents, video) = run?;
-        Ok((latents, video, timings))
+        let (latents, video, total_reused) = run?;
+        Ok((latents, video, timings, total_reused))
     }
 }
 
@@ -603,26 +683,30 @@ impl VideoPipeline for WanPipeline {
         let ffn = self.transformer.config.ffn_dim;
 
         let bpe = self.quant.bytes_per_matrix_elem();
-        // Estimate weights using real factor for Q4_K (Marlin ~1.19 B/elem on CUDA).
         let tr_elems = (self.transformer.config.num_layers as u64)
             * (4 * (dim * dim) as u64 * 2 + 2 * (dim * ffn) as u64);
-        let tr_bytes = ((tr_elems as f64) * bpe.max(if self.quant == WeightQuant::Q4K { 1.19 } else { bpe })) as u64;
-        let te_bytes = ((self.text_encoder.config.num_layers as u64)
-            * (4 * (self.text_encoder.config.d_model as u64).pow(2)
-                + 3 * (self.text_encoder.config.d_model as u64) * (self.text_encoder.config.d_ff as u64)))
-            .saturating_mul(bpe.ceil().max(1.0) as u64);
+        // Q4_K Marlin on CUDA stores ~0.63 B/elem (no plain blocks alongside Marlin).
+        let tr_bpe = if self.quant == WeightQuant::Q4K { 0.63 } else { bpe };
+        let tr_bytes = ((tr_elems as f64) * tr_bpe) as u64;
+        let te = &self.text_encoder.config;
+        let (d, d_ff) = (te.d_model as u64, te.d_ff as u64);
+        // (the embedding table keeps 16 bit)
+        let te_layers = te.num_layers as u64 * (4 * d * d + 3 * d * d_ff);
+        let te_bytes = (te_layers as f64 * tr_bpe) as u64 + te.vocab_size as u64 * d * 2;
         let vae_bytes = self.vae.estimate_weight_bytes();
 
-        // Activation peak for transformer: ~12 buffers of [seq, dim] + 2 of [seq, ffn_dim] in FP32.
-        let tr_act = (seq as u64) * ((12 * dim + 2 * ffn) as u64) * 4;
-        // Activation peak for tiled single-frame VAE decode (~6 maps of base_dim at tile resolution).
+        // Activation peak for transformer: ~12 buffers of [seq, dim] + 2 of [seq, ffn_dim] in FP32,
+        // plus cached cross-attention K/V for 2 CFG branches (kv_len=512).
+        let cross_kv = 2 * (self.transformer.config.num_layers as u64) * 2 * 512 * (dim as u64) * 4;
+        let tr_act = (seq as u64) * ((12 * dim + 2 * ffn) as u64) * 4 + cross_kv;
+        // Activation peak for tiled single-frame VAE decode + 64 MiB FP16 im2col scratch.
         let vae_tile_h = height.min(self.vae.config.tile_sample_min_height) as u64;
         let vae_tile_w = width.min(self.vae.config.tile_sample_min_width) as u64;
-        let vae_act = 6 * (self.vae.config.base_dim as u64) * vae_tile_h * vae_tile_w * 4;
+        let vae_act = 6 * (self.vae.config.base_dim as u64) * vae_tile_h * vae_tile_w * 4 + (64u64 << 20);
         let act_peak = tr_act.max(vae_act);
 
         let full_resident = te_bytes.saturating_add(tr_bytes).saturating_add(vae_bytes).saturating_add(act_peak);
-        let offload_te = free_bytes.is_some_and(|f| full_resident > f);
+        let offload_te = free_bytes.is_some_and(|f| full_resident.saturating_add(full_resident / 16) > f);
         let offload_tr = free_bytes.is_some_and(|f| tr_bytes.saturating_add(vae_bytes).saturating_add(act_peak) > f);
         let vae_tiling = width > self.vae.config.tile_sample_min_width
             || height > self.vae.config.tile_sample_min_height
@@ -723,7 +807,7 @@ impl VideoPipeline for WanPipeline {
             BackendSession::new(device_state, tracker).free_bytes_for_large_buffers().map(|f| f.saturating_add(held))
         };
         let plan = self.plan_memory(req.width, req.height, req.num_frames, free);
-        let (_, video, mut timings) = self.generate_raw_with_ids_i2v(
+        let (_, video, mut timings, steps_reused) = self.generate_raw_with_ids_i2v(
             &pos_ids,
             &neg_ids,
             latents,
@@ -733,6 +817,7 @@ impl VideoPipeline for WanPipeline {
             req.steps,
             req.guidance_scale,
             cond_first_frame.as_deref(),
+            req.step_cache,
             &plan,
             device_state,
             tracker,
@@ -786,6 +871,7 @@ impl VideoPipeline for WanPipeline {
             cpu_fallbacks,
             timings,
             plan,
+            steps_reused,
         })
     }
 
