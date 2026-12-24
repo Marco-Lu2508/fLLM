@@ -1436,14 +1436,16 @@ impl InferenceRuntime {
             return Err("pooling must be mean or last".into());
         }
         let mut output = vec![0.0f32; self.model.hidden_size()];
-        self.contextual_states(tokens, |_, row| {
-            if pooling == "last" {
-                output.copy_from_slice(row);
-            } else {
-                for (dst, value) in output.iter_mut().zip(row) {
-                    *dst += value / tokens.len() as f32;
+        self.in_own_blocks(tokens.len(), |this, table| {
+            this.states_of(table, tokens, 0, |_, row| {
+                if pooling == "last" {
+                    output.copy_from_slice(row);
+                } else {
+                    for (dst, value) in output.iter_mut().zip(row) {
+                        *dst += value / tokens.len() as f32;
+                    }
                 }
-            }
+            })
         })?;
         let norm = output.iter().map(|n| (*n as f64).powi(2)).sum::<f64>().sqrt() as f32;
         if norm > 0.0 {
@@ -1457,63 +1459,78 @@ impl InferenceRuntime {
         Ok(output)
     }
 
-    /// The hidden states (after the output norm) at the given positions of `tokens`, one row each, in the order of `positions`.
-    pub fn hidden_states(&mut self, tokens: &[i64], positions: &[usize]) -> Result<Vec<Vec<f32>>, String> {
-        if tokens.is_empty() || tokens.len() > self.model.max_context() {
+    /// The hidden states (after the output norm) at some positions of every prompt, in the order of its positions. What all prompts start
+    /// with is computed once: the sequence is then taken back to that point for each of them. Also returns the length of that start.
+    #[allow(clippy::type_complexity)]
+    pub fn hidden_states(&mut self, prompts: &[(Vec<i64>, Vec<usize>)]) -> Result<(Vec<Vec<Vec<f32>>>, usize), String> {
+        let longest = prompts.iter().map(|(tokens, _)| tokens.len()).max().unwrap_or(0);
+        if longest > self.model.max_context() || prompts.iter().any(|(tokens, _)| tokens.is_empty()) {
             return Err("the prompt must fit the model context".into());
         }
-        if positions.iter().any(|p| *p >= tokens.len()) {
+        if prompts.iter().any(|(tokens, positions)| positions.iter().any(|p| *p >= tokens.len())) {
             return Err("a requested position is outside the prompt".into());
         }
-        let mut out = vec![Vec::new(); positions.len()];
-        self.contextual_states(tokens, |index, row| {
-            for (slot, _) in out.iter_mut().zip(positions).filter(|(_, p)| **p == index) {
-                *slot = row.to_vec();
-            }
-        })?;
-        Ok(out)
-    }
-
-    /// Run `tokens` in KV blocks of their own and hand out the hidden state of every position.
-    fn contextual_states(&mut self, tokens: &[i64], mut visit: impl FnMut(usize, &[f32])) -> Result<(), String> {
-        let sid = self.next_sequence_id;
-        self.next_sequence_id = sid.checked_add(1).ok_or("sequence id space exhausted")?;
-        self.scheduler
-            .bm
-            .new_table(sid)
-            .map_err(|e| e.to_string())?;
-        let result = (|| {
-            self.scheduler
-                .bm
-                .ensure_blocks(sid, tokens.len() as i64)
-                .map_err(|e| e.to_string())?;
-            let table = self.table_row(sid)?;
-            let hidden = self.model.hidden_size();
-            let chunk_size = self.scheduler.cfg.max_num_batched_tokens;
-            for start in (0..tokens.len()).step_by(chunk_size) {
-                let end = (start + chunk_size).min(tokens.len());
-                let lengths: Vec<i64> = (start + 1..=end).map(|n| n as i64).collect();
-                let tables = table.repeat(end - start);
-                let states = Self::decoder(&self.decoder)?.forward(
-                    &tokens[start..end],
-                    &lengths,
-                    &tables,
-                    &mut self.key,
-                    &mut self.value,
-                    &[],
-                    true,
-                )?;
-                for (i, row) in states.chunks_exact(hidden).enumerate() {
-                    visit(start + i, row);
+        let Some((first, others)) = prompts.split_first() else { return Ok((Vec::new(), 0)) };
+        // every prompt keeps the positions it is asked about, and at least one token, for itself
+        let own = prompts.iter().map(|(tokens, positions)| positions.iter().copied().min().unwrap_or(tokens.len() - 1)).min().unwrap_or(0);
+        let common = |tokens: &[i64]| first.0.iter().zip(tokens).take_while(|(a, b)| a == b).count();
+        let mut shared = if others.is_empty() { 0 } else { others.iter().map(|(tokens, _)| common(tokens)).min().unwrap_or(0).min(own) };
+        self.in_own_blocks(longest, |this, table| {
+            let block = table[0];
+            let mut start_state = None;
+            if shared > 0 {
+                this.states_of(table, &first.0[..shared], 0, |_, _| {})?;
+                let decoder = Self::decoder(&this.decoder)?;
+                start_state = decoder.snapshot_state(block)?;
+                if start_state.is_none() && decoder.has_recurrent_state() {
+                    shared = 0; // this state cannot be taken back: read every prompt from its start
                 }
             }
-            Ok(())
+            let mut out = Vec::with_capacity(prompts.len());
+            for (index, (tokens, positions)) in prompts.iter().enumerate() {
+                if let Some(state) = start_state.as_ref().filter(|_| index > 0) {
+                    Self::decoder(&this.decoder)?.restore_state(block, state)?;
+                }
+                let mut rows = vec![Vec::new(); positions.len()];
+                this.states_of(table, &tokens[shared..], shared, |at, row| {
+                    for (slot, _) in rows.iter_mut().zip(positions).filter(|(_, p)| **p == at) {
+                        *slot = row.to_vec();
+                    }
+                })?;
+                out.push(rows);
+            }
+            Ok((out, shared))
+        })
+    }
+
+    /// Call `run` with the block table of a temporary sequence of `tokens` tokens.
+    fn in_own_blocks<T>(&mut self, tokens: usize, run: impl FnOnce(&mut Self, &[i64]) -> Result<T, String>) -> Result<T, String> {
+        let sid = self.next_sequence_id;
+        self.next_sequence_id = sid.checked_add(1).ok_or("sequence id space exhausted")?;
+        self.scheduler.bm.new_table(sid).map_err(|e| e.to_string())?;
+        let result = (|| {
+            self.scheduler.bm.ensure_blocks(sid, tokens as i64).map_err(|e| e.to_string())?;
+            let table = self.table_row(sid)?;
+            run(self, &table)
         })();
-        self.scheduler
-            .bm
-            .drop_table(sid)
-            .map_err(|e| e.to_string())?;
+        self.scheduler.bm.drop_table(sid).map_err(|e| e.to_string())?;
         result
+    }
+
+    /// Run `tokens`, which follow `offset` computed ones, and hand out the hidden state of every position.
+    fn states_of(&mut self, table: &[i64], tokens: &[i64], offset: usize, mut visit: impl FnMut(usize, &[f32])) -> Result<(), String> {
+        let hidden = self.model.hidden_size();
+        let chunk_size = self.scheduler.cfg.max_num_batched_tokens;
+        for start in (0..tokens.len()).step_by(chunk_size) {
+            let end = (start + chunk_size).min(tokens.len());
+            let lengths: Vec<i64> = (offset + start + 1..=offset + end).map(|n| n as i64).collect();
+            let tables = table.repeat(end - start);
+            let states = Self::decoder(&self.decoder)?.forward(&tokens[start..end], &lengths, &tables, &mut self.key, &mut self.value, &[], true)?;
+            for (i, row) in states.chunks_exact(hidden).enumerate() {
+                visit(offset + start + i, row);
+            }
+        }
+        Ok(())
     }
 
     pub fn batch_stats(&self) -> BatchStats {

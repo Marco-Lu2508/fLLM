@@ -693,41 +693,49 @@ fn score_confidence(probs: &[f64]) -> f64 {
     (1.0 - distance / uniform).max(0.0)
 }
 
-/// kev: the scores of the options from the hidden states at their ends and at the last token.
+/// kev: the scores of the options of every question, from the hidden states at their ends and at the last token. The questions go to the
+/// worker together, so that it reads what they share once.
 #[allow(clippy::result_large_err)]
-async fn run_pointer(state: &AppState, head: &Projection, read: &Read) -> Result<(Vec<f64>, usize), Response> {
-    if read.prompt.len() > state.max_context {
-        return Err(context_length_error(state.max_context, read.prompt.len(), 0));
+async fn run_pointers(state: &AppState, head: &Projection, reads: &[(usize, Read)]) -> Result<Vec<(Vec<f64>, usize)>, Response> {
+    if let Some(longest) = reads.iter().map(|(_, r)| r.prompt.len()).max().filter(|n| *n > state.max_context) {
+        return Err(context_length_error(state.max_context, longest, 0));
     }
-    let _permit = state.admission.clone().acquire_owned().await.map_err(|_| api_error(StatusCode::SERVICE_UNAVAILABLE, "the server is stopping"))?;
+    let _permit = state.admission.clone().try_acquire_owned().map_err(|_| queue_full(state))?;
+    let total: usize = reads.iter().map(|(_, r)| r.prompt.len()).sum();
     if let Some(caller) = security::current_caller() {
-        caller.stats.prompt_tokens.fetch_add(read.prompt.len() as u64, Ordering::Relaxed);
+        caller.stats.prompt_tokens.fetch_add(total as u64, Ordering::Relaxed);
         if let Some(limiter) = &caller.limiter {
-            limiter.charge_tokens(read.prompt.len());
+            limiter.charge_tokens(total);
         }
     }
-    state.metrics.observability.prompt_tokens(read.prompt.len());
-    let mut positions = read.options.clone();
-    positions.push(read.prompt.len() - 1);
+    state.metrics.observability.prompt_tokens(total);
+    let prompts = reads
+        .iter()
+        .map(|(_, read)| {
+            let mut positions = read.options.clone();
+            positions.push(read.prompt.len() - 1);
+            (read.prompt.clone(), positions)
+        })
+        .collect();
     let (tx, rx) = tokio::sync::oneshot::channel();
     let unavailable = || api_error(StatusCode::SERVICE_UNAVAILABLE, "the model worker stopped");
-    state.worker.send(WorkerCommand::Hidden { tokens: read.prompt.clone(), positions, output: tx }).map_err(|_| unavailable())?;
-    let mut states = rx.await.map_err(|_| unavailable())?.map_err(|e| api_error(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
-    let question = head.apply(&states.pop().unwrap_or_default());
-    let half = question.len() / 2;
-    let score = |option: &Vec<f32>| {
-        let option = head.apply(option);
-        f64::from(question[..half].iter().zip(&option[half..]).map(|(q, o)| q * o).sum::<f32>() / (half as f32).sqrt())
-    };
-    Ok((states.iter().map(score).collect(), 0))
+    state.worker.send(WorkerCommand::Hidden { prompts, output: tx }).map_err(|_| unavailable())?;
+    let (states, shared) = rx.await.map_err(|_| unavailable())?.map_err(|e| api_error(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
+    let scores = states.into_iter().enumerate().map(|(index, mut rows)| {
+        let question = head.apply(&rows.pop().unwrap_or_default());
+        let half = question.len() / 2;
+        let score = |option: &Vec<f32>| {
+            let option = head.apply(option);
+            f64::from(question[..half].iter().zip(&option[half..]).map(|(q, o)| q * o).sum::<f32>() / (half as f32).sqrt())
+        };
+        (rows.iter().map(score).collect(), if index == 0 { 0 } else { shared })
+    });
+    Ok(scores.collect())
 }
 
 #[allow(clippy::result_large_err)]
 /// Run one prompt: the score of each output, and how many prompt tokens came from the prefix cache.
-async fn run_read(state: &AppState, model: &DecisionModel, read: &Read, shared: usize, salt: u64) -> Result<(Vec<f64>, usize), Response> {
-    if let (Kind::Kev, Some(head)) = (model.kind, &model.spec.head) {
-        return run_pointer(state, head, read).await;
-    }
+async fn run_read(state: &AppState, read: &Read, shared: usize, salt: u64) -> Result<(Vec<f64>, usize), Response> {
     let sampling = crate::sampling::SamplingParams {
         logprobs: Some(0),
         read_tokens: read.groups.iter().flatten().copied().collect(),
@@ -794,12 +802,20 @@ pub(super) async fn systemone(State(state): State<Arc<AppState>>, Json(body): Js
     // a long shared state is computed once, by the first question; the others then find it in the prefix cache
     let alone = usize::from(shared >= SHARED_STATE_TOKENS);
     let mut results = Vec::with_capacity(reads.len());
-    for (_, read) in &reads[..alone] {
-        results.push(run_read(&state, model, read, shared, salt).await);
+    let mut waiting = &reads[..];
+    if let (Kind::Kev, Some(head)) = (model.kind, &model.spec.head) {
+        match run_pointers(&state, head, &reads).await {
+            Ok(all) => results.extend(all.into_iter().map(Ok)),
+            Err(response) => return response,
+        }
+        waiting = &[];
+    }
+    for (_, read) in waiting.iter().take(alone) {
+        results.push(run_read(&state, read, shared, salt).await);
     }
     let mut pending = Vec::with_capacity(reads.len());
-    for (_, read) in &reads[alone..] {
-        pending.push(run_read(&state, model, read, shared, salt));
+    for (_, read) in waiting.iter().skip(alone) {
+        pending.push(run_read(&state, read, shared, salt));
     }
     let rest: Vec<_> = futures_util::stream::iter(pending).buffered(state.max_sequences.max(1)).collect().await;
     results.extend(rest);

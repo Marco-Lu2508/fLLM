@@ -903,5 +903,5 @@ stored in the file. `usage.input_tokens` counts the prompts of all questions, `i
 answered: a `state` shared by several questions is computed once.
 
 Supported values of `<arch>.decision.type`: `openjev`, `lev`, `nimble`, `pplx-decider`, `lfm2-d1`, `h2o-lightning`, `kev`. `kev`
-scores hidden states instead of label tokens and reads the `state` again for every question. Other kinds answer `501`
+scores hidden states instead of label tokens. Other kinds answer `501`
 and name the kind. Images and audio are not supported yet. Special tokens written in the input stay text.

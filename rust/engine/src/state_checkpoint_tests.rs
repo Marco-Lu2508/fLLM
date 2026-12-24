@@ -171,3 +171,42 @@ fn clearing_the_prefix_cache_forgets_the_checkpoints_and_the_next_prompt_reads_e
     assert_eq!(serve(&mut rt, std::slice::from_ref(&a), 10).remove(0), want);
     assert_eq!(states(&rt).0, 0, "nothing was left to restore");
 }
+
+/// Prompts that share their start are read once up to there; every state has to be the one of reading the prompt alone.
+fn check_hidden_states(label: &str, mut rt: InferenceRuntime, vocab: i64) {
+    let start = prompt(1, 37, vocab);
+    let prompts: Vec<(Vec<i64>, Vec<usize>)> = (2..5)
+        .map(|seed| {
+            let mut tokens = start.clone();
+            tokens.push(3 + seed); // the prompts differ from here on
+            tokens.extend(prompt(seed, 5 + seed as usize, vocab));
+            let last = tokens.len() - 1;
+            (tokens, vec![last, 40])
+        })
+        .collect();
+    let (together, shared) = rt.hidden_states(&prompts).unwrap();
+    assert_eq!(shared, start.len(), "{label}");
+    for (one, rows) in prompts.iter().zip(&together) {
+        let (alone, nothing_shared) = rt.hidden_states(std::slice::from_ref(one)).unwrap();
+        assert_eq!(nothing_shared, 0);
+        assert_eq!(rows.len(), 2);
+        for (a, b) in alone[0].iter().flatten().zip(rows.iter().flatten()) {
+            assert!((a - b).abs() < 1e-4, "{label}: {a} {b}");
+        }
+    }
+    assert_ne!(together[0][0], together[1][0], "{label}: different prompts have different states");
+    // a position inside the shared start belongs to every prompt
+    let mut early = prompts.clone();
+    early[1].1.push(10);
+    let (rows, shared) = rt.hidden_states(&early).unwrap();
+    assert_eq!((shared, rows[1].len(), rows[1][2].is_empty()), (10, 3, false), "{label}");
+    assert!(rt.hidden_states(&[(start, vec![99])]).is_err(), "{label}: a position outside the prompt");
+}
+
+#[test]
+fn hidden_states_of_prompts_with_one_start() {
+    check_hidden_states("deltanet", runtime(&tiny("hidden-deltanet", Arch::Qwen35)), 64);
+    let path = std::env::temp_dir().join(format!("fllm-hidden-states-{}.gguf", std::process::id()));
+    crate::tiny_model::write_gguf(&path, &crate::tiny_model::Options::default()).unwrap();
+    check_hidden_states("attention only", runtime(&path), 64);
+}
