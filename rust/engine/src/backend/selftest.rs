@@ -1692,6 +1692,8 @@ impl<'a> Tester<'a> {
             (1, 300, 1, 1, 512),
             (1, 1000, 4, 2, 160),
             (1, 4624, 1, 1, 512),
+            (1, 100, 2, 1, 1024),
+            (1, 1560, 1, 1, 1024),
             (1, 300, 30, 30, 128),
             (1, 513, 24, 24, 128),
             (3, 33, 4, 4, 64),
@@ -3007,6 +3009,7 @@ impl<'a> Tester<'a> {
         // Full bidirectional attention over variable-length sequences
         for (batch_size, seq_len, heads, kv_heads, head_dim) in [
             (1, 16, 4, 4, 32),
+            (1, 40, 1, 1, 1024),
             (2, 24, 6, 2, 64),
             (3, 12, 8, 8, 64),
         ] {

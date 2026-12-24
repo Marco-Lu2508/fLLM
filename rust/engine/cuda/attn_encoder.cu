@@ -13,6 +13,8 @@
 
 #define ENC_WARPS 4
 #define ENC_MAX_D 512
+// Without a window: one head over all channels of an image or video decoder (Wan 2.2: 1024).
+#define ENC_FULL_MAX_D 1024
 // (T4 at its power limit, 4128 tokens: 17.3 TFLOP/s with 4 warps, 16.9 with 8; 32760 tokens: 20.1 and 20.8)
 #define ENC_TC_WARPS 4
 
@@ -759,7 +761,7 @@ __global__ void enc_wide_scale_kernel(float *__restrict__ out, const float *__re
 }
 static bool encoder_wide(int total_tokens, int heads, int kv_heads, int head_dim, int window, int num_global) {
     static const bool no_tc = getenv("FLLM_CUDA_NO_ATTN_TC") != nullptr;
-    return !no_tc && window <= 0 && num_global <= 0 && fllm_cc() >= 75 && !fllm_exact_math() && head_dim > 128 && head_dim <= ENC_MAX_D && head_dim % 8 == 0 &&
+    return !no_tc && window <= 0 && num_global <= 0 && fllm_cc() >= 75 && !fllm_exact_math() && head_dim > 128 && head_dim <= ENC_FULL_MAX_D && head_dim % 8 == 0 &&
            total_tokens >= 256 && kv_heads > 0 && heads % kv_heads == 0;
 }
 // Queries per chunk: at most 8 million scores (48 MB) at a time.
@@ -887,7 +889,7 @@ int fllm_attn_encoder_launch(cudaStream_t s, const float *q, const float *k, con
                              const int32_t *cu_seqlens, int batch_size, int total_tokens,
                              int heads, int kv_heads, int head_dim, float scale, int window,
                              const int32_t *global_tokens, int num_global, void *ws, size_t ws_bytes) {
-    if (total_tokens <= 0 || heads <= 0 || head_dim <= 0 || head_dim > ENC_MAX_D) {
+    if (total_tokens <= 0 || heads <= 0 || head_dim <= 0 || head_dim > (window <= 0 && num_global <= 0 ? ENC_FULL_MAX_D : ENC_MAX_D)) {
         return fllm_set_error("invalid dimensions for encoder attention");
     }
     EncoderAttnArgs a;
@@ -926,6 +928,10 @@ int fllm_attn_encoder_launch(cudaStream_t s, const float *q, const float *k, con
             constexpr int BR = 4;
             dim3 grid((total_tokens + BR - 1) / BR, heads);
             encoder_attention_tiled_kernel<BR, 8, 256><<<grid, BR * FLLM_WARP, 0, s>>>(a);
+        } else if (head_dim > 512) {
+            constexpr int BR = 2;
+            dim3 grid((total_tokens + BR - 1) / BR, heads);
+            encoder_attention_tiled_kernel<BR, 2, ENC_FULL_MAX_D><<<grid, BR * FLLM_WARP, 0, s>>>(a);
         } else {
             constexpr int BR = 4;
             dim3 grid((total_tokens + BR - 1) / BR, heads);
