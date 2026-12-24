@@ -72,20 +72,23 @@ pub(super) fn weight_format(linears: &[&Linear], requested: WeightQuant) -> Stri
     }
 }
 
-/// Quantizes a row-major matrix on all cores. Rows are independent, so the bytes do not depend on the number of threads.
-fn quantize_rows(qt: QType, data: &[f32], cols: usize) -> Vec<u8> {
+/// Quantizes a row-major matrix on all cores; `read(from, out)` gives the values from index `from` on. Rows are independent, so the bytes do not depend on
+/// the number of threads.
+fn quantize_rows(qt: QType, rows: usize, cols: usize, read: impl Fn(usize, &mut [f32]) + Sync) -> Vec<u8> {
     const ROWS_PER_TASK: usize = 16;
     let row_bytes = qt.row_bytes(cols);
-    let mut raw = vec![0u8; data.len() / cols * row_bytes];
-    raw.par_chunks_mut(row_bytes * ROWS_PER_TASK)
-        .zip(data.par_chunks(cols * ROWS_PER_TASK))
-        .for_each(|(out, rows)| {
-            let mut bytes = Vec::with_capacity(out.len());
-            for row in rows.chunks_exact(cols) {
-                quantize_row(qt, row, &mut bytes);
+    let mut raw = vec![0u8; rows * row_bytes];
+    raw.par_chunks_mut(row_bytes * ROWS_PER_TASK).enumerate().for_each_init(
+        || (vec![0.0f32; cols], Vec::with_capacity(row_bytes)),
+        |(row, bytes), (task, out)| {
+            for (r, out) in out.chunks_exact_mut(row_bytes).enumerate() {
+                read((task * ROWS_PER_TASK + r) * cols, row);
+                bytes.clear();
+                quantize_row(qt, row, bytes);
+                out.copy_from_slice(bytes);
             }
-            out.copy_from_slice(&bytes);
-        });
+        },
+    );
     raw
 }
 
@@ -2537,6 +2540,27 @@ impl WeightMatrix {
         }
     }
 
+    /// Quantizes a matrix to `quant` without holding all its values; `read(from, out)` gives them from index `from` on. `None`: `quant` is no block format,
+    /// or the rows are no multiple of its blocks.
+    pub(super) fn quantized_from(
+        name: &str,
+        rows: usize,
+        cols: usize,
+        quant: WeightQuant,
+        read: impl Fn(usize, &mut [f32]) + Sync,
+    ) -> Option<Self> {
+        let (qt, qtype) = match quant {
+            WeightQuant::F32 | WeightQuant::BF16 => return None,
+            WeightQuant::Q8_0 => (QType::Q8_0, QuantType::Q8_0),
+            WeightQuant::Q4K => (QType::Q4K, QuantType::Q4_K),
+        };
+        if cols == 0 || !cols.is_multiple_of(qt.block_elements()) {
+            return None;
+        }
+        let raw = quantize_rows(qt, rows, cols, read);
+        Some(Self { name: name.to_owned(), rows, cols, qtype, host: Mutex::new(HostWeightData::Quantized { qtype, raw }) })
+    }
+
     /// Builds a `WeightMatrix`, keeping `BF16` or quantizing rows when `cols`
     /// is divisible by the format's block size (otherwise keeps `F32` so small fixtures stay exact).
     pub fn from_f32(name: &str, data: Vec<f32>, rows: usize, cols: usize, quant: WeightQuant) -> Self {
@@ -2545,36 +2569,8 @@ impl WeightMatrix {
             let bits = data.par_iter().map(|&v| bf16::from_f32(v).to_bits()).collect();
             return Self::from_bf16_bits(name, bits, rows, cols);
         }
-        let target = match quant {
-            WeightQuant::F32 | WeightQuant::BF16 => None,
-            WeightQuant::Q8_0 => Some(QType::Q8_0),
-            WeightQuant::Q4K => Some(QType::Q4K),
-        };
-        if let Some(qt) = target {
-            if cols.is_multiple_of(qt.block_elements()) {
-                let raw = quantize_rows(qt, &data, cols);
-                let bq = match qt {
-                    QType::Q8_0 => QuantType::Q8_0,
-                    QType::Q4K => QuantType::Q4_K,
-                    QType::Q4_0 => QuantType::Q4_0,
-                    QType::Q4_1 => QuantType::Q4_1,
-                    QType::Q5_0 => QuantType::Q5_0,
-                    QType::Q5_1 => QuantType::Q5_1,
-                    QType::Q2K => QuantType::Q2_K,
-                    QType::Q3K => QuantType::Q3_K,
-                    QType::Q5K => QuantType::Q5_K,
-                    QType::Q6K => QuantType::Q6_K,
-                    QType::Mxfp4 => QuantType::Mxfp4,
-                    QType::Nvfp4 => QuantType::NvFp4,
-                };
-                return Self {
-                    name: name.to_owned(),
-                    rows,
-                    cols,
-                    qtype: bq,
-                    host: Mutex::new(HostWeightData::Quantized { qtype: bq, raw }),
-                };
-            }
+        if let Some(m) = Self::quantized_from(name, rows, cols, quant, |from, out| out.copy_from_slice(&data[from..from + out.len()])) {
+            return m;
         }
         Self {
             name: name.to_owned(),
