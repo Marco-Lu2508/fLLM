@@ -153,6 +153,12 @@ int fllm_cuda_attn_encoder_causal(FllmStream *st, const float *q, const float *k
                                   int seq_len, int heads, int kv_heads, int head_dim, float scale,
                                   const uint8_t *valid_mask_host, int has_mask);
 int fllm_cuda_adaln_modulate(FllmStream *st, float *out, const float *x, const float *scale, int rows, int dim);
+// Steps of an image block in one pass; -1: operands the kernels do not take, nothing was launched.
+int fllm_cuda_norm_then(FllmStream *st, const float *x, const float *w, const float *a, const float *b, float *out, int rows, int cols, float eps,
+                        int layer_norm, int tanh_gate);
+int fllm_cuda_norm_rope(FllmStream *st, const float *q, const float *k, const float *qw, const float *kw, float *q_out, float *k_out,
+                        const int32_t *positions, int rows, const float *cs, const float *sn, int heads, int dim, float eps);
+int fllm_cuda_concat_gelu(FllmStream *st, const float *a, const float *b, float *out, int rows, int a_cols, int b_cols);
 int fllm_cuda_tanh_gate_residual(FllmStream *st, float *x, const float *branch, const float *gate, int rows, int dim);
 int fllm_cuda_conv2d_nchw(FllmStream *st, float *out, const float *x, const float *weight, const float *bias,
                           int c_in, int h, int w, int c_out, int kh, int kw, int pad);

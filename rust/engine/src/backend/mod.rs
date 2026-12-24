@@ -1646,6 +1646,18 @@ impl BackendCapabilities {
     }
 }
 
+/// The step behind the norm in [`Stream::norm_then`]; the vectors have one value per column.
+#[derive(Clone, Copy)]
+pub enum NormThen<'a> {
+    /// `out = norm * (1 + scale) + shift`
+    Modulate {
+        scale: &'a DeviceBuffer,
+        shift: Option<&'a DeviceBuffer>,
+    },
+    /// `out += tanh(gate) * norm`
+    TanhGate(&'a DeviceBuffer),
+}
+
 /// Asynchronous stream/command queue for enqueuing operations on a device.
 pub trait Stream: Send {
     /// Type of the activation buffers of this stream (`FLLM_ACT_DTYPE`, see `act_dtype`). Buffers are still sized for FP32; a narrow stream
@@ -3586,6 +3598,57 @@ pub trait Stream: Send {
         _dim: usize,
     ) -> Result<(), BackendError> {
         Err(BackendError::UnsupportedOperation("adaln_modulate".into()))
+    }
+
+    /// Does this stream run [`Stream::norm_then`], [`Stream::norm_rope`] and [`Stream::concat_gelu`] for the shapes of the image models?
+    fn supports_block_fusions(&self) -> bool {
+        false
+    }
+
+    /// The norm of an image block and the step behind it in one pass. `weight` present: RMS norm with it, absent: LayerNorm without weights.
+    /// [`NormThen::Modulate`]: `out = norm(x) * (1 + scale) + shift`; [`NormThen::TanhGate`]: `out += tanh(gate) * norm(x)`.
+    /// `Ok(false)`: not supported for these operands, nothing was computed (the caller runs the separate operations).
+    #[allow(clippy::too_many_arguments)]
+    fn norm_then(
+        &mut self,
+        _out: &mut DeviceBuffer,
+        _x: &DeviceBuffer,
+        _weight: Option<&DeviceBuffer>,
+        _then: NormThen<'_>,
+        _rows: usize,
+        _dim: usize,
+        _eps: f32,
+    ) -> Result<bool, BackendError> {
+        Ok(false)
+    }
+
+    /// RMS norm of every head vector of `q` and `k` (weights `norms`) and their rotary embedding in one pass, into `out`. `Ok(false)` as in
+    /// [`Stream::norm_then`].
+    #[allow(clippy::too_many_arguments)]
+    fn norm_rope(
+        &mut self,
+        _out: (&mut DeviceBuffer, &mut DeviceBuffer),
+        _q: &DeviceBuffer,
+        _k: &DeviceBuffer,
+        _norms: (&DeviceBuffer, &DeviceBuffer),
+        _positions: &[usize],
+        _params: &RopeParams,
+        _eps: f32,
+    ) -> Result<bool, BackendError> {
+        Ok(false)
+    }
+
+    /// `out[r] = [a[r], gelu_tanh(b[r])]`. `Ok(false)` as in [`Stream::norm_then`].
+    fn concat_gelu(
+        &mut self,
+        _out: &mut DeviceBuffer,
+        _a: &DeviceBuffer,
+        _b: &DeviceBuffer,
+        _rows: usize,
+        _a_dim: usize,
+        _b_dim: usize,
+    ) -> Result<bool, BackendError> {
+        Ok(false)
     }
 
     /// In-place AdaLN gated residual: `x[r, c] += tanh(gate[c]) * branch[r, c]` for `[rows, dim]`.

@@ -3761,6 +3761,30 @@ int fllm_cuda_adaln_modulate(FllmStream *st, float *out, const float *x, const f
     return 0;
 }
 
+int fllm_cuda_norm_then(FllmStream *st, const float *x, const float *w, const float *a, const float *b, float *out, int rows, int cols, float eps,
+                        int layer_norm, int tanh_gate) {
+    PREP(st);
+    return fllm_norm_then_launch(st->s, x, w, a, b, out, rows, cols, eps, layer_norm != 0, tanh_gate != 0);
+}
+
+int fllm_cuda_norm_rope(FllmStream *st, const float *q, const float *k, const float *qw, const float *kw, float *q_out, float *k_out,
+                        const int32_t *positions, int rows, const float *cs, const float *sn, int heads, int dim, float eps) {
+    const uintptr_t vec = reinterpret_cast<uintptr_t>(q) | reinterpret_cast<uintptr_t>(k) | reinterpret_cast<uintptr_t>(qw) | reinterpret_cast<uintptr_t>(kw) |
+                          reinterpret_cast<uintptr_t>(q_out) | reinterpret_cast<uintptr_t>(k_out);
+    if (vec % 16 != 0 || (reinterpret_cast<uintptr_t>(cs) | reinterpret_cast<uintptr_t>(sn)) % 8 != 0 || dim % 4 != 0 || dim > 128) return -1;
+    PREP(st);
+    void *d = nullptr;
+    if (int e = stage(st, 0, positions, (size_t)rows * sizeof(int32_t), &d)) return e;
+    const int32_t *pos = static_cast<const int32_t *>(d);
+    if (int e = fllm_norm_rope_launch(st->s, q, qw, q_out, pos, cs, sn, rows, heads, dim, eps)) return e;
+    return fllm_norm_rope_launch(st->s, k, kw, k_out, pos, cs, sn, rows, heads, dim, eps);
+}
+
+int fllm_cuda_concat_gelu(FllmStream *st, const float *a, const float *b, float *out, int rows, int a_cols, int b_cols) {
+    PREP(st);
+    return fllm_concat_gelu_launch(st->s, a, b, out, rows, a_cols, b_cols);
+}
+
 int fllm_cuda_tanh_gate_residual(FllmStream *st, float *x, const float *branch, const float *gate, int rows, int dim) {
     PREP(st);
     const size_t total = (size_t)rows * dim;

@@ -22,7 +22,7 @@ use crate::backend::{Backend, DeviceBuffer};
 use super::loader::{read_json, ModelIndex, TensorStore};
 use super::ops::{
     apply_complex_rope, layer_norm_no_affine, multihead_attention, rms_norm, silu, BackendSession,
-    DeviceState, DeviceTracker, Linear,
+    BlockNorm, DeviceState, DeviceTracker, Linear,
 };
 use super::scheduler::{calculate_shift, default_z_image_sigmas, FlowMatchEulerConfig, FlowMatchEulerScheduler};
 use super::step_cache::{StepCache, Z_IMAGE_SLOTS};
@@ -403,11 +403,6 @@ impl ZImageBlock {
         } else {
             None
         };
-        let mut slice_buf = if mod_buf.is_some() {
-            Some(s.scratch_buf("tr_mod_slice", d)?)
-        } else {
-            None
-        };
         let mut norm_buf = s.scratch_buf("tr_norm", seq_d)?;
         let mut h_buf = s.scratch_buf("tr_h", seq_d)?;
         let mut q_buf = s.scratch_buf("tr_q", seq_d)?;
@@ -420,31 +415,22 @@ impl ZImageBlock {
         let mut gated_buf = s.scratch_buf("tr_gated", seq_h)?;
 
         let run = (|| -> Result<(), String> {
-            let has_mod = match (&self.adaln, adaln_input, mod_buf.as_mut()) {
+            let modulation = match (&self.adaln, adaln_input, mod_buf.as_mut()) {
                 (Some(lin), Some(c), Some(mb)) => {
                     lin.forward_dev(&format!("{p}.adaln"), c, 1, mb, s)?;
-                    true
+                    Some(&*mb)
                 }
-                _ => false,
+                _ => None,
             };
 
             // Attention block
-            s.rms_norm_dev(
-                &format!("{p}.attention_norm1"),
-                &self.attention_norm1,
-                x,
-                seq_len,
-                d,
-                cfg.norm_eps,
-                &mut norm_buf,
-            )?;
-            let attn_in = if has_mod {
-                let mb = mod_buf.as_ref().unwrap();
-                let sb = slice_buf.as_mut().unwrap();
-                s.slice_vec_dev(mb, 0, d, sb)?;
-                s.adaln_modulate_dev(&mut h_buf, &norm_buf, sb, seq_len, d)?;
+            let key = format!("{p}.attention_norm1");
+            let attn_in = if let Some(mb) = modulation {
+                let norm = BlockNorm::Rms { key: &key, weight: &self.attention_norm1 };
+                s.norm_modulate_dev(norm, x, mb, 0, None, seq_len, d, cfg.norm_eps, &mut norm_buf, &mut h_buf)?;
                 &h_buf
             } else {
+                s.rms_norm_dev(&key, &self.attention_norm1, x, seq_len, d, cfg.norm_eps, &mut norm_buf)?;
                 &norm_buf
             };
             let (q_key, k_key, v_key) = (format!("{p}.to_q"), format!("{p}.to_k"), format!("{p}.to_v"));
@@ -458,54 +444,79 @@ impl ZImageBlock {
                 ],
             )?;
 
-            if let Some(nq) = &self.norm_q {
+            let mut rotated = false;
+            if let (Some(nq), Some(nk)) = (&self.norm_q, &self.norm_k) {
+                let (nq_key, nk_key) = (format!("{p}.norm_q"), format!("{p}.norm_k"));
                 let mut qn = s.scratch_buf("tr_qn", seq_d)?;
-                let nr = s.rms_norm_dev(
-                    &format!("{p}.norm_q"),
-                    nq,
-                    &q_buf,
-                    seq_len * cfg.n_heads,
-                    head_dim,
-                    1e-5,
-                    &mut qn,
+                let mut kn = match s.scratch_buf("tr_kn", seq_d) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        s.return_scratch("tr_qn", qn);
+                        return Err(e);
+                    }
+                };
+                let norms = [(nq_key.as_str(), nq.as_slice()), (nk_key.as_str(), nk.as_slice())];
+                let done = s.norm_rope_dev(
+                    norms, &q_buf, &k_buf, (rope_key, cos, sin), 0, seq_len, cfg.n_heads, head_dim, 1e-5, &mut qn, &mut kn,
                 );
-                if let Err(e) = nr {
-                    s.return_scratch("tr_qn", qn);
-                    return Err(e);
+                if done == Ok(true) {
+                    std::mem::swap(&mut q_buf, &mut qn);
+                    std::mem::swap(&mut k_buf, &mut kn);
                 }
-                std::mem::swap(&mut q_buf, &mut qn);
                 s.return_scratch("tr_qn", qn);
-            }
-            if let Some(nk) = &self.norm_k {
-                let mut kn = s.scratch_buf("tr_kn", seq_d)?;
-                let nr = s.rms_norm_dev(
-                    &format!("{p}.norm_k"),
-                    nk,
-                    &k_buf,
-                    seq_len * cfg.n_heads,
-                    head_dim,
-                    1e-5,
-                    &mut kn,
-                );
-                if let Err(e) = nr {
-                    s.return_scratch("tr_kn", kn);
-                    return Err(e);
-                }
-                std::mem::swap(&mut k_buf, &mut kn);
                 s.return_scratch("tr_kn", kn);
+                rotated = done?;
             }
-            s.rope_qk_dev(
-                rope_key,
-                cos,
-                sin,
-                &mut q_buf,
-                &mut k_buf,
-                seq_len,
-                cfg.n_heads,
-                cfg.n_heads,
-                head_dim,
-                false,
-            )?;
+            if !rotated {
+                if let Some(nq) = &self.norm_q {
+                    let mut qn = s.scratch_buf("tr_qn", seq_d)?;
+                    let nr = s.rms_norm_dev(
+                        &format!("{p}.norm_q"),
+                        nq,
+                        &q_buf,
+                        seq_len * cfg.n_heads,
+                        head_dim,
+                        1e-5,
+                        &mut qn,
+                    );
+                    if let Err(e) = nr {
+                        s.return_scratch("tr_qn", qn);
+                        return Err(e);
+                    }
+                    std::mem::swap(&mut q_buf, &mut qn);
+                    s.return_scratch("tr_qn", qn);
+                }
+                if let Some(nk) = &self.norm_k {
+                    let mut kn = s.scratch_buf("tr_kn", seq_d)?;
+                    let nr = s.rms_norm_dev(
+                        &format!("{p}.norm_k"),
+                        nk,
+                        &k_buf,
+                        seq_len * cfg.n_heads,
+                        head_dim,
+                        1e-5,
+                        &mut kn,
+                    );
+                    if let Err(e) = nr {
+                        s.return_scratch("tr_kn", kn);
+                        return Err(e);
+                    }
+                    std::mem::swap(&mut k_buf, &mut kn);
+                    s.return_scratch("tr_kn", kn);
+                }
+                s.rope_qk_dev(
+                    rope_key,
+                    cos,
+                    sin,
+                    &mut q_buf,
+                    &mut k_buf,
+                    seq_len,
+                    cfg.n_heads,
+                    cfg.n_heads,
+                    head_dim,
+                    false,
+                )?;
+            }
             s.attn_bidirectional_dev(
                 &q_buf,
                 &k_buf,
@@ -518,41 +529,23 @@ impl ZImageBlock {
             )?;
             self.to_out
                 .forward_dev(&format!("{p}.to_out"), &attn_buf, seq_len, &mut out_buf, s)?;
-            s.rms_norm_dev(
-                &format!("{p}.attention_norm2"),
-                &self.attention_norm2,
-                &out_buf,
-                seq_len,
-                d,
-                cfg.norm_eps,
-                &mut norm_buf,
-            )?;
-            if has_mod {
-                let mb = mod_buf.as_ref().unwrap();
-                let sb = slice_buf.as_mut().unwrap();
-                s.slice_vec_dev(mb, d, d, sb)?;
-                s.tanh_gate_residual_dev(x, &norm_buf, sb, seq_len, d)?;
+            let key = format!("{p}.attention_norm2");
+            if let Some(mb) = modulation {
+                let norm = BlockNorm::Rms { key: &key, weight: &self.attention_norm2 };
+                s.norm_tanh_gate_dev(norm, x, &out_buf, mb, d, seq_len, d, cfg.norm_eps, &mut norm_buf)?;
             } else {
+                s.rms_norm_dev(&key, &self.attention_norm2, &out_buf, seq_len, d, cfg.norm_eps, &mut norm_buf)?;
                 s.residual_add_dev(x, &norm_buf, seq_d, 1.0)?;
             }
 
             // FFN block
-            s.rms_norm_dev(
-                &format!("{p}.ffn_norm1"),
-                &self.ffn_norm1,
-                x,
-                seq_len,
-                d,
-                cfg.norm_eps,
-                &mut norm_buf,
-            )?;
-            let ffn_in = if has_mod {
-                let mb = mod_buf.as_ref().unwrap();
-                let sb = slice_buf.as_mut().unwrap();
-                s.slice_vec_dev(mb, 2 * d, d, sb)?;
-                s.adaln_modulate_dev(&mut h_buf, &norm_buf, sb, seq_len, d)?;
+            let key = format!("{p}.ffn_norm1");
+            let ffn_in = if let Some(mb) = modulation {
+                let norm = BlockNorm::Rms { key: &key, weight: &self.ffn_norm1 };
+                s.norm_modulate_dev(norm, x, mb, 2 * d, None, seq_len, d, cfg.norm_eps, &mut norm_buf, &mut h_buf)?;
                 &h_buf
             } else {
+                s.rms_norm_dev(&key, &self.ffn_norm1, x, seq_len, d, cfg.norm_eps, &mut norm_buf)?;
                 &norm_buf
             };
             let (w1k, w3k) = (format!("{p}.w1"), format!("{p}.w3"));
@@ -567,21 +560,12 @@ impl ZImageBlock {
             s.swiglu_dev(&g1_buf, &g3_buf, seq_h, &mut gated_buf)?;
             self.w2
                 .forward_dev(&format!("{p}.w2"), &gated_buf, seq_len, &mut out_buf, s)?;
-            s.rms_norm_dev(
-                &format!("{p}.ffn_norm2"),
-                &self.ffn_norm2,
-                &out_buf,
-                seq_len,
-                d,
-                cfg.norm_eps,
-                &mut norm_buf,
-            )?;
-            if has_mod {
-                let mb = mod_buf.as_ref().unwrap();
-                let sb = slice_buf.as_mut().unwrap();
-                s.slice_vec_dev(mb, 3 * d, d, sb)?;
-                s.tanh_gate_residual_dev(x, &norm_buf, sb, seq_len, d)?;
+            let key = format!("{p}.ffn_norm2");
+            if let Some(mb) = modulation {
+                let norm = BlockNorm::Rms { key: &key, weight: &self.ffn_norm2 };
+                s.norm_tanh_gate_dev(norm, x, &out_buf, mb, 3 * d, seq_len, d, cfg.norm_eps, &mut norm_buf)?;
             } else {
+                s.rms_norm_dev(&key, &self.ffn_norm2, &out_buf, seq_len, d, cfg.norm_eps, &mut norm_buf)?;
                 s.residual_add_dev(x, &norm_buf, seq_d, 1.0)?;
             }
             Ok(())
@@ -589,9 +573,6 @@ impl ZImageBlock {
 
         if let Some(mb) = mod_buf {
             s.return_scratch("tr_mod", mb);
-        }
-        if let Some(sb) = slice_buf {
-            s.return_scratch("tr_mod_slice", sb);
         }
         s.return_scratch("tr_norm", norm_buf);
         s.return_scratch("tr_h", h_buf);
@@ -660,15 +641,8 @@ impl FinalLayer {
             s.silu_dev(c, c_dim, &mut sc_buf)?;
             self.adaln_lin
                 .forward_dev("transformer.final_layer.adaln", &sc_buf, 1, &mut scale_buf, s)?;
-            s.layer_norm_no_affine_dev(
-                "transformer.final_layer.ln_ones",
-                x,
-                seq_len,
-                dim,
-                1e-6,
-                &mut ln_buf,
-            )?;
-            s.adaln_modulate_dev(&mut mod_buf, &ln_buf, &scale_buf, seq_len, dim)?;
+            let norm = BlockNorm::Layer { ones_key: "transformer.final_layer.ln_ones" };
+            s.norm_modulate_dev(norm, x, &scale_buf, 0, None, seq_len, dim, 1e-6, &mut ln_buf, &mut mod_buf)?;
             self.linear
                 .forward_dev("transformer.final_layer.linear", &mod_buf, seq_len, &mut out_buf, s)
         })();

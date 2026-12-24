@@ -25,7 +25,7 @@ use super::clip_encoder::ClipTextEncoder;
 use super::loader::{read_json, ModelIndex, TensorStore};
 use super::ops::{
     apply_complex_rope, gelu_tanh, layer_norm_no_affine, multihead_attention, rms_norm, silu,
-    BackendSession, DeviceState, DeviceTracker, Linear,
+    BackendSession, BlockNorm, DeviceState, DeviceTracker, Linear,
 };
 use super::prompt_cache::PromptCache;
 use super::scheduler::{calculate_shift, default_z_image_sigmas, FlowMatchEulerConfig, FlowMatchEulerScheduler};
@@ -38,6 +38,7 @@ use super::{random_seed, ImageOutput, ImagePipeline, ImageRequest, StageTimings,
 
 const TIMESTEP_FREQ_DIM: usize = 256;
 const FLUX_NORM_EPS: f32 = 1e-6;
+const FLUX_NORM: BlockNorm<'static> = BlockNorm::Layer { ones_key: "flux.ln_ones" };
 const FLUX_ROPE_THETA: f64 = 10_000.0;
 const DEFAULT_GUIDANCE_DEV: f32 = 3.5;
 
@@ -479,18 +480,10 @@ impl FluxDoubleBlock {
                 .forward_dev(&format!("{p}.norm1_ctx"), temb_silu, 1, &mut m_txt, s)?;
 
             // AdaLayerNormZero for image
-            s.layer_norm_no_affine_dev("flux.ln_ones", img, img_len, d, FLUX_NORM_EPS, &mut ln_img)?;
-            s.slice_vec_dev(&m_img, d, d, &mut sb)?;
-            s.adaln_modulate_dev(&mut n_img, &ln_img, &sb, img_len, d)?;
-            s.slice_vec_dev(&m_img, 0, d, &mut sb)?;
-            s.row_add_broadcast_dev(&mut n_img, &sb, img_len, d)?;
+            s.norm_modulate_dev(FLUX_NORM, img, &m_img, d, Some(0), img_len, d, FLUX_NORM_EPS, &mut ln_img, &mut n_img)?;
 
             // AdaLayerNormZero for text
-            s.layer_norm_no_affine_dev("flux.ln_ones", txt, txt_len, d, FLUX_NORM_EPS, &mut ln_txt)?;
-            s.slice_vec_dev(&m_txt, d, d, &mut sb)?;
-            s.adaln_modulate_dev(&mut n_txt, &ln_txt, &sb, txt_len, d)?;
-            s.slice_vec_dev(&m_txt, 0, d, &mut sb)?;
-            s.row_add_broadcast_dev(&mut n_txt, &sb, txt_len, d)?;
+            s.norm_modulate_dev(FLUX_NORM, txt, &m_txt, d, Some(0), txt_len, d, FLUX_NORM_EPS, &mut ln_txt, &mut n_txt)?;
 
             let (iq_k, ik_k, iv_k) = (format!("{p}.to_q"), format!("{p}.to_k"), format!("{p}.to_v"));
             s.linear_group_dev(
@@ -502,18 +495,6 @@ impl FluxDoubleBlock {
                     (iv_k.as_str(), &self.to_v, &mut iv),
                 ],
             )?;
-            let mut tmp_i = s.scratch_buf("fl_db_qki", img_len * d)?;
-            let r1 = s.rms_norm_dev(&format!("{p}.norm_q"), &self.norm_q, &iq, img_len * h, hd, FLUX_NORM_EPS, &mut tmp_i);
-            if r1.is_ok() {
-                std::mem::swap(&mut iq, &mut tmp_i);
-            }
-            let r2 = r1.and_then(|()| s.rms_norm_dev(&format!("{p}.norm_k"), &self.norm_k, &ik, img_len * h, hd, FLUX_NORM_EPS, &mut tmp_i));
-            if r2.is_ok() {
-                std::mem::swap(&mut ik, &mut tmp_i);
-            }
-            s.return_scratch("fl_db_qki", tmp_i);
-            r2?;
-
             let (tq_k, tk_k, tv_k) = (format!("{p}.add_q"), format!("{p}.add_k"), format!("{p}.add_v"));
             s.linear_group_dev(
                 &n_txt,
@@ -524,27 +505,45 @@ impl FluxDoubleBlock {
                     (tv_k.as_str(), &self.add_v, &mut tv),
                 ],
             )?;
-            let mut tmp_t = s.scratch_buf("fl_db_qkt", txt_len * d)?;
-            let rt1 = s.rms_norm_dev(&format!("{p}.norm_added_q"), &self.norm_added_q, &tq, txt_len * h, hd, FLUX_NORM_EPS, &mut tmp_t);
-            if rt1.is_ok() {
-                std::mem::swap(&mut tq, &mut tmp_t);
-            }
-            let rt2 = rt1.and_then(|()| s.rms_norm_dev(&format!("{p}.norm_added_k"), &self.norm_added_k, &tk, txt_len * h, hd, FLUX_NORM_EPS, &mut tmp_t));
-            if rt2.is_ok() {
-                std::mem::swap(&mut tk, &mut tmp_t);
-            }
-            s.return_scratch("fl_db_qkt", tmp_t);
-            rt2?;
-
-            // Concat [txt, img] on device
-            s.copy_f32_range(&mut jq, 0, &tq, 0, txt_len * d)?;
-            s.copy_f32_range(&mut jq, txt_len * d, &iq, 0, img_len * d)?;
-            s.copy_f32_range(&mut jk, 0, &tk, 0, txt_len * d)?;
-            s.copy_f32_range(&mut jk, txt_len * d, &ik, 0, img_len * d)?;
+            // One sequence [txt, img]; without the kernel for it the parts are normed, joined and rotated one after the other.
             s.copy_f32_range(&mut jv, 0, &tv, 0, txt_len * d)?;
             s.copy_f32_range(&mut jv, txt_len * d, &iv, 0, img_len * d)?;
+            let keys = ["norm_added_q", "norm_added_k", "norm_q", "norm_k"].map(|n| format!("{p}.{n}"));
+            let rope = (rope_key, cos, sin);
+            let t_norms = [(keys[0].as_str(), self.norm_added_q.as_slice()), (keys[1].as_str(), self.norm_added_k.as_slice())];
+            let i_norms = [(keys[2].as_str(), self.norm_q.as_slice()), (keys[3].as_str(), self.norm_k.as_slice())];
+            let joined = s.norm_rope_dev(t_norms, &tq, &tk, rope, 0, txt_len, h, hd, FLUX_NORM_EPS, &mut jq, &mut jk)?
+                && s.norm_rope_dev(i_norms, &iq, &ik, rope, txt_len, img_len, h, hd, FLUX_NORM_EPS, &mut jq, &mut jk)?;
+            if !joined {
+                let mut tmp_i = s.scratch_buf("fl_db_qki", img_len * d)?;
+                let r1 = s.rms_norm_dev(&format!("{p}.norm_q"), &self.norm_q, &iq, img_len * h, hd, FLUX_NORM_EPS, &mut tmp_i);
+                if r1.is_ok() {
+                    std::mem::swap(&mut iq, &mut tmp_i);
+                }
+                let r2 = r1.and_then(|()| s.rms_norm_dev(&format!("{p}.norm_k"), &self.norm_k, &ik, img_len * h, hd, FLUX_NORM_EPS, &mut tmp_i));
+                if r2.is_ok() {
+                    std::mem::swap(&mut ik, &mut tmp_i);
+                }
+                s.return_scratch("fl_db_qki", tmp_i);
+                r2?;
 
-            s.rope_qk_dev(rope_key, cos, sin, &mut jq, &mut jk, u_len, h, h, hd, false)?;
+                let mut tmp_t = s.scratch_buf("fl_db_qkt", txt_len * d)?;
+                let rt1 = s.rms_norm_dev(&format!("{p}.norm_added_q"), &self.norm_added_q, &tq, txt_len * h, hd, FLUX_NORM_EPS, &mut tmp_t);
+                if rt1.is_ok() {
+                    std::mem::swap(&mut tq, &mut tmp_t);
+                }
+                let rt2 = rt1.and_then(|()| s.rms_norm_dev(&format!("{p}.norm_added_k"), &self.norm_added_k, &tk, txt_len * h, hd, FLUX_NORM_EPS, &mut tmp_t));
+                if rt2.is_ok() {
+                    std::mem::swap(&mut tk, &mut tmp_t);
+                }
+                s.return_scratch("fl_db_qkt", tmp_t);
+                rt2?;
+                s.copy_f32_range(&mut jq, 0, &tq, 0, txt_len * d)?;
+                s.copy_f32_range(&mut jq, txt_len * d, &iq, 0, img_len * d)?;
+                s.copy_f32_range(&mut jk, 0, &tk, 0, txt_len * d)?;
+                s.copy_f32_range(&mut jk, txt_len * d, &ik, 0, img_len * d)?;
+                s.rope_qk_dev(rope_key, cos, sin, &mut jq, &mut jk, u_len, h, h, hd, false)?;
+            }
             s.attn_bidirectional_dev(&jq, &jk, &jv, u_len, h, h, hd, &mut j_attn)?;
 
             // Split [txt, img]
@@ -555,11 +554,7 @@ impl FluxDoubleBlock {
             self.to_out.forward_dev(&format!("{p}.to_out"), &i_attn, img_len, &mut i_out, s)?;
             s.slice_vec_dev(&m_img, 2 * d, d, &mut sb)?;
             s.row_gate_residual_dev(img, &i_out, &sb, img_len, d)?;
-            s.layer_norm_no_affine_dev("flux.ln_ones", img, img_len, d, FLUX_NORM_EPS, &mut ln_img)?;
-            s.slice_vec_dev(&m_img, 4 * d, d, &mut sb)?;
-            s.adaln_modulate_dev(&mut n_img, &ln_img, &sb, img_len, d)?;
-            s.slice_vec_dev(&m_img, 3 * d, d, &mut sb)?;
-            s.row_add_broadcast_dev(&mut n_img, &sb, img_len, d)?;
+            s.norm_modulate_dev(FLUX_NORM, img, &m_img, 4 * d, Some(3 * d), img_len, d, FLUX_NORM_EPS, &mut ln_img, &mut n_img)?;
             self.ff0.forward_dev(&format!("{p}.ff0"), &n_img, img_len, &mut i_ff, s)?;
             s.gelu_tanh_dev(&i_ff, img_len * ffd, &mut i_ffa)?;
             self.ff2.forward_dev(&format!("{p}.ff2"), &i_ffa, img_len, &mut i_out, s)?;
@@ -571,11 +566,7 @@ impl FluxDoubleBlock {
                 .forward_dev(&format!("{p}.to_add_out"), &t_attn, txt_len, &mut t_out, s)?;
             s.slice_vec_dev(&m_txt, 2 * d, d, &mut sb)?;
             s.row_gate_residual_dev(txt, &t_out, &sb, txt_len, d)?;
-            s.layer_norm_no_affine_dev("flux.ln_ones", txt, txt_len, d, FLUX_NORM_EPS, &mut ln_txt)?;
-            s.slice_vec_dev(&m_txt, 4 * d, d, &mut sb)?;
-            s.adaln_modulate_dev(&mut n_txt, &ln_txt, &sb, txt_len, d)?;
-            s.slice_vec_dev(&m_txt, 3 * d, d, &mut sb)?;
-            s.row_add_broadcast_dev(&mut n_txt, &sb, txt_len, d)?;
+            s.norm_modulate_dev(FLUX_NORM, txt, &m_txt, 4 * d, Some(3 * d), txt_len, d, FLUX_NORM_EPS, &mut ln_txt, &mut n_txt)?;
             self.ff_ctx0
                 .forward_dev(&format!("{p}.ff_ctx0"), &n_txt, txt_len, &mut t_ff, s)?;
             s.gelu_tanh_dev(&t_ff, txt_len * ffd, &mut t_ffa)?;
@@ -730,12 +721,9 @@ impl FluxSingleBlock {
         let run = (|| -> Result<(), String> {
             self.norm_lin
                 .forward_dev(&format!("{p}.norm"), temb_silu, 1, &mut mod_buf, s)?;
-            s.layer_norm_no_affine_dev("flux.ln_ones", x, u_len, d, FLUX_NORM_EPS, &mut ln)?;
-            s.slice_vec_dev(&mod_buf, d, d, &mut sb)?;
-            s.adaln_modulate_dev(&mut nx, &ln, &sb, u_len, d)?;
-            s.slice_vec_dev(&mod_buf, 0, d, &mut sb)?;
-            s.row_add_broadcast_dev(&mut nx, &sb, u_len, d)?;
+            s.norm_modulate_dev(FLUX_NORM, x, &mod_buf, d, Some(0), u_len, d, FLUX_NORM_EPS, &mut ln, &mut nx)?;
 
+            let (nqk, nkk) = (format!("{p}.norm_q"), format!("{p}.norm_k"));
             let (mlpk, qk, kk, vk) = (
                 format!("{p}.proj_mlp"),
                 format!("{p}.to_q"),
@@ -752,25 +740,40 @@ impl FluxSingleBlock {
                     (vk.as_str(), &self.to_v, &mut v),
                 ],
             )?;
-            s.gelu_tanh_dev(&mlp, u_len * self.mlp_dim, &mut mlp_a)?;
-            let mut tmp = s.scratch_buf("fl_sb_qk", u_len * d)?;
-            let r1 = s.rms_norm_dev(&format!("{p}.norm_q"), &self.norm_q, &q, u_len * h, hd, FLUX_NORM_EPS, &mut tmp);
-            if r1.is_ok() {
-                std::mem::swap(&mut q, &mut tmp);
+            let norms = [(nqk.as_str(), self.norm_q.as_slice()), (nkk.as_str(), self.norm_k.as_slice())];
+            let rope = (rope_key, cos, sin);
+            let mut rq = s.scratch_buf("fl_sb_rq", u_len * d)?;
+            let mut rk = match s.scratch_buf("fl_sb_rk", u_len * d) {
+                Ok(b) => b,
+                Err(e) => {
+                    s.return_scratch("fl_sb_rq", rq);
+                    return Err(e);
+                }
+            };
+            let done = s.norm_rope_dev(norms, &q, &k, rope, 0, u_len, h, hd, FLUX_NORM_EPS, &mut rq, &mut rk);
+            if done == Ok(true) {
+                std::mem::swap(&mut q, &mut rq);
+                std::mem::swap(&mut k, &mut rk);
             }
-            let r2 = r1.and_then(|()| s.rms_norm_dev(&format!("{p}.norm_k"), &self.norm_k, &k, u_len * h, hd, FLUX_NORM_EPS, &mut tmp));
-            if r2.is_ok() {
-                std::mem::swap(&mut k, &mut tmp);
+            s.return_scratch("fl_sb_rq", rq);
+            s.return_scratch("fl_sb_rk", rk);
+            if !done? {
+                let mut tmp = s.scratch_buf("fl_sb_qk", u_len * d)?;
+                let r1 = s.rms_norm_dev(&nqk, &self.norm_q, &q, u_len * h, hd, FLUX_NORM_EPS, &mut tmp);
+                if r1.is_ok() {
+                    std::mem::swap(&mut q, &mut tmp);
+                }
+                let r2 = r1.and_then(|()| s.rms_norm_dev(&nkk, &self.norm_k, &k, u_len * h, hd, FLUX_NORM_EPS, &mut tmp));
+                if r2.is_ok() {
+                    std::mem::swap(&mut k, &mut tmp);
+                }
+                s.return_scratch("fl_sb_qk", tmp);
+                r2?;
+                s.rope_qk_dev(rope_key, cos, sin, &mut q, &mut k, u_len, h, h, hd, false)?;
             }
-            s.return_scratch("fl_sb_qk", tmp);
-            r2?;
-            s.rope_qk_dev(rope_key, cos, sin, &mut q, &mut k, u_len, h, h, hd, false)?;
             s.attn_bidirectional_dev(&q, &k, &v, u_len, h, h, hd, &mut attn)?;
 
-            for r in 0..u_len {
-                s.copy_f32_range(&mut cat, r * cat_dim, &attn, r * d, d)?;
-                s.copy_f32_range(&mut cat, r * cat_dim + d, &mlp_a, r * self.mlp_dim, self.mlp_dim)?;
-            }
+            s.concat_gelu_dev(&attn, &mlp, u_len, d, self.mlp_dim, &mut mlp_a, &mut cat)?;
             self.proj_out
                 .forward_dev(&format!("{p}.proj_out"), &cat, u_len, &mut out, s)?;
             s.slice_vec_dev(&mod_buf, 2 * d, d, &mut sb)?;
@@ -1695,7 +1698,6 @@ impl FluxTransformer {
         let mut final_img = s.scratch_buf("fl_fimg", img_len * d)?;
         let mut ln_out = s.scratch_buf("fl_lno", img_len * d)?;
         let mut mod_out = s.scratch_buf("fl_modo", 2 * d)?;
-        let mut sb = s.scratch_buf("fl_out_sb", d)?;
         let mut temb_silu = s.scratch_buf("fl_tsilu", d)?;
         let mut out_h = s.scratch_buf("fl_outh", img_len * d)?;
         let mut proj_dev = s.scratch_buf("fl_proj", img_len * cfg.out_channels)?;
@@ -1751,12 +1753,8 @@ impl FluxTransformer {
             }
             self.norm_out_lin
                 .forward_dev("flux.norm_out", &temb_silu, 1, &mut mod_out, s)?;
-            s.layer_norm_no_affine_dev("flux.ln_ones", &final_img, img_len, d, FLUX_NORM_EPS, &mut ln_out)?;
             // AdaLayerNormContinuous order: scale, shift.
-            s.slice_vec_dev(&mod_out, 0, d, &mut sb)?;
-            s.adaln_modulate_dev(&mut out_h, &ln_out, &sb, img_len, d)?;
-            s.slice_vec_dev(&mod_out, d, d, &mut sb)?;
-            s.row_add_broadcast_dev(&mut out_h, &sb, img_len, d)?;
+            s.norm_modulate_dev(FLUX_NORM, &final_img, &mod_out, 0, Some(d), img_len, d, FLUX_NORM_EPS, &mut ln_out, &mut out_h)?;
             self.proj_out
                 .forward_dev("flux.proj_out", &out_h, img_len, &mut proj_dev, s)?;
             s.download_f32(&proj_dev, img_len * cfg.out_channels)
@@ -1770,7 +1768,6 @@ impl FluxTransformer {
         s.return_scratch("fl_fimg", final_img);
         s.return_scratch("fl_lno", ln_out);
         s.return_scratch("fl_modo", mod_out);
-        s.return_scratch("fl_out_sb", sb);
         s.return_scratch("fl_tsilu", temb_silu);
         s.return_scratch("fl_outh", out_h);
         s.return_scratch("fl_proj", proj_dev);

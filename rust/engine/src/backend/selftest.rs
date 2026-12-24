@@ -3256,7 +3256,26 @@ impl<'a> Tester<'a> {
             self.record("attn_bias", &format!("s={seq} h={heads}/{kv_heads} d={hd} scale={scale:.3}"), r);
         }
 
-        // 13. Timing group, here only for a backend without a fast pass: this pass runs the exact FP32 kernels, whose times say nothing about a picture.
+        // 13. The fused steps of an image block. A backend without them runs the separate operations, one that has them must take every shape here.
+        for (rows, dim) in [(1, 64), (9, 1024), (17, 3840), (131, 3072), (4, 4096)] {
+            for layer_norm in [false, true] {
+                for gate in [false, true] {
+                    let r = self.img_norm_then(rows, dim, layer_norm, gate);
+                    let shape = format!("{rows}x{dim} {} {}", if layer_norm { "layer" } else { "rms" }, if gate { "gate" } else { "modulate" });
+                    self.record("norm_then", &shape, r);
+                }
+            }
+        }
+        for (rows, heads, dim) in [(1, 1, 64), (7, 30, 128), (65, 24, 128), (33, 3, 96)] {
+            let r = self.img_norm_rope(rows, heads, dim);
+            self.record("norm_rope", &format!("{rows}x{heads}x{dim}"), r);
+        }
+        for (rows, a, b) in [(1, 4, 8), (37, 64, 256), (129, 3072, 12288)] {
+            let r = self.img_concat_gelu(rows, a, b);
+            self.record("concat_gelu", &format!("{rows}x({a}+{b})"), r);
+        }
+
+        // 14. Timing group, here only for a backend without a fast pass: this pass runs the exact FP32 kernels, whose times say nothing about a picture.
         if self.extra_groups {
             self.image_bench_cases();
         }
@@ -3582,6 +3601,151 @@ impl<'a> Tester<'a> {
             cpu_tol: tol,
             ms,
         })
+    }
+
+    /// A stream that has the fused kernels must not decline: a silent fallback would leave them untested.
+    fn fused_or_separate(stream: &dyn Stream, fused: bool, op: &str) -> Result<(), BackendError> {
+        if fused || !stream.supports_block_fusions() {
+            return Ok(());
+        }
+        Err(BackendError::DriverError(format!("the backend declined {op}")))
+    }
+
+    fn img_norm_then(&mut self, rows: usize, dim: usize, layer_norm: bool, gate: bool) -> Result<Outcome, BackendError> {
+        // (an offset: the mean of the LayerNorm has something to remove)
+        let x: Vec<f32> = self.rng.vector(rows * dim, 2.0).iter().map(|v| v + 0.75).collect();
+        let base = self.rng.vector(rows * dim, 1.0);
+        let (w, a, b) = (self.rng.vector(dim, 1.0), self.rng.vector(dim, 1.5), self.rng.vector(dim, 1.0));
+        let eps = 1e-6f32;
+        let mut want = vec![0.0f64; rows * dim];
+        for r in 0..rows {
+            let row: Vec<f64> = x[r * dim..(r + 1) * dim].iter().map(|&v| f64::from(v)).collect();
+            let mean = if layer_norm { row.iter().sum::<f64>() / dim as f64 } else { 0.0 };
+            let inv = 1.0 / (row.iter().map(|v| (v - mean) * (v - mean)).sum::<f64>() / dim as f64 + f64::from(eps)).sqrt();
+            for c in 0..dim {
+                let n = (row[c] - mean) * inv * if layer_norm { 1.0 } else { f64::from(w[c]) };
+                want[r * dim + c] = if gate {
+                    f64::from(base[r * dim + c]) + f64::from(a[c]).tanh() * n
+                } else {
+                    n * (1.0 + f64::from(a[c])) + f64::from(b[c])
+                };
+            }
+        }
+        let err_scale: Vec<f64> = want.iter().map(|v| v.abs().max(1.0)).collect();
+        let op = |backend: &dyn Backend, stream: &mut dyn Stream, ms: &mut f64| -> Result<Vec<f32>, BackendError> {
+            let (xb, wb, ab, bb) = (put(backend, stream, &x)?, put(backend, stream, &w)?, put(backend, stream, &a)?, put(backend, stream, &b)?);
+            let ones = put(backend, stream, &vec![1.0f32; dim])?;
+            let mut out = put(backend, stream, &base)?;
+            let mut tmp = backend.allocate_buffer(rows * dim * 4)?;
+            let mut fused = false;
+            timed(ms, stream, |s| {
+                let then = if gate { NormThen::TanhGate(&ab) } else { NormThen::Modulate { scale: &ab, shift: Some(&bb) } };
+                fused = s.norm_then(&mut out, &xb, (!layer_norm).then_some(&wb), then, rows, dim, eps)?;
+                if fused {
+                    return Ok(());
+                }
+                if layer_norm {
+                    s.layer_norm(&mut tmp, &xb, &ones, None, eps)?;
+                } else {
+                    s.rms_norm(&mut tmp, &xb, &wb, eps)?;
+                }
+                if gate {
+                    return s.tanh_gate_residual(&mut out, &tmp, &ab, rows, dim);
+                }
+                s.adaln_modulate(&mut out, &tmp, &ab, rows, dim)?;
+                s.row_add_broadcast(&mut out, &bb, rows, dim)
+            })?;
+            Self::fused_or_separate(stream, fused, "norm_then")?;
+            get(stream, &out, rows * dim)
+        };
+        let (device, cpu, ms) = self.both(&op)?;
+        let tol = 1e-5;
+        Ok(Outcome { device: worst(&device, &want, &err_scale), cpu: worst(&cpu, &want, &err_scale), tol, cpu_tol: tol, ms })
+    }
+
+    fn img_norm_rope(&mut self, rows: usize, heads: usize, dim: usize) -> Result<Outcome, BackendError> {
+        let (half, first, eps) = (dim / 2, 5usize, 1e-5f32);
+        let angle = |p: usize, d: usize| p as f64 / 10_000f64.powf(2.0 * d as f64 / dim as f64);
+        let table = |f: fn(f64) -> f64| -> Vec<f32> { (0..(rows + first) * half).map(|i| f(angle(i / half, i % half)) as f32).collect() };
+        let (cos, sin) = (table(f64::cos), table(f64::sin));
+        let positions: Vec<usize> = (first..first + rows).collect();
+        let n = rows * heads * dim;
+        let (q, k) = (self.rng.vector(n, 2.0), self.rng.vector(n, 2.0));
+        let (qw, kw) = (self.rng.vector(dim, 1.0), self.rng.vector(dim, 1.0));
+        let mut want = Vec::with_capacity(2 * n);
+        for (x, w) in [(&q, &qw), (&k, &kw)] {
+            for (i, v) in x.chunks(dim).enumerate() {
+                let inv = 1.0 / (v.iter().map(|&v| f64::from(v) * f64::from(v)).sum::<f64>() / dim as f64 + f64::from(eps)).sqrt();
+                let p = positions[i / heads];
+                for d in 0..half {
+                    let (a, b) = (f64::from(v[2 * d]) * inv * f64::from(w[2 * d]), f64::from(v[2 * d + 1]) * inv * f64::from(w[2 * d + 1]));
+                    let (c, s) = (f64::from(cos[p * half + d]), f64::from(sin[p * half + d]));
+                    want.extend([a * c - b * s, b * c + a * s]);
+                }
+            }
+        }
+        let err_scale: Vec<f64> = want.iter().map(|v| v.abs().max(1.0)).collect();
+        let params = RopeParams { heads, kv_heads: heads, dim, rope_dim: dim, neox: false, cos: Arc::new(cos), sin: Arc::new(sin) };
+        let op = |backend: &dyn Backend, stream: &mut dyn Stream, ms: &mut f64| -> Result<Vec<f32>, BackendError> {
+            let (qb, kb) = (put(backend, stream, &q)?, put(backend, stream, &k)?);
+            let (qwb, kwb) = (put(backend, stream, &qw)?, put(backend, stream, &kw)?);
+            let (mut qo, mut ko) = (backend.allocate_buffer(n * 4)?, backend.allocate_buffer(n * 4)?);
+            let mut fused = false;
+            timed(ms, stream, |s| {
+                fused = s.norm_rope((&mut qo, &mut ko), &qb, &kb, (&qwb, &kwb), &positions, &params, eps)?;
+                if fused {
+                    return Ok(());
+                }
+                s.rms_norm(&mut qo, &qb, &qwb, eps)?;
+                s.rms_norm(&mut ko, &kb, &kwb, eps)?;
+                s.rope(&mut qo, &mut ko, &positions, &params)
+            })?;
+            Self::fused_or_separate(stream, fused, "norm_rope")?;
+            let mut all = get(stream, &qo, n)?;
+            all.extend(get(stream, &ko, n)?);
+            Ok(all)
+        };
+        let (device, cpu, ms) = self.both(&op)?;
+        let tol = 1e-5;
+        Ok(Outcome { device: worst(&device, &want, &err_scale), cpu: worst(&cpu, &want, &err_scale), tol, cpu_tol: tol, ms })
+    }
+
+    fn img_concat_gelu(&mut self, rows: usize, a_dim: usize, b_dim: usize) -> Result<Outcome, BackendError> {
+        let (a, b) = (self.rng.vector(rows * a_dim, 2.0), self.rng.vector(rows * b_dim, 4.0));
+        let width = a_dim + b_dim;
+        let mut want = Vec::with_capacity(rows * width);
+        for r in 0..rows {
+            want.extend(a[r * a_dim..(r + 1) * a_dim].iter().map(|&v| f64::from(v)));
+            want.extend(b[r * b_dim..(r + 1) * b_dim].iter().map(|&v| {
+                let v = f64::from(v);
+                0.5 * v * (1.0 + ((2.0 / std::f64::consts::PI).sqrt() * (v + 0.044715 * v * v * v)).tanh())
+            }));
+        }
+        let err_scale: Vec<f64> = want.iter().map(|v| v.abs().max(1.0)).collect();
+        let op = |backend: &dyn Backend, stream: &mut dyn Stream, ms: &mut f64| -> Result<Vec<f32>, BackendError> {
+            let (ab, bb) = (put(backend, stream, &a)?, put(backend, stream, &b)?);
+            let mut tmp = backend.allocate_buffer(rows * b_dim * 4)?;
+            let mut out = backend.allocate_buffer(rows * width * 4)?;
+            let mut fused = false;
+            timed(ms, stream, |s| {
+                fused = s.concat_gelu(&mut out, &ab, &bb, rows, a_dim, b_dim)?;
+                if fused {
+                    return Ok(());
+                }
+                s.activation(&mut tmp, &bb, 1)?;
+                for r in 0..rows {
+                    s.copy_range(&mut out, r * width * 4, &ab, r * a_dim * 4, a_dim * 4)?;
+                    s.copy_range(&mut out, (r * width + a_dim) * 4, &tmp, r * b_dim * 4, b_dim * 4)?;
+                }
+                Ok(())
+            })?;
+            Self::fused_or_separate(stream, fused, "concat_gelu")?;
+            get(stream, &out, rows * width)
+        };
+        let (device, cpu, ms) = self.both(&op)?;
+        // (the hardware tanh of a fast-math build has about 11 bits, as in the separate activation)
+        let tol = 2e-3;
+        Ok(Outcome { device: worst(&device, &want, &err_scale), cpu: worst(&cpu, &want, &err_scale), tol, cpu_tol: tol, ms })
     }
 
     fn img_tanh_gate_residual(&mut self, rows: usize, dim: usize) -> Result<Outcome, BackendError> {
@@ -7348,6 +7512,9 @@ mod extra_group_tests {
             "row_gate_residual",
             "quick_gelu",
             "attn_bias",
+            "norm_then",
+            "norm_rope",
+            "concat_gelu",
         ];
         for op in expected_ops {
             let count = t.records.iter().filter(|r| r.op == op).count();

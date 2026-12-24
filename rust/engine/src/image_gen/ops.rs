@@ -16,7 +16,7 @@ use fllm_checkpoint::{quantize_row, QType};
 use half::{bf16, f16};
 use rayon::prelude::*;
 
-use crate::backend::{Backend, BackendError, DeviceBuffer, DeviceWeight, QuantType, RopeParams, Stream};
+use crate::backend::{Backend, BackendError, DeviceBuffer, DeviceWeight, NormThen, QuantType, RopeParams, Stream};
 
 use super::WeightQuant;
 
@@ -441,6 +441,20 @@ impl Drop for DeviceState {
             self.release(b);
         }
     }
+}
+
+/// The norm at the start of a block step.
+#[derive(Clone, Copy)]
+pub enum BlockNorm<'a> {
+    /// RMS norm with a weight vector, cached on the device under `key`.
+    Rms { key: &'a str, weight: &'a [f32] },
+    /// LayerNorm without weights; `ones_key` names the vector of ones for backends that need one.
+    Layer { ones_key: &'a str },
+}
+
+/// `len` values of `buf` from `at` on, without a copy.
+fn column_vector(buf: &DeviceBuffer, at: usize, len: usize) -> Result<DeviceBuffer, String> {
+    buf.slice(at * 4, len * 4).map_err(|e| e.to_string())
 }
 
 /// Borrowed execution session backed by a persistent [`DeviceState`].
@@ -939,6 +953,167 @@ impl<'a> BackendSession<'a> {
                     .map_err(|ue| format!("upload fallback: {ue}"))
             }
         }
+    }
+
+    /// `out = norm(x) * (1 + scale) + shift`; scale and shift are the values of `modulation` from these positions on. `tmp` holds `rows * dim` values.
+    #[allow(clippy::too_many_arguments)]
+    pub fn norm_modulate_dev(
+        &mut self,
+        norm: BlockNorm<'_>,
+        x: &DeviceBuffer,
+        modulation: &DeviceBuffer,
+        scale_at: usize,
+        shift_at: Option<usize>,
+        rows: usize,
+        dim: usize,
+        eps: f32,
+        tmp: &mut DeviceBuffer,
+        out: &mut DeviceBuffer,
+    ) -> Result<(), String> {
+        let scale = column_vector(modulation, scale_at, dim)?;
+        let shift = shift_at.map(|at| column_vector(modulation, at, dim)).transpose()?;
+        let then = NormThen::Modulate { scale: &scale, shift: shift.as_ref() };
+        if self.norm_then_dev(norm, x, then, rows, dim, eps, out)? {
+            return Ok(());
+        }
+        self.block_norm_dev(norm, x, rows, dim, eps, tmp)?;
+        let mut vector = self.scratch_buf("block_vector", dim)?;
+        let run = (|| {
+            self.slice_vec_dev(modulation, scale_at, dim, &mut vector)?;
+            self.adaln_modulate_dev(out, tmp, &vector, rows, dim)?;
+            if let Some(at) = shift_at {
+                self.slice_vec_dev(modulation, at, dim, &mut vector)?;
+                self.row_add_broadcast_dev(out, &vector, rows, dim)?;
+            }
+            Ok(())
+        })();
+        self.return_scratch("block_vector", vector);
+        run
+    }
+
+    /// `x += tanh(gate) * norm(branch)`; the gate is the values of `modulation` from `gate_at` on. `tmp` holds `rows * dim` values.
+    #[allow(clippy::too_many_arguments)]
+    pub fn norm_tanh_gate_dev(
+        &mut self,
+        norm: BlockNorm<'_>,
+        x: &mut DeviceBuffer,
+        branch: &DeviceBuffer,
+        modulation: &DeviceBuffer,
+        gate_at: usize,
+        rows: usize,
+        dim: usize,
+        eps: f32,
+        tmp: &mut DeviceBuffer,
+    ) -> Result<(), String> {
+        let gate = column_vector(modulation, gate_at, dim)?;
+        if self.norm_then_dev(norm, branch, NormThen::TanhGate(&gate), rows, dim, eps, x)? {
+            return Ok(());
+        }
+        self.block_norm_dev(norm, branch, rows, dim, eps, tmp)?;
+        let mut vector = self.scratch_buf("block_vector", dim)?;
+        let run = self
+            .slice_vec_dev(modulation, gate_at, dim, &mut vector)
+            .and_then(|()| self.tanh_gate_residual_dev(x, tmp, &vector, rows, dim));
+        self.return_scratch("block_vector", vector);
+        run
+    }
+
+    fn block_norm_dev(
+        &mut self,
+        norm: BlockNorm<'_>,
+        x: &DeviceBuffer,
+        rows: usize,
+        dim: usize,
+        eps: f32,
+        out: &mut DeviceBuffer,
+    ) -> Result<(), String> {
+        match norm {
+            BlockNorm::Rms { key, weight } => self.rms_norm_dev(key, weight, x, rows, dim, eps, out),
+            BlockNorm::Layer { ones_key } => self.layer_norm_no_affine_dev(ones_key, x, rows, dim, eps, out),
+        }
+    }
+
+    /// `false`: the backend has no kernel for this, nothing was computed.
+    #[allow(clippy::too_many_arguments)]
+    fn norm_then_dev(
+        &mut self,
+        norm: BlockNorm<'_>,
+        x: &DeviceBuffer,
+        then: NormThen<'_>,
+        rows: usize,
+        dim: usize,
+        eps: f32,
+        out: &mut DeviceBuffer,
+    ) -> Result<bool, String> {
+        let weight = match norm {
+            BlockNorm::Rms { key, weight } => {
+                self.ensure_vec(key, weight)?;
+                self.state.vectors.get(key)
+            }
+            BlockNorm::Layer { .. } => None,
+        };
+        self.state
+            .stream
+            .norm_then(out, x, weight, then, rows, dim, eps)
+            .map_err(|e| format!("norm_then: {e}"))
+    }
+
+    /// RMS norm of the head vectors of `q` and `k` and their rotation, written to `out_q` and `out_k` from row `first` on; the rows have the positions
+    /// `first..first + rows`. `false`: the backend has no kernel for this, nothing was computed.
+    #[allow(clippy::too_many_arguments)]
+    pub fn norm_rope_dev(
+        &mut self,
+        norms: [(&str, &[f32]); 2],
+        q: &DeviceBuffer,
+        k: &DeviceBuffer,
+        rope: (&str, &[f32], &[f32]),
+        first: usize,
+        rows: usize,
+        heads: usize,
+        head_dim: usize,
+        eps: f32,
+        out_q: &mut DeviceBuffer,
+        out_k: &mut DeviceBuffer,
+    ) -> Result<bool, String> {
+        for (key, weight) in norms {
+            self.ensure_vec(key, weight)?;
+        }
+        let (cos, sin) = self.ensure_rope_tables(rope.0, rope.1, rope.2);
+        let params = RopeParams { heads, kv_heads: heads, dim: head_dim, rope_dim: head_dim, neox: false, cos, sin };
+        let positions: Vec<usize> = (first..first + rows).collect();
+        let width = heads * head_dim;
+        let mut to_q = column_vector(out_q, first * width, rows * width)?;
+        let mut to_k = column_vector(out_k, first * width, rows * width)?;
+        let state = &mut *self.state;
+        let weights = (&state.vectors[norms[0].0], &state.vectors[norms[1].0]);
+        state
+            .stream
+            .norm_rope((&mut to_q, &mut to_k), q, k, weights, &positions, &params, eps)
+            .map_err(|e| format!("norm_rope: {e}"))
+    }
+
+    /// `out[r] = [a[r], gelu_tanh(b[r])]`; `tmp` has the size of `b`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn concat_gelu_dev(
+        &mut self,
+        a: &DeviceBuffer,
+        b: &DeviceBuffer,
+        rows: usize,
+        a_dim: usize,
+        b_dim: usize,
+        tmp: &mut DeviceBuffer,
+        out: &mut DeviceBuffer,
+    ) -> Result<(), String> {
+        if self.state.stream.concat_gelu(out, a, b, rows, a_dim, b_dim).map_err(|e| format!("concat_gelu: {e}"))? {
+            return Ok(());
+        }
+        self.gelu_tanh_dev(b, rows * b_dim, tmp)?;
+        let width = a_dim + b_dim;
+        for r in 0..rows {
+            self.copy_f32_range(out, r * width, a, r * a_dim, a_dim)?;
+            self.copy_f32_range(out, r * width + a_dim, tmp, r * b_dim, b_dim)?;
+        }
+        Ok(())
     }
 
     /// Device-resident non-affine LayerNorm using a cached ones vector.

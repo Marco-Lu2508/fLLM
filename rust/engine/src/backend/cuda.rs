@@ -1287,6 +1287,36 @@ extern "C" {
         rows: c_int,
         dim: c_int,
     ) -> c_int;
+    fn fllm_cuda_norm_then(
+        st: *mut RawStream,
+        x: *const f32,
+        w: *const f32,
+        a: *const f32,
+        b: *const f32,
+        out: *mut f32,
+        rows: c_int,
+        cols: c_int,
+        eps: f32,
+        layer_norm: c_int,
+        tanh_gate: c_int,
+    ) -> c_int;
+    fn fllm_cuda_norm_rope(
+        st: *mut RawStream,
+        q: *const f32,
+        k: *const f32,
+        qw: *const f32,
+        kw: *const f32,
+        q_out: *mut f32,
+        k_out: *mut f32,
+        positions: *const i32,
+        rows: c_int,
+        cs: *const f32,
+        sn: *const f32,
+        heads: c_int,
+        dim: c_int,
+        eps: f32,
+    ) -> c_int;
+    fn fllm_cuda_concat_gelu(st: *mut RawStream, a: *const f32, b: *const f32, out: *mut f32, rows: c_int, a_cols: c_int, b_cols: c_int) -> c_int;
     fn fllm_cuda_tanh_gate_residual(
         st: *mut RawStream,
         x: *mut f32,
@@ -8651,6 +8681,132 @@ impl Stream for CudaStream {
                 to_c(dim, "dim")?,
             )
         })
+    }
+
+    fn supports_block_fusions(&self) -> bool {
+        !self.act.is_narrow()
+    }
+
+    fn norm_then(
+        &mut self,
+        out: &mut DeviceBuffer,
+        x: &DeviceBuffer,
+        weight: Option<&DeviceBuffer>,
+        then: NormThen<'_>,
+        rows: usize,
+        dim: usize,
+        eps: f32,
+    ) -> Result<bool, BackendError> {
+        if self.act.is_narrow() {
+            return Ok(false);
+        }
+        let (a, b, tanh_gate) = match then {
+            NormThen::Modulate { scale, shift } => (scale, shift, false),
+            NormThen::TanhGate(gate) => (gate, None, true),
+        };
+        let short = |v: Option<&DeviceBuffer>| v.is_some_and(|v| v.size < dim * 4);
+        if x.size < rows * dim * 4 || out.size < rows * dim * 4 || short(weight) || short(Some(a)) || short(b) {
+            return Err(invalid("norm_then buffer smaller than rows x dim / dim"));
+        }
+        let vector = |v: Option<&DeviceBuffer>| v.map_or(Ok(std::ptr::null()), |v| dev_ptr(v).map(|p| p as *const f32));
+        // SAFETY: sizes checked above.
+        let rc = unsafe {
+            fllm_cuda_norm_then(
+                self.raw,
+                dev_ptr(x)?.cast(),
+                vector(weight)?,
+                vector(Some(a))?,
+                vector(b)?,
+                dev_ptr(out)?.cast(),
+                to_c(rows, "rows")?,
+                to_c(dim, "dim")?,
+                eps,
+                c_int::from(weight.is_none()),
+                c_int::from(tanh_gate),
+            )
+        };
+        if rc == -1 {
+            return Ok(false);
+        }
+        check(rc).map(|()| true)
+    }
+
+    fn norm_rope(
+        &mut self,
+        out: (&mut DeviceBuffer, &mut DeviceBuffer),
+        q: &DeviceBuffer,
+        k: &DeviceBuffer,
+        norms: (&DeviceBuffer, &DeviceBuffer),
+        positions: &[usize],
+        params: &RopeParams,
+        eps: f32,
+    ) -> Result<bool, BackendError> {
+        if self.act.is_narrow() || params.neox || params.rope_dim != params.dim || params.heads != params.kv_heads || positions.is_empty() {
+            return Ok(false);
+        }
+        params.validate(positions, q.size, k.size)?;
+        if out.0.size < q.size || out.1.size < k.size || norms.0.size < params.dim * 4 || norms.1.size < params.dim * 4 {
+            return Err(invalid("norm_rope buffer smaller than its input / the head width"));
+        }
+        let cos = self.table(&params.cos)?;
+        let sin = self.table(&params.sin)?;
+        let pos: Vec<i32> = positions.iter().map(|&p| p as i32).collect();
+        // SAFETY: `validate` checked table coverage and the sizes of q and k, the others are checked above.
+        let rc = unsafe {
+            fllm_cuda_norm_rope(
+                self.raw,
+                dev_ptr(q)?.cast(),
+                dev_ptr(k)?.cast(),
+                dev_ptr(norms.0)?.cast(),
+                dev_ptr(norms.1)?.cast(),
+                dev_ptr(out.0)?.cast(),
+                dev_ptr(out.1)?.cast(),
+                pos.as_ptr(),
+                to_c(positions.len(), "rows")?,
+                cos,
+                sin,
+                to_c(params.heads, "heads")?,
+                to_c(params.dim, "head width")?,
+                eps,
+            )
+        };
+        if rc == -1 {
+            return Ok(false);
+        }
+        check(rc).map(|()| true)
+    }
+
+    fn concat_gelu(
+        &mut self,
+        out: &mut DeviceBuffer,
+        a: &DeviceBuffer,
+        b: &DeviceBuffer,
+        rows: usize,
+        a_dim: usize,
+        b_dim: usize,
+    ) -> Result<bool, BackendError> {
+        if self.act.is_narrow() {
+            return Ok(false);
+        }
+        if a.size < rows * a_dim * 4 || b.size < rows * b_dim * 4 || out.size < rows * (a_dim + b_dim) * 4 {
+            return Err(invalid("concat_gelu buffer smaller than its rows"));
+        }
+        // SAFETY: sizes checked above.
+        let rc = unsafe {
+            fllm_cuda_concat_gelu(
+                self.raw,
+                dev_ptr(a)?.cast(),
+                dev_ptr(b)?.cast(),
+                dev_ptr(out)?.cast(),
+                to_c(rows, "rows")?,
+                to_c(a_dim, "width")?,
+                to_c(b_dim, "width")?,
+            )
+        };
+        if rc == -1 {
+            return Ok(false);
+        }
+        check(rc).map(|()| true)
     }
 
     fn tanh_gate_residual(
