@@ -4,6 +4,8 @@
 //! Three things save work compared with the textbook order: keys and values of the prompt are computed once per picture ([`CrossKv`]), the time
 //! embedding enters a residual block through the bias of its first convolution, and the bias of that convolution is merged into the projection.
 
+use std::sync::Arc;
+
 use serde_json::Value;
 
 use crate::backend::DeviceBuffer;
@@ -236,6 +238,22 @@ impl Reader<'_, '_> {
     }
 }
 
+enum ConvWeight<'a> {
+    Model(&'a [f32]),
+    Merged(Arc<Vec<f32>>),
+}
+
+impl std::ops::Deref for ConvWeight<'_> {
+    type Target = [f32];
+
+    fn deref(&self) -> &[f32] {
+        match self {
+            Self::Model(w) => w,
+            Self::Merged(w) => w,
+        }
+    }
+}
+
 struct Conv {
     key: [String; 2],
     c_in: usize,
@@ -257,11 +275,32 @@ impl Conv {
         })
     }
 
-    fn forward(&self, x: &DeviceBuffer, (h, w): (usize, usize), slot: &'static str, s: &mut BackendSession) -> Result<DeviceBuffer, String> {
-        let mut out = s.scratch_buf(slot, self.c_out * h * w)?;
-        let [wk, bk] = &self.key;
-        s.conv2d_nchw_dev(wk, &self.weight, bk, &self.bias, x, self.c_in, h, w, self.c_out, self.k, self.k, self.k / 2, &mut out)?;
+    fn name(&self) -> &str {
+        self.key[0].trim_start_matches("unet.").trim_end_matches(".w")
+    }
+
+    /// Name and values of the weight for this request: that of the model, or the one with the LoRA adapters added.
+    fn weight(&self, s: &mut BackendSession) -> Result<(String, ConvWeight<'_>), String> {
+        let base = &self.key[0];
+        match super::lora::current_loras().and_then(|set| set.merged(self.name(), &self.weight)) {
+            Some(sum) => {
+                let key = format!("lora.merged.{base}");
+                s.ensure_vec_instead_of(base, &key, &sum)?;
+                Ok((key, ConvWeight::Merged(sum)))
+            }
+            None => Ok((base.clone(), ConvWeight::Model(&self.weight))),
+        }
+    }
+
+    fn forward(&self, x: &DeviceBuffer, size: (usize, usize), slot: &'static str, s: &mut BackendSession) -> Result<DeviceBuffer, String> {
+        let mut out = s.scratch_buf(slot, self.c_out * size.0 * size.1)?;
+        self.forward_into(x, size, &mut out, s)?;
         Ok(out)
+    }
+
+    fn forward_into(&self, x: &DeviceBuffer, (h, w): (usize, usize), out: &mut DeviceBuffer, s: &mut BackendSession) -> Result<(), String> {
+        let (wk, weight) = self.weight(s)?;
+        s.conv2d_nchw_dev(&wk, &weight, &self.key[1], &self.bias, x, self.c_in, h, w, self.c_out, self.k, self.k, self.k / 2, out)
     }
 }
 
@@ -350,7 +389,8 @@ impl Resnet {
         linear(&self.time, temb, 1, &mut bias, s)?;
         let a = self.norm1.group_silu(x, size, groups, ["un_r1", "un_r2"], s)?;
         let mut b = s.scratch_buf("un_r2", c.c_out * h * w)?;
-        s.conv2d_nchw_bias_dev(&c.key[0], &c.weight, &bias, &a, c.c_in, h, w, c.c_out, 3, 1, &mut b)?;
+        let (wk, weight) = c.weight(s)?;
+        s.conv2d_nchw_bias_dev(&wk, &weight, &bias, &a, c.c_in, h, w, c.c_out, 3, 1, &mut b)?;
         s.return_scratch("un_r1", a);
         s.return_scratch("un_bias", bias);
         let a = self.norm2.group_silu(&b, size, groups, ["un_r1", "un_r3"], s)?;
@@ -632,6 +672,18 @@ impl SdxlUnet {
             .collect()
     }
 
+    /// Name, inputs (`in * k * k`) and outputs of every convolution, for LoRA adapters.
+    pub fn conv_layers(&self) -> Vec<(String, usize, usize)> {
+        let levels = || self.down.iter().chain(&self.up);
+        let resnets = levels().flat_map(|l| &l.resnets).chain(&self.mid.0);
+        [&self.conv_in, &self.conv_out]
+            .into_iter()
+            .chain(levels().filter_map(|l| l.sampler.as_ref()))
+            .chain(resnets.flat_map(|r| [&r.conv1, &r.conv2].into_iter().chain(&r.shortcut)))
+            .map(|c| (c.name().to_owned(), c.c_in * c.k * c.k, c.c_out))
+            .collect()
+    }
+
     /// Keys and values of the prompt `context` (`len` rows) for every block.
     pub fn cross_kv(&self, context: &[f32], len: usize, s: &mut BackendSession) -> Result<CrossKv, String> {
         if context.len() != len * self.config.cross_attention_dim {
@@ -700,8 +752,8 @@ impl SdxlUnet {
             if let Some(c) = &level.sampler {
                 let small = (size.0.div_ceil(2), size.1.div_ceil(2));
                 let mut y = s.scratch_buf(SKIP_SLOTS[skips.len()], c.c_out * small.0 * small.1)?;
-                let [wk, bk] = &c.key;
-                s.conv2d_s2_pad1_dev((wk, &c.weight), (bk, &c.bias), &skips[skips.len() - 1].0, c.c_in, size.0, size.1, c.c_out, &mut y)?;
+                let (wk, weight) = c.weight(s)?;
+                s.conv2d_s2_pad1_dev((&wk, &weight), (&c.key[1], &c.bias), &skips[skips.len() - 1].0, c.c_in, size.0, size.1, c.c_out, &mut y)?;
                 skips.push((y, c.c_out));
                 size = small;
             }
@@ -745,8 +797,7 @@ impl SdxlUnet {
         }
         let y = self.norm_out.group_silu(&x, size, groups, ["un_r1", "un_r2"], s)?;
         s.return_scratch("un_b", x);
-        let c = &self.conv_out;
-        s.conv2d_nchw_dev(&c.key[0], &c.weight, &c.key[1], &c.bias, &y, c.c_in, h, w, c.c_out, 3, 3, 1, out)?;
+        self.conv_out.forward_into(&y, size, out, s)?;
         s.return_scratch("un_r1", y);
         s.return_scratch("un_temb", temb);
         Ok(())

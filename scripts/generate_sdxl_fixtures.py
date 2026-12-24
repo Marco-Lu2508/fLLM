@@ -134,16 +134,24 @@ def lora(state, seed):
         "lora_unet_mid_block_attentions_0_proj_in": "mid_block.attentions.0.proj_in",
         "lora_unet_down_blocks_1_attentions_1_transformer_blocks_1_attn2_to_k": "down_blocks.1.attentions.1.transformer_blocks.1.attn2.to_k",
         "unet.up_blocks.0.attentions.1.transformer_blocks.0.attn2.to_out.0": "up_blocks.0.attentions.1.transformer_blocks.0.attn2.to_out.0",
+        "lora_unet_input_blocks_1_0_in_layers_2": "down_blocks.0.resnets.0.conv1",
+        "lora_unet_down_blocks_1_resnets_0_conv_shortcut": "down_blocks.1.resnets.0.conv_shortcut",
+        "lora_unet_input_blocks_3_0_op": "down_blocks.0.downsamplers.0.conv",
+        "lora_unet_output_blocks_2_2_conv": "up_blocks.0.upsamplers.0.conv",
+        "lora_unet_mid_block_resnets_1_conv2": "mid_block.resnets.1.conv2",
+        "lora_unet_out_2": "conv_out",
     }
     out, merged = {}, dict(state)
     for stem, target in names.items():
         w = state[target + ".weight"]
-        a, b = torch.randn(4, w.shape[1], generator=g) * 0.3, torch.randn(w.shape[0], 4, generator=g) * 0.3
+        a, b = torch.randn(4, *w.shape[1:], generator=g) * 0.3, torch.randn(w.shape[0], 4, *[1] * (w.ndim - 2), generator=g) * 0.3
+        if w.ndim == 4:
+            a, b = a * 0.5, b * 0.5
         kohya = stem.startswith("lora_unet_")
         out[stem + (".lora_down.weight" if kohya else ".lora_A.weight")], out[stem + (".lora_up.weight" if kohya else ".lora_B.weight")] = a, b
         if kohya:
             out[stem + ".alpha"] = torch.tensor(2.0)
-        merged[target + ".weight"] = w + 0.7 * (0.5 if kohya else 1.0) * b @ a
+        merged[target + ".weight"] = w + 0.7 * (0.5 if kohya else 1.0) * (b.flatten(1) @ a.flatten(1)).reshape(w.shape)
     return {k: v.contiguous() for k, v in out.items()}, merged
 
 

@@ -10,7 +10,9 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
+
+use rayon::prelude::*;
 
 use super::formats::{strip_diffusion_prefix, UnifiedTensorStore};
 use super::ops::{linear_f32_cpu, BackendSession};
@@ -119,6 +121,8 @@ pub struct LoraSet {
     pub raw_stems: Vec<String>,
     /// Stems recognized as text-encoder LoRAs (`lora_te1_`, `lora_te2_`, `text_encoder.`).
     pub text_encoder_stems: Vec<String>,
+    /// Weights of convolutions with their adapters added, see [`LoraSet::merged`].
+    merged: Arc<Mutex<HashMap<String, Arc<Vec<f32>>>>>,
 }
 
 impl LoraSet {
@@ -201,7 +205,7 @@ impl LoraSet {
         if applied == 0 && !self.raw_stems.is_empty() {
             let sample: Vec<&str> = self.raw_stems.iter().take(8).map(String::as_str).collect();
             return Err(format!(
-                "LoRA matched 0 linear layers of '{}' model; found keys: [{}]{}",
+                "LoRA matched 0 layers of '{}' model; found keys: [{}]{}",
                 family.as_str(),
                 sample.join(", "),
                 if self.raw_stems.len() > 8 {
@@ -212,6 +216,29 @@ impl LoraSet {
             ));
         }
         Ok(LoraReport { applied, skipped })
+    }
+
+    /// `weight + sum(scale * B @ A)` for a convolution `[out, in * k * k]`, computed once per request; `None` if no adapter names it.
+    /// A second convolution at every step would cost more than this one product.
+    pub fn merged(&self, layer: &str, weight: &[f32]) -> Option<Arc<Vec<f32>>> {
+        let list = self.adapters_for(layer)?;
+        let mut done = self.merged.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(known) = done.get(layer) {
+            return Some(Arc::clone(known));
+        }
+        let mut sum = weight.to_vec();
+        for ad in list.iter().filter(|ad| ad.scale() != 0.0) {
+            let scale = ad.scale();
+            sum.par_chunks_mut(ad.in_features).zip(ad.b.par_chunks(ad.rank)).for_each(|(row, b)| {
+                for (a, b) in ad.a.chunks_exact(ad.in_features).zip(b) {
+                    let f = scale * b;
+                    row.iter_mut().zip(a).for_each(|(w, a)| *w += f * a);
+                }
+            });
+        }
+        let sum = Arc::new(sum);
+        done.insert(layer.to_owned(), Arc::clone(&sum));
+        Some(sum)
     }
 
     /// Applies all matching LoRA adapters on CPU in place.
@@ -366,13 +393,15 @@ impl LoraSet {
             };
             let (a_shape, a_data) = store.take_f32(&a_key, None)?;
             let (b_shape, mut b_data) = store.take_f32(&b_key, None)?;
-            if a_shape.len() != 2 || b_shape.len() != 2 {
+            // A convolution `[rank, in, k, k]` and `[out, rank, 1, 1]` is the product of two matrices as well: `[out, rank] x [rank, in * k * k]`.
+            let matrices = a_shape.len() == 2 && b_shape.len() == 2;
+            if !matrices && (a_shape.len() != 4 || b_shape.len() != 4 || b_shape[2..] != [1, 1]) {
                 return Err(format!(
-                    "lora '{}': '{raw_stem}' matrices must be 2D, got A={a_shape:?}, B={b_shape:?}",
+                    "lora '{}': '{raw_stem}' must be two matrices or a convolution followed by one of 1x1, got A={a_shape:?}, B={b_shape:?}",
                     path.display()
                 ));
             }
-            let (rank, in_f) = (a_shape[0], a_shape[1]);
+            let (rank, in_f) = (a_shape[0], a_shape[1..].iter().product::<usize>());
             let (out_f, b_rank) = (b_shape[0], b_shape[1]);
             if rank == 0 || rank != b_rank {
                 return Err(format!(

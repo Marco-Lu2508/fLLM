@@ -370,7 +370,7 @@ impl ImagePipeline for SdxlPipeline {
     }
 
     fn linear_layers(&self) -> Vec<(String, usize, usize)> {
-        self.unet.linears().into_iter().map(|l| (super::lora::normalize_target_key(l.weight.name()), l.weight.cols(), l.weight.rows())).collect()
+        self.unet.linears().into_iter().map(|l| (super::lora::normalize_target_key(l.weight.name()), l.weight.cols(), l.weight.rows())).chain(self.unet.conv_layers()).collect()
     }
 
     fn device_bytes_held(&self) -> u64 {

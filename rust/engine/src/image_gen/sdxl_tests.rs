@@ -160,8 +160,8 @@ fn a_lora_in_the_names_of_kohya_reaches_its_layers() {
     let pipe = SdxlPipeline::load(&dir(), WeightQuant::F32).unwrap();
     let spec = LoraSpec { path: dir().join("lora_kohya.safetensors").display().to_string(), strength: meta()["lora_strength"].as_f64().unwrap() as f32 };
     let (set, report) = LoraSet::from_specs_validated(&[spec], LoraFamily::Sdxl, &pipe.linear_layers()).unwrap();
-    // five layers, one of them kept in two halves
-    assert_eq!((report.applied, report.skipped.len()), (6, 0), "{report:?}");
+    // five linear layers, one of them kept in two halves, and six convolutions
+    assert_eq!((report.applied, report.skipped.len()), (12, 0), "{report:?}");
     let req = ImageRequest { cfg_scale: 1.0, ..request(&refs) };
     let picture = |set| super::lora::with_active_loras(set, || pipe.generate_pixels_detailed(&req, Some(&backend), "cpu").unwrap().2);
     let err = error(&picture(set), &refs["lora"]);

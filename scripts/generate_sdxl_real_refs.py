@@ -6,6 +6,7 @@
 1024x1024, 20 Euler steps, guidance 5, negative prompt "blurry, low quality", start noise of the engine for seed 7. UNet and text encoders run in the
 named format, the VAE in FP32 (it leaves the range of FP16).
 """
+import gc
 import sys
 
 import numpy as np
@@ -32,8 +33,7 @@ def engine_noise(seed, n):
 def main():
     model, out, picture = sys.argv[1:4]
     dtype = torch.float32 if sys.argv[4:] == ["fp32"] else torch.float16
-    vae = AutoencoderKL.from_pretrained(model, subfolder="vae", torch_dtype=torch.float32)
-    pipe = StableDiffusionXLPipeline.from_pretrained(model, vae=vae, variant="fp16", torch_dtype=dtype)
+    pipe = StableDiffusionXLPipeline.from_pretrained(model, variant="fp16", torch_dtype=dtype)
     pipe.enable_model_cpu_offload()
     refs, forward = {}, pipe.unet.forward
 
@@ -47,10 +47,13 @@ def main():
     pipe.unet.forward = first_pass
     start = engine_noise(7, 4 * 128 * 128).reshape(1, 4, 128, 128)
     z = pipe(prompt=PROMPT, negative_prompt=NEGATIVE, height=1024, width=1024, num_inference_steps=20, guidance_scale=5.0, latents=start.to("cuda", dtype), output_type="latent").images.float()
-    pipe.maybe_free_model_hooks()
-    vae.to("cpu")
-    refs.update(final=z, pixels=vae.decode(z.cpu() / vae.config.scaling_factor).sample)
-    pipe.image_processor.postprocess(refs["pixels"], output_type="pil")[0].save(picture)
+    processor = pipe.image_processor
+    del pipe, forward, first_pass
+    gc.collect()
+    torch.cuda.empty_cache()
+    vae = AutoencoderKL.from_pretrained(model, subfolder="vae", torch_dtype=torch.float32).to("cuda")
+    refs.update(final=z, pixels=vae.decode(z / vae.config.scaling_factor).sample)
+    processor.postprocess(refs["pixels"], output_type="pil")[0].save(picture)
     save_file({k: v.float().cpu().contiguous() for k, v in refs.items()}, out)
 
 

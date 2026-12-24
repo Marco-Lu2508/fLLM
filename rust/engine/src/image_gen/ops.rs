@@ -579,6 +579,17 @@ impl<'a> BackendSession<'a> {
         self.state.ensure_vector(key, data)
     }
 
+    /// [`Self::ensure_vec`] under the name `key` for a changed version of the weight `base`, which leaves the device: both are never held together.
+    pub fn ensure_vec_instead_of(&mut self, base: &str, key: &str, data: &[f32]) -> Result<(), String> {
+        if !self.state.vectors.contains_key(key) {
+            if let Some(mut old) = self.state.vectors.remove(base) {
+                restore_buf_capacity(&mut old);
+                self.state.release(old);
+            }
+        }
+        self.state.ensure_vector(key, data)
+    }
+
     /// Ensures a static `Linear` weight is uploaded once (works even if host bytes were already dropped).
     pub fn ensure_linear(&mut self, key: &str, linear: &Linear) -> Result<(), String> {
         if self.state.has_weight(key) {

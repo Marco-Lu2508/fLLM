@@ -658,8 +658,8 @@ and `steps_reused`.
 `model` is a diffusers folder or repository, or one `.safetensors` file in the original layout. A whole checkpoint has text encoders and VAE inside; for a
 file with only the UNet they come from `stabilityai/stable-diffusion-xl-base-1.0`. Width and height are multiples of 32, 20 to 30 steps are usual (the
 default of 8 is meant for distilled models). The sampler is Euler, or DDIM if the folder asks for it, on the noise schedule of the model; a checkpoint
-that carries the marks `v_pred` and `ztsnr` is computed accordingly. A LoRA acts on the linear layers of the UNet; its parts for the text encoders are
-reported as skipped, and one with convolutions is refused. The refiner, image to image and ControlNet are not built.
+that carries the marks `v_pred` and `ztsnr` is computed accordingly. A LoRA acts on the linear layers and the convolutions of the UNet; its parts for
+the text encoders are reported as skipped. The refiner, image to image and ControlNet are not built.
 
 ### Step cache
 
