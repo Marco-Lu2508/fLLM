@@ -4984,7 +4984,8 @@ impl<'a> Tester<'a> {
             get(stream, &ob, out_n)
         };
         let (device, cpu, ms) = self.both(&op)?;
-        let tol = if fast { gamma(c_in * 9 + 1) + 1e-4 } else { 1e-4 };
+        // (rounding both operands to FP16 alone gives up to 2.1e-4 at 16 channels)
+        let tol = if fast { 5e-4 } else { 1e-4 };
         Ok(Outcome {
             device: worst(&device, &want, &err_scale),
             cpu: worst(&cpu, &want, &err_scale),
@@ -5038,7 +5039,8 @@ impl<'a> Tester<'a> {
             get(stream, &ob, out_n)
         };
         let (device, cpu, ms) = self.both(&op)?;
-        let tol = if fast { gamma(c_in * 9 + 1) + 1e-4 } else { 1e-4 };
+        // (rounding both operands to FP16 alone gives up to 2.1e-4 at 16 channels)
+        let tol = if fast { 5e-4 } else { 1e-4 };
         Ok(Outcome {
             device: worst(&device, &want, &err_scale),
             cpu: worst(&cpu, &want, &err_scale),
