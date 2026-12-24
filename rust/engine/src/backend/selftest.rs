@@ -89,7 +89,7 @@ pub const GROUPS: &[(&str, &str)] = &[
     ("moebench", "timing of the device MoE operations in microseconds per call at the shapes of real models (only when asked for: --only moebench)"),
     ("fuse", "fused decode kernels against the unfused sequence: residual add + norm (+ activation conversion), rotary + cache write, gated activation + int8 quantization"),
     ("encoder", "bidirectional variable-length encoder attention, ModernBERT local/global window, pooling"),
-    ("image", "image_gen primitives: attn_encoder_causal, adaln_modulate, tanh_gate_residual, conv2d_nchw, group_norm_nchw, upsample_nearest_2x, copy_range, transpose_2d, row_add_broadcast, row_gate_residual, quick_gelu, attn_bias; fast pass: weights uploaded for matrix products only"),
+    ("image", "image_gen primitives: attn_encoder_causal, adaln_modulate, tanh_gate_residual, conv2d_nchw, group_norm_nchw, upsample_nearest_2x, copy_range, transpose_2d, row_add_broadcast, row_gate_residual, quick_gelu, attn_bias; fast pass: weights uploaded for matrix products only, scaled 16-bit products, tensor-core attention, timing"),
     ("prefill", "CUDA prompt speed-ups: per-step attention cache, norm and attention FP16 fusions, Marlin M tail (each variant against the plain one)"),
     ("actdtype", "CUDA narrow activations (FLLM_ACT_DTYPE f16/bf16): norm, residual, GLU, rope, KV write, Marlin GEMM, FFN chain, attention against the FP32 pipeline"),
     ("smallm", "CUDA Marlin small-M GEMV (1 to 4 rows) against the Marlin GEMM and the reference; prints us per call of both"),
@@ -777,6 +777,8 @@ struct Tester<'a> {
     claim: Option<u32>,
     /// Upload the weights of the linear checks with [`Backend::upload_linear_weight`].
     linear_only: bool,
+    /// Run the linear checks through [`Stream::linear_half_scaled`], with activations far outside the FP16 range.
+    half_scaled: bool,
     /// Run the `sampling`, `host` and `moe` groups in the exact pass too (set when no fast pass follows, see [`run_backend_pass`]).
     extra_groups: bool,
     records: Vec<CheckRecord>,
@@ -1115,6 +1117,7 @@ impl<'a> Tester<'a> {
             printed_group: "",
             claim: None,
             linear_only: false,
+            half_scaled: false,
             extra_groups: false,
             records: Vec::new(),
         }
@@ -1290,6 +1293,8 @@ impl<'a> Tester<'a> {
         }
         if self.enter("image") {
             self.image_linear_cases();
+            self.image_attention_cases();
+            self.image_bench_cases();
         }
         #[cfg(feature = "cuda")]
         if self.enter("prefill") {
@@ -1626,7 +1631,49 @@ impl<'a> Tester<'a> {
                 }
             }
         }
+        // dense 16-bit weights with the activations scaled into the FP16 range and the result scaled back
+        self.half_scaled = true;
+        for kind in [1u32, 30] {
+            for (rows, cols, batch) in [(256, 256, 9usize), (256, 512, 65), (320, 128, 300), (3840, 3840, 33), (1000, 200, 130)] {
+                for bias in [false, true] {
+                    let r = self.linear(kind, rows, cols, batch, bias).map(|mut o| {
+                        o.tol = o.tol.max(Self::FAST_TOL);
+                        o
+                    });
+                    self.record(
+                        &format!("half scaled {}", format_name(kind)),
+                        &format!("{rows}x{cols} batch {batch}{}", if bias { " +bias" } else { "" }),
+                        r,
+                    );
+                }
+            }
+        }
+        self.half_scaled = false;
         self.linear_only = false;
+    }
+
+    /// The fast bidirectional attention: blocks of 64 queries and 32 keys and their neighbours, several sequences in one block, grouped keys and
+    /// values, head dimensions that are padded, the 30 heads of Z-Image and the 24 of FLUX.
+    fn image_attention_cases(&mut self) {
+        for (sequences, seq_len, heads, kv_heads, head_dim) in [
+            (1usize, 1usize, 2usize, 2usize, 64usize),
+            (1, 7, 4, 4, 128),
+            (1, 31, 2, 1, 40),
+            (1, 64, 4, 2, 64),
+            (1, 65, 4, 4, 128),
+            (1, 130, 6, 2, 96),
+            (1, 300, 30, 30, 128),
+            (1, 513, 24, 24, 128),
+            (3, 33, 4, 4, 64),
+            (5, 13, 4, 2, 24),
+            (4, 100, 8, 8, 128),
+        ] {
+            let r = self.encoder_attention(sequences, seq_len, heads, kv_heads, head_dim, None, None).map(|mut o| {
+                o.tol = o.tol.max(Self::FAST_TOL);
+                o
+            });
+            self.record("attn_encoder", &format!("b{sequences} s{seq_len} h{heads}/{kv_heads} d{head_dim}"), r);
+        }
     }
 
     /// Greedy sampling on the device.
@@ -3137,13 +3184,17 @@ impl<'a> Tester<'a> {
             self.record("attn_bias", &format!("s={seq} h={heads}/{kv_heads} d={hd} scale={scale:.3}"), r);
         }
 
-        // 13. Timing group (runs on GPU devices or when FLLM_SELFTEST_BENCH=1).
-        if !self.device.name().eq_ignore_ascii_case("cpu") || std::env::var_os("FLLM_SELFTEST_BENCH").is_some() {
+        // 13. Timing group, here only for a backend without a fast pass: this pass runs the exact FP32 kernels, whose times say nothing about a picture.
+        if self.extra_groups {
             self.image_bench_cases();
         }
     }
 
+    /// Times of the operations that decide how long a picture takes (on GPU devices or when FLLM_SELFTEST_BENCH=1).
     fn image_bench_cases(&mut self) {
+        if self.device.name().eq_ignore_ascii_case("cpu") && std::env::var_os("FLLM_SELFTEST_BENCH").is_none() {
+            return;
+        }
         let Ok(mut stream) = self.device.create_stream() else {
             println!("  [image-bench] skipped: create_stream failed");
             return;
@@ -3921,8 +3972,8 @@ impl<'a> Tester<'a> {
         with_bias: bool,
     ) -> Result<Outcome, BackendError> {
         self.claim = Some(kind);
-        let linear_only = self.linear_only;
-        let x = self.rng.vector(batch * cols, 1.0);
+        let (linear_only, half_scaled) = (self.linear_only, self.half_scaled);
+        let x = self.rng.vector(batch * cols, if half_scaled { 2e5 } else { 1.0 });
         let bias = with_bias.then(|| self.rng.vector(rows, 1.0));
         let w = crate::compute::dequantize(&weights, kind, rows * cols)
             .map_err(BackendError::DriverError)?;
@@ -3961,6 +4012,10 @@ impl<'a> Tester<'a> {
             let xb = put(backend, stream, &x)?;
             let mut out = backend.allocate_buffer(batch * rows * 4)?;
             timed(ms, stream, |s| {
+                // (a backend without the scaled product declines it)
+                if half_scaled && s.linear_half_scaled(&mut out, &xb, &weight, weight.bias.as_ref(), 1.0 / 64.0, 64.0)? {
+                    return Ok(());
+                }
                 s.quantized_linear(&mut out, &xb, &weight, weight.bias.as_ref())
             })?;
             get(stream, &out, batch * rows)

@@ -79,6 +79,7 @@
 #define cudaErrorPeerAccessNotEnabled hipErrorPeerAccessNotEnabled
 #define cudaMemcpyPeerAsync hipMemcpyPeerAsync
 #define cudaErrorInvalidValue hipErrorInvalidValue
+#define cudaErrorMemoryAllocation hipErrorOutOfMemory
 #define cudaDeviceGetP2PAttribute hipDeviceGetP2PAttribute
 #define cudaDevP2PAttrPerformanceRank hipDevP2PAttrPerformanceRank
 #define cudaDevP2PAttrNativeAtomicSupported hipDevP2PAttrNativeAtomicSupported
