@@ -825,8 +825,15 @@ fn nvcc_parallelism() -> usize {
     }
 }
 
+/// Whether the kernel killed the compiler (nvcc passes on the `Killed` of its shell, or the status 137 of the program).
+fn out_of_memory_kill(out: &std::process::Output) -> bool {
+    out.status.code().is_none_or(|c| c == 137)
+        || String::from_utf8_lossy(&out.stderr).lines().any(|l| l.trim() == "Killed" || l.contains("signal 9") || l.contains("Killed signal"))
+}
+
 /// Runs the nvcc calls on `nvcc_parallelism()` threads, the heaviest first. The first failure stops the queue and panics with the
-/// output of the call that failed (the other running calls finish first).
+/// output of the call that failed (the other running calls finish first). A call the system killed for lack of memory runs again, alone,
+/// after the others.
 fn run_nvcc_jobs(mut jobs: Vec<NvccJob>, host_flags: &str, nvcc: &Path) {
     let incremental = std::env::var_os("FLLM_CUDA_INCREMENTAL").is_some_and(|v| v != "0" && !v.is_empty());
     let header_mtime = incremental.then(|| latest_non_cu_mtime(Path::new("cuda"))).flatten();
@@ -851,37 +858,47 @@ fn run_nvcc_jobs(mut jobs: Vec<NvccJob>, host_flags: &str, nvcc: &Path) {
     }
     let queue = std::sync::Mutex::new(jobs);
     let failure: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+    let killed: std::sync::Mutex<Vec<NvccJob>> = std::sync::Mutex::new(Vec::new());
+    let work = |again: bool| loop {
+        if failure.lock().expect("failure").is_some() {
+            return;
+        }
+        let Some(mut job) = queue.lock().expect("queue").pop() else { return };
+        let sig = incremental.then(|| format!("{:?}", job.command));
+        let message = match job.command.output() {
+            Err(e) => Some(format!("cannot run {}: {e} (set CUDA_HOME)", nvcc.display())),
+            Ok(out) if out.status.success() => {
+                if let Some(sig) = sig {
+                    let _ = std::fs::write(job.object.with_extension("fllm_stamp"), sig);
+                }
+                None
+            }
+            Ok(out) if !again && threads > 1 && out_of_memory_kill(&out) => {
+                println!("cargo:warning=fllmcuda: {} was killed for lack of memory, it runs again alone (fewer at once: FLLM_CUDA_JOBS)", job.source);
+                killed.lock().expect("killed").push(job);
+                continue;
+            }
+            Ok(out) => Some(format!(
+                "nvcc failed on {} (host_flags={host_flags}):\ncommand: {:?}\nstdout:\n{}\nstderr:\n{}",
+                job.source,
+                job.command,
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            )),
+        };
+        if let Some(m) = message {
+            failure.lock().expect("failure").get_or_insert(m);
+            return;
+        }
+    };
     std::thread::scope(|scope| {
         for _ in 0..threads {
-            scope.spawn(|| loop {
-                if failure.lock().expect("failure").is_some() {
-                    return;
-                }
-                let Some(mut job) = queue.lock().expect("queue").pop() else { return };
-                let sig = incremental.then(|| format!("{:?}", job.command));
-                let message = match job.command.output() {
-                    Err(e) => Some(format!("cannot run {}: {e} (set CUDA_HOME)", nvcc.display())),
-                    Ok(out) if out.status.success() => {
-                        if let Some(sig) = sig {
-                            let _ = std::fs::write(job.object.with_extension("fllm_stamp"), sig);
-                        }
-                        None
-                    }
-                    Ok(out) => Some(format!(
-                        "nvcc failed on {} (host_flags={host_flags}):\ncommand: {:?}\nstdout:\n{}\nstderr:\n{}",
-                        job.source,
-                        job.command,
-                        String::from_utf8_lossy(&out.stdout),
-                        String::from_utf8_lossy(&out.stderr)
-                    )),
-                };
-                if let Some(m) = message {
-                    failure.lock().expect("failure").get_or_insert(m);
-                    return;
-                }
-            });
+            scope.spawn(|| work(false));
         }
     });
+    let again = std::mem::take(&mut *killed.lock().expect("killed"));
+    queue.lock().expect("queue").extend(again);
+    work(true);
     if let Some(m) = failure.into_inner().expect("failure") {
         eprintln!("{m}");
         panic!("nvcc failed (details above)");
