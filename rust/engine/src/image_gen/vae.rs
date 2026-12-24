@@ -183,6 +183,78 @@ impl GroupNorm {
         }
         Ok(out)
     }
+
+    /// `silu(norm(x))` in the scratch buffer `slot`; a backend without the joint kernel needs `other` for the step between.
+    fn forward_silu_dev(
+        &self,
+        x: &DeviceBuffer,
+        h: usize,
+        w: usize,
+        slot: &'static str,
+        other: &'static str,
+        s: &mut BackendSession<'_>,
+    ) -> Result<DeviceBuffer, String> {
+        let elems = self.channels * h * w;
+        let mut out = s.scratch_buf(slot, elems)?;
+        let (wk, bk) = (format!("{}.w", self.key), format!("{}.b", self.key));
+        let run = s
+            .group_norm_silu_dev((&wk, &self.weight), (&bk, &self.bias), x, (self.channels, h, w), self.groups, 1e-6, &mut out)
+            .and_then(|done| {
+                if done {
+                    return Ok(());
+                }
+                let normed = self.forward_dev(x, h, w, other, s)?;
+                let act = s.silu_dev(&normed, elems, &mut out);
+                s.return_scratch(other, normed);
+                act
+            });
+        if let Err(e) = run {
+            s.return_scratch(slot, out);
+            return Err(e);
+        }
+        Ok(out)
+    }
+}
+
+impl GroupNorm {
+    /// [`Self::forward_silu_dev`] for an input that is not needed afterwards: `x` is a scratch buffer of `x_slot` and goes back there, the result lies in
+    /// one of `slot`. Two buffers are enough without the joint kernel as well.
+    fn replace_with_silu_dev(
+        &self,
+        mut x: DeviceBuffer,
+        h: usize,
+        w: usize,
+        x_slot: &'static str,
+        slot: &'static str,
+        s: &mut BackendSession<'_>,
+    ) -> Result<DeviceBuffer, String> {
+        let elems = self.channels * h * w;
+        let mut out = match s.scratch_buf(slot, elems) {
+            Ok(b) => b,
+            Err(e) => {
+                s.return_scratch(x_slot, x);
+                return Err(e);
+            }
+        };
+        let (wk, bk) = (format!("{}.w", self.key), format!("{}.b", self.key));
+        let run = s
+            .group_norm_silu_dev((&wk, &self.weight), (&bk, &self.bias), &x, (self.channels, h, w), self.groups, 1e-6, &mut out)
+            .and_then(|done| {
+                if done {
+                    return Ok(());
+                }
+                s.group_norm_nchw_dev(&wk, &self.weight, &bk, &self.bias, &x, self.channels, h, w, self.groups, 1e-6, &mut out)?;
+                s.silu_dev(&out, elems, &mut x)?;
+                std::mem::swap(&mut out, &mut x);
+                Ok(())
+            });
+        s.return_scratch(x_slot, x);
+        if let Err(e) = run {
+            s.return_scratch(slot, out);
+            return Err(e);
+        }
+        Ok(out)
+    }
 }
 
 struct ResnetBlock2D {
@@ -248,45 +320,15 @@ impl ResnetBlock2D {
         out_slot: &'static str,
         s: &mut BackendSession<'_>,
     ) -> Result<DeviceBuffer, String> {
-        let n1 = self.norm1.forward_dev(x, h, w, "vae_t1", s)?;
-        let mut a1 = match s.scratch_buf("vae_t2", self.norm1.channels * h * w) {
-            Ok(b) => b,
-            Err(e) => {
-                s.return_scratch("vae_t1", n1);
-                return Err(e);
-            }
-        };
-        let silu1 = s.silu_dev(&n1, self.norm1.channels * h * w, &mut a1);
-        s.return_scratch("vae_t1", n1);
-        if let Err(e) = silu1 {
-            s.return_scratch("vae_t2", a1);
-            return Err(e);
-        }
-
+        let a1 = self.norm1.forward_silu_dev(x, h, w, "vae_t2", "vae_t1", s)?;
         let c1_res = self.conv1.forward_dev(&a1, h, w, 1, "vae_t1", s);
         s.return_scratch("vae_t2", a1);
         let c1 = c1_res?;
 
-        let n2_res = self.norm2.forward_dev(&c1, h, w, "vae_t2", s);
-        s.return_scratch("vae_t1", c1);
-        let n2 = n2_res?;
-
-        let mut a2 = match s.scratch_buf("vae_t1", self.norm2.channels * h * w) {
-            Ok(b) => b,
-            Err(e) => {
-                s.return_scratch("vae_t2", n2);
-                return Err(e);
-            }
-        };
-        let silu2 = s.silu_dev(&n2, self.norm2.channels * h * w, &mut a2);
-        s.return_scratch("vae_t2", n2);
-        if let Err(e) = silu2 {
-            s.return_scratch("vae_t1", a2);
-            return Err(e);
-        }
+        let a2 = self.norm2.replace_with_silu_dev(c1, h, w, "vae_t1", "vae_t2", s)?;
 
         let c2_res = self.conv2.forward_dev(&a2, h, w, 1, out_slot, s);
-        s.return_scratch("vae_t1", a2);
+        s.return_scratch("vae_t2", a2);
         let mut c2 = c2_res?;
 
         let add_res = if let Some(sc) = &self.conv_shortcut {
@@ -1022,22 +1064,9 @@ impl AutoencoderKl {
                 }
 
                 let cur = x.take().unwrap();
-                let normed_r = self.conv_norm_out.forward_dev(&cur, h, w, "vae_t1", s);
+                let act_r = self.conv_norm_out.forward_silu_dev(&cur, h, w, "vae_t2", "vae_t1", s);
                 s.return_scratch(cur_slot, cur);
-                let normed = normed_r?;
-                let mut act = match s.scratch_buf("vae_t2", self.conv_norm_out.channels * h * w) {
-                    Ok(b) => b,
-                    Err(e) => {
-                        s.return_scratch("vae_t1", normed);
-                        return Err(e);
-                    }
-                };
-                let act_r = s.silu_dev(&normed, self.conv_norm_out.channels * h * w, &mut act);
-                s.return_scratch("vae_t1", normed);
-                if let Err(e) = act_r {
-                    s.return_scratch("vae_t2", act);
-                    return Err(e);
-                }
+                let act = act_r?;
                 let out_r = self.conv_out.forward_dev(&act, h, w, 1, "vae_t1", s);
                 s.return_scratch("vae_t2", act);
                 let out_dev = out_r?;

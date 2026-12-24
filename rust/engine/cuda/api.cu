@@ -3488,54 +3488,80 @@ extern "C" void fllm_cuda_conv2d_free_scratch(int dev) {
     g_im2col_bufs.erase(it);
 }
 
-__global__ void group_norm_nchw_kernel(
-    float *out, const float *x, const float *weight, const float *bias,
-    int c, int h, int w, int num_groups, float eps) {
-    const int g = blockIdx.x;
-    if (g >= num_groups) return;
-    const int cpg = c / num_groups;
-    const int hw = h * w;
-    const size_t group_elems = (size_t)cpg * hw;
-    const int c0 = g * cpg;
-    const int c1 = c0 + cpg;
-
-    __shared__ double s_sum[256];
-    double local_sum = 0.0;
-    for (size_t i = threadIdx.x; i < group_elems; i += blockDim.x) {
-        const int ch = c0 + (int)(i / hw);
-        const int sp = (int)(i - (size_t)(ch - c0) * hw);
-        local_sum += (double)x[(size_t)ch * hw + sp];
+// GroupNorm in three steps. The sums of x and x^2 come from pieces of GN_PIECE values that many blocks work on at once: a thread adds 256 values in FP32,
+// the thread sums are added in FP64. The pieces are added in their order, so the result does not depend on the schedule.
+constexpr int GN_PIECE = 65536;
+static __device__ __forceinline__ double2 block_sum_pair(double2 v, double2 *scratch) {
+    for (int d = 16; d > 0; d >>= 1) {
+        v.x += __shfl_xor_sync(0xffffffffu, v.x, d);
+        v.y += __shfl_xor_sync(0xffffffffu, v.y, d);
     }
-    s_sum[threadIdx.x] = local_sum;
     __syncthreads();
-    for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
-        if (threadIdx.x < stride) s_sum[threadIdx.x] += s_sum[threadIdx.x + stride];
-        __syncthreads();
-    }
-    const float mean = (float)(s_sum[0] / (double)group_elems);
+    if ((threadIdx.x & 31) == 0) scratch[threadIdx.x >> 5] = v;
     __syncthreads();
-
-    double local_var = 0.0;
-    for (size_t i = threadIdx.x; i < group_elems; i += blockDim.x) {
-        const int ch = c0 + (int)(i / hw);
-        const int sp = (int)(i - (size_t)(ch - c0) * hw);
-        const double d = (double)(x[(size_t)ch * hw + sp] - mean);
-        local_var += d * d;
+    double2 t = scratch[0];
+    for (int i = 1; i < (int)(blockDim.x >> 5); ++i) {
+        t.x += scratch[i].x;
+        t.y += scratch[i].y;
     }
-    s_sum[threadIdx.x] = local_var;
-    __syncthreads();
-    for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
-        if (threadIdx.x < stride) s_sum[threadIdx.x] += s_sum[threadIdx.x + stride];
-        __syncthreads();
-    }
-    const float inv = rsqrtf((float)(s_sum[0] / (double)group_elems) + eps);
-    for (int ch = c0; ch < c1; ++ch) {
-        const float gam = weight[ch];
-        const float bet = bias[ch];
-        const size_t base = (size_t)ch * hw;
-        for (int sp = threadIdx.x; sp < hw; sp += blockDim.x) {
-            out[base + sp] = (x[base + sp] - mean) * inv * gam + bet;
+    return t;
+}
+template <bool VEC>
+__global__ void __launch_bounds__(256) group_norm_sums_kernel(const float *__restrict__ x, double2 *__restrict__ sums, size_t n) {
+    __shared__ double2 scratch[8];
+    const size_t from = (size_t)blockIdx.x * GN_PIECE;
+    const float *p = x + blockIdx.y * n + from;
+    const int len = n - from < (size_t)GN_PIECE ? (int)(n - from) : GN_PIECE;
+    float a = 0.f, b = 0.f;
+    if constexpr (VEC) {
+        for (int i = threadIdx.x * 4; i < len; i += 1024) {
+            const float4 v = *reinterpret_cast<const float4 *>(p + i);
+            a += (v.x + v.y) + (v.z + v.w);
+            b += (v.x * v.x + v.y * v.y) + (v.z * v.z + v.w * v.w);
         }
+    } else {
+        for (int i = threadIdx.x; i < len; i += 256) {
+            a += p[i];
+            b += p[i] * p[i];
+        }
+    }
+    const double2 t = block_sum_pair(make_double2(a, b), scratch);
+    if (threadIdx.x == 0) sums[(size_t)blockIdx.y * gridDim.x + blockIdx.x] = t;
+}
+// (mean, 1 / sqrt(variance + eps)) of every group
+__global__ void __launch_bounds__(256) group_norm_stats_kernel(const double2 *__restrict__ sums, float2 *__restrict__ stats, int pieces, size_t n, float eps) {
+    __shared__ double2 scratch[8];
+    double2 v = make_double2(0.0, 0.0);
+    for (int i = threadIdx.x; i < pieces; i += 256) {
+        const double2 q = sums[(size_t)blockIdx.x * pieces + i];
+        v.x += q.x;
+        v.y += q.y;
+    }
+    v = block_sum_pair(v, scratch);
+    if (threadIdx.x != 0) return;
+    const double mean = v.x / (double)n, var = v.y / (double)n - mean * mean;
+    stats[blockIdx.x] = make_float2((float)mean, (float)(1.0 / sqrt((var > 0.0 ? var : 0.0) + (double)eps)));
+}
+template <bool VEC, bool SILU>
+__global__ void __launch_bounds__(256) group_norm_apply_kernel(float *__restrict__ out, const float *__restrict__ x, const float *__restrict__ weight,
+                                                               const float *__restrict__ bias, const float2 *__restrict__ stats, int cpg, int hw) {
+    constexpr int PIECE = 16384;  // pixels of one channel per block
+    const int ch = blockIdx.y, from = blockIdx.x * PIECE, to = hw - from < PIECE ? hw : from + PIECE;
+    const float2 st = stats[ch / cpg];
+    const float k = st.y * weight[ch], c = bias[ch], mean = st.x;
+    const float *p = x + (size_t)ch * hw;
+    float *q = out + (size_t)ch * hw;
+    const auto f = [&](float v) {
+        v = fmaf(v - mean, k, c);
+        return SILU ? v / (1.0f + expf(-v)) : v;
+    };
+    if constexpr (VEC) {
+        for (int i = from + threadIdx.x * 4; i < to; i += 1024) {
+            const float4 v = *reinterpret_cast<const float4 *>(p + i);
+            *reinterpret_cast<float4 *>(q + i) = make_float4(f(v.x), f(v.y), f(v.z), f(v.w));
+        }
+    } else {
+        for (int i = from + threadIdx.x; i < to; i += 256) q[i] = f(p[i]);
     }
 }
 
@@ -3828,12 +3854,27 @@ int fllm_cuda_conv2d_nchw(FllmStream *st, float *out, const float *x, const floa
 }
 
 int fllm_cuda_group_norm_nchw(FllmStream *st, float *out, const float *x, const float *weight, const float *bias,
-                              int c, int h, int w, int num_groups, float eps) {
+                              int c, int h, int w, int num_groups, float eps, int silu) {
     PREP(st);
-    if (num_groups <= 0) return 0;
-    group_norm_nchw_kernel<<<num_groups, 256, 0, st->s>>>(out, x, weight, bias, c, h, w, num_groups, eps);
-    CHECK(cudaGetLastError(), "group_norm_nchw");
-    return 0;
+    if (num_groups <= 0 || c < num_groups || h <= 0 || w <= 0) return 0;
+    const int cpg = c / num_groups, hw = h * w;
+    const size_t n = (size_t)cpg * hw;
+    const int pieces = (int)((n + GN_PIECE - 1) / GN_PIECE);
+    // (the scratch of the convolutions: every kernel of this stream that used it is done when these run)
+    const size_t sums_bytes = (size_t)pieces * num_groups * sizeof(double2);
+    auto *sums = static_cast<double2 *>(get_im2col_buf(st->dev, sums_bytes + num_groups * sizeof(float2)));
+    if (!sums) return fllm_set_error("group_norm_nchw: no memory for the sums");
+    auto *stats = reinterpret_cast<float2 *>(reinterpret_cast<uint8_t *>(sums) + sums_bytes);
+    const bool vec = hw % 4 == 0 && (reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(out)) % 16 == 0;
+    const dim3 by_piece(pieces, num_groups), by_channel((hw + 16383) / 16384, cpg * num_groups);
+    if (vec) group_norm_sums_kernel<true><<<by_piece, 256, 0, st->s>>>(x, sums, n);
+    else group_norm_sums_kernel<false><<<by_piece, 256, 0, st->s>>>(x, sums, n);
+    group_norm_stats_kernel<<<num_groups, 256, 0, st->s>>>(sums, stats, pieces, n, eps);
+    if (vec && silu) group_norm_apply_kernel<true, true><<<by_channel, 256, 0, st->s>>>(out, x, weight, bias, stats, cpg, hw);
+    else if (vec) group_norm_apply_kernel<true, false><<<by_channel, 256, 0, st->s>>>(out, x, weight, bias, stats, cpg, hw);
+    else if (silu) group_norm_apply_kernel<false, true><<<by_channel, 256, 0, st->s>>>(out, x, weight, bias, stats, cpg, hw);
+    else group_norm_apply_kernel<false, false><<<by_channel, 256, 0, st->s>>>(out, x, weight, bias, stats, cpg, hw);
+    return fllm_check_launch("group norm");
 }
 
 int fllm_cuda_upsample_nearest_2x(FllmStream *st, float *out, const float *x, int c, int h, int w) {

@@ -3600,7 +3600,7 @@ pub trait Stream: Send {
         Err(BackendError::UnsupportedOperation("adaln_modulate".into()))
     }
 
-    /// Does this stream run [`Stream::norm_then`], [`Stream::norm_rope`] and [`Stream::concat_gelu`] for the shapes of the image models?
+    /// Does this stream run [`Stream::norm_then`], [`Stream::norm_rope`], [`Stream::concat_gelu`] and [`Stream::group_norm_silu_nchw`] for the shapes of the image models?
     fn supports_block_fusions(&self) -> bool {
         false
     }
@@ -3633,6 +3633,21 @@ pub trait Stream: Send {
         _norms: (&DeviceBuffer, &DeviceBuffer),
         _positions: &[usize],
         _params: &RopeParams,
+        _eps: f32,
+    ) -> Result<bool, BackendError> {
+        Ok(false)
+    }
+
+    /// GroupNorm of a picture `[c, h, w]` and SiLU in one pass. `Ok(false)` as in [`Stream::norm_then`].
+    #[allow(clippy::too_many_arguments)]
+    fn group_norm_silu_nchw(
+        &mut self,
+        _out: &mut DeviceBuffer,
+        _x: &DeviceBuffer,
+        _weight: &DeviceBuffer,
+        _bias: &DeviceBuffer,
+        _shape: (usize, usize, usize),
+        _num_groups: usize,
         _eps: f32,
     ) -> Result<bool, BackendError> {
         Ok(false)

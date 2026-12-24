@@ -1352,6 +1352,7 @@ extern "C" {
         w: c_int,
         num_groups: c_int,
         eps: f32,
+        silu: c_int,
     ) -> c_int;
     fn fllm_cuda_upsample_nearest_2x(
         st: *mut RawStream,
@@ -8887,8 +8888,45 @@ impl Stream for CudaStream {
                 to_c(w, "w")?,
                 to_c(num_groups, "num_groups")?,
                 eps,
+                0,
             )
         })
+    }
+
+    fn group_norm_silu_nchw(
+        &mut self,
+        out: &mut DeviceBuffer,
+        x: &DeviceBuffer,
+        weight: &DeviceBuffer,
+        bias: &DeviceBuffer,
+        shape: (usize, usize, usize),
+        num_groups: usize,
+        eps: f32,
+    ) -> Result<bool, BackendError> {
+        let (c, h, w) = shape;
+        if self.act.is_narrow() {
+            return Ok(false);
+        }
+        if x.size < c * h * w * 4 || out.size < c * h * w * 4 || weight.size < c * 4 || bias.size < c * 4 {
+            return Err(invalid("group_norm_silu_nchw buffer smaller than the picture / its channels"));
+        }
+        // SAFETY: sizes checked above.
+        check(unsafe {
+            fllm_cuda_group_norm_nchw(
+                self.raw,
+                dev_ptr(out)?.cast(),
+                dev_ptr(x)?.cast(),
+                dev_ptr(weight)?.cast(),
+                dev_ptr(bias)?.cast(),
+                to_c(c, "c")?,
+                to_c(h, "h")?,
+                to_c(w, "w")?,
+                to_c(num_groups, "num_groups")?,
+                eps,
+                1,
+            )
+        })
+        .map(|()| true)
     }
 
     fn upsample_nearest_2x(

@@ -3195,6 +3195,7 @@ impl<'a> Tester<'a> {
             (6, 5, 7, 2),    // 105 elems/group
             (8, 17, 19, 2),  // 1292 elems/group (> 256)
             (32, 33, 31, 8), // 4092 elems/group (> 256, large)
+            (64, 72, 64, 2), // several pieces per group, pixels a multiple of 4
         ] {
             let r = self.img_group_norm_nchw(c, h, w, groups, 1e-6);
             self.record("group_norm_nchw", &format!("{c}x{h}x{w} g={groups}"), r);
@@ -3269,6 +3270,10 @@ impl<'a> Tester<'a> {
         for (rows, heads, dim) in [(1, 1, 64), (7, 30, 128), (65, 24, 128), (33, 3, 96)] {
             let r = self.img_norm_rope(rows, heads, dim);
             self.record("norm_rope", &format!("{rows}x{heads}x{dim}"), r);
+        }
+        for (c, h, w, groups) in [(6, 5, 7, 2), (32, 33, 31, 8), (64, 64, 64, 32), (32, 300, 260, 2)] {
+            let r = self.img_group_norm_silu(c, h, w, groups);
+            self.record("group_norm_silu", &format!("{c}x{h}x{w} g={groups}"), r);
         }
         for (rows, a, b) in [(1, 4, 8), (37, 64, 256), (129, 3072, 12288)] {
             let r = self.img_concat_gelu(rows, a, b);
@@ -3707,6 +3712,43 @@ impl<'a> Tester<'a> {
         };
         let (device, cpu, ms) = self.both(&op)?;
         let tol = 1e-5;
+        Ok(Outcome { device: worst(&device, &want, &err_scale), cpu: worst(&cpu, &want, &err_scale), tol, cpu_tol: tol, ms })
+    }
+
+    fn img_group_norm_silu(&mut self, c: usize, h: usize, w: usize, groups: usize) -> Result<Outcome, BackendError> {
+        let (hw, eps) = (h * w, 1e-6f32);
+        let x: Vec<f32> = self.rng.vector(c * hw, 2.0).iter().map(|v| v - 0.5).collect();
+        let (weight, bias) = (self.rng.vector(c, 1.0), self.rng.vector(c, 0.5));
+        let n = c / groups * hw;
+        let mut want = Vec::with_capacity(c * hw);
+        for (g, v) in x.chunks(n).enumerate() {
+            let mean = v.iter().map(|&v| f64::from(v)).sum::<f64>() / n as f64;
+            let var = v.iter().map(|&v| (f64::from(v) - mean).powi(2)).sum::<f64>() / n as f64;
+            let inv = 1.0 / (var + f64::from(eps)).sqrt();
+            for (i, &v) in v.iter().enumerate() {
+                let ch = g * (c / groups) + i / hw;
+                let y = (f64::from(v) - mean) * inv * f64::from(weight[ch]) + f64::from(bias[ch]);
+                want.push(y / (1.0 + (-y).exp()));
+            }
+        }
+        let err_scale: Vec<f64> = want.iter().map(|v| v.abs().max(1.0)).collect();
+        let op = |backend: &dyn Backend, stream: &mut dyn Stream, ms: &mut f64| -> Result<Vec<f32>, BackendError> {
+            let (xb, wb, bb) = (put(backend, stream, &x)?, put(backend, stream, &weight)?, put(backend, stream, &bias)?);
+            let (mut tmp, mut out) = (backend.allocate_buffer(c * hw * 4)?, backend.allocate_buffer(c * hw * 4)?);
+            let mut fused = false;
+            timed(ms, stream, |s| {
+                fused = s.group_norm_silu_nchw(&mut out, &xb, &wb, &bb, (c, h, w), groups, eps)?;
+                if fused {
+                    return Ok(());
+                }
+                s.group_norm_nchw(&mut tmp, &xb, &wb, &bb, c, h, w, groups, eps)?;
+                s.activation(&mut out, &tmp, 0)
+            })?;
+            Self::fused_or_separate(stream, fused, "group_norm_silu_nchw")?;
+            get(stream, &out, c * hw)
+        };
+        let (device, cpu, ms) = self.both(&op)?;
+        let tol = 1e-4;
         Ok(Outcome { device: worst(&device, &want, &err_scale), cpu: worst(&cpu, &want, &err_scale), tol, cpu_tol: tol, ms })
     }
 
@@ -7515,6 +7557,7 @@ mod extra_group_tests {
             "norm_then",
             "norm_rope",
             "concat_gelu",
+            "group_norm_silu",
         ];
         for op in expected_ops {
             let count = t.records.iter().filter(|r| r.op == op).count();

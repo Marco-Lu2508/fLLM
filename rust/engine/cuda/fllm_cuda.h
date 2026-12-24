@@ -166,7 +166,7 @@ void fllm_cuda_conv2d_free_scratch(int dev);
 // buffers of the large matrix products that belong to the calling thread
 void fllm_cuda_product_free_scratch(int dev);
 int fllm_cuda_group_norm_nchw(FllmStream *st, float *out, const float *x, const float *weight, const float *bias,
-                              int c, int h, int w, int num_groups, float eps);
+                              int c, int h, int w, int num_groups, float eps, int silu);
 int fllm_cuda_upsample_nearest_2x(FllmStream *st, float *out, const float *x, int c, int h, int w);
 int fllm_cuda_copy_range(FllmStream *st, void *dst, size_t dst_off, const void *src, size_t src_off, size_t len);
 int fllm_cuda_transpose_2d(FllmStream *st, float *out, const float *x, int rows, int cols);

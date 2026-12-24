@@ -1494,6 +1494,27 @@ impl<'a> BackendSession<'a> {
         }
     }
 
+    /// GroupNorm and SiLU in one pass. `false`: the backend has no kernel for this, nothing was computed.
+    #[allow(clippy::too_many_arguments)]
+    pub fn group_norm_silu_dev(
+        &mut self,
+        w: (&str, &[f32]),
+        b: (&str, &[f32]),
+        x: &DeviceBuffer,
+        shape: (usize, usize, usize),
+        num_groups: usize,
+        eps: f32,
+        out: &mut DeviceBuffer,
+    ) -> Result<bool, String> {
+        self.ensure_vec(w.0, w.1)?;
+        self.ensure_vec(b.0, b.1)?;
+        let state = &mut *self.state;
+        state
+            .stream
+            .group_norm_silu_nchw(out, x, &state.vectors[w.0], &state.vectors[b.0], shape, num_groups, eps)
+            .map_err(|e| format!("group_norm_silu: {e}"))
+    }
+
     /// Device-resident nearest-neighbor 2x upsampling on NCHW `[c, h, w]`.
     pub fn upsample_nearest_2x_dev(
         &mut self,
