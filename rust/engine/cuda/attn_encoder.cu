@@ -29,6 +29,10 @@ struct EncoderAttnArgs {
     int window;                  // 0 or negative = full attention; > 0 = local window size
     const int32_t *global_tokens;// optional array of token indices that attend globally
     int num_global;
+    // keys and values packed by encoder_pack_kv_kernel, nullptr: the attention kernel converts them itself
+    const __half *kp = nullptr;       // [kv_heads][tiles][32][D_PAD]
+    const __half *vp = nullptr;       // [kv_heads][tiles][D_PAD][32]
+    const float2 *kv_scale = nullptr; // [kv_heads][tiles], (keys, values)
 };
 
 __device__ __forceinline__ bool is_token_global(int token_idx, const int32_t *globals, int n_globals) {
@@ -311,10 +315,54 @@ __device__ __forceinline__ uint32_t enc_pack_h2(float lo, float hi) {
     return *reinterpret_cast<const uint32_t *>(&h);
 }
 
+// Packs tiles of 32 keys and values for encoder_attention_tc_kernel: FP16, scaled per tile into [-16, 16], the values transposed, every tile in one piece.
+// The attention reads each tile once per 64 queries, so the conversion is done once here instead of there, and a tile takes half the bytes.
+template <int D_PAD>
+__global__ void __launch_bounds__(128) encoder_pack_kv_kernel(EncoderAttnArgs a, __half *kp, __half *vp, float2 *kv_scale) {
+#if FLLM_TC
+    constexpr int N = 32 * D_PAD / 128;
+    __shared__ float s_max[4][2];
+    const int tid = threadIdx.x, tile = blockIdx.x, kh = blockIdx.y;
+    const int tiles = (a.total_tokens + 31) / 32;
+    const size_t src = (size_t)kh * a.head_dim, stride = (size_t)a.kv_heads * a.head_dim;
+    float kr[N], vr[N];
+    float km = 0.f, vm = 0.f;
+    #pragma unroll
+    for (int i = 0; i < N; ++i) {
+        const int idx = tid + i * 128, j = tile * 32 + idx / D_PAD, d = idx % D_PAD;
+        const bool in = j < a.total_tokens && d < a.head_dim;
+        const size_t off = (size_t)j * stride + src + d;
+        kr[i] = in ? a.k[off] : 0.f;
+        vr[i] = in ? a.v[off] : 0.f;
+        km = fmaxf(km, fabsf(kr[i]));
+        vm = fmaxf(vm, fabsf(vr[i]));
+    }
+    km = warp_max(km);
+    vm = warp_max(vm);
+    if ((tid & 31) == 0) {
+        s_max[tid >> 5][0] = km;
+        s_max[tid >> 5][1] = vm;
+    }
+    __syncthreads();
+    km = fmaxf(fmaxf(s_max[0][0], s_max[1][0]), fmaxf(s_max[2][0], s_max[3][0]));
+    vm = fmaxf(fmaxf(s_max[0][1], s_max[1][1]), fmaxf(s_max[2][1], s_max[3][1]));
+    const float ik = (km > 1e-30f) ? (16.f / km) : 0.f, iv = (vm > 1e-30f) ? (16.f / vm) : 0.f;
+    const size_t at = (size_t)kh * tiles + tile, base = at * 32 * D_PAD;
+    #pragma unroll
+    for (int i = 0; i < N; ++i) {
+        const int idx = tid + i * 128;
+        kp[base + idx] = __float2half_rn(kr[i] * ik);
+        vp[base + (size_t)(idx % D_PAD) * 32 + idx / D_PAD] = __float2half_rn(vr[i] * iv);
+    }
+    if (tid == 0) kv_scale[at] = make_float2((km > 1e-30f) ? km * (1.f / 16.f) : 1.f, (vm > 1e-30f) ? vm * (1.f / 16.f) : 1.f);
+#endif
+}
+
 // FlashAttention-style bidirectional attention on tensor cores (sm_75+, Turing via two m16n8k8 in mma_util.cuh).
 // BR=64 queries/CTA (4 warps x 16 rows), BC=32 keys/tile, Q/S/P kept in registers (no SxS or S/P smem round-trip).
 // Per-row Q scale and per-tile K/V scale keep all FP16 operands inside [-16, 16] with FP32 online softmax & accumulation.
-template <int D_PAD>
+// PACKED: the tiles come from encoder_pack_kv_kernel; the next one is fetched into registers while the current one is multiplied.
+template <int D_PAD, bool PACKED>
 __global__ void __launch_bounds__(128) encoder_attention_tc_kernel(EncoderAttnArgs a) {
 #if FLLM_TC
     constexpr int WARPS = 4;
@@ -430,8 +478,40 @@ __global__ void __launch_bounds__(128) encoder_attention_tc_kernel(EncoderAttnAr
         #pragma unroll
         for (int c = 0; c < 4; ++c) acc[dn][c] = 0.f;
 
+    // packed tiles start at multiples of 32, whatever the sequence starts with: keys of other sequences are masked below
+    if constexpr (PACKED) tile_start &= ~(BC - 1);
+    constexpr int CHUNKS = BC * D_PAD / 8 / 128;  // 16-byte pieces of a tile per thread
+    int4 k_next[CHUNKS], v_next[CHUNKS];
+    const size_t head_tiles = (size_t)kh * ((a.total_tokens + BC - 1) / BC);
+    auto fetch = [&](int j) {
+        const int4 *ks = reinterpret_cast<const int4 *>(a.kp + (head_tiles + j / BC) * BC * D_PAD);
+        const int4 *vs = reinterpret_cast<const int4 *>(a.vp + (head_tiles + j / BC) * BC * D_PAD);
+        #pragma unroll
+        for (int i = 0; i < CHUNKS; ++i) {
+            k_next[i] = ks[tid + i * 128];
+            v_next[i] = vs[tid + i * 128];
+        }
+    };
+    if constexpr (PACKED) {
+        if (tile_start < tile_end) fetch(tile_start);
+    }
+
     for (int j0 = tile_start; j0 < tile_end; j0 += BC) {
         const int tile_len = (tile_end - j0 < BC) ? (tile_end - j0) : BC;
+        float k_s, v_s;
+        if constexpr (PACKED) {
+            #pragma unroll
+            for (int i = 0; i < CHUNKS; ++i) {
+                const int c = tid + i * 128;
+                *reinterpret_cast<int4 *>(&s_k[c / (D_PAD / 8)][(c % (D_PAD / 8)) * 8]) = k_next[i];
+                *reinterpret_cast<int4 *>(&s_vt[c / (BC / 8)][(c % (BC / 8)) * 8]) = v_next[i];
+            }
+            const float2 sc = a.kv_scale[head_tiles + j0 / BC];
+            k_s = sc.x;
+            v_s = sc.y;
+            if (j0 + BC < tile_end) fetch(j0 + BC);
+            __syncthreads();
+        } else {
         const int total_kv = tile_len * a.head_dim;
 
         // Pass 1: find per-tile max(|K|) and max(|V|) (L1-resident for the scaled FP16 load right after).
@@ -453,9 +533,9 @@ __global__ void __launch_bounds__(128) encoder_attention_tc_kernel(EncoderAttnAr
 
         float kmax = fmaxf(fmaxf(s_kmax[0], s_kmax[1]), fmaxf(s_kmax[2], s_kmax[3]));
         float vmax = fmaxf(fmaxf(s_vmax[0], s_vmax[1]), fmaxf(s_vmax[2], s_vmax[3]));
-        const float k_s = (kmax > 1e-30f) ? (kmax * (1.f / 16.f)) : 1.f;
+        k_s = (kmax > 1e-30f) ? (kmax * (1.f / 16.f)) : 1.f;
         const float inv_ks = (kmax > 1e-30f) ? (16.f / kmax) : 0.f;
-        const float v_s = (vmax > 1e-30f) ? (vmax * (1.f / 16.f)) : 1.f;
+        v_s = (vmax > 1e-30f) ? (vmax * (1.f / 16.f)) : 1.f;
         const float inv_vs = (vmax > 1e-30f) ? (16.f / vmax) : 0.f;
 
         // Pass 2: load scaled K -> s_k[tj][d] and transposed scaled V -> s_vt[d][tj] (zero-padded).
@@ -473,6 +553,7 @@ __global__ void __launch_bounds__(128) encoder_attention_tc_kernel(EncoderAttnAr
             }
         }
         __syncthreads();
+        }
 
         // S = Q @ K^T -> s_acc[4][4] (16 rows x 32 keys per warp, exact mma16816 C layout).
         float s_acc[4][4];
@@ -622,10 +703,26 @@ __global__ void __launch_bounds__(128) encoder_attention_tc_kernel(EncoderAttnAr
 }
 #endif  // !__HIPCC__
 
+// The tensor-core attention takes this call: full attention, heads of at most 128 values.
+static bool encoder_tc(int heads, int kv_heads, int head_dim, int window, int num_global) {
+    static const bool no_tc = getenv("FLLM_CUDA_NO_ATTN_TC") != nullptr;
+    return !no_tc && window <= 0 && num_global <= 0 && fllm_cc() >= 75 && !fllm_exact_math() && head_dim > 0 && head_dim <= 128 && kv_heads > 0 &&
+           heads % kv_heads == 0;
+}
+static size_t encoder_packed_values(int total_tokens, int kv_heads, int head_dim) {
+    return (size_t)((total_tokens + 31) / 32) * 32 * kv_heads * (head_dim <= 64 ? 64 : 128);
+}
+size_t fllm_attn_encoder_ws_bytes(int total_tokens, int heads, int kv_heads, int head_dim, int window, int num_global) {
+    static const bool no_pack = getenv("FLLM_CUDA_NO_ATTN_PACK") != nullptr;
+    // (up to 64 queries a tile is read once, packing it first would only add work)
+    if (no_pack || total_tokens <= 64 || !encoder_tc(heads, kv_heads, head_dim, window, num_global)) return 0;
+    return 2 * encoder_packed_values(total_tokens, kv_heads, head_dim) * sizeof(__half) + (size_t)((total_tokens + 31) / 32) * kv_heads * sizeof(float2);
+}
+
 int fllm_attn_encoder_launch(cudaStream_t s, const float *q, const float *k, const float *v, float *out,
                              const int32_t *cu_seqlens, int batch_size, int total_tokens,
                              int heads, int kv_heads, int head_dim, float scale, int window,
-                             const int32_t *global_tokens, int num_global) {
+                             const int32_t *global_tokens, int num_global, void *ws, size_t ws_bytes) {
     if (total_tokens <= 0 || heads <= 0 || head_dim <= 0 || head_dim > ENC_MAX_D) {
         return fllm_set_error("invalid dimensions for encoder attention");
     }
@@ -648,14 +745,28 @@ int fllm_attn_encoder_launch(cudaStream_t s, const float *q, const float *k, con
     // Fast bidirectional attention (Z-Image, FLUX, VAE MidAttention).
     if (window <= 0 && num_global <= 0) {
 #if !defined(__HIPCC__)
-        static const bool no_tc = getenv("FLLM_CUDA_NO_ATTN_TC") != nullptr;
-        if (!no_tc && fllm_cc() >= 75 && !fllm_exact_math() && head_dim <= 128 && kv_heads > 0 && (heads % kv_heads) == 0) {
+        if (encoder_tc(heads, kv_heads, head_dim, window, num_global)) {
+            const size_t need = fllm_attn_encoder_ws_bytes(total_tokens, heads, kv_heads, head_dim, window, num_global);
+            const bool packed = need > 0 && ws && ws_bytes >= need;
+            if (packed) {
+                const size_t n = encoder_packed_values(total_tokens, kv_heads, head_dim);
+                __half *kp = static_cast<__half *>(ws), *vp = kp + n;
+                float2 *sc = reinterpret_cast<float2 *>(vp + n);
+                const dim3 tiles((total_tokens + 31) / 32, kv_heads);
+                if (head_dim <= 64) encoder_pack_kv_kernel<64><<<tiles, 128, 0, s>>>(a, kp, vp, sc);
+                else encoder_pack_kv_kernel<128><<<tiles, 128, 0, s>>>(a, kp, vp, sc);
+                a.kp = kp;
+                a.vp = vp;
+                a.kv_scale = sc;
+            }
             constexpr int BR = 64;
             dim3 grid((total_tokens + BR - 1) / BR, heads);
             if (head_dim <= 64) {
-                encoder_attention_tc_kernel<64><<<grid, 128, 0, s>>>(a);
+                if (packed) encoder_attention_tc_kernel<64, true><<<grid, 128, 0, s>>>(a);
+                else encoder_attention_tc_kernel<64, false><<<grid, 128, 0, s>>>(a);
             } else {
-                encoder_attention_tc_kernel<128><<<grid, 128, 0, s>>>(a);
+                if (packed) encoder_attention_tc_kernel<128, true><<<grid, 128, 0, s>>>(a);
+                else encoder_attention_tc_kernel<128, false><<<grid, 128, 0, s>>>(a);
             }
             cudaError_t status = cudaGetLastError();
             if (status != cudaSuccess) {

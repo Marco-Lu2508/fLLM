@@ -147,9 +147,10 @@ int fllm_spec_verify_launch(cudaStream_t s, const int32_t *draft, const int32_t 
 int fllm_attn_encoder_launch(cudaStream_t s, const float *q, const float *k, const float *v, float *out,
                              const int32_t *cu_seqlens, int batch_size, int total_tokens,
                              int heads, int kv_heads, int head_dim, float scale, int window,
-                             const int32_t *global_tokens, int num_global) {
+                             const int32_t *global_tokens, int num_global, void *ws, size_t ws_bytes) {
     return fllm_set_error("this kernel needs an NVIDIA GPU");
 }
+size_t fllm_attn_encoder_ws_bytes(int, int, int, int, int, int) { return 0; }
 
 // C entry points of the NVIDIA-only paths (narrow activations, Marlin small-m, PDL) that the Rust backend declares; AMD builds answer "unsupported".
 extern "C" {
