@@ -189,6 +189,7 @@ pub fn unpatchify(x: &[f32], c_patches: usize, t: usize, h: usize, w: usize, p: 
 }
 
 /// Exact `AvgDown3D` shortcut used by Wan2.2 residual encoder blocks.
+#[allow(clippy::too_many_arguments)]
 fn avg_down_3d(
     x: &[f32],
     in_c: usize,
@@ -903,6 +904,7 @@ impl WanVae {
             cur = Self::run_resblock_cpu(&self.mid_res1, &cur, t, h, w, &mut cache, &mut idx);
 
             for ub in &self.up_blocks {
+                let x_copy = ub.dup_up.map(|_| (cur.clone(), t, h, w));
                 for rb in &ub.resnets {
                     cur = Self::run_resblock_cpu(rb, &cur, t, h, w, &mut cache, &mut idx);
                     c = rb.conv2.c_out;
@@ -911,6 +913,12 @@ impl WanVae {
                     let (next, nc) = Self::run_upsampler_cpu(up, &cur, c, &mut t, &mut h, &mut w, &mut cache, &mut idx);
                     cur = next;
                     c = nc;
+                }
+                if let (Some((in_c, out_c, ft, fs)), Some((xc, ti, hi, wi))) = (ub.dup_up, x_copy) {
+                    let sc = dup_up_3d(&xc, in_c, out_c, ti, hi, wi, ft, fs, i == 0);
+                    for (d, s) in cur.iter_mut().zip(sc.iter()) {
+                        *d += *s;
+                    }
                 }
             }
 
@@ -938,6 +946,11 @@ impl WanVae {
             }
             t_cur += ct;
         }
+        if let Some(p) = self.config.patch_size {
+            if p > 1 {
+                video = unpatchify(&video, out_c, total_t, h_out, w_out, p);
+            }
+        }
         for v in &mut video {
             *v = v.clamp(-1.0, 1.0);
         }
@@ -962,7 +975,10 @@ impl WanVae {
         // Spatial overlap-blend tiling so 832x480x81 fits easily in memory.
         let step_h = (tile_lat_h / 2).max(1);
         let step_w = (tile_lat_w / 2).max(1);
-        let out_c = self.conv_out.c_out;
+        let out_c = match self.config.patch_size {
+            Some(p) if p > 1 => self.conv_out.c_out / (p * p),
+            _ => self.conv_out.c_out,
+        };
         let out_h = h_lat * sf;
         let out_w = w_lat * sf;
         let out_t = 1 + (t_lat - 1) * self.config.scale_factor_temporal;
@@ -1430,6 +1446,7 @@ impl WanVaeEncoder {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run_downsampler_cpu(
         ds: &Downsampler,
         x: &[f32],

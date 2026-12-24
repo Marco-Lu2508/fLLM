@@ -295,6 +295,42 @@ impl WanPipeline {
         cancel: &AtomicBool,
         progress: &mut dyn FnMut(VideoProgress),
     ) -> Result<(Vec<f32>, Vec<f32>, VideoStageTimings), String> {
+        self.generate_raw_with_ids_i2v(
+            pos_ids,
+            neg_ids,
+            init_latents,
+            t_lat,
+            h_lat,
+            w_lat,
+            steps,
+            guidance_scale,
+            None,
+            plan,
+            device_state,
+            tracker,
+            cancel,
+            progress,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_raw_with_ids_i2v(
+        &self,
+        pos_ids: &[u32],
+        neg_ids: &[u32],
+        init_latents: &[f32],
+        t_lat: usize,
+        h_lat: usize,
+        w_lat: usize,
+        steps: usize,
+        guidance_scale: f32,
+        cond_first_frame: Option<&[f32]>,
+        plan: &VideoMemoryPlan,
+        device_state: &mut DeviceState,
+        tracker: &Mutex<DeviceTracker>,
+        cancel: &AtomicBool,
+        progress: &mut dyn FnMut(VideoProgress),
+    ) -> Result<(Vec<f32>, Vec<f32>, VideoStageTimings), String> {
         let t_total = Instant::now();
         let mut timings = VideoStageTimings::default();
 
@@ -344,6 +380,27 @@ impl WanPipeline {
                 .map(|r| r * self.scheduler_cfg.num_train_timesteps as f64);
             let use_cfg = (guidance_scale - 1.0).abs() > 1e-6;
             let mut latents = init_latents.to_vec();
+            let hw_lat = h_lat * w_lat;
+            let z_dim = self.vae.config.z_dim;
+            let pin_first_frame = |buf: &mut [f32], z0: &[f32]| {
+                for c in 0..z_dim {
+                    let dst = c * t_lat * hw_lat;
+                    let src = c * hw_lat;
+                    buf[dst..dst + hw_lat].copy_from_slice(&z0[src..src + hw_lat]);
+                }
+            };
+            if let Some(z0) = cond_first_frame {
+                if z0.len() != z_dim * hw_lat {
+                    return Err(format!(
+                        "cond_first_frame expected {} elements, got {}",
+                        z_dim * hw_lat,
+                        z0.len()
+                    ));
+                }
+                pin_first_frame(&mut latents, z0);
+            }
+            let [_, ph, pw] = self.transformer.config.patch_size;
+            let first_frame_tokens = (h_lat / ph) * (w_lat / pw);
 
             {
                 let mut session = BackendSession::new(device_state, tracker);
@@ -408,8 +465,17 @@ impl WanPipeline {
                         &self.transformer
                     };
                     let pkv = pos_kv.as_ref().unwrap();
+                    let make_ts_vec = || {
+                        let mut ts_vec = vec![ts; rope.tokens];
+                        if cond_first_frame.is_some() {
+                            for v in ts_vec.iter_mut().take(first_frame_tokens) {
+                                *v = 0.0;
+                            }
+                        }
+                        ts_vec
+                    };
                     let noise_pos = if self.expand_timesteps {
-                        let ts_vec = vec![ts; rope.tokens];
+                        let ts_vec = make_ts_vec();
                         active_tr.forward_dev_expanded_with_cached_kv(
                             &mut session, &latents, t_lat, h_lat, w_lat, &ts_vec, &rope, pkv,
                         )?
@@ -420,7 +486,7 @@ impl WanPipeline {
                     };
                     let noise_pred = if let Some(ref nkv) = neg_kv {
                         let noise_neg = if self.expand_timesteps {
-                            let ts_vec = vec![ts; rope.tokens];
+                            let ts_vec = make_ts_vec();
                             active_tr.forward_dev_expanded_with_cached_kv(
                                 &mut session, &latents, t_lat, h_lat, w_lat, &ts_vec, &rope, nkv,
                             )?
@@ -438,6 +504,9 @@ impl WanPipeline {
                         noise_pos
                     };
                     latents = scheduler.step(&noise_pred, &latents)?;
+                    if let Some(z0) = cond_first_frame {
+                        pin_first_frame(&mut latents, z0);
+                    }
                     progress(VideoProgress {
                         stage: "denoise",
                         step: step_i + 1,
@@ -590,11 +659,49 @@ impl VideoPipeline for WanPipeline {
             }
         };
 
+        let cond_first_frame: Option<Vec<f32>> = match req.image.as_deref() {
+            Some(img_bytes) => {
+                let enc = self.vae_encoder.as_ref().ok_or_else(|| {
+                    format!(
+                        "image-to-video requires a Wan2.2-TI2V model with a VAE encoder (loaded family: {})",
+                        self.family()
+                    )
+                })?;
+                let decoded = image::load_from_memory(img_bytes)
+                    .map_err(|e| format!("failed to decode input image for I2V: {e}"))?;
+                let rgb = if decoded.width() as usize == req.width && decoded.height() as usize == req.height {
+                    decoded.to_rgb8()
+                } else {
+                    decoded
+                        .resize_exact(
+                            req.width as u32,
+                            req.height as u32,
+                            image::imageops::FilterType::Triangle,
+                        )
+                        .to_rgb8()
+                };
+                let hw = req.height * req.width;
+                let mut planar = vec![0.0f32; 3 * hw];
+                for y in 0..req.height {
+                    for x in 0..req.width {
+                        let p = rgb.get_pixel(x as u32, y as u32);
+                        let i = y * req.width + x;
+                        planar[i] = (p[0] as f32 / 127.5) - 1.0;
+                        planar[hw + i] = (p[1] as f32 / 127.5) - 1.0;
+                        planar[2 * hw + i] = (p[2] as f32 / 127.5) - 1.0;
+                    }
+                }
+                let (mean, _logvar) = enc.encode_cpu(&planar, 1, req.height, req.width);
+                Some(self.vae.config.normalize_latents(&mean, 1, h_lat, w_lat))
+            }
+            None => None,
+        };
+
         let (pos_ids, _) = self.tokenizer.encode(&req.prompt, req.max_sequence_length)?;
         let (neg_ids, _) = self.tokenizer.encode(&req.negative_prompt, req.max_sequence_length)?;
 
         let plan = self.plan_memory(req.width, req.height, req.num_frames, None);
-        let (_, video, mut timings) = self.generate_raw_with_ids(
+        let (_, video, mut timings) = self.generate_raw_with_ids_i2v(
             &pos_ids,
             &neg_ids,
             latents,
@@ -603,6 +710,7 @@ impl VideoPipeline for WanPipeline {
             w_lat,
             req.steps,
             req.guidance_scale,
+            cond_first_frame.as_deref(),
             &plan,
             device_state,
             tracker,

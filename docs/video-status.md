@@ -104,8 +104,16 @@ Overall planned peak on `14.5 GiB` free: **`~4.8–5.0 GiB`** (`~9.5 GiB` headro
 | `Wan-AI/Wan2.2-T2V-A14B-Diffusers` | `transformer` (40L) | 1095 | 1095 | 0 | 0 |
 | `Wan-AI/Wan2.2-T2V-A14B-Diffusers` | `transformer_2` (40L) | 1095 | 1095 | 0 | 0 |
 
+### Milestone (2) — Wan2.2-TI2V-5B (`Wan-AI/Wan2.2-TI2V-5B-Diffusers`)
+
+- **Implemented & proven on CPU fixtures (`rust/engine/testdata/wan22_tiny/`):**
+  - `AutoencoderKLWan` residual decoder (`is_residual=true`, `patch_size=2`, `DupUp3D`, singular `upsampler.*`, `unpatchify`) on both `decode_full_cpu` and `decode_full_dev`, plus tiled `decode_cpu` channel accounting.
+  - `WanVaeEncoder` (`patchify`, `AvgDown3D`, `quant_conv`) wired into `WanPipeline::generate` for real image-to-video (`req.image` decoded via `image` crate, resized to target size, normalized, pinned at latent frame 0).
+  - `expand_timesteps` per-token modulation (`forward_cpu_expanded`, `forward_dev_expanded_with_cached_kv`) with `t=0` pinned for frame 0 tokens on I2V.
+  - Tests green (`<= 1e-4` rel vs `diffusers 0.43.0`): `wan22_transformer_expand_timesteps_matches_diffusers_fixture`, `wan22_vae_encode_and_residual_decode_match_diffusers_fixture`.
+- **Unverified on hardware:** real-model 5B run on GPU has not been run yet.
+
 ### Next Milestones (Open)
 
-- **Milestone (2):** Wan2.2-TI2V-5B (48 latent channels, `is_residual` VAE + patchify + VAE encoder for I2V, `expand_timesteps` per-token modulation) — in progress (encoder & transformer pass; residual decoder frame mismatch under debug).
 - **Milestone (3):** Single-file loaders (ComfyUI safetensors & GGUF: city96, QuantStack, unsloth) detected from tensor names/shapes + HTTP Range header verification.
-- **Milestone (4):** Wan2.2 A14B two-transformer `boundary_ratio=0.875` keeping only one transformer on device at a time.
+- **Milestone (4):** Wan2.2 A14B two-transformer `boundary_ratio=0.875` keeping only one transformer on device at a time (code already wired in `video_gen/mod.rs`; two-transformer fixture & counting-backend test pending).
