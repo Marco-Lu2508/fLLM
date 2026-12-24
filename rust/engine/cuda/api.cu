@@ -304,6 +304,8 @@ struct FllmStream {
     float *ws;        // scratch for split-KV attention partials
     size_t ws_bytes;
     float *scan_ws = nullptr;  // scratch of the chunk-parallel scan of the recurrent layers (scan.cu), grown on demand
+    void *enc_ws = nullptr;    // packed keys and values of the bidirectional attention (attn_encoder.cu), grown on demand
+    size_t enc_ws_bytes = 0;
     size_t scan_floats = 0;
     void *x16;        // FP16 copy of the activations for the tensor-core GEMM
     size_t x16_bytes;
@@ -449,6 +451,7 @@ void fllm_cuda_stream_destroy(FllmStream *st) {
     for (void *p : st->retired_arenas) cudaFree(p);
     cudaFree(st->ws);
     cudaFree(st->scan_ws);
+    cudaFree(st->enc_ws);
     cudaFree(st->x16);
         st->epoch++;
     cudaFree(st->q4z_io);
@@ -3078,9 +3081,23 @@ int fllm_cuda_attn_encoder(FllmStream *st, const float *q, const float *k, const
     if (num_global > 0 && global_tokens_host != nullptr) {
         if (int e = stage(st, 4, global_tokens_host, (size_t)num_global * sizeof(int32_t), &d_globals)) return e;
     }
+    const size_t need = fllm_attn_encoder_ws_bytes(total_tokens, heads, kv_heads, head_dim, window, num_global);
+    if (need > st->enc_ws_bytes && !st->capture) {
+        CHECK(cudaStreamSynchronize(st->s), "cudaStreamSynchronize");
+        cudaFree(st->enc_ws);
+        st->enc_ws = nullptr;
+        st->enc_ws_bytes = 0;
+        st->epoch++;  // (a captured graph may hold the old pointer)
+        // no memory left: the kernel that converts the tiles per block needs none
+        if (cudaMalloc(&st->enc_ws, need) == cudaSuccess) st->enc_ws_bytes = need;
+        else {
+            cudaGetLastError();
+            st->enc_ws = nullptr;
+        }
+    }
     return fllm_attn_encoder_launch(st->s, q, k, v, out, static_cast<const int32_t *>(d_cu), batch_size,
                                     total_tokens, heads, kv_heads, head_dim, scale, window,
-                                    static_cast<const int32_t *>(d_globals), num_global);
+                                    static_cast<const int32_t *>(d_globals), num_global, st->enc_ws, st->enc_ws_bytes);
 }
 
 // ---------------------------------------------------------------------------
