@@ -373,6 +373,9 @@ impl Stream for CountingStream {
     fn copy_range(&mut self, dst: &mut DeviceBuffer, doff: usize, src: &DeviceBuffer, soff: usize, len: usize) -> Result<(), BackendError> {
         self.inner.copy_range(dst, doff, src, soff, len)
     }
+    fn zero_buffer(&mut self, buf: &mut DeviceBuffer) -> Result<(), BackendError> {
+        self.inner.zero_buffer(buf)
+    }
     fn synchronize(&mut self) -> Result<(), BackendError> {
         self.inner.synchronize()
     }
@@ -435,6 +438,30 @@ impl Stream for CountingStream {
     }
     fn wan_gate_residual_token(&mut self, x: &mut DeviceBuffer, b: &DeviceBuffer, g: &DeviceBuffer, n: usize) -> Result<(), BackendError> {
         self.inner.wan_gate_residual_token(x, b, g, n)
+    }
+    fn wan_conv2d_s2_pad0101(&mut self, out: &mut DeviceBuffer, x: &DeviceBuffer, w: &DeviceBuffer, b: Option<&DeviceBuffer>, ci: usize, h: usize, ww: usize, co: usize) -> Result<(), BackendError> {
+        self.inner.wan_conv2d_s2_pad0101(out, x, w, b, ci, h, ww, co)
+    }
+    fn wan_dup_up_3d(&mut self, out: &mut DeviceBuffer, x: &DeviceBuffer, ic: usize, oc: usize, h: usize, w: usize, ft: usize, fs: usize, df: usize) -> Result<(), BackendError> {
+        self.inner.wan_dup_up_3d(out, x, ic, oc, h, w, ft, fs, df)
+    }
+    fn wan_avg_down_3d(&mut self, out: &mut DeviceBuffer, x: &DeviceBuffer, ic: usize, oc: usize, t: usize, h: usize, w: usize, ft: usize, fs: usize) -> Result<(), BackendError> {
+        self.inner.wan_avg_down_3d(out, x, ic, oc, t, h, w, ft, fs)
+    }
+    fn conv2d_nchw(&mut self, out: &mut DeviceBuffer, x: &DeviceBuffer, w: &DeviceBuffer, b: &DeviceBuffer, ci: usize, h: usize, ww: usize, co: usize, kh: usize, kw: usize, pad: usize) -> Result<(), BackendError> {
+        self.inner.conv2d_nchw(out, x, w, b, ci, h, ww, co, kh, kw, pad)
+    }
+    fn upsample_nearest_2x(&mut self, out: &mut DeviceBuffer, x: &DeviceBuffer, c: usize, h: usize, w: usize) -> Result<(), BackendError> {
+        self.inner.upsample_nearest_2x(out, x, c, h, w)
+    }
+    fn transpose_2d(&mut self, out: &mut DeviceBuffer, x: &DeviceBuffer, rows: usize, cols: usize) -> Result<(), BackendError> {
+        self.inner.transpose_2d(out, x, rows, cols)
+    }
+    fn relative_l1(&mut self, a: &DeviceBuffer, b: &DeviceBuffer, elems: usize) -> Result<f32, BackendError> {
+        self.inner.relative_l1(a, b, elems)
+    }
+    fn norm_then(&mut self, out: &mut DeviceBuffer, x: &DeviceBuffer, w: Option<&DeviceBuffer>, then: crate::backend::NormThen<'_>, rows: usize, dim: usize, eps: f32) -> Result<bool, BackendError> {
+        self.inner.norm_then(out, x, w, then, rows, dim, eps)
     }
     fn attention_paged(&mut self, o: &mut DeviceBuffer, q: &DeviceBuffer, kv: &DeviceKvCache, bt: &[i64], l: &[i64], li: usize, p: &AttentionParams) -> Result<(), BackendError> {
         self.inner.attention_paged(o, q, kv, bt, l, li, p)
@@ -1268,6 +1295,137 @@ fn wan_step_cache_a14b_reset_and_validation() {
         )
         .expect("A14B cached run");
     assert_eq!(reused, 12, "A14B must prime both branches again after transformer switch (16 - 4 = 12)");
+    drop(state);
+    assert_eq!(c.live_buffers.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn wan22_vae_encode_dev_one_upload_one_download_and_no_fallbacks() {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("testdata/wan22_tiny");
+    let enc = super::wan_vae::WanVaeEncoder::load(&dir).expect("load wan22 encoder");
+    let list = safetensors::read_file(&dir.join("reference/reference.safetensors")).expect("read wan22 refs");
+    let ref_of = |name: &str| -> Vec<f32> {
+        let t = list.iter().find(|t| t.name == name).expect(name);
+        tensor_to_f32(t).unwrap()
+    };
+    let img_in = ref_of("img_in");
+    let mean_ref = ref_of("enc_mean");
+    let norm_ref = ref_of("enc_norm");
+
+    let c = Arc::new(Counters::default());
+    let backend: Arc<dyn Backend> = Arc::new(CountingBackend {
+        inner: CpuBackend::new(),
+        c: Arc::clone(&c),
+    });
+    let mut state = DeviceState::open(backend, "counting-cpu").unwrap();
+    let tracker = Mutex::new(DeviceTracker::new("counting-cpu"));
+
+    {
+        let mut session = BackendSession::new(&mut state, &tracker);
+        // Warm up cached encoder weights once so the second call measures pure activation I/O.
+        let (mean0, norm0) = enc.encode_dev(&mut session, &img_in, 1, 16, 16).expect("encode_dev warmup");
+        let (ae_m, re_m) = max_rel_err(&mean0, &mean_ref);
+        assert!(ae_m <= 1e-4 || re_m <= 1e-4, "encode_dev mean mismatch: abs={ae_m:.3e} rel={re_m:.3e}");
+        let (ae_n, re_n) = max_rel_err(&norm0, &norm_ref);
+        assert!(ae_n <= 1e-4 || re_n <= 1e-4, "encode_dev norm mismatch: abs={ae_n:.3e} rel={re_n:.3e}");
+
+        // Second call: ZERO weight uploads, EXACTLY 1 image upload, EXACTLY 1 mean download, ZERO CPU fallbacks!
+        c.reset_io();
+        tracker.lock().unwrap().cpu_fallbacks.clear();
+        let (mean1, norm1) = enc.encode_dev(&mut session, &img_in, 1, 16, 16).expect("encode_dev measured");
+        assert_eq!(c.uploads.load(Ordering::Relaxed), 1, "encode_dev must upload the image exactly once");
+        assert_eq!(c.downloads.load(Ordering::Relaxed), 1, "encode_dev must download the mean exactly once");
+        assert_eq!(c.weight_uploads.load(Ordering::Relaxed), 0);
+        let fbs = tracker.lock().unwrap().cpu_fallbacks.clone();
+        assert!(fbs.is_empty(), "encode_dev recorded CPU fallbacks: {fbs:?}");
+        assert_eq!(mean0, mean1);
+        assert_eq!(norm0, norm1);
+        session.release_prefix("wan_vae_enc.");
+    }
+    drop(state);
+    assert_eq!(c.live_buffers.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn wan_vae_decode_dev_frame_io_and_no_fallbacks() {
+    for (subdir, ref_name, h_lat, w_lat, t_lat, out_frames) in [
+        ("testdata/wan21_tiny", "vae_latents_norm", 4usize, 4usize, 3usize, 5usize),
+        ("testdata/wan22_tiny", "z_norm", 2usize, 2usize, 3usize, 5usize),
+    ] {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(subdir);
+        let vae = WanVae::load_decoder(&dir).expect("load decoder");
+        let list = safetensors::read_file(&dir.join("reference/reference.safetensors")).expect("read refs");
+        let ref_of = |name: &str| -> Vec<f32> {
+            let t = list.iter().find(|t| t.name == name).expect(name);
+            tensor_to_f32(t).unwrap()
+        };
+        let z_norm = ref_of(ref_name);
+        let expected = ref_of("vae_decoded");
+
+        let c = Arc::new(Counters::default());
+        let backend: Arc<dyn Backend> = Arc::new(CountingBackend {
+            inner: CpuBackend::new(),
+            c: Arc::clone(&c),
+        });
+        let mut state = DeviceState::open(backend, "counting-cpu").unwrap();
+        let tracker = Mutex::new(DeviceTracker::new("counting-cpu"));
+
+        {
+            let mut session = BackendSession::new(&mut state, &tracker);
+            // Warm up cached decoder weights once.
+            let out0 = vae.decode_dev(&mut session, &z_norm, t_lat, h_lat, w_lat, false).expect("decode_dev warmup");
+            let (ae, re) = max_rel_err(&out0, &expected);
+            assert!(ae <= 1e-4 || re <= 1e-4, "{subdir} decode_dev mismatch: abs={ae:.3e} rel={re:.3e}");
+
+            c.reset_io();
+            tracker.lock().unwrap().cpu_fallbacks.clear();
+            let _out1 = vae.decode_dev(&mut session, &z_norm, t_lat, h_lat, w_lat, false).expect("decode_dev measured");
+            assert_eq!(
+                c.uploads.load(Ordering::Relaxed),
+                t_lat,
+                "{subdir}: decode_dev must upload exactly 1 latent frame per step ({t_lat})"
+            );
+            assert_eq!(
+                c.downloads.load(Ordering::Relaxed),
+                out_frames,
+                "{subdir}: decode_dev must download exactly 1 finished frame per output frame ({out_frames})"
+            );
+            assert_eq!(c.weight_uploads.load(Ordering::Relaxed), 0);
+            let fbs = tracker.lock().unwrap().cpu_fallbacks.clone();
+            assert!(fbs.is_empty(), "{subdir}: decode_dev recorded CPU fallbacks: {fbs:?}");
+            session.release_prefix("wan_vae.");
+        }
+        drop(state);
+        assert_eq!(c.live_buffers.load(Ordering::Relaxed), 0);
+    }
+}
+
+#[test]
+fn wan_full_pipeline_zero_cpu_fallbacks() {
+    let dir = fixture_dir();
+    let refs = load_ref_f32();
+    let pos_ids: Vec<u32> = load_ref_i32("full_pos_ids").into_iter().map(|v| v as u32).collect();
+    let neg_ids: Vec<u32> = load_ref_i32("full_neg_ids").into_iter().map(|v| v as u32).collect();
+    let init_lat = &refs["full_latents_init"];
+
+    let pipe = WanPipeline::load_dir(&dir, WeightQuant::F32).expect("load wan21_tiny");
+    let plan = pipe.plan_memory(64, 64, 5, None);
+    let c = Arc::new(Counters::default());
+    let backend: Arc<dyn Backend> = Arc::new(CountingBackend {
+        inner: CpuBackend::new(),
+        c: Arc::clone(&c),
+    });
+    let mut state = DeviceState::open(backend, "counting-cpu").unwrap();
+    let tracker = Mutex::new(DeviceTracker::new("counting-cpu"));
+    let cancel = AtomicBool::new(false);
+
+    let (_, _, _, _) = pipe
+        .generate_raw_with_ids_i2v(
+            &pos_ids, &neg_ids, init_lat, 3, 4, 4, 2, 3.5, None, None, &plan, &mut state, &tracker, &cancel, &mut |_| {},
+        )
+        .expect("full pipeline on counting backend");
+    let fbs = tracker.lock().unwrap().cpu_fallbacks.clone();
+    assert!(fbs.is_empty(), "Wan pipeline (text_encoder + transformer + vae) recorded CPU fallbacks: {fbs:?}");
     drop(state);
     assert_eq!(c.live_buffers.load(Ordering::Relaxed), 0);
 }

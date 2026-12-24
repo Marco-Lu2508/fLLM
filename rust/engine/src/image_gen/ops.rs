@@ -2106,6 +2106,187 @@ impl<'a> BackendSession<'a> {
         }
     }
 
+    /// Downsampler spatial conv2d: `ZeroPad2d((0, 1, 0, 1))` followed by `Conv2d(k=3, stride=2, pad=0)`.
+    /// Weights and bias are uploaded once per key and cached on device.
+    #[allow(clippy::too_many_arguments)]
+    pub fn wan_conv2d_s2_pad0101_dev(
+        &mut self,
+        w_key: &str,
+        w_host: &[f32],
+        b_key: &str,
+        b_host: &[f32],
+        x: &DeviceBuffer,
+        c_in: usize,
+        h: usize,
+        w: usize,
+        c_out: usize,
+        out: &mut DeviceBuffer,
+    ) -> Result<(), String> {
+        self.ensure_vec(w_key, w_host)?;
+        let has_bias = !b_host.is_empty();
+        if has_bias {
+            self.ensure_vec(b_key, b_host)?;
+        }
+        let w_buf = self.state.vectors.get(w_key).unwrap();
+        let b_buf = has_bias.then(|| self.state.vectors.get(b_key).unwrap());
+        match self
+            .state
+            .stream
+            .wan_conv2d_s2_pad0101(out, x, w_buf, b_buf, c_in, h, w, c_out)
+        {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                self.record_fallback(&format!("wan_conv2d_s2_pad0101({e})"));
+                let h_out = (h + 1 - 3) / 2 + 1;
+                let w_out = (w + 1 - 3) / 2 + 1;
+                let xh = self.download_f32(x, c_in * h * w)?;
+                let hw = h * w;
+                let mut yh = vec![0.0f32; c_out * h_out * w_out];
+                for oc in 0..c_out {
+                    let b0 = if has_bias { b_host[oc] } else { 0.0 };
+                    for oy in 0..h_out {
+                        for ox in 0..w_out {
+                            let mut sum = b0;
+                            for ic in 0..c_in {
+                                for kh in 0..3 {
+                                    let iy = oy * 2 + kh;
+                                    if iy < h {
+                                        for kw in 0..3 {
+                                            let ix = ox * 2 + kw;
+                                            if ix < w {
+                                                sum += xh[ic * hw + iy * w + ix]
+                                                    * w_host[((oc * c_in + ic) * 3 + kh) * 3 + kw];
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            yh[(oc * h_out + oy) * w_out + ox] = sum;
+                        }
+                    }
+                }
+                self.state
+                    .stream
+                    .upload(out, f32_as_bytes(&yh))
+                    .map_err(|ue| format!("upload fallback: {ue}"))
+            }
+        }
+    }
+
+    /// Wan2.2 residual upsampler shortcut gather for one output frame `df` in `0..ft` (input `t = 1`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn wan_dup_up_3d_dev(
+        &mut self,
+        x: &DeviceBuffer,
+        in_c: usize,
+        out_c: usize,
+        h: usize,
+        w: usize,
+        ft: usize,
+        fs: usize,
+        df: usize,
+        out: &mut DeviceBuffer,
+    ) -> Result<(), String> {
+        match self
+            .state
+            .stream
+            .wan_dup_up_3d(out, x, in_c, out_c, h, w, ft, fs, df)
+        {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                self.record_fallback(&format!("wan_dup_up_3d({e})"));
+                let factor = ft * fs * fs;
+                let repeats = (out_c * factor) / in_c;
+                let ho = h * fs;
+                let wo = w * fs;
+                let xh = self.download_f32(x, in_c * h * w)?;
+                let mut yh = vec![0.0f32; out_c * ho * wo];
+                for oc in 0..out_c {
+                    for oh in 0..ho {
+                        let ih = oh / fs;
+                        let dh = oh - ih * fs;
+                        for ow in 0..wo {
+                            let iw = ow / fs;
+                            let dw = ow - iw * fs;
+                            let rep_idx = (((oc * ft + df) * fs + dh) * fs) + dw;
+                            let ic = rep_idx / repeats;
+                            yh[(oc * ho + oh) * wo + ow] = xh[(ic * h + ih) * w + iw];
+                        }
+                    }
+                }
+                self.state
+                    .stream
+                    .upload(out, f32_as_bytes(&yh))
+                    .map_err(|ue| format!("upload fallback: {ue}"))
+            }
+        }
+    }
+
+    /// Wan2.2 residual downsampler shortcut gather-average across `[in_c, t, h, w]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn wan_avg_down_3d_dev(
+        &mut self,
+        x: &DeviceBuffer,
+        in_c: usize,
+        out_c: usize,
+        t: usize,
+        h: usize,
+        w: usize,
+        ft: usize,
+        fs: usize,
+        out: &mut DeviceBuffer,
+    ) -> Result<(), String> {
+        match self
+            .state
+            .stream
+            .wan_avg_down_3d(out, x, in_c, out_c, t, h, w, ft, fs)
+        {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                self.record_fallback(&format!("wan_avg_down_3d({e})"));
+                let factor = ft * fs * fs;
+                let pad_t = (ft - (t % ft)) % ft;
+                let to = (t + pad_t) / ft;
+                let ho = h / fs;
+                let wo = w / fs;
+                let group_size = (in_c * factor) / out_c;
+                let inv_g = 1.0 / group_size as f32;
+                let fs2 = fs * fs;
+                let xh = self.download_f32(x, in_c * t * h * w)?;
+                let mut yh = vec![0.0f32; out_c * to * ho * wo];
+                for oc in 0..out_c {
+                    let base_flat = oc * group_size;
+                    for ot in 0..to {
+                        for oh in 0..ho {
+                            for ow in 0..wo {
+                                let mut sum = 0.0f32;
+                                for g in 0..group_size {
+                                    let flat = base_flat + g;
+                                    let ic = flat / factor;
+                                    let rem1 = flat - ic * factor;
+                                    let df = rem1 / fs2;
+                                    let rem2 = rem1 - df * fs2;
+                                    let dh = rem2 / fs;
+                                    let dw = rem2 - dh * fs;
+                                    let st = ot * ft + df;
+                                    if st >= pad_t {
+                                        let lt = st - pad_t;
+                                        sum += xh[((ic * t + lt) * h + oh * fs + dh) * w + ow * fs + dw];
+                                    }
+                                }
+                                yh[((oc * to + ot) * ho + oh) * wo + ow] = sum * inv_g;
+                            }
+                        }
+                    }
+                }
+                self.state
+                    .stream
+                    .upload(out, f32_as_bytes(&yh))
+                    .map_err(|ue| format!("upload fallback: {ue}"))
+            }
+        }
+    }
+
     /// Device-resident in-place broadcast row add using a cached host vector.
     pub fn row_add_cached_dev(
         &mut self,

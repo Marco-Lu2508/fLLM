@@ -3875,6 +3875,56 @@ pub trait Stream: Send {
         Err(BackendError::UnsupportedOperation("wan_gate_residual_token".into()))
     }
 
+    /// Downsampler spatial conv2d: `ZeroPad2d((0, 1, 0, 1))` followed by `Conv2d(k=3, stride=2, pad=0)`.
+    #[allow(clippy::too_many_arguments)]
+    fn wan_conv2d_s2_pad0101(
+        &mut self,
+        _out: &mut DeviceBuffer,
+        _x: &DeviceBuffer,
+        _weight: &DeviceBuffer,
+        _bias: Option<&DeviceBuffer>,
+        _c_in: usize,
+        _h: usize,
+        _w: usize,
+        _c_out: usize,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::UnsupportedOperation("wan_conv2d_s2_pad0101".into()))
+    }
+
+    /// Wan2.2 residual upsampler shortcut gather for one output frame `df` in `0..ft` (input `t = 1`).
+    #[allow(clippy::too_many_arguments)]
+    fn wan_dup_up_3d(
+        &mut self,
+        _out: &mut DeviceBuffer,
+        _x: &DeviceBuffer,
+        _in_c: usize,
+        _out_c: usize,
+        _h: usize,
+        _w: usize,
+        _ft: usize,
+        _fs: usize,
+        _df: usize,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::UnsupportedOperation("wan_dup_up_3d".into()))
+    }
+
+    /// Wan2.2 residual downsampler shortcut gather-average across `[in_c, t, h, w]`.
+    #[allow(clippy::too_many_arguments)]
+    fn wan_avg_down_3d(
+        &mut self,
+        _out: &mut DeviceBuffer,
+        _x: &DeviceBuffer,
+        _in_c: usize,
+        _out_c: usize,
+        _t: usize,
+        _h: usize,
+        _w: usize,
+        _ft: usize,
+        _fs: usize,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::UnsupportedOperation("wan_avg_down_3d".into()))
+    }
+
     /// Row `r` reads the keys and values of positions `..lengths[r]` through block table row
     /// `r` of `block_tables`; the caller has already stored the current position with
     /// [`Stream::kv_cache_write`]. Prefill passes one row per token with increasing lengths.

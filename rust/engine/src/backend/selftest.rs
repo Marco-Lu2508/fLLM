@@ -90,7 +90,7 @@ pub const GROUPS: &[(&str, &str)] = &[
     ("fuse", "fused decode kernels against the unfused sequence: residual add + norm (+ activation conversion), rotary + cache write, gated activation + int8 quantization"),
     ("encoder", "bidirectional variable-length encoder attention, ModernBERT local/global window, pooling"),
     ("image", "image_gen primitives: attn_encoder_causal, adaln_modulate, tanh_gate_residual, conv2d_nchw, group_norm_nchw, upsample_nearest_2x, copy_range, transpose_2d, relative_l1, row_add_broadcast, row_gate_residual, quick_gelu, attn_bias; fast pass: weights uploaded for matrix products only, scaled 16-bit products, tensor-core attention and convolution, timing"),
-    ("video", "video_gen primitives (checked in both exact and fast passes): wan_rope_3d, wan_attn_cross, wan_rms_norm_channel, wan_modulate_token, wan_gate_residual_token"),
+    ("video", "video_gen primitives (checked in both exact and fast passes): wan_rope_3d, wan_attn_cross, wan_rms_norm_channel, wan_modulate_token, wan_gate_residual_token, wan_conv2d_s2_pad0101, wan_dup_up_3d, wan_avg_down_3d"),
     ("prefill", "CUDA prompt speed-ups: per-step attention cache, norm and attention FP16 fusions, Marlin M tail (each variant against the plain one)"),
     ("actdtype", "CUDA narrow activations (FLLM_ACT_DTYPE f16/bf16): norm, residual, GLU, rope, KV write, Marlin GEMM, FFN chain, attention against the FP32 pipeline"),
     ("smallm", "CUDA Marlin small-M GEMV (1 to 4 rows) against the Marlin GEMM and the reference; prints us per call of both"),
@@ -4310,6 +4310,24 @@ impl<'a> Tester<'a> {
             let r = self.vid_gate_residual_token(count);
             self.record("wan_gate_residual_token", &format!("n={count}"), r);
         }
+
+        // 7. wan_conv2d_s2_pad0101 (Wan VAE downsampler ZeroPad2d((0,1,0,1)) + Conv2d stride=2)
+        for (c_in, c_out, h, w) in [(8, 12, 8, 8), (12, 16, 17, 13), (16, 24, 32, 24)] {
+            let r = self.vid_conv2d_s2_pad0101(c_in, c_out, h, w);
+            self.record("wan_conv2d_s2_pad0101", &format!("ci={c_in} co={c_out} {h}x{w}"), r);
+        }
+
+        // 8. wan_dup_up_3d (Wan2.2 residual upsampler shortcut gather)
+        for (in_c, out_c, h, w, ft, fs, df) in [(8, 4, 4, 5, 2, 2, 0), (16, 4, 4, 4, 2, 2, 1), (8, 4, 3, 4, 1, 2, 0)] {
+            let r = self.vid_dup_up_3d(in_c, out_c, h, w, ft, fs, df);
+            self.record("wan_dup_up_3d", &format!("ci={in_c} co={out_c} {h}x{w} ft={ft} fs={fs} df={df}"), r);
+        }
+
+        // 9. wan_avg_down_3d (Wan2.2 residual downsampler shortcut gather-average)
+        for (in_c, out_c, t, h, w, ft, fs) in [(4, 8, 1, 8, 8, 2, 2), (4, 8, 4, 8, 8, 2, 2), (4, 8, 1, 6, 8, 1, 2)] {
+            let r = self.vid_avg_down_3d(in_c, out_c, t, h, w, ft, fs);
+            self.record("wan_avg_down_3d", &format!("ci={in_c} co={out_c} t={t} {h}x{w} ft={ft} fs={fs}"), r);
+        }
     }
 
     /// Times of the real Wan2.1 832x480x81 video kernels in the fast pass (on GPU devices or when FLLM_SELFTEST_BENCH=1).
@@ -4768,6 +4786,167 @@ impl<'a> Tester<'a> {
             let gb = put(backend, stream, &gate)?;
             timed(ms, stream, |s| s.wan_gate_residual_token(&mut xb, &bb, &gb, count))?;
             get(stream, &xb, count)
+        };
+        let (device, cpu, ms) = self.both(&op)?;
+        let tol = 1e-5;
+        Ok(Outcome {
+            device: worst(&device, &want, &err_scale),
+            cpu: worst(&cpu, &want, &err_scale),
+            tol,
+            cpu_tol: tol,
+            ms,
+        })
+    }
+
+    fn vid_conv2d_s2_pad0101(&mut self, c_in: usize, c_out: usize, h: usize, w: usize) -> Result<Outcome, BackendError> {
+        let h_out = (h + 1 - 3) / 2 + 1;
+        let w_out = (w + 1 - 3) / 2 + 1;
+        let x = self.rng.vector(c_in * h * w, 1.0);
+        let weight = self.rng.vector(c_out * c_in * 9, 0.3);
+        let bias = self.rng.vector(c_out, 0.2);
+        let mut want = vec![0.0f64; c_out * h_out * w_out];
+        for oc in 0..c_out {
+            for oy in 0..h_out {
+                for ox in 0..w_out {
+                    let mut sum = f64::from(bias[oc]);
+                    for ic in 0..c_in {
+                        for kh in 0..3 {
+                            let iy = oy * 2 + kh;
+                            if iy < h {
+                                for kw in 0..3 {
+                                    let ix = ox * 2 + kw;
+                                    if ix < w {
+                                        sum += f64::from(x[(ic * h + iy) * w + ix])
+                                            * f64::from(weight[((oc * c_in + ic) * 3 + kh) * 3 + kw]);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    want[(oc * h_out + oy) * w_out + ox] = sum;
+                }
+            }
+        }
+        let err_scale: Vec<f64> = want.iter().map(|&v| v.abs().max(1.0)).collect();
+        let out_n = want.len();
+        let op = |backend: &dyn Backend, stream: &mut dyn Stream, ms: &mut f64| -> Result<Vec<f32>, BackendError> {
+            let xb = put(backend, stream, &x)?;
+            let wb = put(backend, stream, &weight)?;
+            let bb = put(backend, stream, &bias)?;
+            let mut ob = backend.allocate_buffer(out_n * 4)?;
+            timed(ms, stream, |s| s.wan_conv2d_s2_pad0101(&mut ob, &xb, &wb, Some(&bb), c_in, h, w, c_out))?;
+            get(stream, &ob, out_n)
+        };
+        let (device, cpu, ms) = self.both(&op)?;
+        let tol = 1e-4;
+        Ok(Outcome {
+            device: worst(&device, &want, &err_scale),
+            cpu: worst(&cpu, &want, &err_scale),
+            tol,
+            cpu_tol: tol,
+            ms,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn vid_dup_up_3d(
+        &mut self,
+        in_c: usize,
+        out_c: usize,
+        h: usize,
+        w: usize,
+        ft: usize,
+        fs: usize,
+        df: usize,
+    ) -> Result<Outcome, BackendError> {
+        let x = self.rng.vector(in_c * h * w, 1.0);
+        let factor = ft * fs * fs;
+        let repeats = (out_c * factor) / in_c;
+        let ho = h * fs;
+        let wo = w * fs;
+        let mut want = vec![0.0f64; out_c * ho * wo];
+        for oc in 0..out_c {
+            for oh in 0..ho {
+                let ih = oh / fs;
+                let dh = oh % fs;
+                for ow in 0..wo {
+                    let iw = ow / fs;
+                    let dw = ow % fs;
+                    let rep_idx = (((oc * ft + df) * fs + dh) * fs) + dw;
+                    let ic = rep_idx / repeats;
+                    want[(oc * ho + oh) * wo + ow] = f64::from(x[(ic * h + ih) * w + iw]);
+                }
+            }
+        }
+        let err_scale: Vec<f64> = want.iter().map(|&v| v.abs().max(1.0)).collect();
+        let out_n = want.len();
+        let op = |backend: &dyn Backend, stream: &mut dyn Stream, ms: &mut f64| -> Result<Vec<f32>, BackendError> {
+            let xb = put(backend, stream, &x)?;
+            let mut ob = backend.allocate_buffer(out_n * 4)?;
+            timed(ms, stream, |s| s.wan_dup_up_3d(&mut ob, &xb, in_c, out_c, h, w, ft, fs, df))?;
+            get(stream, &ob, out_n)
+        };
+        let (device, cpu, ms) = self.both(&op)?;
+        let tol = 1e-6;
+        Ok(Outcome {
+            device: worst(&device, &want, &err_scale),
+            cpu: worst(&cpu, &want, &err_scale),
+            tol,
+            cpu_tol: tol,
+            ms,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn vid_avg_down_3d(
+        &mut self,
+        in_c: usize,
+        out_c: usize,
+        t: usize,
+        h: usize,
+        w: usize,
+        ft: usize,
+        fs: usize,
+    ) -> Result<Outcome, BackendError> {
+        let x = self.rng.vector(in_c * t * h * w, 1.0);
+        let factor = ft * fs * fs;
+        let pad_t = (ft - (t % ft)) % ft;
+        let to = (t + pad_t) / ft;
+        let ho = h / fs;
+        let wo = w / fs;
+        let group_size = (in_c * factor) / out_c;
+        let mut want = vec![0.0f64; out_c * to * ho * wo];
+        for oc in 0..out_c {
+            for ot in 0..to {
+                for oh in 0..ho {
+                    for ow in 0..wo {
+                        let mut sum = 0.0f64;
+                        for g in 0..group_size {
+                            let flat = oc * group_size + g;
+                            let ic = flat / factor;
+                            let rem1 = flat % factor;
+                            let df = rem1 / (fs * fs);
+                            let rem2 = rem1 % (fs * fs);
+                            let dh = rem2 / fs;
+                            let dw = rem2 % fs;
+                            let st = ot * ft + df;
+                            if st >= pad_t {
+                                let lt = st - pad_t;
+                                sum += f64::from(x[((ic * t + lt) * h + oh * fs + dh) * w + ow * fs + dw]);
+                            }
+                        }
+                        want[((oc * to + ot) * ho + oh) * wo + ow] = sum / group_size as f64;
+                    }
+                }
+            }
+        }
+        let err_scale: Vec<f64> = want.iter().map(|&v| v.abs().max(1.0)).collect();
+        let out_n = want.len();
+        let op = |backend: &dyn Backend, stream: &mut dyn Stream, ms: &mut f64| -> Result<Vec<f32>, BackendError> {
+            let xb = put(backend, stream, &x)?;
+            let mut ob = backend.allocate_buffer(out_n * 4)?;
+            timed(ms, stream, |s| s.wan_avg_down_3d(&mut ob, &xb, in_c, out_c, t, h, w, ft, fs))?;
+            get(stream, &ob, out_n)
         };
         let (device, cpu, ms) = self.both(&op)?;
         let tol = 1e-5;
@@ -8127,6 +8306,9 @@ mod extra_group_tests {
             "wan_rms_norm_channel",
             "wan_modulate_token",
             "wan_gate_residual_token",
+            "wan_conv2d_s2_pad0101",
+            "wan_dup_up_3d",
+            "wan_avg_down_3d",
         ];
         for fast in [false, true] {
             let filter = Filter::parse(Some("video"), None).unwrap();

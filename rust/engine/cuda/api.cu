@@ -4179,4 +4179,22 @@ int fllm_cuda_wan_gate_residual_token(FllmStream *st, float *x, const float *bra
     return fllm_wan_gate_residual_token_launch(st->s, x, branch, gate, count);
 }
 
+int fllm_cuda_wan_conv2d_s2_pad0101(FllmStream *st, float *out, const float *x, const float *weight,
+                                    const float *bias, int c_in, int h, int w, int c_out) {
+    PREP(st);
+    return fllm_wan_conv2d_s2_pad0101_launch(st->s, out, x, weight, bias, c_in, h, w, c_out);
+}
+
+int fllm_cuda_wan_dup_up_3d(FllmStream *st, float *out, const float *x,
+                            int in_c, int out_c, int h, int w, int ft, int fs, int df) {
+    PREP(st);
+    return fllm_wan_dup_up_3d_launch(st->s, out, x, in_c, out_c, h, w, ft, fs, df);
+}
+
+int fllm_cuda_wan_avg_down_3d(FllmStream *st, float *out, const float *x,
+                              int in_c, int out_c, int t, int h, int w, int ft, int fs) {
+    PREP(st);
+    return fllm_wan_avg_down_3d_launch(st->s, out, x, in_c, out_c, t, h, w, ft, fs);
+}
+
 }  // extern "C"

@@ -1459,6 +1459,41 @@ extern "C" {
         gate: *const f32,
         count: usize,
     ) -> c_int;
+    fn fllm_cuda_wan_conv2d_s2_pad0101(
+        st: *mut RawStream,
+        out: *mut f32,
+        x: *const f32,
+        weight: *const f32,
+        bias: *const f32,
+        c_in: c_int,
+        h: c_int,
+        w: c_int,
+        c_out: c_int,
+    ) -> c_int;
+    fn fllm_cuda_wan_dup_up_3d(
+        st: *mut RawStream,
+        out: *mut f32,
+        x: *const f32,
+        in_c: c_int,
+        out_c: c_int,
+        h: c_int,
+        w: c_int,
+        ft: c_int,
+        fs: c_int,
+        df: c_int,
+    ) -> c_int;
+    fn fllm_cuda_wan_avg_down_3d(
+        st: *mut RawStream,
+        out: *mut f32,
+        x: *const f32,
+        in_c: c_int,
+        out_c: c_int,
+        t: c_int,
+        h: c_int,
+        w: c_int,
+        ft: c_int,
+        fs: c_int,
+    ) -> c_int;
 
 fn fllm_cuda_attention(
         st: *mut RawStream,
@@ -9242,6 +9277,95 @@ impl Stream for CudaStream {
                 dev_ptr(branch)?.cast(),
                 dev_ptr(gate)?.cast(),
                 count,
+            )
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn wan_conv2d_s2_pad0101(
+        &mut self,
+        out: &mut DeviceBuffer,
+        x: &DeviceBuffer,
+        weight: &DeviceBuffer,
+        bias: Option<&DeviceBuffer>,
+        c_in: usize,
+        h: usize,
+        w: usize,
+        c_out: usize,
+    ) -> Result<(), BackendError> {
+        let bias_ptr = match bias {
+            Some(b) => dev_ptr(b)?.cast(),
+            None => std::ptr::null(),
+        };
+        check(unsafe {
+            fllm_cuda_wan_conv2d_s2_pad0101(
+                self.raw,
+                dev_ptr(out)?.cast(),
+                dev_ptr(x)?.cast(),
+                dev_ptr(weight)?.cast(),
+                bias_ptr,
+                to_c(c_in, "c_in")?,
+                to_c(h, "h")?,
+                to_c(w, "w")?,
+                to_c(c_out, "c_out")?,
+            )
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn wan_dup_up_3d(
+        &mut self,
+        out: &mut DeviceBuffer,
+        x: &DeviceBuffer,
+        in_c: usize,
+        out_c: usize,
+        h: usize,
+        w: usize,
+        ft: usize,
+        fs: usize,
+        df: usize,
+    ) -> Result<(), BackendError> {
+        check(unsafe {
+            fllm_cuda_wan_dup_up_3d(
+                self.raw,
+                dev_ptr(out)?.cast(),
+                dev_ptr(x)?.cast(),
+                to_c(in_c, "in_c")?,
+                to_c(out_c, "out_c")?,
+                to_c(h, "h")?,
+                to_c(w, "w")?,
+                to_c(ft, "ft")?,
+                to_c(fs, "fs")?,
+                to_c(df, "df")?,
+            )
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn wan_avg_down_3d(
+        &mut self,
+        out: &mut DeviceBuffer,
+        x: &DeviceBuffer,
+        in_c: usize,
+        out_c: usize,
+        t: usize,
+        h: usize,
+        w: usize,
+        ft: usize,
+        fs: usize,
+    ) -> Result<(), BackendError> {
+        check(unsafe {
+            fllm_cuda_wan_avg_down_3d(
+                self.raw,
+                dev_ptr(out)?.cast(),
+                dev_ptr(x)?.cast(),
+                to_c(in_c, "in_c")?,
+                to_c(out_c, "out_c")?,
+                to_c(t, "t")?,
+                to_c(h, "h")?,
+                to_c(w, "w")?,
+                to_c(ft, "ft")?,
+                to_c(fs, "fs")?,
             )
         })
     }

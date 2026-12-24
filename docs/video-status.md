@@ -170,6 +170,16 @@ for I2V pinned frame 0 + rest, instead of `61.0 GB` per-token).
 - **Implemented:** `VideoJobTracker` on `AppState` with `GET /api/studio/media/video/status` and `POST /api/studio/media/video/cancel` (and idle routes in `server/setup.rs`). Replaced the stale HTTP 501 banners in both Web Studio (`rust/engine/src/webui/{shell.html,create.js}`) and `desktop/native/src/create.rs` with real Wan controls: model preset/path/browse, prompt, negative prompt, size, frames, fps, steps, guidance, seed, quant, output container (`apng` / `avi`), `step_cache`, start image (I2V), live per-step progress polling, cancel button, inline APNG playback, and download/export.
 - **Proven by unit tests:** `server::api::media::tests::video_job_tracker_tracks_progress_cancel_and_finish` and updated `desktop/native/src/create.rs` tests.
 
+### Device-Resident VAE Encoder, Gather Primitives & Zero-Fallback Audit
+
+- **Implemented:** Added `WanVaeEncoder::encode_dev` in `rust/engine/src/video_gen/wan_vae/device.rs` (wired into `WanPipeline::generate`, releasing `wan_vae_enc.` right after encoding) and moved Wan2.2 `dup_up_3d` in `FrameDecoder::up_block` fully onto the device. Added 3 CUDA/HIP/CPU `Backend::Stream` primitives in `cuda/wan_ops.cu` (+ `api.cu`, `fllm_cuda.h`, `fllm_cuda_internal.h`, `backend/{mod,cpu,cuda,selftest}.rs`, `image_gen/ops.rs`): `wan_conv2d_s2_pad0101` (`ZeroPad2d((0,1,0,1))` + stride-2 3×3 conv), `wan_dup_up_3d` (residual upsampler gather), and `wan_avg_down_3d` (residual downsampler gather-average). `wan_causal_conv3d` stays removed.
+- **Proven on CPU fixtures & counting backend:**
+  - `wan22_vae_encode_dev_one_upload_one_download_and_no_fallbacks`: exact parity `<= 1e-4` vs `wan22_tiny` diffusers fixture, **1 upload**, **1 download**, **0 weight uploads**, **0 CPU fallbacks**, 0 leaked buffers.
+  - `wan_vae_decode_dev_frame_io_and_no_fallbacks`: both `wan21_tiny` and `wan22_tiny` residual decoders achieve exact parity `<= 1e-4`, **3 latent frame uploads**, **5 output frame downloads**, **0 weight uploads**, **0 CPU fallbacks**, 0 leaked buffers.
+  - `wan_full_pipeline_zero_cpu_fallbacks`: full `WanPipeline` (UMT5 + transformer + UniPC + causal 3D decoder) records **0 CPU fallbacks**.
+  - `video_gen_ops_checks_pass_on_the_cpu_backend`: all 9 video primitive families pass both exact and fast passes (CUDA kernels compiled/verified on signature checker: `0` mismatches of `349`; GPU run pending).
+- **`*_cpu` reachability audit:** `video_gen/mod.rs` no longer calls `enc.encode_cpu` (now `encode_dev`). `wan_vae/device.rs` no longer calls host `dup_up_3d`. In `image_gen/flux.rs` (`forward_single_cpu`) and `image_gen/z_image.rs` (`forward_cpu`), CPU paths are only entered when no device session is active (CPU-only fallback branch). Remaining `*_cpu` functions in `wan_vae.rs` and `wan_transformer.rs` are only called from unit tests.
+
 ### Open / Hardware Verification Pending
 
 - Real GPU runs on Tesla T4 / L4 / A100 for `selftest-gpu --only video` (including the 1s-warmed `video-bench` timing group), `Wan2.1-T2V-1.3B` `832x480x81` `Q8_0`/`Q4_K`, `Wan2.2-TI2V-5B`, and `Wan2.2-A14B` (this VM has no GPU).

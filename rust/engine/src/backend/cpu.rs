@@ -1931,6 +1931,175 @@ impl Stream for CpuStream {
         write_f32(x, &xf, "wan_gate_residual_token")
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn wan_conv2d_s2_pad0101(
+        &mut self,
+        out: &mut DeviceBuffer,
+        x: &DeviceBuffer,
+        weight: &DeviceBuffer,
+        bias: Option<&DeviceBuffer>,
+        c_in: usize,
+        h: usize,
+        w: usize,
+        c_out: usize,
+    ) -> Result<(), BackendError> {
+        if c_in == 0 || c_out == 0 || h < 2 || w < 2 {
+            return Err(invalid("wan_conv2d_s2_pad0101: invalid dimensions"));
+        }
+        let h_out = (h + 1 - 3) / 2 + 1;
+        let w_out = (w + 1 - 3) / 2 + 1;
+        let xf = read_f32(x)?;
+        let wf = read_f32(weight)?;
+        let bf = match bias {
+            Some(b) => Some(read_f32(b)?),
+            None => None,
+        };
+        if xf.len() < c_in * h * w || wf.len() < c_out * c_in * 9 {
+            return Err(invalid("wan_conv2d_s2_pad0101: buffer too small"));
+        }
+        if let Some(ref b) = bf {
+            if b.len() < c_out {
+                return Err(invalid("wan_conv2d_s2_pad0101: bias buffer too small"));
+            }
+        }
+        let hw = h * w;
+        let mut out_f32 = vec![0.0f32; c_out * h_out * w_out];
+        for oc in 0..c_out {
+            let b0 = bf.as_ref().map_or(0.0, |b| b[oc]);
+            let w_oc = oc * c_in * 9;
+            for oy in 0..h_out {
+                for ox in 0..w_out {
+                    let mut sum = b0;
+                    for ic in 0..c_in {
+                        let x_ic = ic * hw;
+                        let w_ic = w_oc + ic * 9;
+                        for kh in 0..3 {
+                            let iy = oy * 2 + kh;
+                            if iy < h {
+                                for kw in 0..3 {
+                                    let ix = ox * 2 + kw;
+                                    if ix < w {
+                                        sum += xf[x_ic + iy * w + ix] * wf[w_ic + kh * 3 + kw];
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    out_f32[(oc * h_out + oy) * w_out + ox] = sum;
+                }
+            }
+        }
+        write_f32(out, &out_f32, "wan_conv2d_s2_pad0101")
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn wan_dup_up_3d(
+        &mut self,
+        out: &mut DeviceBuffer,
+        x: &DeviceBuffer,
+        in_c: usize,
+        out_c: usize,
+        h: usize,
+        w: usize,
+        ft: usize,
+        fs: usize,
+        df: usize,
+    ) -> Result<(), BackendError> {
+        if in_c == 0 || out_c == 0 || h == 0 || w == 0 || ft == 0 || fs == 0 || df >= ft {
+            return Err(invalid("wan_dup_up_3d: invalid dimensions"));
+        }
+        let factor = ft * fs * fs;
+        if !(out_c * factor).is_multiple_of(in_c) {
+            return Err(invalid("wan_dup_up_3d: out_c * ft * fs * fs must be divisible by in_c"));
+        }
+        let repeats = (out_c * factor) / in_c;
+        let ho = h * fs;
+        let wo = w * fs;
+        let xf = read_f32(x)?;
+        if xf.len() < in_c * h * w {
+            return Err(invalid("wan_dup_up_3d: input buffer too small"));
+        }
+        let mut out_f32 = vec![0.0f32; out_c * ho * wo];
+        for oc in 0..out_c {
+            for oh in 0..ho {
+                let ih = oh / fs;
+                let dh = oh - ih * fs;
+                for ow in 0..wo {
+                    let iw = ow / fs;
+                    let dw = ow - iw * fs;
+                    let rep_idx = (((oc * ft + df) * fs + dh) * fs) + dw;
+                    let ic = rep_idx / repeats;
+                    out_f32[(oc * ho + oh) * wo + ow] = xf[(ic * h + ih) * w + iw];
+                }
+            }
+        }
+        write_f32(out, &out_f32, "wan_dup_up_3d")
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn wan_avg_down_3d(
+        &mut self,
+        out: &mut DeviceBuffer,
+        x: &DeviceBuffer,
+        in_c: usize,
+        out_c: usize,
+        t: usize,
+        h: usize,
+        w: usize,
+        ft: usize,
+        fs: usize,
+    ) -> Result<(), BackendError> {
+        if in_c == 0 || out_c == 0 || t == 0 || h == 0 || w == 0 || ft == 0 || fs == 0
+            || !h.is_multiple_of(fs) || !w.is_multiple_of(fs)
+        {
+            return Err(invalid("wan_avg_down_3d: invalid dimensions"));
+        }
+        let factor = ft * fs * fs;
+        if !(in_c * factor).is_multiple_of(out_c) {
+            return Err(invalid("wan_avg_down_3d: in_c * ft * fs * fs must be divisible by out_c"));
+        }
+        let pad_t = (ft - (t % ft)) % ft;
+        let to = (t + pad_t) / ft;
+        let ho = h / fs;
+        let wo = w / fs;
+        let group_size = (in_c * factor) / out_c;
+        let inv_g = 1.0 / group_size as f32;
+        let fs2 = fs * fs;
+        let xf = read_f32(x)?;
+        if xf.len() < in_c * t * h * w {
+            return Err(invalid("wan_avg_down_3d: input buffer too small"));
+        }
+        let mut out_f32 = vec![0.0f32; out_c * to * ho * wo];
+        for oc in 0..out_c {
+            let base_flat = oc * group_size;
+            for ot in 0..to {
+                for oh in 0..ho {
+                    for ow in 0..wo {
+                        let mut sum = 0.0f32;
+                        for g in 0..group_size {
+                            let flat = base_flat + g;
+                            let ic = flat / factor;
+                            let rem1 = flat - ic * factor;
+                            let df = rem1 / fs2;
+                            let rem2 = rem1 - df * fs2;
+                            let dh = rem2 / fs;
+                            let dw = rem2 - dh * fs;
+                            let st = ot * ft + df;
+                            if st >= pad_t {
+                                let lt = st - pad_t;
+                                let ih = oh * fs + dh;
+                                let iw = ow * fs + dw;
+                                sum += xf[((ic * t + lt) * h + ih) * w + iw];
+                            }
+                        }
+                        out_f32[((oc * to + ot) * ho + oh) * wo + ow] = sum * inv_g;
+                    }
+                }
+            }
+        }
+        write_f32(out, &out_f32, "wan_avg_down_3d")
+    }
+
 fn attention_paged(
         &mut self,
         out: &mut DeviceBuffer,

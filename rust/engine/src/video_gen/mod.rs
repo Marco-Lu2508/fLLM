@@ -792,8 +792,13 @@ impl VideoPipeline for WanPipeline {
                         planar[2 * hw + i] = (p[2] as f32 / 127.5) - 1.0;
                     }
                 }
-                let (mean, _logvar) = enc.encode_cpu(&planar, 1, req.height, req.width);
-                Some(self.vae.config.normalize_latents(&mean, 1, h_lat, w_lat))
+                let (_mean, norm) = {
+                    let mut session = BackendSession::new(device_state, tracker);
+                    let res = enc.encode_dev(&mut session, &planar, 1, req.height, req.width);
+                    session.release_prefix("wan_vae_enc.");
+                    res?
+                };
+                Some(norm)
             }
             None => None,
         };

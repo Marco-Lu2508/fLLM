@@ -168,6 +168,103 @@ __global__ void wan_gate_residual_token_kernel(float *__restrict__ x, const floa
     }
 }
 
+// 6. Downsampler spatial conv2d: ZeroPad2d((0, 1, 0, 1)) followed by Conv2d(k=3x3, stride=2, pad=0).
+//    x [c_in, h, w], weight [c_out, c_in, 3, 3], bias [c_out], out [c_out, h_out, w_out].
+__global__ void wan_conv2d_s2_pad0101_kernel(
+    const float *__restrict__ x, const float *__restrict__ weight, const float *__restrict__ bias,
+    float *__restrict__ out, int c_in, int h, int w, int c_out, int h_out, int w_out) {
+    const size_t total = (size_t)c_out * h_out * w_out;
+    const size_t hw = (size_t)h * w;
+    for (size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x; idx < total; idx += (size_t)gridDim.x * blockDim.x) {
+        const int ox = (int)(idx % w_out);
+        const size_t tmp = idx / w_out;
+        const int oy = (int)(tmp % h_out);
+        const int oc = (int)(tmp / h_out);
+        float sum = bias ? bias[oc] : 0.0f;
+        const size_t w_oc = (size_t)oc * c_in * 9;
+        for (int ic = 0; ic < c_in; ++ic) {
+            const float *xp = x + (size_t)ic * hw;
+            const float *wp = weight + w_oc + (size_t)ic * 9;
+            #pragma unroll
+            for (int kh = 0; kh < 3; ++kh) {
+                const int iy = oy * 2 + kh;
+                if (iy < h) {
+                    const float *row = xp + (size_t)iy * w;
+                    #pragma unroll
+                    for (int kw = 0; kw < 3; ++kw) {
+                        const int ix = ox * 2 + kw;
+                        if (ix < w) {
+                            sum += row[ix] * wp[kh * 3 + kw];
+                        }
+                    }
+                }
+            }
+        }
+        out[idx] = sum;
+    }
+}
+
+// 7. Wan2.2 residual upsampler shortcut gather (single input frame t=1, output frame df in 0..ft):
+//    out [out_c, h * fs, w * fs] gathered from x [in_c, h, w].
+__global__ void wan_dup_up_3d_kernel(
+    const float *__restrict__ x, float *__restrict__ out,
+    int in_c, int out_c, int h, int w, int ft, int fs, int df, int repeats) {
+    const int ho = h * fs;
+    const int wo = w * fs;
+    const size_t total = (size_t)out_c * ho * wo;
+    for (size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x; idx < total; idx += (size_t)gridDim.x * blockDim.x) {
+        const int ow = (int)(idx % wo);
+        const size_t tmp = idx / wo;
+        const int oh = (int)(tmp % ho);
+        const int oc = (int)(tmp / ho);
+        const int ih = oh / fs;
+        const int dh = oh - ih * fs;
+        const int iw = ow / fs;
+        const int dw = ow - iw * fs;
+        const int rep_idx = (((oc * ft + df) * fs + dh) * fs) + dw;
+        const int ic = rep_idx / repeats;
+        out[idx] = x[((size_t)ic * h + ih) * w + iw];
+    }
+}
+
+// 8. Wan2.2 residual downsampler shortcut gather-average:
+//    out [out_c, to, ho, wo] averaged from x [in_c, t, h, w] with leading zero-pad pad_t = (ft - t % ft) % ft.
+__global__ void wan_avg_down_3d_kernel(
+    const float *__restrict__ x, float *__restrict__ out,
+    int in_c, int out_c, int t, int h, int w, int ft, int fs, int pad_t, int to, int ho, int wo, int group_size) {
+    const size_t total = (size_t)out_c * to * ho * wo;
+    const int factor = ft * fs * fs;
+    const int fs2 = fs * fs;
+    const float inv_g = 1.0f / (float)group_size;
+    for (size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x; idx < total; idx += (size_t)gridDim.x * blockDim.x) {
+        const int ow = (int)(idx % wo);
+        size_t tmp = idx / wo;
+        const int oh = (int)(tmp % ho);
+        tmp /= ho;
+        const int ot = (int)(tmp % to);
+        const int oc = (int)(tmp / to);
+        float sum = 0.0f;
+        const int base_flat = oc * group_size;
+        for (int g = 0; g < group_size; ++g) {
+            const int flat = base_flat + g;
+            const int ic = flat / factor;
+            const int rem1 = flat - ic * factor;
+            const int df = rem1 / fs2;
+            const int rem2 = rem1 - df * fs2;
+            const int dh = rem2 / fs;
+            const int dw = rem2 - dh * fs;
+            const int st = ot * ft + df;
+            if (st >= pad_t) {
+                const int lt = st - pad_t;
+                const int ih = oh * fs + dh;
+                const int iw = ow * fs + dw;
+                sum += x[(((size_t)ic * t + lt) * h + ih) * w + iw];
+            }
+        }
+        out[idx] = sum * inv_g;
+    }
+}
+
 }  // namespace
 
 int fllm_wan_rope_3d_launch(cudaStream_t s, float *x, const float *cos_t, const float *sin_t,
@@ -230,4 +327,57 @@ int fllm_wan_gate_residual_token_launch(cudaStream_t s, float *x, const float *b
     wan_gate_residual_token_kernel<<<grid, 256, 0, s>>>(x, branch, gate, count);
     const cudaError_t e = cudaGetLastError();
     return e == cudaSuccess ? 0 : fllm_set_error("wan_gate_residual_token: %s", cudaGetErrorString(e));
+}
+
+int fllm_wan_conv2d_s2_pad0101_launch(cudaStream_t s, float *out, const float *x, const float *weight,
+                                     const float *bias, int c_in, int h, int w, int c_out) {
+    if (c_in <= 0 || c_out <= 0 || h < 2 || w < 2) {
+        return fllm_set_error("wan_conv2d_s2_pad0101: invalid dimensions");
+    }
+    const int h_out = (h + 1 - 3) / 2 + 1;
+    const int w_out = (w + 1 - 3) / 2 + 1;
+    const size_t total = (size_t)c_out * h_out * w_out;
+    const unsigned grid = (unsigned)((total + 255) / 256 > 65535 ? 65535 : (total + 255) / 256);
+    wan_conv2d_s2_pad0101_kernel<<<grid, 256, 0, s>>>(x, weight, bias, out, c_in, h, w, c_out, h_out, w_out);
+    const cudaError_t e = cudaGetLastError();
+    return e == cudaSuccess ? 0 : fllm_set_error("wan_conv2d_s2_pad0101: %s", cudaGetErrorString(e));
+}
+
+int fllm_wan_dup_up_3d_launch(cudaStream_t s, float *out, const float *x,
+                              int in_c, int out_c, int h, int w, int ft, int fs, int df) {
+    if (in_c <= 0 || out_c <= 0 || h <= 0 || w <= 0 || ft <= 0 || fs <= 0 || df < 0 || df >= ft) {
+        return fllm_set_error("wan_dup_up_3d: invalid dimensions");
+    }
+    const int factor = ft * fs * fs;
+    if ((out_c * factor) % in_c != 0) {
+        return fllm_set_error("wan_dup_up_3d: out_c * ft * fs * fs must be divisible by in_c");
+    }
+    const int repeats = (out_c * factor) / in_c;
+    const size_t total = (size_t)out_c * (h * fs) * (w * fs);
+    const unsigned grid = (unsigned)((total + 255) / 256 > 65535 ? 65535 : (total + 255) / 256);
+    wan_dup_up_3d_kernel<<<grid, 256, 0, s>>>(x, out, in_c, out_c, h, w, ft, fs, df, repeats);
+    const cudaError_t e = cudaGetLastError();
+    return e == cudaSuccess ? 0 : fllm_set_error("wan_dup_up_3d: %s", cudaGetErrorString(e));
+}
+
+int fllm_wan_avg_down_3d_launch(cudaStream_t s, float *out, const float *x,
+                                int in_c, int out_c, int t, int h, int w, int ft, int fs) {
+    if (in_c <= 0 || out_c <= 0 || t <= 0 || h <= 0 || w <= 0 || ft <= 0 || fs <= 0 ||
+        (h % fs) != 0 || (w % fs) != 0) {
+        return fllm_set_error("wan_avg_down_3d: invalid dimensions");
+    }
+    const int factor = ft * fs * fs;
+    if ((in_c * factor) % out_c != 0) {
+        return fllm_set_error("wan_avg_down_3d: in_c * ft * fs * fs must be divisible by out_c");
+    }
+    const int pad_t = (ft - (t % ft)) % ft;
+    const int to = (t + pad_t) / ft;
+    const int ho = h / fs;
+    const int wo = w / fs;
+    const int group_size = (in_c * factor) / out_c;
+    const size_t total = (size_t)out_c * to * ho * wo;
+    const unsigned grid = (unsigned)((total + 255) / 256 > 65535 ? 65535 : (total + 255) / 256);
+    wan_avg_down_3d_kernel<<<grid, 256, 0, s>>>(x, out, in_c, out_c, t, h, w, ft, fs, pad_t, to, ho, wo, group_size);
+    const cudaError_t e = cudaGetLastError();
+    return e == cudaSuccess ? 0 : fllm_set_error("wan_avg_down_3d: %s", cudaGetErrorString(e));
 }
