@@ -131,6 +131,8 @@ struct AppState {
     pub(in crate::server) image_cache: Arc<std::sync::Mutex<crate::image_gen::ImageEngineCache>>,
     /// Cached GPU backend & video pipeline shared across video generation requests.
     pub(in crate::server) video_cache: Arc<std::sync::Mutex<crate::video_gen::VideoEngineCache>>,
+    /// Live per-step progress and cancel handle for `/v1/videos/generations`.
+    pub(in crate::server) video_job: Arc<api::media::VideoJobTracker>,
 }
 
 enum WorkerCommand {
@@ -588,6 +590,7 @@ fn build(runtime: &InferenceRuntime, tokenizer: TokenizerBundle, config: ServerC
         video_cache: Arc::new(std::sync::Mutex::new(
             crate::video_gen::VideoEngineCache::from_runtime_backend(runtime.accelerator_backend()),
         )),
+        video_job: Arc::new(api::media::VideoJobTracker::default()),
     });
     let upload_limit = api::batches::max_upload_bytes();
     // the provider list follows the model FastFlowLM runs on an AMD NPU
@@ -752,6 +755,8 @@ fn build(runtime: &InferenceRuntime, tokenizer: TokenizerBundle, config: ServerC
         .route("/v1/images/generations", post(api::media::images_generations))
         .route("/v1/videos/generations", post(api::media::videos_generations))
         .route("/api/studio/media", get(api::media::list_media))
+        .route("/api/studio/media/video/status", get(api::media::video_job_status))
+        .route("/api/studio/media/video/cancel", post(api::media::video_job_cancel))
         .route(
             "/api/studio/media/file/{name}",
             get(api::media::get_media_file).delete(api::media::delete_media_file),

@@ -7,7 +7,131 @@ use base64::Engine as _;
 use serde_json::{json, Value};
 use std::fs;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Live progress snapshot of the active (or most recent) video generation request.
+#[derive(Debug, Clone, Default)]
+pub(in crate::server) struct VideoJobStatus {
+    pub running: bool,
+    pub stage: String,
+    pub step: usize,
+    pub total_steps: usize,
+    pub started_ms: u64,
+    pub finished_ms: Option<u64>,
+    pub error: Option<String>,
+    pub file: Option<String>,
+    pub url: Option<String>,
+    pub container: Option<String>,
+    pub steps_reused: u32,
+    pub family: Option<String>,
+}
+
+impl VideoJobStatus {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "running": self.running,
+            "stage": self.stage,
+            "step": self.step,
+            "total_steps": self.total_steps,
+            "started_ms": self.started_ms,
+            "finished_ms": self.finished_ms,
+            "error": self.error,
+            "file": self.file,
+            "url": self.url,
+            "container": self.container,
+            "steps_reused": self.steps_reused,
+            "family": self.family,
+        })
+    }
+}
+
+/// Coordinates per-step progress reporting and explicit cancellation for `/v1/videos/generations`.
+#[derive(Default)]
+pub(in crate::server) struct VideoJobTracker {
+    status: Mutex<VideoJobStatus>,
+    cancel: Mutex<Option<Arc<AtomicBool>>>,
+}
+
+impl VideoJobTracker {
+    pub fn begin(&self, total_steps: usize, cancel: Arc<AtomicBool>) {
+        if let Ok(mut c) = self.cancel.lock() {
+            *c = Some(cancel);
+        }
+        if let Ok(mut s) = self.status.lock() {
+            *s = VideoJobStatus {
+                running: true,
+                stage: "loading".to_owned(),
+                step: 0,
+                total_steps,
+                started_ms: now_ms(),
+                ..VideoJobStatus::default()
+            };
+        }
+    }
+
+    pub fn update_progress(&self, stage: &str, step: usize, total_steps: usize) {
+        if let Ok(mut s) = self.status.lock() {
+            s.stage = stage.to_owned();
+            s.step = step;
+            s.total_steps = total_steps;
+        }
+    }
+
+    pub fn finish_ok(&self, file: String, url: String, container: &str, steps_reused: u32, family: &str) {
+        if let Ok(mut c) = self.cancel.lock() {
+            *c = None;
+        }
+        if let Ok(mut s) = self.status.lock() {
+            s.running = false;
+            s.stage = "done".to_owned();
+            s.step = s.total_steps;
+            s.finished_ms = Some(now_ms());
+            s.error = None;
+            s.file = Some(file);
+            s.url = Some(url);
+            s.container = Some(container.to_owned());
+            s.steps_reused = steps_reused;
+            s.family = Some(family.to_owned());
+        }
+    }
+
+    pub fn finish_err(&self, err: String) {
+        if let Ok(mut c) = self.cancel.lock() {
+            *c = None;
+        }
+        if let Ok(mut s) = self.status.lock() {
+            s.running = false;
+            s.stage = "error".to_owned();
+            s.finished_ms = Some(now_ms());
+            s.error = Some(err);
+        }
+    }
+
+    pub fn request_cancel(&self) -> bool {
+        if let Ok(c) = self.cancel.lock() {
+            if let Some(flag) = c.as_ref() {
+                flag.store(true, Ordering::Relaxed);
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn snapshot(&self) -> VideoJobStatus {
+        self.status
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
 
 fn media_dir() -> PathBuf {
     let dir = crate::agent_cli::studio_folder().join("media");
@@ -353,7 +477,9 @@ pub(in crate::server) async fn videos_generations(
         None => None,
     };
     let cache = Arc::clone(&state.video_cache);
-    let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let job = Arc::clone(&state.video_job);
+    let job_worker = Arc::clone(&job);
+    let cancel = Arc::new(AtomicBool::new(false));
     let mut guard_drop = CancelOnDrop::new(Arc::clone(&cancel));
     let cancel_worker = Arc::clone(&cancel);
 
@@ -379,6 +505,7 @@ pub(in crate::server) async fn videos_generations(
         return api_error(StatusCode::BAD_REQUEST, &msg);
     }
 
+    job.begin(steps, Arc::clone(&cancel));
     let res = tokio::task::spawn_blocking(move || {
         crate::image_gen::worker::on_image_thread(move || -> Result<Value, String> {
             let mut cache_guard = cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -387,6 +514,7 @@ pub(in crate::server) async fn videos_generations(
                 &req,
                 &cancel_worker,
                 &mut |p| {
+                    job_worker.update_progress(p.stage, p.step, p.total_steps);
                     if p.stage == "denoise" {
                         tracing::info!(
                             stage = p.stage,
@@ -398,12 +526,17 @@ pub(in crate::server) async fn videos_generations(
                         tracing::info!(stage = p.stage, "video generation stage");
                     }
                 },
-            )?;
+            )
+            .inspect_err(|e| job_worker.finish_err(e.clone()))?;
             let id = format!("vid_{}", new_id("gen"));
             let ext = if out.container == "apng" { "png" } else { "avi" };
             let file_name = format!("{id}.{ext}");
             let file_path = media_dir().join(&file_name);
-            fs::write(&file_path, &out.bytes).map_err(|e| format!("save video: {e}"))?;
+            fs::write(&file_path, &out.bytes).map_err(|e| {
+                let msg = format!("save video: {e}");
+                job_worker.finish_err(msg.clone());
+                msg
+            })?;
             let url = format!("/api/studio/media/file/{file_name}");
             let created = now_secs();
             let meta = json!({
@@ -434,6 +567,7 @@ pub(in crate::server) async fn videos_generations(
                 "file": file_name,
             });
             write_meta(&id, &meta);
+            job_worker.finish_ok(file_name, url, out.container, out.steps_reused, out.family);
             let mut obj = meta.clone();
             if response_format == "b64_json" {
                 obj["b64_json"] = json!(base64::engine::general_purpose::STANDARD.encode(&out.bytes));
@@ -450,9 +584,27 @@ pub(in crate::server) async fn videos_generations(
 
     match res {
         Ok(Ok(payload)) => Json(payload).into_response(),
-        Ok(Err(msg)) => api_error(StatusCode::BAD_REQUEST, &msg),
-        Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+        Ok(Err(msg)) => {
+            job.finish_err(msg.clone());
+            api_error(StatusCode::BAD_REQUEST, &msg)
+        }
+        Err(e) => {
+            let msg = e.to_string();
+            job.finish_err(msg.clone());
+            api_error(StatusCode::INTERNAL_SERVER_ERROR, &msg)
+        }
     }
+}
+
+/// `GET /api/studio/media/video/status`: live per-step progress of the active or most recent video job.
+pub(in crate::server) async fn video_job_status(State(state): State<Arc<AppState>>) -> Response {
+    Json(state.video_job.snapshot().to_json()).into_response()
+}
+
+/// `POST /api/studio/media/video/cancel`: asks the running video generation job to stop cleanly.
+pub(in crate::server) async fn video_job_cancel(State(state): State<Arc<AppState>>) -> Response {
+    let cancelled = state.video_job.request_cancel();
+    Json(json!({ "cancelled": cancelled })).into_response()
 }
 
 /// `GET /api/studio/media`: list generated media gallery items and supported real model checkpoints.
@@ -485,7 +637,9 @@ pub(in crate::server) async fn list_media() -> Response {
             {"id": "jayn7/Z-Image-Turbo-GGUF:z_image_turbo-Q4_K_M.gguf", "name": "Z-Image-Turbo Q4_K_M (GGUF)", "kind": "image", "note": "Single GGUF file + ungated Comfy-Org Qwen3-4B & ae.safetensors defaults"},
             {"id": "Comfy-Org/z_image_turbo:split_files/diffusion_models/z_image_turbo_bf16.safetensors", "name": "Z-Image-Turbo BF16 (ComfyUI safetensors)", "kind": "image", "note": "Single ComfyUI safetensors + ungated defaults"},
             {"id": "city96/FLUX.1-schnell-gguf:flux1-schnell-Q4_K_S.gguf", "name": "FLUX.1-schnell Q4_K_S (GGUF)", "kind": "image", "note": "Single city96 GGUF + ungated CLIP-L, T5-XXL FP8, and ae.safetensors defaults"},
-            {"id": "Wan-AI/Wan2.1-T2V-1.3B-Diffusers", "name": "Wan2.1-T2V-1.3B (Diffusers)", "kind": "video", "note": "Pure-Rust UMT5-XXL + WanTransformer3DModel + UniPC + causal 3D AutoencoderKLWan (MJPEG AVI or lossless APNG)"}
+            {"id": "Wan-AI/Wan2.1-T2V-1.3B-Diffusers", "name": "Wan2.1-T2V-1.3B (Diffusers)", "kind": "video", "note": "Pure-Rust UMT5-XXL + WanTransformer3DModel + UniPC + causal 3D AutoencoderKLWan (MJPEG AVI or lossless APNG)"},
+            {"id": "Wan-AI/Wan2.2-TI2V-5B-Diffusers", "name": "Wan2.2-TI2V-5B (Diffusers, T2V + I2V)", "kind": "video", "note": "48-ch residual VAE with first-frame image conditioning (optional start image)"},
+            {"id": "Comfy-Org/Wan_2.1_ComfyUI_repackaged:split_files/diffusion_models/wan2.1_t2v_1.3B_bf16.safetensors", "name": "Wan2.1-T2V-1.3B BF16 (ComfyUI safetensors)", "kind": "video", "note": "Single ComfyUI diffusion file"}
         ],
         "defaults": {
             "z_image": {
@@ -796,5 +950,40 @@ mod tests {
         assert!(parse_size(Some("16x16"), 512, 512).is_err());
         assert!(safe_filename("img_123.png").is_ok());
         assert!(safe_filename("../etc/passwd").is_err());
+    }
+
+    #[test]
+    fn video_job_tracker_tracks_progress_cancel_and_finish() {
+        let tracker = VideoJobTracker::default();
+        assert!(!tracker.snapshot().running);
+        assert!(!tracker.request_cancel());
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        tracker.begin(8, Arc::clone(&cancel));
+        tracker.update_progress("denoise", 3, 8);
+        let snap = tracker.snapshot();
+        assert!(snap.running);
+        assert_eq!(snap.stage, "denoise");
+        assert_eq!(snap.step, 3);
+        assert_eq!(snap.total_steps, 8);
+
+        assert!(tracker.request_cancel());
+        assert!(cancel.load(Ordering::Relaxed));
+
+        tracker.finish_ok("vid_1.png".into(), "/api/studio/media/file/vid_1.png".into(), "apng", 4, "wan2.1");
+        let done = tracker.snapshot();
+        assert!(!done.running);
+        assert_eq!(done.stage, "done");
+        assert_eq!(done.step, 8);
+        assert_eq!(done.steps_reused, 4);
+        assert_eq!(done.family.as_deref(), Some("wan2.1"));
+        assert!(!tracker.request_cancel());
+
+        tracker.begin(4, Arc::new(AtomicBool::new(false)));
+        tracker.finish_err("boom".into());
+        let err = tracker.snapshot();
+        assert!(!err.running);
+        assert_eq!(err.stage, "error");
+        assert_eq!(err.error.as_deref(), Some("boom"));
     }
 }

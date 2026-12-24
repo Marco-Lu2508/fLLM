@@ -41,6 +41,15 @@ pub enum CreateMsg {
     LoraStrength(String),
     Frames(String),
     Fps(String),
+    VideoQuant(String),
+    VideoFormat(String),
+    VideoStartImage(String),
+    PickVideoStartImage,
+    VideoStartImagePicked(Result<Option<String>, String>),
+    CancelVideo,
+    VideoCancelled(Result<bool, String>),
+    PollVideoStatus,
+    VideoStatusLoaded(Result<(bool, String, usize, usize), String>),
     Generate,
     Generated(Result<GeneratedMedia, String>),
     GalleryLoaded(Result<Vec<GalleryItem>, String>),
@@ -152,6 +161,10 @@ pub struct CreateState {
     pub lora_strength: String,
     pub frames: String,
     pub fps: String,
+    pub video_quant: String,
+    pub video_format: String,
+    pub video_start_image: String,
+    pub video_progress: Option<String>,
     pub busy: bool,
     pub error: Option<String>,
     pub media_status: Option<String>,
@@ -206,8 +219,12 @@ impl Default for CreateState {
             vae: String::new(),
             lora_path: String::new(),
             lora_strength: "1.0".into(),
-            frames: "12".into(),
-            fps: "12".into(),
+            frames: "17".into(),
+            fps: "16".into(),
+            video_quant: String::new(),
+            video_format: "apng".into(),
+            video_start_image: String::new(),
+            video_progress: None,
             busy: false,
             error: None,
             media_status: None,
@@ -291,12 +308,75 @@ pub fn update(state: &mut CreateState, base: &str, msg: CreateMsg) -> Task<Messa
         CreateMsg::LoraStrength(v) => { state.lora_strength = v; Task::none() }
         CreateMsg::Frames(v) => { state.frames = v; Task::none() }
         CreateMsg::Fps(v) => { state.fps = v; Task::none() }
+        CreateMsg::VideoQuant(v) => { state.video_quant = v; Task::none() }
+        CreateMsg::VideoFormat(v) => { state.video_format = v; Task::none() }
+        CreateMsg::VideoStartImage(v) => { state.video_start_image = v; Task::none() }
+        CreateMsg::PickVideoStartImage => {
+            Task::perform(crate::modelpicker::pick(base.to_owned(), "file"), |r| Message::Create(CreateMsg::VideoStartImagePicked(r)))
+        }
+        CreateMsg::VideoStartImagePicked(Ok(Some(path))) => {
+            state.video_start_image = path;
+            Task::none()
+        }
+        CreateMsg::VideoStartImagePicked(Ok(None)) => Task::none(),
+        CreateMsg::VideoStartImagePicked(Err(e)) => {
+            state.error = Some(e);
+            Task::none()
+        }
+        CreateMsg::CancelVideo => {
+            state.video_progress = Some("Cancelling…".into());
+            let b = base.to_owned();
+            Task::perform(cancel_video_job(b), |r| Message::Create(CreateMsg::VideoCancelled(r)))
+        }
+        CreateMsg::VideoCancelled(Ok(true)) => {
+            state.video_progress = Some("Cancellation requested…".into());
+            Task::none()
+        }
+        CreateMsg::VideoCancelled(Ok(false)) => {
+            state.video_progress = Some("No active video job".into());
+            Task::none()
+        }
+        CreateMsg::VideoCancelled(Err(e)) => {
+            state.error = Some(e);
+            Task::none()
+        }
+        CreateMsg::PollVideoStatus => {
+            if !state.busy || state.tab != CreateTab::Video {
+                return Task::none();
+            }
+            let b = base.to_owned();
+            Task::perform(fetch_video_status(b), |r| Message::Create(CreateMsg::VideoStatusLoaded(r)))
+        }
+        CreateMsg::VideoStatusLoaded(Ok((running, stage, step, total))) => {
+            if state.busy && running {
+                state.video_progress = Some(if stage == "denoise" && total > 0 {
+                    format!("Denoising step {step}/{total}")
+                } else if !stage.is_empty() {
+                    format!("Stage: {stage}")
+                } else {
+                    "Running…".into()
+                });
+                let b = base.to_owned();
+                return Task::perform(
+                    async move {
+                        tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+                        fetch_video_status(b).await
+                    },
+                    |r| Message::Create(CreateMsg::VideoStatusLoaded(r)),
+                );
+            }
+            Task::none()
+        }
+        CreateMsg::VideoStatusLoaded(Err(_)) => Task::none(),
         CreateMsg::ApplyMediaPreset(preset) => {
             match preset {
                 "square_512" => { state.size = "512x512".into(); state.steps = "8".into(); }
                 "portrait" => { state.size = "512x768".into(); state.steps = "12".into(); }
                 "hd_1024" => { state.size = "1024x1024".into(); state.steps = "8".into(); }
                 "quality" => { state.steps = "20".into(); state.cfg_scale = "3.5".into(); }
+                "wan_832x480" => { state.size = "832x480".into(); state.frames = "17".into(); state.fps = "16".into(); state.steps = "20".into(); state.cfg_scale = "5.0".into(); }
+                "wan_1280x704" => { state.size = "1280x704".into(); state.frames = "33".into(); state.fps = "16".into(); state.steps = "20".into(); state.cfg_scale = "5.0".into(); }
+                "wan_fast" => { state.size = "512x512".into(); state.frames = "9".into(); state.fps = "16".into(); state.steps = "10".into(); state.cfg_scale = "5.0".into(); }
                 _ => {}
             }
             Task::none()
@@ -305,30 +385,49 @@ pub fn update(state: &mut CreateState, base: &str, msg: CreateMsg) -> Task<Messa
             if state.busy {
                 return Task::none();
             }
-            if state.tab == CreateTab::Video {
-                state.error = Some("Video generation is not supported yet; the v0.2.5 placeholder renderer was removed.".into());
-                return Task::none();
-            }
+            let is_video = state.tab == CreateTab::Video;
             if state.checkpoint_path.trim().is_empty() {
-                state.error = Some("Specify a local diffusers directory path or Hugging Face repo id (e.g. Tongyi-MAI/Z-Image-Turbo).".into());
+                state.error = Some(if is_video {
+                    "Specify a local Wan diffusers directory, single file, or Hugging Face repo id (e.g. Wan-AI/Wan2.1-T2V-1.3B-Diffusers).".into()
+                } else {
+                    "Specify a local diffusers directory path or Hugging Face repo id (e.g. Tongyi-MAI/Z-Image-Turbo).".into()
+                });
                 return Task::none();
             }
             state.busy = true;
             state.error = None;
             state.media_status = None;
+            state.video_progress = is_video.then(|| "Starting Wan pipeline…".into());
             let req = build_media_body(state);
             let url = base.to_owned();
-            Task::perform(run_generate(url, false, req), |r| Message::Create(CreateMsg::Generated(r)))
+            let gen_task = Task::perform(run_generate(url.clone(), is_video, req), |r| Message::Create(CreateMsg::Generated(r)));
+            if is_video {
+                let poll_task = Task::perform(
+                    async move {
+                        tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+                        fetch_video_status(url).await
+                    },
+                    |r| Message::Create(CreateMsg::VideoStatusLoaded(r)),
+                );
+                return Task::batch([gen_task, poll_task]);
+            }
+            gen_task
         }
         CreateMsg::Generated(res) => {
             state.busy = false;
+            state.video_progress = None;
             match res {
                 Ok(out) => {
-                    state.preview = Some(img_widget::Handle::from_bytes(out.png_bytes.clone()));
-                    state.preview_bytes = Some(out.png_bytes);
+                    state.preview = if out.png_bytes.is_empty() {
+                        None
+                    } else {
+                        Some(img_widget::Handle::from_bytes(out.png_bytes.clone()))
+                    };
+                    state.preview_bytes = (!out.png_bytes.is_empty()).then_some(out.png_bytes);
                     state.preview_file = out.file;
                     let extra = match (&out.gif_url, &out.avi_url) {
-                        (Some(g), Some(a)) => format!(" · GIF: {g} · AVI: {a}"),
+                        (Some(g), Some(a)) => format!(" · URL: {g} · AVI: {a}"),
+                        (Some(g), None) => format!(" · URL: {g}"),
                         _ => String::new(),
                     };
                     state.preview_info = Some(format!("{}{}", out.summary, extra));
@@ -576,7 +675,7 @@ pub fn build_media_body(state: &CreateState) -> Value {
     }
     // empty or 0 is off; the engine answers a number outside 0 to 1 with the reason
     if let Ok(threshold) = state.step_cache.trim().replace(',', ".").parse::<f64>() {
-        if threshold != 0.0 && state.tab == CreateTab::Image {
+        if threshold != 0.0 {
             body["step_cache"] = json!(threshold);
         }
     }
@@ -597,10 +696,38 @@ pub fn build_media_body(state: &CreateState) -> Value {
         body["loras"] = json!([{ "path": state.lora_path.trim(), "strength": strength }]);
     }
     if state.tab == CreateTab::Video {
-        body["frames"] = json!(state.frames.trim().parse::<u64>().unwrap_or(12));
-        body["fps"] = json!(state.fps.trim().parse::<u64>().unwrap_or(12));
+        body["num_frames"] = json!(state.frames.trim().parse::<u64>().unwrap_or(17));
+        body["fps"] = json!(state.fps.trim().parse::<u64>().unwrap_or(16));
+        body["guidance"] = json!(state.cfg_scale.trim().parse::<f64>().unwrap_or(5.0));
+        let fmt = state.video_format.trim();
+        body["response_format"] = json!(if fmt.is_empty() { "apng" } else { fmt });
+        if !state.video_quant.trim().is_empty() {
+            body["quant"] = json!(state.video_quant.trim());
+        }
+        let img_path = state.video_start_image.trim();
+        if !img_path.is_empty() {
+            if let Ok(bytes) = std::fs::read(img_path) {
+                let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+                body["image"] = json!(b64);
+            }
+        }
     }
     body
+}
+
+async fn fetch_video_status(base: String) -> Result<(bool, String, usize, usize), String> {
+    let v = crate::models::get_json(&base, "/api/studio/media/video/status").await?;
+    Ok((
+        v["running"].as_bool().unwrap_or(false),
+        v["stage"].as_str().unwrap_or_default().to_owned(),
+        v["step"].as_u64().unwrap_or(0) as usize,
+        v["total_steps"].as_u64().unwrap_or(0) as usize,
+    ))
+}
+
+async fn cancel_video_job(base: String) -> Result<bool, String> {
+    let v = crate::models::post(&base, "/api/studio/media/video/cancel", json!({})).await?;
+    Ok(v["cancelled"].as_bool().unwrap_or(false))
 }
 
 /// Relative server URL of the PNG thumbnail for a gallery item, if any.
@@ -662,13 +789,27 @@ async fn run_generate(base: String, video: bool, body: Value) -> Result<Generate
     let first = v
         .pointer("/data/0")
         .ok_or("server returned no generated media")?;
-    let b64 = first
-        .get(if video { "b64_preview_png" } else { "b64_json" })
-        .and_then(Value::as_str)
-        .ok_or("missing PNG preview bytes from server")?;
-    let png_bytes = base64::engine::general_purpose::STANDARD
-        .decode(b64)
-        .map_err(|e| format!("base64 decode error: {e}"))?;
+    let url_str = first.get("url").and_then(Value::as_str).map(str::to_owned);
+    let container = first.get("container").and_then(Value::as_str).unwrap_or_default();
+    let png_bytes = if video {
+        if container == "apng" {
+            if let Some(ref u) = url_str {
+                fetch_bytes(base.clone(), u.clone()).await.unwrap_or_default()
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        }
+    } else {
+        let b64 = first
+            .get("b64_json")
+            .and_then(Value::as_str)
+            .ok_or("missing PNG preview bytes from server")?;
+        base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .map_err(|e| format!("base64 decode error: {e}"))?
+    };
     let family = first.get("family").and_then(Value::as_str).unwrap_or("unknown");
     let source = first.get("weight_source").and_then(Value::as_str).unwrap_or("unknown");
     let quant = first.get("weight_quant").and_then(Value::as_str).unwrap_or("f32");
@@ -690,11 +831,14 @@ async fn run_generate(base: String, video: bool, body: Value) -> Result<Generate
     };
     let reused = first.get("steps_reused").and_then(Value::as_u64).unwrap_or(0);
     let fb_note = if reused > 0 { format!("{fb_note} · {reused} passes from the step cache") } else { fb_note };
-    let ms = first.get("elapsed_ms").and_then(Value::as_u64).unwrap_or(0);
+    let ms = first
+        .get("elapsed_ms")
+        .and_then(Value::as_u64)
+        .or_else(|| first.pointer("/stage_ms/total_ms").and_then(Value::as_f64).map(|x| x.round() as u64))
+        .unwrap_or(0);
     let seed = first.get("seed").and_then(Value::as_u64).unwrap_or(0);
-    let file = first
-        .get("url")
-        .and_then(Value::as_str)
+    let file = url_str
+        .as_deref()
         .and_then(|u| u.rsplit('/').next())
         .map(str::to_owned);
     let files_used = first
@@ -712,13 +856,19 @@ async fn run_generate(base: String, video: bool, body: Value) -> Result<Generate
     } else {
         format!(" · files=[{files_used}]")
     };
-    let summary = format!("Image · {family} ({source}, {quant}) · {dev}{fb_note} · seed {seed} · {ms} ms{files_note}");
+    let summary = if video {
+        let nf = first.get("num_frames").and_then(Value::as_u64).unwrap_or(0);
+        let fps = first.get("fps").and_then(Value::as_u64).unwrap_or(0);
+        format!("Video · {family} ({container}, {quant}) · {nf}f @ {fps}fps · {dev}{fb_note} · seed {seed} · {ms} ms")
+    } else {
+        format!("Image · {family} ({source}, {quant}) · {dev}{fb_note} · seed {seed} · {ms} ms{files_note}")
+    };
     Ok(GeneratedMedia {
         kind: if video { "video".into() } else { "image".into() },
         png_bytes,
         file,
         summary,
-        gif_url: first.get("url").and_then(Value::as_str).map(str::to_owned),
+        gif_url: url_str,
         avi_url: first.get("avi_url").and_then(Value::as_str).map(str::to_owned),
     })
 }
@@ -1017,14 +1167,123 @@ fn input_field<'a>(
 fn media_view<'a>(state: &'a CreateState, t: Tokens) -> Element<'a, Message> {
     let is_video = state.tab == CreateTab::Video;
     if is_video {
-        return card(
+        let preset_btn = |label: &'static str, preset: &'static str| {
+            button(text(label).size(12).color(t.fg_soft))
+                .on_press(Message::Create(CreateMsg::ApplyMediaPreset(preset)))
+                .padding([4, 10])
+                .style(theme::secondary_button(t))
+        };
+        let presets = row![
+            preset_btn("Fast 512×512 · 9f", "wan_fast"),
+            preset_btn("Standard 832×480 · 17f", "wan_832x480"),
+            preset_btn("HD 1280×704 · 33f", "wan_1280x704"),
+        ]
+        .spacing(6);
+        let mut controls = column![
+            text("Prompt").size(12).color(t.muted),
+            input_field(t, "Describe the video scene and motion…", &state.prompt, CreateMsg::Prompt),
+            presets,
+            text("Negative Prompt & Wan Checkpoint (local dir, HF repo id, or owner/repo:file.gguf)").size(12).color(t.muted),
+            row![
+                input_field(t, "Negative prompt (optional)", &state.negative_prompt, CreateMsg::NegativePrompt),
+                input_field(t, "Wan-AI/Wan2.1-T2V-1.3B-Diffusers", &state.checkpoint_path, CreateMsg::CheckpointPath),
+                button(text("Browse…").size(12).color(t.fg_soft))
+                    .on_press(Message::Create(CreateMsg::PickCheckpoint))
+                    .padding([8, 12])
+                    .style(theme::secondary_button(t)),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center),
+            row![
+                column![text("Size").size(11).color(t.muted), input_field(t, "832x480", &state.size, CreateMsg::Size)].spacing(4).width(Length::Fill),
+                column![text("Frames").size(11).color(t.muted), input_field(t, "17", &state.frames, CreateMsg::Frames)].spacing(4).width(74),
+                column![text("FPS").size(11).color(t.muted), input_field(t, "16", &state.fps, CreateMsg::Fps)].spacing(4).width(64),
+                column![text("Steps").size(11).color(t.muted), input_field(t, "20", &state.steps, CreateMsg::Steps)].spacing(4).width(68),
+                column![text("Guidance").size(11).color(t.muted), input_field(t, "5.0", &state.cfg_scale, CreateMsg::Cfg)].spacing(4).width(74),
+                column![text("Seed").size(11).color(t.muted), input_field(t, "random", &state.seed, CreateMsg::Seed)].spacing(4).width(100),
+            ]
+            .spacing(10),
+            row![
+                column![text("Quant (auto/q4_k/q8_0/bf16/f32)").size(11).color(t.muted), input_field(t, "auto", &state.video_quant, CreateMsg::VideoQuant)].spacing(4).width(Length::Fill),
+                column![text("Format (apng / avi)").size(11).color(t.muted), input_field(t, "apng", &state.video_format, CreateMsg::VideoFormat)].spacing(4).width(120),
+                column![text("Step cache").size(11).color(t.muted), input_field(t, "off", &state.step_cache, CreateMsg::StepCache)].spacing(4).width(96),
+            ]
+            .spacing(10),
+            row![
+                input_field(t, "Optional start image path (PNG/JPEG/WebP for Wan2.2-TI2V I2V)", &state.video_start_image, CreateMsg::VideoStartImage),
+                button(text("Pick Image…").size(12).color(t.fg_soft))
+                    .on_press(Message::Create(CreateMsg::PickVideoStartImage))
+                    .padding([8, 12])
+                    .style(theme::secondary_button(t)),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center),
+        ]
+        .spacing(10);
+
+        let go_btn = button(text(if state.busy { "Generating Video…" } else { "Generate Video" }).size(14).color(t.on_primary))
+            .on_press_maybe((!state.busy).then_some(Message::Create(CreateMsg::Generate)))
+            .padding([10, 18])
+            .style(theme::primary_button(t));
+        let mut actions = row![go_btn].spacing(10).align_y(Alignment::Center);
+        if state.busy {
+            actions = actions.push(
+                button(text("Cancel").size(13).color(t.fg_soft))
+                    .on_press(Message::Create(CreateMsg::CancelVideo))
+                    .padding([10, 14])
+                    .style(theme::secondary_button(t)),
+            );
+        }
+        if let Some(prog) = &state.video_progress {
+            actions = actions.push(text(prog.as_str()).size(12).color(t.muted));
+        }
+        controls = controls.push(actions);
+        if let Some(status) = &state.media_status {
+            controls = controls.push(text(status.as_str()).size(12).color(t.ok));
+        }
+
+        let form_card = card(
             t,
-            "Video Generation (Not Supported Yet)",
-            text("The v0.2.5 placeholder video renderer was removed because it did not run a diffusion model. No video diffusion model is implemented yet; POST /v1/videos/generations returns HTTP 501.")
-                .size(13)
-                .color(t.muted)
-                .into(),
+            "Pure-Rust Video Generation (Wan2.1 / Wan2.2 / A14B)",
+            controls.into(),
         );
+
+        let preview_card: Element<'_, Message> = if let Some(handle) = &state.preview {
+            let info = state.preview_info.as_deref().unwrap_or("Generated APNG preview");
+            card(
+                t,
+                "Generated Video",
+                column![
+                    img_widget(handle.clone()).width(Length::Fixed(440.0)),
+                    row![
+                        text(info).size(12).color(t.muted).width(Length::Fill),
+                        button(text("Save / Export").size(12).color(t.fg_soft))
+                            .on_press(Message::Create(CreateMsg::ExportPreview))
+                            .padding([6, 12])
+                            .style(theme::secondary_button(t)),
+                    ]
+                    .spacing(10)
+                    .align_y(Alignment::Center),
+                ]
+                .spacing(10)
+                .into(),
+            )
+        } else if let Some(info) = &state.preview_info {
+            let mut c = column![text(info.as_str()).size(12).color(t.muted)].spacing(8);
+            if let Some(file) = &state.preview_file {
+                c = c.push(
+                    button(text(format!("Download {file}")).size(12).color(t.fg_soft))
+                        .on_press(Message::Create(CreateMsg::ExportMedia(file.clone())))
+                        .padding([6, 12])
+                        .style(theme::secondary_button(t)),
+                );
+            }
+            card(t, "Generated Video", c.into())
+        } else {
+            Space::new().height(0).into()
+        };
+
+        return column![form_card, preview_card].spacing(14).into();
     }
     let preset_btn = |label: &'static str, preset: &'static str| {
         button(text(label).size(12).color(t.fg_soft))
@@ -1419,17 +1678,22 @@ mod tests {
         let mut s = CreateState::default();
         assert_eq!(s.tab, CreateTab::Image);
         s.tab = CreateTab::Video;
-        s.frames = "16".into();
-        s.fps = "24".into();
+        s.frames = "17".into();
+        s.fps = "16".into();
         s.seed = "123".into();
+        s.video_quant = "q4_k".into();
+        s.video_format = "avi".into();
         let body = build_media_body(&s);
-        assert_eq!(body["frames"], json!(16));
-        assert_eq!(body["fps"], json!(24));
+        assert_eq!(body["num_frames"], json!(17));
+        assert_eq!(body["fps"], json!(16));
         assert_eq!(body["seed"], json!(123));
+        assert_eq!(body["quant"], json!("q4_k"));
+        assert_eq!(body["response_format"], json!("avi"));
+        assert_eq!(body["guidance"], json!(3.5));
     }
 
     #[test]
-    fn step_cache_is_sent_for_pictures_when_it_is_set() {
+    fn step_cache_is_sent_for_pictures_and_videos_when_set() {
         let mut s = CreateState::default();
         assert!(build_media_body(&s).get("step_cache").is_none(), "off by default");
         for (typed, sent) in [("0", None), ("0.0", None), ("abc", None), ("0.12", Some(0.12)), (" 0,2 ", Some(0.2)), ("7", Some(7.0))] {
@@ -1437,7 +1701,8 @@ mod tests {
             assert_eq!(build_media_body(&s).get("step_cache").and_then(Value::as_f64), sent, "{typed:?}");
         }
         s.tab = CreateTab::Video;
-        assert!(build_media_body(&s).get("step_cache").is_none());
+        let _ = update(&mut s, "http://127.0.0.1:9", CreateMsg::StepCache("0.15".into()));
+        assert_eq!(build_media_body(&s).get("step_cache").and_then(Value::as_f64), Some(0.15));
     }
 
     #[test]
@@ -1449,8 +1714,11 @@ mod tests {
         let _ = update(&mut s, "http://127.0.0.1:9", CreateMsg::Generate);
         assert!(s.error.as_deref().unwrap_or_default().contains("diffusers"));
         s.tab = CreateTab::Video;
+        let _ = update(&mut s, "http://127.0.0.1:9", CreateMsg::ApplyMediaPreset("wan_832x480"));
+        assert_eq!(s.size, "832x480");
+        assert_eq!(s.frames, "17");
         let _ = update(&mut s, "http://127.0.0.1:9", CreateMsg::Generate);
-        assert!(s.error.as_deref().unwrap_or_default().contains("not supported yet"));
+        assert!(s.error.as_deref().unwrap_or_default().contains("Wan"));
         let _ = update(&mut s, "http://127.0.0.1:9", CreateMsg::ArenaBlind(true));
         assert!(s.arena_blind);
     }

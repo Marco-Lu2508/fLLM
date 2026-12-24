@@ -165,6 +165,11 @@ for I2V pinned frame 0 + rest, instead of `61.0 GB` per-token).
 - **Implemented:** Reuses `image_gen::step_cache::StepCache` (`WAN_SLOTS` for both CFG branches) in `WanTransformer::forward_dev_with_cached_kv` and `forward_dev_expanded_with_cached_kv`. Enabled via request field `step_cache` (`0 < t <= 1`, validated with `check_step_cache`); response reports `steps_reused`. For `Wan2.2-A14B`, both branch caches are accumulated and reset at the `boundary_ratio` switch.
 - **Proven on CPU fixtures:** `scripts/generate_wan_step_cache_refs.py` generates `wan21_tiny/reference/step_cache.{safetensors,json}` using real `diffusers` `FirstBlockCacheConfig` (`steps=8, guidance=3.5, threshold=0.397889, reused=12/14`). `wan_step_cache_matches_diffusers_ref` matches both `latents_full` and `latents_cached` within `1e-4` and matches exact `steps_reused == 12`. `wan_step_cache_a14b_reset_and_validation` verifies cache reset at the A14B switch (`16 - 4 = 12` reused) and rejects invalid thresholds.
 
+### Web Studio, Native App & Progress/Cancel API
+
+- **Implemented:** `VideoJobTracker` on `AppState` with `GET /api/studio/media/video/status` and `POST /api/studio/media/video/cancel` (and idle routes in `server/setup.rs`). Replaced the stale HTTP 501 banners in both Web Studio (`rust/engine/src/webui/{shell.html,create.js}`) and `desktop/native/src/create.rs` with real Wan controls: model preset/path/browse, prompt, negative prompt, size, frames, fps, steps, guidance, seed, quant, output container (`apng` / `avi`), `step_cache`, start image (I2V), live per-step progress polling, cancel button, inline APNG playback, and download/export.
+- **Proven by unit tests:** `server::api::media::tests::video_job_tracker_tracks_progress_cancel_and_finish` and updated `desktop/native/src/create.rs` tests.
+
 ### Open / Hardware Verification Pending
 
 - Real GPU runs on Tesla T4 / L4 / A100 for `selftest-gpu --only video` (including the 1s-warmed `video-bench` timing group), `Wan2.1-T2V-1.3B` `832x480x81` `Q8_0`/`Q4_K`, `Wan2.2-TI2V-5B`, and `Wan2.2-A14B` (this VM has no GPU).

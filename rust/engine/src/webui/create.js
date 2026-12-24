@@ -6,6 +6,8 @@
       votes: { A: 0, tie: 0, B: 0 },
       lastRecipeJsonl: '',
       lastRecipeFile: 'recipe.jsonl',
+      videoStartImage: null,
+      videoPollTimer: null,
     };
 
     function switchCreateTab(tab) {
@@ -74,21 +76,23 @@
         }
         grid.innerHTML = items.map((item) => {
           const isVideo = item.kind === 'video';
-          const file = escapeHtml(item.gif_file || item.file || '');
+          const file = escapeHtml(item.file || item.gif_file || '');
+          const isAvi = file.toLowerCase().endsWith('.avi');
+          const extLabel = isVideo ? (isAvi ? 'AVI' : 'APNG') : 'PNG';
           const avi = item.avi_file ? `<a class="btn btn-xs btn-ghost" href="/api/studio/media/file/${encodeURIComponent(item.avi_file)}" download="${escapeHtml(item.avi_file)}">AVI</a>` : '';
-          const thumb = file
+          const thumb = file && !isAvi
             ? `<img src="/api/studio/media/file/${encodeURIComponent(file)}" alt="${escapeHtml(item.prompt || file)}" style="width:100%;height:140px;object-fit:cover;border-radius:var(--r-sm);background:var(--surface-2);">`
-            : '';
+            : `<div style="width:100%;height:140px;border-radius:var(--r-sm);background:var(--surface-2);display:flex;align-items:center;justify-content:center;color:var(--muted-foreground);font-size:12px;" class="mono">MJPEG AVI (${escapeHtml(String(item.num_frames || ''))}f)</div>`;
           return `
             <div style="border:1px solid var(--border);border-radius:var(--r-md);padding:10px;display:flex;flex-direction:column;gap:6px;">
               ${thumb}
               <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;">
                 <span class="quant-chip">${isVideo ? 'VIDEO' : 'IMAGE'}</span>
-                <span class="mono" style="font-size:11px;color:var(--muted-foreground);">${escapeHtml(item.device || 'cpu')} · ${escapeHtml(String(item.elapsed_ms || 0))}ms</span>
+                <span class="mono" style="font-size:11px;color:var(--muted-foreground);">${escapeHtml(item.device || 'cpu')} · ${escapeHtml(String(Math.round(item.elapsed_ms || item.stage_ms?.total_ms || 0)))}ms</span>
               </div>
               <div class="app-item-title" style="font-size:12.5px;line-height:1.35;">${escapeHtml((item.prompt || '').slice(0, 96))}</div>
               <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:auto;">
-                <a class="btn btn-xs btn-outline" href="/api/studio/media/file/${encodeURIComponent(file)}" download="${file}">${isVideo ? 'GIF' : 'PNG'}</a>
+                <a class="btn btn-xs btn-outline" href="/api/studio/media/file/${encodeURIComponent(file)}" download="${file}">${extLabel}</a>
                 ${avi}
                 <button class="btn btn-xs btn-ghost" data-del-media="${file}" style="color:var(--destructive);margin-left:auto;">Delete</button>
               </div>
@@ -98,13 +102,126 @@
       } catch {}
     }
 
-    async function runCreateMedia(kind) {
-      const isVideo = kind === 'video';
-      const out = $(isVideo ? 'vidOutputBox' : 'imgOutputBox');
-      if (isVideo) {
-        if (out) out.innerHTML = '<div class="app-item-desc" style="color:var(--destructive);">Video generation is not supported yet; the v0.2.5 placeholder renderer was removed.</div>';
+    function stopVideoPoll() {
+      if (createState.videoPollTimer) {
+        clearInterval(createState.videoPollTimer);
+        createState.videoPollTimer = null;
+      }
+    }
+
+    async function runCreateVideo() {
+      const out = $('vidOutputBox');
+      const prompt = $('vidPrompt')?.value.trim() || '';
+      if (!prompt) {
+        toast('Enter a video prompt first.');
         return;
       }
+      const model = $('vidCheckpoint')?.value.trim() || $('vidPresetSel')?.value?.trim() || '';
+      if (!model) {
+        toast('Choose a Wan checkpoint directory, HF repo id, or single file first.');
+        return;
+      }
+      const btn = $('vidGenerateBtn');
+      const cancelBtn = $('vidCancelBtn');
+      const progWrap = $('vidProgressWrap');
+      const progBar = $('vidProgressBar');
+      const progTxt = $('vidProgressText');
+      const seedRaw = $('vidSeed')?.value.trim() || '';
+      const seedVal = seedRaw === '' ? undefined : parseInt(seedRaw, 10);
+      const cfgRaw = parseFloat($('vidCfg')?.value);
+      const stepCacheRaw = parseFloat($('vidStepCache')?.value);
+      const quant = $('vidQuant')?.value || undefined;
+      const response_format = $('vidFormat')?.value || 'apng';
+      const num_frames = parseInt($('vidFrames')?.value, 10) || 17;
+      const fps = parseInt($('vidFps')?.value, 10) || 16;
+      const steps = parseInt($('vidSteps')?.value, 10) || 20;
+
+      btn.disabled = true;
+      btn.textContent = 'Generating…';
+      if (cancelBtn) cancelBtn.style.display = '';
+      if (progWrap) progWrap.style.display = '';
+      if (progBar) progBar.style.width = '0%';
+      if (progTxt) progTxt.textContent = 'Starting…';
+      out.innerHTML = '<div class="app-item-desc">Running pure-Rust Wan video pipeline…</div>';
+
+      stopVideoPoll();
+      createState.videoPollTimer = setInterval(async () => {
+        try {
+          const sr = await apiFetch('/api/studio/media/video/status');
+          if (!sr.ok) return;
+          const st = await sr.json();
+          if (progTxt) {
+            if (st.stage === 'denoise' && st.total_steps > 0) {
+              const pct = Math.min(100, Math.round((st.step / st.total_steps) * 100));
+              if (progBar) progBar.style.width = `${pct}%`;
+              progTxt.textContent = `Denoising step ${st.step}/${st.total_steps} (${pct}%)`;
+            } else if (st.stage) {
+              progTxt.textContent = `Stage: ${st.stage}`;
+            }
+          }
+        } catch {}
+      }, 600);
+
+      try {
+        const body = {
+          prompt,
+          model,
+          negative_prompt: $('vidNegPrompt')?.value.trim() || undefined,
+          size: $('vidSize')?.value || '832x480',
+          num_frames,
+          fps,
+          steps,
+          guidance: Number.isNaN(cfgRaw) ? 5.0 : cfgRaw,
+          seed: seedVal !== undefined && !Number.isNaN(seedVal) ? seedVal : undefined,
+          quant,
+          step_cache: stepCacheRaw > 0 ? stepCacheRaw : undefined,
+          image: createState.videoStartImage || undefined,
+          response_format,
+        };
+        const res = await apiFetch('/v1/videos/generations', { method: 'POST', body });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error?.message || `HTTP ${res.status}`);
+        const item = (data.data || [])[0] || {};
+        const url = item.url || '';
+        const isAvi = (item.container || '').includes('avi') || url.toLowerCase().endsWith('.avi');
+        const extLabel = isAvi ? 'Download AVI' : 'Download APNG';
+        const dlLink = url ? `<a class="btn btn-sm btn-outline" href="${escapeHtml(url)}" download="${escapeHtml(item.file || (isAvi ? 'video.avi' : 'video.png'))}">${extLabel}</a>` : '';
+        const preview = url && !isAvi
+          ? `<img src="${escapeHtml(url)}" alt="Generated video (APNG)" style="max-width:100%;border-radius:var(--r-md);border:1px solid var(--border);">`
+          : `<div class="app-item-desc">MJPEG AVI saved (${escapeHtml(String(item.num_frames || num_frames))} frames @ ${escapeHtml(String(item.fps || fps))} fps). Download to play in a media player, or select <b>APNG</b> for inline browser playback.</div>`;
+        const reused = item.steps_reused ? ` · ${item.steps_reused} passes from step cache` : '';
+        const fallbacks = Array.isArray(item.cpu_fallbacks) && item.cpu_fallbacks.length
+          ? ` · cpu_fallbacks=[${item.cpu_fallbacks.join(', ')}]`
+          : '';
+        const totalMs = Math.round(item.stage_ms?.total_ms || 0);
+        if (progBar) progBar.style.width = '100%';
+        if (progTxt) progTxt.textContent = `Done in ${totalMs}ms`;
+        out.innerHTML = `
+          <div style="display:flex;flex-direction:column;gap:8px;align-items:flex-start;">
+            ${preview}
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+              <span class="mono" style="font-size:12px;">${escapeHtml(item.family || 'wan')} · ${escapeHtml(String(item.width || ''))}x${escapeHtml(String(item.height || ''))} · ${escapeHtml(String(item.num_frames || ''))}f @ ${escapeHtml(String(item.fps || ''))}fps · quant=${escapeHtml(item.weight_quant || '')} · device=${escapeHtml(item.device || 'cpu')} · seed=${escapeHtml(String(item.seed ?? ''))}${escapeHtml(reused)}${escapeHtml(fallbacks)} · ${totalMs}ms</span>
+              ${dlLink}
+            </div>
+          </div>
+        `;
+        refreshCreateGallery();
+      } catch (e) {
+        if (progTxt) progTxt.textContent = 'Stopped / failed';
+        out.innerHTML = `<div class="app-item-desc" style="color:var(--destructive);">${escapeHtml(e.message || 'Video generation failed')}</div>`;
+      } finally {
+        stopVideoPoll();
+        btn.disabled = false;
+        btn.textContent = 'Generate Video';
+        if (cancelBtn) cancelBtn.style.display = 'none';
+      }
+    }
+
+    async function runCreateMedia(kind) {
+      if (kind === 'video') {
+        return runCreateVideo();
+      }
+      const out = $('imgOutputBox');
       const prompt = $('imgPrompt').value.trim();
       if (!prompt) {
         toast('Enter a prompt first.');
@@ -322,6 +439,34 @@
         if (r.ok && d.path) $('imgCheckpoint').value = d.path;
       });
       $('imgGenerateBtn')?.addEventListener('click', () => runCreateMedia('image'));
+      $('vidPresetSel')?.addEventListener('change', (e) => {
+        if (e.target.value && $('vidCheckpoint')) $('vidCheckpoint').value = e.target.value;
+      });
+      $('btnBrowseVidCkpt')?.addEventListener('click', async () => {
+        const r = await apiFetch('/api/studio/pick-file', { method: 'POST', body: { kind: 'folder' } });
+        const d = await r.json().catch(() => ({}));
+        if (r.ok && d.path && $('vidCheckpoint')) $('vidCheckpoint').value = d.path;
+      });
+      $('vidStartImage')?.addEventListener('change', (e) => {
+        const file = e.target.files?.[0];
+        if (!file) return;
+        const reader = new FileReader();
+        reader.onload = () => {
+          createState.videoStartImage = typeof reader.result === 'string' ? reader.result : null;
+          if ($('vidStartImgName')) $('vidStartImgName').textContent = `Start image: ${file.name}`;
+          if ($('vidStartImgMeta')) $('vidStartImgMeta').style.display = 'flex';
+        };
+        reader.readAsDataURL(file);
+      });
+      $('btnClearVidStartImg')?.addEventListener('click', () => {
+        createState.videoStartImage = null;
+        if ($('vidStartImage')) $('vidStartImage').value = '';
+        if ($('vidStartImgMeta')) $('vidStartImgMeta').style.display = 'none';
+      });
+      $('vidCancelBtn')?.addEventListener('click', async () => {
+        if ($('vidProgressText')) $('vidProgressText').textContent = 'Cancelling…';
+        await apiFetch('/api/studio/media/video/cancel', { method: 'POST' }).catch(() => {});
+      });
       $('vidGenerateBtn')?.addEventListener('click', () => runCreateMedia('video'));
       $('arenaRunBtn')?.addEventListener('click', runCreateArena);
       $('arenaResetBtn')?.addEventListener('click', () => {

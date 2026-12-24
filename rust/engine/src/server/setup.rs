@@ -231,6 +231,8 @@ fn router(context: Arc<http::HttpContext>) -> Router {
         .route("/api/studio/models/convert", post(api::studio_ops::start_convert_job))
         .route("/api/studio/models/convert/status", get(api::studio_ops::convert_job_status))
         .route("/api/studio/media", get(api::media::list_media))
+        .route("/api/studio/media/video/status", get(|| async { axum::Json(serde_json::json!({"running": false, "stage": "", "step": 0, "total_steps": 0})) }))
+        .route("/api/studio/media/video/cancel", post(|| async { axum::Json(serde_json::json!({"cancelled": false})) }))
         .route("/api/studio/media/file/{name}", get(api::media::get_media_file).delete(api::media::delete_media_file))
         .route("/api/studio/tune/recipe", post(api::media::tune_data_recipe))
         .route("/api/studio/tune/datasets", get(api::media::list_datasets))
