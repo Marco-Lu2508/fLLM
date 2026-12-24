@@ -86,6 +86,7 @@ pub struct ClipTextEncoder {
     layers: Vec<ClipLayer>,
     final_ln_w: Vec<f32>,
     final_ln_b: Vec<f32>,
+    text_projection: Option<Linear>,
     pub tensors_loaded: usize,
 }
 
@@ -204,6 +205,12 @@ impl ClipTextEncoder {
         if store.contains(&pos_ids_key) {
             let _ = store.take_raw(&pos_ids_key, None)?;
         }
+        let text_projection = if store.contains("text_projection.weight") {
+            let w = store.take_weight_matrix("text_projection.weight", d, d, quant)?;
+            Some(Linear { weight: w, bias: None })
+        } else {
+            None
+        };
         let tensors_loaded = store.finish_strict()?;
         Ok(Self {
             config: cfg,
@@ -212,6 +219,7 @@ impl ClipTextEncoder {
             layers,
             final_ln_w,
             final_ln_b,
+            text_projection,
             tensors_loaded,
         })
     }
@@ -272,7 +280,12 @@ impl ClipTextEncoder {
         }
         let final_ln_w = store.take_vec(&format!("{root_prefix}final_layer_norm.weight"), d)?;
         let final_ln_b = store.take_vec(&format!("{root_prefix}final_layer_norm.bias"), d)?;
-        let _ = store.remove_optional("text_projection.weight");
+        let text_projection = if store.contains("text_projection.weight") {
+            let w = store.take_weight_matrix("text_projection.weight", d, d, quant, preserve_native)?;
+            Some(Linear { weight: w, bias: None })
+        } else {
+            None
+        };
         let _ = store.remove_optional("logit_scale");
         let tensors_loaded = store.finish_strict()?;
         Ok(Self {
@@ -282,12 +295,193 @@ impl ClipTextEncoder {
             layers,
             final_ln_w,
             final_ln_b,
+            text_projection,
             tensors_loaded,
+        })
+    }
+
+    /// Consumes an HF-layout CLIP encoder stored inside an SDXL LDM checkpoint at `prefix`
+    /// (e.g. `conditioner.embedders.0.transformer.text_model.`).
+    pub fn load_ldm_hf(
+        store: &mut super::formats::UnifiedTensorStore,
+        prefix: &str,
+        quant: WeightQuant,
+        preserve_native: bool,
+    ) -> Result<Self, String> {
+        let cfg = infer_clip_config(store, prefix)?;
+        let d = cfg.hidden_size;
+        let token_embedding = store.take_weight_matrix(
+            &format!("{prefix}embeddings.token_embedding.weight"),
+            cfg.vocab_size,
+            d,
+            quant,
+            preserve_native,
+        )?;
+        let position_embedding = store.take_weight_matrix(
+            &format!("{prefix}embeddings.position_embedding.weight"),
+            cfg.max_position_embeddings,
+            d,
+            quant,
+            preserve_native,
+        )?;
+        let _ = store.remove_optional(&format!("{prefix}embeddings.position_ids"));
+        let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
+        for i in 0..cfg.num_hidden_layers {
+            let p = format!("{prefix}encoder.layers.{i}");
+            layers.push(ClipLayer {
+                ln1_w: store.take_vec(&format!("{p}.layer_norm1.weight"), d)?,
+                ln1_b: store.take_vec(&format!("{p}.layer_norm1.bias"), d)?,
+                q_proj: store.take_linear(&format!("{p}.self_attn.q_proj"), d, d, true, quant, preserve_native)?,
+                k_proj: store.take_linear(&format!("{p}.self_attn.k_proj"), d, d, true, quant, preserve_native)?,
+                v_proj: store.take_linear(&format!("{p}.self_attn.v_proj"), d, d, true, quant, preserve_native)?,
+                out_proj: store.take_linear(&format!("{p}.self_attn.out_proj"), d, d, true, quant, preserve_native)?,
+                ln2_w: store.take_vec(&format!("{p}.layer_norm2.weight"), d)?,
+                ln2_b: store.take_vec(&format!("{p}.layer_norm2.bias"), d)?,
+                fc1: store.take_linear(&format!("{p}.mlp.fc1"), cfg.intermediate_size, d, true, quant, preserve_native)?,
+                fc2: store.take_linear(&format!("{p}.mlp.fc2"), d, cfg.intermediate_size, true, quant, preserve_native)?,
+            });
+        }
+        let final_ln_w = store.take_vec(&format!("{prefix}final_layer_norm.weight"), d)?;
+        let final_ln_b = store.take_vec(&format!("{prefix}final_layer_norm.bias"), d)?;
+        Ok(Self {
+            config: cfg,
+            token_embedding,
+            position_embedding,
+            layers,
+            final_ln_w,
+            final_ln_b,
+            text_projection: None,
+            tensors_loaded: 0,
+        })
+    }
+
+    /// Consumes an OpenCLIP encoder stored inside an SDXL LDM checkpoint at `prefix`
+    /// (e.g. `conditioner.embedders.1.model.`), transposing `text_projection` to match
+    /// `transformers` `CLIPTextModelWithProjection`.
+    pub fn load_ldm_openclip(
+        store: &mut super::formats::UnifiedTensorStore,
+        prefix: &str,
+        quant: WeightQuant,
+        preserve_native: bool,
+    ) -> Result<Self, String> {
+        let tok_emb = store
+            .shape_of(&format!("{prefix}token_embedding.weight"))
+            .ok_or("OpenCLIP: missing token_embedding.weight")?;
+        let pos_emb = store
+            .shape_of(&format!("{prefix}positional_embedding"))
+            .ok_or("OpenCLIP: missing positional_embedding")?;
+        let fc1 = store
+            .shape_of(&format!("{prefix}transformer.resblocks.0.mlp.c_fc.weight"))
+            .ok_or("OpenCLIP: missing transformer.resblocks.0.mlp.c_fc.weight")?;
+        let vocab_size = tok_emb[0];
+        let d = tok_emb[1];
+        let max_position_embeddings = pos_emb[0];
+        let intermediate_size = fc1[0];
+        let num_hidden_layers =
+            store.count_indexed_blocks(&format!("{prefix}transformer.resblocks"), "ln_1.weight");
+        if num_hidden_layers == 0 {
+            return Err("OpenCLIP: found 0 transformer resblocks".to_owned());
+        }
+        let num_attention_heads = if d.is_multiple_of(64) {
+            d / 64
+        } else if d.is_multiple_of(16) {
+            d / 16
+        } else {
+            1
+        };
+        let cfg = ClipTextConfig {
+            vocab_size,
+            hidden_size: d,
+            intermediate_size,
+            num_hidden_layers,
+            num_attention_heads,
+            max_position_embeddings,
+            layer_norm_eps: 1e-5,
+            eos_token_id: 2,
+            hidden_act: "gelu_pytorch_tanh".to_owned(),
+        };
+        let token_embedding = store.take_weight_matrix(
+            &format!("{prefix}token_embedding.weight"),
+            vocab_size,
+            d,
+            quant,
+            preserve_native,
+        )?;
+        let position_embedding = store.take_weight_matrix(
+            &format!("{prefix}positional_embedding"),
+            max_position_embeddings,
+            d,
+            quant,
+            preserve_native,
+        )?;
+        let mut layers = Vec::with_capacity(num_hidden_layers);
+        for i in 0..num_hidden_layers {
+            let p = format!("{prefix}transformer.resblocks.{i}");
+            let in_w = store.take_weight_matrix(
+                &format!("{p}.attn.in_proj_weight"),
+                3 * d,
+                d,
+                quant,
+                preserve_native,
+            )?;
+            let in_b = store.take_vec(&format!("{p}.attn.in_proj_bias"), 3 * d)?;
+            let q_proj = Linear {
+                weight: in_w.slice_rows(&format!("{p}.attn.q_proj"), 0, d)?,
+                bias: Some(in_b[0..d].to_vec()),
+            };
+            let k_proj = Linear {
+                weight: in_w.slice_rows(&format!("{p}.attn.k_proj"), d, d)?,
+                bias: Some(in_b[d..2 * d].to_vec()),
+            };
+            let v_proj = Linear {
+                weight: in_w.slice_rows(&format!("{p}.attn.v_proj"), 2 * d, d)?,
+                bias: Some(in_b[2 * d..3 * d].to_vec()),
+            };
+            layers.push(ClipLayer {
+                ln1_w: store.take_vec(&format!("{p}.ln_1.weight"), d)?,
+                ln1_b: store.take_vec(&format!("{p}.ln_1.bias"), d)?,
+                q_proj,
+                k_proj,
+                v_proj,
+                out_proj: store.take_linear(&format!("{p}.attn.out_proj"), d, d, true, quant, preserve_native)?,
+                ln2_w: store.take_vec(&format!("{p}.ln_2.weight"), d)?,
+                ln2_b: store.take_vec(&format!("{p}.ln_2.bias"), d)?,
+                fc1: store.take_linear(&format!("{p}.mlp.c_fc"), intermediate_size, d, true, quant, preserve_native)?,
+                fc2: store.take_linear(&format!("{p}.mlp.c_proj"), d, intermediate_size, true, quant, preserve_native)?,
+            });
+        }
+        let final_ln_w = store.take_vec(&format!("{prefix}ln_final.weight"), d)?;
+        let final_ln_b = store.take_vec(&format!("{prefix}ln_final.bias"), d)?;
+        // OpenCLIP stores `text_projection` transposed [in, out] relative to HF Linear [out, in].
+        let (_, tp_raw) = store.take_f32(&format!("{prefix}text_projection"), Some(&[d, d]))?;
+        let mut tp_t = vec![0.0f32; d * d];
+        for r in 0..d {
+            for c in 0..d {
+                tp_t[c * d + r] = tp_raw[r * d + c];
+            }
+        }
+        let text_projection = Some(Linear {
+            weight: WeightMatrix::from_f32("text_projection.weight", tp_t, d, d, quant),
+            bias: None,
+        });
+        let _ = store.remove_optional(&format!("{prefix}logit_scale"));
+        Ok(Self {
+            config: cfg,
+            token_embedding,
+            position_embedding,
+            layers,
+            final_ln_w,
+            final_ln_b,
+            text_projection,
+            tensors_loaded: 0,
         })
     }
 
     pub fn release_host_weights(&self) -> usize {
         let mut freed = self.token_embedding.release_host() + self.position_embedding.release_host();
+        if let Some(tp) = &self.text_projection {
+            freed += tp.weight.release_host();
+        }
         for l in &self.layers {
             freed += l.q_proj.weight.release_host()
                 + l.k_proj.weight.release_host()
@@ -577,5 +771,184 @@ impl ClipTextEncoder {
             cfg.layer_norm_eps,
         );
         Ok(normed[pool_idx * d..(pool_idx + 1) * d].to_vec())
+    }
+
+    /// Runs CLIP returning `(hidden_states[-(clip_skip + 2)], pooled_output)` matching
+    /// `StableDiffusionXLPipeline.encode_prompt` (`clip_skip = 0` -> penultimate layer).
+    /// When `text_projection` is present (`CLIPTextModelWithProjection`), `pooled_output` is
+    /// projected via `text_projection(final_ln(h)[eos_idx])`.
+    /// On device: 0 float uploads, 1 download of sequence states + 1 download of pooled vector.
+    pub fn encode_sdxl_with_session(
+        &self,
+        input_ids: &[u32],
+        clip_skip: usize,
+        key_prefix: &str,
+        session: Option<&mut BackendSession<'_>>,
+    ) -> Result<(Vec<f32>, Vec<f32>), String> {
+        let cfg = &self.config;
+        let seq_len = input_ids.len();
+        if seq_len == 0 || seq_len > cfg.max_position_embeddings {
+            return Err(format!(
+                "{key_prefix}: invalid seq_len {seq_len} (max {})",
+                cfg.max_position_embeddings
+            ));
+        }
+        let n_layers = self.layers.len();
+        let target_layer_out = n_layers.saturating_sub(clip_skip + 1);
+        let d = cfg.hidden_size;
+        let heads = cfg.num_attention_heads;
+        let head_dim = d / heads;
+        let pool_idx = self.pooled_index(input_ids);
+        let pos_ids: Vec<u32> = (0..seq_len as u32).collect();
+
+        if let Some(s) = session {
+            let mut h_dev =
+                s.embedding_lookup_dev(&format!("{key_prefix}.token_embedding"), &self.token_embedding, input_ids)?;
+            let pos_dev = match s.embedding_lookup_dev(
+                &format!("{key_prefix}.position_embedding"),
+                &self.position_embedding,
+                &pos_ids,
+            ) {
+                Ok(p) => p,
+                Err(e) => {
+                    s.free_buf(h_dev);
+                    return Err(e);
+                }
+            };
+            let add_res = s.residual_add_dev(&mut h_dev, &pos_dev, seq_len * d, 1.0);
+            s.free_buf(pos_dev);
+            if let Err(e) = add_res {
+                s.free_buf(h_dev);
+                return Err(e);
+            }
+
+            let mut norm_dev = s.scratch_buf("clip_norm", seq_len * d)?;
+            let mut q_dev = s.scratch_buf("clip_q", seq_len * d)?;
+            let mut k_dev = s.scratch_buf("clip_k", seq_len * d)?;
+            let mut v_dev = s.scratch_buf("clip_v", seq_len * d)?;
+            let mut attn_dev = s.scratch_buf("clip_attn", seq_len * d)?;
+            let mut proj_dev = s.scratch_buf("clip_proj", seq_len * d)?;
+            let mut mlp_dev = s.scratch_buf("clip_mlp", seq_len * cfg.intermediate_size)?;
+            let mut act_dev = s.scratch_buf("clip_act", seq_len * cfg.intermediate_size)?;
+            let mut pooled_dev = s.scratch_buf("clip_pooled", d)?;
+            let mut p_out = s.scratch_buf("clip_pout", d)?;
+
+            let run = (|| -> Result<(Vec<f32>, Vec<f32>), String> {
+                let mut penult = if target_layer_out == 0 {
+                    Some(s.download_f32(&h_dev, seq_len * d)?)
+                } else {
+                    None
+                };
+                for (li, layer) in self.layers.iter().enumerate() {
+                    let p = format!("{key_prefix}.layer.{li}");
+                    s.layer_norm_affine_dev(
+                        &format!("{p}.ln1_w"), &layer.ln1_w, &format!("{p}.ln1_b"), &layer.ln1_b,
+                        &h_dev, seq_len, d, cfg.layer_norm_eps, &mut norm_dev,
+                    )?;
+                    let (qk, kk, vk) = (format!("{p}.q_proj"), format!("{p}.k_proj"), format!("{p}.v_proj"));
+                    s.linear_group_dev(
+                        &norm_dev, seq_len,
+                        &mut [(qk.as_str(), &layer.q_proj, &mut q_dev), (kk.as_str(), &layer.k_proj, &mut k_dev), (vk.as_str(), &layer.v_proj, &mut v_dev)],
+                    )?;
+                    s.attn_causal_dev(&q_dev, &k_dev, &v_dev, seq_len, heads, heads, head_dim, None, &mut attn_dev)?;
+                    layer.out_proj.forward_dev(&format!("{p}.out_proj"), &attn_dev, seq_len, &mut proj_dev, s)?;
+                    s.residual_add_dev(&mut h_dev, &proj_dev, seq_len * d, 1.0)?;
+
+                    s.layer_norm_affine_dev(
+                        &format!("{p}.ln2_w"), &layer.ln2_w, &format!("{p}.ln2_b"), &layer.ln2_b,
+                        &h_dev, seq_len, d, cfg.layer_norm_eps, &mut norm_dev,
+                    )?;
+                    layer.fc1.forward_dev(&format!("{p}.fc1"), &norm_dev, seq_len, &mut mlp_dev, s)?;
+                    if cfg.hidden_act == "quick_gelu" {
+                        s.quick_gelu_dev(&mlp_dev, seq_len * cfg.intermediate_size, &mut act_dev)?;
+                    } else {
+                        s.gelu_tanh_dev(&mlp_dev, seq_len * cfg.intermediate_size, &mut act_dev)?;
+                    }
+                    layer.fc2.forward_dev(&format!("{p}.fc2"), &act_dev, seq_len, &mut proj_dev, s)?;
+                    s.residual_add_dev(&mut h_dev, &proj_dev, seq_len * d, 1.0)?;
+                    if li + 1 == target_layer_out {
+                        penult = Some(s.download_f32(&h_dev, seq_len * d)?);
+                    }
+                }
+                s.layer_norm_affine_dev(
+                    &format!("{key_prefix}.final_ln_w"), &self.final_ln_w,
+                    &format!("{key_prefix}.final_ln_b"), &self.final_ln_b,
+                    &h_dev, seq_len, d, cfg.layer_norm_eps, &mut norm_dev,
+                )?;
+                s.slice_vec_dev(&norm_dev, pool_idx * d, d, &mut pooled_dev)?;
+                let pooled = if let Some(tp) = &self.text_projection {
+                    tp.forward_dev(&format!("{key_prefix}.text_projection"), &pooled_dev, 1, &mut p_out, s)?;
+                    s.download_f32(&p_out, d)?
+                } else {
+                    s.download_f32(&pooled_dev, d)?
+                };
+                Ok((penult.unwrap_or_default(), pooled))
+            })();
+
+            s.free_buf(h_dev);
+            s.return_scratch("clip_norm", norm_dev);
+            s.return_scratch("clip_q", q_dev);
+            s.return_scratch("clip_k", k_dev);
+            s.return_scratch("clip_v", v_dev);
+            s.return_scratch("clip_attn", attn_dev);
+            s.return_scratch("clip_proj", proj_dev);
+            s.return_scratch("clip_mlp", mlp_dev);
+            s.return_scratch("clip_act", act_dev);
+            s.return_scratch("clip_pooled", pooled_dev);
+            s.return_scratch("clip_pout", p_out);
+            return run;
+        }
+
+        // Pure CPU reference path.
+        let mut h = vec![0.0f32; seq_len * d];
+        let mut pos_row = vec![0.0f32; d];
+        for (t, &id) in input_ids.iter().enumerate() {
+            if (id as usize) >= cfg.vocab_size {
+                return Err(format!("{key_prefix}: token id {id} >= vocab_size {}", cfg.vocab_size));
+            }
+            self.token_embedding.row_f32(id as usize, &mut h[t * d..(t + 1) * d])?;
+            self.position_embedding.row_f32(t, &mut pos_row)?;
+            for (dst, &pv) in h[t * d..(t + 1) * d].iter_mut().zip(pos_row.iter()) {
+                *dst += pv;
+            }
+        }
+        let mut penult = if target_layer_out == 0 { Some(h.clone()) } else { None };
+        for (li, layer) in self.layers.iter().enumerate() {
+            let n1 = layer_norm_affine(&h, seq_len, d, &layer.ln1_w, &layer.ln1_b, cfg.layer_norm_eps);
+            let q = layer.q_proj.forward(&n1, seq_len)?;
+            let k = layer.k_proj.forward(&n1, seq_len)?;
+            let v = layer.v_proj.forward(&n1, seq_len)?;
+            let attn = multihead_attention(&q, &k, &v, seq_len, heads, heads, head_dim, None, true);
+            let ao = layer.out_proj.forward(&attn, seq_len)?;
+            for (dst, &a) in h.iter_mut().zip(ao.iter()) {
+                *dst += a;
+            }
+            let n2 = layer_norm_affine(&h, seq_len, d, &layer.ln2_w, &layer.ln2_b, cfg.layer_norm_eps);
+            let mut m = layer.fc1.forward(&n2, seq_len)?;
+            if cfg.hidden_act == "quick_gelu" {
+                for val in &mut m {
+                    *val = quick_gelu(*val);
+                }
+            } else {
+                for val in &mut m {
+                    *val = super::ops::gelu_tanh(*val);
+                }
+            }
+            let mo = layer.fc2.forward(&m, seq_len)?;
+            for (dst, &mv) in h.iter_mut().zip(mo.iter()) {
+                *dst += mv;
+            }
+            if li + 1 == target_layer_out {
+                penult = Some(h.clone());
+            }
+        }
+        let normed = layer_norm_affine(&h, seq_len, d, &self.final_ln_w, &self.final_ln_b, cfg.layer_norm_eps);
+        let raw_pooled = normed[pool_idx * d..(pool_idx + 1) * d].to_vec();
+        let pooled = if let Some(tp) = &self.text_projection {
+            tp.forward(&raw_pooled, 1)?
+        } else {
+            raw_pooled
+        };
+        Ok((penult.unwrap_or_default(), pooled))
     }
 }
