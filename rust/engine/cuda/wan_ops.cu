@@ -172,7 +172,7 @@ __global__ void wan_gate_residual_token_kernel(float *__restrict__ x, const floa
 //    x [c_in, h, w], weight [c_out, c_in, 3, 3], bias [c_out], out [c_out, h_out, w_out].
 __global__ void wan_conv2d_s2_pad0101_kernel(
     const float *__restrict__ x, const float *__restrict__ weight, const float *__restrict__ bias,
-    float *__restrict__ out, int c_in, int h, int w, int c_out, int h_out, int w_out) {
+    float *__restrict__ out, int c_in, int h, int w, int c_out, int h_out, int w_out, int pad) {
     const size_t total = (size_t)c_out * h_out * w_out;
     const size_t hw = (size_t)h * w;
     for (size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x; idx < total; idx += (size_t)gridDim.x * blockDim.x) {
@@ -187,13 +187,13 @@ __global__ void wan_conv2d_s2_pad0101_kernel(
             const float *wp = weight + w_oc + (size_t)ic * 9;
             #pragma unroll
             for (int kh = 0; kh < 3; ++kh) {
-                const int iy = oy * 2 + kh;
-                if (iy < h) {
+                const int iy = oy * 2 + kh - pad;
+                if (iy >= 0 && iy < h) {
                     const float *row = xp + (size_t)iy * w;
                     #pragma unroll
                     for (int kw = 0; kw < 3; ++kw) {
-                        const int ix = ox * 2 + kw;
-                        if (ix < w) {
+                        const int ix = ox * 2 + kw - pad;
+                        if (ix >= 0 && ix < w) {
                             sum += row[ix] * wp[kh * 3 + kw];
                         }
                     }
@@ -338,9 +338,24 @@ int fllm_wan_conv2d_s2_pad0101_launch(cudaStream_t s, float *out, const float *x
     const int w_out = (w + 1 - 3) / 2 + 1;
     const size_t total = (size_t)c_out * h_out * w_out;
     const unsigned grid = (unsigned)((total + 255) / 256 > 65535 ? 65535 : (total + 255) / 256);
-    wan_conv2d_s2_pad0101_kernel<<<grid, 256, 0, s>>>(x, weight, bias, out, c_in, h, w, c_out, h_out, w_out);
+    wan_conv2d_s2_pad0101_kernel<<<grid, 256, 0, s>>>(x, weight, bias, out, c_in, h, w, c_out, h_out, w_out, 0);
     const cudaError_t e = cudaGetLastError();
     return e == cudaSuccess ? 0 : fllm_set_error("wan_conv2d_s2_pad0101: %s", cudaGetErrorString(e));
+}
+
+// Conv2d(k=3x3, stride=2, pad=1), the downsampler of a UNet.
+int fllm_conv2d_s2_pad1_launch(cudaStream_t s, float *out, const float *x, const float *weight,
+                               const float *bias, int c_in, int h, int w, int c_out) {
+    if (c_in <= 0 || c_out <= 0 || h < 1 || w < 1) {
+        return fllm_set_error("conv2d_s2_pad1: invalid dimensions");
+    }
+    const int h_out = (h + 1) / 2;
+    const int w_out = (w + 1) / 2;
+    const size_t total = (size_t)c_out * h_out * w_out;
+    const unsigned grid = (unsigned)((total + 255) / 256 > 65535 ? 65535 : (total + 255) / 256);
+    wan_conv2d_s2_pad0101_kernel<<<grid, 256, 0, s>>>(x, weight, bias, out, c_in, h, w, c_out, h_out, w_out, 1);
+    const cudaError_t e = cudaGetLastError();
+    return e == cudaSuccess ? 0 : fllm_set_error("conv2d_s2_pad1: %s", cudaGetErrorString(e));
 }
 
 int fllm_wan_dup_up_3d_launch(cudaStream_t s, float *out, const float *x,

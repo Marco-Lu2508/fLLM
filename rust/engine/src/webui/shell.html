@@ -577,6 +577,9 @@
                       <option value="jayn7/Z-Image-Turbo-GGUF:z_image_turbo-Q4_K_M.gguf">Z-Image-Turbo Q4_K_M (GGUF)</option>
                       <option value="Comfy-Org/z_image_turbo:split_files/diffusion_models/z_image_turbo_bf16.safetensors">Z-Image-Turbo BF16 (ComfyUI ST)</option>
                       <option value="city96/FLUX.1-schnell-gguf:flux1-schnell-Q4_K_S.gguf">FLUX.1-schnell Q4_K_S (GGUF)</option>
+                      <option value="black-forest-labs/FLUX.2-klein-4B">FLUX.2 klein 4B (Diffusers)</option>
+                      <option value="stabilityai/stable-diffusion-xl-base-1.0">Stable Diffusion XL base (Diffusers)</option>
+                      <option value="stabilityai/sdxl-turbo:sd_xl_turbo_1.0_fp16.safetensors">SDXL Turbo (checkpoint)</option>
                     </select>
                     <input type="text" id="imgCheckpoint" class="ui-input mono" style="flex:2;min-width:200px;" placeholder="Diffusers dir, .safetensors, .gguf, or owner/repo:file (required)">
                     <button type="button" class="btn btn-outline" id="btnBrowseImgCkpt">Choose…</button>
@@ -589,7 +592,7 @@
                       <option value="768x768">768x768</option>
                     </select>
                     <input type="number" id="imgSteps" class="ui-input" value="8" min="1" max="64" title="Denoising steps (1..64)">
-                    <input type="number" id="imgCfg" class="ui-input" value="0.0" step="0.5" title="CFG scale (0 for Z-Image-Turbo / schnell)">
+                    <input type="number" id="imgCfg" class="ui-input" value="0.0" step="0.5" title="CFG scale (0: the default of the model; 5 to 7 for Stable Diffusion XL)">
                     <input type="number" id="imgStepCache" class="ui-input" placeholder="Step cache" min="0" max="1" step="0.02" title="Step cache threshold (empty or 0: off). Skips steps in which little changes: 0.05 to 0.2 for 20 steps and more, larger is faster and less exact">
                     <input type="number" id="imgSeed" class="ui-input" placeholder="Random seed" title="Seed (leave empty for random)">
                   </div>

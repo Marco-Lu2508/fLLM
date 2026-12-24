@@ -46,6 +46,35 @@ fn extract_template_from_config(cfg: &Value) -> Option<String> {
     None
 }
 
+/// The fast tokenizer of CLIP out of `vocab.json` and `merges.txt`, as `CLIPTokenizerFast` builds it.
+fn clip_from_vocab(dir: &Path) -> Result<Tokenizer, String> {
+    let vocab = read_json(&dir.join("vocab.json"))?;
+    let path = dir.join("merges.txt");
+    let merges = fs::read_to_string(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    let merges: Vec<&str> = merges.lines().filter(|l| !l.is_empty() && !l.starts_with("#version")).collect();
+    let (start, end) = ("<|startoftext|>", "<|endoftext|>");
+    let id = |token: &str| vocab.get(token).and_then(Value::as_u64).ok_or_else(|| format!("{}: no '{token}', not a CLIP vocabulary", dir.display()));
+    let (start_id, end_id) = (id(start)?, id(end)?);
+    let special = |id: u64, token: &str| json!({"id": id, "content": token, "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true});
+    let whole = json!({
+        "version": "1.0",
+        "added_tokens": [special(start_id, start), special(end_id, end)],
+        "normalizer": {"type": "Sequence", "normalizers": [
+            {"type": "NFC"},
+            {"type": "Replace", "pattern": {"Regex": r"\s+"}, "content": " "},
+            {"type": "Lowercase"},
+        ]},
+        "pre_tokenizer": {"type": "Sequence", "pretokenizers": [
+            {"type": "Split", "pattern": {"Regex": r"<\|startoftext\|>|<\|endoftext\|>|'s|'t|'re|'ve|'m|'ll|'d|[\p{L}]+|[\p{N}]|[^\s\p{L}\p{N}]+"}, "behavior": "Removed", "invert": true},
+            {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true},
+        ]},
+        "post_processor": {"type": "RobertaProcessing", "sep": [end, end_id], "cls": [start, start_id], "trim_offsets": false, "add_prefix_space": false},
+        "decoder": null,
+        "model": {"type": "BPE", "unk_token": end, "continuing_subword_prefix": "", "end_of_word_suffix": "</w>", "fuse_unk": false, "vocab": vocab, "merges": merges},
+    });
+    Tokenizer::from_bytes(whole.to_string()).map_err(|e| format!("{}: {e}", dir.display()))
+}
+
 impl DiffusersTokenizer {
     pub fn load(dir: &Path) -> Result<Self, String> {
         Self::load_with_options(dir, false)
@@ -53,11 +82,14 @@ impl DiffusersTokenizer {
 
     pub fn load_with_options(dir: &Path, require_chat_template: bool) -> Result<Self, String> {
         let tok_path = dir.join("tokenizer.json");
-        if !tok_path.is_file() {
+        let fast = tok_path.is_file();
+        let tokenizer = if fast {
+            Tokenizer::from_file(&tok_path).map_err(|e| format!("load {}: {e}", tok_path.display()))?
+        } else if dir.join("merges.txt").is_file() && dir.join("vocab.json").is_file() {
+            clip_from_vocab(dir)?
+        } else {
             return Err(format!("missing tokenizer file '{}'", tok_path.display()));
-        }
-        let tokenizer =
-            Tokenizer::from_file(&tok_path).map_err(|e| format!("load {}: {e}", tok_path.display()))?;
+        };
         let cfg_path = dir.join("tokenizer_config.json");
         let cfg = if cfg_path.is_file() {
             Some(read_json(&cfg_path)?)
@@ -91,11 +123,29 @@ impl DiffusersTokenizer {
             .and_then(|tok| tokenizer.token_to_id(tok))
             .or_else(|| tokenizer.token_to_id("<|endoftext|>"))
             .unwrap_or(0);
-        Ok(Self {
+        let mut loaded = Self {
             tokenizer,
             chat_template,
             pad_token_id,
-        })
+        };
+        if !fast {
+            loaded.pad_is_special();
+        }
+        Ok(loaded)
+    }
+
+    /// The same vocabulary with another padding token (the second text encoder of SDXL is padded with `!`, id 0).
+    pub fn padded_with(mut self, id: u32) -> Self {
+        self.pad_token_id = id;
+        self.pad_is_special();
+        self
+    }
+
+    /// `transformers` finds the padding token of a CLIP tokenizer in the text as well: a `!` in a prompt is the padding token.
+    fn pad_is_special(&mut self) {
+        if let Some(token) = self.tokenizer.id_to_token(self.pad_token_id) {
+            let _ = self.tokenizer.add_special_tokens([tokenizers::AddedToken::from(token, true).normalized(false)]);
+        }
     }
 
     pub fn has_chat_template(&self) -> bool {
@@ -134,6 +184,20 @@ impl DiffusersTokenizer {
             }),
         )
         .map_err(|e| format!("render tokenizer chat_template: {e}"))
+    }
+
+    /// Token ids of a CLIP text encoder: start, prompt, end, padding. A prompt that is too long loses its last words, not the end token
+    /// (the encoder takes the picture's summary from there).
+    pub fn encode_clip(&self, prompt: &str, max_len: usize) -> Result<Vec<u32>, String> {
+        let encoding = self.tokenizer.encode(prompt, true).map_err(|e| format!("tokenize prompt: {e}"))?;
+        let mut ids = encoding.get_ids().to_vec();
+        if ids.len() > max_len {
+            let end = ids[ids.len() - 1];
+            ids.truncate(max_len);
+            ids[max_len - 1] = end;
+        }
+        ids.resize(max_len, self.pad_token_id);
+        Ok(ids)
     }
 
     /// Encodes `prompt` with chat template, right-pads to `max_sequence_length`, and returns `(ids, mask)`.

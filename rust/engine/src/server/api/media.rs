@@ -674,6 +674,8 @@ pub(in crate::server) async fn list_media() -> Response {
             {"id": "jayn7/Z-Image-Turbo-GGUF:z_image_turbo-Q4_K_M.gguf", "name": "Z-Image-Turbo Q4_K_M (GGUF)", "kind": "image", "note": "Single GGUF file + ungated Comfy-Org Qwen3-4B & ae.safetensors defaults"},
             {"id": "Comfy-Org/z_image_turbo:split_files/diffusion_models/z_image_turbo_bf16.safetensors", "name": "Z-Image-Turbo BF16 (ComfyUI safetensors)", "kind": "image", "note": "Single ComfyUI safetensors + ungated defaults"},
             {"id": "city96/FLUX.1-schnell-gguf:flux1-schnell-Q4_K_S.gguf", "name": "FLUX.1-schnell Q4_K_S (GGUF)", "kind": "image", "note": "Single city96 GGUF + ungated CLIP-L, T5-XXL FP8, and ae.safetensors defaults"},
+            {"id": "stabilityai/stable-diffusion-xl-base-1.0", "name": "Stable Diffusion XL base 1.0 (Diffusers)", "kind": "image", "note": "About 25 steps, CFG 5 to 7"},
+            {"id": "stabilityai/sdxl-turbo:sd_xl_turbo_1.0_fp16.safetensors", "name": "SDXL Turbo (checkpoint)", "kind": "image", "note": "Whole checkpoint in one file; 1 to 4 steps, CFG 1, 512x512"},
             {"id": "Wan-AI/Wan2.1-T2V-1.3B-Diffusers", "name": "Wan2.1-T2V-1.3B (Diffusers)", "kind": "video", "note": "Pure-Rust UMT5-XXL + WanTransformer3DModel + UniPC + causal 3D AutoencoderKLWan (MJPEG AVI or lossless APNG)"},
             {"id": "Wan-AI/Wan2.2-TI2V-5B-Diffusers", "name": "Wan2.2-TI2V-5B (Diffusers, T2V + I2V)", "kind": "video", "note": "48-ch residual VAE with first-frame image conditioning (optional start image)"},
             {"id": "Comfy-Org/Wan_2.1_ComfyUI_repackaged:split_files/diffusion_models/wan2.1_t2v_1.3B_bf16.safetensors", "name": "Wan2.1-T2V-1.3B BF16 (ComfyUI safetensors)", "kind": "video", "note": "Single ComfyUI diffusion file"}
@@ -687,6 +689,11 @@ pub(in crate::server) async fn list_media() -> Response {
                 "text_encoder": crate::image_gen::DEFAULT_FLUX_CLIP,
                 "text_encoder_2": crate::image_gen::DEFAULT_FLUX_T5,
                 "vae": crate::image_gen::DEFAULT_FLUX_VAE
+            },
+            "sdxl": {
+                "text_encoder": crate::image_gen::DEFAULT_SDXL_TEXT_ENCODER,
+                "text_encoder_2": crate::image_gen::DEFAULT_SDXL_TEXT_ENCODER_2,
+                "vae": crate::image_gen::DEFAULT_SDXL_VAE
             }
         },
         "video_supported": true

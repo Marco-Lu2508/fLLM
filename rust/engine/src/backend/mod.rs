@@ -3891,6 +3891,22 @@ pub trait Stream: Send {
         Err(BackendError::UnsupportedOperation("wan_conv2d_s2_pad0101".into()))
     }
 
+    /// `Conv2d(k=3, stride=2, pad=1)` on NCHW `[c_in, h, w]`: the downsampler of a UNet. The result has `h.div_ceil(2) x w.div_ceil(2)` pixels.
+    #[allow(clippy::too_many_arguments)]
+    fn conv2d_s2_pad1(
+        &mut self,
+        _out: &mut DeviceBuffer,
+        _x: &DeviceBuffer,
+        _weight: &DeviceBuffer,
+        _bias: &DeviceBuffer,
+        _c_in: usize,
+        _h: usize,
+        _w: usize,
+        _c_out: usize,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::UnsupportedOperation("conv2d_s2_pad1".into()))
+    }
+
     /// Wan2.2 residual upsampler shortcut gather for one output frame `df` in `0..ft` (input `t = 1`).
     #[allow(clippy::too_many_arguments)]
     fn wan_dup_up_3d(

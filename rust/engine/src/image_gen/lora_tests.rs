@@ -24,6 +24,7 @@ fn fixture(family: LoraFamily) -> PathBuf {
         LoraFamily::ZImage => "z_image_tiny",
         LoraFamily::Flux => "flux_tiny_dev",
         LoraFamily::Flux2 => "flux2_tiny",
+        LoraFamily::Sdxl => "sdxl_tiny",
     };
     Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata").join(name)
 }
@@ -38,7 +39,7 @@ impl Pipe {
         match family {
             LoraFamily::ZImage => Self::Z(Box::new(ZImagePipeline::load(dir, quant).unwrap())),
             LoraFamily::Flux => Self::F(Box::new(FluxPipeline::load(dir, quant).unwrap())),
-            LoraFamily::Flux2 => unreachable!("FLUX.2 LoRA is tested in flux2_tests.rs"),
+            LoraFamily::Flux2 | LoraFamily::Sdxl => unreachable!("tested in the file of the family"),
         }
     }
 
@@ -251,7 +252,7 @@ fn the_layer_list_names_every_matrix_of_the_transformer_in_every_file_layout() {
         let native = match family {
             LoraFamily::ZImage => super::z_image::ZImageTransformer::load_single_file(&file, WeightQuant::F32, None).unwrap().linear_layers(),
             LoraFamily::Flux => super::flux::FluxTransformer::load_single_file(&file, WeightQuant::F32, None).unwrap().linear_layers(),
-            LoraFamily::Flux2 => unreachable!("FLUX.2 single-file names are tested in flux2_tests.rs"),
+            LoraFamily::Flux2 | LoraFamily::Sdxl => unreachable!("tested in the file of the family"),
         };
         assert_eq!(names(native), want, "{family:?} from one file");
     }

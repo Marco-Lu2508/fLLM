@@ -513,6 +513,20 @@ pub fn resolve(reference: &str, revision: Option<&str>, offline: bool) -> Result
     resolve_impl(reference, revision, offline, false)
 }
 
+const FP16_SUFFIX: &str = ".fp16.safetensors";
+
+/// The weight files to fetch of a component, apart from the shards of an index. A repository often has the same weights several times (`model.safetensors`,
+/// `model.fp16.safetensors`): one of them is enough, the 16-bit one because it is half the size and the engine computes in 16 bit or less.
+fn weight_files<'a>(component: &[&'a String]) -> Vec<&'a str> {
+    let files: Vec<&str> = component.iter().map(|f| f.as_str()).filter(|f| f.ends_with(".safetensors")).collect();
+    let variant = |f: &str| f.trim_end_matches(".safetensors").rsplit('/').next().is_some_and(|stem| stem.contains('.'));
+    match files.iter().find(|f| f.ends_with(FP16_SUFFIX)) {
+        Some(half) => vec![half],
+        None if files.iter().any(|f| !variant(f)) => files.into_iter().filter(|f| !variant(f)).collect(),
+        None => files,
+    }
+}
+
 /// Resolves a diffusers pipeline directory (local path or Hugging Face repo id) using `RepoSession`.
 /// Downloads `model_index.json` and every config/tokenizer/index/safetensors shard for its components.
 pub fn resolve_diffusers(reference: &str, revision: Option<&str>, offline: bool) -> Result<PathBuf, String> {
@@ -559,16 +573,16 @@ pub fn resolve_diffusers(reference: &str, revision: Option<&str>, offline: bool)
         let comp_files: Vec<&String> = siblings.iter().filter(|s| s.starts_with(&prefix)).collect();
         // Download all metadata/config/tokenizer files in this component folder.
         let mut index_file: Option<&str> = None;
+        let weights = weight_files(&comp_files);
+        let half = weights.first().filter(|f| f.ends_with(FP16_SUFFIX));
         for f in &comp_files {
             if f.ends_with(".safetensors.index.json") {
+                if half.is_some() {
+                    continue;
+                }
                 session.download(f)?;
                 index_file = Some(f.as_str());
-            } else if !f.ends_with(".safetensors")
-                && !f.ends_with(".bin")
-                && !f.ends_with(".pt")
-                && !f.ends_with(".pth")
-                && !f.ends_with(".onnx")
-            {
+            } else if [".json", ".txt", ".model", ".jinja"].iter().any(|ext| f.ends_with(ext)) && !f.contains(".index.") {
                 session.download(f)?;
             }
         }
@@ -592,10 +606,8 @@ pub fn resolve_diffusers(reference: &str, revision: Option<&str>, offline: bool)
                 session.download(&shard)?;
             }
         } else {
-            for f in &comp_files {
-                if f.ends_with(".safetensors") {
-                    session.download(f)?;
-                }
+            for f in weights {
+                session.download(f)?;
             }
         }
     }
@@ -2279,6 +2291,20 @@ pub fn search_models(query: &str, limit: usize) -> Result<Vec<Value>, String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn one_variant_of_the_weights_is_enough() {
+        for (files, want) in [
+            (vec!["unet/m.fp16.safetensors", "unet/m.safetensors", "unet/m.onnx"], vec!["unet/m.fp16.safetensors"]),
+            (vec!["unet/m-00001-of-00002.safetensors", "unet/m-00002-of-00002.safetensors", "unet/m.fp16.safetensors"], vec!["unet/m.fp16.safetensors"]),
+            (vec!["unet/m.safetensors", "unet/m.non_ema.safetensors"], vec!["unet/m.safetensors"]),
+            (vec!["vae/config.json", "vae/m.safetensors"], vec!["vae/m.safetensors"]),
+            (vec!["vae/m.bin"], vec![]),
+        ] {
+            let files: Vec<String> = files.into_iter().map(str::to_owned).collect();
+            assert_eq!(super::weight_files(&files.iter().collect::<Vec<_>>()), want);
+        }
+    }
+
     #[test]
     fn pasted_links_become_hub_references() {
         for (input, expected) in [

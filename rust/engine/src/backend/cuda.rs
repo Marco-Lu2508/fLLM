@@ -1470,6 +1470,17 @@ extern "C" {
         w: c_int,
         c_out: c_int,
     ) -> c_int;
+    fn fllm_cuda_conv2d_s2_pad1(
+        st: *mut RawStream,
+        out: *mut f32,
+        x: *const f32,
+        weight: *const f32,
+        bias: *const f32,
+        c_in: c_int,
+        h: c_int,
+        w: c_int,
+        c_out: c_int,
+    ) -> c_int;
     fn fllm_cuda_wan_dup_up_3d(
         st: *mut RawStream,
         out: *mut f32,
@@ -9304,6 +9315,33 @@ impl Stream for CudaStream {
                 dev_ptr(x)?.cast(),
                 dev_ptr(weight)?.cast(),
                 bias_ptr,
+                to_c(c_in, "c_in")?,
+                to_c(h, "h")?,
+                to_c(w, "w")?,
+                to_c(c_out, "c_out")?,
+            )
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn conv2d_s2_pad1(
+        &mut self,
+        out: &mut DeviceBuffer,
+        x: &DeviceBuffer,
+        weight: &DeviceBuffer,
+        bias: &DeviceBuffer,
+        c_in: usize,
+        h: usize,
+        w: usize,
+        c_out: usize,
+    ) -> Result<(), BackendError> {
+        check(unsafe {
+            fllm_cuda_conv2d_s2_pad1(
+                self.raw,
+                dev_ptr(out)?.cast(),
+                dev_ptr(x)?.cast(),
+                dev_ptr(weight)?.cast(),
+                dev_ptr(bias)?.cast(),
                 to_c(c_in, "c_in")?,
                 to_c(h, "h")?,
                 to_c(w, "w")?,

@@ -649,6 +649,8 @@ int fllm_wan_gate_residual_token_launch(cudaStream_t s, float *x, const float *b
                                         size_t count);
 int fllm_wan_conv2d_s2_pad0101_launch(cudaStream_t s, float *out, const float *x, const float *weight,
                                      const float *bias, int c_in, int h, int w, int c_out);
+int fllm_conv2d_s2_pad1_launch(cudaStream_t s, float *out, const float *x, const float *weight,
+                               const float *bias, int c_in, int h, int w, int c_out);
 int fllm_wan_dup_up_3d_launch(cudaStream_t s, float *out, const float *x,
                               int in_c, int out_c, int h, int w, int ft, int fs, int df);
 int fllm_wan_avg_down_3d_launch(cudaStream_t s, float *out, const float *x,

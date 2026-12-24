@@ -30,6 +30,7 @@ pub enum ImageFamily {
     FluxDev,
     Flux2Klein,
     Flux2KleinBase,
+    Sdxl,
 }
 
 impl ImageFamily {
@@ -40,6 +41,7 @@ impl ImageFamily {
             Self::FluxDev => "flux-dev",
             Self::Flux2Klein => "flux2-klein",
             Self::Flux2KleinBase => "flux2-klein-base",
+            Self::Sdxl => "sdxl",
         }
     }
 
@@ -66,6 +68,8 @@ pub enum TensorFormat {
     FluxBfl,
     /// Original BFL / ComfyUI split file or `unsloth` GGUF (`flux`) for FLUX.2 Klein.
     Flux2Bfl,
+    /// `input_blocks` / `middle_block` / `output_blocks` of Stability AI, alone or in a whole checkpoint.
+    SdxlLdm,
 }
 
 impl TensorFormat {
@@ -75,6 +79,7 @@ impl TensorFormat {
             Self::ZImageComfy => "z-image-comfy",
             Self::FluxBfl => "flux-bfl",
             Self::Flux2Bfl => "flux2-bfl",
+            Self::SdxlLdm => "sdxl-ldm",
         }
     }
 }
@@ -314,6 +319,14 @@ pub fn detect_family(tensors: &[(String, Vec<usize>)]) -> Result<(ImageFamily, T
         }
     }
 
+    // 7. Stable Diffusion with a UNet: only SDXL has the second embedding for pooled prompt and picture size.
+    if map.get("input_blocks.0.0.weight").is_some_and(|s| s.len() == 4) {
+        if map.get("label_emb.0.0.weight").is_some_and(|s| s.len() == 2) {
+            return Ok((ImageFamily::Sdxl, TensorFormat::SdxlLdm));
+        }
+        return Err("this is a Stable Diffusion 1.x or 2.x checkpoint; of the models with a UNet only Stable Diffusion XL is supported".to_owned());
+    }
+
     Err(format!(
         "unrecognized image model layout ({} tensors); found: {}",
         tensors.len(),
@@ -337,6 +350,17 @@ pub fn estimate_file_weight_bytes(
     quant: WeightQuant,
     backend: Option<&dyn Backend>,
 ) -> u64 {
+    estimate_file_part_bytes(path, quant, backend, true, &|_| true)
+}
+
+/// [`estimate_file_weight_bytes`] of the tensors that `part` picks by name. `native`: float matrices stay in the format of the file.
+pub fn estimate_file_part_bytes(
+    path: &Path,
+    quant: WeightQuant,
+    backend: Option<&dyn Backend>,
+    native: bool,
+    part: &dyn Fn(&str) -> bool,
+) -> u64 {
     let Ok(container) = detect_container(path) else {
         return 0;
     };
@@ -346,7 +370,7 @@ pub fn estimate_file_weight_bytes(
             let Ok(mapped) = MappedGguf::open_single(path) else {
                 return 0;
             };
-            for t in &mapped.index().tensors {
+            for t in mapped.index().tensors.iter().filter(|t| part(&t.name)) {
                 let qt = QuantType::from_gguf_type_id(t.type_id);
                 if t.dimensions.len() == 2 {
                     let cols = t.dimensions[0] as usize;
@@ -366,7 +390,7 @@ pub fn estimate_file_weight_bytes(
                 return 0;
             };
             for t in tensors {
-                if is_aux_metadata_key(&t.name) {
+                if is_aux_metadata_key(&t.name) || !part(&t.name) {
                     continue;
                 }
                 let elems = t
@@ -376,6 +400,7 @@ pub fn estimate_file_weight_bytes(
                 if t.shape.len() == 2 {
                     let (rows, cols) = (t.shape[0] as usize, t.shape[1] as usize);
                     let qt = match t.dtype.as_str() {
+                        _ if !native => quant.effective_quant_type(cols),
                         "F32" => QuantType::F32,
                         "F16" => QuantType::F16,
                         "BF16" | "F8_E4M3" | "F8_E5M2" => QuantType::BF16,
@@ -748,6 +773,24 @@ impl UnifiedTensorStore {
 
     pub fn contains(&self, name: &str) -> bool {
         self.tensors.contains_key(name)
+    }
+
+    /// Takes every tensor below `prefix` out into a store of its own, named without the prefix: one component of a whole checkpoint.
+    pub fn split_off(&mut self, prefix: &str, component: &str) -> Self {
+        let names: Vec<String> = self.tensors.keys().filter(|k| k.starts_with(prefix)).cloned().collect();
+        let tensors = names.into_iter().filter_map(|k| self.tensors.remove(&k).map(|t| (k[prefix.len()..].to_owned(), t))).collect();
+        Self {
+            component: component.to_owned(),
+            container: self.container,
+            metadata: self.metadata.clone(),
+            has_scaled_fp8_sentinel: self.has_scaled_fp8_sentinel,
+            tensors,
+            consumed: HashSet::new(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.tensors.is_empty()
     }
 
     pub fn shape_of(&self, name: &str) -> Option<Vec<usize>> {

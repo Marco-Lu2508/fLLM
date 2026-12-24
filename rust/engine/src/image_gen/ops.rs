@@ -1475,6 +1475,58 @@ impl<'a> BackendSession<'a> {
         }
     }
 
+    /// [`Self::conv2d_nchw_dev`] whose bias was computed on the device: one value per output channel.
+    #[allow(clippy::too_many_arguments)]
+    pub fn conv2d_nchw_bias_dev(
+        &mut self,
+        w_key: &str,
+        weight: &[f32],
+        bias: &DeviceBuffer,
+        x: &DeviceBuffer,
+        c_in: usize,
+        h: usize,
+        w: usize,
+        c_out: usize,
+        k: usize,
+        pad: usize,
+        out: &mut DeviceBuffer,
+    ) -> Result<(), String> {
+        self.ensure_vec(w_key, weight)?;
+        let state = &mut *self.state;
+        let Err(e) = state.stream.conv2d_nchw(out, x, &state.vectors[w_key], bias, c_in, h, w, c_out, k, k, pad) else {
+            return Ok(());
+        };
+        self.record_fallback(&format!("conv2d_nchw({e})"));
+        let xh = self.download_f32(x, c_in * h * w)?;
+        let bh = self.download_f32(bias, c_out)?;
+        let yh = conv2d_nchw(&xh, c_in, h, w, weight, &bh, c_out, k, k, pad);
+        self.upload_f32(out, &yh)
+    }
+
+    /// `Conv2d(k=3, stride=2, pad=1)`, the downsampler of a UNet.
+    #[allow(clippy::too_many_arguments)]
+    pub fn conv2d_s2_pad1_dev(
+        &mut self,
+        w: (&str, &[f32]),
+        b: (&str, &[f32]),
+        x: &DeviceBuffer,
+        c_in: usize,
+        height: usize,
+        width: usize,
+        c_out: usize,
+        out: &mut DeviceBuffer,
+    ) -> Result<(), String> {
+        self.ensure_vec(w.0, w.1)?;
+        self.ensure_vec(b.0, b.1)?;
+        let state = &mut *self.state;
+        let Err(e) = state.stream.conv2d_s2_pad1(out, x, &state.vectors[w.0], &state.vectors[b.0], c_in, height, width, c_out) else {
+            return Ok(());
+        };
+        self.record_fallback(&format!("conv2d_s2_pad1({e})"));
+        let xh = self.download_f32(x, c_in * height * width)?;
+        self.upload_f32(out, &conv2d_s2_pad1(&xh, c_in, height, width, w.1, b.1, c_out))
+    }
+
     /// Device-resident GroupNorm on NCHW `[c, h, w]`.
     #[allow(clippy::too_many_arguments)]
     pub fn group_norm_nchw_dev(
@@ -1726,6 +1778,23 @@ impl<'a> BackendSession<'a> {
             .stream
             .upload(out, f32_as_bytes(&h))
             .map_err(|ue| format!("upload fallback: {ue}"))
+    }
+
+    /// Device-resident GELU with the error function (`Stream::activation` mode 2).
+    pub fn gelu_erf_dev(&mut self, x: &DeviceBuffer, elems: usize, out: &mut DeviceBuffer) -> Result<(), String> {
+        let Err(e) = self.state.stream.activation(out, x, 2) else { return Ok(()) };
+        self.record_fallback(&format!("activation.gelu_erf({e})"));
+        let h: Vec<f32> = self.download_f32(x, elems)?.into_iter().map(gelu_erf).collect();
+        self.upload_f32(out, &h)
+    }
+
+    /// Device-resident GeGLU with the error function: `gelu(gate) * up`.
+    pub fn geglu_erf_dev(&mut self, gate: &DeviceBuffer, up: &DeviceBuffer, elems: usize, out: &mut DeviceBuffer) -> Result<(), String> {
+        let Err(e) = self.state.stream.activation_glu(out, gate, up, 2) else { return Ok(()) };
+        self.record_fallback(&format!("activation_glu.gelu_erf({e})"));
+        let g = self.download_f32(gate, elems)?;
+        let u = self.download_f32(up, elems)?;
+        self.upload_f32(out, &g.iter().zip(&u).map(|(&g, &u)| gelu_erf(g) * u).collect::<Vec<_>>())
     }
 
     /// Device-resident GeGLU (`gelu_tanh(gate) * up`).
@@ -3191,6 +3260,10 @@ pub fn gelu_tanh(x: f32) -> f32 {
 }
 
 #[inline]
+pub fn gelu_erf(x: f32) -> f32 {
+    crate::backend::cpu::cpu_activate_code(2, x).unwrap_or(f32::NAN)
+}
+
 pub fn quick_gelu(x: f32) -> f32 {
     x / (1.0 + (-1.702 * x).exp())
 }
@@ -3411,6 +3484,28 @@ pub fn conv2d_nchw(
 }
 
 /// Nearest-neighbor 2x spatial upsampling on NCHW `[c, h, w]`.
+/// `Conv2d(k=3, stride=2, pad=1)` on NCHW `[c_in, h, w]`.
+pub fn conv2d_s2_pad1(x: &[f32], c_in: usize, h: usize, w: usize, weight: &[f32], bias: &[f32], c_out: usize) -> Vec<f32> {
+    let (h_out, w_out) = (h.div_ceil(2), w.div_ceil(2));
+    let mut out = vec![0.0f32; c_out * h_out * w_out];
+    out.par_chunks_mut(h_out * w_out).enumerate().for_each(|(oc, plane)| {
+        plane.fill(bias[oc]);
+        for ic in 0..c_in {
+            let k = &weight[(oc * c_in + ic) * 9..][..9];
+            let src = &x[ic * h * w..][..h * w];
+            for (i, dst) in plane.iter_mut().enumerate() {
+                let (oy, ox) = (i / w_out * 2, i % w_out * 2);
+                for (ky, row) in k.as_chunks::<3>().0.iter().enumerate().filter(|(ky, _)| (1..=h).contains(&(oy + ky))) {
+                    for (kx, &v) in row.iter().enumerate().filter(|(kx, _)| (1..=w).contains(&(ox + kx))) {
+                        *dst += src[(oy + ky - 1) * w + ox + kx - 1] * v;
+                    }
+                }
+            }
+        }
+    });
+    out
+}
+
 pub fn upsample_nearest_2x(x: &[f32], c: usize, h: usize, w: usize) -> Vec<f32> {
     let h2 = h * 2;
     let w2 = w * 2;

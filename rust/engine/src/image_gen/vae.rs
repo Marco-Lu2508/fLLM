@@ -681,7 +681,14 @@ impl AutoencoderKl {
         path: &Path,
         cfg_override: Option<&VaeConfig>,
     ) -> Result<Self, String> {
-        let mut store = super::formats::UnifiedTensorStore::open_file(path, "vae")?;
+        Self::from_store(super::formats::UnifiedTensorStore::open_file(path, "vae")?, cfg_override)
+    }
+
+    /// [`Self::load_single_file`] for tensors that are open already, e.g. the VAE inside a whole checkpoint.
+    pub fn from_store(
+        mut store: super::formats::UnifiedTensorStore,
+        cfg_override: Option<&VaeConfig>,
+    ) -> Result<Self, String> {
         let is_bfl_ae = store.contains("decoder.mid.block_1.norm1.weight")
             || store.contains("decoder.up.0.block.0.conv1.weight");
 
@@ -696,6 +703,14 @@ impl AutoencoderKl {
             if store.contains("encoder.conv_in.weight") {
                 consume_bfl_encoder(&mut store, &cfg)?;
             }
+            if cfg.use_quant_conv {
+                let _ = take_conv_u(&mut store, "quant_conv", 2 * cfg.latent_channels, 2 * cfg.latent_channels, 1)?;
+            }
+            let post_quant_conv = if cfg.use_post_quant_conv {
+                Some(take_conv_u(&mut store, "post_quant_conv", cfg.latent_channels, cfg.latent_channels, 1)?)
+            } else {
+                None
+            };
             let rev_channels: Vec<usize> = cfg.block_out_channels.iter().copied().rev().collect();
             let num_levels = rev_channels.len();
             let first_c = rev_channels[0];
@@ -756,7 +771,7 @@ impl AutoencoderKl {
             let tensors_loaded = store.finish_strict()?;
             return Ok(Self {
                 config: cfg,
-                post_quant_conv: None,
+                post_quant_conv,
                 conv_in,
                 mid_resnets: [mid_r0, mid_r1],
                 mid_attn,

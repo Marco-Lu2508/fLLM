@@ -1978,7 +1978,7 @@ impl FluxPipeline {
             // 1. Tokenize (CLIP-L max 77, T5-XXL max_sequence_length).
             let t_tok = Instant::now();
             let clip_max = self.text_encoder.config.max_position_embeddings;
-            let clip_tok = self.tokenizer.encode_prompt_checked(&req.prompt, clip_max, false, false)?;
+            let clip_ids = self.tokenizer.encode_clip(&req.prompt, clip_max)?;
             let t5_tok = self
                 .tokenizer_2
                 .encode_prompt_checked(&req.prompt, req.max_sequence_length, false, false)?;
@@ -1994,7 +1994,7 @@ impl FluxPipeline {
                 let _ = s.release_scratch_prefix("vae_");
             }
             let text_device = if session.is_some() { device_label } else { "cpu" };
-            let text_key = [&clip_tok.input_ids[..], &t5_tok.input_ids[..]];
+            let text_key = [&clip_ids[..], &t5_tok.input_ids[..]];
             let text = if let Some(known) = self.prompts.get(text_device, &text_key) {
                 known
             } else {
@@ -2003,7 +2003,7 @@ impl FluxPipeline {
                 }
                 let pooled = self
                     .text_encoder
-                    .encode_pooled_with_session(&clip_tok.input_ids, session.as_mut())?;
+                    .encode_pooled_with_session(&clip_ids, session.as_mut())?;
                 if let Some(s) = session.as_mut() {
                     let _ = s.release_scratch_prefix("clip_");
                     let _ = s.release_scratch_prefix("half_range.");

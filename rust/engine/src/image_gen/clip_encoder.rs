@@ -128,7 +128,8 @@ fn infer_clip_config(
         max_position_embeddings,
         layer_norm_eps: 1e-5,
         eos_token_id: 49407,
-        hidden_act: "quick_gelu".to_owned(),
+        // (CLIP-L of OpenAI, or the OpenCLIP bigG of SDXL)
+        hidden_act: if hidden_size == 1280 { "gelu" } else { "quick_gelu" }.to_owned(),
     })
 }
 
@@ -398,7 +399,7 @@ impl ClipTextEncoder {
             max_position_embeddings,
             layer_norm_eps: 1e-5,
             eos_token_id: 2,
-            hidden_act: "gelu_pytorch_tanh".to_owned(),
+            hidden_act: "gelu".to_owned(),
         };
         let token_embedding = store.take_weight_matrix(
             &format!("{prefix}token_embedding.weight"),
@@ -666,6 +667,8 @@ impl ClipTextEncoder {
                     layer.fc1.forward_dev(&format!("{p}.fc1"), norm_dev, seq_len, mlp_dev, s)?;
                     if cfg.hidden_act == "quick_gelu" {
                         s.quick_gelu_dev(mlp_dev, seq_len * cfg.intermediate_size, act_dev)?;
+                    } else if cfg.hidden_act == "gelu" {
+                        s.gelu_erf_dev(mlp_dev, seq_len * cfg.intermediate_size, act_dev)?;
                     } else {
                         s.gelu_tanh_dev(mlp_dev, seq_len * cfg.intermediate_size, act_dev)?;
                     }
@@ -751,6 +754,10 @@ impl ClipTextEncoder {
             if cfg.hidden_act == "quick_gelu" {
                 for val in &mut m {
                     *val = quick_gelu(*val);
+                }
+            } else if cfg.hidden_act == "gelu" {
+                for val in &mut m {
+                    *val = super::ops::gelu_erf(*val);
                 }
             } else {
                 for val in &mut m {
@@ -861,6 +868,8 @@ impl ClipTextEncoder {
                     layer.fc1.forward_dev(&format!("{p}.fc1"), &norm_dev, seq_len, &mut mlp_dev, s)?;
                     if cfg.hidden_act == "quick_gelu" {
                         s.quick_gelu_dev(&mlp_dev, seq_len * cfg.intermediate_size, &mut act_dev)?;
+                    } else if cfg.hidden_act == "gelu" {
+                        s.gelu_erf_dev(&mlp_dev, seq_len * cfg.intermediate_size, &mut act_dev)?;
                     } else {
                         s.gelu_tanh_dev(&mlp_dev, seq_len * cfg.intermediate_size, &mut act_dev)?;
                     }
@@ -869,6 +878,7 @@ impl ClipTextEncoder {
                     if li + 1 == target_layer_out {
                         penult = Some(s.download_f32(&h_dev, seq_len * d)?);
                     }
+                    s.layer_done(&format!("{p}."))?;
                 }
                 s.layer_norm_affine_dev(
                     &format!("{key_prefix}.final_ln_w"), &self.final_ln_w,
@@ -928,6 +938,10 @@ impl ClipTextEncoder {
             if cfg.hidden_act == "quick_gelu" {
                 for val in &mut m {
                     *val = quick_gelu(*val);
+                }
+            } else if cfg.hidden_act == "gelu" {
+                for val in &mut m {
+                    *val = super::ops::gelu_erf(*val);
                 }
             } else {
                 for val in &mut m {

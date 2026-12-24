@@ -89,7 +89,7 @@ pub const GROUPS: &[(&str, &str)] = &[
     ("moebench", "timing of the device MoE operations in microseconds per call at the shapes of real models (only when asked for: --only moebench)"),
     ("fuse", "fused decode kernels against the unfused sequence: residual add + norm (+ activation conversion), rotary + cache write, gated activation + int8 quantization"),
     ("encoder", "bidirectional variable-length encoder attention, ModernBERT local/global window, pooling"),
-    ("image", "image_gen primitives: attn_encoder_causal, adaln_modulate, tanh_gate_residual, conv2d_nchw, group_norm_nchw, upsample_nearest_2x, copy_range, transpose_2d, relative_l1, row_add_broadcast, row_gate_residual, quick_gelu, attn_bias; fast pass: weights uploaded for matrix products only, scaled 16-bit products, tensor-core attention and convolution, timing"),
+    ("image", "image_gen primitives: attn_encoder_causal, adaln_modulate, tanh_gate_residual, conv2d_nchw, conv2d_s2_pad1, group_norm_nchw, upsample_nearest_2x, copy_range, transpose_2d, relative_l1, row_add_broadcast, row_gate_residual, quick_gelu, attn_bias; fast pass: weights uploaded for matrix products only, scaled 16-bit products, tensor-core attention and convolution, timing"),
     ("video", "video_gen primitives (checked in both exact and fast passes): wan_rope_3d, wan_attn_cross, wan_rms_norm_channel, wan_modulate_token, wan_gate_residual_token, wan_conv2d_s2_pad0101, wan_dup_up_3d, wan_avg_down_3d"),
     ("prefill", "CUDA prompt speed-ups: per-step attention cache, norm and attention FP16 fusions, Marlin M tail (each variant against the plain one)"),
     ("actdtype", "CUDA narrow activations (FLLM_ACT_DTYPE f16/bf16): norm, residual, GLU, rope, KV write, Marlin GEMM, FFN chain, attention against the FP32 pipeline"),
@@ -3204,6 +3204,12 @@ impl<'a> Tester<'a> {
             );
         }
 
+        // conv2d_s2_pad1 (UNet downsampler), even and odd sizes.
+        for (c_in, c_out, h, w) in [(8, 12, 8, 8), (12, 16, 17, 13), (32, 32, 32, 24), (3, 5, 1, 2)] {
+            let r = self.img_conv2d_s2_pad1(c_in, c_out, h, w);
+            self.record("conv2d_s2_pad1", &format!("{c_in}x{h}x{w}->{c_out}"), r);
+        }
+
         // 5. group_norm_nchw: <=256 elems/group, >256 elems/group (tests reduction barrier), large shape.
         for (c, h, w, groups) in [
             (6, 5, 7, 2),    // 105 elems/group
@@ -4792,6 +4798,56 @@ impl<'a> Tester<'a> {
         };
         let (device, cpu, ms) = self.both(&op)?;
         let tol = 1e-5;
+        Ok(Outcome {
+            device: worst(&device, &want, &err_scale),
+            cpu: worst(&cpu, &want, &err_scale),
+            tol,
+            cpu_tol: tol,
+            ms,
+        })
+    }
+
+    fn img_conv2d_s2_pad1(&mut self, c_in: usize, c_out: usize, h: usize, w: usize) -> Result<Outcome, BackendError> {
+        let h_out = h.div_ceil(2);
+        let w_out = w.div_ceil(2);
+        let x = self.rng.vector(c_in * h * w, 1.0);
+        let weight = self.rng.vector(c_out * c_in * 9, 0.3);
+        let bias = self.rng.vector(c_out, 0.2);
+        let mut want = vec![0.0f64; c_out * h_out * w_out];
+        for oc in 0..c_out {
+            for oy in 0..h_out {
+                for ox in 0..w_out {
+                    let mut sum = f64::from(bias[oc]);
+                    for ic in 0..c_in {
+                        for kh in 0..3 {
+                            let iy = (oy * 2 + kh).wrapping_sub(1);
+                            if iy < h {
+                                for kw in 0..3 {
+                                    let ix = (ox * 2 + kw).wrapping_sub(1);
+                                    if ix < w {
+                                        sum += f64::from(x[(ic * h + iy) * w + ix])
+                                            * f64::from(weight[((oc * c_in + ic) * 3 + kh) * 3 + kw]);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    want[(oc * h_out + oy) * w_out + ox] = sum;
+                }
+            }
+        }
+        let err_scale: Vec<f64> = want.iter().map(|&v| v.abs().max(1.0)).collect();
+        let out_n = want.len();
+        let op = |backend: &dyn Backend, stream: &mut dyn Stream, ms: &mut f64| -> Result<Vec<f32>, BackendError> {
+            let xb = put(backend, stream, &x)?;
+            let wb = put(backend, stream, &weight)?;
+            let bb = put(backend, stream, &bias)?;
+            let mut ob = backend.allocate_buffer(out_n * 4)?;
+            timed(ms, stream, |s| s.conv2d_s2_pad1(&mut ob, &xb, &wb, &bb, c_in, h, w, c_out))?;
+            get(stream, &ob, out_n)
+        };
+        let (device, cpu, ms) = self.both(&op)?;
+        let tol = 1e-4;
         Ok(Outcome {
             device: worst(&device, &want, &err_scale),
             cpu: worst(&cpu, &want, &err_scale),
@@ -8269,6 +8325,7 @@ mod extra_group_tests {
             "adaln_modulate",
             "tanh_gate_residual",
             "conv2d_nchw",
+            "conv2d_s2_pad1",
             "group_norm_nchw",
             "upsample_nearest_2x",
             "copy_range",

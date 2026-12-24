@@ -191,6 +191,8 @@ int fllm_cuda_wan_gate_residual_token(FllmStream *st, float *x, const float *bra
                                       size_t count);
 int fllm_cuda_wan_conv2d_s2_pad0101(FllmStream *st, float *out, const float *x, const float *weight,
                                     const float *bias, int c_in, int h, int w, int c_out);
+int fllm_cuda_conv2d_s2_pad1(FllmStream *st, float *out, const float *x, const float *weight,
+                             const float *bias, int c_in, int h, int w, int c_out);
 int fllm_cuda_wan_dup_up_3d(FllmStream *st, float *out, const float *x,
                             int in_c, int out_c, int h, int w, int ft, int fs, int df);
 int fllm_cuda_wan_avg_down_3d(FllmStream *st, float *out, const float *x,

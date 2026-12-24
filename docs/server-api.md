@@ -631,7 +631,7 @@ curl -s http://127.0.0.1:8000/v1/images/embeddings \
 
 ## POST /v1/images/generations
 
-Draws pictures with a diffusion model (Z-Image-Turbo, FLUX.1 schnell and dev). The model is loaded by the first request and stays loaded.
+Draws pictures with a diffusion model (Z-Image-Turbo, FLUX.1 schnell and dev, FLUX.2 klein, Stable Diffusion XL). The model is loaded by the first request and stays loaded.
 
 | Field | Default | Meaning |
 |---|---|---|
@@ -639,8 +639,8 @@ Draws pictures with a diffusion model (Z-Image-Turbo, FLUX.1 schnell and dev). T
 | `model` | required | Diffusers directory, Hugging Face repo id, or a `.safetensors` / `.gguf` file (path, `owner/repo:path/to/file`, `hf://owner/repo/path/to/file`) |
 | `size` | `1024x1024` | Width x height |
 | `steps` | 8 | Denoising steps, 1 to 64 |
-| `cfg_scale` | 0 | Guidance: a second pass per step with `negative_prompt` (Z-Image), the guidance embedding (FLUX.1 dev) |
-| `negative_prompt` | empty | Used with `cfg_scale` above 0 |
+| `cfg_scale` | 0 | Guidance: a second pass per step with `negative_prompt` (Z-Image), the guidance embedding (FLUX.1 dev). Stable Diffusion XL: 0 takes 5.0, or no guidance for a model with `trailing` time steps (Turbo, Lightning); 1 turns it off |
+| `negative_prompt` | empty | Used with `cfg_scale` above 0 (Stable Diffusion XL: above 1) |
 | `seed` | random | The answer contains the seed that was used |
 | `n` | 1 | Number of pictures, 1 to 4, with the seeds `seed`, `seed + 1`, ... |
 | `quant` | automatic | `f32`, `bf16`, `q8_0` or `q4_k` for the weights; automatic takes the best one that fits into the free memory |
@@ -653,13 +653,21 @@ Draws pictures with a diffusion model (Z-Image-Turbo, FLUX.1 schnell and dev). T
 Besides the picture an entry of `data` reports `device`, `weight_quant`, `files_used`, `cpu_fallbacks`, the time of each stage in `stage_ms`
 and `steps_reused`.
 
+### Stable Diffusion XL
+
+`model` is a diffusers folder or repository, or one `.safetensors` file in the original layout. A whole checkpoint has text encoders and VAE inside; for a
+file with only the UNet they come from `stabilityai/stable-diffusion-xl-base-1.0`. Width and height are multiples of 32, 20 to 30 steps are usual (the
+default of 8 is meant for distilled models). The sampler is Euler, or DDIM if the folder asks for it, on the noise schedule of the model; a checkpoint
+that carries the marks `v_pred` and `ztsnr` is computed accordingly. A LoRA acts on the linear layers of the UNet; its parts for the text encoders are
+reported as skipped, and one with convolutions is refused. The refiner, image to image and ControlNet are not built.
+
 ### Step cache
 
 With `step_cache` the first transformer block of every step runs and is compared with the last fully computed step (relative L1 distance of its
 residual). At or below the threshold the other blocks are skipped and their last result is added again. This is the First Block Cache of
 diffusers with the same meaning of the threshold; the tests compare pictures and skipped steps with diffusers. The picture changes, so it is off
 unless a request asks for it. It helps with many steps (FLUX.1 dev with 20 to 50); the few steps of a distilled model such as Z-Image-Turbo or
-FLUX.1 schnell differ too much from each other. `steps_reused` counts the skipped passes, with guidance there are two passes per step. The cache
+FLUX.1 schnell differ too much from each other. `steps_reused` counts the skipped passes, with guidance there are two passes per step. Stable Diffusion XL has no step cache. The cache
 needs memory for three tensors of the hidden states per pass (up to 230 MB per pass at 1024x1024); without that memory the picture is drawn
 without it and `steps_reused` is 0.
 

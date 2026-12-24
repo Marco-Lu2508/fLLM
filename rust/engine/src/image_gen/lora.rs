@@ -88,6 +88,7 @@ pub enum LoraFamily {
     ZImage,
     Flux,
     Flux2,
+    Sdxl,
 }
 
 impl LoraFamily {
@@ -96,6 +97,7 @@ impl LoraFamily {
             Self::ZImage => "z-image",
             Self::Flux => "flux",
             Self::Flux2 => "flux2",
+            Self::Sdxl => "sdxl",
         }
     }
 }
@@ -523,6 +525,43 @@ pub fn is_text_encoder_lora_stem(raw_stem: &str) -> bool {
         || raw_stem.starts_with("text_encoder_2.")
 }
 
+/// A layer of the SDXL UNet as the engine has it: the projection of a feed-forward block is kept as its two halves.
+fn sdxl_targets(canonical: &str, out_features: usize) -> Vec<(String, usize, usize, bool)> {
+    if canonical.ends_with(".ff.net.0.proj") {
+        let half = out_features / 2;
+        return super::unet::FF_HALVES.iter().enumerate().map(|(i, name)| (format!("{canonical}.{name}"), i * half, half, false)).collect();
+    }
+    vec![(canonical.to_owned(), 0, out_features, false)]
+}
+
+/// Every name a layer of the SDXL UNet has in adapter files, without the prefix: diffusers and the original layout, also with underscores.
+fn sdxl_aliases(real_layers: &[(String, usize, usize)]) -> HashMap<String, String> {
+    let level = |side: &str| real_layers.iter().filter_map(|(n, ..)| n.strip_prefix(side)?.split('.').next()?.parse::<usize>().ok()).max().map_or(0, |i| i + 1);
+    let levels = level("down_blocks.").max(level("up_blocks."));
+    let attention = |i: usize| real_layers.iter().any(|(n, ..)| n.starts_with(&format!("down_blocks.{i}.attentions.")));
+    let cfg = super::unet::UnetConfig {
+        in_channels: 4,
+        out_channels: 4,
+        block_out_channels: vec![0; levels],
+        layers_per_block: 2,
+        transformer_layers: (0..levels).map(|i| usize::from(attention(i))).collect(),
+        heads: Vec::new(),
+        cross_attention_dim: 0,
+        addition_time_embed_dim: 0,
+        addition_input_dim: 0,
+        norm_groups: 0,
+    };
+    let mut map = HashMap::new();
+    for (name, ..) in real_layers {
+        let canonical = super::unet::FF_HALVES.iter().find_map(|h| name.strip_suffix(&format!(".{h}"))).unwrap_or(name);
+        for alias in [Some(canonical.to_owned()), super::unet::ldm_name(canonical, &cfg)].into_iter().flatten() {
+            map.insert(alias.replace('.', "_"), canonical.to_owned());
+            map.insert(alias, canonical.to_owned());
+        }
+    }
+    map
+}
+
 fn swap_matrix_row_halves(b: &mut [f32], rows: usize, cols: usize) {
     let half = (rows / 2) * cols;
     let (first, second) = b.split_at_mut(half);
@@ -548,6 +587,9 @@ pub fn build_kohya_aliases(
     family: LoraFamily,
     real_layers: &[(String, usize, usize)],
 ) -> HashMap<String, String> {
+    if family == LoraFamily::Sdxl {
+        return sdxl_aliases(real_layers);
+    }
     let mut map = HashMap::new();
     let to_kohya = |s: &str| s.replace(['.', '-'], "_");
     let insert = |m: &mut HashMap<String, String>, alias: String, canonical: &str| {
@@ -628,6 +670,7 @@ pub fn build_kohya_aliases(
                     }
                 }
             }
+            LoraFamily::Sdxl => {}
             LoraFamily::Flux2 => {
                 match canon.as_str() {
                     "x_embedder" => insert(&mut map, "img_in".to_owned(), canon),
@@ -705,6 +748,15 @@ pub fn map_lora_stem_for_family(
 ) -> Vec<(String, usize, usize, bool)> {
     let s = strip_diffusion_prefix(raw_stem);
     let s = s.strip_prefix("diffusion_model.").unwrap_or(s);
+    if family == Some(LoraFamily::Sdxl) {
+        // `unet.….to_q.lora`, `unet.….processor.to_q_lora` and `to_out_lora` are older spellings of diffusers
+        let s = s.strip_prefix("lora_unet_").or_else(|| s.strip_prefix("unet.")).unwrap_or(s);
+        let s = s.strip_suffix(".lora").unwrap_or(s).replace(".processor.", ".");
+        let s = s.strip_suffix("_lora").unwrap_or(&s);
+        let s = if s.ends_with(".to_out") { format!("{s}.0") } else { s.to_owned() };
+        let canonical = aliases.and_then(|m| m.get(&s)).cloned().unwrap_or(s);
+        return sdxl_targets(&canonical, out_features);
+    }
     let s = s.strip_prefix("transformer.").unwrap_or(s);
 
     // 1. Kohya underscore stems (`lora_unet_*` / `lora_transformer_*`).
@@ -729,7 +781,7 @@ pub fn map_lora_stem_for_family(
     match family {
         Some(LoraFamily::Flux) => map_flux_stem(s, out_features, in_features),
         Some(LoraFamily::Flux2) => map_flux2_stem(s, out_features, in_features),
-        Some(LoraFamily::ZImage) => map_z_image_stem(s, out_features, in_features),
+        Some(LoraFamily::ZImage | LoraFamily::Sdxl) => map_z_image_stem(s, out_features, in_features),
         None => {
             // Best-effort when caller did not specify a family.
             let z = map_z_image_stem(s, out_features, in_features);

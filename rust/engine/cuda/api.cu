@@ -4185,6 +4185,12 @@ int fllm_cuda_wan_conv2d_s2_pad0101(FllmStream *st, float *out, const float *x, 
     return fllm_wan_conv2d_s2_pad0101_launch(st->s, out, x, weight, bias, c_in, h, w, c_out);
 }
 
+int fllm_cuda_conv2d_s2_pad1(FllmStream *st, float *out, const float *x, const float *weight,
+                             const float *bias, int c_in, int h, int w, int c_out) {
+    PREP(st);
+    return fllm_conv2d_s2_pad1_launch(st->s, out, x, weight, bias, c_in, h, w, c_out);
+}
+
 int fllm_cuda_wan_dup_up_3d(FllmStream *st, float *out, const float *x,
                             int in_c, int out_c, int h, int w, int ft, int fs, int df) {
     PREP(st);

@@ -252,259 +252,176 @@ impl FlowMatchEulerScheduler {
     }
 }
 
-/// Configuration for `EulerDiscreteScheduler` and `DDIMScheduler` (SDXL).
-#[derive(Debug, Clone)]
-pub struct SdxlSchedulerConfig {
+/// The noise schedule of a Stable Diffusion model with `EulerDiscreteScheduler` or `DDIMScheduler` of diffusers.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DiscreteSchedule {
+    pub ddim: bool,
     pub num_train_timesteps: usize,
-    pub beta_start: f32,
-    pub beta_end: f32,
-    pub beta_schedule: String,
-    pub prediction_type: String,
+    pub beta_start: f64,
+    pub beta_end: f64,
+    pub scaled_linear: bool,
+    pub v_prediction: bool,
     pub timestep_spacing: String,
     pub steps_offset: usize,
-    pub use_karras_sigmas: bool,
+    pub karras: bool,
+    pub zero_snr: bool,
     pub set_alpha_to_one: bool,
 }
 
-impl SdxlSchedulerConfig {
-    pub fn from_json(v: &Value) -> Self {
-        Self {
-            num_train_timesteps: v.get("num_train_timesteps").and_then(Value::as_u64).unwrap_or(1000) as usize,
-            beta_start: v.get("beta_start").and_then(Value::as_f64).unwrap_or(0.00085) as f32,
-            beta_end: v.get("beta_end").and_then(Value::as_f64).unwrap_or(0.012) as f32,
-            beta_schedule: v.get("beta_schedule").and_then(Value::as_str).unwrap_or("scaled_linear").to_owned(),
-            prediction_type: v.get("prediction_type").and_then(Value::as_str).unwrap_or("epsilon").to_owned(),
-            timestep_spacing: v.get("timestep_spacing").and_then(Value::as_str).unwrap_or("leading").to_owned(),
-            steps_offset: v.get("steps_offset").and_then(Value::as_u64).unwrap_or(1) as usize,
-            use_karras_sigmas: v.get("use_karras_sigmas").and_then(Value::as_bool).unwrap_or(false),
-            set_alpha_to_one: v.get("set_alpha_to_one").and_then(Value::as_bool).unwrap_or(false),
-        }
-    }
+/// One denoising step: the model gets `input * x` at time `t`, and its prediction `m` gives the next latents `keep * x + add * m`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DiscreteStep {
+    pub t: f32,
+    pub input: f32,
+    pub keep: f32,
+    pub add: f32,
+}
 
-    pub fn load(path: &Path) -> Result<Self, String> {
-        Ok(Self::from_json(&read_json(path)?))
-    }
-
-    pub fn default_for_sdxl() -> Self {
+impl DiscreteSchedule {
+    /// The schedule every SDXL checkpoint without a configuration of its own was trained for.
+    pub fn sdxl() -> Self {
         Self {
+            ddim: false,
             num_train_timesteps: 1000,
             beta_start: 0.00085,
             beta_end: 0.012,
-            beta_schedule: "scaled_linear".to_owned(),
-            prediction_type: "epsilon".to_owned(),
+            scaled_linear: true,
+            v_prediction: false,
             timestep_spacing: "leading".to_owned(),
             steps_offset: 1,
-            use_karras_sigmas: false,
+            karras: false,
+            zero_snr: false,
             set_alpha_to_one: false,
         }
     }
 
+    pub fn load(path: &Path) -> Result<Self, String> {
+        Self::from_json(&read_json(path)?)
+    }
+
+    pub fn from_json(v: &Value) -> Result<Self, String> {
+        let class = v["_class_name"].as_str().unwrap_or("EulerDiscreteScheduler");
+        let ddim = class == "DDIMScheduler";
+        if !ddim && class != "EulerDiscreteScheduler" {
+            // (another solver of the same equation; the noise schedule is what belongs to the model)
+            tracing::info!("the scheduler {class} is not built in, Euler takes its noise schedule");
+        }
+        let float = |k: &str, default: f64| v[k].as_f64().unwrap_or(default);
+        let flag = |k: &str, default: bool| v[k].as_bool().unwrap_or(default);
+        let scaled_linear = match v["beta_schedule"].as_str().unwrap_or("linear") {
+            "scaled_linear" => true,
+            "linear" => false,
+            other => return Err(format!("scheduler_config.json: beta_schedule '{other}' is not supported")),
+        };
+        let v_prediction = match v["prediction_type"].as_str().unwrap_or("epsilon") {
+            "epsilon" => false,
+            "v_prediction" => true,
+            other => return Err(format!("scheduler_config.json: prediction_type '{other}' is not supported")),
+        };
+        let timestep_spacing = v["timestep_spacing"].as_str().unwrap_or(if ddim { "leading" } else { "linspace" }).to_owned();
+        if !["leading", "trailing", "linspace"].contains(&timestep_spacing.as_str()) {
+            return Err(format!("scheduler_config.json: timestep_spacing '{timestep_spacing}' is not supported"));
+        }
+        Ok(Self {
+            ddim,
+            num_train_timesteps: v["num_train_timesteps"].as_u64().unwrap_or(1000).max(2) as usize,
+            beta_start: float("beta_start", 0.0001),
+            beta_end: float("beta_end", 0.02),
+            scaled_linear,
+            v_prediction,
+            timestep_spacing,
+            steps_offset: v["steps_offset"].as_u64().unwrap_or(0) as usize,
+            karras: !ddim && flag("use_karras_sigmas", false),
+            zero_snr: flag("rescale_betas_zero_snr", false),
+            set_alpha_to_one: flag("set_alpha_to_one", true),
+        })
+    }
+
+    /// Share of the picture that is left at every training step.
     fn alphas_cumprod(&self) -> Vec<f64> {
         let n = self.num_train_timesteps;
-        let betas: Vec<f64> = if self.beta_schedule == "linear" {
-            (0..n)
-                .map(|i| {
-                    let t = if n > 1 { i as f64 / (n - 1) as f64 } else { 0.0 };
-                    self.beta_start as f64 + t * (self.beta_end as f64 - self.beta_start as f64)
-                })
-                .collect()
-        } else {
-            let s0 = (self.beta_start as f64).sqrt();
-            let s1 = (self.beta_end as f64).sqrt();
-            (0..n)
-                .map(|i| {
-                    let t = if n > 1 { i as f64 / (n - 1) as f64 } else { 0.0 };
-                    let v = s0 + t * (s1 - s0);
-                    v * v
-                })
-                .collect()
-        };
-        let mut prod = 1.0f64;
-        betas
-            .into_iter()
-            .map(|b| {
-                prod *= 1.0 - b;
-                prod
+        let root = |x: f64| if self.scaled_linear { x.sqrt() } else { x };
+        let (from, to) = (root(self.beta_start), root(self.beta_end));
+        let mut left = 1.0;
+        let mut all: Vec<f64> = (0..n)
+            .map(|i| {
+                let b = from + (to - from) * i as f64 / (n - 1) as f64;
+                left *= 1.0 - if self.scaled_linear { b * b } else { b };
+                left
             })
-            .collect()
+            .collect();
+        if self.zero_snr {
+            let (first, last) = (all[0].sqrt(), all[n - 1].sqrt());
+            all.iter_mut().for_each(|a| *a = ((a.sqrt() - last) * first / (first - last)).powi(2));
+            if !self.ddim {
+                all[n - 1] = 0.5f64.powi(24);
+            }
+        }
+        all
     }
 
-    fn spacing_timesteps(&self, steps: usize) -> Vec<f32> {
+    fn timesteps(&self, steps: usize) -> Vec<f64> {
         let n = self.num_train_timesteps;
         match self.timestep_spacing.as_str() {
-            "linspace" => (0..steps)
-                .map(|i| {
-                    let rev = steps - 1 - i;
-                    let t = if steps > 1 { rev as f64 / (steps - 1) as f64 } else { 0.0 };
-                    (t * ((n - 1) as f64)) as f32
-                })
-                .collect(),
-            "trailing" => {
-                let ratio = (n as f64) / (steps as f64);
-                (1..=steps)
-                    .rev()
-                    .map(|k| ((k as f64) * ratio).round().max(1.0) as f32 - 1.0)
-                    .collect()
-            }
-            _ => {
-                // "leading"
-                let ratio = n / steps;
-                (0..steps)
-                    .rev()
-                    .map(|i| (i * ratio + self.steps_offset) as f32)
-                    .collect()
-            }
-        }
-    }
-}
-
-fn interp_f64(x: f64, xs: &[f64]) -> f64 {
-    let clamped = x.clamp(0.0, (xs.len().saturating_sub(1)) as f64);
-    let lo = clamped.floor() as usize;
-    let hi = (lo + 1).min(xs.len().saturating_sub(1));
-    let frac = clamped - lo as f64;
-    xs[lo] * (1.0 - frac) + xs[hi] * frac
-}
-
-/// Port of `diffusers.EulerDiscreteScheduler` (Apache-2.0) for SDXL.
-#[derive(Debug, Clone)]
-pub struct EulerDiscreteScheduler {
-    pub config: SdxlSchedulerConfig,
-    pub sigmas: Vec<f32>,
-    pub timesteps: Vec<f32>,
-    pub init_noise_sigma: f32,
-}
-
-impl EulerDiscreteScheduler {
-    pub fn new(config: SdxlSchedulerConfig) -> Self {
-        Self {
-            config,
-            sigmas: Vec::new(),
-            timesteps: Vec::new(),
-            init_noise_sigma: 1.0,
+            "linspace" => (0..steps).rev().map(|i| i as f64 * (n - 1) as f64 / (steps.max(2) - 1) as f64).collect(),
+            "trailing" => (0..steps).map(|i| (n as f64 - i as f64 * n as f64 / steps as f64).round_ties_even() - 1.0).collect(),
+            _ => (0..steps).rev().map(|i| (i * (n / steps) + self.steps_offset) as f64).collect(),
         }
     }
 
-    pub fn set_timesteps(&mut self, num_inference_steps: usize) -> Result<(), String> {
-        if num_inference_steps == 0 {
-            return Err("EulerDiscreteScheduler requires at least 1 step".to_owned());
+    /// The steps, and the factor for the starting noise.
+    pub fn plan(&self, steps: usize) -> Result<(f32, Vec<DiscreteStep>), String> {
+        let n = self.num_train_timesteps;
+        if steps == 0 || steps > n {
+            return Err(format!("steps must be 1 to {n}, got {steps}"));
         }
-        let acp = self.config.alphas_cumprod();
-        let all_sigmas: Vec<f64> = acp.iter().map(|&a| ((1.0 - a) / a).sqrt()).collect();
-        let timesteps = self.config.spacing_timesteps(num_inference_steps);
-        let mut sigmas: Vec<f32> = timesteps
-            .iter()
-            .map(|&t| interp_f64(t as f64, &all_sigmas) as f32)
-            .collect();
+        let alphas = self.alphas_cumprod();
+        let times = self.timesteps(steps);
+        if self.ddim {
+            let end = if self.set_alpha_to_one { 1.0 } else { alphas[0] };
+            let plan = times.iter().map(|&t| {
+                let now = alphas[(t as usize).min(n - 1)];
+                let next = (t as usize).checked_sub(n / steps).map_or(end, |p| alphas[p.min(n - 1)]);
+                let (a, b, a2, b2) = (now.sqrt(), (1.0 - now).sqrt(), next.sqrt(), (1.0 - next).sqrt());
+                let (keep, add) = if self.v_prediction { (a2 * a + b2 * b, b2 * a - a2 * b) } else { (a2 / a, b2 - a2 * b / a) };
+                DiscreteStep { t: t as f32, input: 1.0, keep: keep as f32, add: add as f32 }
+            });
+            return Ok((1.0, plan.collect()));
+        }
+        let all: Vec<f64> = alphas.iter().map(|a| ((1.0 - a) / a).sqrt()).collect();
+        let mut sigmas: Vec<f64> = times.iter().map(|&t| interpolate(&all, t)).collect();
+        let mut times = times;
+        if self.karras {
+            let (high, low) = (sigmas[0].powf(1.0 / 7.0), sigmas[steps - 1].powf(1.0 / 7.0));
+            sigmas = (0..steps).map(|i| (high + (low - high) * i as f64 / (steps.max(2) - 1) as f64).powi(7)).collect();
+            times = sigmas.iter().map(|&s| time_of(&all, s)).collect();
+        }
+        let max = sigmas.iter().copied().fold(0.0, f64::max);
+        let start = if self.timestep_spacing == "leading" { (max * max + 1.0).sqrt() } else { max };
         sigmas.push(0.0);
-        let max_sigma = sigmas.iter().copied().fold(0.0f32, f32::max);
-        self.init_noise_sigma = if self.config.timestep_spacing == "linspace"
-            || self.config.timestep_spacing == "trailing"
-        {
-            max_sigma
-        } else {
-            (max_sigma * max_sigma + 1.0).sqrt()
-        };
-        self.sigmas = sigmas;
-        self.timesteps = timesteps;
-        Ok(())
-    }
-
-    pub fn scale_model_input(&self, sample: &[f32], step_index: usize) -> Vec<f32> {
-        let s = self.sigmas[step_index];
-        let denom = (s * s + 1.0).sqrt();
-        sample.iter().map(|&v| v / denom).collect()
-    }
-
-    pub fn step(&self, model_output: &[f32], step_index: usize, sample: &[f32]) -> Result<Vec<f32>, String> {
-        if step_index + 1 >= self.sigmas.len() {
-            return Err(format!("EulerDiscreteScheduler step_index {step_index} out of bounds"));
-        }
-        let sigma = self.sigmas[step_index];
-        let sigma_next = self.sigmas[step_index + 1];
-        let dt = sigma_next - sigma;
-        let is_v = self.config.prediction_type == "v_prediction";
-        Ok(sample
-            .iter()
-            .zip(model_output.iter())
-            .map(|(&x, &m)| {
-                let pred_x0 = if is_v {
-                    m * (-sigma / (sigma * sigma + 1.0).sqrt()) + (x / (sigma * sigma + 1.0))
-                } else {
-                    x - sigma * m
-                };
-                let deriv = (x - pred_x0) / sigma;
-                x + deriv * dt
-            })
-            .collect())
+        let plan = times.iter().zip(sigmas.windows(2)).map(|(&t, s)| {
+            let (s, dt) = (s[0], s[1] - s[0]);
+            let input = 1.0 / (s * s + 1.0).sqrt();
+            let (keep, add) = if self.v_prediction { (1.0 + dt * s * input * input, dt * input) } else { (1.0, dt) };
+            DiscreteStep { t: t as f32, input: input as f32, keep: keep as f32, add: add as f32 }
+        });
+        Ok((start as f32, plan.collect()))
     }
 }
 
-/// Port of `diffusers.DDIMScheduler` (Apache-2.0) for SDXL (`eta = 0.0` deterministic).
-#[derive(Debug, Clone)]
-pub struct DdimScheduler {
-    pub config: SdxlSchedulerConfig,
-    alphas_cumprod: Vec<f64>,
-    final_alpha_cumprod: f64,
-    pub timesteps: Vec<i64>,
+/// `values` at the fractional index `at`.
+fn interpolate(values: &[f64], at: f64) -> f64 {
+    let at = at.clamp(0.0, (values.len() - 1) as f64);
+    let low = at as usize;
+    let part = at - low as f64;
+    values[low] * (1.0 - part) + values[(low + 1).min(values.len() - 1)] * part
 }
 
-impl DdimScheduler {
-    pub fn new(config: SdxlSchedulerConfig) -> Self {
-        let alphas_cumprod = config.alphas_cumprod();
-        let final_alpha_cumprod = if config.set_alpha_to_one { 1.0 } else { alphas_cumprod[0] };
-        Self {
-            config,
-            alphas_cumprod,
-            final_alpha_cumprod,
-            timesteps: Vec::new(),
-        }
-    }
-
-    pub fn set_timesteps(&mut self, num_inference_steps: usize) -> Result<(), String> {
-        if num_inference_steps == 0 {
-            return Err("DdimScheduler requires at least 1 step".to_owned());
-        }
-        self.timesteps = self
-            .config
-            .spacing_timesteps(num_inference_steps)
-            .into_iter()
-            .map(|t| t as i64)
-            .collect();
-        Ok(())
-    }
-
-    pub fn step(&self, model_output: &[f32], step_index: usize, sample: &[f32]) -> Result<Vec<f32>, String> {
-        let n = self.config.num_train_timesteps as i64;
-        let t = self.timesteps[step_index];
-        let step_ratio = n / (self.timesteps.len() as i64).max(1);
-        let prev_t = t - step_ratio;
-        let alpha_t = self.alphas_cumprod[t.clamp(0, n - 1) as usize];
-        let alpha_prev = if prev_t >= 0 {
-            self.alphas_cumprod[prev_t.clamp(0, n - 1) as usize]
-        } else {
-            self.final_alpha_cumprod
-        };
-        let beta_t = 1.0 - alpha_t;
-        let beta_prev = 1.0 - alpha_prev;
-        let is_v = self.config.prediction_type == "v_prediction";
-        let sqrt_at = alpha_t.sqrt();
-        let sqrt_bt = beta_t.sqrt();
-        let sqrt_ap = alpha_prev.sqrt();
-        let sqrt_bp = beta_prev.sqrt();
-        Ok(sample
-            .iter()
-            .zip(model_output.iter())
-            .map(|(&x, &m)| {
-                let (pred_x0, pred_eps) = if is_v {
-                    (sqrt_at * x as f64 - sqrt_bt * m as f64, sqrt_at * m as f64 + sqrt_bt * x as f64)
-                } else {
-                    ((x as f64 - sqrt_bt * m as f64) / sqrt_at, m as f64)
-                };
-                (sqrt_ap * pred_x0 + sqrt_bp * pred_eps) as f32
-            })
-            .collect())
-    }
+/// The fractional index at which the rising `sigmas` reach `sigma`, on a logarithmic scale.
+fn time_of(sigmas: &[f64], sigma: f64) -> f64 {
+    let low = sigmas.partition_point(|&s| s <= sigma).saturating_sub(1).min(sigmas.len() - 2);
+    let (a, b) = (sigmas[low].ln(), sigmas[low + 1].ln());
+    low as f64 + ((a - sigma.max(1e-10).ln()) / (a - b)).clamp(0.0, 1.0)
 }
 
 #[cfg(test)]

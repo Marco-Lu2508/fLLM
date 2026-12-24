@@ -8,6 +8,8 @@
 pub mod clip_encoder;
 pub mod flux;
 pub mod flux2;
+pub mod sdxl;
+pub mod unet;
 pub mod formats;
 pub mod loader;
 pub mod lora;
@@ -26,6 +28,8 @@ pub mod z_image;
 mod formats_tests;
 #[cfg(test)]
 mod flux2_tests;
+#[cfg(test)]
+mod sdxl_tests;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -197,6 +201,16 @@ impl StageActivations {
             .max(self.text_encoder_2)
             .max(self.transformer)
             .max(self.vae)
+    }
+}
+
+/// The folder of the network that removes the noise.
+fn denoiser_dir(dir: &Path) -> PathBuf {
+    let unet = dir.join("unet");
+    if unet.is_dir() {
+        unet
+    } else {
+        dir.join("transformer")
     }
 }
 
@@ -421,6 +435,8 @@ fn infer_transformer_act_cfg_from_shapes(
         })
     };
     match family {
+        // (has an estimate of its own, `sdxl_working_bytes`)
+        formats::ImageFamily::Sdxl => TransformerActConfig::Flux { inner_dim: 0, ffn_h: 0 },
         formats::ImageFamily::ZImage => {
             let dim = find_2d(&|k| {
                 k == "x_embedder.weight" || (k.starts_with("all_x_embedder.") && k.ends_with(".weight"))
@@ -457,6 +473,9 @@ fn infer_transformer_act_cfg_from_shapes(
     }
 }
 
+/// Every CLIP text encoder takes this many tokens.
+const CLIP_TOKENS: usize = 77;
+
 fn estimate_transformer_act_bytes(
     dir: &Path,
     h_lat: u64,
@@ -467,6 +486,9 @@ fn estimate_transformer_act_bytes(
     let Ok(cfg) = loader::read_json(&dir.join("config.json")) else {
         return 0;
     };
+    if cfg.get("block_out_channels").is_some() {
+        return unet::UnetConfig::from_json(&cfg).map_or(0, |c| c.working_values(h_lat as usize, w_lat as usize, CLIP_TOKENS) * 4);
+    }
     if let Some(dim) = cfg.get("dim").and_then(serde_json::Value::as_u64) {
         let patch = cfg
             .get("all_patch_size")
@@ -609,9 +631,29 @@ fn estimate_file_stage_activations(
     }
     let (h_lat, w_lat, vae_act) =
         estimate_vae_act_bytes_from_cfg(&[128, 256, 512, 512], true, width, height, vae_tile_size);
+    let clip = |hidden: u64| {
+        let cfg = TextEncoderActConfig {
+            kind: TextEncoderActKind::Clip,
+            hidden,
+            inter: 4 * hidden,
+            q_dim: hidden,
+            kv_dim: hidden,
+            max_position_embeddings: Some(CLIP_TOKENS as u64),
+        };
+        estimate_text_encoder_act_bytes_from_cfg(cfg, max_seq, quant)
+    };
+    if family == formats::ImageFamily::Sdxl {
+        return StageActivations {
+            text_encoder: clip(768),
+            text_encoder_2: clip(1280),
+            transformer: sdxl_working_bytes(shapes, h_lat, w_lat),
+            vae: vae_act,
+        };
+    }
     let tr_cfg = infer_transformer_act_cfg_from_shapes(family, shapes);
     let tr_act = estimate_transformer_act_bytes_from_cfg(tr_cfg, h_lat, w_lat, max_seq, quant);
     let (te_act, te2_act) = match family {
+        formats::ImageFamily::Sdxl => (0, 0),
         formats::ImageFamily::ZImage
         | formats::ImageFamily::Flux2Klein
         | formats::ImageFamily::Flux2KleinBase => (
@@ -667,6 +709,12 @@ fn estimate_file_stage_activations(
     }
 }
 
+fn sdxl_working_bytes(shapes: &[(String, Vec<usize>)], h_lat: u64, w_lat: u64) -> u64 {
+    let by_name: std::collections::HashMap<&str, &Vec<usize>> = shapes.iter().map(|(n, s)| (formats::strip_diffusion_prefix(n), s)).collect();
+    unet::UnetConfig::from_ldm_shapes(&|name| by_name.get(name).map(|s| (*s).clone()))
+        .map_or(0, |c| c.working_values(h_lat as usize, w_lat as usize, CLIP_TOKENS) * 4)
+}
+
 fn apply_stage_activations_to_plan(
     mut p: MemoryPlan,
     acts: StageActivations,
@@ -711,8 +759,17 @@ pub(crate) fn plan_single_file_memory_from_header(
     max_seq: usize,
 ) -> MemoryPlan {
     let eff_quant = requested_quant.unwrap_or(WeightQuant::BF16);
-    let est_tr = formats::estimate_file_weight_bytes(path, eff_quant, backend);
+    let est_tr = if family == formats::ImageFamily::Sdxl {
+        formats::estimate_file_part_bytes(path, eff_quant, backend, false, &|n| !n.starts_with("conditioner.") && !n.starts_with("first_stage_model."))
+    } else {
+        formats::estimate_file_weight_bytes(path, eff_quant, backend)
+    };
     let (est_te, est_te2) = match family {
+        // CLIP-L (123 million weights) and OpenCLIP bigG (695 million)
+        formats::ImageFamily::Sdxl => {
+            let bytes = |elems: f64| (elems * eff_quant.bytes_per_matrix_elem()) as u64;
+            (bytes(123e6), bytes(695e6))
+        }
         formats::ImageFamily::ZImage
         | formats::ImageFamily::Flux2Klein
         | formats::ImageFamily::Flux2KleinBase => (
@@ -820,7 +877,7 @@ fn estimate_stage_activations(
     } else {
         0
     };
-    let tr_act = estimate_transformer_act_bytes(&dir.join("transformer"), h_lat, w_lat, max_seq, quant);
+    let tr_act = estimate_transformer_act_bytes(&denoiser_dir(dir), h_lat, w_lat, max_seq, quant);
     StageActivations {
         text_encoder: te_act,
         text_encoder_2: te2_act,
@@ -953,7 +1010,7 @@ fn plan_image_memory_within(
         } else {
             0
         };
-        let tr = component_estimated_bytes_with_backend(&dir.join("transformer"), q, true, backend);
+        let tr = component_estimated_bytes_with_backend(&denoiser_dir(dir), q, true, backend);
         let vae = component_estimated_bytes_with_backend(&dir.join("vae"), q, false, backend);
         let total_host = te
             .saturating_add(te2)
@@ -1229,6 +1286,7 @@ pub const SUPPORTED_PIPELINE_CLASSES: &[&str] = &[
     "ZImagePipeline",
     "FluxPipeline",
     "Flux2KleinPipeline",
+    "StableDiffusionXLPipeline",
 ];
 
 /// Verified ungated default Hugging Face files used when a single-file transformer is loaded
@@ -1249,6 +1307,10 @@ pub const DEFAULT_FLUX_CLIP_TOKENIZER: (&str, &str, &str) =
     ("openai", "clip-vit-large-patch14", "");
 pub const DEFAULT_FLUX_T5_TOKENIZER: (&str, &str, &str) =
     ("unsloth", "FLUX.1-schnell", "tokenizer_2");
+/// For a file that has only the UNet of SDXL; a whole checkpoint has its own.
+pub const DEFAULT_SDXL_TEXT_ENCODER: &str = "stabilityai/stable-diffusion-xl-base-1.0:text_encoder/model.fp16.safetensors";
+pub const DEFAULT_SDXL_TEXT_ENCODER_2: &str = "stabilityai/stable-diffusion-xl-base-1.0:text_encoder_2/model.fp16.safetensors";
+pub const DEFAULT_SDXL_VAE: &str = "stabilityai/stable-diffusion-xl-base-1.0:vae/diffusion_pytorch_model.safetensors";
 pub const DEFAULT_FLUX2_TEXT_ENCODER: &str =
     "Comfy-Org/z_image_turbo:split_files/text_encoders/qwen_3_4b.safetensors";
 pub const DEFAULT_FLUX2_VAE: &str =
@@ -1339,6 +1401,7 @@ pub fn open_pipeline_dir_with_plan(
             quant,
             offload_text_encoder,
         )?)),
+        "StableDiffusionXLPipeline" => Ok(Box::new(sdxl::SdxlPipeline::load_with_offload(dir, quant, offload_text_encoder)?)),
         other => Err(unsupported_class_error(other, dir)),
     }
 }
@@ -1472,6 +1535,37 @@ pub fn open_pipeline_file(
                 sched,
                 files_used,
             )))
+        }
+        formats::ImageFamily::Sdxl => {
+            let mut files_used = vec![transformer_label.to_owned()];
+            let inside = sdxl::parts_inside(&shapes);
+            let mut part = |given: Option<&str>, inside: bool, default: &str| -> Result<Option<PathBuf>, String> {
+                let reference = match given.map(str::trim).filter(|s| !s.is_empty()) {
+                    Some(r) => r,
+                    None if inside => return Ok(None),
+                    None => default,
+                };
+                let (path, label) = crate::hub::resolve_hf_file(reference, None, false)?;
+                files_used.push(label);
+                Ok(Some(path))
+            };
+            let te = part(text_encoder_ref, inside[0], DEFAULT_SDXL_TEXT_ENCODER)?;
+            let te2 = part(text_encoder_2_ref, inside[1], DEFAULT_SDXL_TEXT_ENCODER_2)?;
+            let vae = part(vae_ref, inside[2], DEFAULT_SDXL_VAE)?;
+            let (owner, repo, sub) = DEFAULT_FLUX_CLIP_TOKENIZER;
+            let (tok_dir, tok_label) =
+                crate::hub::resolve_hf_subdir_files(owner, repo, sub, &["tokenizer.json", "tokenizer_config.json"], None, false)?;
+            files_used.push(tok_label);
+            let tokenizer = || tokenizer::DiffusersTokenizer::load(&tok_dir);
+            Ok(Box::new(sdxl::SdxlPipeline::load_file(
+                transformer_path,
+                transformer_label,
+                &sdxl::SdxlParts { text_encoder: te.as_deref(), text_encoder_2: te2.as_deref(), vae: vae.as_deref() },
+                [tokenizer()?, tokenizer()?.padded_with(0)],
+                quant,
+                offload_text_encoder,
+                files_used,
+            )?))
         }
         formats::ImageFamily::Flux2Klein | formats::ImageFamily::Flux2KleinBase => {
             let te_ref = text_encoder_ref

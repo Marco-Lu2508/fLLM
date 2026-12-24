@@ -170,7 +170,7 @@ fn cpu_erf(x: f32) -> f32 {
     (if x >= 0.0 { 1.0 - tau } else { tau - 1.0 }) as f32
 }
 
-fn cpu_activate_code(mode: i32, x: f32) -> Result<f32, BackendError> {
+pub(crate) fn cpu_activate_code(mode: i32, x: f32) -> Result<f32, BackendError> {
     match mode {
         0 => Ok(x / (1.0 + (-x).exp())),
         1 => Ok(0.5 * x * (1.0 + (0.797_884_6 * (x + 0.044_715 * x * x * x)).tanh())),
@@ -1929,6 +1929,26 @@ impl Stream for CpuStream {
             xf[i] += bf[i] * gf[i];
         }
         write_f32(x, &xf, "wan_gate_residual_token")
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn conv2d_s2_pad1(
+        &mut self,
+        out: &mut DeviceBuffer,
+        x: &DeviceBuffer,
+        weight: &DeviceBuffer,
+        bias: &DeviceBuffer,
+        c_in: usize,
+        h: usize,
+        w: usize,
+        c_out: usize,
+    ) -> Result<(), BackendError> {
+        let (xv, wv, bv) = (read_f32(x)?, read_f32(weight)?, read_f32(bias)?);
+        if xv.len() < c_in * h * w || wv.len() < c_out * c_in * 9 || bv.len() < c_out {
+            return Err(invalid("conv2d_s2_pad1: buffer too small"));
+        }
+        let res = crate::image_gen::ops::conv2d_s2_pad1(&xv, c_in, h, w, &wv, &bv, c_out);
+        write_f32(out, &res, "conv2d_s2_pad1")
     }
 
     #[allow(clippy::too_many_arguments)]
