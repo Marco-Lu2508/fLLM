@@ -675,6 +675,17 @@ impl MappedGguf {
         }
         Ok(Self { mapping: Arc::clone(&self.mapping), index, extra_mappings })
     }
+    /// A view in which tensors carry other names. Entries are `(existing_name, new_name)`; the old name is gone, so that it
+    /// cannot be taken for a tensor of another role.
+    pub fn with_renamed_tensors(&self, renames: &[(String, String)]) -> Result<Self, String> {
+        let swapped: Vec<(String, String)> = renames.iter().map(|(from, to)| (to.clone(), from.clone())).collect();
+        let mut view = self.with_tensor_aliases(&swapped)?;
+        view.index.tensors.retain(|t| renames.iter().all(|(from, _)| *from != t.name));
+        for (from, _) in renames {
+            view.extra_mappings.remove(from);
+        }
+        Ok(view)
+    }
     /// The same file with metadata key `key` set to `value` when the file does not carry it (a default for keys that
     /// files of another writer leave out).
     pub fn with_metadata_default(&self, key: &str, value: Value) -> Self {
@@ -1066,6 +1077,9 @@ mod tests {
             owned.as_ptr()
         );
         assert!(view.with_tensor_aliases(&aliases).is_err());
+        let renamed = mapped.with_renamed_tensors(&[(aliases[0].1.clone(), "renamed".into())]).unwrap();
+        assert_eq!(renamed.tensor_bytes("renamed").unwrap(), mapped.tensor_bytes(&aliases[0].1).unwrap());
+        assert!(renamed.tensor_bytes(&aliases[0].1).is_err(), "the old name is gone");
         assert!(mapped
             .with_tensor_aliases(&[("missing_alias".into(), "missing".into())])
             .is_err());

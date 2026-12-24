@@ -33,6 +33,8 @@ struct Settings {
     temperature: Option<f64>,
     tool_parser: Option<String>,
     jump_forward: bool,
+    /// Metadata of a decision model, added to the facts of the tiny model.
+    decision: Option<Value>,
 }
 
 impl Default for Settings {
@@ -44,6 +46,7 @@ impl Default for Settings {
             temperature: None,
             tool_parser: Some("hermes".into()),
             jump_forward: true,
+            decision: None,
         }
     }
 }
@@ -107,7 +110,10 @@ fn start_with(gguf: PathBuf, settings: Settings) -> Harness {
     std::thread::spawn(move || {
         let gguf = gguf.as_path();
         let mapping = MappedGguf::open(gguf).unwrap();
-        let facts = ModelFacts::from_gguf(gguf, &mapping);
+        let mut facts = ModelFacts::from_gguf(gguf, &mapping);
+        if let Some(metadata) = &settings.decision {
+            facts.decision = decision::DecisionSpec::from_json(metadata);
+        }
         let tokenizer = TokenizerBundle::from_gguf(&mapping).unwrap();
         let eos: Vec<i64> = tokenizer.eos_ids().iter().map(|id| i64::from(*id)).collect();
         let model = GgufModel::load(gguf.to_str().unwrap(), settings.ctx, settings.max_seqs, 2).unwrap();
@@ -2754,3 +2760,74 @@ async fn stream_options_continuous_usage_stats_emits_usage_per_chunk() {
     assert_eq!(final_chunk["usage"]["completion_tokens"], 4);
 }
 
+fn decision_settings(kind: &str) -> Settings {
+    Settings {
+        decision: Some(json!({
+            "llama.decision.type": kind,
+            "llama.decision.temperature.choice": 2.0,
+            "tokenizer.chat_template.systemone": "{{ state if state is string else state | tojson }}\n{{ instructions }}\n{% for o in options %}{{ o.key }}={{ o.description }};{% endfor %}>",
+        })),
+        ..Settings::default()
+    }
+}
+
+#[tokio::test]
+async fn systemone_reads_the_label_logits_of_every_question() {
+    let h = start(decision_settings("openjev"));
+    let questions = json!({
+        "route": {"type": "choice", "instructions": "team?", "criteria": {"zeta": null, "alpha": "bills"}},
+        "angry": {"type": "noul", "instructions": "angry?"},
+        "level": {"type": "score", "instructions": "how?", "criteria": ["low", "mid", "high"]},
+    });
+    let reply = h.post("/v1/systemone", json!({"state": "charged twice", "questions": questions})).await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+    let all = reply.json();
+    assert_eq!(all["answers"].as_object().unwrap().keys().collect::<Vec<_>>(), ["route", "angry", "level"]);
+    assert_eq!(all["usage"]["output_tokens"], 0);
+
+    // the probabilities are the softmax over the labels A and B, at the temperature of the file
+    let prompt = "charged twice\nteam?\nzeta=None;alpha=bills;>";
+    let biased = json!({"model": "tiny", "prompt": prompt, "max_tokens": 1, "temperature": 0, "allowed_token_ids": [37, 38]});
+    let labels: Vec<u32> = ["A", "B"].iter().map(|t| h.state.tokenizer.encode_plain(t).unwrap()[0]).collect();
+    assert_eq!(labels, [37, 38], "the request below names the labels by id");
+    let picked = h.post("/v1/completions", biased).await.json();
+    let route = &all["answers"]["route"];
+    let (zeta, alpha) = (route["probabilities"]["zeta"].as_f64().unwrap(), route["probabilities"]["alpha"].as_f64().unwrap());
+    assert!((zeta + alpha - 1.0).abs() < 1e-9);
+    let expected = if zeta >= alpha { ("zeta", "A") } else { ("alpha", "B") };
+    assert_eq!(route["choice"], expected.0);
+    assert_eq!(picked["choices"][0]["text"], expected.1, "the same prompt picks the same label: {picked}");
+
+    // a question alone gets the answer it gets among others
+    for (id, question) in questions.as_object().unwrap() {
+        let alone = h.post("/v1/systemone", json!({"state": "charged twice", "questions": {id: question}})).await.json();
+        let numbers = |answer: &Value| -> Vec<f64> {
+            let probabilities = answer["probabilities"].as_object().into_iter().flatten().filter_map(|(_, v)| v.as_f64());
+            answer["noul"].as_f64().into_iter().chain(probabilities).collect()
+        };
+        let (a, b) = (numbers(&alone["answers"][id]), numbers(&all["answers"][id]));
+        assert!(!a.is_empty() && a.iter().zip(&b).all(|(x, y)| (x - y).abs() < 1e-4), "{id}: {a:?} {b:?}");
+    }
+}
+
+#[tokio::test]
+async fn systemone_explains_what_it_cannot_do() {
+    let question = json!({"q": {"type": "noul", "instructions": "x"}});
+    let plain = shared().post("/v1/systemone", json!({"state": "s", "questions": question})).await;
+    assert_eq!(plain.status, StatusCode::NOT_IMPLEMENTED);
+    assert!(plain.text().contains("not a decision model"));
+    let unknown = start(decision_settings("some-new-kind")).post("/v1/systemone", json!({"state": "s", "questions": question})).await;
+    assert_eq!(unknown.status, StatusCode::NOT_IMPLEMENTED);
+    assert!(unknown.text().contains("some-new-kind"));
+    let h = start(decision_settings("openjev"));
+    for (body, expected) in [
+        (json!({"questions": question}), "state"),
+        (json!({"state": "s"}), "questions"),
+        (json!({"state": "s", "questions": question, "images": ["data:image/png;base64,AA=="]}), "images"),
+        (json!({"state": "s", "questions": question, "stream": true}), "streaming"),
+    ] {
+        let reply = h.post("/v1/systemone", body).await;
+        assert_eq!(reply.status, StatusCode::BAD_REQUEST);
+        assert!(reply.text().contains(expected), "{}", reply.text());
+    }
+}

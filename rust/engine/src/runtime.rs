@@ -2977,6 +2977,7 @@ impl InferenceRuntime {
                 Some((out, compact))
             });
             let mut processed_dist: Option<Vec<(usize, f32)>> = None;
+            let mut label_logits: Option<crate::sampling::TokenLogprobs> = None;
             let (token, original_logits) = if let Some((out, compact)) = device_pick {
                 let id = out.ids[compact];
                 if id < 0 {
@@ -3011,7 +3012,10 @@ impl InferenceRuntime {
                 }
                 std::borrow::Cow::Borrowed(&batch_logits[offset..offset + vocab])
             };
-            let original_logits = sampling.logprobs.filter(|_| !sampling.logprobs_processed).map(|_| logits.to_vec());
+            if !sampling.read_tokens.is_empty() {
+                label_logits = Some(crate::sampling::read_logits(&logits, &sampling.read_tokens)?);
+            }
+            let original_logits = sampling.logprobs.filter(|_| !sampling.logprobs_processed && label_logits.is_none()).map(|_| logits.to_vec());
             let generated = self
                 .scheduler
                 .sequences
@@ -3076,7 +3080,9 @@ impl InferenceRuntime {
             sequence.append_token(token);
             let hit_eos = sampling.stops_on_token(token, &self.eos_ids);
             let cached_prompt_tokens = sequence.cached_prompt_tokens;
-            let logprobs = if let (Some(out), Some(row)) = (device_sampled.as_ref(), decode_row.get(&sid)) {
+            let logprobs = if label_logits.is_some() {
+                label_logits
+            } else if let (Some(out), Some(row)) = (device_sampled.as_ref(), decode_row.get(&sid)) {
                 // log-probabilities computed on the device, from the raw logits
                 match (sampling.logprobs, logit_rows.binary_search(row)) {
                     (Some(_), Ok(compact)) => {

@@ -36,6 +36,7 @@ Decoder server (`serve --model …gguf`):
 | GET | `/v1/batches/{id}` | OpenAI | Batch status |
 | POST | `/v1/batches/{id}/cancel` | OpenAI | Cancel a batch |
 | POST | `/v1/rerank`, `/rerank`, `/v1/score`, `/classify`, `/pooling` | vLLM/Cohere | Answer `501` on a decoder; only an encoder server implements them (see below) |
+| POST | `/v1/systemone` | TypeSafe, llama.cpp | Typed questions to a decision model, see [Decision models](#decision-models) |
 | POST | `/api/embed`, `/api/embeddings` | Ollama | Embeddings (`/api/embeddings` shares the `/v1/embeddings` handler) |
 | GET | `/api/tags` | Ollama | Model list |
 | GET | `/api/version` | Ollama | Version string |
@@ -874,3 +875,32 @@ The checker loads only the supplied local Transformers checkpoint, compares prob
 at relative error below 2e-3 and matching argmax, then checks broadcasting, rerank order,
 document preservation, authentication and validation. It can use `--url` for an already
 running encoder. The small classification fixtures have 64 hidden units and three layers.
+
+## Decision models
+
+A decision model ("System One" model) reads a `state` and answers typed questions about it with probabilities; it writes no text. Load
+its GGUF like any other model (`fllm-rs --model decider.gguf`); the start log names the kind. `POST /v1/systemone`:
+
+```shell
+curl http://127.0.0.1:8000/v1/systemone -H 'Content-Type: application/json' -d '{
+  "state": "I was charged twice for my order last week and nobody has replied.",
+  "questions": {
+    "route":   {"type": "choice", "instructions": "Which team should handle this?", "criteria": {"billing": null, "shipping": null}},
+    "angry":   {"type": "noul", "instructions": "Is the customer angry?"},
+    "urgency": {"type": "score", "instructions": "How urgent is this?", "criteria": ["can wait", "this week", "today"]}
+  }
+}'
+```
+
+| `type` | `criteria` | Answer |
+| --- | --- | --- |
+| `choice` | object: option to description (or `null`) | `choice`, `probabilities`, `confidence` |
+| `score` | array of 2 to 10 level descriptions, lowest first | `score` (expected level), `legend`, `probabilities`, `confidence` |
+| `noul` | optional object describing `true` and `false` | `noul`: the probability of yes |
+
+`state`, `instructions` and descriptions can be text or JSON. The reply is `{model, answers, usage}`. The probabilities use the temperatures
+stored in the file. `usage.input_tokens` counts the prompts of all questions, `input_tokens_details.cached_tokens` what the prefix cache
+answered: a `state` shared by several questions is computed once.
+
+Supported values of `<arch>.decision.type`: `openjev`, `lev`, `nimble`, `pplx-decider`, `lfm2-d1`, `h2o-lightning`. Other kinds answer `501`
+and name the kind. Images and audio are not supported yet. Special tokens written in the input stay text.

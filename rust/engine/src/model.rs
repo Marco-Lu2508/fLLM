@@ -173,7 +173,12 @@ const ARCHITECTURE_ALIASES: &[(&str, &str)] = &[
 /// llama.cpp architectures of layouts this program does not implement: the loader says why instead of listing the supported names.
 const UNSUPPORTED_ARCHITECTURES: &[(&str, &str)] = &[];
 
+/// The file as this program names things: architecture, metadata keys and tensors.
 fn canonical_architecture(mapping: MappedGguf) -> Result<MappedGguf, String> {
+    crate::llamacpp_gguf::view(renamed_architecture(mapping)?)
+}
+
+fn renamed_architecture(mapping: MappedGguf) -> Result<MappedGguf, String> {
     let arch = mapping.index().metadata.get("general.architecture").and_then(Value::as_str).unwrap_or_default();
     if matches!(arch, "qwen4exp" | "qwen4moe" | "qwen4") {
         // Qwen4 / Qwen3.8-Flash-Next as llama.cpp writes it: other metadata keys and tensor names than fLLM's own files

@@ -14,6 +14,7 @@ use axum::{
 };
 mod api;
 mod cache_gate;
+pub mod decision;
 pub(crate) mod errors;
 pub mod gencfg;
 pub(crate) mod http;
@@ -103,6 +104,8 @@ struct AppState {
     /// Further names a request may put in its `model` field.
     aliases: std::sync::RwLock<Vec<String>>,
     facts: ModelFacts,
+    /// The decision head (`POST /v1/systemone`); the error says why a decision model cannot be served.
+    decision: Option<Result<decision::DecisionModel, String>>,
     /// `false` while the server is starting or shutting down (`/ready`).
     ready: Arc<AtomicBool>,
     /// Last Ollama `keep_alive` the clients asked for. HOOK(multi-model): unloading idle models is not implemented
@@ -544,6 +547,12 @@ fn build(runtime: &InferenceRuntime, tokenizer: TokenizerBundle, config: ServerC
     );
     let http_context = http::HttpContext::new(config.http.clone());
     let ready = Arc::new(AtomicBool::new(false));
+    let decision = config.facts.decision.as_ref().map(|spec| decision::DecisionModel::new(spec, &tokenizer));
+    match &decision {
+        Some(Ok(model)) => println!("[fllm] decision model ({}): POST /v1/systemone", model.type_name()),
+        Some(Err(message)) => println!("[fllm] warning: {message}"),
+        None => {}
+    }
     let state = Arc::new(AppState {
         model_name: config.model_name,
         model_arch,
@@ -559,6 +568,7 @@ fn build(runtime: &InferenceRuntime, tokenizer: TokenizerBundle, config: ServerC
         metrics: server_metrics.clone(),
         http: http_context.clone(),
         aliases: std::sync::RwLock::new(config.http.model_aliases.clone()),
+        decision,
         facts: config.facts,
         ready,
         keep_alive: std::sync::Mutex::new(None),
@@ -735,6 +745,7 @@ fn build(runtime: &InferenceRuntime, tokenizer: TokenizerBundle, config: ServerC
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/chat/completions/render", post(api::vllm::render_chat))
         .route("/v1/embeddings", post(embeddings))
+        .route("/v1/systemone", post(decision::systemone))
         .route("/v1/rerank", post(rerank))
         .route("/rerank", post(rerank))
         .route("/v1/score", post(score))

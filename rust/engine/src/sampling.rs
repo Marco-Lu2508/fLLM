@@ -46,6 +46,8 @@ pub struct SamplingParams {
     /// chat). A model with recurrent layers keeps a state checkpoint at the last block boundary inside them, so that a new conversation
     /// does not read them again. 0: no hint. It never changes the result of a request.
     pub share_prefix_tokens: usize,
+    /// Decision models: report the raw logits of these tokens, in this order, as `logprobs.top` (needs `logprobs`).
+    pub read_tokens: Vec<u32>,
 }
 
 impl Default for SamplingParams {
@@ -82,6 +84,7 @@ impl Default for SamplingParams {
             priority: 0,
             timeout_secs: None,
             share_prefix_tokens: 0,
+            read_tokens: Vec::new(),
         }
     }
 }
@@ -934,6 +937,15 @@ pub fn processed_logprobs(dist: &[(usize, f32)], token: usize, top_n: usize) -> 
     }
 }
 
+/// The logits of `ids` as they are, for the label tokens of a decision model.
+pub fn read_logits(logits: &[f32], ids: &[u32]) -> Result<TokenLogprobs, String> {
+    let top = ids
+        .iter()
+        .map(|&id| logits.get(id as usize).map(|&v| (id, f64::from(v))).ok_or_else(|| format!("token {id} is outside the vocabulary")))
+        .collect::<Result<_, _>>()?;
+    Ok(TokenLogprobs { logprob: 0.0, top })
+}
+
 pub fn raw_logprobs(logits: &[f32], token: usize, top_n: usize) -> Result<TokenLogprobs, String> {
     if token >= logits.len() || logits.iter().any(|v| v.is_nan() || *v == f32::INFINITY) {
         return Err("invalid model logits for logprobs".into());
@@ -1313,7 +1325,7 @@ impl SamplingParams {
     /// sequence in ways that stay on the host, and the host sampler's own random draw differs from the device's Gumbel draw only
     /// in which stream of numbers it consumes, so every other request qualifies.
     pub fn device_samplable(&self) -> bool {
-        self.mirostat == 0 && self.dry_multiplier <= 0.0
+        self.mirostat == 0 && self.dry_multiplier <= 0.0 && self.read_tokens.is_empty()
     }
 
     /// The device sampler row for a request about to draw number `draw` with the given penalty/bias list offsets.

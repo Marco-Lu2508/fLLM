@@ -398,6 +398,11 @@ impl TokenizerBundle {
             .map_err(|error| format!("GGUF tokenization failed: {error}"))
     }
 
+    /// The texts of all special tokens.
+    pub fn special_texts(&self) -> Vec<String> {
+        self.special.iter().map(|(text, _)| text.clone()).collect()
+    }
+
     /// Id of a special token with exactly this literal text (for example `</think>`).
     pub fn special_token_id(&self, literal: &str) -> Option<u32> {
         self.special

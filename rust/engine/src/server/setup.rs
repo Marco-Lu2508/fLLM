@@ -144,6 +144,7 @@ fn router(context: Arc<http::HttpContext>) -> Router {
         .route("/v1/responses", post(setup_no_model))
         .route("/v1/embeddings", post(setup_no_model))
         .route("/v1/rerank", post(setup_no_model))
+        .route("/v1/systemone", post(setup_no_model))
         .route("/tokenize", post(setup_no_model))
         .route("/detokenize", post(setup_no_model))
         .route("/apply-template", post(setup_no_model))

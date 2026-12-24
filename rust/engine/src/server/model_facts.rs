@@ -19,6 +19,8 @@ pub struct ModelFacts {
     pub quantization: String,
     /// Context length the model was trained for (`<arch>.context_length`), 0 when the file does not say.
     pub trained_context: usize,
+    /// Set for a decision model (`<arch>.decision.type`), see `POST /v1/systemone`.
+    pub decision: Option<super::decision::DecisionSpec>,
 }
 
 /// llama.cpp `LLAMA_FTYPE` names (`general.file_type`).
@@ -155,6 +157,7 @@ impl ModelFacts {
             parameters,
             quantization,
             trained_context,
+            decision: super::decision::DecisionSpec::from_gguf(mapping),
         }
     }
 

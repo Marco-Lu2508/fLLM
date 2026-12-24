@@ -6,6 +6,13 @@ behaviour between versions).
 
 ## [Unreleased]
 
+### Added
+- **Decision models ("System One", the open models in the style of Jev): `POST /v1/systemone`.** Typed questions about a text (`choice`, `score`, `noul`) are answered with calibrated probabilities instead of generated text. Request and answer follow the TypeSafe API, as in llama.cpp. Supported kinds: `openjev`, `lev`, `nimble`, `pplx-decider`, `lfm2-d1`, `h2o-lightning` (text only). The questions of a request are batched and a long shared `state` is read once. Checked against llama.cpp on a small random model of every kind: same prompt tokens, probabilities within 0.001.
+
+### Fixed
+- **Newer llama.cpp files of Qwen3.5 load.** They fuse `attn_qkv` with `attn_gate` and `ssm_beta` with `ssm_alpha`; the loader stopped with `missing tensor blk.0.attn_qkv.weight`.
+- **llama.cpp files of LFM2 load** (`shortconv.l_cache`, per-layer KV head counts, final norm stored as `token_embd_norm`).
+
 ### Changed
 - **Real image generation replacing the v0.2.5 placeholder (`rust/engine/src/image_gen/`):** The media generation shipped in v0.2.5 (the removed `diffusion.rs` module) was a placeholder — it hashed prompt words instead of running a text encoder, computed velocities from a trigonometric formula rather than a neural network, upscaled latents bilinearly instead of running a VAE, used at most one matrix from a checkpoint, and silently fell back to the formula on missing paths. That formula path and the `builtin-image-flow` / `builtin-video-flow` presets have been removed across the server, Web Studio, and `desktop/native`.
 - Added a modular diffusers directory loader (`model_index.json`, sharded or single `.safetensors` with strict consumption tracking of every tensor) supporting local directories and Hugging Face repo ids via `hub::resolve_diffusers`, and implemented `Tongyi-MAI/Z-Image-Turbo` (`ZImagePipeline`: Jinja2 chat template + HF `tokenizer.json`, Qwen3 text encoder extracting `hidden_states[-2]`, `ZImageTransformer2DModel`, `FlowMatchEulerDiscreteScheduler`, `AutoencoderKL` decoder, `F32`/`BF16`/`Q8_0`/`Q4_K` weights with header-only memory planning and optional text-encoder offloading, droppable host weight copies after non-host-sharing device upload, and fully device-resident `Backend::Stream` execution keeping uploads/downloads constant per denoising step). Added 8 `Backend::Stream` primitives (`attn_encoder_causal`, `adaln_modulate`, `tanh_gate_residual`, `conv2d_nchw`, `group_norm_nchw`, `upsample_nearest_2x`, `copy_range`, `transpose_2d`) on CPU (tested) and CUDA/HIP (shared `api.cu` kernels, signature-checked, not yet compiled or run on GPU); backends without them fall back to CPU per op and report it in `cpu_fallbacks`.
