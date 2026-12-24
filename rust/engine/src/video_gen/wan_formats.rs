@@ -8,10 +8,9 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use crate::image_gen::loader::tensor_to_f32;
-use crate::image_gen::ops::{Linear, WeightMatrix};
+use crate::image_gen::formats::UnifiedTensorStore;
 use crate::image_gen::WeightQuant;
-use crate::video_gen::wan_transformer::WanTransformerConfig;
+use crate::video_gen::wan_transformer::{WanTransformer, WanTransformerConfig};
 
 /// Verified ungated default Hugging Face references for single-file Wan checkpoints.
 pub const DEFAULT_WAN_TEXT_ENCODER: &str =
@@ -276,77 +275,47 @@ pub fn detect_wan_family(
     Ok((family, cfg))
 }
 
-/// Validates and maps every tensor of a single safetensors file (ComfyUI / diffusers) into canonical names.
-/// Rejects unknown keys strictly (names what was found).
-pub fn load_single_safetensors_canonical(
+/// Inspects a single-file Wan checkpoint (ComfyUI safetensors or GGUF `city96`/`QuantStack`/`unsloth`),
+/// strictly rejecting unknown tensors and detecting family/config from **tensor names and shapes only**.
+pub fn inspect_wan_file(
     path: &Path,
-) -> Result<(WanModelFamily, WanTransformerConfig, BTreeMap<String, (Vec<usize>, Vec<f32>)>), String> {
-    let tensors = fllm_checkpoint::safetensors::read_file(path)?;
+) -> Result<(WanModelFamily, WanTransformerConfig, BTreeMap<String, String>, UnifiedTensorStore), String> {
+    let store = UnifiedTensorStore::open_file(path, "wan_transformer")?;
     let mut shapes = BTreeMap::new();
-    let mut data = BTreeMap::new();
+    let mut key_map = BTreeMap::new();
     let mut unknown = Vec::new();
 
-    for t in tensors {
-        if let Some(canon) = map_comfy_or_gguf_key(&t.name) {
-            let sh: Vec<usize> = t.shape.iter().map(|&d| d as usize).collect();
-            let vals = tensor_to_f32(&t)?;
-            shapes.insert(canon.clone(), sh.clone());
-            data.insert(canon, (sh, vals));
+    for (raw, sh) in store.tensor_shapes() {
+        if let Some(canon) = map_comfy_or_gguf_key(&raw) {
+            shapes.insert(canon.clone(), sh);
+            key_map.insert(canon, raw);
         } else {
-            unknown.push(t.name);
+            unknown.push(raw);
         }
     }
     if !unknown.is_empty() {
         unknown.sort();
         return Err(format!(
-            "wan single-file safetensors '{}': {} unknown tensor(s): {}",
+            "wan single-file checkpoint '{}': {} unknown tensor(s): {}",
             path.display(),
             unknown.len(),
             unknown.iter().take(8).cloned().collect::<Vec<_>>().join(", ")
         ));
     }
     let (family, cfg) = detect_wan_family(&shapes)?;
-    Ok((family, cfg, data))
+    Ok((family, cfg, key_map, store))
 }
 
-/// Opens a GGUF file (`city96`, `QuantStack`, `unsloth` layout), validates and maps all tensor names
-/// into canonical diffusers names, and preserves quantized tensors in their native GGML block format.
-pub fn inspect_gguf_canonical(
+/// Loads a `WanTransformer` from a single safetensors (ComfyUI) or GGUF (`city96`, `QuantStack`, `unsloth`) file.
+/// Preserves native GGML quantized weights without converting to FP32 first, detects family purely from tensor
+/// names and shapes (never file name), and fails strictly on any unknown or missing tensor.
+pub fn load_wan_transformer_file(
     path: &Path,
-) -> Result<(WanModelFamily, WanTransformerConfig, BTreeMap<String, (Vec<usize>, WeightMatrix)>), String> {
-    let mapped = fllm_gguf_probe::MappedGguf::open(path)?;
-    let idx = mapped.index();
-    let mut shapes = BTreeMap::new();
-    let mut unknown = Vec::new();
-    let mut mats = BTreeMap::new();
-
-    for t in &idx.tensors {
-        let Some(canon) = map_comfy_or_gguf_key(&t.name) else {
-            unknown.push(t.name.clone());
-            continue;
-        };
-        // GGUF stores dims reversed (innermost first); reverse to PyTorch [out, in, ...] order.
-        let mut sh: Vec<usize> = t.dims.iter().rev().map(|&d| d as usize).collect();
-        if sh.is_empty() {
-            sh.push(1);
-        }
-        let qtype = crate::backend::QuantType::from_gguf_type_id(t.type_id);
-        let raw_bytes = mapped.tensor_bytes(t)?.to_vec();
-        let rows = if sh.len() >= 2 { sh[0] } else { 1 };
-        let cols: usize = if sh.len() >= 2 { sh[1..].iter().product() } else { sh[0] };
-        let wm = WeightMatrix::from_raw_quant(&canon, qtype, raw_bytes, rows, cols)?;
-        shapes.insert(canon.clone(), sh.clone());
-        mats.insert(canon, (sh, wm));
-    }
-    if !unknown.is_empty() {
-        unknown.sort();
-        return Err(format!(
-            "wan GGUF '{}': {} unknown tensor(s): {}",
-            path.display(),
-            unknown.len(),
-            unknown.iter().take(8).cloned().collect::<Vec<_>>().join(", ")
-        ));
-    }
-    let (family, cfg) = detect_wan_family(&shapes)?;
-    Ok((family, cfg, mats))
+    quant: WeightQuant,
+    prefix: &str,
+) -> Result<(WanModelFamily, WanTransformer), String> {
+    let (family, cfg, key_map, mut store) = inspect_wan_file(path)?;
+    let model = WanTransformer::from_unified_store_mapped(&mut store, &key_map, cfg, quant, prefix)?;
+    store.finish_strict()?;
+    Ok((family, model))
 }

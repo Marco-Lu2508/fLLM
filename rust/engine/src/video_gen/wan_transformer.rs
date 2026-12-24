@@ -385,6 +385,133 @@ impl WanTransformer {
         })
     }
 
+    /// Loads a `WanTransformer` from a single-file `UnifiedTensorStore` (ComfyUI safetensors or
+    /// GGUF `city96`/`QuantStack`/`unsloth` layout) using `key_map` (`canonical_name -> raw_name`).
+    /// Preserves native quantized tensors (Q4_K, Q5_K, Q6_K, Q8_0, F16, BF16) without FP32 roundtrip.
+    pub fn from_unified_store_mapped(
+        store: &mut crate::image_gen::formats::UnifiedTensorStore,
+        key_map: &std::collections::BTreeMap<String, String>,
+        cfg: WanTransformerConfig,
+        quant: WeightQuant,
+        prefix: &str,
+    ) -> Result<Self, String> {
+        let raw_of = |canon: &str| -> Result<&str, String> {
+            key_map
+                .get(canon)
+                .map(String::as_str)
+                .ok_or_else(|| format!("wan single-file checkpoint missing required tensor '{canon}'"))
+        };
+        let take_lin = |s: &mut crate::image_gen::formats::UnifiedTensorStore,
+                        canon_prefix: &str,
+                        out_f: usize,
+                        in_f: usize,
+                        q: WeightQuant,
+                        preserve_native: bool|
+         -> Result<Linear, String> {
+            let w_canon = format!("{canon_prefix}.weight");
+            let b_canon = format!("{canon_prefix}.bias");
+            let w_raw = raw_of(&w_canon)?;
+            let b_raw = raw_of(&b_canon)?;
+            let weight = s.take_weight_matrix(w_raw, out_f, in_f, q, preserve_native)?;
+            let bias = s.take_vec(b_raw, out_f)?;
+            Ok(Linear {
+                weight,
+                bias: Some(bias),
+            })
+        };
+
+        let dim = cfg.dim();
+        let pv = cfg.patch_volume();
+        let patch_in = cfg.in_channels * pv;
+
+        let patch_w_raw = raw_of("patch_embedding.weight")?;
+        let (_sh, patch_w_f32) = store.take_f32(
+            patch_w_raw,
+            Some(&[
+                dim,
+                cfg.in_channels,
+                cfg.patch_size[0],
+                cfg.patch_size[1],
+                cfg.patch_size[2],
+            ]),
+        )?;
+        let patch_b = store.take_vec(raw_of("patch_embedding.bias")?, dim)?;
+        let patch_wm = crate::image_gen::ops::WeightMatrix::from_f32(
+            "patch_embedding.weight",
+            patch_w_f32,
+            dim,
+            patch_in,
+            quant,
+        );
+        let patch_embedding = Linear {
+            weight: patch_wm,
+            bias: Some(patch_b),
+        };
+
+        let time_embed_1 = take_lin(store, "condition_embedder.time_embedder.linear_1", dim, cfg.freq_dim, WeightQuant::F32, false)?;
+        let time_embed_2 = take_lin(store, "condition_embedder.time_embedder.linear_2", dim, dim, WeightQuant::F32, false)?;
+        let time_proj = take_lin(store, "condition_embedder.time_proj", dim * 6, dim, WeightQuant::F32, false)?;
+        let text_embed_1 = take_lin(store, "condition_embedder.text_embedder.linear_1", dim, cfg.text_dim, quant, true)?;
+        let text_embed_2 = take_lin(store, "condition_embedder.text_embedder.linear_2", dim, dim, quant, true)?;
+
+        let mut blocks = Vec::with_capacity(cfg.num_layers);
+        for i in 0..cfg.num_layers {
+            let p = format!("blocks.{i}");
+            let (_ss, sst) = store.take_f32(raw_of(&format!("{p}.scale_shift_table"))?, Some(&[1, 6, dim]))?;
+
+            let load_attn = |s: &mut crate::image_gen::formats::UnifiedTensorStore, sub: &str| -> Result<WanAttention, String> {
+                let ap = format!("{p}.{sub}");
+                Ok(WanAttention {
+                    to_q: take_lin(s, &format!("{ap}.to_q"), dim, dim, quant, true)?,
+                    to_k: take_lin(s, &format!("{ap}.to_k"), dim, dim, quant, true)?,
+                    to_v: take_lin(s, &format!("{ap}.to_v"), dim, dim, quant, true)?,
+                    to_out: take_lin(s, &format!("{ap}.to_out.0"), dim, dim, quant, true)?,
+                    norm_q: s.take_vec(raw_of(&format!("{ap}.norm_q.weight"))?, dim)?,
+                    norm_k: s.take_vec(raw_of(&format!("{ap}.norm_k.weight"))?, dim)?,
+                })
+            };
+
+            let attn1 = load_attn(store, "attn1")?;
+            let (norm2_weight, norm2_bias) = if cfg.cross_attn_norm {
+                (
+                    Some(store.take_vec(raw_of(&format!("{p}.norm2.weight"))?, dim)?),
+                    Some(store.take_vec(raw_of(&format!("{p}.norm2.bias"))?, dim)?),
+                )
+            } else {
+                (None, None)
+            };
+            let attn2 = load_attn(store, "attn2")?;
+            let ffn_in = take_lin(store, &format!("{p}.ffn.net.0.proj"), cfg.ffn_dim, dim, quant, true)?;
+            let ffn_out = take_lin(store, &format!("{p}.ffn.net.2"), dim, cfg.ffn_dim, quant, true)?;
+            blocks.push(WanBlock {
+                scale_shift_table: sst,
+                attn1,
+                norm2_weight,
+                norm2_bias,
+                attn2,
+                ffn_in,
+                ffn_out,
+            });
+        }
+
+        let (_fs, scale_shift_table) = store.take_f32(raw_of("scale_shift_table")?, Some(&[1, 2, dim]))?;
+        let proj_out = take_lin(store, "proj_out", cfg.out_channels * pv, dim, WeightQuant::F32, false)?;
+
+        Ok(Self {
+            config: cfg,
+            prefix: prefix.to_owned(),
+            patch_embedding,
+            time_embed_1,
+            time_embed_2,
+            time_proj,
+            text_embed_1,
+            text_embed_2,
+            blocks,
+            scale_shift_table,
+            proj_out,
+        })
+    }
+
     /// Drops host copies of quantized linear matrices once uploaded to a non-host-sharing GPU.
     pub fn release_host_weights(&self) -> usize {
         let mut freed = 0usize;

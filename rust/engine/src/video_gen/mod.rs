@@ -5,6 +5,7 @@
 
 pub mod scheduler;
 pub mod video_io;
+pub mod wan_formats;
 pub mod wan_tokenizer;
 pub mod wan_transformer;
 pub mod wan_vae;
@@ -275,6 +276,13 @@ impl WanPipeline {
             scheduler_cfg,
             quant,
         })
+    }
+
+    /// Attaches a low-noise second transformer (`transformer_2`) and `boundary_ratio` for Wan2.2 A14B.
+    pub fn with_second_transformer(mut self, tr2: WanTransformer, boundary_ratio: f64) -> Self {
+        self.transformer_2 = Some(tr2);
+        self.boundary_ratio = Some(boundary_ratio);
+        self
     }
 
     /// Lower-level generation returning raw `[C, T, H, W]` video tensor (for exact fixture tests).

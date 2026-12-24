@@ -104,6 +104,17 @@ Overall planned peak on `14.5 GiB` free: **`~4.8–5.0 GiB`** (`~9.5 GiB` headro
 | `Wan-AI/Wan2.2-T2V-A14B-Diffusers` | `transformer` (40L) | 1095 | 1095 | 0 | 0 |
 | `Wan-AI/Wan2.2-T2V-A14B-Diffusers` | `transformer_2` (40L) | 1095 | 1095 | 0 | 0 |
 
+## Real Public Single-File Header Verification (HTTP Range Requests)
+
+| Repository | File | Real tensors | Unmapped / Extra |
+| --- | --- | ---: | ---: |
+| `Comfy-Org/Wan_2.1_ComfyUI_repackaged` | `split_files/diffusion_models/wan2.1_t2v_1.3B_bf16.safetensors` | 825 | 0 |
+| `Comfy-Org/Wan_2.2_ComfyUI_Repackaged` | `split_files/diffusion_models/wan2.2_ti2v_5B_fp16.safetensors` | 825 | 0 |
+| `Comfy-Org/Wan_2.2_ComfyUI_Repackaged` | `split_files/diffusion_models/wan2.2_t2v_high_noise_14B_fp16.safetensors` | 1095 | 0 |
+| `city96/Wan2.1-T2V-14B-gguf` | `wan2.1-t2v-14b-Q4_K_M.gguf` (GGUF v3) | 1095 | 0 |
+| `QuantStack/Wan2.2-TI2V-5B-GGUF` | `Wan2.2-TI2V-5B-Q4_K_M.gguf` (GGUF v3) | 825 | 0 |
+| `unsloth/Wan2.2-TI2V-5B-GGUF` | `Wan2.2-TI2V-5B-Q4_K_M.gguf` (GGUF v3) | 825 | 0 |
+
 ### Milestone (2) — Wan2.2-TI2V-5B (`Wan-AI/Wan2.2-TI2V-5B-Diffusers`)
 
 - **Implemented & proven on CPU fixtures (`rust/engine/testdata/wan22_tiny/`):**
@@ -113,7 +124,18 @@ Overall planned peak on `14.5 GiB` free: **`~4.8–5.0 GiB`** (`~9.5 GiB` headro
   - Tests green (`<= 1e-4` rel vs `diffusers 0.43.0`): `wan22_transformer_expand_timesteps_matches_diffusers_fixture`, `wan22_vae_encode_and_residual_decode_match_diffusers_fixture`.
 - **Unverified on hardware:** real-model 5B run on GPU has not been run yet.
 
-### Next Milestones (Open)
+### Milestone (3) — Single-File ComfyUI Safetensors & GGUF (`wan_formats.rs`)
 
-- **Milestone (3):** Single-file loaders (ComfyUI safetensors & GGUF: city96, QuantStack, unsloth) detected from tensor names/shapes + HTTP Range header verification.
-- **Milestone (4):** Wan2.2 A14B two-transformer `boundary_ratio=0.875` keeping only one transformer on device at a time (code already wired in `video_gen/mod.rs`; two-transformer fixture & counting-backend test pending).
+- **Implemented:** `UnifiedTensorStore`-backed `load_wan_transformer_file` handling ComfyUI safetensors (with/without `model.diffusion_model.`) and GGUF (`city96`, `QuantStack`, `unsloth`), keeping native GGML quantized blocks without FP32 roundtrip, detecting family/config from tensor names & shapes only (never filename), and rejecting unknown or missing tensors strictly.
+- **Proven on CPU fixtures:** `wan_single_file_comfy_safetensors_and_gguf_match_diffusers_and_reject_bad_keys` (converts `wan21_tiny` into ComfyUI safetensors and GGUF under misleading filenames, checks output parity `<= 1e-4`, and checks negative errors for extra & missing tensors).
+- **Real-file Range header verification:** 0 unmapped across all 6 public repos above.
+
+### Milestone (4) — Wan2.2 A14B Dual-Transformer Switching (`boundary_ratio`)
+
+- **Implemented:** `WanPipeline::with_second_transformer` + automatic switching at `boundary_ratio * num_train_timesteps` in `WanPipeline::generate_raw_with_ids_i2v`, releasing outgoing transformer weights and cached cross-attention K/V before uploading the incoming transformer.
+- **Proven on CPU fixtures:** `wan_a14b_boundary_switch_keeps_only_one_transformer_resident` proves with an `OverlapBackend` that both `wan.tr.` and `wan.tr2.` execute across the boundary, are **never** resident simultaneously, and leave 0 leaked weights on device after generation.
+
+### Open / Hardware Verification Pending
+
+- Real GPU runs on Tesla T4 / L4 / A100 for `selftest-gpu --only video` (including the 1s-warmed `video-bench` timing group), `Wan2.1-T2V-1.3B` `832x480x81` `Q8_0`/`Q4_K`, `Wan2.2-TI2V-5B`, and `Wan2.2-A14B` (this VM has no GPU).
+- Fill in the **Measured (T4)** and **Factor** columns of the roofline table once the T4 run completes.

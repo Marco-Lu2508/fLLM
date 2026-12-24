@@ -737,3 +737,324 @@ fn wan22_transformer_expand_timesteps_matches_diffusers_fixture() {
     drop(state);
     assert_eq!(c.live_buffers.load(Ordering::Relaxed), 0);
 }
+
+fn diffusers_key_to_comfy(k: &str) -> String {
+    match k {
+        "patch_embedding.weight" | "patch_embedding.bias" => k.to_owned(),
+        "condition_embedder.text_embedder.linear_1.weight" => "text_embedding.0.weight".to_owned(),
+        "condition_embedder.text_embedder.linear_1.bias" => "text_embedding.0.bias".to_owned(),
+        "condition_embedder.text_embedder.linear_2.weight" => "text_embedding.2.weight".to_owned(),
+        "condition_embedder.text_embedder.linear_2.bias" => "text_embedding.2.bias".to_owned(),
+        "condition_embedder.time_embedder.linear_1.weight" => "time_embedding.0.weight".to_owned(),
+        "condition_embedder.time_embedder.linear_1.bias" => "time_embedding.0.bias".to_owned(),
+        "condition_embedder.time_embedder.linear_2.weight" => "time_embedding.2.weight".to_owned(),
+        "condition_embedder.time_embedder.linear_2.bias" => "time_embedding.2.bias".to_owned(),
+        "condition_embedder.time_proj.weight" => "time_projection.1.weight".to_owned(),
+        "condition_embedder.time_proj.bias" => "time_projection.1.bias".to_owned(),
+        "proj_out.weight" => "head.head.weight".to_owned(),
+        "proj_out.bias" => "head.head.bias".to_owned(),
+        "scale_shift_table" => "head.modulation".to_owned(),
+        _ if k.starts_with("blocks.") => {
+            let rest = k.strip_prefix("blocks.").unwrap();
+            let (idx, tail) = rest.split_once('.').unwrap();
+            let mapped = match tail {
+                "scale_shift_table" => "modulation",
+                "norm2.weight" => "norm3.weight",
+                "norm2.bias" => "norm3.bias",
+                "attn1.to_q.weight" => "self_attn.q.weight",
+                "attn1.to_q.bias" => "self_attn.q.bias",
+                "attn1.to_k.weight" => "self_attn.k.weight",
+                "attn1.to_k.bias" => "self_attn.k.bias",
+                "attn1.to_v.weight" => "self_attn.v.weight",
+                "attn1.to_v.bias" => "self_attn.v.bias",
+                "attn1.to_out.0.weight" => "self_attn.o.weight",
+                "attn1.to_out.0.bias" => "self_attn.o.bias",
+                "attn1.norm_q.weight" => "self_attn.norm_q.weight",
+                "attn1.norm_k.weight" => "self_attn.norm_k.weight",
+                "attn2.to_q.weight" => "cross_attn.q.weight",
+                "attn2.to_q.bias" => "cross_attn.q.bias",
+                "attn2.to_k.weight" => "cross_attn.k.weight",
+                "attn2.to_k.bias" => "cross_attn.k.bias",
+                "attn2.to_v.weight" => "cross_attn.v.weight",
+                "attn2.to_v.bias" => "cross_attn.v.bias",
+                "attn2.to_out.0.weight" => "cross_attn.o.weight",
+                "attn2.to_out.0.bias" => "cross_attn.o.bias",
+                "attn2.norm_q.weight" => "cross_attn.norm_q.weight",
+                "attn2.norm_k.weight" => "cross_attn.norm_k.weight",
+                "ffn.net.0.proj.weight" => "ffn.0.weight",
+                "ffn.net.0.proj.bias" => "ffn.0.bias",
+                "ffn.net.2.weight" => "ffn.2.weight",
+                "ffn.net.2.bias" => "ffn.2.bias",
+                other => panic!("unexpected diffusers key tail: {other}"),
+            };
+            format!("blocks.{idx}.{mapped}")
+        }
+        other => panic!("unexpected diffusers key: {other}"),
+    }
+}
+
+fn write_test_safetensors(path: &Path, tensors: &[(String, String, Vec<u64>, Vec<u8>)]) {
+    let mut header = serde_json::Map::new();
+    let mut offset = 0u64;
+    let mut data = Vec::new();
+    for (name, dtype, shape, bytes) in tensors {
+        let end = offset + bytes.len() as u64;
+        header.insert(
+            name.clone(),
+            serde_json::json!({ "dtype": dtype, "shape": shape, "data_offsets": [offset, end] }),
+        );
+        data.extend_from_slice(bytes);
+        offset = end;
+    }
+    let hdr_bytes = serde_json::to_vec(&header).unwrap();
+    let mut out = Vec::with_capacity(8 + hdr_bytes.len() + data.len());
+    out.extend_from_slice(&(hdr_bytes.len() as u64).to_le_bytes());
+    out.extend_from_slice(&hdr_bytes);
+    out.extend_from_slice(&data);
+    std::fs::write(path, out).unwrap();
+}
+
+fn write_test_gguf(path: &Path, arch: &str, tensors: &[(String, Vec<u64>, u32, Vec<u8>)]) {
+    let mut hdr = Vec::new();
+    hdr.extend_from_slice(b"GGUF");
+    hdr.extend_from_slice(&3u32.to_le_bytes());
+    hdr.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+    hdr.extend_from_slice(&1u64.to_le_bytes());
+    let put_str = |buf: &mut Vec<u8>, s: &str| {
+        buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
+        buf.extend_from_slice(s.as_bytes());
+    };
+    put_str(&mut hdr, "general.architecture");
+    hdr.extend_from_slice(&8u32.to_le_bytes());
+    put_str(&mut hdr, arch);
+    let mut rel = 0u64;
+    for (name, py_shape, tid, raw) in tensors {
+        put_str(&mut hdr, name);
+        hdr.extend_from_slice(&(py_shape.len() as u32).to_le_bytes());
+        for &d in py_shape.iter().rev() {
+            hdr.extend_from_slice(&d.to_le_bytes());
+        }
+        hdr.extend_from_slice(&tid.to_le_bytes());
+        hdr.extend_from_slice(&rel.to_le_bytes());
+        rel = (rel.checked_add(raw.len() as u64).unwrap() + 31) & !31;
+    }
+    while hdr.len() % 32 != 0 {
+        hdr.push(0);
+    }
+    let mut out = hdr;
+    for (_, _, _, raw) in tensors {
+        out.extend_from_slice(raw);
+        while out.len() % 32 != 0 {
+            out.push(0);
+        }
+    }
+    std::fs::write(path, out).unwrap();
+}
+
+#[test]
+fn wan_single_file_comfy_safetensors_and_gguf_match_diffusers_and_reject_bad_keys() {
+    use crate::video_gen::wan_formats::{detect_wan_family, load_wan_transformer_file, WanModelFamily};
+    use std::collections::BTreeMap;
+
+    // 1. Verify family detection on real production shapes (independent of file name).
+    let make_shapes = |in_ch: usize, dim: usize, layers: usize| {
+        let mut m = BTreeMap::new();
+        m.insert("patch_embedding.weight".to_owned(), vec![dim, in_ch, 1, 2, 2]);
+        m.insert("proj_out.weight".to_owned(), vec![in_ch * 4, dim]);
+        m.insert("blocks.0.ffn.net.0.proj.weight".to_owned(), vec![dim * 4, dim]);
+        m.insert("condition_embedder.text_embedder.linear_1.weight".to_owned(), vec![dim, 4096]);
+        m.insert("condition_embedder.time_embedder.linear_1.weight".to_owned(), vec![dim, 256]);
+        for i in 0..layers {
+            m.insert(format!("blocks.{i}.attn1.to_q.weight"), vec![dim, dim]);
+        }
+        m
+    };
+    assert_eq!(detect_wan_family(&make_shapes(16, 1536, 30)).unwrap().0, WanModelFamily::Wan21_1_3B);
+    assert_eq!(detect_wan_family(&make_shapes(16, 5120, 40)).unwrap().0, WanModelFamily::Wan14B);
+    assert_eq!(detect_wan_family(&make_shapes(48, 3072, 30)).unwrap().0, WanModelFamily::Wan22Ti2v5B);
+
+    // 2. Convert wan21_tiny transformer into ComfyUI safetensors (with model.diffusion_model. prefix)
+    //    and GGUF v3 (city96/QuantStack/unsloth layout) under deliberately misleading file names.
+    let dir = fixture_dir();
+    let refs = load_ref_f32();
+    let st_src = dir.join("transformer").join("diffusion_pytorch_model.safetensors");
+    let raw_bytes = std::fs::read(&st_src).expect("read wan21_tiny transformer");
+    let hdr_len = u64::from_le_bytes(raw_bytes[..8].try_into().unwrap()) as usize;
+    let hdr: serde_json::Value = serde_json::from_slice(&raw_bytes[8..8 + hdr_len]).unwrap();
+    let data_base = 8 + hdr_len;
+
+    let mut comfy_tensors = Vec::new();
+    let mut gguf_tensors = Vec::new();
+    for (k, v) in hdr.as_object().unwrap() {
+        if k == "__metadata__" {
+            continue;
+        }
+        let dtype = v["dtype"].as_str().unwrap().to_owned();
+        let shape: Vec<u64> = v["shape"].as_array().unwrap().iter().map(|x| x.as_u64().unwrap()).collect();
+        let offs = v["data_offsets"].as_array().unwrap();
+        let s0 = data_base + offs[0].as_u64().unwrap() as usize;
+        let s1 = data_base + offs[1].as_u64().unwrap() as usize;
+        let bytes = raw_bytes[s0..s1].to_vec();
+        let comfy_k = diffusers_key_to_comfy(k);
+        comfy_tensors.push((format!("model.diffusion_model.{comfy_k}"), dtype, shape.clone(), bytes.clone()));
+        gguf_tensors.push((comfy_k, shape, 0u32, bytes)); // 0 = GGML_TYPE_F32
+    }
+
+    let tmp_dir = std::env::temp_dir().join(format!("fllm_wan_fmt_{}", std::process::id()));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let comfy_path = tmp_dir.join("definitely_not_wan.safetensors");
+    let gguf_path = tmp_dir.join("mystery_weights.gguf");
+    write_test_safetensors(&comfy_path, &comfy_tensors);
+    write_test_gguf(&gguf_path, "wan", &gguf_tensors);
+
+    let lat = &refs["tr_latents"];
+    let enc = &refs["tr_enc_hidden"];
+    let ts = refs["tr_timestep"][0];
+    let want = &refs["tr_out"];
+
+    let (_fam_st, tr_st) = load_wan_transformer_file(&comfy_path, WeightQuant::F32, "st.tr").expect("load comfy safetensors");
+    let out_st = tr_st.forward_cpu(lat, 3, 4, 4, ts, enc, 6).expect("comfy forward_cpu");
+    let (ae_s, re_s) = max_rel_err(&out_st, want);
+    assert!(ae_s <= 1e-5 || re_s <= 1e-4, "comfy safetensors mismatch: abs={ae_s:.3e} rel={re_s:.3e}");
+
+    let (_fam_g, tr_g) = load_wan_transformer_file(&gguf_path, WeightQuant::F32, "gg.tr").expect("load gguf");
+    let out_g = tr_g.forward_cpu(lat, 3, 4, 4, ts, enc, 6).expect("gguf forward_cpu");
+    let (ae_g, re_g) = max_rel_err(&out_g, want);
+    assert!(ae_g <= 1e-5 || re_g <= 1e-4, "gguf mismatch: abs={ae_g:.3e} rel={re_g:.3e}");
+
+    // 3. Negative test: unknown tensor must fail naming it.
+    let mut bad_extra = comfy_tensors.clone();
+    bad_extra.push(("model.diffusion_model.rogue_extra_tensor".to_owned(), "F32".to_owned(), vec![1], vec![0; 4]));
+    let bad_extra_path = tmp_dir.join("bad_extra.safetensors");
+    write_test_safetensors(&bad_extra_path, &bad_extra);
+    let err_extra = load_wan_transformer_file(&bad_extra_path, WeightQuant::F32, "x").err().expect("must reject extra tensor");
+    assert!(err_extra.contains("rogue_extra_tensor"), "unexpected error: {err_extra}");
+
+    // 4. Negative test: missing tensor must fail naming it.
+    let bad_miss: Vec<_> = comfy_tensors.into_iter().filter(|(k, _, _, _)| !k.ends_with("head.head.bias")).collect();
+    let bad_miss_path = tmp_dir.join("bad_miss.safetensors");
+    write_test_safetensors(&bad_miss_path, &bad_miss);
+    let err_miss = load_wan_transformer_file(&bad_miss_path, WeightQuant::F32, "x").err().expect("must reject missing tensor");
+    assert!(err_miss.contains("proj_out.bias"), "unexpected error: {err_miss}");
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn wan_a14b_boundary_switch_keeps_only_one_transformer_resident() {
+    use std::collections::HashMap;
+    use std::sync::atomic::AtomicBool;
+
+    #[derive(Default)]
+    struct OverlapTracker {
+        live: Mutex<HashMap<u64, &'static str>>,
+        saw_tr1: AtomicBool,
+        saw_tr2: AtomicBool,
+        both_resident: AtomicBool,
+    }
+
+    struct OverlapBackend {
+        inner: CpuBackend,
+        t: Arc<OverlapTracker>,
+    }
+
+    impl Backend for OverlapBackend {
+        fn name(&self) -> &str { "overlap-cpu" }
+        fn device_id(&self) -> usize { 0 }
+        fn capabilities(&self) -> &BackendCapabilities { self.inner.capabilities() }
+        fn shares_host_memory(&self) -> bool { false }
+        fn allocate_buffer(&self, bytes: usize) -> Result<DeviceBuffer, BackendError> {
+            self.inner.allocate_buffer(bytes)
+        }
+        fn free_buffer(&self, buffer: DeviceBuffer) -> Result<(), BackendError> {
+            self.t.live.lock().unwrap().remove(&buffer.id);
+            self.inner.free_buffer(buffer)
+        }
+        fn upload_weight(
+            &self,
+            name: &str,
+            raw_bytes: &[u8],
+            quant_type: QuantType,
+            rows: usize,
+            cols: usize,
+            bias: Option<&[f32]>,
+        ) -> Result<DeviceWeight, BackendError> {
+            let w = self.inner.upload_weight(name, raw_bytes, quant_type, rows, cols, bias)?;
+            let tag = if name.starts_with("wan.tr2.") {
+                self.t.saw_tr2.store(true, Ordering::Relaxed);
+                Some("tr2")
+            } else if name.starts_with("wan.tr.") {
+                self.t.saw_tr1.store(true, Ordering::Relaxed);
+                Some("tr1")
+            } else {
+                None
+            };
+            if let Some(tg) = tag {
+                let mut map = self.t.live.lock().unwrap();
+                map.insert(w.buffer.id, tg);
+                let has1 = map.values().any(|&v| v == "tr1");
+                let has2 = map.values().any(|&v| v == "tr2");
+                if has1 && has2 {
+                    self.t.both_resident.store(true, Ordering::Relaxed);
+                }
+            }
+            Ok(w)
+        }
+        fn allocate_kv_cache(
+            &self, nl: usize, nb: usize, bs: usize, kvh: usize, hd: usize, vd: usize, kk: i32,
+        ) -> Result<DeviceKvCache, BackendError> {
+            self.inner.allocate_kv_cache(nl, nb, bs, kvh, hd, vd, kk)
+        }
+        fn create_stream(&self) -> Result<Box<dyn Stream>, BackendError> {
+            self.inner.create_stream()
+        }
+    }
+
+    let dir = fixture_dir();
+    let refs = load_ref_f32();
+    let base = WanPipeline::load_dir(&dir, WeightQuant::F32).expect("load wan21_tiny");
+    let tr2 = WanTransformer::load(&dir, WeightQuant::F32, "wan.tr2").expect("load tr2");
+    let pipe = WanPipeline::with_second_transformer(base, tr2, 0.5);
+    assert_eq!(pipe.family(), "wan2.2-a14b");
+
+    let ot = Arc::new(OverlapTracker::default());
+    let backend: Arc<dyn Backend> = Arc::new(OverlapBackend {
+        inner: CpuBackend::new(),
+        t: Arc::clone(&ot),
+    });
+    let mut state = DeviceState::open(backend, "overlap-cpu").unwrap();
+    let tracker = Mutex::new(DeviceTracker::new("overlap-cpu"));
+    let plan = pipe.plan_memory(32, 32, 5, Some(1024 * 1024));
+    let cancel = AtomicBool::new(false);
+    let mut on_progress = |_p: super::VideoProgress| {};
+    let pos_ids = [1u32, 2, 3, 4];
+    let neg_ids = [1u32, 2, 3, 4];
+    let _ = pipe
+        .generate_raw_with_ids(
+            &pos_ids,
+            &neg_ids,
+            &refs["tr_latents"],
+            3,
+            4,
+            4,
+            4,
+            1.0,
+            &plan,
+            &mut state,
+            &tracker,
+            &cancel,
+            &mut on_progress,
+        )
+        .expect("A14B boundary run");
+    assert!(ot.saw_tr1.load(Ordering::Relaxed), "expected high-noise transformer (wan.tr.) to run");
+    assert!(ot.saw_tr2.load(Ordering::Relaxed), "expected low-noise transformer (wan.tr2.) to run after boundary");
+    assert!(
+        !ot.both_resident.load(Ordering::Relaxed),
+        "wan.tr. and wan.tr2. must NEVER be resident on device at the same time"
+    );
+    assert!(
+        ot.live.lock().unwrap().is_empty(),
+        "all transformer weights must be released after generation"
+    );
+}
+
