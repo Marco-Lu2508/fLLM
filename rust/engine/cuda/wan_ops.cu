@@ -229,6 +229,20 @@ __global__ void wan_gate_residual_token_kernel(float *__restrict__ x, const floa
     }
 }
 
+// Add bias (or fill bias when zero_init=true) to one output frame [c_out, hw] with channel stride `out_stride_hw`.
+__global__ void wan_add_bias_frame_kernel(float *__restrict__ out_frame, const float *__restrict__ bias,
+                                          size_t out_stride_hw, size_t hw, int c_out, int zero_init) {
+    const size_t total = (size_t)c_out * hw;
+    for (size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x; idx < total;
+         idx += (size_t)gridDim.x * blockDim.x) {
+        const int oc = (int)(idx / hw);
+        const size_t p = idx - (size_t)oc * hw;
+        const float b = bias ? bias[oc] : 0.0f;
+        float *dst = &out_frame[(size_t)oc * out_stride_hw + p];
+        *dst = zero_init ? b : (*dst + b);
+    }
+}
+
 }  // namespace
 
 int fllm_wan_rope_3d_launch(cudaStream_t s, float *x, const float *cos_t, const float *sin_t,
@@ -286,6 +300,53 @@ int fllm_wan_causal_conv3d_launch(cudaStream_t s, const float *x, const float *c
     if (cache_t > 0 && !cache_in) {
         return fllm_set_error("wan_causal_conv3d: cache_t > 0 with null cache_in");
     }
+    const size_t hw = (size_t)h * (size_t)wd;
+    const size_t out_stride_hw = (size_t)t_out * hw;
+    const size_t work = (size_t)c_out * out_stride_hw * (size_t)c_in * (size_t)kt * (size_t)kh * (size_t)kw;
+
+    // Fast path: decompose causal 3D conv into `kt` 2D spatial taps through the shared FP16 tensor-core
+    // GEMM helper (`fllm_cuda_conv2d_tap_gemm`), reading strided temporal frames directly (zero gather,
+    // zero cudaMalloc/cudaFree sync). Exact pass stays on the direct FP32 kernel.
+    if (!fllm_exact_math() && fllm_cc() >= 75 && stride_t == 1 && work >= 16384 &&
+        h + 2 * pad_h - kh + 1 == h && wd + 2 * pad_w - kw + 1 == wd) {
+        int dev = 0;
+        if (cudaGetDevice(&dev) == cudaSuccess) {
+            const int front_zero = (2 * pad_t > cache_t) ? (2 * pad_t - cache_t) : 0;
+            const size_t x_c_stride = (size_t)t_in * hw;
+            const size_t cache_c_stride = (size_t)cache_t * hw;
+            const unsigned bg = (unsigned)(((size_t)c_out * hw + 255) / 256 > 65535 ? 65535 : ((size_t)c_out * hw + 255) / 256);
+            bool ok = true;
+            for (int ot = 0; ot < t_out && ok; ++ot) {
+                float *out_frame = out + (size_t)ot * hw;
+                bool first = true;
+                for (int dt = 0; dt < kt && ok; ++dt) {
+                    const int vt = ot + dt;
+                    if (vt < front_zero) continue;
+                    const int src_t = vt - front_zero;
+                    const bool in_cache = src_t < cache_t;
+                    const int local_t = in_cache ? src_t : (src_t - cache_t);
+                    if (!in_cache && local_t >= t_in) continue;
+                    const float *x_tap = in_cache ? (cache_in + (size_t)local_t * hw)
+                                                  : (x + (size_t)local_t * hw);
+                    const size_t tap_stride = in_cache ? cache_c_stride : x_c_stride;
+                    if (fllm_cuda_conv2d_tap_gemm(s, dev, out_frame, out_stride_hw, x_tap, tap_stride, w,
+                                                  c_in, h, wd, c_out, kh, kw, pad_h, pad_w,
+                                                  kt, dt, first ? 0.0f : 1.0f) != 0) {
+                        ok = false;
+                        break;
+                    }
+                    first = false;
+                }
+                if (ok && (first || bias != nullptr)) {
+                    wan_add_bias_frame_kernel<<<bg, 256, 0, s>>>(
+                        out_frame, bias, out_stride_hw, hw, c_out, first ? 1 : 0);
+                    if (cudaGetLastError() != cudaSuccess) ok = false;
+                }
+            }
+            if (ok) return 0;
+        }
+    }
+
     const size_t total = (size_t)c_out * t_out * h * wd;
     const unsigned grid = (unsigned)((total + 255) / 256 > 65535 ? 65535 : (total + 255) / 256);
     wan_causal_conv3d_kernel<<<grid, 256, 0, s>>>(

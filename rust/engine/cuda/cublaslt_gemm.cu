@@ -694,3 +694,84 @@ int fllm_cublaslt_sgemm_nn_try(cudaStream_t s, const float *A, int lda, const fl
     }
     return fllm_check_launch("cublasLt sgemm_nn");
 }
+
+// Column-major FP16->FP32 Tensor-Core GEMM: C[m, n] = alpha * (A_f16[m, k] * B_f16[k, n]) + beta * C[m, n].
+// Shared by conv2d_nchw and wan_causal_conv3d in fast mode so convolutions run on FP16 tensor cores
+// (65 TFLOP/s peak / ~43 TFLOP/s measured on T4) instead of FP32 CUDA cores (8.1 TFLOP/s peak / ~2.5-3.1 TFLOP/s).
+int fllm_cublaslt_hgemm_nn_fp32_try(cudaStream_t s, const void *A_f16, int lda, const void *B_f16, int ldb,
+                                    float *C, int ldc, int m, int n, int k, float alpha, float beta) {
+    if (mode() == 0 || g_failed.load() || fllm_exact_math() || fllm_cc() < 75 || m <= 0 || n <= 0 || k <= 0) {
+        return -1;
+    }
+    if (lda < m || ldb < k || ldc < m) return -1;
+    const Api &lt = api();
+    if (!lt.ok) {
+        g_failed = true;
+        return -1;
+    }
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) return -1;
+    Context &ctx = context_for(dev);
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    const bool capturing = cudaStreamIsCapturing(s, &cap) != cudaSuccess || cap != cudaStreamCaptureStatusNone;
+    cudaGetLastError();
+    if (!ctx.handle || !ctx.workspace) {
+        if (capturing) return -1;
+        if (!ctx.handle && lt.create(&ctx.handle) != CUBLAS_STATUS_SUCCESS) {
+            g_failed = true;
+            return -1;
+        }
+        if (!ctx.workspace && cudaMalloc(&ctx.workspace, kWorkspace) != cudaSuccess) {
+            cudaGetLastError();
+            return -1;
+        }
+    }
+    static thread_local std::map<std::tuple<int, int, int, int, int, int, int>, Plan> s_plans;
+    const auto key = std::make_tuple(dev, m, n, k, lda, ldb, ldc);
+    auto it = s_plans.find(key);
+    if (it == s_plans.end()) {
+        if (capturing) return -1;
+        Plan p;
+        bool ok = lt.desc_create(&p.desc, CUBLAS_COMPUTE_32F, CUDA_R_32F) == CUBLAS_STATUS_SUCCESS;
+        const cublasOperation_t op_n = CUBLAS_OP_N;
+        if (ok) {
+            ok = lt.desc_set(p.desc, CUBLASLT_MATMUL_DESC_TRANSA, &op_n, sizeof op_n) == CUBLAS_STATUS_SUCCESS &&
+                 lt.desc_set(p.desc, CUBLASLT_MATMUL_DESC_TRANSB, &op_n, sizeof op_n) == CUBLAS_STATUS_SUCCESS &&
+                 lt.layout_create(&p.a, CUDA_R_16F, m, k, lda) == CUBLAS_STATUS_SUCCESS &&
+                 lt.layout_create(&p.b, CUDA_R_16F, k, n, ldb) == CUBLAS_STATUS_SUCCESS &&
+                 lt.layout_create(&p.c, CUDA_R_32F, m, n, ldc) == CUBLAS_STATUS_SUCCESS;
+        }
+        cublasLtMatmulPreference_t pref = nullptr;
+        cublasLtMatmulHeuristicResult_t res;
+        int found = 0;
+        const uint64_t ws = kWorkspace;
+        if (ok && lt.pref_create(&pref) == CUBLAS_STATUS_SUCCESS) {
+            ok = lt.pref_set(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws, sizeof ws) == CUBLAS_STATUS_SUCCESS &&
+                 lt.heuristic(ctx.handle, p.desc, p.a, p.b, p.c, p.c, pref, 1, &res, &found) == CUBLAS_STATUS_SUCCESS &&
+                 found > 0 && res.state == CUBLAS_STATUS_SUCCESS;
+            lt.pref_destroy(pref);
+        } else {
+            ok = false;
+        }
+        if (ok) {
+            p.algo = res.algo;
+            p.workspace = res.workspaceSize;
+        } else {
+            if (p.a) lt.layout_destroy(p.a);
+            if (p.b) lt.layout_destroy(p.b);
+            if (p.c) lt.layout_destroy(p.c);
+            if (p.desc) lt.desc_destroy(p.desc);
+            p = Plan();
+        }
+        it = s_plans.emplace(key, p).first;
+    }
+    const Plan &p = it->second;
+    if (!p.desc) return -1;
+    const cublasStatus_t st = lt.matmul(ctx.handle, p.desc, &alpha, A_f16, p.a, B_f16, p.b, &beta, C, p.c, C, p.c, &p.algo,
+                                        p.workspace ? ctx.workspace : nullptr, p.workspace, s);
+    if (st != CUBLAS_STATUS_SUCCESS) {
+        cudaGetLastError();
+        return -1;
+    }
+    return fllm_check_launch("cublasLt hgemm_nn_fp32");
+}

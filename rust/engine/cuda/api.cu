@@ -3292,10 +3292,74 @@ __global__ void im2col_nchw_chunk_kernel(
                    : 0.0f;
 }
 
+// Direct FP16 im2col (half the bytes of FP32 col, zero separate FP32->FP16 pass).
+// Scales inputs by inv_scale (1/64 in fast mode, matching linear_half_range_dev) so activations
+// up to ~4.19M fit safely inside FP16 without host sync.
+__global__ void im2col_nchw_chunk_f16_kernel(
+    __half *col, const float *x, size_t x_c_stride, int c_in, int h, int w, int kh, int kw, int pad_h, int pad_w,
+    int w_out, int p0, int chunk, float inv_scale) {
+    const size_t k_dim = (size_t)c_in * kh * kw;
+    const size_t total = k_dim * (size_t)chunk;
+    const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    const int k_idx = (int)(idx / (size_t)chunk);
+    const int c_idx = (int)(idx - (size_t)k_idx * chunk);
+    const int k2 = kh * kw;
+    const int ic = k_idx / k2;
+    const int rem = k_idx - ic * k2;
+    const int ky = rem / kw;
+    const int kx = rem - ky * kw;
+    const int p = p0 + c_idx;
+    const int oy = p / w_out;
+    const int ox = p - oy * w_out;
+    const int iy = oy + ky - pad_h;
+    const int ix = ox + kx - pad_w;
+    const float v = (iy >= 0 && iy < h && ix >= 0 && ix < w)
+                        ? x[(size_t)ic * x_c_stride + (size_t)iy * w + ix] * inv_scale
+                        : 0.0f;
+    col[idx] = __float2half_rn(v);
+}
+
+__global__ void conv_f32_to_f16_kernel(__half *dst, const float *src, size_t n, float scale) {
+    const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n) return;
+    dst[idx] = __float2half_rn(src[idx] * scale);
+}
+
+// Convert tap `w_dt` from [c_out, c_in, w_kt, kh, kw] into contiguous [c_out, c_in * kh * kw] FP16.
+__global__ void conv_tap_w_f32_to_f16_kernel(
+    __half *dst, const float *src, int c_out, int c_in, int k2, int w_kt, int w_dt) {
+    const size_t k_dim = (size_t)c_in * (size_t)k2;
+    const size_t total = (size_t)c_out * k_dim;
+    const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    const int oc = (int)(idx / k_dim);
+    const size_t rem = idx - (size_t)oc * k_dim;
+    const int ic = (int)(rem / (size_t)k2);
+    const int sp = (int)(rem - (size_t)ic * (size_t)k2);
+    const size_t sidx = (((size_t)oc * (size_t)c_in + (size_t)ic) * (size_t)w_kt + (size_t)w_dt) * (size_t)k2 + (size_t)sp;
+    dst[idx] = __float2half_rn(src[sidx]);
+}
+
+// Exact-pass helper: pack tap `w_dt` from [c_out, c_in, w_kt, kh, kw] into contiguous [c_out, c_in * kh * kw] FP32.
+__global__ void conv_tap_w_f32_pack_kernel(
+    float *dst, const float *src, int c_out, int c_in, int k2, int w_kt, int w_dt) {
+    const size_t k_dim = (size_t)c_in * (size_t)k2;
+    const size_t total = (size_t)c_out * k_dim;
+    const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    const int oc = (int)(idx / k_dim);
+    const size_t rem = idx - (size_t)oc * k_dim;
+    const int ic = (int)(rem / (size_t)k2);
+    const int sp = (int)(rem - (size_t)ic * (size_t)k2);
+    const size_t sidx = (((size_t)oc * (size_t)c_in + (size_t)ic) * (size_t)w_kt + (size_t)w_dt) * (size_t)k2 + (size_t)sp;
+    dst[idx] = src[sidx];
+}
+
 // Tiled shared-memory column-major GEMM fallback (used on HIP or when libcublasLt is absent):
-// C[m, n] = A[m, k] * B[k, n], lda/ldb/ldc column-major.
+// C[m, n] = A[m, k] * B[k, n] + beta * C[m, n], lda/ldb/ldc column-major.
 __global__ void conv2d_gemm_tiled_kernel(
-    const float *A, int lda, const float *B, int ldb, float *C, int ldc, int m, int n, int k) {
+    const float *A, int lda, const float *B, int ldb, float *C, int ldc, int m, int n, int k, float beta) {
     constexpr int T = 16;
     __shared__ float sA[T][T];
     __shared__ float sB[T][T];
@@ -3314,7 +3378,10 @@ __global__ void conv2d_gemm_tiled_kernel(
         for (int i = 0; i < T; ++i) acc += sA[i][tx] * sB[ty][i];
         __syncthreads();
     }
-    if (row < m && col < n) C[(size_t)col * ldc + row] = acc;
+    if (row < m && col < n) {
+        float *dst = &C[(size_t)col * ldc + row];
+        *dst = (beta != 0.0f) ? (*dst * beta + acc) : acc;
+    }
 }
 
 __global__ void conv2d_add_bias_kernel(float *out, const float *bias, size_t hw_out, int c_out) {
@@ -3326,6 +3393,7 @@ __global__ void conv2d_add_bias_kernel(float *out, const float *bias, size_t hw_
 
 // Mutex-guarded per-device im2col scratch buffer (freed via fllm_cuda_conv2d_free_scratch when
 // the pipeline drops or offloads its VAE, safe from any thread).
+// Layout when used in fast FP16 TC mode: [col_f16 (<= 64 MiB)] + [w_f16] + [x_f16 for 1x1].
 static std::mutex g_im2col_mu;
 static std::map<int, std::pair<void *, size_t>> g_im2col_bufs;
 
@@ -3435,6 +3503,156 @@ __global__ void transpose_2d_kernel(
 
 }  // namespace
 
+// Shared single-tap 2D convolution via chunked im2col + FP16 TC GEMM (fast mode) or FP32 SGEMM (exact mode).
+// Used by both fllm_cuda_conv2d_nchw (w_kt=1, w_dt=0) and fllm_wan_causal_conv3d_launch (w_kt=kt, w_dt=dt).
+// Returns 0 on success, -1 when unsupported (caller falls back to direct kernel).
+int fllm_cuda_conv2d_tap_gemm(cudaStream_t s, int dev, float *out, size_t out_stride_hw,
+                              const float *x, size_t x_c_stride, const float *w, int c_in, int h, int w_in,
+                              int c_out, int kh, int kw, int pad_h, int pad_w,
+                              int w_kt, int w_dt, float beta) {
+    const int h_out = h + 2 * pad_h - kh + 1;
+    const int w_out = w_in + 2 * pad_w - kw + 1;
+    if (h_out <= 0 || w_out <= 0 || c_in <= 0 || c_out <= 0 || w_kt <= 0) return -1;
+    const size_t hw_in = (size_t)h * (size_t)w_in;
+    if (x_c_stride == 0) x_c_stride = hw_in;
+    const size_t hw_out = (size_t)h_out * (size_t)w_out;
+    if (hw_out > (size_t)0x7fffffff || out_stride_hw > (size_t)0x7fffffff) return -1;
+    const int k2 = kh * kw;
+    const int k_dim = c_in * k2;
+    const size_t w_elems = (size_t)c_out * (size_t)k_dim;
+    const auto align256 = [](size_t n) -> size_t { return (n + 255) & ~(size_t)255; };
+
+    // Fast path: FP16->FP32 Tensor-Core GEMM (65 TFLOP/s peak / ~43 TFLOP/s measured on T4).
+    // Scales input activations by 1/64 and multiplies GEMM output by alpha=64 (matches linear_half_range_dev).
+    if (!fllm_exact_math() && fllm_cc() >= 75) {
+        constexpr float kInvScale = 1.0f / 64.0f;
+        constexpr float kAlpha = 64.0f;
+        constexpr size_t kMaxFastBufBytes = (size_t)64 << 20;
+        const size_t w_bytes = align256(w_elems * sizeof(__half));
+        if (w_bytes < kMaxFastBufBytes) {
+            const size_t avail_col = kMaxFastBufBytes - w_bytes;
+            size_t max_chunk = avail_col / ((size_t)k_dim * sizeof(__half));
+            if (max_chunk > 65536) max_chunk = 65536;
+            if (max_chunk > hw_out) max_chunk = hw_out;
+            if (max_chunk >= 16) {
+                // 1x1 conv with pad=0 and contiguous input can skip im2col when the whole frame fits.
+                const bool direct_1x1 = (kh == 1 && kw == 1 && pad_h == 0 && pad_w == 0 && x_c_stride == hw_in);
+                const size_t x_full_bytes = (size_t)k_dim * hw_out * sizeof(__half);
+                const size_t col_bytes = direct_1x1 && x_full_bytes <= avail_col
+                                             ? x_full_bytes
+                                             : (size_t)k_dim * max_chunk * sizeof(__half);
+                const size_t need_bytes = w_bytes + col_bytes;
+                uint8_t *buf = static_cast<uint8_t *>(get_im2col_buf(dev, need_bytes));
+                if (buf) {
+                    __half *w_f16 = reinterpret_cast<__half *>(buf);
+                    __half *col_f16 = reinterpret_cast<__half *>(buf + w_bytes);
+                    const int wb = 256;
+                    const int wg = (int)((w_elems + wb - 1) / wb);
+                    if (w_kt == 1) {
+                        conv_f32_to_f16_kernel<<<wg, wb, 0, s>>>(w_f16, w, w_elems, 1.0f);
+                    } else {
+                        conv_tap_w_f32_to_f16_kernel<<<wg, wb, 0, s>>>(w_f16, w, c_out, c_in, k2, w_kt, w_dt);
+                    }
+                    if (cudaGetLastError() == cudaSuccess) {
+                        if (direct_1x1 && x_full_bytes <= avail_col) {
+                            const size_t x_elems = (size_t)k_dim * hw_out;
+                            const int xb = 256;
+                            const int xg = (int)((x_elems + xb - 1) / xb);
+                            conv_f32_to_f16_kernel<<<xg, xb, 0, s>>>(col_f16, x, x_elems, kInvScale);
+                            if (cudaGetLastError() == cudaSuccess &&
+                                fllm_cublaslt_hgemm_nn_fp32_try(s, col_f16, (int)hw_out, w_f16, k_dim,
+                                                                out, (int)out_stride_hw, (int)hw_out, c_out, k_dim,
+                                                                kAlpha, beta) == 0) {
+                                return 0;
+                            }
+                        } else {
+                            bool ok = true;
+                            for (size_t p0 = 0; p0 < hw_out; p0 += max_chunk) {
+                                const int chunk = (int)((hw_out - p0 < max_chunk) ? (hw_out - p0) : max_chunk);
+                                const size_t col_elems = (size_t)k_dim * (size_t)chunk;
+                                const int ib = 256;
+                                const int ig = (int)((col_elems + ib - 1) / ib);
+                                im2col_nchw_chunk_f16_kernel<<<ig, ib, 0, s>>>(
+                                    col_f16, x, x_c_stride, c_in, h, w_in, kh, kw, pad_h, pad_w,
+                                    w_out, (int)p0, chunk, kInvScale);
+                                if (cudaGetLastError() != cudaSuccess) {
+                                    ok = false;
+                                    break;
+                                }
+                                float *out_chunk = out + p0;
+                                if (fllm_cublaslt_hgemm_nn_fp32_try(s, col_f16, chunk, w_f16, k_dim,
+                                                                    out_chunk, (int)out_stride_hw, chunk, c_out, k_dim,
+                                                                    kAlpha, beta) != 0) {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                            if (ok) return 0;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Exact / fallback FP32 path: chunked im2col (<= 128 MiB) + cublasLt SGEMM or tiled shared-memory GEMM.
+    if (pad_h != pad_w || x_c_stride != hw_in) return -1;
+    const int pad = pad_h;
+    const bool direct_1x1 = (kh == 1 && kw == 1 && pad == 0 && w_kt == 1);
+    if (direct_1x1) {
+        const int m = (int)hw_out;
+        if (fllm_cublaslt_sgemm_nn_try(s, x, m, w, c_in, out, (int)out_stride_hw, m, c_out, c_in, beta) != 0) {
+            dim3 block(16, 16);
+            dim3 grid((m + 15) / 16, (c_out + 15) / 16);
+            conv2d_gemm_tiled_kernel<<<grid, block, 0, s>>>(
+                x, m, w, c_in, out, (int)out_stride_hw, m, c_out, c_in, beta);
+            if (cudaGetLastError() != cudaSuccess) return -1;
+        }
+        return 0;
+    }
+
+    constexpr size_t kMaxColBytes = (size_t)128 << 20;
+    const size_t w_f32_bytes = (w_kt == 1) ? 0 : align256(w_elems * sizeof(float));
+    if (w_f32_bytes >= kMaxColBytes) return -1;
+    const size_t avail = kMaxColBytes - w_f32_bytes;
+    size_t max_chunk = avail / ((size_t)k_dim * sizeof(float));
+    if (max_chunk > 32768) max_chunk = 32768;
+    if (max_chunk < 256) max_chunk = 256;
+    if (max_chunk > hw_out) max_chunk = hw_out;
+    const size_t col_bytes = (size_t)k_dim * max_chunk * sizeof(float);
+    uint8_t *buf = static_cast<uint8_t *>(get_im2col_buf(dev, w_f32_bytes + col_bytes));
+    if (!buf) return -1;
+    const float *w_use = w;
+    if (w_kt != 1) {
+        float *w_pack = reinterpret_cast<float *>(buf);
+        const int wb = 256;
+        const int wg = (int)((w_elems + wb - 1) / wb);
+        conv_tap_w_f32_pack_kernel<<<wg, wb, 0, s>>>(w_pack, w, c_out, c_in, k2, w_kt, w_dt);
+        if (cudaGetLastError() != cudaSuccess) return -1;
+        w_use = w_pack;
+    }
+    float *col = reinterpret_cast<float *>(buf + w_f32_bytes);
+    for (size_t p0 = 0; p0 < hw_out; p0 += max_chunk) {
+        const int chunk = (int)((hw_out - p0 < max_chunk) ? (hw_out - p0) : max_chunk);
+        const size_t col_elems = (size_t)k_dim * (size_t)chunk;
+        const int ib = 256;
+        const int ig = (int)((col_elems + ib - 1) / ib);
+        im2col_nchw_chunk_kernel<<<ig, ib, 0, s>>>(
+            col, x, c_in, h, w_in, kh, kw, pad, w_out, (int)p0, chunk);
+        if (cudaGetLastError() != cudaSuccess) return -1;
+        float *out_chunk = out + p0;
+        if (fllm_cublaslt_sgemm_nn_try(s, col, chunk, w_use, k_dim, out_chunk, (int)out_stride_hw,
+                                       chunk, c_out, k_dim, beta) != 0) {
+            dim3 block(16, 16);
+            dim3 grid((chunk + 15) / 16, (c_out + 15) / 16);
+            conv2d_gemm_tiled_kernel<<<grid, block, 0, s>>>(
+                col, chunk, w_use, k_dim, out_chunk, (int)out_stride_hw, chunk, c_out, k_dim, beta);
+            if (cudaGetLastError() != cudaSuccess) return -1;
+        }
+    }
+    return 0;
+}
+
 extern "C" {
 
 int fllm_cuda_attn_encoder_causal(FllmStream *st, const float *q, const float *k, const float *v, float *out,
@@ -3498,25 +3716,9 @@ int fllm_cuda_conv2d_nchw(FllmStream *st, float *out, const float *x, const floa
     const int k_dim = c_in * kh * kw;
     const size_t work = total * (size_t)k_dim;
 
-    // Tiny convolutions stay on the direct zero-scratch kernel.
-    if (work < 16384 || h_out <= 0 || w_out <= 0) {
-        const int block = 256;
-        const int grid = (int)((total + block - 1) / block);
-        conv2d_nchw_kernel<<<grid, block, 0, st->s>>>(
-            out, x, weight, bias, c_in, h, w, c_out, kh, kw, pad, h_out, w_out);
-        CHECK(cudaGetLastError(), "conv2d_nchw");
-        return 0;
-    }
-
-    // 1x1 conv with pad=0 is a pure GEMM with zero im2col!
-    if (kh == 1 && kw == 1 && pad == 0 && hw_out <= (size_t)0x7fffffff) {
-        const int m = (int)hw_out;
-        if (fllm_cublaslt_sgemm_nn_try(st->s, x, m, weight, c_in, out, m, m, c_out, c_in, 0.0f) != 0) {
-            dim3 block(16, 16);
-            dim3 grid((m + 15) / 16, (c_out + 15) / 16);
-            conv2d_gemm_tiled_kernel<<<grid, block, 0, st->s>>>(x, m, weight, c_in, out, m, m, c_out, c_in);
-            CHECK(cudaGetLastError(), "conv2d_gemm_tiled_1x1");
-        }
+    if (work >= 16384 && h_out > 0 && w_out > 0 &&
+        fllm_cuda_conv2d_tap_gemm(st->s, st->dev, out, hw_out, x, 0, weight,
+                                  c_in, h, w, c_out, kh, kw, pad, pad, 1, 0, 0.0f) == 0) {
         const int bb = 256;
         const int bg = (int)((total + bb - 1) / bb);
         conv2d_add_bias_kernel<<<bg, bb, 0, st->s>>>(out, bias, hw_out, c_out);
@@ -3524,46 +3726,11 @@ int fllm_cuda_conv2d_nchw(FllmStream *st, float *out, const float *x, const floa
         return 0;
     }
 
-    // General kh x kw conv (e.g. 3x3): chunked im2col (bounded <= 128 MiB scratch) + cublasLt SGEMM
-    // (or tiled shared-memory GEMM fallback on HIP / missing libcublasLt).
-    constexpr size_t kMaxColBytes = (size_t)128 << 20;
-    size_t max_chunk = kMaxColBytes / ((size_t)k_dim * sizeof(float));
-    if (max_chunk > 32768) max_chunk = 32768;
-    if (max_chunk < 256) max_chunk = 256;
-    if (max_chunk > hw_out) max_chunk = hw_out;
-    const size_t col_bytes = (size_t)k_dim * max_chunk * sizeof(float);
-    float *col = static_cast<float *>(get_im2col_buf(st->dev, col_bytes));
-    if (!col) {
-        const int block = 256;
-        const int grid = (int)((total + block - 1) / block);
-        conv2d_nchw_kernel<<<grid, block, 0, st->s>>>(
-            out, x, weight, bias, c_in, h, w, c_out, kh, kw, pad, h_out, w_out);
-        CHECK(cudaGetLastError(), "conv2d_nchw_oom_fallback");
-        return 0;
-    }
-
-    for (size_t p0 = 0; p0 < hw_out; p0 += max_chunk) {
-        const int chunk = (int)((hw_out - p0 < max_chunk) ? (hw_out - p0) : max_chunk);
-        const size_t col_elems = (size_t)k_dim * (size_t)chunk;
-        const int ib = 256;
-        const int ig = (int)((col_elems + ib - 1) / ib);
-        im2col_nchw_chunk_kernel<<<ig, ib, 0, st->s>>>(
-            col, x, c_in, h, w, kh, kw, pad, w_out, (int)p0, chunk);
-        CHECK(cudaGetLastError(), "im2col_nchw_chunk");
-        float *out_chunk = out + p0;
-        if (fllm_cublaslt_sgemm_nn_try(st->s, col, chunk, weight, k_dim, out_chunk, (int)hw_out,
-                                       chunk, c_out, k_dim, 0.0f) != 0) {
-            dim3 block(16, 16);
-            dim3 grid((chunk + 15) / 16, (c_out + 15) / 16);
-            conv2d_gemm_tiled_kernel<<<grid, block, 0, st->s>>>(
-                col, chunk, weight, k_dim, out_chunk, (int)hw_out, chunk, c_out, k_dim);
-            CHECK(cudaGetLastError(), "conv2d_gemm_tiled");
-        }
-    }
-    const int bb = 256;
-    const int bg = (int)((total + bb - 1) / bb);
-    conv2d_add_bias_kernel<<<bg, bb, 0, st->s>>>(out, bias, hw_out, c_out);
-    CHECK(cudaGetLastError(), "conv2d_add_bias");
+    const int block = 256;
+    const int grid = (int)((total + block - 1) / block);
+    conv2d_nchw_kernel<<<grid, block, 0, st->s>>>(
+        out, x, weight, bias, c_in, h, w, c_out, kh, kw, pad, h_out, w_out);
+    CHECK(cudaGetLastError(), "conv2d_nchw");
     return 0;
 }
 

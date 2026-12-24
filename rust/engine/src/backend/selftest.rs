@@ -1299,6 +1299,7 @@ impl<'a> Tester<'a> {
         }
         if self.enter("video") {
             self.video_cases();
+            self.video_bench_cases();
         }
         #[cfg(feature = "cuda")]
         if self.enter("prefill") {
@@ -3957,12 +3958,13 @@ impl<'a> Tester<'a> {
             self.record("wan_rms_norm_channel", &format!("c={channels} s={spatial}"), r);
         }
 
-        // 4. wan_causal_conv3d (first chunk no cache, cached chunk, temporal stride 2, with/without bias)
+        // 4. wan_causal_conv3d (first chunk no cache, cached chunk, temporal stride 2, medium shape exercising tap-GEMM)
         for (c_in, t_in, cache_t, h, w, c_out, kt, kh, kw, stride_t, pad_t, pad_h, pad_w, with_bias) in [
             (4, 1, 0, 5, 6, 6, 3, 3, 3, 1, 1, 1, 1, true),
             (4, 2, 2, 4, 5, 6, 3, 3, 3, 1, 1, 1, 1, false),
             (3, 2, 2, 4, 4, 6, 3, 1, 1, 1, 1, 0, 0, true),
             (4, 4, 0, 3, 3, 4, 3, 3, 3, 2, 1, 1, 1, true),
+            (16, 2, 1, 8, 8, 16, 3, 3, 3, 1, 1, 1, 1, true),
         ] {
             let r = self.vid_causal_conv3d(
                 c_in, t_in, cache_t, h, w, c_out, kt, kh, kw, stride_t, pad_t, pad_h, pad_w, with_bias,
@@ -3984,6 +3986,322 @@ impl<'a> Tester<'a> {
         for count in [1, 37, 8193] {
             let r = self.vid_gate_residual_token(count);
             self.record("wan_gate_residual_token", &format!("n={count}"), r);
+        }
+    }
+
+    /// Times of the real Wan2.1 832x480x81 video kernels in the fast pass (on GPU devices or when FLLM_SELFTEST_BENCH=1).
+    /// Performs a 1-second GPU warmup before the first timing so a cold card does not report half the rate.
+    fn video_bench_cases(&mut self) {
+        if self.device.name().eq_ignore_ascii_case("cpu") && std::env::var_os("FLLM_SELFTEST_BENCH").is_none() {
+            return;
+        }
+        let Ok(mut stream) = self.device.create_stream() else {
+            println!("  [video-bench] skipped: create_stream failed");
+            return;
+        };
+
+        // 1-second GPU warmup to ramp clocks before measuring.
+        {
+            let warm_seq = 1024usize;
+            let (heads, hd) = (12usize, 128usize);
+            let n = warm_seq * heads * hd;
+            let cu = [0i32, warm_seq as i32];
+            let scale = 1.0 / (hd as f32).sqrt();
+            if let (Ok(mut qb), Ok(mut kb), Ok(mut vb), Ok(mut ob)) = (
+                self.device.allocate_buffer(n * 4),
+                self.device.allocate_buffer(n * 4),
+                self.device.allocate_buffer(n * 4),
+                self.device.allocate_buffer(n * 4),
+            ) {
+                let seed = self.rng.vector(n.min(16384), 0.25);
+                let bytes: Vec<u8> = seed.iter().cycle().take(n).flat_map(|x| x.to_le_bytes()).collect();
+                let _ = stream.upload(&mut qb, &bytes);
+                let _ = stream.upload(&mut kb, &bytes);
+                let _ = stream.upload(&mut vb, &bytes);
+                let t0 = std::time::Instant::now();
+                while t0.elapsed() < std::time::Duration::from_secs(1) {
+                    if stream
+                        .attn_encoder(&mut ob, &qb, &kb, &vb, &cu, 1, warm_seq, heads, heads, hd, scale, None, None)
+                        .is_err()
+                    {
+                        break;
+                    }
+                    let _ = stream.synchronize();
+                }
+                let _ = self.device.free_buffer(qb);
+                let _ = self.device.free_buffer(kb);
+                let _ = self.device.free_buffer(vb);
+                let _ = self.device.free_buffer(ob);
+            }
+        }
+
+        println!("  [video-bench] timing (after 1s warmup, device={}):", self.device.name());
+
+        // 1. Self-attention at 32760 tokens (12 heads x 128, Wan2.1 832x480x81).
+        {
+            let (seq, heads, hd) = (32760usize, 12usize, 128usize);
+            let n = seq * heads * hd;
+            let scale = 1.0 / (hd as f32).sqrt();
+            let cu = [0i32, seq as i32];
+            let res = (|| -> Result<f64, BackendError> {
+                let seed = self.rng.vector(65536, 0.5);
+                let bytes: Vec<u8> = seed.iter().cycle().take(n).flat_map(|x| x.to_le_bytes()).collect();
+                let mut qb = self.device.allocate_buffer(n * 4)?;
+                let mut kb = self.device.allocate_buffer(n * 4)?;
+                let mut vb = self.device.allocate_buffer(n * 4)?;
+                let mut ob = self.device.allocate_buffer(n * 4)?;
+                stream.upload(&mut qb, &bytes)?;
+                stream.upload(&mut kb, &bytes)?;
+                stream.upload(&mut vb, &bytes)?;
+                stream.attn_encoder(&mut ob, &qb, &kb, &vb, &cu, 1, seq, heads, heads, hd, scale, None, None)?;
+                stream.synchronize()?;
+                let mut ms = 0.0f64;
+                timed(&mut ms, stream.as_mut(), |s| {
+                    s.attn_encoder(&mut ob, &qb, &kb, &vb, &cu, 1, seq, heads, heads, hd, scale, None, None)
+                })?;
+                let _ = self.device.free_buffer(qb);
+                let _ = self.device.free_buffer(kb);
+                let _ = self.device.free_buffer(vb);
+                let _ = self.device.free_buffer(ob);
+                Ok(ms)
+            })();
+            match res {
+                Ok(ms) => {
+                    let flops = 4.0 * (seq as f64) * (seq as f64) * (heads as f64) * (hd as f64);
+                    let tflops = flops / (ms * 1e-3) / 1e12;
+                    println!("    attn_self       s={seq} h={heads} d={hd}     {ms:8.2} ms   ({tflops:6.2} TFLOP/s)");
+                }
+                Err(e) => println!("    attn_self       s={seq} h={heads} d={hd}     ERROR: {e}"),
+            }
+        }
+
+        // 2. Cross-attention at 32760 x 512 (12 heads x 128).
+        {
+            let (q_len, kv_len, heads, hd) = (32760usize, 512usize, 12usize, 128usize);
+            let qn = q_len * heads * hd;
+            let kvn = kv_len * heads * hd;
+            let scale = 1.0 / (hd as f32).sqrt();
+            let res = (|| -> Result<f64, BackendError> {
+                let seed = self.rng.vector(65536, 0.5);
+                let q_bytes: Vec<u8> = seed.iter().cycle().take(qn).flat_map(|x| x.to_le_bytes()).collect();
+                let kv_bytes: Vec<u8> = seed.iter().cycle().take(kvn).flat_map(|x| x.to_le_bytes()).collect();
+                let mut qb = self.device.allocate_buffer(qn * 4)?;
+                let mut kb = self.device.allocate_buffer(kvn * 4)?;
+                let mut vb = self.device.allocate_buffer(kvn * 4)?;
+                let mut ob = self.device.allocate_buffer(qn * 4)?;
+                stream.upload(&mut qb, &q_bytes)?;
+                stream.upload(&mut kb, &kv_bytes)?;
+                stream.upload(&mut vb, &kv_bytes)?;
+                stream.wan_attn_cross(&mut ob, &qb, &kb, &vb, q_len, kv_len, heads, heads, hd, scale)?;
+                stream.synchronize()?;
+                let iters = 3usize;
+                let mut total_ms = 0.0f64;
+                for _ in 0..iters {
+                    let mut ms = 0.0f64;
+                    timed(&mut ms, stream.as_mut(), |s| {
+                        s.wan_attn_cross(&mut ob, &qb, &kb, &vb, q_len, kv_len, heads, heads, hd, scale)
+                    })?;
+                    total_ms += ms;
+                }
+                let _ = self.device.free_buffer(qb);
+                let _ = self.device.free_buffer(kb);
+                let _ = self.device.free_buffer(vb);
+                let _ = self.device.free_buffer(ob);
+                Ok(total_ms / iters as f64)
+            })();
+            match res {
+                Ok(ms) => {
+                    let flops = 4.0 * (q_len as f64) * (kv_len as f64) * (heads as f64) * (hd as f64);
+                    let tflops = flops / (ms * 1e-3) / 1e12;
+                    println!("    attn_cross      q={q_len} kv={kv_len} h={heads} d={hd}   {ms:8.2} ms   ({tflops:6.2} TFLOP/s)");
+                }
+                Err(e) => println!("    attn_cross      q={q_len} kv={kv_len} h={heads} d={hd}   ERROR: {e}"),
+            }
+        }
+
+        // 3. Causal conv3d at real Wan2.1 VAE stages: 384ch (60x104), 192ch (120x208), 96ch (240x416).
+        for (c, h, w, t_in, cache_t) in [(384usize, 60usize, 104usize, 4usize, 2usize), (192, 120, 208, 4, 2), (96, 240, 416, 4, 2)] {
+            let (kt, kh, kw, st, pad) = (3usize, 3usize, 3usize, 1usize, 1usize);
+            let t_out = t_in;
+            let hw = h * w;
+            let x_len = c * t_in * hw;
+            let c_len = c * cache_t * hw;
+            let w_len = c * c * kt * kh * kw;
+            let o_len = c * t_out * hw;
+            let res = (|| -> Result<f64, BackendError> {
+                let seed = self.rng.vector(65536, 0.25);
+                let x_bytes: Vec<u8> = seed.iter().cycle().take(x_len).flat_map(|v| v.to_le_bytes()).collect();
+                let c_bytes: Vec<u8> = seed.iter().cycle().take(c_len).flat_map(|v| v.to_le_bytes()).collect();
+                let w_bytes: Vec<u8> = seed.iter().cycle().take(w_len).flat_map(|v| v.to_le_bytes()).collect();
+                let b_bytes: Vec<u8> = seed.iter().take(c).flat_map(|v| v.to_le_bytes()).collect();
+                let mut xb = self.device.allocate_buffer(x_len * 4)?;
+                let mut cb = self.device.allocate_buffer(c_len * 4)?;
+                let mut wb = self.device.allocate_buffer(w_len * 4)?;
+                let mut bb = self.device.allocate_buffer(c * 4)?;
+                let mut ob = self.device.allocate_buffer(o_len * 4)?;
+                stream.upload(&mut xb, &x_bytes)?;
+                stream.upload(&mut cb, &c_bytes)?;
+                stream.upload(&mut wb, &w_bytes)?;
+                stream.upload(&mut bb, &b_bytes)?;
+                stream.wan_causal_conv3d(&mut ob, &xb, Some(&cb), &wb, Some(&bb), c, t_in, cache_t, h, w, c, kt, kh, kw, st, pad, pad, pad, t_out)?;
+                stream.synchronize()?;
+                let mut ms = 0.0f64;
+                timed(&mut ms, stream.as_mut(), |s| {
+                    s.wan_causal_conv3d(&mut ob, &xb, Some(&cb), &wb, Some(&bb), c, t_in, cache_t, h, w, c, kt, kh, kw, st, pad, pad, pad, t_out)
+                })?;
+                let _ = self.device.free_buffer(xb);
+                let _ = self.device.free_buffer(cb);
+                let _ = self.device.free_buffer(wb);
+                let _ = self.device.free_buffer(bb);
+                let _ = self.device.free_buffer(ob);
+                Ok(ms)
+            })();
+            match res {
+                Ok(ms) => {
+                    let flops = 2.0 * (c as f64) * (c as f64) * (kt * kh * kw) as f64 * (t_out * hw) as f64;
+                    let tflops = flops / (ms * 1e-3) / 1e12;
+                    println!("    causal_conv3d   c={c:<3} t={t_in}+2 {h}x{w:<3} k=3x3x3  {ms:8.2} ms   ({tflops:6.2} TFLOP/s)");
+                }
+                Err(e) => println!("    causal_conv3d   c={c:<3} t={t_in}+2 {h}x{w:<3} k=3x3x3  ERROR: {e}"),
+            }
+        }
+
+        // 4. wan_rms_norm_channel (bandwidth-bound).
+        for (c, s) in [(384usize, 60usize * 104usize), (96, 240 * 416)] {
+            let n = c * s;
+            let res = (|| -> Result<f64, BackendError> {
+                let seed = self.rng.vector(65536, 0.5);
+                let x_bytes: Vec<u8> = seed.iter().cycle().take(n).flat_map(|v| v.to_le_bytes()).collect();
+                let g_bytes: Vec<u8> = seed.iter().take(c).flat_map(|v| v.to_le_bytes()).collect();
+                let mut xb = self.device.allocate_buffer(n * 4)?;
+                let mut gb = self.device.allocate_buffer(c * 4)?;
+                let mut ob = self.device.allocate_buffer(n * 4)?;
+                stream.upload(&mut xb, &x_bytes)?;
+                stream.upload(&mut gb, &g_bytes)?;
+                stream.wan_rms_norm_channel(&mut ob, &xb, &gb, c, s, 1e-12)?;
+                stream.synchronize()?;
+                let iters = 5usize;
+                let mut total_ms = 0.0f64;
+                for _ in 0..iters {
+                    let mut ms = 0.0f64;
+                    timed(&mut ms, stream.as_mut(), |st| {
+                        st.wan_rms_norm_channel(&mut ob, &xb, &gb, c, s, 1e-12)
+                    })?;
+                    total_ms += ms;
+                }
+                let _ = self.device.free_buffer(xb);
+                let _ = self.device.free_buffer(gb);
+                let _ = self.device.free_buffer(ob);
+                Ok(total_ms / iters as f64)
+            })();
+            match res {
+                Ok(ms) => {
+                    let gbps = (2.0 * (n as f64) * 4.0) / (ms * 1e-3) / 1e9;
+                    println!("    rms_norm_ch     c={c:<3} s={s:<5}          {ms:8.3} ms   ({gbps:6.1} GB/s)");
+                }
+                Err(e) => println!("    rms_norm_ch     c={c:<3} s={s:<5}          ERROR: {e}"),
+            }
+        }
+
+        // 5. wan_modulate_token (32760 x 1536, bandwidth-bound).
+        {
+            let count = 32760usize * 1536usize;
+            let res = (|| -> Result<f64, BackendError> {
+                let seed = self.rng.vector(65536, 0.5);
+                let bytes: Vec<u8> = seed.iter().cycle().take(count).flat_map(|v| v.to_le_bytes()).collect();
+                let mut xb = self.device.allocate_buffer(count * 4)?;
+                let mut scb = self.device.allocate_buffer(count * 4)?;
+                let mut shb = self.device.allocate_buffer(count * 4)?;
+                let mut ob = self.device.allocate_buffer(count * 4)?;
+                stream.upload(&mut xb, &bytes)?;
+                stream.upload(&mut scb, &bytes)?;
+                stream.upload(&mut shb, &bytes)?;
+                stream.wan_modulate_token(&mut ob, &xb, &scb, &shb, count)?;
+                stream.synchronize()?;
+                let iters = 3usize;
+                let mut total_ms = 0.0f64;
+                for _ in 0..iters {
+                    let mut ms = 0.0f64;
+                    timed(&mut ms, stream.as_mut(), |st| {
+                        st.wan_modulate_token(&mut ob, &xb, &scb, &shb, count)
+                    })?;
+                    total_ms += ms;
+                }
+                let _ = self.device.free_buffer(xb);
+                let _ = self.device.free_buffer(scb);
+                let _ = self.device.free_buffer(shb);
+                let _ = self.device.free_buffer(ob);
+                Ok(total_ms / iters as f64)
+            })();
+            match res {
+                Ok(ms) => {
+                    let gbps = (4.0 * (count as f64) * 4.0) / (ms * 1e-3) / 1e9;
+                    println!("    modulate_tok    n={count:<8}       {ms:8.3} ms   ({gbps:6.1} GB/s)");
+                }
+                Err(e) => println!("    modulate_tok    n={count:<8}       ERROR: {e}"),
+            }
+        }
+
+        // 6. Linear layers at Wan2.1 shapes: 1536x1536 and 8960x1536 at 32760 rows.
+        let batch = 32760usize;
+        for (kind, kname) in [(1u32, "F16"), (30u32, "BF16"), (8u32, "Q8_0"), (12u32, "Q4_K")] {
+            let quant = QuantType::from_gguf_type_id(kind);
+            if !self.device.capabilities().supports_quant(quant) {
+                println!("    linear          {kname:<4} skipped (unsupported)");
+                continue;
+            }
+            for (rows, cols) in [(1536usize, 1536usize), (8960, 1536)] {
+                let row_chunk = 64usize;
+                let seed_w = random_kind(&mut self.rng, kind, row_chunk, cols);
+                let mut w_bytes = Vec::with_capacity(seed_w.len() * (rows / row_chunk));
+                for _ in 0..(rows / row_chunk) {
+                    w_bytes.extend_from_slice(&seed_w);
+                }
+                let weight = match self.device.upload_linear_weight("video_bench", &w_bytes, quant, rows, cols, None) {
+                    Ok(w) => w,
+                    Err(e) => {
+                        println!("    linear          {kname:<4} {rows}x{cols} b={batch}  upload ERROR: {e}");
+                        continue;
+                    }
+                };
+                let x_seed = self.rng.vector(65536, 0.5);
+                let x_bytes: Vec<u8> = x_seed.iter().cycle().take(batch * cols).flat_map(|v| v.to_le_bytes()).collect();
+                let res = (|| -> Result<f64, BackendError> {
+                    let mut xb = self.device.allocate_buffer(batch * cols * 4)?;
+                    let mut yb = self.device.allocate_buffer(batch * rows * 4)?;
+                    stream.upload(&mut xb, &x_bytes)?;
+                    let use_scaled = matches!(weight.quant_type, QuantType::F16 | QuantType::BF16)
+                        && stream.linear_half_scaled(&mut yb, &xb, &weight, None, 1.0 / 64.0, 64.0)?;
+                    if !use_scaled {
+                        stream.quantized_linear(&mut yb, &xb, &weight, None)?;
+                    }
+                    stream.synchronize()?;
+                    let mut ms = 0.0f64;
+                    timed(&mut ms, stream.as_mut(), |s| {
+                        if use_scaled {
+                            let _ = s.linear_half_scaled(&mut yb, &xb, &weight, None, 1.0 / 64.0, 64.0)?;
+                            Ok(())
+                        } else {
+                            s.quantized_linear(&mut yb, &xb, &weight, None)
+                        }
+                    })?;
+                    let _ = self.device.free_buffer(xb);
+                    let _ = self.device.free_buffer(yb);
+                    Ok(ms)
+                })();
+                let _ = self.device.free_buffer(weight.buffer);
+                if let Some(b) = weight.bias {
+                    let _ = self.device.free_buffer(b);
+                }
+                match res {
+                    Ok(ms) => {
+                        let flops = 2.0 * (rows as f64) * (cols as f64) * (batch as f64);
+                        let tflops = flops / (ms * 1e-3) / 1e12;
+                        println!("    linear          {kname:<4} {rows}x{cols:<4} b={batch}  {ms:8.2} ms   ({tflops:6.2} TFLOP/s)");
+                    }
+                    Err(e) => println!("    linear          {kname:<4} {rows}x{cols:<4} b={batch}  ERROR: {e}"),
+                }
+            }
         }
     }
 
@@ -4248,12 +4566,14 @@ impl<'a> Tester<'a> {
             get(stream, &out, want.len())
         };
         let (device, cpu, ms) = self.both(&op)?;
-        let tol = gamma(c_in * kt * kh * kw + 1) + 1e-4;
+        let exact_tol = gamma(c_in * kt * kh * kw + 1) + 1e-4;
+        // Fast pass decomposes conv3d into FP16 tensor-core tap GEMMs (inv_scale=1/64, alpha=64).
+        let tol = if self.fast { exact_tol.max(5e-3) } else { exact_tol };
         Ok(Outcome {
             device: worst(&device, &want, &err_scale),
             cpu: worst(&cpu, &want, &err_scale),
             tol,
-            cpu_tol: tol,
+            cpu_tol: exact_tol,
             ms,
         })
     }

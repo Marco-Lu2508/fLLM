@@ -31,29 +31,67 @@ so **Measured** and **Factor** are intentionally left empty for the T4 run.
 **Peak sources (Tesla T4):**
 - FP16 tensor-core peak: `65 TFLOP/s` (NVIDIA Tesla T4 datasheet)
 - GDDR6 memory bandwidth: `320 GB/s` (NVIDIA Tesla T4 datasheet)
-- Measured T4 kernel rates (from earlier `agy/image-formats` runs): cuBLASLt FP16 `43 TFLOP/s`,
-  Q8_0 up to `30 TFLOP/s`, Q4_K up to `25 TFLOP/s`, image attention `2–5.3 TFLOP/s` **before**
-  `origin/agy/image-formats` commit `63ab68c` (NOT merged yet — awaiting card confirmation).
+- **Measured T4 kernel rates (confirmed on T4 from `agy/image-formats`):**
+  - cuBLASLt FP16: `43 TFLOP/s`, Q8_0: up to `30 TFLOP/s`, Q4_K: up to `25 TFLOP/s`
+  - Image attention (`63ab68c2`, **confirmed on T4** and merged into `agy/video-wan`):
+    `6.3 TFLOP/s` @ `1024` tokens, `9.8 TFLOP/s` @ `4096` tokens, **`16.6 TFLOP/s`** @ `16384` tokens (all 59 image checks pass; FLUX schnell Q4 1024×1024 `40.3 s → 31.7 s` for 4 steps).
+  - Previous `conv2d` rate: `2.5–3.1 TFLOP/s` — **root cause proven:** `fllm_cuda_conv2d_nchw` called FP32 `fllm_cublaslt_sgemm_nn_try` (`CUBLAS_COMPUTE_32F`, `CUDA_R_32F`, T4 FP32 CUDA-core peak `8.1 TFLOP/s`) instead of FP16 tensor cores (`65 TFLOP/s` peak / `~43 TFLOP/s` measured). **Fixed** in `api.cu` + `wan_ops.cu` via shared `fllm_cuda_conv2d_tap_gemm` using `fllm_cublaslt_hgemm_nn_fp32_try` (`inv_scale = 1/64`, `alpha = 64`, `<= 64 MiB` FP16 im2col scratch, strided temporal frames with zero gather copy or `cudaMalloc`/`cudaFree` sync). Exact pass stays FP32.
 
 Per-stage work (single CFG branch; CFG=2 doubles transformer compute):
 
 | Stage | Work (FLOP / Bytes) | Limiter | Spec Floor (`65 TF/s`, `320 GB/s`) | Expected (est., from T4 kernel rates) | Measured (T4) | Factor |
 | --- | --- | --- | --- | --- | --- | --- |
 | UMT5-XXL (`S=64` trimmed, 1 prompt) | `0.59 TFLOP`, `4.63B` elems (`~4.92 GB` Q8) | Bandwidth | `15.4 ms` (est.) | — | | |
-| Transformer self-attn SDPA (30L) | `197.82 TFLOP` (`6.59 TF/L`), `24.15 GB` FP32 / `12.08 GB` FP16 | **Compute** (`8191 FLOP/B` FP32) | `3.04 s` (est.) | `37.3 s` @ old `5.3 TF/s` (est.); `4.60 s` @ `43 TF/s` (est.) | | |
+| Transformer self-attn SDPA (30L) | `197.82 TFLOP` (`6.59 TF/L`), `24.15 GB` FP32 / `12.08 GB` FP16 | **Compute** (`8191 FLOP/B` FP32) | `3.04 s` (est.) | `11.92 s` @ confirmed `16.6 TF/s` (est.); `4.60 s` @ `43 TF/s` (est.) | | |
 | Transformer cross-attn SDPA (30L, cached K/V, `kv=512`) | `3.09 TFLOP` | Compute | `47.6 ms` (est.) | — | | |
 | Transformer linear layers (30L: SA `18.55`, CA `9.27`, FFN `54.10`, IO `0.013`) | `81.94 TFLOP`, `1.25B` elems (`2.50 GB` FP16 / `1.33 GB` Q8 / `1.49 GB` Q4_K Marlin) | **Compute** | `1.26 s` (est.) | `1.91 s` FP16 / `2.73 s` Q8 / `3.28 s` Q4_K (est.) | | |
 | Transformer rest (norms, 3D RoPE, modulation, residual) | memory-bound elementwise | Bandwidth / launches | `~0.1–0.3 s` (est.) | — | | |
-| VAE decode (`832×480×81`, main 3D conv stages) | `~140 TFLOP` | Compute (currently naive direct 3D conv) | `2.15 s` (est.) | `3.26 s` @ `43 TF/s` (est.); naive kernel much slower | | |
+| VAE decode (`832×480×81`, main 3D conv stages) | `~140 TFLOP` | Compute (shared FP16 TC tap GEMM) | `2.15 s` (est.) | `3.26 s` @ `43 TF/s` GEMM (est., plus FP16 im2col overhead; unmeasured on card) | | |
 
 **PCIe bytes per denoising step:** `wan_transformer.rs` performs **2 host→device uploads** (latents + packed modulation tensor) and **1 device→host download** (velocity), independent of `num_layers`. Cross-attention K/V projections and 3D RoPE tables are cached on device once per prompt/shape.
 
-**Kernel limiters (`rust/engine/cuda/wan_ops.cu`):**
+**Kernel limiters (`rust/engine/cuda/wan_ops.cu` + shared `api.cu`):**
 - `wan_rope_3d`: bandwidth-bound (elementwise pair rotation over `[S, H*D]`).
 - `wan_attn_cross`: latency/bandwidth-bound at small `kv_len=512`, compute-bound at large `kv_len`.
 - `wan_rms_norm_channel`: bandwidth-bound (two passes over `C` per spatial pixel).
-- `wan_causal_conv3d`: currently naive direct 3D conv (compute-bound without tensor-core im2col/GEMM; **optimization target after Milestone 1 correctness**).
+- `wan_causal_conv3d`: compute-bound — now decomposed into `kt` temporal 2D spatial taps calling the shared `fllm_cuda_conv2d_tap_gemm` FP16 tensor-core GEMM (`inv_scale = 1/64`, `alpha = 64`, strided input frames directly with zero gather kernel or `cudaMalloc`/`cudaFree` sync; `<= 64 MiB` scratch in fast mode). Exact pass stays on the direct FP32 3D kernel.
 - `wan_modulate_token` / `wan_gate_residual_token`: bandwidth-bound elementwise.
+
+## Running a Real `Wan2.1-T2V-1.3B` Check on a T4 (`14.5 GiB` free)
+
+1. Run kernel verification and timing (includes 1-second GPU warmup in the fast pass):
+   ```bash
+   ./fllm-rs selftest-gpu --only video
+   ```
+2. Start the server and send the video generation request:
+   ```bash
+   curl -sS -X POST http://127.0.0.1:8080/v1/videos/generations \
+     -H 'Content-Type: application/json' \
+     -d '{
+       "model": "Wan-AI/Wan2.1-T2V-1.3B-Diffusers",
+       "prompt": "Two anthropomorphic cats in comfy boxing gear and bright gloves fight intensely on a spotlighted stage.",
+       "negative_prompt": "Bright tones, overexposed, static, blurred details, subtitles, worst quality, low quality",
+       "size": "832x480",
+       "num_frames": 81,
+       "fps": 16,
+       "steps": 30,
+       "guidance": 5.0,
+       "seed": 42,
+       "quant": "q8_0",
+       "response_format": "avi"
+     }'
+   ```
+
+**What happens to memory (`832x480`, `81` frames, `Q8_0`, `14.5 GiB` free):**
+The stages execute sequentially and offload between stages, so only one major component is resident at a time:
+
+| Stage | Resident on card | Planned peak (est.) | Freed after stage |
+| --- | --- | ---: | --- |
+| 1. Text encoding | UMT5-XXL `Q8_0` (`~4.92 GB` weights + `< 0.15 GiB` act, trimmed `S<=512`) | `~4.75 GiB` | `text_encoder_2.*` weights + `t5_*` scratch |
+| 2. Denoising (30 steps) | Transformer `Q8_0` (`~1.4–1.5 GiB` weights) + cached cross-KV (`~0.35 GiB`) + 3D RoPE (`17 MB`) + activations (`S=32760`, `~2.6–3.2 GiB`) | `~4.5–5.0 GiB` | `wan.tr.*` weights + cached KV + RoPE + scratch |
+| 3. VAE decode | `AutoencoderKLWan` (`~0.25–0.50 GiB` weights) + temporal chunk/tiled maps + `<= 64 MiB` FP16 im2col scratch | `~1.0–1.5 GiB` (tiled) / `~2.5–3.5 GiB` (untiled) | `im2col` scratch (`fllm_cuda_conv2d_free_scratch`) + VAE scratch |
+
+Overall planned peak on `14.5 GiB` free: **`~4.8–5.0 GiB`** (`~9.5 GiB` headroom).
 
 ## Real Public Hugging Face Header Verification (HTTP Range Requests)
 
@@ -68,7 +106,6 @@ Per-stage work (single CFG branch; CFG=2 doubles transformer compute):
 
 ### Next Milestones (Open)
 
-- **Milestone (2):** Wan2.2-TI2V-5B (48 latent channels, `is_residual` VAE + patchify + VAE encoder for I2V, `expand_timesteps` per-token modulation) + tiny fixture.
+- **Milestone (2):** Wan2.2-TI2V-5B (48 latent channels, `is_residual` VAE + patchify + VAE encoder for I2V, `expand_timesteps` per-token modulation) — in progress (encoder & transformer pass; residual decoder frame mismatch under debug).
 - **Milestone (3):** Single-file loaders (ComfyUI safetensors & GGUF: city96, QuantStack, unsloth) detected from tensor names/shapes + HTTP Range header verification.
 - **Milestone (4):** Wan2.2 A14B two-transformer `boundary_ratio=0.875` keeping only one transformer on device at a time.
-- **Speed follow-up:** Merge `origin/agy/image-formats` `63ab68c` only after T4 confirmation; add tensor-core self-attention verification at `S=32760` and im2col/GEMM `wan_causal_conv3d`.

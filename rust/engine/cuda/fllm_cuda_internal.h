@@ -15,6 +15,16 @@ size_t fllm_attn_encoder_ws_bytes(int total_tokens, int heads, int kv_heads, int
 #endif
 int fllm_cublaslt_sgemm_nn_try(cudaStream_t s, const float *A, int lda, const float *B, int ldb,
                                float *C, int ldc, int m, int n, int k, float beta);
+int fllm_cublaslt_hgemm_nn_fp32_try(cudaStream_t s, const void *A_f16, int lda, const void *B_f16, int ldb,
+                                    float *C, int ldc, int m, int n, int k, float alpha, float beta);
+// Shared chunked im2col + FP16 TC GEMM (fast mode) / SGEMM (exact mode) launcher for one 2D spatial tap.
+// `w` has layout [c_out, c_in, w_kt, kh, kw]; pass w_kt=1, w_dt=0 for 2D convs.
+// `x_c_stride` is channel stride in floats (pass 0 for contiguous [c_in, h, w_in]).
+// Reused by both fllm_cuda_conv2d_nchw and fllm_wan_causal_conv3d_launch (zero duplicated GEMM code).
+int fllm_cuda_conv2d_tap_gemm(cudaStream_t s, int dev, float *out, size_t out_stride_hw,
+                              const float *x, size_t x_c_stride, const float *w, int c_in, int h, int w_in,
+                              int c_out, int kh, int kw, int pad_h, int pad_w,
+                              int w_kt, int w_dt, float beta);
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>

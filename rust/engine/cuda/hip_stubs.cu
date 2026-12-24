@@ -70,6 +70,7 @@ int fllm_cublaslt_gemm_narrow_try(cudaStream_t, const void *, int, const void *,
 int fllm_cublaslt_gemm_scaled_try(cudaStream_t, const void *, int, const float *, float *, const float *, int, int, int, float, float, void *, size_t) { return -1; }
 int fllm_cublaslt_gemm_try_strided(cudaStream_t, const void *, int, const float *, float *, const float *, int, int, int, int) { return -1; }
 int fllm_cublaslt_sgemm_nn_try(cudaStream_t, const float *, int, const float *, int, float *, int, int, int, int, float) { return -1; }
+int fllm_cublaslt_hgemm_nn_fp32_try(cudaStream_t, const void *, int, const void *, int, float *, int, int, int, int, float, float) { return -1; }
 void fllm_cublaslt_x16_tag(const void *, size_t, int, uint64_t) {}
 bool fllm_dense_skinny_group_try(cudaStream_t, uint32_t, int, const void *const *, void *const *, const void *const *, const int *, int, int, const void *, bool, bool) { return false; }
 extern "C" int fllm_cuda_fast_paths(int, char *buf, size_t len) {
