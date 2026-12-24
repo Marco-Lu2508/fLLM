@@ -505,6 +505,15 @@ impl<'a> BackendSession<'a> {
         self.state.release_all_scratch()
     }
 
+    /// Bytes that are free on the device of this session now; `None` for backends whose largest buffer is far smaller than their memory.
+    pub fn free_bytes_for_large_buffers(&self) -> Option<u64> {
+        if !self.state.stream.supports_block_fusions() {
+            return None;
+        }
+        let label = self.tracker.lock().ok()?.device_label.clone();
+        super::device_free_bytes_for_label(&label)
+    }
+
     pub fn record_fallback(&self, op: &str) {
         if let Ok(mut tr) = self.tracker.lock() {
             tr.record_cpu_fallback(op);

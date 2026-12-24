@@ -798,11 +798,7 @@ impl AutoencoderKl {
     /// Decodes raw latents `[latent_channels, h_lat, w_lat]` (BEFORE `scaling_factor`/`shift_factor` inverse)
     /// into `[out_channels, h_out, w_out]` matching `ZImagePipeline`.
     pub fn decode_scaled(&self, latents: &[f32], h_lat: usize, w_lat: usize) -> Result<(usize, usize, Vec<f32>), String> {
-        let scaled: Vec<f32> = latents
-            .iter()
-            .map(|&v| v / self.config.scaling_factor + self.config.shift_factor)
-            .collect();
-        self.decode(&scaled, h_lat, w_lat)
+        self.decode(&self.unscaled(latents), h_lat, w_lat)
     }
 
     /// Automatically switches to tiled decoding for large latent grids (`> 64x64`).
@@ -828,7 +824,22 @@ impl AutoencoderKl {
         tracker: &Mutex<DeviceTracker>,
     ) -> Result<(usize, usize, Vec<f32>), String> {
         let tile = tile_override.unwrap_or(Self::DEFAULT_TILE_SIZE);
+        let mut session = session;
         if h_lat > tile || w_lat > tile {
+            // In one piece when the memory that is free now is enough for it: the normalization of every tile only knows its own part of the picture, so
+            // tiles differ slightly from the model as it was trained (and from each other). Not when the plan asks for smaller tiles than usual.
+            if let Some(s) = session.as_deref_mut().filter(|_| tile_override.is_none()) {
+                let need = self.bytes_for(h_lat, w_lat);
+                if s.free_bytes_for_large_buffers().is_some_and(|free| need.saturating_add(need / 8) <= free) {
+                    let scaled = self.unscaled(latents);
+                    match self.decode_with_session(&scaled, h_lat, w_lat, Some(&mut *s), tracker) {
+                        Err(e) if super::is_oom_error(&e) => {
+                            let _ = s.release_scratch_prefix("vae_");
+                        }
+                        done => return done,
+                    }
+                }
+            }
             return self.decode_tiled_scaled_with_session(
                 latents,
                 h_lat,
@@ -839,11 +850,20 @@ impl AutoencoderKl {
                 tracker,
             );
         }
-        let scaled: Vec<f32> = latents
-            .iter()
-            .map(|&v| v / self.config.scaling_factor + self.config.shift_factor)
-            .collect();
-        self.decode_with_session(&scaled, h_lat, w_lat, session, tracker)
+        self.decode_with_session(&self.unscaled(latents), h_lat, w_lat, session, tracker)
+    }
+
+    /// Latents as the decoder takes them.
+    fn unscaled(&self, latents: &[f32]) -> Vec<f32> {
+        latents.iter().map(|&v| v / self.config.scaling_factor + self.config.shift_factor).collect()
+    }
+
+    /// Device memory for decoding this many latents in one piece, without the weights.
+    fn bytes_for(&self, h_lat: usize, w_lat: usize) -> u64 {
+        let channels: Vec<u64> = self.config.block_out_channels.iter().map(|&c| c as u64).collect();
+        let scale = self.config.scale_factor();
+        let edge = |latents: usize| (latents * scale) as u32;
+        super::estimate_vae_act_bytes_from_cfg(&channels, self.config.mid_block_add_attention, edge(w_lat), edge(h_lat), Some(h_lat.max(w_lat))).2
     }
 
     /// Tiled VAE decode in latent space with linear feather blending across overlaps.
