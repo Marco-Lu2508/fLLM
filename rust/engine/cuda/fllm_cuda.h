@@ -164,6 +164,21 @@ int fllm_cuda_quick_gelu(FllmStream *st, float *out, const float *x, size_t n);
 int fllm_cuda_attn_bias(FllmStream *st, float *out, const float *q, const float *k, const float *v,
                         const float *bias, int seq_len, int heads, int kv_heads, int head_dim, float scale);
 
+int fllm_cuda_wan_rope_3d(FllmStream *st, float *x, const float *cos_t, const float *sin_t,
+                          int tokens, int heads, int head_dim);
+int fllm_cuda_wan_attn_cross(FllmStream *st, float *out, const float *q, const float *k, const float *v,
+                             int q_len, int kv_len, int heads, int kv_heads, int head_dim, float scale);
+int fllm_cuda_wan_rms_norm_channel(FllmStream *st, float *out, const float *x, const float *gamma,
+                                   int channels, int spatial, float eps);
+int fllm_cuda_wan_causal_conv3d(FllmStream *st, float *out, const float *x, const float *cache_in,
+                                const float *w, const float *bias, int c_in, int t_in, int cache_t,
+                                int h, int wd, int c_out, int kt, int kh, int kw,
+                                int stride_t, int pad_t, int pad_h, int pad_w, int t_out);
+int fllm_cuda_wan_modulate_token(FllmStream *st, float *out, const float *x, const float *scale,
+                                 const float *shift, size_t count);
+int fllm_cuda_wan_gate_residual_token(FllmStream *st, float *x, const float *branch, const float *gate,
+                                      size_t count);
+
 #ifdef __cplusplus
 }
 #endif

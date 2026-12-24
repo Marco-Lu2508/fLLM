@@ -1,0 +1,27 @@
+{
+  "_class_name": "AutoencoderKLWan",
+  "attn_scales": [],
+  "base_dim": 8,
+  "dim_mult": [
+    1,
+    2
+  ],
+  "dropout": 0.0,
+  "latents_mean": [
+    -0.2,
+    0.1,
+    -0.05,
+    0.3
+  ],
+  "latents_std": [
+    1.5,
+    0.9,
+    1.2,
+    0.8
+  ],
+  "num_res_blocks": 1,
+  "temperal_downsample": [
+    true
+  ],
+  "z_dim": 4
+}

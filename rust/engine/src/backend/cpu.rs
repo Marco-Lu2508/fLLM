@@ -1740,6 +1740,295 @@ impl Stream for CpuStream {
         write_f32(out, &out_f32, "attn_bias")
     }
 
+    fn wan_rope_3d(
+        &mut self,
+        x: &mut DeviceBuffer,
+        cos_t: &DeviceBuffer,
+        sin_t: &DeviceBuffer,
+        tokens: usize,
+        heads: usize,
+        head_dim: usize,
+    ) -> Result<(), BackendError> {
+        if tokens == 0 || heads == 0 || head_dim == 0 || !head_dim.is_multiple_of(2) {
+            return Err(invalid("wan_rope_3d: invalid dimensions"));
+        }
+        let half = head_dim / 2;
+        let cf = read_f32(cos_t)?;
+        let sf = read_f32(sin_t)?;
+        if cf.len() < tokens * half || sf.len() < tokens * half {
+            return Err(invalid("wan_rope_3d: cos/sin buffer too small"));
+        }
+        let mut xf = read_f32(x)?;
+        if xf.len() < tokens * heads * head_dim {
+            return Err(invalid("wan_rope_3d: x buffer too small"));
+        }
+        for tok in 0..tokens {
+            let cs_base = tok * half;
+            for h in 0..heads {
+                let base = (tok * heads + h) * head_dim;
+                for i in 0..half {
+                    let c = cf[cs_base + i];
+                    let s = sf[cs_base + i];
+                    let x0 = xf[base + 2 * i];
+                    let x1 = xf[base + 2 * i + 1];
+                    xf[base + 2 * i] = x0 * c - x1 * s;
+                    xf[base + 2 * i + 1] = x0 * s + x1 * c;
+                }
+            }
+        }
+        write_f32(x, &xf, "wan_rope_3d")
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn wan_attn_cross(
+        &mut self,
+        out: &mut DeviceBuffer,
+        q: &DeviceBuffer,
+        k: &DeviceBuffer,
+        v: &DeviceBuffer,
+        q_len: usize,
+        kv_len: usize,
+        heads: usize,
+        kv_heads: usize,
+        head_dim: usize,
+        scale: f32,
+    ) -> Result<(), BackendError> {
+        if q_len == 0 || kv_len == 0 || heads == 0 || kv_heads == 0 || !heads.is_multiple_of(kv_heads) || head_dim == 0 {
+            return Err(invalid("wan_attn_cross: invalid dimensions"));
+        }
+        let qf = read_f32(q)?;
+        let kf = read_f32(k)?;
+        let vf = read_f32(v)?;
+        let total_q = q_len * heads * head_dim;
+        let total_kv = kv_len * kv_heads * head_dim;
+        if qf.len() < total_q || kf.len() < total_kv || vf.len() < total_kv {
+            return Err(invalid("wan_attn_cross: input buffer too small"));
+        }
+        let mut out_f32 = vec![0.0f32; total_q];
+        let gqa = heads / kv_heads;
+        for qi in 0..q_len {
+            for h in 0..heads {
+                let kh = h / gqa;
+                let q_vec = &qf[(qi * heads + h) * head_dim..(qi * heads + h + 1) * head_dim];
+                let dst = &mut out_f32[(qi * heads + h) * head_dim..(qi * heads + h + 1) * head_dim];
+                let mut m = f32::NEG_INFINITY;
+                let mut l = 0.0f32;
+                for ki in 0..kv_len {
+                    let k_vec = &kf[(ki * kv_heads + kh) * head_dim..(ki * kv_heads + kh + 1) * head_dim];
+                    let score = crate::image_gen::ops::dot_f32(q_vec, k_vec) * scale;
+                    let v_vec = &vf[(ki * kv_heads + kh) * head_dim..(ki * kv_heads + kh + 1) * head_dim];
+                    if score > m {
+                        let alpha = if m.is_finite() { (m - score).exp() } else { 0.0 };
+                        l = l * alpha + 1.0;
+                        m = score;
+                        for (d, &vv) in dst.iter_mut().zip(v_vec.iter()) {
+                            *d = *d * alpha + vv;
+                        }
+                    } else {
+                        let p = (score - m).exp();
+                        l += p;
+                        for (d, &vv) in dst.iter_mut().zip(v_vec.iter()) {
+                            *d += p * vv;
+                        }
+                    }
+                }
+                if l > 0.0 {
+                    let inv = 1.0 / l;
+                    for d in dst.iter_mut() {
+                        *d *= inv;
+                    }
+                }
+            }
+        }
+        write_f32(out, &out_f32, "wan_attn_cross")
+    }
+
+    fn wan_rms_norm_channel(
+        &mut self,
+        out: &mut DeviceBuffer,
+        x: &DeviceBuffer,
+        gamma: &DeviceBuffer,
+        channels: usize,
+        spatial: usize,
+        eps: f32,
+    ) -> Result<(), BackendError> {
+        if channels == 0 || spatial == 0 {
+            return Err(invalid("wan_rms_norm_channel: invalid dimensions"));
+        }
+        let xf = read_f32(x)?;
+        let gf = read_f32(gamma)?;
+        if xf.len() < channels * spatial || gf.len() < channels {
+            return Err(invalid("wan_rms_norm_channel: buffer too small"));
+        }
+        let mut out_f32 = vec![0.0f32; channels * spatial];
+        let sqrt_c = (channels as f32).sqrt();
+        for s in 0..spatial {
+            let mut sq = 0.0f64;
+            for c in 0..channels {
+                let v = f64::from(xf[c * spatial + s]);
+                sq += v * v;
+            }
+            let norm = (sq.sqrt().max(f64::from(eps))) as f32;
+            let scale = sqrt_c / norm;
+            for c in 0..channels {
+                out_f32[c * spatial + s] = xf[c * spatial + s] * scale * gf[c];
+            }
+        }
+        write_f32(out, &out_f32, "wan_rms_norm_channel")
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn wan_causal_conv3d(
+        &mut self,
+        out: &mut DeviceBuffer,
+        x: &DeviceBuffer,
+        cache_in: Option<&DeviceBuffer>,
+        weight: &DeviceBuffer,
+        bias: Option<&DeviceBuffer>,
+        c_in: usize,
+        t_in: usize,
+        cache_t: usize,
+        h: usize,
+        w: usize,
+        c_out: usize,
+        kt: usize,
+        kh: usize,
+        kw: usize,
+        stride_t: usize,
+        pad_t: usize,
+        pad_h: usize,
+        pad_w: usize,
+        t_out: usize,
+    ) -> Result<(), BackendError> {
+        if c_in == 0 || t_in == 0 || h == 0 || w == 0 || c_out == 0 || kt == 0 || kh == 0 || kw == 0 || stride_t == 0 || t_out == 0 {
+            return Err(invalid("wan_causal_conv3d: invalid dimensions"));
+        }
+        if cache_t > 0 && cache_in.is_none() {
+            return Err(invalid("wan_causal_conv3d: cache_t > 0 without cache_in"));
+        }
+        let xf = read_f32(x)?;
+        let cf = match cache_in {
+            Some(buf) if cache_t > 0 => read_f32(buf)?,
+            _ => Vec::new(),
+        };
+        let wf = read_f32(weight)?;
+        let bf = match bias {
+            Some(buf) => Some(read_f32(buf)?),
+            None => None,
+        };
+        let hw = h * w;
+        let thw_in = t_in * hw;
+        let thw_cache = cache_t * hw;
+        if xf.len() < c_in * thw_in || (cache_t > 0 && cf.len() < c_in * thw_cache) || wf.len() < c_out * c_in * kt * kh * kw {
+            return Err(invalid("wan_causal_conv3d: input buffer too small"));
+        }
+        if let Some(ref b) = bf {
+            if b.len() < c_out {
+                return Err(invalid("wan_causal_conv3d: bias buffer too small"));
+            }
+        }
+        let front_zero = (2 * pad_t).saturating_sub(cache_t);
+        let k_khw = kh * kw;
+        let k_tkhw = kt * k_khw;
+        let mut out_f32 = vec![0.0f32; c_out * t_out * hw];
+        for oc in 0..c_out {
+            let b0 = bf.as_ref().map_or(0.0f32, |b| b[oc]);
+            let w_oc = oc * c_in * k_tkhw;
+            for ot in 0..t_out {
+                for oh in 0..h {
+                    for ow in 0..w {
+                        let mut sum = b0;
+                        for ic in 0..c_in {
+                            let w_ic = w_oc + ic * k_tkhw;
+                            let x_ic = ic * thw_in;
+                            let c_ic = ic * thw_cache;
+                            for dt in 0..kt {
+                                let vt = ot * stride_t + dt;
+                                if vt < front_zero {
+                                    continue;
+                                }
+                                let src_t = vt - front_zero;
+                                let src_base = if src_t < cache_t {
+                                    &cf[c_ic + src_t * hw..c_ic + (src_t + 1) * hw]
+                                } else {
+                                    let lt = src_t - cache_t;
+                                    if lt >= t_in {
+                                        continue;
+                                    }
+                                    &xf[x_ic + lt * hw..x_ic + (lt + 1) * hw]
+                                };
+                                let w_dt = w_ic + dt * k_khw;
+                                for dh in 0..kh {
+                                    let ih_s = (oh + dh) as isize - pad_h as isize;
+                                    if ih_s < 0 || ih_s >= h as isize {
+                                        continue;
+                                    }
+                                    let row_off = ih_s as usize * w;
+                                    let w_dh = w_dt + dh * kw;
+                                    for dw in 0..kw {
+                                        let iw_s = (ow + dw) as isize - pad_w as isize;
+                                        if iw_s < 0 || iw_s >= w as isize {
+                                            continue;
+                                        }
+                                        sum += src_base[row_off + iw_s as usize] * wf[w_dh + dw];
+                                    }
+                                }
+                            }
+                        }
+                        out_f32[((oc * t_out + ot) * h + oh) * w + ow] = sum;
+                    }
+                }
+            }
+        }
+        write_f32(out, &out_f32, "wan_causal_conv3d")
+    }
+
+    fn wan_modulate_token(
+        &mut self,
+        out: &mut DeviceBuffer,
+        x: &DeviceBuffer,
+        scale: &DeviceBuffer,
+        shift: &DeviceBuffer,
+        count: usize,
+    ) -> Result<(), BackendError> {
+        if count == 0 {
+            return Ok(());
+        }
+        let xf = read_f32(x)?;
+        let sc = read_f32(scale)?;
+        let sh = read_f32(shift)?;
+        if xf.len() < count || sc.len() < count || sh.len() < count {
+            return Err(invalid("wan_modulate_token: buffer too small"));
+        }
+        let mut out_f32 = vec![0.0f32; count];
+        for i in 0..count {
+            out_f32[i] = xf[i] * (1.0 + sc[i]) + sh[i];
+        }
+        write_f32(out, &out_f32, "wan_modulate_token")
+    }
+
+    fn wan_gate_residual_token(
+        &mut self,
+        x: &mut DeviceBuffer,
+        branch: &DeviceBuffer,
+        gate: &DeviceBuffer,
+        count: usize,
+    ) -> Result<(), BackendError> {
+        if count == 0 {
+            return Ok(());
+        }
+        let mut xf = read_f32(x)?;
+        let bf = read_f32(branch)?;
+        let gf = read_f32(gate)?;
+        if xf.len() < count || bf.len() < count || gf.len() < count {
+            return Err(invalid("wan_gate_residual_token: buffer too small"));
+        }
+        for i in 0..count {
+            xf[i] += bf[i] * gf[i];
+        }
+        write_f32(x, &xf, "wan_gate_residual_token")
+    }
+
 fn attention_paged(
         &mut self,
         out: &mut DeviceBuffer,

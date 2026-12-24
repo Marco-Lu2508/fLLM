@@ -3722,6 +3722,101 @@ pub trait Stream: Send {
         Err(BackendError::UnsupportedOperation("attn_bias".into()))
     }
 
+    /// In-place 3D pair/complex RoPE used by Wan transformers:
+    /// `x: [tokens, heads * head_dim]`, `cos_t / sin_t: [tokens, head_dim / 2]`.
+    fn wan_rope_3d(
+        &mut self,
+        _x: &mut DeviceBuffer,
+        _cos_t: &DeviceBuffer,
+        _sin_t: &DeviceBuffer,
+        _tokens: usize,
+        _heads: usize,
+        _head_dim: usize,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::UnsupportedOperation("wan_rope_3d".into()))
+    }
+
+    /// Bidirectional cross-attention with separate query and key/value sequence lengths.
+    #[allow(clippy::too_many_arguments)]
+    fn wan_attn_cross(
+        &mut self,
+        _out: &mut DeviceBuffer,
+        _q: &DeviceBuffer,
+        _k: &DeviceBuffer,
+        _v: &DeviceBuffer,
+        _q_len: usize,
+        _kv_len: usize,
+        _heads: usize,
+        _kv_heads: usize,
+        _head_dim: usize,
+        _scale: f32,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::UnsupportedOperation("wan_attn_cross".into()))
+    }
+
+    /// Channel-first `WanRMS_norm`: `F.normalize(x, dim=0, eps) * sqrt(C) * gamma[c]`.
+    fn wan_rms_norm_channel(
+        &mut self,
+        _out: &mut DeviceBuffer,
+        _x: &DeviceBuffer,
+        _gamma: &DeviceBuffer,
+        _channels: usize,
+        _spatial: usize,
+        _eps: f32,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::UnsupportedOperation("wan_rms_norm_channel".into()))
+    }
+
+    /// Causal 3D convolution with optional temporal feature cache (`cache_in` prepended on T).
+    #[allow(clippy::too_many_arguments)]
+    fn wan_causal_conv3d(
+        &mut self,
+        _out: &mut DeviceBuffer,
+        _x: &DeviceBuffer,
+        _cache_in: Option<&DeviceBuffer>,
+        _weight: &DeviceBuffer,
+        _bias: Option<&DeviceBuffer>,
+        _c_in: usize,
+        _t_in: usize,
+        _cache_t: usize,
+        _h: usize,
+        _w: usize,
+        _c_out: usize,
+        _kt: usize,
+        _kh: usize,
+        _kw: usize,
+        _stride_t: usize,
+        _pad_t: usize,
+        _pad_h: usize,
+        _pad_w: usize,
+        _t_out: usize,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::UnsupportedOperation("wan_causal_conv3d".into()))
+    }
+
+    /// Per-token AdaLN modulation: `out[i] = x[i] * (1 + scale[i]) + shift[i]`.
+    fn wan_modulate_token(
+        &mut self,
+        _out: &mut DeviceBuffer,
+        _x: &DeviceBuffer,
+        _scale: &DeviceBuffer,
+        _shift: &DeviceBuffer,
+        _count: usize,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::UnsupportedOperation("wan_modulate_token".into()))
+    }
+
+    /// Per-token gated residual: `x[i] += branch[i] * gate[i]`.
+    fn wan_gate_residual_token(
+        &mut self,
+        _x: &mut DeviceBuffer,
+        _branch: &DeviceBuffer,
+        _gate: &DeviceBuffer,
+        _count: usize,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::UnsupportedOperation("wan_gate_residual_token".into()))
+    }
+
     /// Row `r` reads the keys and values of positions `..lengths[r]` through block table row
     /// `r` of `block_tables`; the caller has already stored the current position with
     /// [`Stream::kv_cache_write`]. Prefill passes one row per token with increasing lengths.

@@ -2,6 +2,7 @@
 // compiler, so the lint that compares them with the MSRV is silenced there.
 #![cfg_attr(target_arch = "aarch64", allow(clippy::incompatible_msrv))]
 pub mod acp;
+pub mod video_gen;
 pub mod agent_auto;
 pub mod agent_cli;
 pub mod agent_extras;

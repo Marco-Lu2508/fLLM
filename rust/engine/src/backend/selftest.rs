@@ -90,6 +90,7 @@ pub const GROUPS: &[(&str, &str)] = &[
     ("fuse", "fused decode kernels against the unfused sequence: residual add + norm (+ activation conversion), rotary + cache write, gated activation + int8 quantization"),
     ("encoder", "bidirectional variable-length encoder attention, ModernBERT local/global window, pooling"),
     ("image", "image_gen primitives: attn_encoder_causal, adaln_modulate, tanh_gate_residual, conv2d_nchw, group_norm_nchw, upsample_nearest_2x, copy_range, transpose_2d, row_add_broadcast, row_gate_residual, quick_gelu, attn_bias; fast pass: weights uploaded for matrix products only, scaled 16-bit products, tensor-core attention, timing"),
+    ("video", "video_gen primitives (checked in both exact and fast passes): wan_rope_3d, wan_attn_cross, wan_rms_norm_channel, wan_causal_conv3d, wan_modulate_token, wan_gate_residual_token"),
     ("prefill", "CUDA prompt speed-ups: per-step attention cache, norm and attention FP16 fusions, Marlin M tail (each variant against the plain one)"),
     ("actdtype", "CUDA narrow activations (FLLM_ACT_DTYPE f16/bf16): norm, residual, GLU, rope, KV write, Marlin GEMM, FFN chain, attention against the FP32 pipeline"),
     ("smallm", "CUDA Marlin small-M GEMV (1 to 4 rows) against the Marlin GEMM and the reference; prints us per call of both"),
@@ -1295,6 +1296,9 @@ impl<'a> Tester<'a> {
             self.image_linear_cases();
             self.image_attention_cases();
             self.image_bench_cases();
+        }
+        if self.enter("video") {
+            self.video_cases();
         }
         #[cfg(feature = "cuda")]
         if self.enter("prefill") {
@@ -2703,6 +2707,9 @@ impl<'a> Tester<'a> {
         if self.enter("image") {
             self.image_cases();
         }
+        if self.enter("video") {
+            self.video_cases();
+        }
         // These groups use the operations of the fast pass (device sampling, expert products, weights from host memory). A backend without a
         // second pass meets them here and reports SKIPPED where it does not implement them.
         if self.extra_groups {
@@ -3913,6 +3920,388 @@ impl<'a> Tester<'a> {
         };
         let (device, cpu, ms) = self.both(&op)?;
         let tol = gamma(head_dim + 1) + 1e-4;
+        Ok(Outcome {
+            device: worst(&device, &want, &err_scale),
+            cpu: worst(&cpu, &want, &err_scale),
+            tol,
+            cpu_tol: tol,
+            ms,
+        })
+    }
+
+    fn video_cases(&mut self) {
+        // 1. wan_rope_3d (3D pair/complex RoPE)
+        for (tokens, heads, hd) in [(1, 2, 24), (17, 4, 32), (64, 12, 128)] {
+            let r = self.vid_rope_3d(tokens, heads, hd);
+            self.record("wan_rope_3d", &format!("t={tokens} h={heads} d={hd}"), r);
+        }
+
+        // 2. wan_attn_cross (bidirectional cross-attention, q_len != kv_len)
+        for (q_len, kv_len, heads, kv_heads, hd) in [
+            (5, 7, 4, 4, 24),
+            (19, 13, 8, 2, 64),
+            (37, 29, 6, 6, 128),
+            (9, 11, 2, 2, 192),
+        ] {
+            let r = self.vid_attn_cross(q_len, kv_len, heads, kv_heads, hd);
+            self.record(
+                "wan_attn_cross",
+                &format!("q={q_len} kv={kv_len} h={heads}/{kv_heads} d={hd}"),
+                r,
+            );
+        }
+
+        // 3. wan_rms_norm_channel (WanRMS_norm eps=1e-12)
+        for (channels, spatial) in [(8, 17), (32, 64), (96, 131)] {
+            let r = self.vid_rms_norm_channel(channels, spatial, 1e-12);
+            self.record("wan_rms_norm_channel", &format!("c={channels} s={spatial}"), r);
+        }
+
+        // 4. wan_causal_conv3d (first chunk no cache, cached chunk, temporal stride 2, with/without bias)
+        for (c_in, t_in, cache_t, h, w, c_out, kt, kh, kw, stride_t, pad_t, pad_h, pad_w, with_bias) in [
+            (4, 1, 0, 5, 6, 6, 3, 3, 3, 1, 1, 1, 1, true),
+            (4, 2, 2, 4, 5, 6, 3, 3, 3, 1, 1, 1, 1, false),
+            (3, 2, 2, 4, 4, 6, 3, 1, 1, 1, 1, 0, 0, true),
+            (4, 4, 0, 3, 3, 4, 3, 3, 3, 2, 1, 1, 1, true),
+        ] {
+            let r = self.vid_causal_conv3d(
+                c_in, t_in, cache_t, h, w, c_out, kt, kh, kw, stride_t, pad_t, pad_h, pad_w, with_bias,
+            );
+            self.record(
+                "wan_causal_conv3d",
+                &format!("c={c_in}->{c_out} t={t_in}+cache={cache_t} {h}x{w} k={kt}x{kh}x{kw} st={stride_t}"),
+                r,
+            );
+        }
+
+        // 5. wan_modulate_token (Wan2.2 TI2V per-token AdaLN)
+        for count in [1, 37, 8193] {
+            let r = self.vid_modulate_token(count);
+            self.record("wan_modulate_token", &format!("n={count}"), r);
+        }
+
+        // 6. wan_gate_residual_token (Wan2.2 TI2V per-token gated residual)
+        for count in [1, 37, 8193] {
+            let r = self.vid_gate_residual_token(count);
+            self.record("wan_gate_residual_token", &format!("n={count}"), r);
+        }
+    }
+
+    fn vid_rope_3d(&mut self, tokens: usize, heads: usize, head_dim: usize) -> Result<Outcome, BackendError> {
+        let half = head_dim / 2;
+        let x = self.rng.vector(tokens * heads * head_dim, 1.0);
+        let angles = self.rng.vector(tokens * half, 3.0);
+        let cos_t: Vec<f32> = angles.iter().map(|a| a.cos()).collect();
+        let sin_t: Vec<f32> = angles.iter().map(|a| a.sin()).collect();
+        let mut want = vec![0.0f64; x.len()];
+        for tok in 0..tokens {
+            for h in 0..heads {
+                let base = (tok * heads + h) * head_dim;
+                for i in 0..half {
+                    let c = f64::from(cos_t[tok * half + i]);
+                    let s = f64::from(sin_t[tok * half + i]);
+                    let x0 = f64::from(x[base + 2 * i]);
+                    let x1 = f64::from(x[base + 2 * i + 1]);
+                    want[base + 2 * i] = x0 * c - x1 * s;
+                    want[base + 2 * i + 1] = x0 * s + x1 * c;
+                }
+            }
+        }
+        let err_scale: Vec<f64> = want.iter().map(|&v| v.abs().max(1.0)).collect();
+        let op = |backend: &dyn Backend, stream: &mut dyn Stream, ms: &mut f64| -> Result<Vec<f32>, BackendError> {
+            let mut xb = put(backend, stream, &x)?;
+            let cb = put(backend, stream, &cos_t)?;
+            let sb = put(backend, stream, &sin_t)?;
+            timed(ms, stream, |s| s.wan_rope_3d(&mut xb, &cb, &sb, tokens, heads, head_dim))?;
+            get(stream, &xb, x.len())
+        };
+        let (device, cpu, ms) = self.both(&op)?;
+        let tol = 1e-5;
+        Ok(Outcome {
+            device: worst(&device, &want, &err_scale),
+            cpu: worst(&cpu, &want, &err_scale),
+            tol,
+            cpu_tol: tol,
+            ms,
+        })
+    }
+
+    fn vid_attn_cross(
+        &mut self,
+        q_len: usize,
+        kv_len: usize,
+        heads: usize,
+        kv_heads: usize,
+        head_dim: usize,
+    ) -> Result<Outcome, BackendError> {
+        let scale = 1.0 / (head_dim as f32).sqrt();
+        let q = self.rng.vector(q_len * heads * head_dim, 0.5);
+        let k = self.rng.vector(kv_len * kv_heads * head_dim, 0.5);
+        let v = self.rng.vector(kv_len * kv_heads * head_dim, 0.5);
+        let mut want = vec![0.0f64; q.len()];
+        let gqa = heads / kv_heads;
+        for qi in 0..q_len {
+            for h in 0..heads {
+                let kh = h / gqa;
+                let q_off = (qi * heads + h) * head_dim;
+                let mut max_s = f64::NEG_INFINITY;
+                let mut scores = Vec::with_capacity(kv_len);
+                for ki in 0..kv_len {
+                    let k_off = (ki * kv_heads + kh) * head_dim;
+                    let mut dot = 0.0f64;
+                    for d in 0..head_dim {
+                        dot += f64::from(q[q_off + d]) * f64::from(k[k_off + d]);
+                    }
+                    let s = dot * f64::from(scale);
+                    scores.push(s);
+                    if s > max_s {
+                        max_s = s;
+                    }
+                }
+                let mut sum_exp = 0.0f64;
+                for (ki, &s) in scores.iter().enumerate() {
+                    let p = (s - max_s).exp();
+                    sum_exp += p;
+                    let v_off = (ki * kv_heads + kh) * head_dim;
+                    for d in 0..head_dim {
+                        want[q_off + d] += p * f64::from(v[v_off + d]);
+                    }
+                }
+                for d in 0..head_dim {
+                    want[q_off + d] /= sum_exp;
+                }
+            }
+        }
+        let err_scale: Vec<f64> = want.iter().map(|&x| x.abs().max(1.0)).collect();
+        let op = |backend: &dyn Backend, stream: &mut dyn Stream, ms: &mut f64| -> Result<Vec<f32>, BackendError> {
+            let qb = put(backend, stream, &q)?;
+            let kb = put(backend, stream, &k)?;
+            let vb = put(backend, stream, &v)?;
+            let mut out = backend.allocate_buffer(want.len() * 4)?;
+            timed(ms, stream, |s| {
+                s.wan_attn_cross(&mut out, &qb, &kb, &vb, q_len, kv_len, heads, kv_heads, head_dim, scale)
+            })?;
+            get(stream, &out, want.len())
+        };
+        let (device, cpu, ms) = self.both(&op)?;
+        let tol = gamma(head_dim + 1) + 1e-4;
+        Ok(Outcome {
+            device: worst(&device, &want, &err_scale),
+            cpu: worst(&cpu, &want, &err_scale),
+            tol,
+            cpu_tol: tol,
+            ms,
+        })
+    }
+
+    fn vid_rms_norm_channel(
+        &mut self,
+        channels: usize,
+        spatial: usize,
+        eps: f32,
+    ) -> Result<Outcome, BackendError> {
+        let x = self.rng.vector(channels * spatial, 1.0);
+        let gamma_w = self.rng.vector(channels, 1.0);
+        let mut want = vec![0.0f64; channels * spatial];
+        let sqrt_c = (channels as f64).sqrt();
+        for s in 0..spatial {
+            let mut sq = 0.0f64;
+            for c in 0..channels {
+                let v = f64::from(x[c * spatial + s]);
+                sq += v * v;
+            }
+            let norm = sq.sqrt().max(f64::from(eps));
+            let scale = sqrt_c / norm;
+            for c in 0..channels {
+                want[c * spatial + s] = f64::from(x[c * spatial + s]) * scale * f64::from(gamma_w[c]);
+            }
+        }
+        let err_scale: Vec<f64> = want.iter().map(|&v| v.abs().max(1.0)).collect();
+        let op = |backend: &dyn Backend, stream: &mut dyn Stream, ms: &mut f64| -> Result<Vec<f32>, BackendError> {
+            let xb = put(backend, stream, &x)?;
+            let gb = put(backend, stream, &gamma_w)?;
+            let mut out = backend.allocate_buffer(want.len() * 4)?;
+            timed(ms, stream, |s| s.wan_rms_norm_channel(&mut out, &xb, &gb, channels, spatial, eps))?;
+            get(stream, &out, want.len())
+        };
+        let (device, cpu, ms) = self.both(&op)?;
+        let tol = 1e-5;
+        Ok(Outcome {
+            device: worst(&device, &want, &err_scale),
+            cpu: worst(&cpu, &want, &err_scale),
+            tol,
+            cpu_tol: tol,
+            ms,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn vid_causal_conv3d(
+        &mut self,
+        c_in: usize,
+        t_in: usize,
+        cache_t: usize,
+        h: usize,
+        w: usize,
+        c_out: usize,
+        kt: usize,
+        kh: usize,
+        kw: usize,
+        stride_t: usize,
+        pad_t: usize,
+        pad_h: usize,
+        pad_w: usize,
+        with_bias: bool,
+    ) -> Result<Outcome, BackendError> {
+        let hw = h * w;
+        let x = self.rng.vector(c_in * t_in * hw, 0.5);
+        let cache = if cache_t > 0 { Some(self.rng.vector(c_in * cache_t * hw, 0.5)) } else { None };
+        let weight = self.rng.vector(c_out * c_in * kt * kh * kw, 0.5);
+        let bias = if with_bias { Some(self.rng.vector(c_out, 0.5)) } else { None };
+        let front_zero = (2 * pad_t).saturating_sub(cache_t);
+        let total_t = front_zero + cache_t + t_in;
+        let t_out = (total_t - kt) / stride_t + 1;
+        let mut want = vec![0.0f64; c_out * t_out * hw];
+        for oc in 0..c_out {
+            let b0 = bias.as_ref().map_or(0.0f64, |b| f64::from(b[oc]));
+            for ot in 0..t_out {
+                for oh in 0..h {
+                    for ow in 0..w {
+                        let mut sum = b0;
+                        for ic in 0..c_in {
+                            for dt in 0..kt {
+                                let vt = ot * stride_t + dt;
+                                if vt < front_zero {
+                                    continue;
+                                }
+                                let src_t = vt - front_zero;
+                                let (arr, lt) = if src_t < cache_t {
+                                    (cache.as_ref().unwrap(), src_t)
+                                } else {
+                                    let lt = src_t - cache_t;
+                                    if lt >= t_in {
+                                        continue;
+                                    }
+                                    (&x, lt)
+                                };
+                                let t_dim = if src_t < cache_t { cache_t } else { t_in };
+                                for dh in 0..kh {
+                                    let ih_s = (oh + dh) as isize - pad_h as isize;
+                                    if ih_s < 0 || ih_s >= h as isize {
+                                        continue;
+                                    }
+                                    let ih = ih_s as usize;
+                                    for dw in 0..kw {
+                                        let iw_s = (ow + dw) as isize - pad_w as isize;
+                                        if iw_s < 0 || iw_s >= w as isize {
+                                            continue;
+                                        }
+                                        let iw = iw_s as usize;
+                                        let xv = arr[((ic * t_dim + lt) * h + ih) * w + iw];
+                                        let wv = weight[((((oc * c_in + ic) * kt + dt) * kh + dh) * kw) + dw];
+                                        sum += f64::from(xv) * f64::from(wv);
+                                    }
+                                }
+                            }
+                        }
+                        want[((oc * t_out + ot) * h + oh) * w + ow] = sum;
+                    }
+                }
+            }
+        }
+        let err_scale: Vec<f64> = want.iter().map(|&v| v.abs().max(1.0)).collect();
+        let op = |backend: &dyn Backend, stream: &mut dyn Stream, ms: &mut f64| -> Result<Vec<f32>, BackendError> {
+            let xb = put(backend, stream, &x)?;
+            let cb = match &cache {
+                Some(c) => Some(put(backend, stream, c)?),
+                None => None,
+            };
+            let wb = put(backend, stream, &weight)?;
+            let bb = match &bias {
+                Some(b) => Some(put(backend, stream, b)?),
+                None => None,
+            };
+            let mut out = backend.allocate_buffer(want.len() * 4)?;
+            timed(ms, stream, |s| {
+                s.wan_causal_conv3d(
+                    &mut out,
+                    &xb,
+                    cb.as_ref(),
+                    &wb,
+                    bb.as_ref(),
+                    c_in,
+                    t_in,
+                    cache_t,
+                    h,
+                    w,
+                    c_out,
+                    kt,
+                    kh,
+                    kw,
+                    stride_t,
+                    pad_t,
+                    pad_h,
+                    pad_w,
+                    t_out,
+                )
+            })?;
+            get(stream, &out, want.len())
+        };
+        let (device, cpu, ms) = self.both(&op)?;
+        let tol = gamma(c_in * kt * kh * kw + 1) + 1e-4;
+        Ok(Outcome {
+            device: worst(&device, &want, &err_scale),
+            cpu: worst(&cpu, &want, &err_scale),
+            tol,
+            cpu_tol: tol,
+            ms,
+        })
+    }
+
+    fn vid_modulate_token(&mut self, count: usize) -> Result<Outcome, BackendError> {
+        let x = self.rng.vector(count, 1.0);
+        let scale = self.rng.vector(count, 0.5);
+        let shift = self.rng.vector(count, 0.5);
+        let want: Vec<f64> = (0..count)
+            .map(|i| f64::from(x[i]) * (1.0 + f64::from(scale[i])) + f64::from(shift[i]))
+            .collect();
+        let err_scale: Vec<f64> = want.iter().map(|&v| v.abs().max(1.0)).collect();
+        let op = |backend: &dyn Backend, stream: &mut dyn Stream, ms: &mut f64| -> Result<Vec<f32>, BackendError> {
+            let xb = put(backend, stream, &x)?;
+            let scb = put(backend, stream, &scale)?;
+            let shb = put(backend, stream, &shift)?;
+            let mut out = backend.allocate_buffer(count * 4)?;
+            timed(ms, stream, |s| s.wan_modulate_token(&mut out, &xb, &scb, &shb, count))?;
+            get(stream, &out, count)
+        };
+        let (device, cpu, ms) = self.both(&op)?;
+        let tol = 1e-5;
+        Ok(Outcome {
+            device: worst(&device, &want, &err_scale),
+            cpu: worst(&cpu, &want, &err_scale),
+            tol,
+            cpu_tol: tol,
+            ms,
+        })
+    }
+
+    fn vid_gate_residual_token(&mut self, count: usize) -> Result<Outcome, BackendError> {
+        let x = self.rng.vector(count, 1.0);
+        let branch = self.rng.vector(count, 1.0);
+        let gate = self.rng.vector(count, 0.5);
+        let want: Vec<f64> = (0..count)
+            .map(|i| f64::from(x[i]) + f64::from(branch[i]) * f64::from(gate[i]))
+            .collect();
+        let err_scale: Vec<f64> = want.iter().map(|&v| v.abs().max(1.0)).collect();
+        let op = |backend: &dyn Backend, stream: &mut dyn Stream, ms: &mut f64| -> Result<Vec<f32>, BackendError> {
+            let mut xb = put(backend, stream, &x)?;
+            let bb = put(backend, stream, &branch)?;
+            let gb = put(backend, stream, &gate)?;
+            timed(ms, stream, |s| s.wan_gate_residual_token(&mut xb, &bb, &gb, count))?;
+            get(stream, &xb, count)
+        };
+        let (device, cpu, ms) = self.both(&op)?;
+        let tol = 1e-5;
         Ok(Outcome {
             device: worst(&device, &want, &err_scale),
             cpu: worst(&cpu, &want, &err_scale),
@@ -7238,5 +7627,42 @@ mod extra_group_tests {
         assert!(failed.is_empty(), "{failed:#?}");
         let skipped = t.records.iter().filter(|r| r.status == Status::Skipped).count();
         assert_eq!(skipped, 0, "the CPU backend must execute every image op check");
+    }
+
+    /// Runs the 6 new Wan video_gen `Backend::Stream` primitives in the `video` selftest-gpu group
+    /// CPU against CPU in both exact and fast modes.
+    #[test]
+    fn video_gen_ops_checks_pass_on_the_cpu_backend() {
+        let cpu = CpuBackend::new();
+        let expected_ops = [
+            "wan_rope_3d",
+            "wan_attn_cross",
+            "wan_rms_norm_channel",
+            "wan_causal_conv3d",
+            "wan_modulate_token",
+            "wan_gate_residual_token",
+        ];
+        for fast in [false, true] {
+            let filter = Filter::parse(Some("video"), None).unwrap();
+            let mut t = Tester::new(&cpu, &filter, if fast { "fast" } else { "exact" });
+            if fast {
+                t.run_fast();
+            } else {
+                t.run_all();
+            }
+            for op in expected_ops {
+                let count = t.records.iter().filter(|r| r.op == op).count();
+                assert!(count >= 3, "mode fast={fast}: expected >=3 shapes for {op}, got {count}");
+            }
+            let failed: Vec<_> = t
+                .records
+                .iter()
+                .filter(|r| r.status == Status::Failed)
+                .map(|r| (&r.op, &r.shape, &r.message))
+                .collect();
+            assert!(failed.is_empty(), "mode fast={fast}: {failed:#?}");
+            let skipped = t.records.iter().filter(|r| r.status == Status::Skipped).count();
+            assert_eq!(skipped, 0, "mode fast={fast}: CPU backend must execute every video op check");
+        }
     }
 }

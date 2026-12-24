@@ -613,3 +613,18 @@ int fllm_tree_attention_launch(cudaStream_t s, const float *q, const uint16_t *k
 int fllm_spec_verify_launch(cudaStream_t s, const int32_t *draft, const int32_t *target,
                             int num_draft, int32_t *out_accepted, int32_t *out_next,
                             int64_t *seq_length);
+
+int fllm_wan_rope_3d_launch(cudaStream_t s, float *x, const float *cos_t, const float *sin_t,
+                            int tokens, int heads, int head_dim);
+int fllm_wan_attn_cross_launch(cudaStream_t s, const float *q, const float *k, const float *v, float *out,
+                               int q_len, int kv_len, int heads, int kv_heads, int head_dim, float scale);
+int fllm_wan_rms_norm_channel_launch(cudaStream_t s, const float *x, const float *gamma, float *out,
+                                     int channels, int spatial, float eps);
+int fllm_wan_causal_conv3d_launch(cudaStream_t s, const float *x, const float *cache_in, const float *w,
+                                  const float *bias, float *out, int c_in, int t_in, int cache_t,
+                                  int h, int wd, int c_out, int kt, int kh, int kw,
+                                  int stride_t, int pad_t, int pad_h, int pad_w, int t_out);
+int fllm_wan_modulate_token_launch(cudaStream_t s, float *out, const float *x, const float *scale,
+                                   const float *shift, size_t count);
+int fllm_wan_gate_residual_token_launch(cudaStream_t s, float *x, const float *branch, const float *gate,
+                                        size_t count);

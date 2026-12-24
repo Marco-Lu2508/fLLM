@@ -1,0 +1,12 @@
+{
+  "steps": 2,
+  "guidance_scale": 3.5,
+  "t_lat": 3,
+  "h_lat": 4,
+  "w_lat": 4,
+  "vae_tensors": 94,
+  "transformer_tensors": 69,
+  "text_encoder_tensors": 23,
+  "diffusers_version": "0.43.0",
+  "transformers_version": "5.27.1"
+}

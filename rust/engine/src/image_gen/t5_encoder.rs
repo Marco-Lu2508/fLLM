@@ -89,12 +89,14 @@ struct T5Block {
     wo: Linear,
 }
 
-/// Pure-Rust `T5EncoderModel` with strict safetensors validation and device-resident execution.
+/// Pure-Rust `T5EncoderModel` / `UMT5EncoderModel` with strict safetensors validation and device-resident execution.
 pub struct T5Encoder {
     pub config: T5EncoderConfig,
     embed_tokens: WeightMatrix,
-    /// `[num_buckets, num_heads]` from block 0.
+    /// `[num_buckets, num_heads]` from block 0 (shared across layers for T5).
     rel_attn_bias: Vec<f32>,
+    /// Optional per-layer `[num_buckets, num_heads]` tables (non-empty for UMT5).
+    layer_rel_attn_bias: Vec<Vec<f32>>,
     blocks: Vec<T5Block>,
     final_ln: Vec<f32>,
     pub tensors_loaded: usize,
@@ -187,6 +189,7 @@ impl T5Encoder {
 
         let inner_dim = cfg.num_heads * cfg.d_kv;
         let mut rel_attn_bias = Vec::new();
+        let mut layer_rel_attn_bias = Vec::new();
         let mut blocks = Vec::with_capacity(cfg.num_layers);
         for i in 0..cfg.num_layers {
             let p = format!("encoder.block.{i}");
@@ -219,13 +222,22 @@ impl T5Encoder {
                 false,
                 quant,
             )?;
+            let bias_key = format!("{p}.layer.0.SelfAttention.relative_attention_bias.weight");
             if i == 0 {
-                let (shape, data) = store.take_f32(
-                    &format!("{p}.layer.0.SelfAttention.relative_attention_bias.weight"),
+                let (_, data) = store.take_f32(
+                    &bias_key,
                     Some(&[cfg.relative_attention_num_buckets, cfg.num_heads]),
                 )?;
-                let _ = shape;
                 rel_attn_bias = data;
+            } else if store.contains(&bias_key) {
+                let (_, data) = store.take_f32(
+                    &bias_key,
+                    Some(&[cfg.relative_attention_num_buckets, cfg.num_heads]),
+                )?;
+                if layer_rel_attn_bias.is_empty() {
+                    layer_rel_attn_bias.push(rel_attn_bias.clone());
+                }
+                layer_rel_attn_bias.push(data);
             }
             let ffn_ln = store.take_vec(&format!("{p}.layer.1.layer_norm.weight"), cfg.d_model)?;
             let wi_0 = store.take_linear(
@@ -267,6 +279,7 @@ impl T5Encoder {
             config: cfg,
             embed_tokens,
             rel_attn_bias,
+            layer_rel_attn_bias,
             blocks,
             final_ln,
             tensors_loaded,
@@ -299,6 +312,7 @@ impl T5Encoder {
                 preserve_native,
             )?;
             let mut rel_attn_bias = Vec::new();
+            let mut layer_rel_attn_bias = Vec::new();
             let mut blocks = Vec::with_capacity(cfg.num_layers);
             for i in 0..cfg.num_layers {
                 let p = format!("enc.blk.{i}");
@@ -307,12 +321,22 @@ impl T5Encoder {
                 let k = store.take_linear(&format!("{p}.attn_k"), inner_dim, cfg.d_model, false, quant, preserve_native)?;
                 let v = store.take_linear(&format!("{p}.attn_v"), inner_dim, cfg.d_model, false, quant, preserve_native)?;
                 let o = store.take_linear(&format!("{p}.attn_o"), cfg.d_model, inner_dim, false, quant, preserve_native)?;
+                let bias_key = format!("{p}.attn_rel_b.weight");
                 if i == 0 {
                     let (_, data) = store.take_f32(
-                        &format!("{p}.attn_rel_b.weight"),
+                        &bias_key,
                         Some(&[cfg.relative_attention_num_buckets, cfg.num_heads]),
                     )?;
                     rel_attn_bias = data;
+                } else if store.contains(&bias_key) {
+                    let (_, data) = store.take_f32(
+                        &bias_key,
+                        Some(&[cfg.relative_attention_num_buckets, cfg.num_heads]),
+                    )?;
+                    if layer_rel_attn_bias.is_empty() {
+                        layer_rel_attn_bias.push(rel_attn_bias.clone());
+                    }
+                    layer_rel_attn_bias.push(data);
                 }
                 let ffn_ln = store.take_vec(&format!("{p}.ffn_norm.weight"), cfg.d_model)?;
                 let wi_0 = store.take_linear(&format!("{p}.ffn_gate"), cfg.d_ff, cfg.d_model, false, quant, preserve_native)?;
@@ -336,6 +360,7 @@ impl T5Encoder {
                 config: cfg,
                 embed_tokens,
                 rel_attn_bias,
+                layer_rel_attn_bias,
                 blocks,
                 final_ln,
                 tensors_loaded,
@@ -363,6 +388,7 @@ impl T5Encoder {
             )?;
         }
         let mut rel_attn_bias = Vec::new();
+        let mut layer_rel_attn_bias = Vec::new();
         let mut blocks = Vec::with_capacity(cfg.num_layers);
         for i in 0..cfg.num_layers {
             let p = format!("encoder.block.{i}");
@@ -371,12 +397,22 @@ impl T5Encoder {
             let k = store.take_linear(&format!("{p}.layer.0.SelfAttention.k"), inner_dim, cfg.d_model, false, quant, preserve_native)?;
             let v = store.take_linear(&format!("{p}.layer.0.SelfAttention.v"), inner_dim, cfg.d_model, false, quant, preserve_native)?;
             let o = store.take_linear(&format!("{p}.layer.0.SelfAttention.o"), cfg.d_model, inner_dim, false, quant, preserve_native)?;
+            let bias_key = format!("{p}.layer.0.SelfAttention.relative_attention_bias.weight");
             if i == 0 {
                 let (_, data) = store.take_f32(
-                    &format!("{p}.layer.0.SelfAttention.relative_attention_bias.weight"),
+                    &bias_key,
                     Some(&[cfg.relative_attention_num_buckets, cfg.num_heads]),
                 )?;
                 rel_attn_bias = data;
+            } else if store.contains(&bias_key) {
+                let (_, data) = store.take_f32(
+                    &bias_key,
+                    Some(&[cfg.relative_attention_num_buckets, cfg.num_heads]),
+                )?;
+                if layer_rel_attn_bias.is_empty() {
+                    layer_rel_attn_bias.push(rel_attn_bias.clone());
+                }
+                layer_rel_attn_bias.push(data);
             }
             let ffn_ln = store.take_vec(&format!("{p}.layer.1.layer_norm.weight"), cfg.d_model)?;
             let wi_0 = store.take_linear(&format!("{p}.layer.1.DenseReluDense.wi_0"), cfg.d_ff, cfg.d_model, false, quant, preserve_native)?;
@@ -400,6 +436,7 @@ impl T5Encoder {
             config: cfg,
             embed_tokens,
             rel_attn_bias,
+            layer_rel_attn_bias,
             blocks,
             final_ln,
             tensors_loaded,
@@ -447,8 +484,8 @@ impl T5Encoder {
         bucket as usize
     }
 
-    /// Builds `[num_heads, seq_len, seq_len]` additive attention bias.
-    fn compute_position_bias(&self, seq_len: usize) -> Vec<f32> {
+    /// Builds `[num_heads, seq_len, seq_len]` additive attention bias from a `[num_buckets, num_heads]` table.
+    fn compute_position_bias_from(&self, table: &[f32], seq_len: usize) -> Vec<f32> {
         let heads = self.config.num_heads;
         let nb = self.config.relative_attention_num_buckets;
         let md = self.config.relative_attention_max_distance;
@@ -457,13 +494,21 @@ impl T5Encoder {
             for k in 0..seq_len {
                 let rel = (k as i64) - (q as i64);
                 let bucket = Self::relative_position_bucket(rel, nb, md);
-                let row = &self.rel_attn_bias[bucket * heads..(bucket + 1) * heads];
+                let row = &table[bucket * heads..(bucket + 1) * heads];
                 for (h, &val) in row.iter().enumerate() {
                     bias[(h * seq_len + q) * seq_len + k] = val;
                 }
             }
         }
         bias
+    }
+
+    fn compute_position_bias(&self, seq_len: usize) -> Vec<f32> {
+        self.compute_position_bias_from(&self.rel_attn_bias, seq_len)
+    }
+
+    pub fn is_umt5(&self) -> bool {
+        !self.layer_rel_attn_bias.is_empty()
     }
 
     pub fn encode(
@@ -480,7 +525,37 @@ impl T5Encoder {
         self.encode_with_session(input_ids, session.as_mut())
     }
 
-    /// Returns T5 encoder hidden states `[seq_len, d_model]`.
+    /// Encodes `input_ids` with a trailing `attention_mask` matching `WanPipeline._get_t5_prompt_embeds`:
+    /// trims trailing padding so padded tokens do not attend, runs on valid tokens, and zero-pads back
+    /// to `[input_ids.len(), d_model]`.
+    pub fn encode_masked_with_session(
+        &self,
+        input_ids: &[u32],
+        attention_mask: &[bool],
+        session: Option<&mut BackendSession<'_>>,
+    ) -> Result<Vec<f32>, String> {
+        let full_len = input_ids.len();
+        if attention_mask.len() != full_len {
+            return Err(format!(
+                "UMT5: attention_mask length {} != input_ids length {full_len}",
+                attention_mask.len()
+            ));
+        }
+        let d = self.config.d_model;
+        let active_len = attention_mask.iter().rposition(|&keep| keep).map_or(0, |i| i + 1);
+        if active_len == 0 {
+            return Ok(vec![0.0f32; full_len * d]);
+        }
+        let valid = self.encode_with_session(&input_ids[..active_len], session)?;
+        if active_len == full_len {
+            return Ok(valid);
+        }
+        let mut out = vec![0.0f32; full_len * d];
+        out[..active_len * d].copy_from_slice(&valid);
+        Ok(out)
+    }
+
+    /// Returns T5 / UMT5 encoder hidden states `[seq_len, d_model]`.
     /// On device: 0 float uploads, 1 download at the end (relative position bias is cached once).
     pub fn encode_with_session(
         &self,
@@ -494,13 +569,14 @@ impl T5Encoder {
         }
         let d = cfg.d_model;
         let inner = cfg.num_heads * cfg.d_kv;
+        let per_layer = self.is_umt5();
 
         if let Some(s) = session {
-            let bias_key = format!("text_encoder_2.rel_bias.{seq_len}");
-            let bias_host = if s.has_vec(&bias_key) {
-                Vec::new()
-            } else {
+            let shared_bias_key = format!("text_encoder_2.rel_bias.{seq_len}");
+            let shared_bias_host = if !per_layer && !s.has_vec(&shared_bias_key) {
                 self.compute_position_bias(seq_len)
+            } else {
+                Vec::new()
             };
             let mut h_dev =
                 s.embedding_lookup_dev("text_encoder_2.embed_tokens", &self.embed_tokens, input_ids)?;
@@ -534,8 +610,8 @@ impl T5Encoder {
                 let wi1_dev = wi1_dev.as_mut().unwrap();
                 let inter_dev = inter_dev.as_mut().unwrap();
 
-                if !bias_host.is_empty() {
-                    s.ensure_vec(&bias_key, &bias_host)?;
+                if !shared_bias_host.is_empty() {
+                    s.ensure_vec(&shared_bias_key, &shared_bias_host)?;
                 }
                 for (li, b) in self.blocks.iter().enumerate() {
                     let p = format!("text_encoder_2.block.{li}");
@@ -558,7 +634,22 @@ impl T5Encoder {
                             (vk.as_str(), &b.v, v_dev),
                         ],
                     )?;
-                    // T5Attention uses unscaled dot products (`scaling = 1.0`).
+                    let (bias_key, bias_host) = if per_layer {
+                        let k = format!("text_encoder_2.rel_bias.l{li}.{seq_len}");
+                        let h = if s.has_vec(&k) {
+                            Vec::new()
+                        } else {
+                            let tbl = self.layer_rel_attn_bias.get(li).unwrap_or(&self.rel_attn_bias);
+                            self.compute_position_bias_from(tbl, seq_len)
+                        };
+                        if !h.is_empty() {
+                            s.ensure_vec(&k, &h)?;
+                        }
+                        (k, h)
+                    } else {
+                        (shared_bias_key.clone(), shared_bias_host.clone())
+                    };
+                    // T5Attention / UMT5Attention use unscaled dot products (`scaling = 1.0`).
                     s.attn_bias_dev(
                         &bias_key,
                         &bias_host,
@@ -641,7 +732,11 @@ impl T5Encoder {
         }
 
         // Pure CPU reference path.
-        let bias = self.compute_position_bias(seq_len);
+        let shared_bias = if per_layer {
+            Vec::new()
+        } else {
+            self.compute_position_bias(seq_len)
+        };
         let mut h = vec![0.0f32; seq_len * d];
         for (t, &id) in input_ids.iter().enumerate() {
             if (id as usize) >= cfg.vocab_size {
@@ -653,7 +748,15 @@ impl T5Encoder {
             self.embed_tokens
                 .row_f32(id as usize, &mut h[t * d..(t + 1) * d])?;
         }
-        for b in &self.blocks {
+        for (li, b) in self.blocks.iter().enumerate() {
+            let bias_owned;
+            let bias = if per_layer {
+                let tbl = self.layer_rel_attn_bias.get(li).unwrap_or(&self.rel_attn_bias);
+                bias_owned = self.compute_position_bias_from(tbl, seq_len);
+                &bias_owned
+            } else {
+                &shared_bias
+            };
             let n1 = rms_norm(&h, seq_len, d, Some(&b.attn_ln), cfg.layer_norm_epsilon);
             let q = b.q.forward(&n1, seq_len)?;
             let k = b.k.forward(&n1, seq_len)?;
@@ -662,7 +765,7 @@ impl T5Encoder {
                 &q,
                 &k,
                 &v,
-                &bias,
+                bias,
                 seq_len,
                 cfg.num_heads,
                 cfg.num_heads,

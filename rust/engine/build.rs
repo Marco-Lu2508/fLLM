@@ -519,7 +519,7 @@ fn cuda_kernels() {
     if nvcc_major >= 13 {
         extra.push("-static-global-template-stub=false".into());
     }
-    let sources = ["api.cu", "kda.cu", "sampling.cu", "attn_tree.cu", "comm_kernels.cu", "moe.cu", "moe_marlin.cu", "linear.cu", "gemv2.cu", "elementwise.cu", "attention.cu", "attention2.cu", "tc_gemm.cu", "qgemm4k.cu", "attention3.cu", "qgemm6k.cu", "qgemm5k.cu", "qgemm8.cu", "qgemm_leg.cu", "attention4.cu", "mmvq.cu", "qmma_small.cu", "nvfp4.cu", "nvfp4_cutlass.cu", "flashinfer_prefill.cu", "marlin_q4k.cu", "deltanet.cu", "kv_quant.cu", "arch_ops.cu", "dsa.cu", "block_sparse.cu", "inkling.cu", "hc.cu", "qwen4.cu", "v4.cu", "mla.cu", "mamba2.cu", "shortconv.cu", "mamba1.cu", "fused.cu", "attn_encoder.cu", "act_narrow.cu", "exl.cu", "mlx_affine.cu", "rwkv.cu", "scan.cu"];
+    let sources = ["api.cu", "kda.cu", "sampling.cu", "attn_tree.cu", "comm_kernels.cu", "moe.cu", "moe_marlin.cu", "linear.cu", "gemv2.cu", "elementwise.cu", "attention.cu", "attention2.cu", "tc_gemm.cu", "qgemm4k.cu", "attention3.cu", "qgemm6k.cu", "qgemm5k.cu", "qgemm8.cu", "qgemm_leg.cu", "attention4.cu", "mmvq.cu", "qmma_small.cu", "nvfp4.cu", "nvfp4_cutlass.cu", "flashinfer_prefill.cu", "marlin_q4k.cu", "deltanet.cu", "kv_quant.cu", "arch_ops.cu", "dsa.cu", "block_sparse.cu", "inkling.cu", "hc.cu", "qwen4.cu", "v4.cu", "mla.cu", "mamba2.cu", "shortconv.cu", "mamba1.cu", "fused.cu", "attn_encoder.cu", "act_narrow.cu", "exl.cu", "mlx_affine.cu", "rwkv.cu", "scan.cu", "wan_ops.cu"];
     let mut objects = Vec::new();
     // Every nvcc call of this build goes into one queue and runs on several threads (`run_nvcc_jobs`): the files are independent, and
     // one after the other a build on a 12 core Colab VM was still running after 44 minutes with the cores idle (7 min 23 s in parallel).
@@ -1104,7 +1104,7 @@ fn hip_kernels() {
     // the architectures this binary carries code for (src/backend/hip_arch.rs decides from it what a GPU without its own code object gets)
     println!("cargo:rustc-env=FLLM_HIP_BUILT_ARCHS={}", archs.join(";"));
     println!("cargo:warning=HIP code objects for: {}", archs.join(" "));
-    let sources = ["api.cu", "linear.cu", "gemv2.cu", "elementwise.cu", "attention.cu", "attention2.cu", "attention4.cu", "mmvq.cu", "tc_gemm.cu", "fused.cu", "deltanet.cu", "kv_quant.cu", "arch_ops.cu", "dsa.cu", "block_sparse.cu", "inkling.cu", "hc.cu", "qwen4.cu", "v4.cu", "mla.cu", "mamba1.cu", "mamba2.cu", "shortconv.cu", "hip_stubs.cu", "rwkv.cu", "kda.cu", "scan.cu", "comm_kernels.cu"];
+    let sources = ["api.cu", "linear.cu", "gemv2.cu", "elementwise.cu", "attention.cu", "attention2.cu", "attention4.cu", "mmvq.cu", "tc_gemm.cu", "fused.cu", "deltanet.cu", "kv_quant.cu", "arch_ops.cu", "dsa.cu", "block_sparse.cu", "inkling.cu", "hc.cu", "qwen4.cu", "v4.cu", "mla.cu", "mamba1.cu", "mamba2.cu", "shortconv.cu", "hip_stubs.cu", "rwkv.cu", "kda.cu", "scan.cu", "comm_kernels.cu", "wan_ops.cu"];
     // kernels that exist only for AMD GPUs (matrix-core GEMM, skinny GEMM, Q4Z; they include ../cuda/*.cuh)
     let hip_sources = ["hip_device.cu", "hip_gemm.cu", "hip_skinny.cu", "hip_q4z.cu", "hip_gfx950.cu"];
     // The code objects are compressed in the fat binary (zstd, `-offload-compress`; the runtime of ROCm 6.2 and newer unpacks them): with

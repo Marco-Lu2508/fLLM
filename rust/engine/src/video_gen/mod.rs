@@ -1,0 +1,645 @@
+//! Pure-Rust video generation pipeline (Wan family: Wan2.1-T2V-1.3B, Wan2.2-TI2V-5B, Wan2.2-A14B).
+//!
+//! Zero placeholder formulas, zero silent fallbacks: if no loadable video checkpoint is supplied
+//! or a required component is missing, loading returns an explicit error naming what is missing.
+
+pub mod scheduler;
+pub mod video_io;
+pub mod wan_tokenizer;
+pub mod wan_transformer;
+pub mod wan_vae;
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use crate::backend::Backend;
+use crate::image_gen::loader::ModelIndex;
+use crate::image_gen::ops::{BackendSession, DeviceState, DeviceTracker};
+use crate::image_gen::t5_encoder::T5Encoder;
+use crate::image_gen::{random_seed, resolve_model_dir, ImageEngineCache, WeightQuant};
+
+use scheduler::{UniPcConfig, UniPcScheduler};
+use wan_tokenizer::WanTokenizer;
+use wan_transformer::{compute_wan_rope_3d, WanTransformer};
+use wan_vae::WanVae;
+
+/// Per-stage execution timings returned alongside the generated video.
+#[derive(Debug, Clone, Default)]
+pub struct VideoStageTimings {
+    pub text_encode_ms: f64,
+    pub denoise_ms: f64,
+    pub vae_decode_ms: f64,
+    pub encode_ms: f64,
+    pub total_ms: f64,
+}
+
+impl VideoStageTimings {
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "text_encode_ms": self.text_encode_ms,
+            "denoise_ms": self.denoise_ms,
+            "vae_decode_ms": self.vae_decode_ms,
+            "encode_ms": self.encode_ms,
+            "total_ms": self.total_ms,
+        })
+    }
+}
+
+/// Progress snapshot emitted after each denoising step (and stage boundary).
+#[derive(Debug, Clone)]
+pub struct VideoProgress {
+    pub stage: &'static str,
+    pub step: usize,
+    pub total_steps: usize,
+}
+
+/// Memory plan computed for a specific `(width, height, num_frames)` and weight format.
+#[derive(Debug, Clone)]
+pub struct VideoMemoryPlan {
+    pub weight_quant: WeightQuant,
+    pub offload_text_encoder: bool,
+    pub offload_transformer: bool,
+    pub vae_tiling: bool,
+    pub text_encoder_bytes: u64,
+    pub transformer_bytes: u64,
+    pub vae_bytes: u64,
+    pub activation_bytes: u64,
+    pub planned_peak_bytes: u64,
+}
+
+/// Request parameters for pure-Rust video generation.
+#[derive(Debug, Clone)]
+pub struct VideoRequest {
+    pub model: Option<String>,
+    pub prompt: String,
+    pub negative_prompt: String,
+    pub width: usize,
+    pub height: usize,
+    pub num_frames: usize,
+    pub fps: u32,
+    pub steps: usize,
+    pub guidance_scale: f32,
+    pub seed: Option<u64>,
+    pub quant: Option<WeightQuant>,
+    pub response_format: String, // "avi" (MJPEG RIFF AVI) or "apng" (browser-playable animated PNG)
+    pub max_sequence_length: usize,
+}
+
+impl VideoRequest {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.prompt.trim().is_empty() {
+            return Err("prompt must not be empty".to_owned());
+        }
+        if self.width < 16 || self.height < 16 || !self.width.is_multiple_of(16) || !self.height.is_multiple_of(16) {
+            return Err(format!(
+                "video size {}x{} must be >= 16 and divisible by 16",
+                self.width, self.height
+            ));
+        }
+        if self.num_frames == 0 || (self.num_frames > 1 && !(self.num_frames - 1).is_multiple_of(4)) {
+            return Err(format!(
+                "num_frames ({}) must be 4*k + 1 (e.g., 5, 9, 17, 33, 81)",
+                self.num_frames
+            ));
+        }
+        if self.steps == 0 {
+            return Err("steps must be >= 1".to_owned());
+        }
+        if self.fps == 0 || self.fps > 120 {
+            return Err(format!("fps ({}) must be in 1..=120", self.fps));
+        }
+        Ok(())
+    }
+}
+
+/// Output bytes and metadata from a completed video generation request.
+#[derive(Debug, Clone)]
+pub struct VideoOutput {
+    pub bytes: Vec<u8>,
+    pub mime_type: &'static str,
+    pub container: &'static str,
+    pub width: usize,
+    pub height: usize,
+    pub num_frames: usize,
+    pub fps: u32,
+    pub seed: u64,
+    pub family: &'static str,
+    pub weight_quant: String,
+    pub device: String,
+    pub cpu_fallbacks: Vec<String>,
+    pub timings: VideoStageTimings,
+    pub plan: VideoMemoryPlan,
+}
+
+/// Clear error message returned when no loadable video model is configured.
+pub fn missing_video_model_error(req_model: Option<&str>) -> String {
+    match req_model {
+        Some(m) => format!(
+            "video model '{m}' is not available locally and no built-in placeholder exists; \
+             supply a diffusers Wan checkpoint directory or Hugging Face repo id \
+             (e.g. Wan-AI/Wan2.1-T2V-1.3B-Diffusers)"
+        ),
+        None => "no video model specified and no built-in placeholder exists; \
+                 pass 'model' pointing to a Wan diffusers directory or HF repo id \
+                 (e.g. Wan-AI/Wan2.1-T2V-1.3B-Diffusers)"
+            .to_owned(),
+    }
+}
+
+/// Generates deterministic standard-normal noise from `seed` (xorshift64* + Box-Muller).
+pub fn seeded_gaussian_latents(seed: u64, len: usize) -> Vec<f32> {
+    let mut state = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut next_u64 = || -> u64 {
+        state ^= state >> 12;
+        state ^= state << 25;
+        state ^= state >> 27;
+        state.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    };
+    let mut next_u01 = || -> f64 {
+        let u = (next_u64() >> 11) as f64 / (1u64 << 53) as f64;
+        u.max(1e-12)
+    };
+    let mut out = Vec::with_capacity(len);
+    while out.len() < len {
+        let u1 = next_u01();
+        let u2 = next_u01();
+        let r = (-2.0 * u1.ln()).sqrt();
+        let theta = 2.0 * std::f64::consts::PI * u2;
+        out.push((r * theta.cos()) as f32);
+        if out.len() < len {
+            out.push((r * theta.sin()) as f32);
+        }
+    }
+    out
+}
+
+/// Common trait implemented by video generation model families (Wan2.1, Wan2.2 TI2V, Wan2.2 A14B).
+pub trait VideoPipeline: Send + Sync {
+    fn family(&self) -> &'static str;
+    fn weight_quant(&self) -> WeightQuant;
+    fn plan_memory(
+        &self,
+        width: usize,
+        height: usize,
+        num_frames: usize,
+        free_bytes: Option<u64>,
+    ) -> VideoMemoryPlan;
+    #[allow(clippy::too_many_arguments)]
+    fn generate(
+        &self,
+        req: &VideoRequest,
+        init_latents: Option<&[f32]>,
+        device_state: &mut DeviceState,
+        tracker: &Mutex<DeviceTracker>,
+        cancel: &AtomicBool,
+        progress: &mut dyn FnMut(VideoProgress),
+    ) -> Result<VideoOutput, String>;
+    fn release_host_weights(&self) -> usize;
+}
+
+/// Pure-Rust Wan2.1 T2V pipeline (`UMT5EncoderModel` + `WanTransformer3DModel` + `UniPC` + `AutoencoderKLWan`).
+pub struct WanPipeline {
+    tokenizer: WanTokenizer,
+    text_encoder: T5Encoder,
+    transformer: WanTransformer,
+    vae: WanVae,
+    scheduler_cfg: UniPcConfig,
+    quant: WeightQuant,
+}
+
+impl WanPipeline {
+    pub fn load_dir(dir: &Path, quant: WeightQuant) -> Result<Self, String> {
+        let index = ModelIndex::load(dir)?;
+        let _ = index.require_component("tokenizer", None)?;
+        let _ = index.require_component("text_encoder", None)?;
+        let _ = index.require_component("transformer", None)?;
+        let _ = index.require_component("vae", None)?;
+        let _ = index.require_component("scheduler", None)?;
+
+        let tokenizer = WanTokenizer::load(&dir.join("tokenizer"))?;
+        let text_encoder = T5Encoder::load(&dir.join("text_encoder"), quant)?;
+        if !text_encoder.is_umt5() {
+            return Err(format!(
+                "WanPipeline expected UMT5EncoderModel (per-layer relative_attention_bias) in '{}'",
+                dir.join("text_encoder").display()
+            ));
+        }
+        let transformer = WanTransformer::load(dir, quant, "wan.tr")?;
+        let vae = WanVae::load_decoder(dir)?;
+        let scheduler_cfg = UniPcConfig::from_dir(&dir.join("scheduler"))?;
+
+        Ok(Self {
+            tokenizer,
+            text_encoder,
+            transformer,
+            vae,
+            scheduler_cfg,
+            quant,
+        })
+    }
+
+    /// Lower-level generation returning raw `[C, T, H, W]` video tensor (for exact fixture tests).
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_raw_with_ids(
+        &self,
+        pos_ids: &[u32],
+        neg_ids: &[u32],
+        init_latents: &[f32],
+        t_lat: usize,
+        h_lat: usize,
+        w_lat: usize,
+        steps: usize,
+        guidance_scale: f32,
+        plan: &VideoMemoryPlan,
+        device_state: &mut DeviceState,
+        tracker: &Mutex<DeviceTracker>,
+        cancel: &AtomicBool,
+        progress: &mut dyn FnMut(VideoProgress),
+    ) -> Result<(Vec<f32>, Vec<f32>, VideoStageTimings), String> {
+        let t_total = Instant::now();
+        let mut timings = VideoStageTimings::default();
+
+        device_state.begin_request();
+        let run = (|| -> Result<(Vec<f32>, Vec<f32>), String> {
+            // Stage 1: Text encoding (UMT5-XXL with per-layer bias & padding trimmed/zeroed).
+            progress(VideoProgress { stage: "text_encode", step: 0, total_steps: steps });
+            let t0 = Instant::now();
+            let pos_len = pos_ids.len();
+            let neg_len = neg_ids.len();
+            let pad = self.tokenizer.pad_id;
+            let pos_mask: Vec<bool> = pos_ids.iter().map(|&id| id != pad).collect();
+            let neg_mask: Vec<bool> = neg_ids.iter().map(|&id| id != pad).collect();
+            let (pos_emb, neg_emb) = {
+                let mut session = BackendSession::new(device_state, tracker);
+                let p = self.text_encoder.encode_masked_with_session(
+                    pos_ids,
+                    &pos_mask,
+                    Some(&mut session),
+                )?;
+                let n = self.text_encoder.encode_masked_with_session(
+                    neg_ids,
+                    &neg_mask,
+                    Some(&mut session),
+                )?;
+                if plan.offload_text_encoder {
+                    session.release_prefix("t5.");
+                    session.release_scratch_prefix("t5.");
+                }
+                let _ = (pos_len, neg_len);
+                (p, n)
+            };
+            timings.text_encode_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+            if cancel.load(Ordering::Relaxed) {
+                return Err("cancelled by client disconnect".to_owned());
+            }
+
+            // Stage 2: Denoising loop with cached 3D RoPE & cached cross-attention K/V for both CFG branches.
+            let t1 = Instant::now();
+            let mut scheduler = UniPcScheduler::new(self.scheduler_cfg.clone());
+            scheduler.set_timesteps(steps)?;
+            let rope = compute_wan_rope_3d(&self.transformer.config, t_lat, h_lat, w_lat)?;
+            let mut latents = init_latents.to_vec();
+
+            {
+                let mut session = BackendSession::new(device_state, tracker);
+                let pos_kv = self.transformer.cache_cross_kv_dev(&mut session, &pos_emb, pos_len)?;
+                let neg_kv = if (guidance_scale - 1.0).abs() > 1e-6 {
+                    Some(self.transformer.cache_cross_kv_dev(&mut session, &neg_emb, neg_len)?)
+                } else {
+                    None
+                };
+
+                for step_i in 0..steps {
+                    if cancel.load(Ordering::Relaxed) {
+                        pos_kv.release(&mut session);
+                        if let Some(nkv) = neg_kv {
+                            nkv.release(&mut session);
+                        }
+                        if plan.offload_transformer {
+                            session.release_prefix("wan.tr");
+                        }
+                        return Err("cancelled by client disconnect".to_owned());
+                    }
+                    let ts = scheduler.timesteps[step_i] as f32;
+                    let noise_pos = self.transformer.forward_dev_with_cached_kv(
+                        &mut session, &latents, t_lat, h_lat, w_lat, ts, &rope, &pos_kv,
+                    )?;
+                    let noise_pred = if let Some(ref nkv) = neg_kv {
+                        let noise_neg = self.transformer.forward_dev_with_cached_kv(
+                            &mut session, &latents, t_lat, h_lat, w_lat, ts, &rope, nkv,
+                        )?;
+                        noise_neg
+                            .iter()
+                            .zip(noise_pos.iter())
+                            .map(|(&un, &co)| un + guidance_scale * (co - un))
+                            .collect()
+                    } else {
+                        noise_pos
+                    };
+                    latents = scheduler.step(&noise_pred, &latents)?;
+                    progress(VideoProgress {
+                        stage: "denoise",
+                        step: step_i + 1,
+                        total_steps: steps,
+                    });
+                }
+
+                pos_kv.release(&mut session);
+                if let Some(nkv) = neg_kv {
+                    nkv.release(&mut session);
+                }
+                if plan.offload_transformer {
+                    session.release_prefix("wan.tr");
+                    session.release_scratch_prefix("wan.tr");
+                }
+            }
+            timings.denoise_ms = t1.elapsed().as_secs_f64() * 1000.0;
+
+            if cancel.load(Ordering::Relaxed) {
+                return Err("cancelled by client disconnect".to_owned());
+            }
+
+            // Stage 3: Causal 3D VAE decode (temporal chunk-by-chunk + optional spatial tiling).
+            progress(VideoProgress { stage: "vae_decode", step: steps, total_steps: steps });
+            let t2 = Instant::now();
+            let video = {
+                let mut session = BackendSession::new(device_state, tracker);
+                let v = self.vae.decode_dev(&mut session, &latents, t_lat, h_lat, w_lat, plan.vae_tiling)?;
+                session.release_prefix("wan_vae.");
+                v
+            };
+            timings.vae_decode_ms = t2.elapsed().as_secs_f64() * 1000.0;
+
+            Ok((latents, video))
+        })();
+
+        // Always reclaim unused scratch & RoPE buffers on both Ok and Err exit paths.
+        device_state.end_request();
+        timings.total_ms = t_total.elapsed().as_secs_f64() * 1000.0;
+        let (latents, video) = run?;
+        Ok((latents, video, timings))
+    }
+}
+
+impl VideoPipeline for WanPipeline {
+    fn family(&self) -> &'static str {
+        "wan2.1"
+    }
+
+    fn weight_quant(&self) -> WeightQuant {
+        self.quant
+    }
+
+    fn plan_memory(
+        &self,
+        width: usize,
+        height: usize,
+        num_frames: usize,
+        free_bytes: Option<u64>,
+    ) -> VideoMemoryPlan {
+        let sf = self.vae.config.scale_factor_spatial;
+        let tf = self.vae.config.scale_factor_temporal;
+        let h_lat = height / sf;
+        let w_lat = width / sf;
+        let t_lat = if num_frames <= 1 { 1 } else { (num_frames - 1) / tf + 1 };
+        let [pt, ph, pw] = self.transformer.config.patch_size;
+        let seq = (t_lat / pt) * (h_lat / ph) * (w_lat / pw);
+        let dim = self.transformer.config.dim();
+        let ffn = self.transformer.config.ffn_dim;
+
+        let bpe = self.quant.bytes_per_matrix_elem();
+        // Estimate weights using real factor for Q4_K (Marlin ~1.19 B/elem on CUDA).
+        let tr_elems = (self.transformer.config.num_layers as u64)
+            * (4 * (dim * dim) as u64 * 2 + 2 * (dim * ffn) as u64);
+        let tr_bytes = ((tr_elems as f64) * bpe.max(if self.quant == WeightQuant::Q4K { 1.19 } else { bpe })) as u64;
+        let te_bytes = ((self.text_encoder.config.num_layers as u64)
+            * (4 * (self.text_encoder.config.d_model as u64).pow(2)
+                + 3 * (self.text_encoder.config.d_model as u64) * (self.text_encoder.config.d_ff as u64)))
+            .saturating_mul(bpe.ceil().max(1.0) as u64);
+        let vae_bytes = self.vae.estimate_weight_bytes();
+
+        // Activation peak for transformer: ~12 buffers of [seq, dim] + 2 of [seq, ffn_dim] in FP32.
+        let tr_act = (seq as u64) * ((12 * dim + 2 * ffn) as u64) * 4;
+        // Activation peak for tiled single-frame VAE decode (~6 maps of base_dim at tile resolution).
+        let vae_tile_h = height.min(self.vae.config.tile_sample_min_height) as u64;
+        let vae_tile_w = width.min(self.vae.config.tile_sample_min_width) as u64;
+        let vae_act = 6 * (self.vae.config.base_dim as u64) * vae_tile_h * vae_tile_w * 4;
+        let act_peak = tr_act.max(vae_act);
+
+        let full_resident = te_bytes.saturating_add(tr_bytes).saturating_add(vae_bytes).saturating_add(act_peak);
+        let offload_te = free_bytes.is_some_and(|f| full_resident > f);
+        let offload_tr = free_bytes.is_some_and(|f| tr_bytes.saturating_add(vae_bytes).saturating_add(act_peak) > f);
+        let vae_tiling = width > self.vae.config.tile_sample_min_width
+            || height > self.vae.config.tile_sample_min_height
+            || offload_te;
+
+        let peak_stage = if offload_tr {
+            te_bytes.max(tr_bytes.saturating_add(tr_act)).max(vae_bytes.saturating_add(vae_act))
+        } else if offload_te {
+            te_bytes.max(tr_bytes.saturating_add(tr_act)).max(tr_bytes.saturating_add(vae_bytes).saturating_add(vae_act))
+        } else {
+            full_resident
+        };
+
+        VideoMemoryPlan {
+            weight_quant: self.quant,
+            offload_text_encoder: offload_te,
+            offload_transformer: offload_tr,
+            vae_tiling,
+            text_encoder_bytes: te_bytes,
+            transformer_bytes: tr_bytes,
+            vae_bytes,
+            activation_bytes: act_peak,
+            planned_peak_bytes: peak_stage,
+        }
+    }
+
+    fn generate(
+        &self,
+        req: &VideoRequest,
+        init_latents: Option<&[f32]>,
+        device_state: &mut DeviceState,
+        tracker: &Mutex<DeviceTracker>,
+        cancel: &AtomicBool,
+        progress: &mut dyn FnMut(VideoProgress),
+    ) -> Result<VideoOutput, String> {
+        req.validate()?;
+        let sf = self.vae.config.scale_factor_spatial;
+        let tf = self.vae.config.scale_factor_temporal;
+        let h_lat = req.height / sf;
+        let w_lat = req.width / sf;
+        let t_lat = if req.num_frames <= 1 { 1 } else { (req.num_frames - 1) / tf + 1 };
+        let z_dim = self.vae.config.z_dim;
+
+        let seed = req.seed.unwrap_or_else(random_seed);
+        let owned_init;
+        let latents = match init_latents {
+            Some(l) => l,
+            None => {
+                owned_init = seeded_gaussian_latents(seed, z_dim * t_lat * h_lat * w_lat);
+                &owned_init
+            }
+        };
+
+        let (pos_ids, _) = self.tokenizer.encode(&req.prompt, req.max_sequence_length)?;
+        let (neg_ids, _) = self.tokenizer.encode(&req.negative_prompt, req.max_sequence_length)?;
+
+        let plan = self.plan_memory(req.width, req.height, req.num_frames, None);
+        let (_, video, mut timings) = self.generate_raw_with_ids(
+            &pos_ids,
+            &neg_ids,
+            latents,
+            t_lat,
+            h_lat,
+            w_lat,
+            req.steps,
+            req.guidance_scale,
+            &plan,
+            device_state,
+            tracker,
+            cancel,
+            progress,
+        )?;
+
+        let t_enc = Instant::now();
+        let actual_frames = 1 + (t_lat - 1) * tf;
+        let frames = video_io::tensor_to_rgb_frames(&video, actual_frames, req.height, req.width)?;
+        let (bytes, mime_type, container) = match req.response_format.to_ascii_lowercase().as_str() {
+            "apng" | "png" => (
+                video_io::encode_apng(&frames, req.width as u32, req.height as u32, req.fps)?,
+                "image/png",
+                "apng",
+            ),
+            "avi" | "mjpeg" | "" => (
+                video_io::encode_mjpeg_avi(&frames, req.width as u32, req.height as u32, req.fps, 90)?,
+                "video/x-msvideo",
+                "mjpeg-avi",
+            ),
+            other => {
+                return Err(format!(
+                    "unsupported video response_format '{other}' (expected 'avi' or 'apng')"
+                ));
+            }
+        };
+        timings.encode_ms = t_enc.elapsed().as_secs_f64() * 1000.0;
+        timings.total_ms += timings.encode_ms;
+
+        let (device, cpu_fallbacks) = {
+            let guard = tracker.lock().map_err(|_| "tracker lock poisoned".to_owned())?;
+            (
+                guard.device_label.clone(),
+                guard.cpu_fallbacks.iter().cloned().collect(),
+            )
+        };
+
+        Ok(VideoOutput {
+            bytes,
+            mime_type,
+            container,
+            width: req.width,
+            height: req.height,
+            num_frames: actual_frames,
+            fps: req.fps,
+            seed,
+            family: self.family(),
+            weight_quant: self.quant.as_str().to_owned(),
+            device,
+            cpu_fallbacks,
+            timings,
+            plan,
+        })
+    }
+
+    fn release_host_weights(&self) -> usize {
+        self.text_encoder.release_host_weights() + self.transformer.release_host_weights()
+    }
+}
+
+/// Opens a Wan diffusers directory after validating `model_index.json`.
+pub fn open_video_pipeline_dir(dir: &Path, quant: WeightQuant) -> Result<Box<dyn VideoPipeline>, String> {
+    let idx = ModelIndex::load(dir)?;
+    let (_, tr_cls) = idx.require_component("transformer", None)?;
+    if tr_cls == "WanTransformer3DModel" || idx.require_component("vae", None).is_ok() {
+        let p = WanPipeline::load_dir(dir, quant)?;
+        return Ok(Box::new(p));
+    }
+    Err(format!(
+        "unsupported video pipeline class '{tr_cls}' in {}",
+        dir.display()
+    ))
+}
+
+/// Persistent cache keeping the loaded video pipeline and reusable `DeviceState` across requests.
+pub struct VideoEngineCache {
+    runtime_backend: Option<Arc<dyn Backend>>,
+    loaded_key: Option<(PathBuf, WeightQuant)>,
+    pipeline: Option<Box<dyn VideoPipeline>>,
+    device_state: Option<DeviceState>,
+}
+
+impl VideoEngineCache {
+    pub fn from_runtime_backend(backend: Option<Arc<dyn Backend>>) -> Self {
+        Self {
+            runtime_backend: backend,
+            loaded_key: None,
+            pipeline: None,
+            device_state: None,
+        }
+    }
+
+    pub fn unload(&mut self) {
+        self.device_state = None;
+        self.pipeline = None;
+        self.loaded_key = None;
+    }
+
+    pub fn is_loaded(&self) -> bool {
+        self.pipeline.is_some()
+    }
+}
+
+/// Runs video generation through `VideoEngineCache`, resolving HF repos or local directories.
+pub fn generate_video_with_cache(
+    cache: &mut VideoEngineCache,
+    req: &VideoRequest,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(VideoProgress),
+) -> Result<VideoOutput, String> {
+    req.validate()?;
+    let model_ref = req
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| missing_video_model_error(None))?;
+    let dir = resolve_model_dir(model_ref).map_err(|e| format!("{}: {e}", missing_video_model_error(Some(model_ref))))?;
+    let (device_label, backend): (String, Arc<dyn Backend>) = match cache.runtime_backend.clone() {
+        Some(b) => (b.name().to_owned(), b),
+        None => match ImageEngineCache::from_runtime_backend(None).resolve_backend(None)? {
+            Some((label, b)) => (label, b),
+            None => ("cpu".to_owned(), Arc::new(crate::backend::cpu::CpuBackend::new())),
+        },
+    };
+    let quant = req.quant.unwrap_or(WeightQuant::BF16);
+
+    let key = (dir.clone(), quant);
+    if cache.loaded_key.as_ref() != Some(&key) {
+        cache.unload();
+        let pipe = open_video_pipeline_dir(&dir, quant)?;
+        let state = DeviceState::open(Arc::clone(&backend), &device_label)?;
+        cache.pipeline = Some(pipe);
+        cache.device_state = Some(state);
+        cache.loaded_key = Some(key);
+    }
+
+    let tracker = Mutex::new(DeviceTracker::new(&device_label));
+    let pipe = cache.pipeline.as_ref().ok_or("video pipeline missing")?;
+    let state = cache.device_state.as_mut().ok_or("video device state missing")?;
+    pipe.generate(req, None, state, &tracker, cancel, progress)
+}
+
+#[cfg(test)]
+mod wan_tests;

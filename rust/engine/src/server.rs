@@ -129,6 +129,8 @@ struct AppState {
     coalesce: Arc<crate::cache::coalescer::Coalescer>,
     /// Cached GPU backend & DiT projections shared across image/video generation requests.
     pub(in crate::server) image_cache: Arc<std::sync::Mutex<crate::image_gen::ImageEngineCache>>,
+    /// Cached GPU backend & video pipeline shared across video generation requests.
+    pub(in crate::server) video_cache: Arc<std::sync::Mutex<crate::video_gen::VideoEngineCache>>,
 }
 
 enum WorkerCommand {
@@ -582,6 +584,9 @@ fn build(runtime: &InferenceRuntime, tokenizer: TokenizerBundle, config: ServerC
         coalesce: crate::cache::coalescer::Coalescer::new(),
         image_cache: Arc::new(std::sync::Mutex::new(
             crate::image_gen::ImageEngineCache::from_runtime_backend(runtime.accelerator_backend()),
+        )),
+        video_cache: Arc::new(std::sync::Mutex::new(
+            crate::video_gen::VideoEngineCache::from_runtime_backend(runtime.accelerator_backend()),
         )),
     });
     let upload_limit = api::batches::max_upload_bytes();

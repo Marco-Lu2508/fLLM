@@ -1376,6 +1376,74 @@ extern "C" {
         head_dim: c_int,
         scale: f32,
     ) -> c_int;
+    fn fllm_cuda_wan_rope_3d(
+        st: *mut RawStream,
+        x: *mut f32,
+        cos_t: *const f32,
+        sin_t: *const f32,
+        tokens: c_int,
+        heads: c_int,
+        head_dim: c_int,
+    ) -> c_int;
+    fn fllm_cuda_wan_attn_cross(
+        st: *mut RawStream,
+        out: *mut f32,
+        q: *const f32,
+        k: *const f32,
+        v: *const f32,
+        q_len: c_int,
+        kv_len: c_int,
+        heads: c_int,
+        kv_heads: c_int,
+        head_dim: c_int,
+        scale: f32,
+    ) -> c_int;
+    fn fllm_cuda_wan_rms_norm_channel(
+        st: *mut RawStream,
+        out: *mut f32,
+        x: *const f32,
+        gamma: *const f32,
+        channels: c_int,
+        spatial: c_int,
+        eps: f32,
+    ) -> c_int;
+    fn fllm_cuda_wan_causal_conv3d(
+        st: *mut RawStream,
+        out: *mut f32,
+        x: *const f32,
+        cache_in: *const f32,
+        w: *const f32,
+        bias: *const f32,
+        c_in: c_int,
+        t_in: c_int,
+        cache_t: c_int,
+        h: c_int,
+        wd: c_int,
+        c_out: c_int,
+        kt: c_int,
+        kh: c_int,
+        kw: c_int,
+        stride_t: c_int,
+        pad_t: c_int,
+        pad_h: c_int,
+        pad_w: c_int,
+        t_out: c_int,
+    ) -> c_int;
+    fn fllm_cuda_wan_modulate_token(
+        st: *mut RawStream,
+        out: *mut f32,
+        x: *const f32,
+        scale: *const f32,
+        shift: *const f32,
+        count: usize,
+    ) -> c_int;
+    fn fllm_cuda_wan_gate_residual_token(
+        st: *mut RawStream,
+        x: *mut f32,
+        branch: *const f32,
+        gate: *const f32,
+        count: usize,
+    ) -> c_int;
 
 fn fllm_cuda_attention(
         st: *mut RawStream,
@@ -8769,6 +8837,176 @@ impl Stream for CudaStream {
                 to_c(kv_heads, "kv_heads")?,
                 to_c(head_dim, "head_dim")?,
                 scale,
+            )
+        })
+    }
+
+    fn wan_rope_3d(
+        &mut self,
+        x: &mut DeviceBuffer,
+        cos_t: &DeviceBuffer,
+        sin_t: &DeviceBuffer,
+        tokens: usize,
+        heads: usize,
+        head_dim: usize,
+    ) -> Result<(), BackendError> {
+        check(unsafe {
+            fllm_cuda_wan_rope_3d(
+                self.raw,
+                dev_ptr(x)?.cast(),
+                dev_ptr(cos_t)?.cast(),
+                dev_ptr(sin_t)?.cast(),
+                to_c(tokens, "tokens")?,
+                to_c(heads, "heads")?,
+                to_c(head_dim, "head_dim")?,
+            )
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn wan_attn_cross(
+        &mut self,
+        out: &mut DeviceBuffer,
+        q: &DeviceBuffer,
+        k: &DeviceBuffer,
+        v: &DeviceBuffer,
+        q_len: usize,
+        kv_len: usize,
+        heads: usize,
+        kv_heads: usize,
+        head_dim: usize,
+        scale: f32,
+    ) -> Result<(), BackendError> {
+        check(unsafe {
+            fllm_cuda_wan_attn_cross(
+                self.raw,
+                dev_ptr(out)?.cast(),
+                dev_ptr(q)?.cast(),
+                dev_ptr(k)?.cast(),
+                dev_ptr(v)?.cast(),
+                to_c(q_len, "q_len")?,
+                to_c(kv_len, "kv_len")?,
+                to_c(heads, "heads")?,
+                to_c(kv_heads, "kv_heads")?,
+                to_c(head_dim, "head_dim")?,
+                scale,
+            )
+        })
+    }
+
+    fn wan_rms_norm_channel(
+        &mut self,
+        out: &mut DeviceBuffer,
+        x: &DeviceBuffer,
+        gamma: &DeviceBuffer,
+        channels: usize,
+        spatial: usize,
+        eps: f32,
+    ) -> Result<(), BackendError> {
+        check(unsafe {
+            fllm_cuda_wan_rms_norm_channel(
+                self.raw,
+                dev_ptr(out)?.cast(),
+                dev_ptr(x)?.cast(),
+                dev_ptr(gamma)?.cast(),
+                to_c(channels, "channels")?,
+                to_c(spatial, "spatial")?,
+                eps,
+            )
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn wan_causal_conv3d(
+        &mut self,
+        out: &mut DeviceBuffer,
+        x: &DeviceBuffer,
+        cache_in: Option<&DeviceBuffer>,
+        weight: &DeviceBuffer,
+        bias: Option<&DeviceBuffer>,
+        c_in: usize,
+        t_in: usize,
+        cache_t: usize,
+        h: usize,
+        w: usize,
+        c_out: usize,
+        kt: usize,
+        kh: usize,
+        kw: usize,
+        stride_t: usize,
+        pad_t: usize,
+        pad_h: usize,
+        pad_w: usize,
+        t_out: usize,
+    ) -> Result<(), BackendError> {
+        let cache_ptr = match cache_in {
+            Some(b) if cache_t > 0 => dev_ptr(b)?.cast(),
+            _ => std::ptr::null(),
+        };
+        let bias_ptr = match bias {
+            Some(b) => dev_ptr(b)?.cast(),
+            None => std::ptr::null(),
+        };
+        check(unsafe {
+            fllm_cuda_wan_causal_conv3d(
+                self.raw,
+                dev_ptr(out)?.cast(),
+                dev_ptr(x)?.cast(),
+                cache_ptr,
+                dev_ptr(weight)?.cast(),
+                bias_ptr,
+                to_c(c_in, "c_in")?,
+                to_c(t_in, "t_in")?,
+                to_c(cache_t, "cache_t")?,
+                to_c(h, "h")?,
+                to_c(w, "w")?,
+                to_c(c_out, "c_out")?,
+                to_c(kt, "kt")?,
+                to_c(kh, "kh")?,
+                to_c(kw, "kw")?,
+                to_c(stride_t, "stride_t")?,
+                to_c(pad_t, "pad_t")?,
+                to_c(pad_h, "pad_h")?,
+                to_c(pad_w, "pad_w")?,
+                to_c(t_out, "t_out")?,
+            )
+        })
+    }
+
+    fn wan_modulate_token(
+        &mut self,
+        out: &mut DeviceBuffer,
+        x: &DeviceBuffer,
+        scale: &DeviceBuffer,
+        shift: &DeviceBuffer,
+        count: usize,
+    ) -> Result<(), BackendError> {
+        check(unsafe {
+            fllm_cuda_wan_modulate_token(
+                self.raw,
+                dev_ptr(out)?.cast(),
+                dev_ptr(x)?.cast(),
+                dev_ptr(scale)?.cast(),
+                dev_ptr(shift)?.cast(),
+                count,
+            )
+        })
+    }
+
+    fn wan_gate_residual_token(
+        &mut self,
+        x: &mut DeviceBuffer,
+        branch: &DeviceBuffer,
+        gate: &DeviceBuffer,
+        count: usize,
+    ) -> Result<(), BackendError> {
+        check(unsafe {
+            fllm_cuda_wan_gate_residual_token(
+                self.raw,
+                dev_ptr(x)?.cast(),
+                dev_ptr(branch)?.cast(),
+                dev_ptr(gate)?.cast(),
+                count,
             )
         })
     }

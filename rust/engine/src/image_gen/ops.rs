@@ -1620,6 +1620,364 @@ impl<'a> BackendSession<'a> {
             linear.weight.release_host();
         }
     }
+
+    /// Queries the backend's actual device memory footprint for a linear weight matrix.
+    pub fn device_linear_weight_bytes(&self, qt: QuantType, rows: usize, cols: usize) -> u64 {
+        self.state.backend.device_linear_weight_bytes(qt, rows, cols)
+    }
+
+    /// Device-resident in-place 3D pair/complex RoPE using cached `(cos, sin)` device vectors.
+    #[allow(clippy::too_many_arguments)]
+    pub fn wan_rope_3d_dev(
+        &mut self,
+        cos_key: &str,
+        sin_key: &str,
+        cos_host: &[f32],
+        sin_host: &[f32],
+        x: &mut DeviceBuffer,
+        tokens: usize,
+        heads: usize,
+        head_dim: usize,
+    ) -> Result<(), String> {
+        self.ensure_vec(cos_key, cos_host)?;
+        self.ensure_vec(sin_key, sin_host)?;
+        let c_buf = self.state.vectors.get(cos_key).unwrap();
+        let s_buf = self.state.vectors.get(sin_key).unwrap();
+        match self
+            .state
+            .stream
+            .wan_rope_3d(x, c_buf, s_buf, tokens, heads, head_dim)
+        {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                self.record_fallback(&format!("wan_rope_3d({e})"));
+                let mut xh = self.download_f32(x, tokens * heads * head_dim)?;
+                let half = head_dim / 2;
+                for tok in 0..tokens {
+                    for h in 0..heads {
+                        let base = (tok * heads + h) * head_dim;
+                        for i in 0..half {
+                            let c = cos_host[tok * half + i];
+                            let s = sin_host[tok * half + i];
+                            let x0 = xh[base + 2 * i];
+                            let x1 = xh[base + 2 * i + 1];
+                            xh[base + 2 * i] = x0 * c - x1 * s;
+                            xh[base + 2 * i + 1] = x0 * s + x1 * c;
+                        }
+                    }
+                }
+                self.state
+                    .stream
+                    .upload(x, f32_as_bytes(&xh))
+                    .map_err(|ue| format!("upload fallback: {ue}"))
+            }
+        }
+    }
+
+    /// Device-resident bidirectional cross-attention (`q_len != kv_len`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn wan_attn_cross_dev(
+        &mut self,
+        q: &DeviceBuffer,
+        k: &DeviceBuffer,
+        v: &DeviceBuffer,
+        q_len: usize,
+        kv_len: usize,
+        heads: usize,
+        kv_heads: usize,
+        head_dim: usize,
+        out: &mut DeviceBuffer,
+    ) -> Result<(), String> {
+        let scale = 1.0 / (head_dim as f32).sqrt();
+        match self.state.stream.wan_attn_cross(
+            out, q, k, v, q_len, kv_len, heads, kv_heads, head_dim, scale,
+        ) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                self.record_fallback(&format!("wan_attn_cross({e})"));
+                let qh = self.download_f32(q, q_len * heads * head_dim)?;
+                let kh = self.download_f32(k, kv_len * kv_heads * head_dim)?;
+                let vh = self.download_f32(v, kv_len * kv_heads * head_dim)?;
+                let gqa = heads / kv_heads;
+                let mut yh = vec![0.0f32; q_len * heads * head_dim];
+                for qi in 0..q_len {
+                    for h in 0..heads {
+                        let kh_i = h / gqa;
+                        let qv = &qh[(qi * heads + h) * head_dim..(qi * heads + h + 1) * head_dim];
+                        let dst = &mut yh[(qi * heads + h) * head_dim..(qi * heads + h + 1) * head_dim];
+                        let mut m = f32::NEG_INFINITY;
+                        let mut l = 0.0f32;
+                        for ki in 0..kv_len {
+                            let kv = &kh[(ki * kv_heads + kh_i) * head_dim..(ki * kv_heads + kh_i + 1) * head_dim];
+                            let score = dot_f32(qv, kv) * scale;
+                            let vv = &vh[(ki * kv_heads + kh_i) * head_dim..(ki * kv_heads + kh_i + 1) * head_dim];
+                            if score > m {
+                                let alpha = if m.is_finite() { (m - score).exp() } else { 0.0 };
+                                l = l * alpha + 1.0;
+                                m = score;
+                                for (d, &val) in dst.iter_mut().zip(vv.iter()) {
+                                    *d = *d * alpha + val;
+                                }
+                            } else {
+                                let p = (score - m).exp();
+                                l += p;
+                                for (d, &val) in dst.iter_mut().zip(vv.iter()) {
+                                    *d += p * val;
+                                }
+                            }
+                        }
+                        if l > 0.0 {
+                            let inv = 1.0 / l;
+                            for d in dst.iter_mut() {
+                                *d *= inv;
+                            }
+                        }
+                    }
+                }
+                self.state
+                    .stream
+                    .upload(out, f32_as_bytes(&yh))
+                    .map_err(|ue| format!("upload fallback: {ue}"))
+            }
+        }
+    }
+
+    /// Device-resident channel-first `WanRMS_norm` with cached `gamma`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn wan_rms_norm_channel_dev(
+        &mut self,
+        gamma_key: &str,
+        gamma_host: &[f32],
+        x: &DeviceBuffer,
+        channels: usize,
+        spatial: usize,
+        eps: f32,
+        out: &mut DeviceBuffer,
+    ) -> Result<(), String> {
+        self.ensure_vec(gamma_key, gamma_host)?;
+        let g_buf = self.state.vectors.get(gamma_key).unwrap();
+        match self
+            .state
+            .stream
+            .wan_rms_norm_channel(out, x, g_buf, channels, spatial, eps)
+        {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                self.record_fallback(&format!("wan_rms_norm_channel({e})"));
+                let xh = self.download_f32(x, channels * spatial)?;
+                let mut yh = vec![0.0f32; channels * spatial];
+                let sqrt_c = (channels as f32).sqrt();
+                for s in 0..spatial {
+                    let mut sq = 0.0f64;
+                    for c in 0..channels {
+                        let v = f64::from(xh[c * spatial + s]);
+                        sq += v * v;
+                    }
+                    let norm = sq.sqrt().max(f64::from(eps)) as f32;
+                    let scale = sqrt_c / norm;
+                    for c in 0..channels {
+                        yh[c * spatial + s] = xh[c * spatial + s] * scale * gamma_host[c];
+                    }
+                }
+                self.state
+                    .stream
+                    .upload(out, f32_as_bytes(&yh))
+                    .map_err(|ue| format!("upload fallback: {ue}"))
+            }
+        }
+    }
+
+    /// Device-resident causal 3D convolution with cached `weight`/`bias` and optional device `cache_in`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn wan_causal_conv3d_dev(
+        &mut self,
+        w_key: &str,
+        w_host: &[f32],
+        b_key: Option<&str>,
+        b_host: Option<&[f32]>,
+        x: &DeviceBuffer,
+        cache_in: Option<&DeviceBuffer>,
+        c_in: usize,
+        t_in: usize,
+        cache_t: usize,
+        h: usize,
+        w: usize,
+        c_out: usize,
+        kt: usize,
+        kh: usize,
+        kw: usize,
+        stride_t: usize,
+        pad_t: usize,
+        pad_h: usize,
+        pad_w: usize,
+        t_out: usize,
+        out: &mut DeviceBuffer,
+    ) -> Result<(), String> {
+        self.ensure_vec(w_key, w_host)?;
+        if let (Some(bk), Some(bh)) = (b_key, b_host) {
+            self.ensure_vec(bk, bh)?;
+        }
+        let w_buf = self.state.vectors.get(w_key).unwrap();
+        let b_buf = b_key.and_then(|bk| self.state.vectors.get(bk));
+        match self.state.stream.wan_causal_conv3d(
+            out, x, cache_in, w_buf, b_buf, c_in, t_in, cache_t, h, w, c_out, kt, kh, kw,
+            stride_t, pad_t, pad_h, pad_w, t_out,
+        ) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                self.record_fallback(&format!("wan_causal_conv3d({e})"));
+                let xh = self.download_f32(x, c_in * t_in * h * w)?;
+                let ch = match cache_in {
+                    Some(cb) if cache_t > 0 => self.download_f32(cb, c_in * cache_t * h * w)?,
+                    _ => Vec::new(),
+                };
+                let hw = h * w;
+                let thw_in = t_in * hw;
+                let thw_cache = cache_t * hw;
+                let front_zero = (2 * pad_t).saturating_sub(cache_t);
+                let k_khw = kh * kw;
+                let k_tkhw = kt * k_khw;
+                let mut yh = vec![0.0f32; c_out * t_out * hw];
+                for oc in 0..c_out {
+                    let b0 = b_host.map_or(0.0f32, |b| b[oc]);
+                    for ot in 0..t_out {
+                        for oh in 0..h {
+                            for ow in 0..w {
+                                let mut sum = b0;
+                                for ic in 0..c_in {
+                                    for dt in 0..kt {
+                                        let vt = ot * stride_t + dt;
+                                        if vt < front_zero {
+                                            continue;
+                                        }
+                                        let src_t = vt - front_zero;
+                                        let src = if src_t < cache_t {
+                                            &ch[ic * thw_cache + src_t * hw..ic * thw_cache + (src_t + 1) * hw]
+                                        } else {
+                                            let lt = src_t - cache_t;
+                                            if lt >= t_in {
+                                                continue;
+                                            }
+                                            &xh[ic * thw_in + lt * hw..ic * thw_in + (lt + 1) * hw]
+                                        };
+                                        for dh in 0..kh {
+                                            let ih_s = (oh + dh) as isize - pad_h as isize;
+                                            if ih_s < 0 || ih_s >= h as isize {
+                                                continue;
+                                            }
+                                            let ih = ih_s as usize;
+                                            for dw in 0..kw {
+                                                let iw_s = (ow + dw) as isize - pad_w as isize;
+                                                if iw_s < 0 || iw_s >= w as isize {
+                                                    continue;
+                                                }
+                                                let iw = iw_s as usize;
+                                                sum += src[ih * w + iw]
+                                                    * w_host[(oc * c_in + ic) * k_tkhw + dt * k_khw + dh * kw + dw];
+                                            }
+                                        }
+                                    }
+                                }
+                                yh[((oc * t_out + ot) * h + oh) * w + ow] = sum;
+                            }
+                        }
+                    }
+                }
+                self.state
+                    .stream
+                    .upload(out, f32_as_bytes(&yh))
+                    .map_err(|ue| format!("upload fallback: {ue}"))
+            }
+        }
+    }
+
+    /// Device-resident per-token AdaLN modulation: `out[i] = x[i] * (1 + scale[i]) + shift[i]`.
+    pub fn wan_modulate_token_dev(
+        &mut self,
+        out: &mut DeviceBuffer,
+        x: &DeviceBuffer,
+        scale: &DeviceBuffer,
+        shift: &DeviceBuffer,
+        count: usize,
+    ) -> Result<(), String> {
+        match self
+            .state
+            .stream
+            .wan_modulate_token(out, x, scale, shift, count)
+        {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                self.record_fallback(&format!("wan_modulate_token({e})"));
+                let xh = self.download_f32(x, count)?;
+                let sch = self.download_f32(scale, count)?;
+                let shh = self.download_f32(shift, count)?;
+                let yh: Vec<f32> = (0..count).map(|i| xh[i] * (1.0 + sch[i]) + shh[i]).collect();
+                self.state
+                    .stream
+                    .upload(out, f32_as_bytes(&yh))
+                    .map_err(|ue| format!("upload fallback: {ue}"))
+            }
+        }
+    }
+
+    /// Device-resident per-token gated residual: `x[i] += branch[i] * gate[i]`.
+    pub fn wan_gate_residual_token_dev(
+        &mut self,
+        x: &mut DeviceBuffer,
+        branch: &DeviceBuffer,
+        gate: &DeviceBuffer,
+        count: usize,
+    ) -> Result<(), String> {
+        match self
+            .state
+            .stream
+            .wan_gate_residual_token(x, branch, gate, count)
+        {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                self.record_fallback(&format!("wan_gate_residual_token({e})"));
+                let mut xh = self.download_f32(x, count)?;
+                let bh = self.download_f32(branch, count)?;
+                let gh = self.download_f32(gate, count)?;
+                for i in 0..count {
+                    xh[i] += bh[i] * gh[i];
+                }
+                self.state
+                    .stream
+                    .upload(x, f32_as_bytes(&xh))
+                    .map_err(|ue| format!("upload fallback: {ue}"))
+            }
+        }
+    }
+
+    /// Device-resident in-place broadcast row add using a cached host vector.
+    pub fn row_add_cached_dev(
+        &mut self,
+        b_key: &str,
+        b_host: &[f32],
+        x: &mut DeviceBuffer,
+        rows: usize,
+        dim: usize,
+    ) -> Result<(), String> {
+        self.ensure_vec(b_key, b_host)?;
+        let b_buf = self.state.vectors.get(b_key).unwrap();
+        match self.state.stream.row_add_broadcast(x, b_buf, rows, dim) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                self.record_fallback(&format!("row_add_broadcast({e})"));
+                let mut xh = self.download_f32(x, rows * dim)?;
+                for r in 0..rows {
+                    for (dst, &b) in xh[r * dim..(r + 1) * dim].iter_mut().zip(b_host.iter()) {
+                        *dst += b;
+                    }
+                }
+                self.state
+                    .stream
+                    .upload(x, f32_as_bytes(&xh))
+                    .map_err(|ue| format!("upload fallback: {ue}"))
+            }
+        }
+    }
 }
 
 /// Host payload storage that can be freed once a weight is resident on a non-host-sharing device.

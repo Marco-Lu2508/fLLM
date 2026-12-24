@@ -39,6 +39,7 @@ Rust crate licences are checked by `cargo deny` (`deny.toml`, workflow `supply-c
 | Intel oneAPI DPC++ / SYCL runtime | Apache-2.0 with LLVM exceptions (compiler), Intel EULA (runtime redistributables) | none | build tool, not distributed; redistribution not examined (see below) |
 | NVIDIA CUDA toolkit | NVIDIA CUDA EULA | none | build tool; the release binary links the static CUDA runtime, the driver is the user's |
 | Hugging Face `diffusers` (`ZImagePipeline`, `ZImageTransformer2DModel`, `FlowMatchEulerDiscreteScheduler`, `AutoencoderKL`) | Apache-2.0 | `vLLM-Apache-2.0.txt` (standard Apache-2.0 text) | adapted into pure Rust (`rust/engine/src/image_gen/{z_image,scheduler,vae}.rs`), Apache-2.0 header kept |
+| Hugging Face `diffusers` (`WanPipeline`, `WanTransformer3DModel`, `UniPCMultistepScheduler`, `AutoencoderKLWan`) | Apache-2.0 | `vLLM-Apache-2.0.txt` (standard Apache-2.0 text) | adapted into pure Rust (`rust/engine/src/video_gen/{wan_transformer,scheduler,wan_vae}.rs`), Apache-2.0 header kept |
 
 ### ggml / llama.cpp: GGUF layouts, dequantization and codebooks
 

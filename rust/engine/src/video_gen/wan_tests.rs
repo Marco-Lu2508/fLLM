@@ -1,0 +1,615 @@
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use fllm_checkpoint::safetensors;
+
+use crate::backend::cpu::CpuBackend;
+use crate::backend::{
+    AttentionParams, Backend, BackendCapabilities, BackendError, DeviceBuffer, DeviceKvCache,
+    DeviceWeight, QuantType, RopeParams, SamplingParams, Stream,
+};
+use crate::image_gen::loader::tensor_to_f32;
+use crate::image_gen::ops::{BackendSession, DeviceState, DeviceTracker};
+use crate::image_gen::t5_encoder::T5Encoder;
+use crate::image_gen::WeightQuant;
+
+use super::scheduler::{UniPcConfig, UniPcScheduler};
+use super::wan_tokenizer::WanTokenizer;
+use super::wan_transformer::{compute_wan_rope_3d, WanTransformer};
+use super::wan_vae::WanVae;
+use super::{missing_video_model_error, VideoPipeline, WanPipeline};
+
+fn fixture_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("testdata/wan21_tiny")
+}
+
+fn load_ref_f32() -> BTreeMap<String, Vec<f32>> {
+    let path = fixture_dir().join("reference/reference.safetensors");
+    let list = safetensors::read_file(&path).expect("read reference.safetensors");
+    let mut out = BTreeMap::new();
+    for t in list {
+        if t.dtype == "F32" || t.dtype == "F16" || t.dtype == "BF16" {
+            let vals = tensor_to_f32(&t).expect("tensor_to_f32");
+            out.insert(t.name, vals);
+        }
+    }
+    out
+}
+
+fn load_ref_i32(name: &str) -> Vec<i32> {
+    let path = fixture_dir().join("reference/reference.safetensors");
+    let list = safetensors::read_file(&path).expect("read reference.safetensors");
+    let t = list.into_iter().find(|t| t.name == name).expect(name);
+    t.payload
+        .as_slice()
+        .chunks_exact(4)
+        .map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        .collect()
+}
+
+fn load_ref_i64(name: &str) -> Vec<i64> {
+    let path = fixture_dir().join("reference/reference.safetensors");
+    let list = safetensors::read_file(&path).expect("read reference.safetensors");
+    let t = list.into_iter().find(|t| t.name == name).expect(name);
+    t.payload
+        .as_slice()
+        .chunks_exact(8)
+        .map(|b| i64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]))
+        .collect()
+}
+
+fn max_rel_err(got: &[f32], want: &[f32]) -> (f32, f32) {
+    assert_eq!(got.len(), want.len(), "length mismatch: {} vs {}", got.len(), want.len());
+    let mut max_abs = 0.0f32;
+    let mut max_rel = 0.0f32;
+    for (&g, &w) in got.iter().zip(want.iter()) {
+        let ae = (g - w).abs();
+        let re = ae / w.abs().max(1e-2);
+        if ae > max_abs {
+            max_abs = ae;
+        }
+        if re > max_rel {
+            max_rel = re;
+        }
+    }
+    (max_abs, max_rel)
+}
+
+#[test]
+fn wan_umt5_matches_diffusers_fixture() {
+    let dir = fixture_dir();
+    let refs = load_ref_f32();
+    let ids: Vec<u32> = load_ref_i32("umt5_input_ids").iter().map(|&x| x as u32).collect();
+    let mask: Vec<bool> = load_ref_i32("umt5_attention_mask").iter().map(|&x| x != 0).collect();
+
+    let te = T5Encoder::load(&dir.join("text_encoder"), WeightQuant::F32).expect("load UMT5");
+    assert!(te.is_umt5(), "fixture text_encoder must be detected as UMT5");
+    let backend: Arc<dyn Backend> = Arc::new(CpuBackend::new());
+    let mut state = DeviceState::open(backend, "cpu").unwrap();
+    let tracker = Mutex::new(DeviceTracker::new("cpu"));
+    let got = {
+        let mut session = BackendSession::new(&mut state, &tracker);
+        te.encode_masked_with_session(&ids, &mask, Some(&mut session))
+            .expect("UMT5 encode")
+    };
+    let (ae, re) = max_rel_err(&got, &refs["umt5_hidden_wan"]);
+    assert!(re <= 1e-4, "UMT5 mismatch: max_abs={ae:.3e} max_rel={re:.3e}");
+}
+
+#[test]
+fn wan_scheduler_matches_diffusers_fixture() {
+    let dir = fixture_dir();
+    let refs = load_ref_f32();
+    let cfg = UniPcConfig::from_dir(&dir.join("scheduler")).expect("scheduler config");
+    let mut sch = UniPcScheduler::new(cfg);
+    sch.set_timesteps(4).expect("set_timesteps");
+
+    let (ae_s, re_s) = max_rel_err(&sch.sigmas, &refs["sched_sigmas"]);
+    assert!(re_s <= 1e-4, "sigmas mismatch: max_abs={ae_s:.3e} max_rel={re_s:.3e}");
+    assert_eq!(sch.timesteps, load_ref_i64("sched_timesteps"), "timesteps mismatch");
+
+    let mut sample = refs["sched_latents_init"].clone();
+    let n = sample.len();
+    let model_outs = &refs["sched_model_outs"];
+    let want_outs = &refs["sched_step_outs"];
+    for i in 0..4 {
+        sample = sch.step(&model_outs[i * n..(i + 1) * n], &sample).expect("step");
+        let (ae, re) = max_rel_err(&sample, &want_outs[i * n..(i + 1) * n]);
+        assert!(re <= 1e-4, "scheduler step {i} mismatch: max_abs={ae:.3e} max_rel={re:.3e}");
+    }
+}
+
+#[test]
+fn wan_rope_3d_matches_diffusers_fixture() {
+    let dir = fixture_dir();
+    let refs = load_ref_f32();
+    let tr = WanTransformer::load(&dir, WeightQuant::F32, "test.tr").expect("load transformer");
+    let rope = compute_wan_rope_3d(&tr.config, 3, 4, 4).expect("rope");
+    let hd = tr.config.attention_head_dim;
+    let half = hd / 2;
+    let mut cos_full = Vec::with_capacity(rope.tokens * hd);
+    let mut sin_full = Vec::with_capacity(rope.tokens * hd);
+    for t in 0..rope.tokens {
+        for i in 0..half {
+            let c = rope.cos_half[t * half + i];
+            let s = rope.sin_half[t * half + i];
+            cos_full.extend_from_slice(&[c, c]);
+            sin_full.extend_from_slice(&[s, s]);
+        }
+    }
+    let (ae_c, re_c) = max_rel_err(&cos_full, &refs["tr_rot_cos"]);
+    let (ae_s, re_s) = max_rel_err(&sin_full, &refs["tr_rot_sin"]);
+    assert!(re_c <= 1e-5, "rot_cos mismatch: max_abs={ae_c:.3e} max_rel={re_c:.3e}");
+    assert!(re_s <= 1e-5, "rot_sin mismatch: max_abs={ae_s:.3e} max_rel={re_s:.3e}");
+}
+
+#[test]
+fn wan_transformer_step_matches_diffusers_fixture() {
+    let dir = fixture_dir();
+    let refs = load_ref_f32();
+    let tr = WanTransformer::load(&dir, WeightQuant::F32, "test.tr").expect("load transformer");
+    let ts = load_ref_i64("tr_timestep")[0] as f32;
+    let lat = &refs["tr_latents"];
+    let enc = &refs["tr_enc_hidden"];
+    let want = &refs["tr_out"];
+
+    let cpu_out = tr.forward_cpu(lat, 3, 4, 4, ts, enc, 6).expect("forward_cpu");
+    let (ae, re) = max_rel_err(&cpu_out, want);
+    assert!(re <= 1e-4, "transformer CPU mismatch: max_abs={ae:.3e} max_rel={re:.3e}");
+
+    let backend: Arc<dyn Backend> = Arc::new(CpuBackend::new());
+    let mut state = DeviceState::open(backend, "cpu").unwrap();
+    let tracker = Mutex::new(DeviceTracker::new("cpu"));
+    let rope = compute_wan_rope_3d(&tr.config, 3, 4, 4).unwrap();
+    let dev_out = {
+        let mut session = BackendSession::new(&mut state, &tracker);
+        let ckv = tr.cache_cross_kv_dev(&mut session, enc, 6).expect("cache kv");
+        let o = tr
+            .forward_dev_with_cached_kv(&mut session, lat, 3, 4, 4, ts, &rope, &ckv)
+            .expect("forward_dev");
+        ckv.release(&mut session);
+        o
+    };
+    let (ae_d, re_d) = max_rel_err(&dev_out, want);
+    assert!(re_d <= 1e-4, "transformer dev mismatch: max_abs={ae_d:.3e} max_rel={re_d:.3e}");
+}
+
+#[test]
+fn wan_vae_decode_multichunk_matches_diffusers_fixture() {
+    let dir = fixture_dir();
+    let refs = load_ref_f32();
+    let vae = WanVae::load_decoder(&dir).expect("load VAE");
+    let z = &refs["vae_latents_norm"];
+    let want = &refs["vae_decoded"];
+
+    let cpu_out = vae.decode_cpu(z, 3, 4, 4, false);
+    let (ae, re) = max_rel_err(&cpu_out, want);
+    assert!(re <= 1e-4, "VAE CPU mismatch: max_abs={ae:.3e} max_rel={re:.3e}");
+
+    let backend: Arc<dyn Backend> = Arc::new(CpuBackend::new());
+    let mut state = DeviceState::open(backend, "cpu").unwrap();
+    let tracker = Mutex::new(DeviceTracker::new("cpu"));
+    let dev_out = {
+        let mut session = BackendSession::new(&mut state, &tracker);
+        vae.decode_dev(&mut session, z, 3, 4, 4, false).expect("decode_dev")
+    };
+    let (ae_d, re_d) = max_rel_err(&dev_out, want);
+    assert!(re_d <= 1e-4, "VAE dev mismatch: max_abs={ae_d:.3e} max_rel={re_d:.3e}");
+}
+
+#[test]
+fn wan_full_pipeline_matches_diffusers_fixture() {
+    let dir = fixture_dir();
+    let refs = load_ref_f32();
+    let pos_ids: Vec<u32> = load_ref_i32("full_pos_ids").iter().map(|&x| x as u32).collect();
+    let neg_ids: Vec<u32> = load_ref_i32("full_neg_ids").iter().map(|&x| x as u32).collect();
+    let init = &refs["full_latents_init"];
+
+    let pipe = WanPipeline::load_dir(&dir, WeightQuant::F32).expect("load WanPipeline");
+    let backend: Arc<dyn Backend> = Arc::new(CpuBackend::new());
+    let mut state = DeviceState::open(backend, "cpu").unwrap();
+    let tracker = Mutex::new(DeviceTracker::new("cpu"));
+    let plan = pipe.plan_memory(8, 8, 5, None);
+    let cancel = AtomicBool::new(false);
+    let mut steps_seen = Vec::new();
+    let (lat_final, video, _timings) = pipe
+        .generate_raw_with_ids(
+            &pos_ids,
+            &neg_ids,
+            init,
+            3,
+            4,
+            4,
+            2,
+            3.5,
+            &plan,
+            &mut state,
+            &tracker,
+            &cancel,
+            &mut |p| steps_seen.push((p.stage, p.step)),
+        )
+        .expect("generate_raw_with_ids");
+    assert!(steps_seen.contains(&("denoise", 1)));
+    assert!(steps_seen.contains(&("denoise", 2)));
+
+    let (ae_l, re_l) = max_rel_err(&lat_final, &refs["full_latents_final"]);
+    assert!(re_l <= 1e-4, "full latents mismatch: max_abs={ae_l:.3e} max_rel={re_l:.3e}");
+    let (ae_v, re_v) = max_rel_err(&video, &refs["full_video"]);
+    assert!(re_v <= 1e-4, "full video mismatch: max_abs={ae_v:.3e} max_rel={re_v:.3e}");
+}
+
+#[derive(Default)]
+struct Counters {
+    uploads: AtomicUsize,
+    downloads: AtomicUsize,
+    weight_uploads: AtomicUsize,
+    live_bytes: AtomicUsize,
+    peak_bytes: AtomicUsize,
+    live_buffers: AtomicUsize,
+}
+
+impl Counters {
+    fn reset_io(&self) {
+        self.uploads.store(0, Ordering::Relaxed);
+        self.downloads.store(0, Ordering::Relaxed);
+        self.weight_uploads.store(0, Ordering::Relaxed);
+    }
+    fn add_live(&self, bytes: usize) {
+        let cur = self.live_bytes.fetch_add(bytes, Ordering::Relaxed) + bytes;
+        self.live_buffers.fetch_add(1, Ordering::Relaxed);
+        let mut prev = self.peak_bytes.load(Ordering::Relaxed);
+        while cur > prev {
+            match self
+                .peak_bytes
+                .compare_exchange_weak(prev, cur, Ordering::Relaxed, Ordering::Relaxed)
+            {
+                Ok(_) => break,
+                Err(p) => prev = p,
+            }
+        }
+    }
+    fn sub_live(&self, bytes: usize) {
+        self.live_bytes.fetch_sub(bytes, Ordering::Relaxed);
+        self.live_buffers.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+struct CountingBackend {
+    inner: CpuBackend,
+    c: Arc<Counters>,
+}
+
+struct CountingStream {
+    inner: Box<dyn Stream>,
+    c: Arc<Counters>,
+}
+
+impl Backend for CountingBackend {
+    fn name(&self) -> &str {
+        "counting-cpu"
+    }
+    fn device_id(&self) -> usize {
+        0
+    }
+    fn capabilities(&self) -> &BackendCapabilities {
+        self.inner.capabilities()
+    }
+    fn shares_host_memory(&self) -> bool {
+        false
+    }
+    fn allocate_buffer(&self, bytes: usize) -> Result<DeviceBuffer, BackendError> {
+        let b = self.inner.allocate_buffer(bytes)?;
+        self.c.add_live(b.capacity.max(b.size));
+        Ok(b)
+    }
+    fn free_buffer(&self, buffer: DeviceBuffer) -> Result<(), BackendError> {
+        self.c.sub_live(buffer.capacity.max(buffer.size));
+        self.inner.free_buffer(buffer)
+    }
+    fn upload_weight(
+        &self,
+        name: &str,
+        raw_bytes: &[u8],
+        quant_type: QuantType,
+        rows: usize,
+        cols: usize,
+        bias: Option<&[f32]>,
+    ) -> Result<DeviceWeight, BackendError> {
+        self.c.weight_uploads.fetch_add(1, Ordering::Relaxed);
+        let w = self.inner.upload_weight(name, raw_bytes, quant_type, rows, cols, bias)?;
+        self.c.add_live(w.buffer.capacity.max(w.buffer.size));
+        if let Some(ref b) = w.bias {
+            self.c.add_live(b.capacity.max(b.size));
+        }
+        Ok(w)
+    }
+    fn allocate_kv_cache(
+        &self,
+        num_layers: usize,
+        num_blocks: usize,
+        block_size: usize,
+        kv_heads: usize,
+        head_dim: usize,
+        value_dim: usize,
+        kv_kind: i32,
+    ) -> Result<DeviceKvCache, BackendError> {
+        self.inner.allocate_kv_cache(num_layers, num_blocks, block_size, kv_heads, head_dim, value_dim, kv_kind)
+    }
+    fn create_stream(&self) -> Result<Box<dyn Stream>, BackendError> {
+        Ok(Box::new(CountingStream {
+            inner: self.inner.create_stream()?,
+            c: Arc::clone(&self.c),
+        }))
+    }
+}
+
+impl Stream for CountingStream {
+    fn upload(&mut self, dst: &mut DeviceBuffer, data: &[u8]) -> Result<(), BackendError> {
+        self.c.uploads.fetch_add(1, Ordering::Relaxed);
+        self.inner.upload(dst, data)
+    }
+    fn download(&mut self, dst: &mut [u8], src: &DeviceBuffer) -> Result<(), BackendError> {
+        self.c.downloads.fetch_add(1, Ordering::Relaxed);
+        self.inner.download(dst, src)
+    }
+    fn copy_buffer(&mut self, dst: &mut DeviceBuffer, src: &DeviceBuffer) -> Result<(), BackendError> {
+        self.inner.copy_buffer(dst, src)
+    }
+    fn copy_range(&mut self, dst: &mut DeviceBuffer, doff: usize, src: &DeviceBuffer, soff: usize, len: usize) -> Result<(), BackendError> {
+        self.inner.copy_range(dst, doff, src, soff, len)
+    }
+    fn synchronize(&mut self) -> Result<(), BackendError> {
+        self.inner.synchronize()
+    }
+    fn embedding_lookup(&mut self, out: &mut DeviceBuffer, ids: &[i64], table: &DeviceWeight) -> Result<(), BackendError> {
+        self.inner.embedding_lookup(out, ids, table)
+    }
+    fn rms_norm(&mut self, out: &mut DeviceBuffer, x: &DeviceBuffer, w: &DeviceBuffer, eps: f32) -> Result<(), BackendError> {
+        self.inner.rms_norm(out, x, w, eps)
+    }
+    fn layer_norm(&mut self, out: &mut DeviceBuffer, x: &DeviceBuffer, w: &DeviceBuffer, b: Option<&DeviceBuffer>, eps: f32) -> Result<(), BackendError> {
+        self.inner.layer_norm(out, x, w, b, eps)
+    }
+    fn rope(&mut self, q: &mut DeviceBuffer, k: &mut DeviceBuffer, pos: &[usize], p: &RopeParams) -> Result<(), BackendError> {
+        self.inner.rope(q, k, pos, p)
+    }
+    fn quantized_linear(&mut self, out: &mut DeviceBuffer, x: &DeviceBuffer, w: &DeviceWeight, bias: Option<&DeviceBuffer>) -> Result<(), BackendError> {
+        self.inner.quantized_linear(out, x, w, bias)
+    }
+    fn swiglu(&mut self, out: &mut DeviceBuffer, gate: &DeviceBuffer, up: &DeviceBuffer) -> Result<(), BackendError> {
+        self.inner.swiglu(out, gate, up)
+    }
+    fn geglu(&mut self, out: &mut DeviceBuffer, gate: &DeviceBuffer, up: &DeviceBuffer) -> Result<(), BackendError> {
+        self.inner.geglu(out, gate, up)
+    }
+    fn activation(&mut self, out: &mut DeviceBuffer, x: &DeviceBuffer, mode: i32) -> Result<(), BackendError> {
+        self.inner.activation(out, x, mode)
+    }
+    fn residual_add(&mut self, x: &mut DeviceBuffer, branch: &DeviceBuffer, scale: f32) -> Result<(), BackendError> {
+        self.inner.residual_add(x, branch, scale)
+    }
+    fn adaln_modulate(&mut self, out: &mut DeviceBuffer, x: &DeviceBuffer, scale: &DeviceBuffer, rows: usize, dim: usize) -> Result<(), BackendError> {
+        self.inner.adaln_modulate(out, x, scale, rows, dim)
+    }
+    fn row_add_broadcast(&mut self, x: &mut DeviceBuffer, bias: &DeviceBuffer, rows: usize, dim: usize) -> Result<(), BackendError> {
+        self.inner.row_add_broadcast(x, bias, rows, dim)
+    }
+    fn row_gate_residual(&mut self, x: &mut DeviceBuffer, branch: &DeviceBuffer, gate: &DeviceBuffer, rows: usize, dim: usize) -> Result<(), BackendError> {
+        self.inner.row_gate_residual(x, branch, gate, rows, dim)
+    }
+    fn attn_encoder(&mut self, out: &mut DeviceBuffer, q: &DeviceBuffer, k: &DeviceBuffer, v: &DeviceBuffer, cu: &[i32], b: usize, total: usize, h: usize, kh: usize, d: usize, sc: f32, win: Option<usize>, glob: Option<&[i32]>) -> Result<(), BackendError> {
+        self.inner.attn_encoder(out, q, k, v, cu, b, total, h, kh, d, sc, win, glob)
+    }
+    fn attn_bias(&mut self, out: &mut DeviceBuffer, q: &DeviceBuffer, k: &DeviceBuffer, v: &DeviceBuffer, bias: &DeviceBuffer, seq: usize, h: usize, kh: usize, d: usize, sc: f32) -> Result<(), BackendError> {
+        self.inner.attn_bias(out, q, k, v, bias, seq, h, kh, d, sc)
+    }
+    fn wan_rope_3d(&mut self, x: &mut DeviceBuffer, cos_t: &DeviceBuffer, sin_t: &DeviceBuffer, tok: usize, h: usize, d: usize) -> Result<(), BackendError> {
+        self.inner.wan_rope_3d(x, cos_t, sin_t, tok, h, d)
+    }
+    fn wan_attn_cross(&mut self, out: &mut DeviceBuffer, q: &DeviceBuffer, k: &DeviceBuffer, v: &DeviceBuffer, ql: usize, kl: usize, h: usize, kh: usize, d: usize, sc: f32) -> Result<(), BackendError> {
+        self.inner.wan_attn_cross(out, q, k, v, ql, kl, h, kh, d, sc)
+    }
+    fn wan_rms_norm_channel(&mut self, out: &mut DeviceBuffer, x: &DeviceBuffer, g: &DeviceBuffer, c: usize, s: usize, eps: f32) -> Result<(), BackendError> {
+        self.inner.wan_rms_norm_channel(out, x, g, c, s, eps)
+    }
+    fn wan_causal_conv3d(&mut self, out: &mut DeviceBuffer, x: &DeviceBuffer, cache_in: Option<&DeviceBuffer>, w: &DeviceBuffer, bias: Option<&DeviceBuffer>, ci: usize, ti: usize, ct: usize, h: usize, wd: usize, co: usize, kt: usize, kh: usize, kw: usize, st: usize, pt: usize, ph: usize, pw: usize, to: usize) -> Result<(), BackendError> {
+        self.inner.wan_causal_conv3d(out, x, cache_in, w, bias, ci, ti, ct, h, wd, co, kt, kh, kw, st, pt, ph, pw, to)
+    }
+    fn wan_modulate_token(&mut self, out: &mut DeviceBuffer, x: &DeviceBuffer, sc: &DeviceBuffer, sh: &DeviceBuffer, n: usize) -> Result<(), BackendError> {
+        self.inner.wan_modulate_token(out, x, sc, sh, n)
+    }
+    fn wan_gate_residual_token(&mut self, x: &mut DeviceBuffer, b: &DeviceBuffer, g: &DeviceBuffer, n: usize) -> Result<(), BackendError> {
+        self.inner.wan_gate_residual_token(x, b, g, n)
+    }
+    fn attention_paged(&mut self, o: &mut DeviceBuffer, q: &DeviceBuffer, kv: &DeviceKvCache, bt: &[i64], l: &[i64], li: usize, p: &AttentionParams) -> Result<(), BackendError> {
+        self.inner.attention_paged(o, q, kv, bt, l, li, p)
+    }
+    fn kv_cache_write(&mut self, kv: &DeviceKvCache, li: usize, s: &[usize], k: &DeviceBuffer, v: &DeviceBuffer) -> Result<(), BackendError> {
+        self.inner.kv_cache_write(kv, li, s, k, v)
+    }
+    fn moe_route(&mut self, w: &mut DeviceBuffer, idx: &mut DeviceBuffer, l: &DeviceBuffer, e: usize, k: usize) -> Result<(), BackendError> {
+        self.inner.moe_route(w, idx, l, e, k)
+    }
+    fn moe_expert_gemm(&mut self, o: &mut DeviceBuffer, x: &DeviceBuffer, ew: &[DeviceWeight], idx: &DeviceBuffer, wb: &DeviceBuffer, k: usize) -> Result<(), BackendError> {
+        self.inner.moe_expert_gemm(o, x, ew, idx, wb, k)
+    }
+    fn sampling_logits(&mut self, ids: &mut [u32], l: &DeviceBuffer, p: &SamplingParams) -> Result<(), BackendError> {
+        self.inner.sampling_logits(ids, l, p)
+    }
+}
+
+#[test]
+fn wan_counting_backend_constant_transfers_offload_and_no_leaks() {
+    let dir = fixture_dir();
+    let refs = load_ref_f32();
+    let tr = WanTransformer::load(&dir, WeightQuant::F32, "cnt.tr").expect("load tr");
+    let rope = compute_wan_rope_3d(&tr.config, 3, 4, 4).unwrap();
+    let c = Arc::new(Counters::default());
+    let backend: Arc<dyn Backend> = Arc::new(CountingBackend {
+        inner: CpuBackend::new(),
+        c: Arc::clone(&c),
+    });
+    let mut state = DeviceState::open(backend, "counting-cpu").unwrap();
+    let tracker = Mutex::new(DeviceTracker::new("counting-cpu"));
+    {
+        let mut session = BackendSession::new(&mut state, &tracker);
+        let ckv = tr.cache_cross_kv_dev(&mut session, &refs["tr_enc_hidden"], 6).unwrap();
+        let _ = tr
+            .forward_dev_with_cached_kv(&mut session, &refs["tr_latents"], 3, 4, 4, 500.0, &rope, &ckv)
+            .unwrap();
+        c.reset_io();
+        let _ = tr
+            .forward_dev_with_cached_kv(&mut session, &refs["tr_latents"], 3, 4, 4, 250.0, &rope, &ckv)
+            .unwrap();
+        assert_eq!(c.weight_uploads.load(Ordering::Relaxed), 0, "second step must upload 0 weights");
+        assert_eq!(c.uploads.load(Ordering::Relaxed), 2, "constant 2 uploads per step (latents + packed mod)");
+        assert_eq!(c.downloads.load(Ordering::Relaxed), 1, "constant 1 download per step");
+        ckv.release(&mut session);
+        session.release_prefix("cnt.tr");
+    }
+    state.end_request();
+    drop(state);
+    assert_eq!(c.live_buffers.load(Ordering::Relaxed), 0, "every device buffer must be freed");
+    assert_eq!(c.live_bytes.load(Ordering::Relaxed), 0, "zero leaked bytes at end");
+}
+
+#[test]
+fn wan_counting_backend_offload_and_cancel() {
+    let dir = fixture_dir();
+    let refs = load_ref_f32();
+    let pos_ids: Vec<u32> = load_ref_i32("full_pos_ids").iter().map(|&x| x as u32).collect();
+    let neg_ids: Vec<u32> = load_ref_i32("full_neg_ids").iter().map(|&x| x as u32).collect();
+    let pipe = WanPipeline::load_dir(&dir, WeightQuant::F32).expect("load WanPipeline");
+    let c = Arc::new(Counters::default());
+    let backend: Arc<dyn Backend> = Arc::new(CountingBackend {
+        inner: CpuBackend::new(),
+        c: Arc::clone(&c),
+    });
+    let mut state = DeviceState::open(backend, "counting-cpu").unwrap();
+    let tracker = Mutex::new(DeviceTracker::new("counting-cpu"));
+
+    let plan = pipe.plan_memory(8, 8, 5, Some(1));
+    assert!(plan.offload_text_encoder);
+    assert!(plan.offload_transformer);
+
+    let cancel = AtomicBool::new(false);
+    let _ = pipe
+        .generate_raw_with_ids(
+            &pos_ids,
+            &neg_ids,
+            &refs["full_latents_init"],
+            3,
+            4,
+            4,
+            2,
+            3.5,
+            &plan,
+            &mut state,
+            &tracker,
+            &cancel,
+            &mut |_| {},
+        )
+        .expect("offloaded run");
+    assert_eq!(state.cached_weight_count(), 0, "offload must free all component weights");
+    assert_eq!(state.scratch_count(), 0, "end_request frees unused scratch");
+
+    let pre_cancel = AtomicBool::new(true);
+    let err = pipe
+        .generate_raw_with_ids(
+            &pos_ids,
+            &neg_ids,
+            &refs["full_latents_init"],
+            3,
+            4,
+            4,
+            2,
+            3.5,
+            &plan,
+            &mut state,
+            &tracker,
+            &pre_cancel,
+            &mut |_| {},
+        )
+        .unwrap_err();
+    assert!(err.contains("cancelled"), "unexpected cancel err: {err}");
+    drop(state);
+    assert_eq!(c.live_buffers.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn wan_negative_errors_and_weight_mutation() {
+    let err = missing_video_model_error(Some("/nonexistent/wan"));
+    assert!(err.contains("/nonexistent/wan") && err.contains("no built-in placeholder"));
+    assert!(WanPipeline::load_dir(Path::new("/nonexistent/wan"), WeightQuant::F32).is_err());
+
+    let src = fixture_dir();
+    let tmp = std::env::temp_dir().join(format!("fllm_wan_mut_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    fn copy_dir(a: &Path, b: &Path) {
+        std::fs::create_dir_all(b).unwrap();
+        for e in std::fs::read_dir(a).unwrap() {
+            let e = e.unwrap();
+            let dst = b.join(e.file_name());
+            if e.file_type().unwrap().is_dir() {
+                copy_dir(&e.path(), &dst);
+            } else {
+                std::fs::copy(e.path(), dst).unwrap();
+            }
+        }
+    }
+    copy_dir(&src, &tmp);
+
+    let refs = load_ref_f32();
+    let pos_ids: Vec<u32> = load_ref_i32("full_pos_ids").iter().map(|&x| x as u32).collect();
+    let neg_ids: Vec<u32> = load_ref_i32("full_neg_ids").iter().map(|&x| x as u32).collect();
+    let run_once = |d: &Path| -> Vec<f32> {
+        let pipe = WanPipeline::load_dir(d, WeightQuant::F32).unwrap();
+        let backend: Arc<dyn Backend> = Arc::new(CpuBackend::new());
+        let mut state = DeviceState::open(backend, "cpu").unwrap();
+        let tracker = Mutex::new(DeviceTracker::new("cpu"));
+        let plan = pipe.plan_memory(8, 8, 5, None);
+        let cancel = AtomicBool::new(false);
+        pipe.generate_raw_with_ids(
+            &pos_ids, &neg_ids, &refs["full_latents_init"], 3, 4, 4, 2, 3.5, &plan, &mut state, &tracker, &cancel, &mut |_| {},
+        )
+        .unwrap()
+        .1
+    };
+    let baseline = run_once(&tmp);
+
+    for rel in [
+        "text_encoder/model.safetensors",
+        "transformer/diffusion_pytorch_model.safetensors",
+        "vae/diffusion_pytorch_model.safetensors",
+    ] {
+        let p = tmp.join(rel);
+        let orig = std::fs::read(&p).unwrap();
+        let hdr_len = u64::from_le_bytes(orig[0..8].try_into().unwrap()) as usize;
+        let data_off = 8 + hdr_len;
+        let mut mod_bytes = orig.clone();
+        let v = f32::from_le_bytes(mod_bytes[data_off..data_off + 4].try_into().unwrap());
+        let nv = v + 0.25;
+        mod_bytes[data_off..data_off + 4].copy_from_slice(&nv.to_le_bytes());
+        std::fs::write(&p, &mod_bytes).unwrap();
+        let mutated = run_once(&tmp);
+        std::fs::write(&p, &orig).unwrap();
+        let diff: f32 = baseline
+            .iter()
+            .zip(mutated.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0, f32::max);
+        assert!(diff > 1e-5, "mutating {rel} did not change output (max diff={diff})");
+    }
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn wan_tokenizer_loads_fixture() {
+    let tok = WanTokenizer::load(&fixture_dir().join("tokenizer")).expect("load WanTokenizer");
+    let (ids, mask) = tok.encode("hello   world", 6).expect("encode");
+    assert_eq!(ids.len(), 6);
+    assert_eq!(mask.len(), 6);
+    assert!(ids.contains(&tok.eos_id));
+}

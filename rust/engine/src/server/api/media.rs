@@ -242,15 +242,171 @@ pub(in crate::server) async fn images_generations(
     }
 }
 
-/// `POST /v1/videos/generations`: honestly reports that video generation is not implemented yet.
+/// Sets `flag` to true if dropped before `disarm()` — used to stop video generation when an HTTP client disconnects.
+struct CancelOnDrop {
+    flag: Arc<std::sync::atomic::AtomicBool>,
+    armed: bool,
+}
+
+impl CancelOnDrop {
+    fn new(flag: Arc<std::sync::atomic::AtomicBool>) -> Self {
+        Self { flag, armed: true }
+    }
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        if self.armed {
+            self.flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+/// `POST /v1/videos/generations`: pure-Rust video generation using real Wan checkpoints.
+/// Writes MJPEG in RIFF AVI (`response_format: "avi"`, default) or browser-playable lossless APNG (`"apng"`).
 pub(in crate::server) async fn videos_generations(
-    State(_state): State<Arc<AppState>>,
-    Json(_body): Json<Value>,
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<Value>,
 ) -> Response {
-    api_error(
-        StatusCode::NOT_IMPLEMENTED,
-        "video generation is not supported yet; fLLM removed the v0.2.5 placeholder renderer and does not implement a video diffusion model yet",
-    )
+    let prompt = body["prompt"].as_str().unwrap_or_default().trim().to_owned();
+    if prompt.is_empty() {
+        return api_error(StatusCode::BAD_REQUEST, "prompt is required");
+    }
+    let model = body["model"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    if model.is_none() {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            &crate::video_gen::missing_video_model_error(None),
+        );
+    }
+    let (width, height) = match parse_size(body["size"].as_str(), 832, 480) {
+        Ok(dims) => dims,
+        Err(msg) => return api_error(StatusCode::BAD_REQUEST, &msg),
+    };
+    let quant = match crate::image_gen::WeightQuant::parse_requested(body["quant"].as_str()) {
+        Ok(q) => q,
+        Err(msg) => return api_error(StatusCode::BAD_REQUEST, &msg),
+    };
+    let negative_prompt = body["negative_prompt"].as_str().unwrap_or_default().to_owned();
+    let num_frames = body["num_frames"].as_u64().unwrap_or(17) as usize;
+    let fps = body["fps"].as_u64().unwrap_or(16).clamp(1, 120) as u32;
+    let steps = body["steps"].as_u64().unwrap_or(20).clamp(1, 100) as usize;
+    let guidance_scale = body["guidance"]
+        .as_f64()
+        .or_else(|| body["guidance_scale"].as_f64())
+        .or_else(|| body["cfg_scale"].as_f64())
+        .unwrap_or(5.0) as f32;
+    let seed = body["seed"].as_u64();
+    let max_sequence_length = body["max_sequence_length"]
+        .as_u64()
+        .unwrap_or(512)
+        .clamp(1, 512) as usize;
+    let response_format = body["response_format"]
+        .as_str()
+        .unwrap_or("avi")
+        .to_ascii_lowercase();
+    let cache = Arc::clone(&state.video_cache);
+    let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut guard_drop = CancelOnDrop::new(Arc::clone(&cancel));
+    let cancel_worker = Arc::clone(&cancel);
+
+    let req = crate::video_gen::VideoRequest {
+        model,
+        prompt: prompt.clone(),
+        negative_prompt: negative_prompt.clone(),
+        width: width as usize,
+        height: height as usize,
+        num_frames,
+        fps,
+        steps,
+        guidance_scale,
+        seed,
+        quant,
+        response_format: response_format.clone(),
+        max_sequence_length,
+    };
+    if let Err(msg) = req.validate() {
+        guard_drop.disarm();
+        return api_error(StatusCode::BAD_REQUEST, &msg);
+    }
+
+    let res = tokio::task::spawn_blocking(move || -> Result<Value, String> {
+        let mut cache_guard = cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let out = crate::video_gen::generate_video_with_cache(
+            &mut cache_guard,
+            &req,
+            &cancel_worker,
+            &mut |p| {
+                if p.stage == "denoise" {
+                    tracing::info!(
+                        stage = p.stage,
+                        step = p.step,
+                        total_steps = p.total_steps,
+                        "video generation progress"
+                    );
+                } else {
+                    tracing::info!(stage = p.stage, "video generation stage");
+                }
+            },
+        )?;
+        let id = format!("vid_{}", new_id("gen"));
+        let ext = if out.container == "apng" { "png" } else { "avi" };
+        let file_name = format!("{id}.{ext}");
+        let file_path = media_dir().join(&file_name);
+        fs::write(&file_path, &out.bytes).map_err(|e| format!("save video: {e}"))?;
+        let url = format!("/api/studio/media/file/{file_name}");
+        let created = now_secs();
+        let meta = json!({
+            "id": id,
+            "kind": "video",
+            "prompt": prompt,
+            "negative_prompt": negative_prompt,
+            "width": out.width,
+            "height": out.height,
+            "num_frames": out.num_frames,
+            "fps": out.fps,
+            "steps": steps,
+            "guidance_scale": guidance_scale,
+            "seed": out.seed,
+            "family": out.family,
+            "container": out.container,
+            "mime_type": out.mime_type,
+            "weight_quant": out.weight_quant,
+            "device": out.device,
+            "cpu_fallbacks": out.cpu_fallbacks,
+            "stage_ms": out.timings.to_json(),
+            "vae_tiling": out.plan.vae_tiling,
+            "offload_text_encoder": out.plan.offload_text_encoder,
+            "offload_transformer": out.plan.offload_transformer,
+            "created": created,
+            "url": url,
+            "file": file_name,
+        });
+        write_meta(&id, &meta);
+        let mut obj = meta.clone();
+        if response_format == "b64_json" {
+            obj["b64_json"] = json!(base64::engine::general_purpose::STANDARD.encode(&out.bytes));
+        }
+        Ok(json!({
+            "created": created,
+            "data": [obj],
+        }))
+    })
+    .await;
+    guard_drop.disarm();
+
+    match res {
+        Ok(Ok(payload)) => Json(payload).into_response(),
+        Ok(Err(msg)) => api_error(StatusCode::BAD_REQUEST, &msg),
+        Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    }
 }
 
 /// `GET /api/studio/media`: list generated media gallery items and supported real model checkpoints.
@@ -282,7 +438,8 @@ pub(in crate::server) async fn list_media() -> Response {
             {"id": "Tongyi-MAI/Z-Image-Turbo", "name": "Tongyi-MAI/Z-Image-Turbo (Diffusers)", "kind": "image", "note": "Local diffusers directory or Hugging Face repo id"},
             {"id": "jayn7/Z-Image-Turbo-GGUF:z_image_turbo-Q4_K_M.gguf", "name": "Z-Image-Turbo Q4_K_M (GGUF)", "kind": "image", "note": "Single GGUF file + ungated Comfy-Org Qwen3-4B & ae.safetensors defaults"},
             {"id": "Comfy-Org/z_image_turbo:split_files/diffusion_models/z_image_turbo_bf16.safetensors", "name": "Z-Image-Turbo BF16 (ComfyUI safetensors)", "kind": "image", "note": "Single ComfyUI safetensors + ungated defaults"},
-            {"id": "city96/FLUX.1-schnell-gguf:flux1-schnell-Q4_K_S.gguf", "name": "FLUX.1-schnell Q4_K_S (GGUF)", "kind": "image", "note": "Single city96 GGUF + ungated CLIP-L, T5-XXL FP8, and ae.safetensors defaults"}
+            {"id": "city96/FLUX.1-schnell-gguf:flux1-schnell-Q4_K_S.gguf", "name": "FLUX.1-schnell Q4_K_S (GGUF)", "kind": "image", "note": "Single city96 GGUF + ungated CLIP-L, T5-XXL FP8, and ae.safetensors defaults"},
+            {"id": "Wan-AI/Wan2.1-T2V-1.3B-Diffusers", "name": "Wan2.1-T2V-1.3B (Diffusers)", "kind": "video", "note": "Pure-Rust UMT5-XXL + WanTransformer3DModel + UniPC + causal 3D AutoencoderKLWan (MJPEG AVI or lossless APNG)"}
         ],
         "defaults": {
             "z_image": {
@@ -295,7 +452,7 @@ pub(in crate::server) async fn list_media() -> Response {
                 "vae": crate::image_gen::DEFAULT_FLUX_VAE
             }
         },
-        "video_supported": false
+        "video_supported": true
     }))
     .into_response()
 }
