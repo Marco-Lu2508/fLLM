@@ -1342,6 +1342,7 @@ extern "C" {
         rows: c_int,
         cols: c_int,
     ) -> c_int;
+    fn fllm_cuda_dequant_gemm_ready() -> c_int;
     fn fllm_cuda_relative_l1(st: *mut RawStream, a: *const f32, b: *const f32, n: usize, out: *mut f32) -> c_int;
     fn fllm_cuda_row_add_broadcast(
         st: *mut RawStream,
@@ -1889,6 +1890,18 @@ impl CudaBackend {
     }
 
     /// Whether the Marlin GEMM takes every batch of a `rows x cols` Q4_K weight, so that the plain blocks can stay off the device.
+    /// Whether a weight for matrix products only stays in its GGUF blocks: a product of many rows unpacks the matrix once to FP16 and runs on
+    /// cuBLASLt (T4: 42 TFLOP/s), while the Marlin GEMMs unpack it again for every block of rows (22 TFLOP/s).
+    fn keeps_blocks(&self, quant_type: QuantType, rows: usize, cols: usize) -> bool {
+        let block = match quant_type {
+            QuantType::Q8_0 => 32,
+            QuantType::Q4_K => 256,
+            _ => return false,
+        };
+        // SAFETY: plain call; it loads cuBLASLt once.
+        !self.rocm && !self.act().is_narrow() && rows.is_multiple_of(8) && cols.is_multiple_of(block) && unsafe { fllm_cuda_dequant_gemm_ready() } != 0
+    }
+
     fn q4k_marlin_alone(&self, rows: usize, cols: usize) -> bool {
         !self.rocm
             && self.cc >= 75
@@ -2373,7 +2386,9 @@ impl Backend for CudaBackend {
         )
     }
     fn device_linear_weight_bytes(&self, quant_type: QuantType, rows: usize, cols: usize) -> u64 {
-        if quant_type == QuantType::Q4_K && self.q4k_marlin_alone(rows, cols) {
+        if self.keeps_blocks(quant_type, rows, cols) {
+            super::cuda_device_weight_bytes(quant_type, rows, cols, self.cc, self.rocm, false, false, false)
+        } else if quant_type == QuantType::Q4_K && self.q4k_marlin_alone(rows, cols) {
             q4k_marlin_bytes(rows, cols) as u64
         } else {
             self.device_weight_bytes(quant_type, rows, cols)
@@ -2389,15 +2404,21 @@ impl Backend for CudaBackend {
         cols: usize,
         bias: Option<&[f32]>,
     ) -> Result<DeviceWeight, BackendError> {
-        if quant_type != QuantType::Q4_K || !self.q4k_marlin_alone(rows, cols) || raw_bytes.len() != rows * (cols / 256) * 144 {
+        let keep = self.keeps_blocks(quant_type, rows, cols);
+        if keep && quant_type == QuantType::Q8_0 {
+            return self.upload_q8_0_raw(name, raw_bytes, rows, cols, bias);
+        }
+        if quant_type != QuantType::Q4_K || !(keep || self.q4k_marlin_alone(rows, cols)) || raw_bytes.len() != rows * (cols / 256) * 144 {
             return self.upload_weight(name, raw_bytes, quant_type, rows, cols, bias);
         }
         if let Some(b) = bias.filter(|b| b.len() != rows) {
             return Err(invalid(format!("{name}: bias has {} values for {rows} rows", b.len())));
         }
-        let words = q4_k_marlin_device_layout(raw_bytes, rows, cols);
+        let marlin = (!keep).then(|| q4_k_marlin_device_layout(raw_bytes, rows, cols));
+        let words = marlin.as_deref().unwrap_or(raw_bytes);
         let buffer = self.alloc(words.len())?;
-        self.upload_sync(&buffer, &words)?;
+        self.upload_sync(&buffer, words)?;
+        let quant_type = if keep { QuantType::Q4_K } else { QuantType::Q4_K_Marlin };
         let bias = match bias {
             Some(b) => {
                 let buf = self.alloc(b.len() * 4)?;
@@ -2407,7 +2428,7 @@ impl Backend for CudaBackend {
             }
             None => None,
         };
-        Ok(DeviceWeight { name: name.to_string(), buffer, quant_type: QuantType::Q4_K_Marlin, rows, cols, bias, scale: 1.0, perm: None })
+        Ok(DeviceWeight { name: name.to_string(), buffer, quant_type, rows, cols, bias, scale: 1.0, perm: None })
     }
 
     fn upload_weight(
@@ -4985,7 +5006,8 @@ impl Stream for CudaStream {
         x_scale: f32,
         y_scale: f32,
     ) -> Result<bool, BackendError> {
-        if self.act.is_narrow() || !matches!(weight.quant_type, QuantType::F16 | QuantType::BF16) {
+        // (the library declines every other format)
+        if self.act.is_narrow() || weight.perm.is_some() {
             return Ok(false);
         }
         let (rows, cols) = (weight.rows, weight.cols);
@@ -9318,18 +9340,20 @@ fn q4_k_marlin_device_layout(raw: &[u8], rows: usize, cols: usize) -> Vec<u8> {
 /// of 256 the device stores each row as `[scales: blocks * 2][quants: blocks * 32]` (same size) so every
 /// quant vector starts on a 16-byte boundary.
 fn q8_0_device_layout(raw: &[u8], rows: usize, cols: usize) -> Vec<u8> {
+    use rayon::prelude::*;
     let blocks = cols / 32;
     let padded = padded_blocks(cols);
     let (row_bytes, out_row) = (blocks * 34, padded * 34);
     let mut out = vec![0u8; rows * out_row];
-    for r in 0..rows {
-        let src = &raw[r * row_bytes..(r + 1) * row_bytes];
-        let dst = &mut out[r * out_row..(r + 1) * out_row];
+    if blocks == 0 {
+        return out;
+    }
+    out.par_chunks_mut(out_row).zip(raw.par_chunks(row_bytes)).for_each(|(dst, src)| {
         for b in 0..blocks {
             dst[b * 2..b * 2 + 2].copy_from_slice(&src[b * 34..b * 34 + 2]);
             dst[padded * 2 + b * 32..padded * 2 + (b + 1) * 32].copy_from_slice(&src[b * 34 + 2..(b + 1) * 34]);
         }
-    }
+    });
     out
 }
 

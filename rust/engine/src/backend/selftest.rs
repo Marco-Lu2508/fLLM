@@ -1648,6 +1648,25 @@ impl<'a> Tester<'a> {
                 }
             }
         }
+        // GGUF blocks unpacked to FP16 first: from 96 rows on, in one piece and in two (above 96 MB)
+        for kind in [8u32, 12, 14, 2] {
+            for (rows, cols, batch) in [(256, 512, 96usize), (264, 768, 300), (3840, 3840, 130), (16384, 3840, 97)] {
+                for bias in [false, true] {
+                    if (rows > 4000 && kind != 8) || (rows > 1000 && (bias || !matches!(kind, 8 | 12))) {
+                        continue;
+                    }
+                    let r = self.linear(kind, rows, cols, batch, bias).map(|mut o| {
+                        o.tol = o.tol.max(Self::FAST_TOL);
+                        o
+                    });
+                    self.record(
+                        &format!("half scaled {}", format_name(kind)),
+                        &format!("{rows}x{cols} batch {batch}{}", if bias { " +bias" } else { "" }),
+                        r,
+                    );
+                }
+            }
+        }
         self.half_scaled = false;
         self.linear_only = false;
     }
@@ -4047,16 +4066,29 @@ impl<'a> Tester<'a> {
                 // NVFP4 weights carry a per-tensor factor; the scaled upload is the one that may pick the Marlin kernel
                 backend.upload_weight_scaled("selftest", &weights, quant, rows, cols, bias.as_deref(), 1.0)?
             };
-            let xb = put(backend, stream, &x)?;
+            let mut xb = put(backend, stream, &x)?;
             let mut out = backend.allocate_buffer(batch * rows * 4)?;
+            // (a backend without the scaled product: the caller scales around the plain one, as the image models do)
+            let mut declined = false;
             timed(ms, stream, |s| {
-                // (a backend without the scaled product declines it)
-                if half_scaled && s.linear_half_scaled(&mut out, &xb, &weight, weight.bias.as_ref(), 1.0 / 64.0, 64.0)? {
-                    return Ok(());
+                if half_scaled {
+                    declined = !s.linear_half_scaled(&mut out, &xb, &weight, weight.bias.as_ref(), 1.0 / 64.0, 64.0)?;
+                    if !declined {
+                        return Ok(());
+                    }
+                    let small: Vec<f32> = x.iter().map(|v| v / 64.0).collect();
+                    s.upload(&mut xb, &small.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>())?;
+                    return s.quantized_linear(&mut out, &xb, &weight, None);
                 }
                 s.quantized_linear(&mut out, &xb, &weight, weight.bias.as_ref())
             })?;
-            get(stream, &out, batch * rows)
+            let mut y = get(stream, &out, batch * rows)?;
+            if declined {
+                for (i, v) in y.iter_mut().enumerate() {
+                    *v = *v * 64.0 + bias.as_ref().map_or(0.0, |b| b[i % rows]);
+                }
+            }
+            Ok(y)
         };
         let (device, cpu, ms) = self.both(&op)?;
         // A dot product of n products plus a bias: |error| <= gamma(n + 1) * sum |terms| in any

@@ -65,6 +65,7 @@ extern "C" void fllm_dense_skinny_set_mode(int) {}
 int fllm_dense_skinny_variant(int, int, int) { return 0; }
 void *fllm_cublaslt_x16_buffer(cudaStream_t, size_t) { return nullptr; }
 void *fllm_cublaslt_w16_buffer(cudaStream_t, size_t) { return nullptr; }
+extern "C" int fllm_cuda_dequant_gemm_ready() { return 0; }
 bool fllm_dense_skinny_narrow_try(cudaStream_t, bool, const void *, const void *, void *, const float *, int, int, int) { return false; }
 int fllm_cublaslt_gemm_narrow_try(cudaStream_t, const void *, int, const void *, void *, const float *, int, int, int) { return -1; }
 int fllm_cublaslt_gemm_scaled_try(cudaStream_t, const void *, int, const float *, float *, const float *, int, int, int, float, float, void *, size_t) { return -1; }

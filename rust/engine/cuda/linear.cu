@@ -15,6 +15,8 @@
 int fllm_cublaslt_gemm_try(cudaStream_t s, const void *W, int kind, const float *X, float *Y, const float *bias, int rows, int cols, int batch);
 int fllm_cublaslt_gemm_try_strided(cudaStream_t s, const void *W, int kind, const float *X, float *Y, const float *bias, int rows, int cols, int batch, int c_ld);
 void *fllm_cublaslt_w16_buffer(cudaStream_t s, size_t bytes);
+int fllm_cublaslt_gemm_scaled_strided_try(cudaStream_t s, const void *W, int kind, const float *X, float *Y, const float *bias, int rows, int cols, int batch, int c_ld,
+                                          float x_scale, float y_scale);
 #endif
 
 // ---------------------------------------------------------------------------------------------
@@ -854,9 +856,10 @@ __global__ void dequant_to_f16_kernel(const uint8_t *__restrict__ W, __half2 *__
     }
 }
 
+// `x_scale` and `y_scale` other than 1: Y = y_scale * (X * x_scale) * W^T + bias (image models, whose activations leave the range of FP16)
 template <int KIND>
 static int qdequant_cublaslt_try(cudaStream_t s, const uint8_t *W, const float *&X, float *Y, const float *bias,
-                                 int rows, int cols, int batch) {
+                                 int rows, int cols, int batch, float x_scale = 1.f, float y_scale = 1.f) {
     if constexpr (!kind_is_qdequant_lt(KIND)) {
         return -1;
     } else {
@@ -864,7 +867,8 @@ static int qdequant_cublaslt_try(cudaStream_t s, const uint8_t *W, const float *
         if (disabled || fllm_exact_math() || fllm_cc() < 75 || batch < 96) return -1;
         if (rows <= 0 || cols <= 0 || (rows & 7) != 0 || (cols & 15) != 0 || (cols % kind_block_elems(KIND)) != 0) return -1;
         if ((reinterpret_cast<uintptr_t>(X) & 15) != 0 || (reinterpret_cast<uintptr_t>(Y) & 15) != 0) return -1;
-        constexpr size_t kMaxW16 = (size_t)64 << 20;
+        const bool scaled = x_scale != 1.f || y_scale != 1.f;
+        const size_t kMaxW16 = (size_t)(scaled ? 96 : 64) << 20;  // (96 MB: the largest matrices of Z-Image and FLUX blocks in one piece)
         size_t chunk_rows = kMaxW16 / ((size_t)cols * 2);
         chunk_rows &= ~size_t(7);
         if (chunk_rows < 64) return -1;
@@ -885,13 +889,37 @@ static int qdequant_cublaslt_try(cudaStream_t s, const uint8_t *W, const float *
             const unsigned grid = (unsigned)((total_runs + 255) / 256 > 4096 ? 4096 : (total_runs + 255) / 256);
             dequant_to_f16_kernel<KIND><<<grid, 256, 0, s>>>(W, static_cast<__half2 *>(w16), r0, nr, cols);
             const float *b_ptr = bias ? (bias + r0) : nullptr;
-            const int rc = fllm_cublaslt_gemm_try_strided(s, w16, KIND_F16, X, Y + r0, b_ptr, nr, cols, batch, rows);
+            const int rc = scaled ? fllm_cublaslt_gemm_scaled_strided_try(s, w16, KIND_F16, X, Y + r0, b_ptr, nr, cols, batch, rows, x_scale, y_scale)
+                                  : fllm_cublaslt_gemm_try_strided(s, w16, KIND_F16, X, Y + r0, b_ptr, nr, cols, batch, rows);
             if (rc != 0) return rc;
         }
         return 0;
     }
 }
 #endif
+
+// GGUF weights unpacked once to FP16 and multiplied on the tensor cores with scaled activations. -1: not computed (another format, few rows, no cuBLASLt).
+int fllm_linear_qdequant_scaled(cudaStream_t s, const void *W, int kind, const float *X, float *Y, const float *bias, int rows, int cols, int batch,
+                                float x_scale, float y_scale) {
+#if !defined(__HIPCC__)
+    const uint8_t *w = static_cast<const uint8_t *>(W);
+    switch (kind) {
+        case KIND_Q8_0: return qdequant_cublaslt_try<KIND_Q8_0>(s, w, X, Y, bias, rows, cols, batch, x_scale, y_scale);
+        case KIND_Q4_K: return qdequant_cublaslt_try<KIND_Q4_K>(s, w, X, Y, bias, rows, cols, batch, x_scale, y_scale);
+        case KIND_Q5_K: return qdequant_cublaslt_try<KIND_Q5_K>(s, w, X, Y, bias, rows, cols, batch, x_scale, y_scale);
+        case KIND_Q6_K: return qdequant_cublaslt_try<KIND_Q6_K>(s, w, X, Y, bias, rows, cols, batch, x_scale, y_scale);
+        case KIND_Q3_K: return qdequant_cublaslt_try<KIND_Q3_K>(s, w, X, Y, bias, rows, cols, batch, x_scale, y_scale);
+        case KIND_Q2_K: return qdequant_cublaslt_try<KIND_Q2_K>(s, w, X, Y, bias, rows, cols, batch, x_scale, y_scale);
+        case KIND_Q4_0: return qdequant_cublaslt_try<KIND_Q4_0>(s, w, X, Y, bias, rows, cols, batch, x_scale, y_scale);
+        case KIND_Q4_1: return qdequant_cublaslt_try<KIND_Q4_1>(s, w, X, Y, bias, rows, cols, batch, x_scale, y_scale);
+        case KIND_Q5_0: return qdequant_cublaslt_try<KIND_Q5_0>(s, w, X, Y, bias, rows, cols, batch, x_scale, y_scale);
+        case KIND_Q5_1: return qdequant_cublaslt_try<KIND_Q5_1>(s, w, X, Y, bias, rows, cols, batch, x_scale, y_scale);
+        default: return -1;
+    }
+#else
+    return -1;
+#endif
+}
 
 template <int KIND>
 static int launch_kind(cudaStream_t s, const uint8_t *W, const float *X, float *Y, const float *bias,

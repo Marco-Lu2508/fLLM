@@ -2060,7 +2060,7 @@ pub trait Stream: Send {
         bias: Option<&DeviceBuffer>,
     ) -> Result<(), BackendError>;
 
-    /// Optional fused scaled dense FP16/BF16 linear projection:
+    /// Optional fused scaled linear projection on FP16 tensor cores (dense 16-bit weights, and GGUF blocks that are unpacked first):
     /// `out = y_scale * (x * x_scale) * weight^T + bias`.
     /// Returns `Ok(true)` if executed, `Ok(false)` if declined (caller falls back to unfused scaling).
     #[allow(clippy::too_many_arguments)]

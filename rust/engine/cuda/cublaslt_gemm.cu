@@ -214,7 +214,7 @@ Context &context_for(int dev) {
 }
 
 bool make_plan_with_compute(const Api &api, Context &ctx, Plan &p, cublasComputeType_t compute, int rows, int cols, int batch, cudaDataType in,
-                            bool biased, bool narrow_out, cudaStream_t s, const void *W, const void *X_buf, void *Y, const float *bias, int c_ld, bool tune) {
+                            bool biased, bool narrow_out, cudaStream_t s, const void *W, const void *X_buf, void *Y, const float *bias, int c_ld, bool tune, float alpha) {
     if (c_ld <= 0) c_ld = rows;
     if (api.desc_create(&p.desc, compute, CUDA_R_32F) != CUBLAS_STATUS_SUCCESS) return false;
     const cublasOperation_t trans = CUBLAS_OP_T, none = CUBLAS_OP_N;
@@ -250,7 +250,7 @@ bool make_plan_with_compute(const Api &api, Context &ctx, Plan &p, cublasCompute
     if (!ok) return false;
     int best = 0;
     if (want > 1 && found > 1 && (!p.biased || (bias && api.desc_set(p.desc, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &bias, sizeof bias) == CUBLAS_STATUS_SUCCESS))) {
-        const float alpha = 1.f, beta = 0.f;
+        const float beta = 0.f;  // (`alpha` is the one of the product: the best candidate for 1 can take twice as long with another factor)
         float best_ms = 1e30f;
         cudaEvent_t ea = nullptr, eb = nullptr;
         if (cudaEventCreate(&ea) == cudaSuccess && cudaEventCreate(&eb) == cudaSuccess) {
@@ -287,8 +287,8 @@ bool make_plan_with_compute(const Api &api, Context &ctx, Plan &p, cublasCompute
 
 bool make_plan(const Api &api, Context &ctx, Plan &p, int rows, int cols, int batch, cudaDataType in, bool biased, bool narrow_out = false,
                cudaStream_t s = nullptr, const void *W = nullptr, const void *X_buf = nullptr, void *Y = nullptr, const float *bias = nullptr, int c_ld = 0,
-               bool tune = false) {
-    if (make_plan_with_compute(api, ctx, p, CUBLAS_COMPUTE_32F, rows, cols, batch, in, biased, narrow_out, s, W, X_buf, Y, bias, c_ld, tune)) {
+               bool tune = false, float alpha = 1.f) {
+    if (make_plan_with_compute(api, ctx, p, CUBLAS_COMPUTE_32F, rows, cols, batch, in, biased, narrow_out, s, W, X_buf, Y, bias, c_ld, tune, alpha)) {
         return true;
     }
     if (p.desc) api.desc_destroy(p.desc);
@@ -296,7 +296,7 @@ bool make_plan(const Api &api, Context &ctx, Plan &p, int rows, int cols, int ba
     if (p.b) api.layout_destroy(p.b);
     if (p.c) api.layout_destroy(p.c);
     p = Plan();
-    if (in == CUDA_R_16F && make_plan_with_compute(api, ctx, p, CUBLAS_COMPUTE_32F_FAST_16F, rows, cols, batch, in, biased, narrow_out, s, W, X_buf, Y, bias, c_ld, tune)) {
+    if (in == CUDA_R_16F && make_plan_with_compute(api, ctx, p, CUBLAS_COMPUTE_32F_FAST_16F, rows, cols, batch, in, biased, narrow_out, s, W, X_buf, Y, bias, c_ld, tune, alpha)) {
         log_lt_once("fast16f", "using CUBLAS_COMPUTE_32F_FAST_16F fallback for FP16 GEMM");
         return true;
     }
@@ -519,7 +519,9 @@ static int cublaslt_gemm_scaled_strided_impl(cudaStream_t s, const void *W, int 
     // (the epilogue needs a 16-byte aligned bias; FLLM_CUBLASLT_NO_BIAS_EPILOGUE keeps the separate kernel)
     static const bool no_epilogue = getenv("FLLM_CUBLASLT_NO_BIAS_EPILOGUE") != nullptr;
     const bool want_bias = bias != nullptr && !no_epilogue && (reinterpret_cast<uintptr_t>(bias) & 15) == 0;
-    const auto key = std::make_tuple(rows, cols, batch, kind, want_bias ? 1 : 0, c_ld);
+    const bool tune = x_scale != 1.f;  // only the products of the image models come with a scale
+    // (bit 1 is the narrow product; a scaled product has a plan of its own, timed with its factor)
+    const auto key = std::make_tuple(rows, cols, batch, kind, (want_bias ? 1 : 0) | (tune ? 4 : 0), c_ld);
     auto it = ctx.plans.find(key);
     if (it == ctx.plans.end() && capturing) return -1;
     const size_t n = (size_t)batch * cols;
@@ -560,13 +562,12 @@ static int cublaslt_gemm_scaled_strided_impl(cudaStream_t s, const void *W, int 
     if (it == ctx.plans.end()) {
         Plan p;
         const cudaDataType in = kind == KIND_F16 ? CUDA_R_16F : CUDA_R_16BF;
-        const bool tune = x_scale != 1.f;  // only the products of the image models come with a scale
-        if (!make_plan(lt, ctx, p, rows, cols, batch, in, want_bias, false, s, W, x16_ptr, Y, bias, c_ld, tune)) {
+        if (!make_plan(lt, ctx, p, rows, cols, batch, in, want_bias, false, s, W, x16_ptr, Y, bias, c_ld, tune, y_scale)) {
             // no algorithm with the epilogue: the plan without it and the separate bias kernel; no algorithm at all: remember that with an empty plan
             if (want_bias) {
                 if (p.desc) lt.desc_destroy(p.desc);
                 p = Plan();
-                if (!make_plan(lt, ctx, p, rows, cols, batch, in, false, false, s, W, x16_ptr, Y, nullptr, c_ld, tune)) p.desc = nullptr;
+                if (!make_plan(lt, ctx, p, rows, cols, batch, in, false, false, s, W, x16_ptr, Y, nullptr, c_ld, tune, y_scale)) p.desc = nullptr;
             } else {
                 p.desc = nullptr;
             }
@@ -604,6 +605,17 @@ static int cublaslt_gemm_scaled_strided_impl(cudaStream_t s, const void *W, int 
 
 int fllm_cublaslt_gemm_try_strided(cudaStream_t s, const void *W, int kind, const float *X, float *Y, const float *bias, int rows, int cols, int batch, int c_ld) {
     return cublaslt_gemm_scaled_strided_impl(s, W, kind, X, Y, bias, rows, cols, batch, c_ld, 1.f, 1.f, nullptr, 0);
+}
+
+int fllm_cublaslt_gemm_scaled_strided_try(cudaStream_t s, const void *W, int kind, const float *X, float *Y, const float *bias, int rows, int cols, int batch, int c_ld,
+                                          float x_scale, float y_scale) {
+    return cublaslt_gemm_scaled_strided_impl(s, W, kind, X, Y, bias, rows, cols, batch, c_ld, x_scale, y_scale, nullptr, 0);
+}
+
+// Whether GGUF weights are better kept in their own blocks for products of many rows (qdequant_cublaslt_try in linear.cu).
+extern "C" int fllm_cuda_dequant_gemm_ready() {
+    static const bool disabled = getenv("FLLM_CUDA_NO_QDEQUANT_LT") != nullptr;
+    return !disabled && mode() != 0 && !g_failed.load() && !fllm_exact_math() && fllm_cc() >= 75 && api().ok;
 }
 
 int fllm_cublaslt_gemm_scaled_try(cudaStream_t s, const void *W, int kind, const float *X, float *Y, const float *bias, int rows, int cols, int batch,

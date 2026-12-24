@@ -769,13 +769,15 @@ int fllm_cuda_linear(FllmStream *st, const void *w, int kind, const float *x, fl
 int fllm_cuda_linear_scaled(FllmStream *st, const void *w, int kind, const float *x, float *y, const float *bias, int rows,
                             int cols, int batch, float x_scale, float y_scale) {
     CHECK(cudaSetDevice(st->dev), "cudaSetDevice");
-    if ((kind != (int)KIND_F16 && kind != (int)KIND_BF16) || batch < 9 || fllm_exact_math()) return -1;
+    const bool dense = kind == (int)KIND_F16 || kind == (int)KIND_BF16;
+    if (batch < 9 || fllm_exact_math()) return -1;
     if (int e = flush_add(st)) return e;
     if (int e = flush_glu(st)) return e;
     st->q4z_ready = false;
     st->fp4_ready = false;
     fllm_x_gen = st->x_gen;
-    const int rc = fllm_cublaslt_gemm_scaled_try(st->s, w, kind, x, y, bias, rows, cols, batch, x_scale, y_scale, st->x16, st->x16_bytes);
+    const int rc = dense ? fllm_cublaslt_gemm_scaled_try(st->s, w, kind, x, y, bias, rows, cols, batch, x_scale, y_scale, st->x16, st->x16_bytes)
+                         : fllm_linear_qdequant_scaled(st->s, w, kind, x, y, bias, rows, cols, batch, x_scale, y_scale);
     fllm_x_gen = 0;
     if (rc == 0) {
         st->x16_ready = false;

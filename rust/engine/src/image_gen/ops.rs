@@ -679,20 +679,18 @@ impl<'a> BackendSession<'a> {
         {
             let state = &mut *self.state;
             let dw = &state.weights[weight_key];
-            if matches!(dw.quant_type, QuantType::F16 | QuantType::BF16) {
-                match state.stream.linear_half_scaled(
-                    out,
-                    x,
-                    dw,
-                    dw.bias.as_ref(),
-                    1.0 / HALF_RANGE,
-                    HALF_RANGE,
-                ) {
-                    Ok(true) => return Ok(true),
-                    Ok(false) => {}
-                    Err(BackendError::UnsupportedOperation(_) | BackendError::UnsupportedQuant(_)) => {}
-                    Err(e) => return Err(format!("linear {weight_key}: {e}")),
-                }
+            match state.stream.linear_half_scaled(
+                out,
+                x,
+                dw,
+                dw.bias.as_ref(),
+                1.0 / HALF_RANGE,
+                HALF_RANGE,
+            ) {
+                Ok(true) => return Ok(true),
+                Ok(false) => {}
+                Err(BackendError::UnsupportedOperation(_) | BackendError::UnsupportedQuant(_)) => {}
+                Err(e) => return Err(format!("linear {weight_key}: {e}")),
             }
         }
         let dw = self.state.weights.get(weight_key).unwrap();
@@ -753,67 +751,59 @@ impl<'a> BackendSession<'a> {
                     .is_some_and(|dw| runs_in_half_precision(dw.quant_type))
         });
         if all_half {
-            let all_dense_half = projs.iter().all(|(k, _, _)| {
-                self.state
-                    .weights
-                    .get(*k)
-                    .is_some_and(|dw| matches!(dw.quant_type, QuantType::F16 | QuantType::BF16))
-            });
-            if all_dense_half {
-                let mut done = 0usize;
-                let mut failed: Option<String> = None;
-                {
-                    let state = &mut *self.state;
-                    for (k, _, out) in projs.iter_mut() {
-                        let dw = &state.weights[*k];
-                        match state.stream.linear_half_scaled(
-                            out,
-                            x,
-                            dw,
-                            dw.bias.as_ref(),
-                            1.0 / HALF_RANGE,
-                            HALF_RANGE,
-                        ) {
-                            Ok(true) => done += 1,
-                            Ok(false)
-                            | Err(BackendError::UnsupportedOperation(_) | BackendError::UnsupportedQuant(_)) => {
-                                break;
-                            }
-                            Err(e) => {
-                                failed = Some(format!("linear {k}: {e}"));
-                                break;
-                            }
+            let mut done = 0usize;
+            let mut failed: Option<String> = None;
+            {
+                let state = &mut *self.state;
+                for (k, _, out) in projs.iter_mut() {
+                    let dw = &state.weights[*k];
+                    match state.stream.linear_half_scaled(
+                        out,
+                        x,
+                        dw,
+                        dw.bias.as_ref(),
+                        1.0 / HALF_RANGE,
+                        HALF_RANGE,
+                    ) {
+                        Ok(true) => done += 1,
+                        Ok(false)
+                        | Err(BackendError::UnsupportedOperation(_) | BackendError::UnsupportedQuant(_)) => {
+                            break;
+                        }
+                        Err(e) => {
+                            failed = Some(format!("linear {k}: {e}"));
+                            break;
                         }
                     }
                 }
-                if let Some(err) = failed {
-                    return Err(err);
-                }
-                if done == projs.len() {
-                    if let Some(ls) = super::lora::current_loras() {
-                        if projs.iter().any(|(_, lin, _)| ls.adapters_for(lin.weight.name()).is_some()) {
-                            for (_, lin, out) in projs.iter_mut() {
-                                ls.apply_dev(lin.weight.name(), x, batch, out, self)?;
-                            }
+            }
+            if let Some(err) = failed {
+                return Err(err);
+            }
+            if done == projs.len() {
+                if let Some(ls) = super::lora::current_loras() {
+                    if projs.iter().any(|(_, lin, _)| ls.adapters_for(lin.weight.name()).is_some()) {
+                        for (_, lin, out) in projs.iter_mut() {
+                            ls.apply_dev(lin.weight.name(), x, batch, out, self)?;
                         }
                     }
-                    return Ok(());
                 }
-                // If an earlier projection succeeded and a later one declined, apply LoRA to the
-                // completed prefix and finish the rest individually.
-                if done > 0 {
-                    if let Some(ls) = super::lora::current_loras() {
-                        if projs[..done].iter().any(|(_, lin, _)| ls.adapters_for(lin.weight.name()).is_some()) {
-                            for (_, lin, out) in projs.iter_mut().take(done) {
-                                ls.apply_dev(lin.weight.name(), x, batch, out, self)?;
-                            }
+                return Ok(());
+            }
+            // If an earlier projection succeeded and a later one declined, apply LoRA to the
+            // completed prefix and finish the rest individually.
+            if done > 0 {
+                if let Some(ls) = super::lora::current_loras() {
+                    if projs[..done].iter().any(|(_, lin, _)| ls.adapters_for(lin.weight.name()).is_some()) {
+                        for (_, lin, out) in projs.iter_mut().take(done) {
+                            ls.apply_dev(lin.weight.name(), x, batch, out, self)?;
                         }
                     }
-                    for (k, lin, out) in projs.iter_mut().skip(done) {
-                        self.linear_dev(k, lin, x, batch, out)?;
-                    }
-                    return Ok(());
                 }
+                for (k, lin, out) in projs.iter_mut().skip(done) {
+                    self.linear_dev(k, lin, x, batch, out)?;
+                }
+                return Ok(());
             }
             let down_key = format!("half_range.down.{cols}");
             self.ensure_vec(&down_key, &vec![1.0 / HALF_RANGE - 1.0; cols])?;
