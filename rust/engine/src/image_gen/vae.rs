@@ -31,6 +31,8 @@ pub struct VaeConfig {
     pub use_post_quant_conv: bool,
     pub scaling_factor: f32,
     pub shift_factor: f32,
+    pub batch_norm_eps: f32,
+    pub patch_size: [usize; 2],
 }
 
 impl VaeConfig {
@@ -48,6 +50,13 @@ impl VaeConfig {
             .iter()
             .map(|x| x.as_u64().map(|n| n as usize).ok_or("invalid block_out_channels entry"))
             .collect::<Result<_, _>>()?;
+        let patch_size = match v.get("patch_size").and_then(Value::as_array) {
+            Some(arr) if arr.len() == 2 => [
+                arr[0].as_u64().unwrap_or(2) as usize,
+                arr[1].as_u64().unwrap_or(2) as usize,
+            ],
+            _ => [2, 2],
+        };
         Ok(Self {
             in_channels: req_u("in_channels")?,
             out_channels: req_u("out_channels")?,
@@ -60,6 +69,8 @@ impl VaeConfig {
             use_post_quant_conv: v.get("use_post_quant_conv").and_then(Value::as_bool).unwrap_or(true),
             scaling_factor: v.get("scaling_factor").and_then(Value::as_f64).unwrap_or(0.18215) as f32,
             shift_factor: v.get("shift_factor").and_then(Value::as_f64).unwrap_or(0.0) as f32,
+            batch_norm_eps: v.get("batch_norm_eps").and_then(Value::as_f64).unwrap_or(1e-4) as f32,
+            patch_size,
         })
     }
 
@@ -547,6 +558,9 @@ pub struct AutoencoderKl {
     up_blocks: Vec<UpDecoderBlock>,
     conv_norm_out: GroupNorm,
     conv_out: Conv2d,
+    /// Optional `BatchNorm2d` running stats from `AutoencoderKLFlux2` (`bn.running_mean`/`running_var`).
+    bn_mean: Option<Vec<f32>>,
+    bn_var: Option<Vec<f32>>,
     pub tensors_loaded: usize,
 }
 
@@ -632,6 +646,17 @@ impl AutoencoderKl {
         }
         let conv_norm_out = GroupNorm::take(&mut store, "decoder.conv_norm_out", prev_c, g)?;
         let conv_out = Conv2d::take(&mut store, "decoder.conv_out", cfg.out_channels, prev_c, 3)?;
+        let (bn_mean, bn_var) = if store.contains("bn.running_mean") {
+            let bn_ch = cfg.latent_channels * cfg.patch_size[0] * cfg.patch_size[1];
+            let mean = store.take_vec("bn.running_mean", bn_ch)?;
+            let var = store.take_vec("bn.running_var", bn_ch)?;
+            if store.contains("bn.num_batches_tracked") {
+                store.consume_scalar("bn.num_batches_tracked")?;
+            }
+            (Some(mean), Some(var))
+        } else {
+            (None, None)
+        };
         let tensors_loaded = store.finish_strict()?;
 
         Ok(Self {
@@ -643,6 +668,8 @@ impl AutoencoderKl {
             up_blocks,
             conv_norm_out,
             conv_out,
+            bn_mean,
+            bn_var,
             tensors_loaded,
         })
     }
@@ -715,6 +742,17 @@ impl AutoencoderKl {
             }
             let conv_norm_out = take_gn_u(&mut store, "decoder.norm_out", prev_c, g)?;
             let conv_out = take_conv_u(&mut store, "decoder.conv_out", cfg.out_channels, prev_c, 3)?;
+            let (bn_mean, bn_var) = if store.contains("bn.running_mean") {
+                let bn_ch = cfg.latent_channels * cfg.patch_size[0] * cfg.patch_size[1];
+                let mean = store.take_vec("bn.running_mean", bn_ch)?;
+                let var = store.take_vec("bn.running_var", bn_ch)?;
+                if store.contains("bn.num_batches_tracked") {
+                    store.consume_scalar("bn.num_batches_tracked")?;
+                }
+                (Some(mean), Some(var))
+            } else {
+                (None, None)
+            };
             let tensors_loaded = store.finish_strict()?;
             return Ok(Self {
                 config: cfg,
@@ -725,6 +763,8 @@ impl AutoencoderKl {
                 up_blocks,
                 conv_norm_out,
                 conv_out,
+                bn_mean,
+                bn_var,
                 tensors_loaded,
             });
         }
@@ -781,6 +821,17 @@ impl AutoencoderKl {
         }
         let conv_norm_out = take_gn_u(&mut store, "decoder.conv_norm_out", prev_c, g)?;
         let conv_out = take_conv_u(&mut store, "decoder.conv_out", cfg.out_channels, prev_c, 3)?;
+        let (bn_mean, bn_var) = if store.contains("bn.running_mean") {
+            let bn_ch = cfg.latent_channels * cfg.patch_size[0] * cfg.patch_size[1];
+            let mean = store.take_vec("bn.running_mean", bn_ch)?;
+            let var = store.take_vec("bn.running_var", bn_ch)?;
+            if store.contains("bn.num_batches_tracked") {
+                store.consume_scalar("bn.num_batches_tracked")?;
+            }
+            (Some(mean), Some(var))
+        } else {
+            (None, None)
+        };
         let tensors_loaded = store.finish_strict()?;
         Ok(Self {
             config: cfg,
@@ -791,8 +842,44 @@ impl AutoencoderKl {
             up_blocks,
             conv_norm_out,
             conv_out,
+            bn_mean,
+            bn_var,
             tensors_loaded,
         })
+    }
+
+    /// Applies `AutoencoderKLFlux2` batch-norm denormalization `x * sqrt(var + eps) + mean` on
+    /// patchified NCHW `[C_bn, hp, wp]` latents. Returns an error if the VAE has no BN stats.
+    pub fn bn_denormalize(&self, latents: &[f32], hp: usize, wp: usize) -> Result<Vec<f32>, String> {
+        let mean = self
+            .bn_mean
+            .as_deref()
+            .ok_or("vae: missing 'bn.running_mean' required by AutoencoderKLFlux2")?;
+        let var = self
+            .bn_var
+            .as_deref()
+            .ok_or("vae: missing 'bn.running_var' required by AutoencoderKLFlux2")?;
+        let c = mean.len();
+        let hw = hp * wp;
+        if latents.len() != c * hw {
+            return Err(format!("vae bn_denormalize: length {} != {c}*{hp}*{wp}", latents.len()));
+        }
+        let mut out = vec![0.0f32; latents.len()];
+        for ch in 0..c {
+            let m = mean[ch];
+            let std = (var[ch] + self.config.batch_norm_eps).sqrt();
+            let src = &latents[ch * hw..(ch + 1) * hw];
+            let dst = &mut out[ch * hw..(ch + 1) * hw];
+            for i in 0..hw {
+                dst[i] = src[i] * std + m;
+            }
+        }
+        Ok(out)
+    }
+
+    /// True if `bn.running_mean`/`running_var` stats were loaded (`AutoencoderKLFlux2`).
+    pub fn has_batch_norm(&self) -> bool {
+        self.bn_mean.is_some() && self.bn_var.is_some()
     }
 
     /// Decodes raw latents `[latent_channels, h_lat, w_lat]` (BEFORE `scaling_factor`/`shift_factor` inverse)
@@ -1248,6 +1335,8 @@ fn infer_vae_config(
         use_post_quant_conv: store.contains("post_quant_conv.weight"),
         scaling_factor: 0.3611,
         shift_factor: 0.1159,
+        batch_norm_eps: 1e-4,
+        patch_size: [2, 2],
     })
 }
 

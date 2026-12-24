@@ -700,4 +700,330 @@ impl Qwen3TextEncoder {
         }
         Ok((valid_len, filtered))
     }
+
+    /// Runs Qwen3 over ALL `input_ids.len()` positions with `attention_mask` (without dropping
+    /// trailing padding, matching `Flux2KleinPipeline._get_qwen3_prompt_embeds`), collecting
+    /// `hidden_states[k]` for each `k` in `out_layers` (where `k = 0` is the embedding output and
+    /// `k = i + 1` is the output after layer `i`), and returns `[seq_len, out_layers.len() * hidden_size]`
+    /// with channels concatenated per token (`permute(0, 2, 1, 3).reshape(B, seq_len, L * H)`).
+    ///
+    /// On the device path: 0 float uploads, and 1 download per requested output layer.
+    pub fn encode_hidden_layers_with_session(
+        &self,
+        input_ids: &[u32],
+        attention_mask: &[bool],
+        out_layers: &[usize],
+        session: Option<&mut BackendSession<'_>>,
+    ) -> Result<(usize, Vec<f32>), String> {
+        let cfg = &self.config;
+        let seq_len = input_ids.len();
+        if attention_mask.len() != seq_len {
+            return Err(format!(
+                "text_encoder: attention_mask length {} != input_ids length {seq_len}",
+                attention_mask.len()
+            ));
+        }
+        if out_layers.is_empty() {
+            return Err("text_encoder: out_layers must not be empty".to_owned());
+        }
+        let max_layer = *out_layers.iter().max().unwrap();
+        if max_layer > self.layers.len() {
+            return Err(format!(
+                "text_encoder: requested hidden_states[{max_layer}] exceeds num_hidden_layers={}",
+                self.layers.len()
+            ));
+        }
+        if seq_len == 0 {
+            return Ok((0, Vec::new()));
+        }
+        let all_valid = attention_mask.iter().all(|&keep| keep);
+        let mask_opt = if all_valid { None } else { Some(attention_mask) };
+
+        let half = cfg.head_dim / 2;
+        let mut cos = vec![0.0f32; seq_len * half];
+        let mut sin = vec![0.0f32; seq_len * half];
+        for pos in 0..seq_len {
+            for i in 0..half {
+                let inv_freq = 1.0f32 / cfg.rope_theta.powf((2 * i) as f32 / (cfg.head_dim as f32));
+                let angle = (pos as f32) * inv_freq;
+                cos[pos * half + i] = angle.cos();
+                sin[pos * half + i] = angle.sin();
+            }
+        }
+
+        let mut collected: std::collections::HashMap<usize, Vec<f32>> =
+            std::collections::HashMap::with_capacity(out_layers.len());
+        let need_layer = |k: usize| out_layers.contains(&k);
+
+        if let Some(s) = session {
+            let mut h_dev =
+                s.embedding_lookup_dev("text_encoder.embed_tokens", &self.embed_tokens, input_ids)?;
+            if let Err(e) = s.layer_done("text_encoder.embed_tokens") {
+                s.free_buf(h_dev);
+                return Err(e);
+            }
+            if need_layer(0) {
+                collected.insert(0, s.download_f32(&h_dev, seq_len * cfg.hidden_size)?);
+            }
+            let q_dim = cfg.num_attention_heads * cfg.head_dim;
+            let kv_dim = cfg.num_key_value_heads * cfg.head_dim;
+            let rope_key = format!("text_encoder.rope.{seq_len}.{}", cfg.head_dim);
+
+            let mut norm_dev = None;
+            let mut q_dev = None;
+            let mut k_dev = None;
+            let mut v_dev = None;
+            let mut attn_dev = None;
+            let mut proj_dev = None;
+            let mut gate_dev = None;
+            let mut up_dev = None;
+            let mut inter_dev = None;
+
+            let run = (|| -> Result<(), String> {
+                norm_dev = Some(s.scratch_buf("te_norm", seq_len * cfg.hidden_size)?);
+                q_dev = Some(s.scratch_buf("te_q", seq_len * q_dim)?);
+                k_dev = Some(s.scratch_buf("te_k", seq_len * kv_dim)?);
+                v_dev = Some(s.scratch_buf("te_v", seq_len * kv_dim)?);
+                attn_dev = Some(s.scratch_buf("te_attn", seq_len * q_dim)?);
+                proj_dev = Some(s.scratch_buf("te_proj", seq_len * cfg.hidden_size)?);
+                gate_dev = Some(s.scratch_buf("te_gate", seq_len * cfg.intermediate_size)?);
+                up_dev = Some(s.scratch_buf("te_up", seq_len * cfg.intermediate_size)?);
+                inter_dev = Some(s.scratch_buf("te_inter", seq_len * cfg.intermediate_size)?);
+                let norm_dev = norm_dev.as_mut().unwrap();
+                let q_dev = q_dev.as_mut().unwrap();
+                let k_dev = k_dev.as_mut().unwrap();
+                let v_dev = v_dev.as_mut().unwrap();
+                let attn_dev = attn_dev.as_mut().unwrap();
+                let proj_dev = proj_dev.as_mut().unwrap();
+                let gate_dev = gate_dev.as_mut().unwrap();
+                let up_dev = up_dev.as_mut().unwrap();
+                let inter_dev = inter_dev.as_mut().unwrap();
+
+                for (li, layer) in self.layers[..max_layer].iter().enumerate() {
+                    let p = format!("text_encoder.layer.{li}");
+                    s.rms_norm_dev(
+                        &format!("{p}.input_layernorm"),
+                        &layer.input_layernorm,
+                        &h_dev,
+                        seq_len,
+                        cfg.hidden_size,
+                        cfg.rms_norm_eps,
+                        norm_dev,
+                    )?;
+                    let (qk, kk, vk) = (
+                        format!("{p}.q_proj"),
+                        format!("{p}.k_proj"),
+                        format!("{p}.v_proj"),
+                    );
+                    s.linear_group_dev(
+                        norm_dev,
+                        seq_len,
+                        &mut [
+                            (qk.as_str(), &layer.q_proj, q_dev),
+                            (kk.as_str(), &layer.k_proj, k_dev),
+                            (vk.as_str(), &layer.v_proj, v_dev),
+                        ],
+                    )?;
+                    let mut q_normed = s.scratch_buf("te_qn", seq_len * q_dim)?;
+                    let mut k_normed = match s.scratch_buf("te_kn", seq_len * kv_dim) {
+                        Ok(b) => b,
+                        Err(e) => {
+                            s.return_scratch("te_qn", q_normed);
+                            return Err(e);
+                        }
+                    };
+                    let qk_res = s
+                        .rms_norm_dev(
+                            &format!("{p}.q_norm"),
+                            &layer.q_norm,
+                            q_dev,
+                            seq_len * cfg.num_attention_heads,
+                            cfg.head_dim,
+                            cfg.rms_norm_eps,
+                            &mut q_normed,
+                        )
+                        .and_then(|()| {
+                            s.rms_norm_dev(
+                                &format!("{p}.k_norm"),
+                                &layer.k_norm,
+                                k_dev,
+                                seq_len * cfg.num_key_value_heads,
+                                cfg.head_dim,
+                                cfg.rms_norm_eps,
+                                &mut k_normed,
+                            )
+                        });
+                    if let Err(e) = qk_res {
+                        s.return_scratch("te_qn", q_normed);
+                        s.return_scratch("te_kn", k_normed);
+                        return Err(e);
+                    }
+                    std::mem::swap(q_dev, &mut q_normed);
+                    std::mem::swap(k_dev, &mut k_normed);
+                    s.return_scratch("te_qn", q_normed);
+                    s.return_scratch("te_kn", k_normed);
+
+                    s.rope_qk_dev(
+                        &rope_key,
+                        &cos,
+                        &sin,
+                        q_dev,
+                        k_dev,
+                        seq_len,
+                        cfg.num_attention_heads,
+                        cfg.num_key_value_heads,
+                        cfg.head_dim,
+                        true,
+                    )?;
+                    s.attn_causal_dev(
+                        q_dev,
+                        k_dev,
+                        v_dev,
+                        seq_len,
+                        cfg.num_attention_heads,
+                        cfg.num_key_value_heads,
+                        cfg.head_dim,
+                        mask_opt,
+                        attn_dev,
+                    )?;
+                    layer
+                        .o_proj
+                        .forward_dev(&format!("{p}.o_proj"), attn_dev, seq_len, proj_dev, s)?;
+                    s.residual_add_dev(&mut h_dev, proj_dev, seq_len * cfg.hidden_size, 1.0)?;
+
+                    s.rms_norm_dev(
+                        &format!("{p}.post_attention_layernorm"),
+                        &layer.post_attention_layernorm,
+                        &h_dev,
+                        seq_len,
+                        cfg.hidden_size,
+                        cfg.rms_norm_eps,
+                        norm_dev,
+                    )?;
+                    let (gk, uk) = (format!("{p}.gate_proj"), format!("{p}.up_proj"));
+                    s.linear_group_dev(
+                        norm_dev,
+                        seq_len,
+                        &mut [
+                            (gk.as_str(), &layer.gate_proj, gate_dev),
+                            (uk.as_str(), &layer.up_proj, up_dev),
+                        ],
+                    )?;
+                    s.swiglu_dev(gate_dev, up_dev, seq_len * cfg.intermediate_size, inter_dev)?;
+                    layer
+                        .down_proj
+                        .forward_dev(&format!("{p}.down_proj"), inter_dev, seq_len, proj_dev, s)?;
+                    s.residual_add_dev(&mut h_dev, proj_dev, seq_len * cfg.hidden_size, 1.0)?;
+                    let hs_idx = li + 1;
+                    if need_layer(hs_idx) {
+                        collected.insert(hs_idx, s.download_f32(&h_dev, seq_len * cfg.hidden_size)?);
+                    }
+                    s.layer_done(&format!("{p}."))?;
+                }
+                Ok(())
+            })();
+
+            s.free_buf(h_dev);
+            if let Some(b) = norm_dev {
+                s.return_scratch("te_norm", b);
+            }
+            if let Some(b) = q_dev {
+                s.return_scratch("te_q", b);
+            }
+            if let Some(b) = k_dev {
+                s.return_scratch("te_k", b);
+            }
+            if let Some(b) = v_dev {
+                s.return_scratch("te_v", b);
+            }
+            if let Some(b) = attn_dev {
+                s.return_scratch("te_attn", b);
+            }
+            if let Some(b) = proj_dev {
+                s.return_scratch("te_proj", b);
+            }
+            if let Some(b) = gate_dev {
+                s.return_scratch("te_gate", b);
+            }
+            if let Some(b) = up_dev {
+                s.return_scratch("te_up", b);
+            }
+            if let Some(b) = inter_dev {
+                s.return_scratch("te_inter", b);
+            }
+            run?;
+        } else {
+            let mut h = vec![0.0f32; seq_len * cfg.hidden_size];
+            for (t, &id) in input_ids.iter().enumerate() {
+                let idx = id as usize;
+                if idx >= cfg.vocab_size {
+                    return Err(format!(
+                        "text_encoder: token id {idx} >= vocab_size {}",
+                        cfg.vocab_size
+                    ));
+                }
+                self.embed_tokens
+                    .row_f32(idx, &mut h[t * cfg.hidden_size..(t + 1) * cfg.hidden_size])?;
+            }
+            if need_layer(0) {
+                collected.insert(0, h.clone());
+            }
+            for (li, layer) in self.layers[..max_layer].iter().enumerate() {
+                let norm1 = rms_norm(&h, seq_len, cfg.hidden_size, Some(&layer.input_layernorm), cfg.rms_norm_eps);
+                let mut q = layer.q_proj.forward(&norm1, seq_len)?;
+                let mut k = layer.k_proj.forward(&norm1, seq_len)?;
+                let v = layer.v_proj.forward(&norm1, seq_len)?;
+                q = rms_norm(&q, seq_len * cfg.num_attention_heads, cfg.head_dim, Some(&layer.q_norm), cfg.rms_norm_eps);
+                k = rms_norm(&k, seq_len * cfg.num_key_value_heads, cfg.head_dim, Some(&layer.k_norm), cfg.rms_norm_eps);
+                apply_neox_rope(&mut q, seq_len, cfg.num_attention_heads, cfg.head_dim, &cos, &sin);
+                apply_neox_rope(&mut k, seq_len, cfg.num_key_value_heads, cfg.head_dim, &cos, &sin);
+                let attn = multihead_attention(
+                    &q,
+                    &k,
+                    &v,
+                    seq_len,
+                    cfg.num_attention_heads,
+                    cfg.num_key_value_heads,
+                    cfg.head_dim,
+                    mask_opt,
+                    true,
+                );
+                let attn_out = layer.o_proj.forward(&attn, seq_len)?;
+                for (dst, a) in h.iter_mut().zip(attn_out.iter()) {
+                    *dst += *a;
+                }
+                let norm2 = rms_norm(
+                    &h,
+                    seq_len,
+                    cfg.hidden_size,
+                    Some(&layer.post_attention_layernorm),
+                    cfg.rms_norm_eps,
+                );
+                let mut gate = layer.gate_proj.forward(&norm2, seq_len)?;
+                let up = layer.up_proj.forward(&norm2, seq_len)?;
+                crate::cpu_elementwise::swiglu(&mut gate, &up);
+                let mlp_out = layer.down_proj.forward(&gate, seq_len)?;
+                for (dst, m) in h.iter_mut().zip(mlp_out.iter()) {
+                    *dst += *m;
+                }
+                let hs_idx = li + 1;
+                if need_layer(hs_idx) {
+                    collected.insert(hs_idx, h.clone());
+                }
+            }
+        }
+
+        // Concatenate requested hidden layers per token: [seq_len, out_layers.len() * hidden_size].
+        let h_dim = cfg.hidden_size;
+        let out_dim = out_layers.len() * h_dim;
+        let mut out = vec![0.0f32; seq_len * out_dim];
+        for t in 0..seq_len {
+            for (li, &k) in out_layers.iter().enumerate() {
+                let src = &collected[&k][t * h_dim..(t + 1) * h_dim];
+                let dst = &mut out[t * out_dim + li * h_dim..t * out_dim + (li + 1) * h_dim];
+                dst.copy_from_slice(src);
+            }
+        }
+        Ok((seq_len, out))
+    }
 }

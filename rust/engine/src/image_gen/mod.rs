@@ -7,6 +7,7 @@
 
 pub mod clip_encoder;
 pub mod flux;
+pub mod flux2;
 pub mod formats;
 pub mod loader;
 pub mod lora;
@@ -23,6 +24,8 @@ pub mod z_image;
 
 #[cfg(test)]
 mod formats_tests;
+#[cfg(test)]
+mod flux2_tests;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -440,6 +443,17 @@ fn infer_transformer_act_cfg_from_shapes(
             .unwrap_or_else(|| inner_dim.saturating_mul(4));
             TransformerActConfig::Flux { inner_dim, ffn_h }
         }
+        formats::ImageFamily::Flux2Klein | formats::ImageFamily::Flux2KleinBase => {
+            let inner_dim = find_2d(&|k| k == "img_in.weight" || k == "x_embedder.weight")
+                .map(|(rows, _)| rows)
+                .unwrap_or(3072);
+            let ffn_h = find_2d(&|k| {
+                k.ends_with("img_mlp.0.weight") || k.ends_with("ff.linear_in.weight")
+            })
+            .map(|(rows, _)| rows / 2)
+            .unwrap_or_else(|| inner_dim.saturating_mul(3));
+            TransformerActConfig::Flux { inner_dim, ffn_h }
+        }
     }
 }
 
@@ -598,7 +612,9 @@ fn estimate_file_stage_activations(
     let tr_cfg = infer_transformer_act_cfg_from_shapes(family, shapes);
     let tr_act = estimate_transformer_act_bytes_from_cfg(tr_cfg, h_lat, w_lat, max_seq, quant);
     let (te_act, te2_act) = match family {
-        formats::ImageFamily::ZImage => (
+        formats::ImageFamily::ZImage
+        | formats::ImageFamily::Flux2Klein
+        | formats::ImageFamily::Flux2KleinBase => (
             // Default Qwen3-4B text encoder (Comfy-Org/z_image_turbo qwen_3_4b.safetensors)
             estimate_text_encoder_act_bytes_from_cfg(
                 TextEncoderActConfig {
@@ -697,7 +713,9 @@ pub(crate) fn plan_single_file_memory_from_header(
     let eff_quant = requested_quant.unwrap_or(WeightQuant::BF16);
     let est_tr = formats::estimate_file_weight_bytes(path, eff_quant, backend);
     let (est_te, est_te2) = match family {
-        formats::ImageFamily::ZImage => (
+        formats::ImageFamily::ZImage
+        | formats::ImageFamily::Flux2Klein
+        | formats::ImageFamily::Flux2KleinBase => (
             match eff_quant {
                 WeightQuant::F32 => 16u64 << 30,
                 WeightQuant::BF16 => 8u64 << 30,
@@ -1207,7 +1225,11 @@ pub fn missing_model_error(req_model: Option<&str>) -> String {
 }
 
 /// Supported diffusers `_class_name` values.
-pub const SUPPORTED_PIPELINE_CLASSES: &[&str] = &["ZImagePipeline", "FluxPipeline"];
+pub const SUPPORTED_PIPELINE_CLASSES: &[&str] = &[
+    "ZImagePipeline",
+    "FluxPipeline",
+    "Flux2KleinPipeline",
+];
 
 /// Verified ungated default Hugging Face files used when a single-file transformer is loaded
 /// without explicit `text_encoder`, `text_encoder_2`, or `vae` overrides.
@@ -1227,6 +1249,12 @@ pub const DEFAULT_FLUX_CLIP_TOKENIZER: (&str, &str, &str) =
     ("openai", "clip-vit-large-patch14", "");
 pub const DEFAULT_FLUX_T5_TOKENIZER: (&str, &str, &str) =
     ("unsloth", "FLUX.1-schnell", "tokenizer_2");
+pub const DEFAULT_FLUX2_TEXT_ENCODER: &str =
+    "Comfy-Org/z_image_turbo:split_files/text_encoders/qwen_3_4b.safetensors";
+pub const DEFAULT_FLUX2_VAE: &str =
+    "black-forest-labs/FLUX.2-klein-4B:vae/diffusion_pytorch_model.safetensors";
+pub const DEFAULT_FLUX2_TOKENIZER: (&str, &str, &str) =
+    ("black-forest-labs", "FLUX.2-klein-4B", "tokenizer");
 
 /// Resolves a model reference (local directory or HF repo id) via [`crate::hub::resolve_diffusers`].
 pub fn resolve_model_dir(reference: &str) -> Result<PathBuf, String> {
@@ -1302,6 +1330,11 @@ pub fn open_pipeline_dir_with_plan(
             offload_text_encoder,
         )?)),
         "FluxPipeline" => Ok(Box::new(flux::FluxPipeline::load_with_offload(
+            dir,
+            quant,
+            offload_text_encoder,
+        )?)),
+        "Flux2KleinPipeline" => Ok(Box::new(flux2::Flux2Pipeline::load_with_offload(
             dir,
             quant,
             offload_text_encoder,
@@ -1439,6 +1472,50 @@ pub fn open_pipeline_file(
                 sched,
                 files_used,
             )))
+        }
+        formats::ImageFamily::Flux2Klein | formats::ImageFamily::Flux2KleinBase => {
+            let te_ref = text_encoder_ref
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(DEFAULT_FLUX2_TEXT_ENCODER);
+            let vae_r = vae_ref
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(DEFAULT_FLUX2_VAE);
+            let (te_path, te_label) = crate::hub::resolve_hf_file(te_ref, None, false)?;
+            let (vae_path, vae_label) = crate::hub::resolve_hf_file(vae_r, None, false)?;
+            let (tok_dir, tok_label) = crate::hub::resolve_hf_subdir_files(
+                DEFAULT_FLUX2_TOKENIZER.0,
+                DEFAULT_FLUX2_TOKENIZER.1,
+                DEFAULT_FLUX2_TOKENIZER.2,
+                &["tokenizer.json", "tokenizer_config.json", "chat_template.jinja"],
+                None,
+                false,
+            )?;
+            let tokenizer = tokenizer::DiffusersTokenizer::load_with_options(&tok_dir, true)?;
+            let text_encoder = text_encoder::Qwen3TextEncoder::load_single_file(&te_path, quant, None)?;
+            let transformer = flux2::Flux2Transformer::load_single_file(transformer_path, quant, None)?;
+            let vae = vae::AutoencoderKl::load_single_file(&vae_path, None)?;
+            let is_distilled = family == formats::ImageFamily::Flux2Klein;
+            let files_used = vec![
+                transformer_label.to_owned(),
+                te_label,
+                vae_label,
+                tok_label,
+            ];
+            Ok(Box::new(flux2::Flux2Pipeline::from_components(
+                transformer_label.to_owned(),
+                model_id,
+                quant,
+                is_distilled,
+                offload_text_encoder,
+                tokenizer,
+                text_encoder,
+                transformer,
+                vae,
+                scheduler::FlowMatchEulerConfig::default_for_flux2_klein(),
+                files_used,
+            )?))
         }
     }
 }

@@ -15,6 +15,7 @@ use super::ImageRequest;
 pub(super) const Z_IMAGE_SLOTS: [[&str; 3]; 2] =
     [["tr_sc_cur", "tr_sc_prev", "tr_sc_tail"], ["tr_sc_neg_cur", "tr_sc_neg_prev", "tr_sc_neg_tail"]];
 pub(super) const FLUX_SLOTS: [&str; 3] = ["fl_sc_cur", "fl_sc_prev", "fl_sc_tail"];
+pub(super) const FLUX2_SLOTS: [&str; 3] = ["fl2_sc_cur", "fl2_sc_prev", "fl2_sc_tail"];
 pub(crate) const WAN_SLOTS: [[&str; 3]; 2] =
     [["wan_sc_cur", "wan_sc_prev", "wan_sc_tail"], ["wan_sc_neg_cur", "wan_sc_neg_prev", "wan_sc_neg_tail"]];
 

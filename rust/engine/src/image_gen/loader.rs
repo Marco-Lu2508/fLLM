@@ -448,6 +448,12 @@ impl TensorStore {
         Ok(data)
     }
 
+    /// Strictly consumes a scalar tensor (shape `[]`) such as `bn.num_batches_tracked` without float conversion.
+    pub fn consume_scalar(&mut self, name: &str) -> Result<(), String> {
+        let _ = self.take_raw(name, Some(&[]))?;
+        Ok(())
+    }
+
     pub fn take_weight_matrix(
         &mut self,
         name: &str,
