@@ -711,7 +711,7 @@ impl VideoPipeline for WanPipeline {
         let act_peak = tr_act.max(vae_act);
 
         let full_resident = te_bytes.saturating_add(tr_bytes).saturating_add(vae_bytes).saturating_add(act_peak);
-        let offload_te = free_bytes.is_some_and(|f| full_resident.saturating_add(full_resident / 16) > f);
+        let offload_te = free_bytes.is_some_and(|f| full_resident.saturating_add(full_resident / 8) > f);
         let offload_tr = free_bytes.is_some_and(|f| tr_bytes.saturating_add(vae_bytes).saturating_add(act_peak) > f);
         let vae_tiling = width > self.vae.config.tile_sample_min_width
             || height > self.vae.config.tile_sample_min_height
@@ -825,26 +825,37 @@ impl VideoPipeline for WanPipeline {
                 .free_bytes_for_large_buffers()
                 .map(|f| f.saturating_add(held).saturating_sub(lora_bytes))
         };
-        let plan = self.plan_memory(req.width, req.height, req.num_frames, free);
+        let mut plan = self.plan_memory(req.width, req.height, req.num_frames, free);
         let has_lora = lora_arc.is_some();
         let (_, video, mut timings, steps_reused) = wan_lora::with_active_wan_loras(lora_arc, || {
-            let res = self.generate_raw_with_ids_i2v(
-                &pos_ids,
-                &neg_ids,
-                latents,
-                t_lat,
-                h_lat,
-                w_lat,
-                req.steps,
-                req.guidance_scale,
-                cond_first_frame.as_deref(),
-                req.step_cache,
-                &plan,
-                device_state,
-                tracker,
-                cancel,
-                progress,
-            );
+            let res = loop {
+                let run = self.generate_raw_with_ids_i2v(
+                    &pos_ids,
+                    &neg_ids,
+                    latents,
+                    t_lat,
+                    h_lat,
+                    w_lat,
+                    req.steps,
+                    req.guidance_scale,
+                    cond_first_frame.as_deref(),
+                    req.step_cache,
+                    &plan,
+                    device_state,
+                    tracker,
+                    cancel,
+                    progress,
+                );
+                match run {
+                    // (the plan is an estimate; the text encoder is the largest part that can make room)
+                    Err(e) if !plan.offload_text_encoder && crate::image_gen::is_oom_error(&e) => {
+                        tracing::warn!("video: the text encoder leaves the device, no memory beside it: {e}");
+                        device_state.release_prefix("text_encoder_2.");
+                        plan.offload_text_encoder = true;
+                    }
+                    done => break done,
+                }
+            };
             if has_lora {
                 BackendSession::new(device_state, tracker).release_prefix("wan_lora.");
             }
