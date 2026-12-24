@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 
 use fllm_checkpoint::safetensors::{self, Tensor};
 use half::{bf16, f16};
+use rayon::prelude::*;
 use serde_json::Value;
 
 use super::ops::{Linear, WeightMatrix};
@@ -85,133 +86,93 @@ pub fn read_json(path: &Path) -> Result<Value, String> {
     serde_json::from_str(&raw).map_err(|e| format!("parse {}: {e}", path.display()))
 }
 
-/// Converts raw safetensors payload bytes into `f32` values (`F32`, `F16`, `BF16`).
-pub fn tensor_to_f32(t: &Tensor) -> Result<Vec<f32>, String> {
-    let bytes = t.payload.as_slice();
-    let elems: usize = t
-        .shape
-        .iter()
-        .try_fold(1usize, |acc, &d| acc.checked_mul(usize::try_from(d).ok()?))
-        .ok_or_else(|| format!("tensor '{}': shape {:?} overflows usize", t.name, t.shape))?;
-    match t.dtype.as_str() {
-        "F32" => {
-            if bytes.len() != elems * 4 {
+/// The values of a dense tensor as they lie in the file. The length is checked against the shape.
+#[derive(Clone, Copy)]
+enum Dense<'a> {
+    F32(&'a [[u8; 4]]),
+    F16(&'a [[u8; 2]]),
+    BF16(&'a [[u8; 2]]),
+}
+
+/// Values per task when a tensor is converted on all cores.
+const VALUES_PER_TASK: usize = 1 << 16;
+
+impl<'a> Dense<'a> {
+    fn of(t: &'a Tensor) -> Result<Self, String> {
+        let bytes = t.payload.as_slice();
+        let elems: usize = t
+            .shape
+            .iter()
+            .try_fold(1usize, |acc, &d| acc.checked_mul(usize::try_from(d).ok()?))
+            .ok_or_else(|| format!("tensor '{}': shape {:?} overflows usize", t.name, t.shape))?;
+        let width = match t.dtype.as_str() {
+            "F32" => 4,
+            "F16" | "BF16" => 2,
+            other => {
                 return Err(format!(
-                    "tensor '{}': F32 byte length {} != expected {}",
-                    t.name,
-                    bytes.len(),
-                    elems * 4
-                ));
+                    "tensor '{}': unsupported safetensors dtype '{other}' (expected F32, F16, or BF16)",
+                    t.name
+                ))
             }
-            Ok(bytes
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|c| f32::from_le_bytes(*c))
-                .collect())
+        };
+        if elems.checked_mul(width) != Some(bytes.len()) {
+            return Err(format!(
+                "tensor '{}': {} byte length {} != expected {}",
+                t.name,
+                t.dtype,
+                bytes.len(),
+                elems.saturating_mul(width)
+            ));
         }
-        "F16" => {
-            if bytes.len() != elems * 2 {
-                return Err(format!(
-                    "tensor '{}': F16 byte length {} != expected {}",
-                    t.name,
-                    bytes.len(),
-                    elems * 2
-                ));
-            }
-            Ok(bytes
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|c| f16::from_le_bytes(*c).to_f32())
-                .collect())
+        Ok(match t.dtype.as_str() {
+            "F32" => Self::F32(bytes.as_chunks().0),
+            "F16" => Self::F16(bytes.as_chunks().0),
+            _ => Self::BF16(bytes.as_chunks().0),
+        })
+    }
+
+    fn len(self) -> usize {
+        match self {
+            Self::F32(v) => v.len(),
+            Self::F16(v) | Self::BF16(v) => v.len(),
         }
-        "BF16" => {
-            if bytes.len() != elems * 2 {
-                return Err(format!(
-                    "tensor '{}': BF16 byte length {} != expected {}",
-                    t.name,
-                    bytes.len(),
-                    elems * 2
-                ));
-            }
-            Ok(bytes
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|c| bf16::from_le_bytes(*c).to_f32())
-                .collect())
+    }
+
+    /// `out[i]` = value `from + i`
+    fn read_f32(self, from: usize, out: &mut [f32]) {
+        let to = from + out.len();
+        match self {
+            Self::F32(v) => out.iter_mut().zip(&v[from..to]).for_each(|(o, c)| *o = f32::from_le_bytes(*c)),
+            Self::F16(v) => out.iter_mut().zip(&v[from..to]).for_each(|(o, c)| *o = f16::from_le_bytes(*c).to_f32()),
+            Self::BF16(v) => out.iter_mut().zip(&v[from..to]).for_each(|(o, c)| *o = bf16::from_le_bytes(*c).to_f32()),
         }
-        other => Err(format!(
-            "tensor '{}': unsupported safetensors dtype '{other}' (expected F32, F16, or BF16)",
-            t.name
-        )),
+    }
+
+    fn read_bf16(self, from: usize, out: &mut [u16]) {
+        let to = from + out.len();
+        match self {
+            Self::F32(v) => out.iter_mut().zip(&v[from..to]).for_each(|(o, c)| *o = bf16::from_f32(f32::from_le_bytes(*c)).to_bits()),
+            Self::F16(v) => out.iter_mut().zip(&v[from..to]).for_each(|(o, c)| *o = bf16::from_f32(f16::from_le_bytes(*c).to_f32()).to_bits()),
+            Self::BF16(v) => out.iter_mut().zip(&v[from..to]).for_each(|(o, c)| *o = u16::from_le_bytes(*c)),
+        }
     }
 }
 
+/// Converts raw safetensors payload bytes into `f32` values (`F32`, `F16`, `BF16`) on all cores.
+pub fn tensor_to_f32(t: &Tensor) -> Result<Vec<f32>, String> {
+    let dense = Dense::of(t)?;
+    let mut out = vec![0.0f32; dense.len()];
+    out.par_chunks_mut(VALUES_PER_TASK).enumerate().for_each(|(i, part)| dense.read_f32(i * VALUES_PER_TASK, part));
+    Ok(out)
+}
+
 /// Converts raw safetensors payload bytes directly into BF16 `u16` bits (`BF16` zero-loss copy,
-/// `F16`/`F32` rounded to BF16) without allocating an intermediate full-size `Vec<f32>`.
+/// `F16`/`F32` rounded to BF16) on all cores, without an intermediate `Vec<f32>`.
 pub fn tensor_to_bf16(t: &Tensor) -> Result<Vec<u16>, String> {
-    let bytes = t.payload.as_slice();
-    let elems: usize = t
-        .shape
-        .iter()
-        .try_fold(1usize, |acc, &d| acc.checked_mul(usize::try_from(d).ok()?))
-        .ok_or_else(|| format!("tensor '{}': shape {:?} overflows usize", t.name, t.shape))?;
-    match t.dtype.as_str() {
-        "BF16" => {
-            if bytes.len() != elems * 2 {
-                return Err(format!(
-                    "tensor '{}': BF16 byte length {} != expected {}",
-                    t.name,
-                    bytes.len(),
-                    elems * 2
-                ));
-            }
-            Ok(bytes
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|c| u16::from_le_bytes(*c))
-                .collect())
-        }
-        "F16" => {
-            if bytes.len() != elems * 2 {
-                return Err(format!(
-                    "tensor '{}': F16 byte length {} != expected {}",
-                    t.name,
-                    bytes.len(),
-                    elems * 2
-                ));
-            }
-            Ok(bytes
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|c| bf16::from_f32(f16::from_le_bytes(*c).to_f32()).to_bits())
-                .collect())
-        }
-        "F32" => {
-            if bytes.len() != elems * 4 {
-                return Err(format!(
-                    "tensor '{}': F32 byte length {} != expected {}",
-                    t.name,
-                    bytes.len(),
-                    elems * 4
-                ));
-            }
-            Ok(bytes
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|c| bf16::from_f32(f32::from_le_bytes(*c)).to_bits())
-                .collect())
-        }
-        other => Err(format!(
-            "tensor '{}': unsupported safetensors dtype '{other}' (expected F32, F16, or BF16)",
-            t.name
-        )),
-    }
+    let dense = Dense::of(t)?;
+    let mut out = vec![0u16; dense.len()];
+    out.par_chunks_mut(VALUES_PER_TASK).enumerate().for_each(|(i, part)| dense.read_bf16(i * VALUES_PER_TASK, part));
+    Ok(out)
 }
 
 /// Counts total parameter elements in a component directory by reading safetensors headers only.
@@ -501,8 +462,12 @@ impl TensorStore {
                 Ok(WeightMatrix::from_bf16_bits(name, data, rows, cols))
             }
             _ => {
-                let data = tensor_to_f32(&t)?;
-                Ok(WeightMatrix::from_f32(name, data, rows, cols, quant))
+                let dense = Dense::of(&t)?;
+                // (row by row out of the mapped file: no copy of the whole matrix in FP32)
+                if let Some(m) = WeightMatrix::quantized_from(name, rows, cols, quant, |from, out| dense.read_f32(from, out)) {
+                    return Ok(m);
+                }
+                Ok(WeightMatrix::from_f32(name, tensor_to_f32(&t)?, rows, cols, quant))
             }
         }
     }
@@ -538,5 +503,57 @@ impl TensorStore {
             ));
         }
         Ok(self.consumed.len())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fllm_checkpoint::{quantize_row, QType};
+
+    fn owned(bytes: Vec<u8>) -> safetensors::Payload {
+        let all = 0..bytes.len();
+        safetensors::Payload::Owned(std::sync::Arc::new(bytes), all)
+    }
+
+    fn stored(dtype: &str, values: &[f32], rows: usize) -> Tensor {
+        let bytes: Vec<u8> = match dtype {
+            "F32" => values.iter().flat_map(|v| v.to_le_bytes()).collect(),
+            "F16" => values.iter().flat_map(|&v| f16::from_f32(v).to_le_bytes()).collect(),
+            _ => values.iter().flat_map(|&v| bf16::from_f32(v).to_le_bytes()).collect(),
+        };
+        Tensor { name: "w".into(), dtype: dtype.into(), shape: vec![rows as u64, (values.len() / rows) as u64], payload: owned(bytes) }
+    }
+
+    /// Reading on all cores and quantizing out of the file give the bytes of the plain way: every value converted, then row by row.
+    #[test]
+    fn weights_are_the_same_whichever_way_they_are_read() {
+        let (rows, cols) = (300, 512);
+        let values: Vec<f32> = (0..rows * cols).map(|i| ((i as f32) * 0.37).sin() * (0.1 + (i / cols) as f32 * 0.01)).collect();
+        for dtype in ["F32", "F16", "BF16"] {
+            let t = stored(dtype, &values, rows);
+            let plain: Vec<f32> = match dtype {
+                "F32" => values.clone(),
+                "F16" => values.iter().map(|&v| f16::from_f32(v).to_f32()).collect(),
+                _ => values.iter().map(|&v| bf16::from_f32(v).to_f32()).collect(),
+            };
+            assert!(tensor_to_f32(&t).unwrap() == plain, "{dtype}");
+            assert!(tensor_to_bf16(&t).unwrap() == plain.iter().map(|&v| bf16::from_f32(v).to_bits()).collect::<Vec<_>>(), "{dtype}");
+            for (quant, qt) in [(WeightQuant::Q8_0, QType::Q8_0), (WeightQuant::Q4K, QType::Q4K)] {
+                let mut want = Vec::new();
+                plain.chunks_exact(cols).for_each(|row| quantize_row(qt, row, &mut want));
+                let mut store = TensorStore {
+                    component: "transformer".into(),
+                    tensors: HashMap::from([("w".to_owned(), stored(dtype, &values, rows))]),
+                    consumed: HashSet::new(),
+                    total: 1,
+                };
+                let got = store.take_weight_matrix("w", rows, cols, quant).unwrap();
+                assert!(got.with_raw_bytes(<[u8]>::to_vec).unwrap() == want, "{dtype} {quant:?}");
+            }
+        }
+        let mut short = stored("F16", &values, rows);
+        short.shape[0] += 1;
+        assert!(tensor_to_f32(&short).unwrap_err().contains("byte length"));
     }
 }
