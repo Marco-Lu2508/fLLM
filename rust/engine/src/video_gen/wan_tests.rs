@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use crate::image_gen::loader::read_json;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -659,6 +660,79 @@ fn wan_tokenizer_loads_fixture() {
     assert_eq!(ids.len(), 6);
     assert_eq!(mask.len(), 6);
     assert!(ids.contains(&tok.eos_id));
+}
+
+/// Every stage of a published Wan 2.1 model on a GPU against `scripts/generate_wan_real_refs.py`: `FLLM_WAN_DIR` is the model, `FLLM_WAN_REF` the reference.
+/// Prints the relative error of each stage; the limits only catch a wrong computation, not a rounding.
+#[test]
+#[ignore = "needs a published Wan model, its reference and a GPU"]
+fn wan_real_model_stages() {
+    let var = |k: &str| PathBuf::from(std::env::var(k).unwrap_or_else(|_| panic!("{k}")));
+    let refs: BTreeMap<String, (Vec<usize>, Vec<f32>)> = safetensors::read_file(&var("FLLM_WAN_REF"))
+        .expect("reference")
+        .into_iter()
+        .map(|t| (t.name.clone(), (t.shape.iter().map(|&d| d as usize).collect(), tensor_to_f32(&t).unwrap())))
+        .collect();
+    let quant = std::env::var("FLLM_WAN_QUANT").map_or(WeightQuant::BF16, |q| WeightQuant::parse(Some(&q)).unwrap());
+    let device = std::env::var("FLLM_WAN_DEVICE").unwrap_or_else(|_| "cuda".to_owned());
+    let pipe = WanPipeline::load_dir(&var("FLLM_WAN_DIR"), quant).expect("load");
+    let (label, backend) = crate::image_gen::ImageEngineCache::from_runtime_backend(None).resolve_backend(Some(&device)).unwrap().expect("device");
+    let mut state = DeviceState::open(backend, &label).unwrap();
+    let tracker = Mutex::new(DeviceTracker::new(&label));
+    let mut s = BackendSession::new(&mut state, &tracker);
+    let mut bad = Vec::new();
+    let mut check = |stage: &str, got: &[f32], limit: f64| {
+        let want = &refs[stage].1;
+        assert_eq!(got.len(), want.len(), "{stage}");
+        let sum = |f: &dyn Fn(usize) -> f64| (0..want.len()).map(f).sum::<f64>();
+        let err = (sum(&|i| f64::from(got[i] - want[i]).powi(2)) / sum(&|i| f64::from(want[i]).powi(2))).sqrt();
+        println!("{stage:10} relative error {err:.2e}");
+        if err > limit {
+            bad.push(format!("{stage}: {err:.2e} > {limit:.0e}"));
+        }
+    };
+
+    s.set_pass_through(true);
+    for (name, text) in [
+        ("pos_emb", "A red fox runs through a snowy forest, golden hour, cinematic"),
+        ("neg_emb", "Bright tones, overexposed, static, blurred details, subtitles, worst quality, low quality"),
+    ] {
+        let (ids, mask) = pipe.tokenizer.encode(text, 512).unwrap();
+        let emb = pipe.text_encoder.encode_masked_with_session(&ids, &mask, Some(&mut s)).unwrap();
+        check(name, &emb, 0.05);
+    }
+    s.release_prefix("text_encoder_2.");
+
+    // The later stages start from the reference, so that every error belongs to one stage.
+    let (shape, start) = &refs["start"];
+    let (t, h, w) = (shape[1], shape[2], shape[3]);
+    let rope = compute_wan_rope_3d(&pipe.transformer.config, t, h, w).unwrap();
+    for (name, emb) in [("eps_pos", "pos_emb"), ("eps_neg", "neg_emb")] {
+        let kv = pipe.transformer.cache_cross_kv_dev(&mut s, &refs[emb].1, 512).unwrap();
+        let eps = pipe.transformer.forward_dev_with_cached_kv(&mut s, start, t, h, w, refs["t"].1[0], &rope, &kv, None).unwrap();
+        kv.release(&mut s);
+        check(name, &eps, 0.05);
+    }
+    let video = pipe.vae.decode_dev(&mut s, &refs["final"].1, t, h, w, false).unwrap();
+    check("video", &video, 0.05);
+    println!("CPU fallbacks: {:?}", tracker.lock().unwrap().cpu_fallbacks);
+    assert!(bad.is_empty(), "{bad:?}");
+}
+
+/// The tokenizer of the published models against the ids of `transformers`: `FLLM_WAN_TOKENIZER` is its folder, with `ids.json` (`[[text, ids], ..]`) beside it.
+#[test]
+#[ignore = "needs the tokenizer of a published Wan model"]
+fn wan_real_tokenizer_matches_transformers() {
+    let dir = PathBuf::from(std::env::var("FLLM_WAN_TOKENIZER").expect("FLLM_WAN_TOKENIZER"));
+    let tok = WanTokenizer::load(&dir).expect("load WanTokenizer");
+    let cases = read_json(&dir.with_file_name("ids.json")).expect("ids.json");
+    for case in cases.as_array().unwrap() {
+        let text = case[0].as_str().unwrap();
+        let want: Vec<u32> = case[1].as_array().unwrap().iter().map(|v| v.as_u64().unwrap() as u32).collect();
+        let (ids, _) = tok.encode(text, 512).expect("encode");
+        assert_eq!(&ids[..want.len()], &want[..], "{text}");
+        assert!(ids[want.len()..].iter().all(|&i| i == tok.pad_id), "{text}");
+    }
 }
 
 fn wan22_fixture_dir() -> PathBuf {
