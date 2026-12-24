@@ -3391,7 +3391,7 @@ __global__ void im2col_nchw_chunk_f16_kernel(
 
 // The columns of a 3x3 convolution that keeps the size (`w` a multiple of four, at most 512). One block takes 1024 pixels of a channel, reads them and
 // their neighbours once and writes them into all nine columns; the kernel above reads every value nine times.
-constexpr int COL_PIECE = 1024, COL_MAX_W = 512;
+constexpr int COL_PIECE = 1024, COL_MAX_W = 512, PLANE_PIECE = 16384;
 __global__ void __launch_bounds__(256) im2col_3x3_same_kernel(__half *__restrict__ col, const float *__restrict__ x, size_t x_c_stride, int h, int w,
                                                               int p0, int chunk, float inv_scale) {
     __shared__ __align__(8) __half near_[COL_PIECE + 2 * COL_MAX_W + 8];
@@ -3425,6 +3425,21 @@ __global__ void __launch_bounds__(256) im2col_3x3_same_kernel(__half *__restrict
             v[2] = inside ? p[2] : zero;
             v[3] = inside && (kx != 2 || ox + 4 != w) ? p[3] : zero;
             *reinterpret_cast<uint2 *>(dst + (size_t)(ky * 3 + kx) * chunk) = *reinterpret_cast<const uint2 *>(v);
+        }
+    }
+}
+
+// The nine columns of a 3x3 convolution with stride 2, output pixels `p0` to `p0 + chunk`. One channel (or 16384 pixels of it) per block.
+__global__ void im2col_3x3_s2_kernel(__half *__restrict__ col, const float *__restrict__ x, int h, int w, int w_out, int pad, int p0, int chunk, float inv_scale) {
+    const float *src = x + (size_t)blockIdx.y * h * w;
+    __half *dst = col + (size_t)blockIdx.y * 9 * chunk;
+    const int from = blockIdx.x * PLANE_PIECE, to = chunk - from < PLANE_PIECE ? chunk : from + PLANE_PIECE;
+    for (int i = from + threadIdx.x; i < to; i += blockDim.x) {
+        const int oy = (p0 + i) / w_out, ox = p0 + i - oy * w_out;
+#pragma unroll
+        for (int k = 0; k < 9; ++k) {
+            const int iy = oy * 2 + k / 3 - pad, ix = ox * 2 + k % 3 - pad;
+            dst[(size_t)k * chunk + i] = __float2half_rn(iy >= 0 && iy < h && ix >= 0 && ix < w ? src[(size_t)iy * w + ix] * inv_scale : 0.f);
         }
     }
 }
@@ -3506,7 +3521,6 @@ __global__ void conv2d_gemm_tiled_kernel(
 }
 
 // One channel (or 16384 pixels of it) per block.
-constexpr int PLANE_PIECE = 16384;
 template <bool VEC>
 __global__ void conv2d_add_bias_kernel(float *__restrict__ out, const float *__restrict__ bias, int hw) {
     const float b = bias[blockIdx.y];
@@ -3676,6 +3690,48 @@ __global__ void transpose_2d_kernel(
 
 }  // namespace
 
+static void conv_to_f16(cudaStream_t s, __half *dst, const float *src, size_t n, float scale) {
+    if (n % 4 == 0 && reinterpret_cast<uintptr_t>(src) % 16 == 0) {
+        const size_t blocks = (n / 4 + 255) / 256;
+        conv_to_f16_vec_kernel<<<(unsigned)(blocks > 4096 ? 4096 : blocks), 256, 0, s>>>(reinterpret_cast<uint2 *>(dst), reinterpret_cast<const float4 *>(src), n / 4, scale);
+    } else {
+        conv_f32_to_f16_kernel<<<(unsigned)((n + 255) / 256), 256, 0, s>>>(dst, src, n, scale);
+    }
+}
+
+static int conv2d_add_bias(cudaStream_t s, float *out, const float *bias, size_t hw, int c_out) {
+    const dim3 grid((unsigned)((hw + PLANE_PIECE - 1) / PLANE_PIECE), c_out);
+    if (hw % 4 == 0 && reinterpret_cast<uintptr_t>(out) % 16 == 0) conv2d_add_bias_kernel<true><<<grid, 256, 0, s>>>(out, bias, (int)hw);
+    else conv2d_add_bias_kernel<false><<<grid, 256, 0, s>>>(out, bias, (int)hw);
+    return fllm_check_launch("conv bias");
+}
+
+// 3x3 convolution with stride 2 on the FP16 tensor cores, scaled like `fllm_cuda_conv2d_tap_gemm`; `pad` rows and columns of zeros in front.
+// 0: computed, -1: not for this shape or card, the caller computes everything itself.
+static int conv2d_s2_gemm(cudaStream_t s, int dev, float *out, const float *x, const float *w, const float *bias, int c_in, int h, int w_in, int c_out,
+                          int h_out, int w_out, int pad) {
+    if (c_in <= 0 || c_out <= 0 || h_out <= 0 || w_out <= 0 || fllm_exact_math() || fllm_cc() < 75) return -1;
+    const size_t hw_out = (size_t)h_out * w_out, w_elems = (size_t)c_out * c_in * 9;
+    if (hw_out > 0x7fffffff || (size_t)h * w_in > 0x7fffffff || hw_out * w_elems < 16384) return -1;
+    const int k_dim = c_in * 9;
+    constexpr size_t kColumns = (size_t)64 << 20;
+    size_t piece = kColumns / ((size_t)k_dim * sizeof(__half)) & ~(size_t)63;
+    if (piece > hw_out) piece = hw_out;
+    if (piece == 0) return -1;
+    const size_t w_bytes = (w_elems * sizeof(__half) + 255) & ~(size_t)255;
+    auto *buf = static_cast<uint8_t *>(get_im2col_buf(dev, w_bytes + piece * k_dim * sizeof(__half)));
+    if (!buf) return -1;
+    auto *w16 = reinterpret_cast<__half *>(buf), *col = reinterpret_cast<__half *>(buf + w_bytes);
+    conv_to_f16(s, w16, w, w_elems, 1.f);
+    for (size_t p0 = 0; p0 < hw_out; p0 += piece) {
+        const int chunk = (int)(hw_out - p0 < piece ? hw_out - p0 : piece);
+        im2col_3x3_s2_kernel<<<dim3((chunk + PLANE_PIECE - 1) / PLANE_PIECE, c_in), 256, 0, s>>>(col, x, h, w_in, w_out, pad, (int)p0, chunk, 1.f / 64.f);
+        if (fllm_check_launch("conv columns") != 0) return -1;
+        if (fllm_cublaslt_hgemm_nn_fp32_try(s, col, chunk, w16, k_dim, out + p0, (int)hw_out, chunk, c_out, k_dim, 64.f, 0.f) != 0) return -1;
+    }
+    return bias ? conv2d_add_bias(s, out, bias, hw_out, c_out) : 0;
+}
+
 // Shared single-tap 2D convolution via chunked im2col + FP16 TC GEMM (fast mode) or FP32 SGEMM (exact mode).
 // `w` may hold several taps, [c_out, c_in, w_kt, kh, kw]; w_dt picks one (w_kt=1, w_dt=0 for a plain 2D convolution).
 // Returns 0 on success, -1 when nothing was computed (the caller takes the direct kernel), > 0 on an error in the middle.
@@ -3724,25 +3780,17 @@ int fllm_cuda_conv2d_tap_gemm(cudaStream_t s, int dev, float *out, size_t out_st
                     __half *col_f16 = reinterpret_cast<__half *>(buf + w_bytes);
                     const int wb = 256;
                     const int wg = (int)((w_elems + wb - 1) / wb);
-                    const auto to_f16 = [&](__half *dst, const float *src, size_t n, float scale) {
-                        if (n % 4 == 0 && reinterpret_cast<uintptr_t>(src) % 16 == 0) {
-                            const size_t blocks = (n / 4 + 255) / 256;
-                            conv_to_f16_vec_kernel<<<(unsigned)(blocks > 4096 ? 4096 : blocks), 256, 0, s>>>(reinterpret_cast<uint2 *>(dst), reinterpret_cast<const float4 *>(src), n / 4, scale);
-                        } else {
-                            conv_f32_to_f16_kernel<<<(unsigned)((n + 255) / 256), 256, 0, s>>>(dst, src, n, scale);
-                        }
-                    };
                     const bool same_3x3 = kh == 3 && kw == 3 && pad_h == 1 && pad_w == 1 && w_in % 4 == 0 && w_in <= COL_MAX_W && x_c_stride % 4 == 0 &&
                                           reinterpret_cast<uintptr_t>(x) % 16 == 0;
                     if (w_kt == 1) {
-                        to_f16(w_f16, w, w_elems, 1.0f);
+                        conv_to_f16(s, w_f16, w, w_elems, 1.0f);
                     } else {
                         conv_tap_w_f32_to_f16_kernel<<<wg, wb, 0, s>>>(w_f16, w, c_out, c_in, k2, w_kt, w_dt);
                     }
                     if (cudaGetLastError() == cudaSuccess) {
                         if (direct_1x1 && x_full_bytes <= avail_col) {
                             const size_t x_elems = (size_t)k_dim * hw_out;
-                            to_f16(col_f16, x, x_elems, kInvScale);
+                            conv_to_f16(s, col_f16, x, x_elems, kInvScale);
                             if (cudaGetLastError() == cudaSuccess &&
                                 fllm_cublaslt_hgemm_nn_fp32_try(s, col_f16, (int)hw_out, w_f16, k_dim,
                                                                 out, (int)out_stride_hw, (int)hw_out, c_out, k_dim,
@@ -3935,10 +3983,7 @@ int fllm_cuda_conv2d_nchw(FllmStream *st, float *out, const float *x, const floa
                        : -1;
     if (rc > 0) return rc;
     if (rc == 0) {
-        const dim3 grid((unsigned)((hw_out + PLANE_PIECE - 1) / PLANE_PIECE), c_out);
-        if (hw_out % 4 == 0 && reinterpret_cast<uintptr_t>(out) % 16 == 0) conv2d_add_bias_kernel<true><<<grid, 256, 0, st->s>>>(out, bias, (int)hw_out);
-        else conv2d_add_bias_kernel<false><<<grid, 256, 0, st->s>>>(out, bias, (int)hw_out);
-        return fllm_check_launch("conv bias");
+        return conv2d_add_bias(st->s, out, bias, hw_out, c_out);
     }
 
     const int block = 256;
@@ -4272,12 +4317,15 @@ int fllm_cuda_wan_gate_residual_token(FllmStream *st, float *x, const float *bra
 int fllm_cuda_wan_conv2d_s2_pad0101(FllmStream *st, float *out, const float *x, const float *weight,
                                     const float *bias, int c_in, int h, int w, int c_out) {
     PREP(st);
+    if (h >= 2 && w >= 2)
+        if (const int rc = conv2d_s2_gemm(st->s, st->dev, out, x, weight, bias, c_in, h, w, c_out, h / 2, w / 2, 0); rc != -1) return rc;
     return fllm_wan_conv2d_s2_pad0101_launch(st->s, out, x, weight, bias, c_in, h, w, c_out);
 }
 
 int fllm_cuda_conv2d_s2_pad1(FllmStream *st, float *out, const float *x, const float *weight,
                              const float *bias, int c_in, int h, int w, int c_out) {
     PREP(st);
+    if (const int rc = conv2d_s2_gemm(st->s, st->dev, out, x, weight, bias, c_in, h, w, c_out, (h + 1) / 2, (w + 1) / 2, 1); rc != -1) return rc;
     return fllm_conv2d_s2_pad1_launch(st->s, out, x, weight, bias, c_in, h, w, c_out);
 }
 

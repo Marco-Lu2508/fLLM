@@ -1757,6 +1757,13 @@ impl<'a> Tester<'a> {
             let r = self.img_conv2d_nchw(c_in, h, w, c_out, k, k, pad, true);
             self.record("conv2d_nchw", &format!("{c_in}x{h}x{w}->{c_out} k={k}x{k} p={pad}"), r);
         }
+        // stride 2 with zeros on both sides and only behind: odd sizes, one output pixel in a row, more columns than the scratch buffer holds
+        for (c_in, c_out, h, w) in [(16usize, 24usize, 32usize, 32usize), (16, 8, 33, 47), (64, 8, 64, 2), (128, 2, 346, 342)] {
+            let r = self.img_conv2d_s2_pad1(c_in, c_out, h, w, true);
+            self.record("conv2d_s2_pad1", &format!("{c_in}x{h}x{w}->{c_out}"), r);
+            let r = self.vid_conv2d_s2_pad0101(c_in, c_out, h, w, true);
+            self.record("wan_conv2d_s2_pad0101", &format!("{c_in}x{h}x{w}->{c_out}"), r);
+        }
     }
 
     /// Greedy sampling on the device.
@@ -3213,7 +3220,7 @@ impl<'a> Tester<'a> {
 
         // conv2d_s2_pad1 (UNet downsampler), even and odd sizes.
         for (c_in, c_out, h, w) in [(8, 12, 8, 8), (12, 16, 17, 13), (32, 32, 32, 24), (3, 5, 1, 2)] {
-            let r = self.img_conv2d_s2_pad1(c_in, c_out, h, w);
+            let r = self.img_conv2d_s2_pad1(c_in, c_out, h, w, false);
             self.record("conv2d_s2_pad1", &format!("{c_in}x{h}x{w}->{c_out}"), r);
         }
 
@@ -3572,6 +3579,22 @@ impl<'a> Tester<'a> {
                 ms
             })();
             one(format!("unet conv {c_in}->{c_out} {side}x{side} k={k}"), 2.0 * (c_in * c_out * k * k * side * side) as f64, run);
+        }
+        for (c, side) in [(320usize, 128usize), (640, 64)] {
+            let run = (|| {
+                let mut buf = |n: usize| -> Result<DeviceBuffer, BackendError> {
+                    let mut b = self.device.allocate_buffer(n * 4)?;
+                    stream.upload(&mut b, &bytes(&seed, n))?;
+                    Ok(b)
+                };
+                let (x, w, bias, mut y) = (buf(c * side * side)?, buf(c * c * 9)?, buf(c)?, buf(c * side * side / 4)?);
+                let ms = steady(stream, &mut |s| s.conv2d_s2_pad1(&mut y, &x, &w, &bias, c, side, side, c));
+                [x, w, bias, y].into_iter().for_each(|b| {
+                    let _ = self.device.free_buffer(b);
+                });
+                ms
+            })();
+            one(format!("unet conv stride 2 {c}->{c} {side}x{side}"), 2.0 * (c * c * 9 * side * side / 4) as f64, run);
         }
         for (c, side) in [(320usize, 128usize), (640, 64), (1280, 32)] {
             for name in ["transpose", "upsample", "copy", "residual", "group norm + silu", "layer norm"] {
@@ -4432,7 +4455,7 @@ impl<'a> Tester<'a> {
 
         // 7. wan_conv2d_s2_pad0101 (Wan VAE downsampler ZeroPad2d((0,1,0,1)) + Conv2d stride=2)
         for (c_in, c_out, h, w) in [(8, 12, 8, 8), (12, 16, 17, 13), (16, 24, 32, 24)] {
-            let r = self.vid_conv2d_s2_pad0101(c_in, c_out, h, w);
+            let r = self.vid_conv2d_s2_pad0101(c_in, c_out, h, w, false);
             self.record("wan_conv2d_s2_pad0101", &format!("ci={c_in} co={c_out} {h}x{w}"), r);
         }
 
@@ -4917,17 +4940,18 @@ impl<'a> Tester<'a> {
         })
     }
 
-    fn img_conv2d_s2_pad1(&mut self, c_in: usize, c_out: usize, h: usize, w: usize) -> Result<Outcome, BackendError> {
+    fn img_conv2d_s2_pad1(&mut self, c_in: usize, c_out: usize, h: usize, w: usize, fast: bool) -> Result<Outcome, BackendError> {
         let h_out = h.div_ceil(2);
         let w_out = w.div_ceil(2);
         let x = self.rng.vector(c_in * h * w, 1.0);
         let weight = self.rng.vector(c_out * c_in * 9, 0.3);
         let bias = self.rng.vector(c_out, 0.2);
         let mut want = vec![0.0f64; c_out * h_out * w_out];
+        let mut magnitude = want.clone();
         for oc in 0..c_out {
             for oy in 0..h_out {
                 for ox in 0..w_out {
-                    let mut sum = f64::from(bias[oc]);
+                    let (mut sum, mut size) = (f64::from(bias[oc]), f64::from(bias[oc]).abs());
                     for ic in 0..c_in {
                         for kh in 0..3 {
                             let iy = (oy * 2 + kh).wrapping_sub(1);
@@ -4935,18 +4959,21 @@ impl<'a> Tester<'a> {
                                 for kw in 0..3 {
                                     let ix = (ox * 2 + kw).wrapping_sub(1);
                                     if ix < w {
-                                        sum += f64::from(x[(ic * h + iy) * w + ix])
-                                            * f64::from(weight[((oc * c_in + ic) * 3 + kh) * 3 + kw]);
+                                        let v = f64::from(x[(ic * h + iy) * w + ix]) * f64::from(weight[((oc * c_in + ic) * 3 + kh) * 3 + kw]);
+                                        sum += v;
+                                        size += v.abs();
                                     }
                                 }
                             }
                         }
                     }
                     want[(oc * h_out + oy) * w_out + ox] = sum;
+                    magnitude[(oc * h_out + oy) * w_out + ox] = size;
                 }
             }
         }
-        let err_scale: Vec<f64> = want.iter().map(|&v| v.abs().max(1.0)).collect();
+        // (FP16 operands: every term has its own rounding)
+        let err_scale: Vec<f64> = if fast { magnitude } else { want.iter().map(|&v| v.abs().max(1.0)).collect() };
         let out_n = want.len();
         let op = |backend: &dyn Backend, stream: &mut dyn Stream, ms: &mut f64| -> Result<Vec<f32>, BackendError> {
             let xb = put(backend, stream, &x)?;
@@ -4957,7 +4984,7 @@ impl<'a> Tester<'a> {
             get(stream, &ob, out_n)
         };
         let (device, cpu, ms) = self.both(&op)?;
-        let tol = 1e-4;
+        let tol = if fast { gamma(c_in * 9 + 1) + 1e-4 } else { 1e-4 };
         Ok(Outcome {
             device: worst(&device, &want, &err_scale),
             cpu: worst(&cpu, &want, &err_scale),
@@ -4967,17 +4994,18 @@ impl<'a> Tester<'a> {
         })
     }
 
-    fn vid_conv2d_s2_pad0101(&mut self, c_in: usize, c_out: usize, h: usize, w: usize) -> Result<Outcome, BackendError> {
+    fn vid_conv2d_s2_pad0101(&mut self, c_in: usize, c_out: usize, h: usize, w: usize, fast: bool) -> Result<Outcome, BackendError> {
         let h_out = (h + 1 - 3) / 2 + 1;
         let w_out = (w + 1 - 3) / 2 + 1;
         let x = self.rng.vector(c_in * h * w, 1.0);
         let weight = self.rng.vector(c_out * c_in * 9, 0.3);
         let bias = self.rng.vector(c_out, 0.2);
         let mut want = vec![0.0f64; c_out * h_out * w_out];
+        let mut magnitude = want.clone();
         for oc in 0..c_out {
             for oy in 0..h_out {
                 for ox in 0..w_out {
-                    let mut sum = f64::from(bias[oc]);
+                    let (mut sum, mut size) = (f64::from(bias[oc]), f64::from(bias[oc]).abs());
                     for ic in 0..c_in {
                         for kh in 0..3 {
                             let iy = oy * 2 + kh;
@@ -4985,18 +5013,21 @@ impl<'a> Tester<'a> {
                                 for kw in 0..3 {
                                     let ix = ox * 2 + kw;
                                     if ix < w {
-                                        sum += f64::from(x[(ic * h + iy) * w + ix])
-                                            * f64::from(weight[((oc * c_in + ic) * 3 + kh) * 3 + kw]);
+                                        let v = f64::from(x[(ic * h + iy) * w + ix]) * f64::from(weight[((oc * c_in + ic) * 3 + kh) * 3 + kw]);
+                                        sum += v;
+                                        size += v.abs();
                                     }
                                 }
                             }
                         }
                     }
                     want[(oc * h_out + oy) * w_out + ox] = sum;
+                    magnitude[(oc * h_out + oy) * w_out + ox] = size;
                 }
             }
         }
-        let err_scale: Vec<f64> = want.iter().map(|&v| v.abs().max(1.0)).collect();
+        // (FP16 operands: every term has its own rounding)
+        let err_scale: Vec<f64> = if fast { magnitude } else { want.iter().map(|&v| v.abs().max(1.0)).collect() };
         let out_n = want.len();
         let op = |backend: &dyn Backend, stream: &mut dyn Stream, ms: &mut f64| -> Result<Vec<f32>, BackendError> {
             let xb = put(backend, stream, &x)?;
@@ -5007,7 +5038,7 @@ impl<'a> Tester<'a> {
             get(stream, &ob, out_n)
         };
         let (device, cpu, ms) = self.both(&op)?;
-        let tol = 1e-4;
+        let tol = if fast { gamma(c_in * 9 + 1) + 1e-4 } else { 1e-4 };
         Ok(Outcome {
             device: worst(&device, &want, &err_scale),
             cpu: worst(&cpu, &want, &err_scale),

@@ -339,8 +339,7 @@ int fllm_wan_conv2d_s2_pad0101_launch(cudaStream_t s, float *out, const float *x
     const size_t total = (size_t)c_out * h_out * w_out;
     const unsigned grid = (unsigned)((total + 255) / 256 > 65535 ? 65535 : (total + 255) / 256);
     wan_conv2d_s2_pad0101_kernel<<<grid, 256, 0, s>>>(x, weight, bias, out, c_in, h, w, c_out, h_out, w_out, 0);
-    const cudaError_t e = cudaGetLastError();
-    return e == cudaSuccess ? 0 : fllm_set_error("wan_conv2d_s2_pad0101: %s", cudaGetErrorString(e));
+    return fllm_check_launch("wan_conv2d_s2_pad0101");
 }
 
 // Conv2d(k=3x3, stride=2, pad=1), the downsampler of a UNet.
@@ -354,8 +353,7 @@ int fllm_conv2d_s2_pad1_launch(cudaStream_t s, float *out, const float *x, const
     const size_t total = (size_t)c_out * h_out * w_out;
     const unsigned grid = (unsigned)((total + 255) / 256 > 65535 ? 65535 : (total + 255) / 256);
     wan_conv2d_s2_pad0101_kernel<<<grid, 256, 0, s>>>(x, weight, bias, out, c_in, h, w, c_out, h_out, w_out, 1);
-    const cudaError_t e = cudaGetLastError();
-    return e == cudaSuccess ? 0 : fllm_set_error("conv2d_s2_pad1: %s", cudaGetErrorString(e));
+    return fllm_check_launch("conv2d_s2_pad1");
 }
 
 int fllm_wan_dup_up_3d_launch(cudaStream_t s, float *out, const float *x,
