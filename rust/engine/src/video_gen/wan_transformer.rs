@@ -1048,21 +1048,48 @@ impl WanTransformer {
         Ok(self.unpatchify_latents(&proj, t, h, w))
     }
 
-    /// Computes per-token `(temb [seq, dim], t_proj [seq, 6 * dim])` for Wan2.2 TI2V `expand_timesteps`.
+    /// Computes per-token `(temb [seq, dim], t_proj [seq, 6 * dim])` for Wan2.2 TI2V `expand_timesteps`,
+    /// running `compute_timestep_cond` at most once per distinct timestep value (never once per token).
     fn compute_timestep_cond_expanded(&self, timesteps: &[f32]) -> Result<(Vec<f32>, Vec<f32>), String> {
         let seq = timesteps.len();
         let dim = self.config.dim();
-        let mut freqs = Vec::with_capacity(seq * self.config.freq_dim);
+        let mut unique: Vec<(u32, Vec<f32>, Vec<f32>)> = Vec::new();
+        let mut temb = Vec::with_capacity(seq * dim);
+        let mut t_proj = Vec::with_capacity(seq * 6 * dim);
         for &ts in timesteps {
-            freqs.extend_from_slice(&sinusoidal_timestep_embedding(ts, self.config.freq_dim));
+            let bits = ts.to_bits();
+            let pos = match unique.iter().position(|(b, _, _)| *b == bits) {
+                Some(idx) => idx,
+                None => {
+                    let (te, tp) = self.compute_timestep_cond(ts)?;
+                    unique.push((bits, te, tp));
+                    unique.len() - 1
+                }
+            };
+            temb.extend_from_slice(&unique[pos].1);
+            t_proj.extend_from_slice(&unique[pos].2);
         }
-        let h1 = self.time_embed_1.forward(&freqs, seq)?;
-        let h1_silu: Vec<f32> = h1.into_iter().map(silu).collect();
-        let temb = self.time_embed_2.forward(&h1_silu, seq)?;
-        let temb_silu: Vec<f32> = temb.iter().copied().map(silu).collect();
-        let t_proj = self.time_proj.forward(&temb_silu, seq)?;
         debug_assert_eq!(t_proj.len(), seq * 6 * dim);
         Ok((temb, t_proj))
+    }
+
+    /// Packs all `(n_blk * 6 + 2) * dim` modulation vectors for one timestep into `out`.
+    fn push_packed_modulation(&self, temb: &[f32], t_proj: &[f32], out: &mut Vec<f32>) {
+        let dim = self.config.dim();
+        for blk in &self.blocks {
+            let ss = &blk.scale_shift_table;
+            for j in 0..6 {
+                for c in 0..dim {
+                    out.push(ss[j * dim + c] + t_proj[j * dim + c]);
+                }
+            }
+        }
+        for c in 0..dim {
+            out.push(self.scale_shift_table[c] + temb[c]);
+        }
+        for c in 0..dim {
+            out.push(self.scale_shift_table[dim + c] + temb[c]);
+        }
     }
 
     /// Reference pure-CPU FP32 forward pass with per-token timesteps (`[seq]`, Wan2.2 TI2V).
@@ -1222,8 +1249,14 @@ impl WanTransformer {
         Ok(self.unpatchify_latents(&proj, t, h, w))
     }
 
-    /// Device-resident forward pass with per-token timesteps (`expand_timesteps`, Wan2.2 TI2V),
-    /// using `wan_modulate_token_dev` and `wan_gate_residual_token_dev` with one packed upload per step.
+    /// Device-resident forward pass with per-token timesteps (`expand_timesteps`, Wan2.2 TI2V).
+    ///
+    /// Deduplicates timesteps into contiguous runs (at most 2 for I2V: pinned frame 0 at `t = 0` and
+    /// the remaining frames at `t = ts`). Uploads ONE packed modulation vector of size
+    /// `unique_ts * (n_blk * 6 + 2) * dim` floats (completely independent of token count `seq` —
+    /// `4.47 MB` instead of `61 GB` at `1280x704x121`) and applies it via `DeviceBuffer::slice`
+    /// views with `norm_then_dev` and `row_gate_residual_dev`.
+    /// When all timesteps are equal (no pinned frame), delegates directly to `forward_dev_with_cached_kv`.
     #[allow(clippy::too_many_arguments)]
     pub fn forward_dev_expanded_with_cached_kv(
         &self,
@@ -1250,42 +1283,46 @@ impl WanTransformer {
             ));
         }
 
-        let (temb, t_proj) = self.compute_timestep_cond_expanded(timesteps)?;
-        let patches = self.patchify_latents(latents, t, h, w);
-        let patches_dev = session.upload_new(&patches)?;
-
-        // Pack all per-block per-token modulation vectors + output shift/scale into ONE upload.
-        let n_blk = self.blocks.len();
-        let sd = seq * dim;
-        let mut mod_packed = Vec::with_capacity((n_blk * 6 + 2) * sd);
-        for blk in &self.blocks {
-            let ss = &blk.scale_shift_table;
-            for j in 0..6 {
-                for r in 0..seq {
-                    let tp = &t_proj[r * 6 * dim + j * dim..];
-                    for c in 0..dim {
-                        mod_packed.push(ss[j * dim + c] + tp[c]);
-                    }
+        // Deduplicate distinct timesteps and group contiguous equal-timestep runs.
+        let mut unique_ts: Vec<f32> = Vec::new();
+        let mut runs: Vec<(usize, usize, usize)> = Vec::new(); // (start_row, end_row, unique_idx)
+        for (row, &ts) in timesteps.iter().enumerate() {
+            let bits = ts.to_bits();
+            let ti = match unique_ts.iter().position(|u| u.to_bits() == bits) {
+                Some(idx) => idx,
+                None => {
+                    unique_ts.push(ts);
+                    unique_ts.len() - 1
+                }
+            };
+            if let Some(last) = runs.last_mut() {
+                if last.2 == ti {
+                    last.1 = row + 1;
+                    continue;
                 }
             }
+            runs.push((row, row + 1, ti));
         }
-        for r in 0..seq {
-            let te = &temb[r * dim..];
-            for c in 0..dim {
-                mod_packed.push(self.scale_shift_table[c] + te[c]);
-            }
+        if unique_ts.len() == 1 {
+            return self.forward_dev_with_cached_kv(session, latents, t, h, w, unique_ts[0], rope, cross_kv);
         }
-        for r in 0..seq {
-            let te = &temb[r * dim..];
-            for c in 0..dim {
-                mod_packed.push(self.scale_shift_table[dim + c] + te[c]);
-            }
-        }
-        let mod_all_d = session.upload_new(&mod_packed)?;
-        let mut shift_d = session.alloc_buf(sd)?;
-        let mut scale_d = session.alloc_buf(sd)?;
-        let mut gate_d = session.alloc_buf(sd)?;
 
+        let n_blk = self.blocks.len();
+        let stride_ts = (n_blk * 6 + 2) * dim;
+        let mut mod_packed = Vec::with_capacity(unique_ts.len() * stride_ts);
+        for &ts in &unique_ts {
+            let (temb, t_proj) = self.compute_timestep_cond(ts)?;
+            self.push_packed_modulation(&temb, &t_proj, &mut mod_packed);
+        }
+
+        let patches = self.patchify_latents(latents, t, h, w);
+        let patches_dev = session.upload_new(&patches)?;
+        let mod_all_d = session.upload_new(&mod_packed)?;
+        let mut s_shift_d = session.alloc_buf(dim)?;
+        let mut s_scale_d = session.alloc_buf(dim)?;
+        let mut s_gate_d = session.alloc_buf(dim)?;
+
+        let sd = seq * dim;
         let mut hidden = session.alloc_buf(sd)?;
         let kp = format!("{pfx}.patch_emb");
         session.linear_dev(&kp, &self.patch_embedding, &patches_dev, seq, &mut hidden)?;
@@ -1293,7 +1330,7 @@ impl WanTransformer {
 
         let ones_key = format!("{pfx}.ones_{dim}");
         let mut norm_buf = session.alloc_buf(sd)?;
-        let mut mod_buf = session.alloc_buf(sd)?;
+        let mod_buf = session.alloc_buf(sd)?;
         let mut q_buf = session.alloc_buf(sd)?;
         let mut k_buf = session.alloc_buf(sd)?;
         let mut v_buf = session.alloc_buf(sd)?;
@@ -1306,15 +1343,32 @@ impl WanTransformer {
 
         let cos_key = format!("{}.cos", rope.key);
         let sin_key = format!("{}.sin", rope.key);
+        let row_bytes = dim * 4;
 
         for (i, blk) in self.blocks.iter().enumerate() {
-            let base = i * 6 * sd;
-            session.copy_f32_range(&mut shift_d, 0, &mod_all_d, base, sd)?;
-            session.copy_f32_range(&mut scale_d, 0, &mod_all_d, base + sd, sd)?;
-            session.copy_f32_range(&mut gate_d, 0, &mod_all_d, base + 2 * sd, sd)?;
-
-            session.layer_norm_no_affine_dev(&ones_key, &hidden, seq, dim, eps, &mut norm_buf)?;
-            session.wan_modulate_token_dev(&mut mod_buf, &norm_buf, &scale_d, &shift_d, sd)?;
+            // 1. Self-attention: per-run norm + modulate via DeviceBuffer::slice views.
+            for &(r0, r1, ti) in &runs {
+                let len = r1 - r0;
+                let base = ti * stride_ts + i * 6 * dim;
+                session.copy_f32_range(&mut s_shift_d, 0, &mod_all_d, base, dim)?;
+                session.copy_f32_range(&mut s_scale_d, 0, &mod_all_d, base + dim, dim)?;
+                let h_r = hidden.slice(r0 * row_bytes, len * row_bytes).map_err(|e| e.to_string())?;
+                let mut m_r = mod_buf.slice(r0 * row_bytes, len * row_bytes).map_err(|e| e.to_string())?;
+                if !session.norm_then_dev(
+                    crate::image_gen::ops::BlockNorm::Layer { ones_key: &ones_key },
+                    &h_r,
+                    crate::backend::NormThen::Modulate { scale: &s_scale_d, shift: Some(&s_shift_d) },
+                    len,
+                    dim,
+                    eps,
+                    &mut m_r,
+                )? {
+                    let mut n_r = norm_buf.slice(r0 * row_bytes, len * row_bytes).map_err(|e| e.to_string())?;
+                    session.layer_norm_no_affine_dev(&ones_key, &h_r, len, dim, eps, &mut n_r)?;
+                    session.adaln_modulate_dev(&mut m_r, &n_r, &s_scale_d, len, dim)?;
+                    session.row_add_broadcast_dev(&mut m_r, &s_shift_d, len, dim)?;
+                }
+            }
 
             let a1q = format!("{pfx}.b{i}.a1.q");
             let a1k = format!("{pfx}.b{i}.a1.k");
@@ -1337,8 +1391,16 @@ impl WanTransformer {
             session.wan_rope_3d_dev(&cos_key, &sin_key, &rope.cos_half, &rope.sin_half, &mut kn_buf, seq, heads, hd)?;
             session.attn_bidirectional_dev(&qn_buf, &kn_buf, &v_buf, seq, heads, heads, hd, &mut attn_buf)?;
             session.linear_dev(&a1o, &blk.attn1.to_out, &attn_buf, seq, &mut out_buf)?;
-            session.wan_gate_residual_token_dev(&mut hidden, &out_buf, &gate_d, sd)?;
+            for &(r0, r1, ti) in &runs {
+                let len = r1 - r0;
+                let base = ti * stride_ts + i * 6 * dim;
+                session.copy_f32_range(&mut s_gate_d, 0, &mod_all_d, base + 2 * dim, dim)?;
+                let mut h_r = hidden.slice(r0 * row_bytes, len * row_bytes).map_err(|e| e.to_string())?;
+                let o_r = out_buf.slice(r0 * row_bytes, len * row_bytes).map_err(|e| e.to_string())?;
+                session.row_gate_residual_dev(&mut h_r, &o_r, &s_gate_d, len, dim)?;
+            }
 
+            // 2. Cross-attention (no gate).
             if let (Some(nw), Some(nb)) = (&blk.norm2_weight, &blk.norm2_bias) {
                 let n2wk = format!("{pfx}.b{i}.n2.w");
                 let n2bk = format!("{pfx}.b{i}.n2.b");
@@ -1356,27 +1418,70 @@ impl WanTransformer {
             session.linear_dev(&a2o, &blk.attn2.to_out, &attn_buf, seq, &mut out_buf)?;
             session.residual_add_dev(&mut hidden, &out_buf, sd, 1.0)?;
 
-            session.copy_f32_range(&mut shift_d, 0, &mod_all_d, base + 3 * sd, sd)?;
-            session.copy_f32_range(&mut scale_d, 0, &mod_all_d, base + 4 * sd, sd)?;
-            session.copy_f32_range(&mut gate_d, 0, &mod_all_d, base + 5 * sd, sd)?;
-            session.layer_norm_no_affine_dev(&ones_key, &hidden, seq, dim, eps, &mut norm_buf)?;
-            session.wan_modulate_token_dev(&mut mod_buf, &norm_buf, &scale_d, &shift_d, sd)?;
+            // 3. FFN: per-run norm + modulate + plain gate residual.
+            for &(r0, r1, ti) in &runs {
+                let len = r1 - r0;
+                let base = ti * stride_ts + i * 6 * dim;
+                session.copy_f32_range(&mut s_shift_d, 0, &mod_all_d, base + 3 * dim, dim)?;
+                session.copy_f32_range(&mut s_scale_d, 0, &mod_all_d, base + 4 * dim, dim)?;
+                let h_r = hidden.slice(r0 * row_bytes, len * row_bytes).map_err(|e| e.to_string())?;
+                let mut m_r = mod_buf.slice(r0 * row_bytes, len * row_bytes).map_err(|e| e.to_string())?;
+                if !session.norm_then_dev(
+                    crate::image_gen::ops::BlockNorm::Layer { ones_key: &ones_key },
+                    &h_r,
+                    crate::backend::NormThen::Modulate { scale: &s_scale_d, shift: Some(&s_shift_d) },
+                    len,
+                    dim,
+                    eps,
+                    &mut m_r,
+                )? {
+                    let mut n_r = norm_buf.slice(r0 * row_bytes, len * row_bytes).map_err(|e| e.to_string())?;
+                    session.layer_norm_no_affine_dev(&ones_key, &h_r, len, dim, eps, &mut n_r)?;
+                    session.adaln_modulate_dev(&mut m_r, &n_r, &s_scale_d, len, dim)?;
+                    session.row_add_broadcast_dev(&mut m_r, &s_shift_d, len, dim)?;
+                }
+            }
             let fk1 = format!("{pfx}.b{i}.ffn.in");
             let fk2 = format!("{pfx}.b{i}.ffn.out");
             session.linear_dev(&fk1, &blk.ffn_in, &mod_buf, seq, &mut ffn_buf)?;
             session.gelu_tanh_dev(&ffn_buf, seq * self.config.ffn_dim, &mut ffn_act)?;
             session.linear_dev(&fk2, &blk.ffn_out, &ffn_act, seq, &mut out_buf)?;
-            session.wan_gate_residual_token_dev(&mut hidden, &out_buf, &gate_d, sd)?;
+            for &(r0, r1, ti) in &runs {
+                let len = r1 - r0;
+                let base = ti * stride_ts + i * 6 * dim;
+                session.copy_f32_range(&mut s_gate_d, 0, &mod_all_d, base + 5 * dim, dim)?;
+                let mut h_r = hidden.slice(r0 * row_bytes, len * row_bytes).map_err(|e| e.to_string())?;
+                let o_r = out_buf.slice(r0 * row_bytes, len * row_bytes).map_err(|e| e.to_string())?;
+                session.row_gate_residual_dev(&mut h_r, &o_r, &s_gate_d, len, dim)?;
+            }
         }
 
-        let out_base = n_blk * 6 * sd;
-        session.copy_f32_range(&mut shift_d, 0, &mod_all_d, out_base, sd)?;
-        session.copy_f32_range(&mut scale_d, 0, &mod_all_d, out_base + sd, sd)?;
-        session.layer_norm_no_affine_dev(&ones_key, &hidden, seq, dim, eps, &mut norm_buf)?;
-        session.wan_modulate_token_dev(&mut mod_buf, &norm_buf, &scale_d, &shift_d, sd)?;
-        session.free_buf(gate_d);
-        session.free_buf(scale_d);
-        session.free_buf(shift_d);
+        // Output norm + per-run modulation + proj_out + unpatchify.
+        for &(r0, r1, ti) in &runs {
+            let len = r1 - r0;
+            let out_base = ti * stride_ts + n_blk * 6 * dim;
+            session.copy_f32_range(&mut s_shift_d, 0, &mod_all_d, out_base, dim)?;
+            session.copy_f32_range(&mut s_scale_d, 0, &mod_all_d, out_base + dim, dim)?;
+            let h_r = hidden.slice(r0 * row_bytes, len * row_bytes).map_err(|e| e.to_string())?;
+            let mut m_r = mod_buf.slice(r0 * row_bytes, len * row_bytes).map_err(|e| e.to_string())?;
+            if !session.norm_then_dev(
+                crate::image_gen::ops::BlockNorm::Layer { ones_key: &ones_key },
+                &h_r,
+                crate::backend::NormThen::Modulate { scale: &s_scale_d, shift: Some(&s_shift_d) },
+                len,
+                dim,
+                eps,
+                &mut m_r,
+            )? {
+                let mut n_r = norm_buf.slice(r0 * row_bytes, len * row_bytes).map_err(|e| e.to_string())?;
+                session.layer_norm_no_affine_dev(&ones_key, &h_r, len, dim, eps, &mut n_r)?;
+                session.adaln_modulate_dev(&mut m_r, &n_r, &s_scale_d, len, dim)?;
+                session.row_add_broadcast_dev(&mut m_r, &s_shift_d, len, dim)?;
+            }
+        }
+        session.free_buf(s_gate_d);
+        session.free_buf(s_scale_d);
+        session.free_buf(s_shift_d);
         session.free_buf(mod_all_d);
 
         let proj_dim = self.config.out_channels * self.config.patch_volume();

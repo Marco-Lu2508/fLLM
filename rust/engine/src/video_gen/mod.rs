@@ -598,22 +598,25 @@ impl VideoPipeline for WanPipeline {
         let ffn = self.transformer.config.ffn_dim;
 
         let bpe = self.quant.bytes_per_matrix_elem();
-        // Estimate weights using real factor for Q4_K (Marlin ~1.19 B/elem on CUDA).
         let tr_elems = (self.transformer.config.num_layers as u64)
             * (4 * (dim * dim) as u64 * 2 + 2 * (dim * ffn) as u64);
-        let tr_bytes = ((tr_elems as f64) * bpe.max(if self.quant == WeightQuant::Q4K { 1.19 } else { bpe })) as u64;
+        // Q4_K Marlin on CUDA stores ~0.63 B/elem (no plain blocks alongside Marlin).
+        let tr_bpe = if self.quant == WeightQuant::Q4K { 0.63 } else { bpe };
+        let tr_bytes = ((tr_elems as f64) * tr_bpe) as u64;
         let te_bytes = ((self.text_encoder.config.num_layers as u64)
             * (4 * (self.text_encoder.config.d_model as u64).pow(2)
                 + 3 * (self.text_encoder.config.d_model as u64) * (self.text_encoder.config.d_ff as u64)))
             .saturating_mul(bpe.ceil().max(1.0) as u64);
         let vae_bytes = self.vae.estimate_weight_bytes();
 
-        // Activation peak for transformer: ~12 buffers of [seq, dim] + 2 of [seq, ffn_dim] in FP32.
-        let tr_act = (seq as u64) * ((12 * dim + 2 * ffn) as u64) * 4;
-        // Activation peak for tiled single-frame VAE decode (~6 maps of base_dim at tile resolution).
+        // Activation peak for transformer: ~12 buffers of [seq, dim] + 2 of [seq, ffn_dim] in FP32,
+        // plus cached cross-attention K/V for 2 CFG branches (kv_len=512).
+        let cross_kv = 2 * (self.transformer.config.num_layers as u64) * 2 * 512 * (dim as u64) * 4;
+        let tr_act = (seq as u64) * ((12 * dim + 2 * ffn) as u64) * 4 + cross_kv;
+        // Activation peak for tiled single-frame VAE decode + 64 MiB FP16 im2col scratch.
         let vae_tile_h = height.min(self.vae.config.tile_sample_min_height) as u64;
         let vae_tile_w = width.min(self.vae.config.tile_sample_min_width) as u64;
-        let vae_act = 6 * (self.vae.config.base_dim as u64) * vae_tile_h * vae_tile_w * 4;
+        let vae_act = 6 * (self.vae.config.base_dim as u64) * vae_tile_h * vae_tile_w * 4 + (64u64 << 20);
         let act_peak = tr_act.max(vae_act);
 
         let full_resident = te_bytes.saturating_add(tr_bytes).saturating_add(vae_bytes).saturating_add(act_peak);

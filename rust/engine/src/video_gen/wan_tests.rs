@@ -1067,3 +1067,84 @@ fn wan_video_worker_persists_across_14s_pause() {
     assert_eq!(first, second, "video/image worker thread must persist across 14s idle pause");
 }
 
+#[test]
+fn wan22_expanded_modulation_upload_bytes_independent_of_tokens() {
+    let dir = wan22_fixture_dir();
+    let refs = load_ref_f32_from(&dir);
+    let tr = WanTransformer::load(&dir, WeightQuant::F32, "w22.exp").expect("load Wan2.2 tr");
+    let enc = &refs["tr_enc_hidden"];
+    let dim = tr.config.dim();
+    let n_blk = tr.config.num_layers;
+    let one_ts_bytes = (n_blk * 6 + 2) * dim * 4;
+
+    let c = Arc::new(Counters::default());
+    let backend: Arc<dyn Backend> = Arc::new(CountingBackend {
+        inner: CpuBackend::new(),
+        c: Arc::clone(&c),
+    });
+    let mut state = DeviceState::open(backend, "counting-cpu").unwrap();
+    let tracker = Mutex::new(DeviceTracker::new("counting-cpu"));
+
+    let mut session = BackendSession::new(&mut state, &tracker);
+    let ckv = tr.cache_cross_kv_dev(&mut session, enc, 6).unwrap();
+
+    // Case 1: t=3 -> 12 tokens, 2 distinct timesteps (pinned frame 0 at t=0, rest at t=500).
+    let lat3 = &refs["tr_latents"];
+    let ts3 = vec![0.0, 0.0, 0.0, 0.0, 500.0, 500.0, 500.0, 500.0, 500.0, 500.0, 500.0, 500.0];
+    let rope3 = compute_wan_rope_3d(&tr.config, 3, 4, 4).unwrap();
+    // Warm up one-time cached norm/ones/rope vectors.
+    let _ = tr.forward_dev_expanded_with_cached_kv(&mut session, lat3, 3, 4, 4, &ts3, &rope3, &ckv).unwrap();
+    c.reset_io();
+    let out3 = tr
+        .forward_dev_expanded_with_cached_kv(&mut session, lat3, 3, 4, 4, &ts3, &rope3, &ckv)
+        .unwrap();
+    let sizes3 = c.upload_sizes.lock().unwrap().clone();
+    assert_eq!(sizes3.len(), 2, "expected exactly 2 uploads (patches + packed mod)");
+    assert_eq!(
+        sizes3[1],
+        2 * one_ts_bytes,
+        "2 distinct timesteps must upload 2 * (6*L+2) * dim * 4 bytes, got {}",
+        sizes3[1]
+    );
+    let (ae, re) = max_rel_err(&out3, &refs["tr_out"]);
+    assert!(ae <= 1e-5 || re <= 1e-4, "Wan2.2 dev parity mismatch: abs={ae:.3e} rel={re:.3e}");
+
+    // Case 2: t=5 -> 20 tokens (67% more tokens!), still 2 distinct timesteps -> EXACT same mod upload bytes!
+    let lat5 = vec![0.1f32; tr.config.in_channels * 5 * 4 * 4];
+    let mut ts5 = vec![0.0f32; 4];
+    ts5.resize(20, 500.0);
+    let rope5 = compute_wan_rope_3d(&tr.config, 5, 4, 4).unwrap();
+    let _ = tr.forward_dev_expanded_with_cached_kv(&mut session, &lat5, 5, 4, 4, &ts5, &rope5, &ckv).unwrap();
+    c.reset_io();
+    let _ = tr
+        .forward_dev_expanded_with_cached_kv(&mut session, &lat5, 5, 4, 4, &ts5, &rope5, &ckv)
+        .unwrap();
+    let sizes5 = c.upload_sizes.lock().unwrap().clone();
+    assert_eq!(sizes5.len(), 2);
+    assert_eq!(
+        sizes5[1], sizes3[1],
+        "modulation upload bytes must NOT grow with token count ({} vs {})",
+        sizes5[1], sizes3[1]
+    );
+
+    // Case 3: all timesteps equal -> delegates to plain path -> 1 * one_ts_bytes!
+    let ts_same = vec![500.0f32; 12];
+    c.reset_io();
+    let _ = tr
+        .forward_dev_expanded_with_cached_kv(&mut session, lat3, 3, 4, 4, &ts_same, &rope3, &ckv)
+        .unwrap();
+    let sizes_same = c.upload_sizes.lock().unwrap().clone();
+    assert_eq!(sizes_same.len(), 2);
+    assert_eq!(
+        sizes_same[1], one_ts_bytes,
+        "equal timesteps must upload only 1 * (6*L+2) * dim * 4 bytes, got {}",
+        sizes_same[1]
+    );
+
+    ckv.release(&mut session);
+    session.release_prefix("w22.exp");
+    drop(session);
+    drop(state);
+    assert_eq!(c.live_buffers.load(Ordering::Relaxed), 0);
+}
+
