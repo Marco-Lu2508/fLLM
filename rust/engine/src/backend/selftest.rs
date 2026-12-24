@@ -1746,6 +1746,13 @@ impl<'a> Tester<'a> {
             (32, 64, 64, 48, 1, 0),
             (24, 50, 34, 16, 5, 2),
             (64, 243, 251, 8, 3, 1),
+            // columns read once per channel: one row, one group of pixels, more than one piece, the widest one, more than one product
+            (16, 1, 64, 8, 3, 1),
+            (16, 64, 4, 8, 3, 1),
+            (16, 37, 44, 24, 3, 1),
+            (8, 9, 512, 8, 3, 1),
+            (64, 244, 252, 8, 3, 1),
+            (8, 9, 516, 8, 3, 1),
         ] {
             let r = self.img_conv2d_nchw(c_in, h, w, c_out, k, k, pad, true);
             self.record("conv2d_nchw", &format!("{c_in}x{h}x{w}->{c_out} k={k}x{k} p={pad}"), r);
@@ -3222,7 +3229,7 @@ impl<'a> Tester<'a> {
         }
 
         // 6. upsample_nearest_2x: odd shapes + large shape.
-        for (c, h, w) in [(5, 7, 9), (13, 17, 11), (16, 65, 63)] {
+        for (c, h, w) in [(5, 7, 9), (13, 17, 11), (16, 65, 63), (3, 132, 128)] {
             let r = self.img_upsample_nearest_2x(c, h, w);
             self.record("upsample_nearest_2x", &format!("{c}x{h}x{w}"), r);
         }
@@ -3238,7 +3245,7 @@ impl<'a> Tester<'a> {
         }
 
         // 8. transpose_2d: odd non-square, 1xN, Nx1, large non-square.
-        for (rows, cols) in [(13, 29), (37, 19), (1, 31), (31, 1), (257, 513)] {
+        for (rows, cols) in [(13, 29), (37, 19), (1, 31), (31, 1), (257, 513), (4, 4), (36, 100), (324, 1028)] {
             let r = self.img_transpose_2d(rows, cols);
             self.record("transpose_2d", &format!("{rows}x{cols}"), r);
         }
@@ -3565,6 +3572,36 @@ impl<'a> Tester<'a> {
                 ms
             })();
             one(format!("unet conv {c_in}->{c_out} {side}x{side} k={k}"), 2.0 * (c_in * c_out * k * k * side * side) as f64, run);
+        }
+        for (c, side) in [(320usize, 128usize), (640, 64), (1280, 32)] {
+            for name in ["transpose", "upsample", "copy", "residual", "group norm + silu", "layer norm"] {
+                let n = c * side * side;
+                let run = (|| {
+                    let mut buf = |n: usize| -> Result<DeviceBuffer, BackendError> {
+                        let mut b = self.device.allocate_buffer(n * 4)?;
+                        stream.upload(&mut b, &bytes(&seed, n))?;
+                        Ok(b)
+                    };
+                    let (x, w, bias, mut y) = (buf(n)?, buf(c)?, buf(c)?, buf(if name == "upsample" { 4 * n } else { n })?);
+                    let ms = steady(stream, &mut |s| match name {
+                        "transpose" => s.transpose_2d(&mut y, &x, c, side * side),
+                        "upsample" => s.upsample_nearest_2x(&mut y, &x, c, side, side),
+                        "copy" => s.copy_range(&mut y, 0, &x, 0, n * 4),
+                        "residual" => s.residual_add(&mut y, &x, 1.0),
+                        "layer norm" => s.layer_norm(&mut y, &x, &w, Some(&bias), 1e-5),
+                        _ => s.group_norm_silu_nchw(&mut y, &x, &w, &bias, (c, side, side), 32, 1e-5).map(|_| ()),
+                    });
+                    [x, w, bias, y].into_iter().for_each(|b| {
+                        let _ = self.device.free_buffer(b);
+                    });
+                    ms
+                })();
+                match run {
+                    // (GB/s of the values read and written)
+                    Ok(ms) => println!("    unet {name:<18} {c}x{side}x{side:<20} {ms:8.3} ms   ({:6.0} GB/s)", (2 * n * 4) as f64 / (ms * 1e-3) / 1e9),
+                    Err(e) => println!("    unet {name:<18} {c}x{side}x{side:<20} ERROR: {e}"),
+                }
+            }
         }
         for (tokens, heads) in [(1024usize, 20usize), (4096, 10)] {
             let run = (|| {
