@@ -3271,9 +3271,14 @@ impl<'a> Tester<'a> {
         // 13. The fused steps of an image block. A backend without them runs the separate operations, one that has them must take every shape here.
         for (rows, dim) in [(1, 64), (9, 1024), (17, 3840), (131, 3072), (4, 4096)] {
             for layer_norm in [false, true] {
-                for gate in [false, true] {
-                    let r = self.img_norm_then(rows, dim, layer_norm, gate);
-                    let shape = format!("{rows}x{dim} {} {}", if layer_norm { "layer" } else { "rms" }, if gate { "gate" } else { "modulate" });
+                for gate_mode in [0u8, 1, 2] {
+                    let r = self.img_norm_then(rows, dim, layer_norm, gate_mode);
+                    let kind = match gate_mode {
+                        0 => "modulate",
+                        1 => "gate",
+                        _ => "plain_gate",
+                    };
+                    let shape = format!("{rows}x{dim} {} {kind}", if layer_norm { "layer" } else { "rms" });
                     self.record("norm_then", &shape, r);
                 }
             }
@@ -3627,7 +3632,7 @@ impl<'a> Tester<'a> {
         Err(BackendError::DriverError(format!("the backend declined {op}")))
     }
 
-    fn img_norm_then(&mut self, rows: usize, dim: usize, layer_norm: bool, gate: bool) -> Result<Outcome, BackendError> {
+    fn img_norm_then(&mut self, rows: usize, dim: usize, layer_norm: bool, gate_mode: u8) -> Result<Outcome, BackendError> {
         // (an offset: the mean of the LayerNorm has something to remove)
         let x: Vec<f32> = self.rng.vector(rows * dim, 2.0).iter().map(|v| v + 0.75).collect();
         let base = self.rng.vector(rows * dim, 1.0);
@@ -3640,10 +3645,10 @@ impl<'a> Tester<'a> {
             let inv = 1.0 / (row.iter().map(|v| (v - mean) * (v - mean)).sum::<f64>() / dim as f64 + f64::from(eps)).sqrt();
             for c in 0..dim {
                 let n = (row[c] - mean) * inv * if layer_norm { 1.0 } else { f64::from(w[c]) };
-                want[r * dim + c] = if gate {
-                    f64::from(base[r * dim + c]) + f64::from(a[c]).tanh() * n
-                } else {
-                    n * (1.0 + f64::from(a[c])) + f64::from(b[c])
+                want[r * dim + c] = match gate_mode {
+                    1 => f64::from(base[r * dim + c]) + f64::from(a[c]).tanh() * n,
+                    2 => f64::from(base[r * dim + c]) + f64::from(a[c]) * n,
+                    _ => n * (1.0 + f64::from(a[c])) + f64::from(b[c]),
                 };
             }
         }
@@ -3655,7 +3660,11 @@ impl<'a> Tester<'a> {
             let mut tmp = backend.allocate_buffer(rows * dim * 4)?;
             let mut fused = false;
             timed(ms, stream, |s| {
-                let then = if gate { NormThen::TanhGate(&ab) } else { NormThen::Modulate { scale: &ab, shift: Some(&bb) } };
+                let then = match gate_mode {
+                    1 => NormThen::TanhGate(&ab),
+                    2 => NormThen::PlainGate(&ab),
+                    _ => NormThen::Modulate { scale: &ab, shift: Some(&bb) },
+                };
                 fused = s.norm_then(&mut out, &xb, (!layer_norm).then_some(&wb), then, rows, dim, eps)?;
                 if fused {
                     return Ok(());
@@ -3665,8 +3674,11 @@ impl<'a> Tester<'a> {
                 } else {
                     s.rms_norm(&mut tmp, &xb, &wb, eps)?;
                 }
-                if gate {
+                if gate_mode == 1 {
                     return s.tanh_gate_residual(&mut out, &tmp, &ab, rows, dim);
+                }
+                if gate_mode == 2 {
+                    return s.row_gate_residual(&mut out, &tmp, &ab, rows, dim);
                 }
                 s.adaln_modulate(&mut out, &tmp, &ab, rows, dim)?;
                 s.row_add_broadcast(&mut out, &bb, rows, dim)
@@ -4356,13 +4368,31 @@ impl<'a> Tester<'a> {
 
         println!("  [video-bench] timing (after 1s warmup, device={}):", self.device.name());
 
+        // Measure a kernel under steady load for at least 2 seconds (prevents short boost bursts from overstating sustained TFLOP/s).
+        let measure_2s = |stream: &mut dyn Stream, f: &mut dyn FnMut(&mut dyn Stream) -> Result<(), BackendError>| -> Result<(f64, usize), BackendError> {
+            let min_dur = std::time::Duration::from_secs(2);
+            let mut total_ms = 0.0f64;
+            let mut iters = 0usize;
+            let t0 = std::time::Instant::now();
+            loop {
+                let mut ms = 0.0f64;
+                timed(&mut ms, stream, |s| f(s))?;
+                total_ms += ms;
+                iters += 1;
+                if t0.elapsed() >= min_dur {
+                    break;
+                }
+            }
+            Ok((total_ms / iters as f64, iters))
+        };
+
         // 1. Self-attention at 32760 tokens (12 heads x 128, Wan2.1 832x480x81).
         {
             let (seq, heads, hd) = (32760usize, 12usize, 128usize);
             let n = seq * heads * hd;
             let scale = 1.0 / (hd as f32).sqrt();
             let cu = [0i32, seq as i32];
-            let res = (|| -> Result<f64, BackendError> {
+            let res = (|| -> Result<(f64, usize), BackendError> {
                 let seed = self.rng.vector(65536, 0.5);
                 let bytes: Vec<u8> = seed.iter().cycle().take(n).flat_map(|x| x.to_le_bytes()).collect();
                 let mut qb = self.device.allocate_buffer(n * 4)?;
@@ -4374,21 +4404,20 @@ impl<'a> Tester<'a> {
                 stream.upload(&mut vb, &bytes)?;
                 stream.attn_encoder(&mut ob, &qb, &kb, &vb, &cu, 1, seq, heads, heads, hd, scale, None, None)?;
                 stream.synchronize()?;
-                let mut ms = 0.0f64;
-                timed(&mut ms, stream.as_mut(), |s| {
+                let r = measure_2s(stream.as_mut(), &mut |s| {
                     s.attn_encoder(&mut ob, &qb, &kb, &vb, &cu, 1, seq, heads, heads, hd, scale, None, None)
                 })?;
                 let _ = self.device.free_buffer(qb);
                 let _ = self.device.free_buffer(kb);
                 let _ = self.device.free_buffer(vb);
                 let _ = self.device.free_buffer(ob);
-                Ok(ms)
+                Ok(r)
             })();
             match res {
-                Ok(ms) => {
+                Ok((ms, it)) => {
                     let flops = 4.0 * (seq as f64) * (seq as f64) * (heads as f64) * (hd as f64);
                     let tflops = flops / (ms * 1e-3) / 1e12;
-                    println!("    attn_self       s={seq} h={heads} d={hd}     {ms:8.2} ms   ({tflops:6.2} TFLOP/s)");
+                    println!("    attn_self       s={seq} h={heads} d={hd}     {ms:8.2} ms   ({tflops:6.2} TFLOP/s, n={it})");
                 }
                 Err(e) => println!("    attn_self       s={seq} h={heads} d={hd}     ERROR: {e}"),
             }
@@ -4400,7 +4429,7 @@ impl<'a> Tester<'a> {
             let qn = q_len * heads * hd;
             let kvn = kv_len * heads * hd;
             let scale = 1.0 / (hd as f32).sqrt();
-            let res = (|| -> Result<f64, BackendError> {
+            let res = (|| -> Result<(f64, usize), BackendError> {
                 let seed = self.rng.vector(65536, 0.5);
                 let q_bytes: Vec<u8> = seed.iter().cycle().take(qn).flat_map(|x| x.to_le_bytes()).collect();
                 let kv_bytes: Vec<u8> = seed.iter().cycle().take(kvn).flat_map(|x| x.to_le_bytes()).collect();
@@ -4413,26 +4442,20 @@ impl<'a> Tester<'a> {
                 stream.upload(&mut vb, &kv_bytes)?;
                 stream.wan_attn_cross(&mut ob, &qb, &kb, &vb, q_len, kv_len, heads, heads, hd, scale)?;
                 stream.synchronize()?;
-                let iters = 3usize;
-                let mut total_ms = 0.0f64;
-                for _ in 0..iters {
-                    let mut ms = 0.0f64;
-                    timed(&mut ms, stream.as_mut(), |s| {
-                        s.wan_attn_cross(&mut ob, &qb, &kb, &vb, q_len, kv_len, heads, heads, hd, scale)
-                    })?;
-                    total_ms += ms;
-                }
+                let r = measure_2s(stream.as_mut(), &mut |s| {
+                    s.wan_attn_cross(&mut ob, &qb, &kb, &vb, q_len, kv_len, heads, heads, hd, scale)
+                })?;
                 let _ = self.device.free_buffer(qb);
                 let _ = self.device.free_buffer(kb);
                 let _ = self.device.free_buffer(vb);
                 let _ = self.device.free_buffer(ob);
-                Ok(total_ms / iters as f64)
+                Ok(r)
             })();
             match res {
-                Ok(ms) => {
+                Ok((ms, it)) => {
                     let flops = 4.0 * (q_len as f64) * (kv_len as f64) * (heads as f64) * (hd as f64);
                     let tflops = flops / (ms * 1e-3) / 1e12;
-                    println!("    attn_cross      q={q_len} kv={kv_len} h={heads} d={hd}   {ms:8.2} ms   ({tflops:6.2} TFLOP/s)");
+                    println!("    attn_cross      q={q_len} kv={kv_len} h={heads} d={hd}   {ms:8.2} ms   ({tflops:6.2} TFLOP/s, n={it})");
                 }
                 Err(e) => println!("    attn_cross      q={q_len} kv={kv_len} h={heads} d={hd}   ERROR: {e}"),
             }
@@ -4447,7 +4470,7 @@ impl<'a> Tester<'a> {
             let c_len = c * cache_t * hw;
             let w_len = c * c * kt * kh * kw;
             let o_len = c * t_out * hw;
-            let res = (|| -> Result<f64, BackendError> {
+            let res = (|| -> Result<(f64, usize), BackendError> {
                 let seed = self.rng.vector(65536, 0.25);
                 let x_bytes: Vec<u8> = seed.iter().cycle().take(x_len).flat_map(|v| v.to_le_bytes()).collect();
                 let c_bytes: Vec<u8> = seed.iter().cycle().take(c_len).flat_map(|v| v.to_le_bytes()).collect();
@@ -4464,8 +4487,7 @@ impl<'a> Tester<'a> {
                 stream.upload(&mut bb, &b_bytes)?;
                 stream.wan_causal_conv3d(&mut ob, &xb, Some(&cb), &wb, Some(&bb), c, t_in, cache_t, h, w, c, kt, kh, kw, st, pad, pad, pad, t_out)?;
                 stream.synchronize()?;
-                let mut ms = 0.0f64;
-                timed(&mut ms, stream.as_mut(), |s| {
+                let r = measure_2s(stream.as_mut(), &mut |s| {
                     s.wan_causal_conv3d(&mut ob, &xb, Some(&cb), &wb, Some(&bb), c, t_in, cache_t, h, w, c, kt, kh, kw, st, pad, pad, pad, t_out)
                 })?;
                 let _ = self.device.free_buffer(xb);
@@ -4473,13 +4495,13 @@ impl<'a> Tester<'a> {
                 let _ = self.device.free_buffer(wb);
                 let _ = self.device.free_buffer(bb);
                 let _ = self.device.free_buffer(ob);
-                Ok(ms)
+                Ok(r)
             })();
             match res {
-                Ok(ms) => {
+                Ok((ms, it)) => {
                     let flops = 2.0 * (c as f64) * (c as f64) * (kt * kh * kw) as f64 * (t_out * hw) as f64;
                     let tflops = flops / (ms * 1e-3) / 1e12;
-                    println!("    causal_conv3d   c={c:<3} t={t_in}+2 {h}x{w:<3} k=3x3x3  {ms:8.2} ms   ({tflops:6.2} TFLOP/s)");
+                    println!("    causal_conv3d   c={c:<3} t={t_in}+2 {h}x{w:<3} k=3x3x3  {ms:8.2} ms   ({tflops:6.2} TFLOP/s, n={it})");
                 }
                 Err(e) => println!("    causal_conv3d   c={c:<3} t={t_in}+2 {h}x{w:<3} k=3x3x3  ERROR: {e}"),
             }
@@ -4488,7 +4510,7 @@ impl<'a> Tester<'a> {
         // 4. wan_rms_norm_channel (bandwidth-bound).
         for (c, s) in [(384usize, 60usize * 104usize), (96, 240 * 416)] {
             let n = c * s;
-            let res = (|| -> Result<f64, BackendError> {
+            let res = (|| -> Result<(f64, usize), BackendError> {
                 let seed = self.rng.vector(65536, 0.5);
                 let x_bytes: Vec<u8> = seed.iter().cycle().take(n).flat_map(|v| v.to_le_bytes()).collect();
                 let g_bytes: Vec<u8> = seed.iter().take(c).flat_map(|v| v.to_le_bytes()).collect();
@@ -4499,24 +4521,18 @@ impl<'a> Tester<'a> {
                 stream.upload(&mut gb, &g_bytes)?;
                 stream.wan_rms_norm_channel(&mut ob, &xb, &gb, c, s, 1e-12)?;
                 stream.synchronize()?;
-                let iters = 5usize;
-                let mut total_ms = 0.0f64;
-                for _ in 0..iters {
-                    let mut ms = 0.0f64;
-                    timed(&mut ms, stream.as_mut(), |st| {
-                        st.wan_rms_norm_channel(&mut ob, &xb, &gb, c, s, 1e-12)
-                    })?;
-                    total_ms += ms;
-                }
+                let r = measure_2s(stream.as_mut(), &mut |st| {
+                    st.wan_rms_norm_channel(&mut ob, &xb, &gb, c, s, 1e-12)
+                })?;
                 let _ = self.device.free_buffer(xb);
                 let _ = self.device.free_buffer(gb);
                 let _ = self.device.free_buffer(ob);
-                Ok(total_ms / iters as f64)
+                Ok(r)
             })();
             match res {
-                Ok(ms) => {
+                Ok((ms, it)) => {
                     let gbps = (2.0 * (n as f64) * 4.0) / (ms * 1e-3) / 1e9;
-                    println!("    rms_norm_ch     c={c:<3} s={s:<5}          {ms:8.3} ms   ({gbps:6.1} GB/s)");
+                    println!("    rms_norm_ch     c={c:<3} s={s:<5}          {ms:8.3} ms   ({gbps:6.1} GB/s, n={it})");
                 }
                 Err(e) => println!("    rms_norm_ch     c={c:<3} s={s:<5}          ERROR: {e}"),
             }
@@ -4525,7 +4541,7 @@ impl<'a> Tester<'a> {
         // 5. wan_modulate_token (32760 x 1536, bandwidth-bound).
         {
             let count = 32760usize * 1536usize;
-            let res = (|| -> Result<f64, BackendError> {
+            let res = (|| -> Result<(f64, usize), BackendError> {
                 let seed = self.rng.vector(65536, 0.5);
                 let bytes: Vec<u8> = seed.iter().cycle().take(count).flat_map(|v| v.to_le_bytes()).collect();
                 let mut xb = self.device.allocate_buffer(count * 4)?;
@@ -4537,25 +4553,19 @@ impl<'a> Tester<'a> {
                 stream.upload(&mut shb, &bytes)?;
                 stream.wan_modulate_token(&mut ob, &xb, &scb, &shb, count)?;
                 stream.synchronize()?;
-                let iters = 3usize;
-                let mut total_ms = 0.0f64;
-                for _ in 0..iters {
-                    let mut ms = 0.0f64;
-                    timed(&mut ms, stream.as_mut(), |st| {
-                        st.wan_modulate_token(&mut ob, &xb, &scb, &shb, count)
-                    })?;
-                    total_ms += ms;
-                }
+                let r = measure_2s(stream.as_mut(), &mut |st| {
+                    st.wan_modulate_token(&mut ob, &xb, &scb, &shb, count)
+                })?;
                 let _ = self.device.free_buffer(xb);
                 let _ = self.device.free_buffer(scb);
                 let _ = self.device.free_buffer(shb);
                 let _ = self.device.free_buffer(ob);
-                Ok(total_ms / iters as f64)
+                Ok(r)
             })();
             match res {
-                Ok(ms) => {
+                Ok((ms, it)) => {
                     let gbps = (4.0 * (count as f64) * 4.0) / (ms * 1e-3) / 1e9;
-                    println!("    modulate_tok    n={count:<8}       {ms:8.3} ms   ({gbps:6.1} GB/s)");
+                    println!("    modulate_tok    n={count:<8}       {ms:8.3} ms   ({gbps:6.1} GB/s, n={it})");
                 }
                 Err(e) => println!("    modulate_tok    n={count:<8}       ERROR: {e}"),
             }
@@ -4585,7 +4595,7 @@ impl<'a> Tester<'a> {
                 };
                 let x_seed = self.rng.vector(65536, 0.5);
                 let x_bytes: Vec<u8> = x_seed.iter().cycle().take(batch * cols).flat_map(|v| v.to_le_bytes()).collect();
-                let res = (|| -> Result<f64, BackendError> {
+                let res = (|| -> Result<(f64, usize), BackendError> {
                     let mut xb = self.device.allocate_buffer(batch * cols * 4)?;
                     let mut yb = self.device.allocate_buffer(batch * rows * 4)?;
                     stream.upload(&mut xb, &x_bytes)?;
@@ -4595,8 +4605,7 @@ impl<'a> Tester<'a> {
                         stream.quantized_linear(&mut yb, &xb, &weight, None)?;
                     }
                     stream.synchronize()?;
-                    let mut ms = 0.0f64;
-                    timed(&mut ms, stream.as_mut(), |s| {
+                    let r = measure_2s(stream.as_mut(), &mut |s| {
                         if use_scaled {
                             let _ = s.linear_half_scaled(&mut yb, &xb, &weight, None, 1.0 / 64.0, 64.0)?;
                             Ok(())
@@ -4606,17 +4615,17 @@ impl<'a> Tester<'a> {
                     })?;
                     let _ = self.device.free_buffer(xb);
                     let _ = self.device.free_buffer(yb);
-                    Ok(ms)
+                    Ok(r)
                 })();
                 let _ = self.device.free_buffer(weight.buffer);
                 if let Some(b) = weight.bias {
                     let _ = self.device.free_buffer(b);
                 }
                 match res {
-                    Ok(ms) => {
+                    Ok((ms, it)) => {
                         let flops = 2.0 * (rows as f64) * (cols as f64) * (batch as f64);
                         let tflops = flops / (ms * 1e-3) / 1e12;
-                        println!("    linear          {kname:<4} {rows}x{cols:<4} b={batch}  {ms:8.2} ms   ({tflops:6.2} TFLOP/s)");
+                        println!("    linear          {kname:<4} {rows}x{cols:<4} b={batch}  {ms:8.2} ms   ({tflops:6.2} TFLOP/s, n={it})");
                     }
                     Err(e) => println!("    linear          {kname:<4} {rows}x{cols:<4} b={batch}  ERROR: {e}"),
                 }

@@ -3788,9 +3788,9 @@ int fllm_cuda_adaln_modulate(FllmStream *st, float *out, const float *x, const f
 }
 
 int fllm_cuda_norm_then(FllmStream *st, const float *x, const float *w, const float *a, const float *b, float *out, int rows, int cols, float eps,
-                        int layer_norm, int tanh_gate) {
+                        int layer_norm, int gate_mode) {
     PREP(st);
-    return fllm_norm_then_launch(st->s, x, w, a, b, out, rows, cols, eps, layer_norm != 0, tanh_gate != 0);
+    return fllm_norm_then_launch(st->s, x, w, a, b, out, rows, cols, eps, layer_norm != 0, gate_mode);
 }
 
 int fllm_cuda_norm_rope(FllmStream *st, const float *q, const float *k, const float *qw, const float *kw, float *q_out, float *k_out,

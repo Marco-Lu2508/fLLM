@@ -554,6 +554,10 @@ impl WanPipeline {
         })();
 
         // Always reclaim unused scratch & RoPE buffers on both Ok and Err exit paths.
+        // On error, also reclaim any buffer whose host handle was dropped mid-step (matching z_image/flux).
+        if run.is_err() {
+            device_state.reclaim_lost();
+        }
         device_state.end_request();
         timings.total_ms = t_total.elapsed().as_secs_f64() * 1000.0;
         let (latents, video) = run?;

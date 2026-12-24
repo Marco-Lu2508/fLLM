@@ -1044,7 +1044,7 @@ impl<'a> BackendSession<'a> {
 
     /// `false`: the backend has no kernel for this, nothing was computed.
     #[allow(clippy::too_many_arguments)]
-    fn norm_then_dev(
+    pub(crate) fn norm_then_dev(
         &mut self,
         norm: BlockNorm<'_>,
         x: &DeviceBuffer,

@@ -8769,9 +8769,10 @@ impl Stream for CudaStream {
         if self.act.is_narrow() {
             return Ok(false);
         }
-        let (a, b, tanh_gate) = match then {
-            NormThen::Modulate { scale, shift } => (scale, shift, false),
-            NormThen::TanhGate(gate) => (gate, None, true),
+        let (a, b, gate_mode) = match then {
+            NormThen::Modulate { scale, shift } => (scale, shift, 0),
+            NormThen::TanhGate(gate) => (gate, None, 1),
+            NormThen::PlainGate(gate) => (gate, None, 2),
         };
         let short = |v: Option<&DeviceBuffer>| v.is_some_and(|v| v.size < dim * 4);
         if x.size < rows * dim * 4 || out.size < rows * dim * 4 || short(weight) || short(Some(a)) || short(b) {
@@ -8791,7 +8792,7 @@ impl Stream for CudaStream {
                 to_c(dim, "dim")?,
                 eps,
                 c_int::from(weight.is_none()),
-                c_int::from(tanh_gate),
+                gate_mode,
             )
         };
         if rc == -1 {

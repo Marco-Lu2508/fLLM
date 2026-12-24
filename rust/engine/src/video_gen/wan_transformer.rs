@@ -781,9 +781,19 @@ impl WanTransformer {
             session.copy_f32_range(&mut s_gate_d, 0, &mod_all_d, base + 2 * dim, dim)?;
 
             // 1. Self-attention: mod(norm1(x)) -> q,k,v -> qk rms_norm -> 3D rope -> attn1 -> gate residual.
-            session.layer_norm_no_affine_dev(&ones_key, &hidden, seq, dim, eps, &mut norm_buf)?;
-            session.adaln_modulate_dev(&mut mod_buf, &norm_buf, &s_scale_d, seq, dim)?;
-            session.row_add_broadcast_dev(&mut mod_buf, &s_shift_d, seq, dim)?;
+            if !session.norm_then_dev(
+                crate::image_gen::ops::BlockNorm::Layer { ones_key: &ones_key },
+                &hidden,
+                crate::backend::NormThen::Modulate { scale: &s_scale_d, shift: Some(&s_shift_d) },
+                seq,
+                dim,
+                eps,
+                &mut mod_buf,
+            )? {
+                session.layer_norm_no_affine_dev(&ones_key, &hidden, seq, dim, eps, &mut norm_buf)?;
+                session.adaln_modulate_dev(&mut mod_buf, &norm_buf, &s_scale_d, seq, dim)?;
+                session.row_add_broadcast_dev(&mut mod_buf, &s_shift_d, seq, dim)?;
+            }
 
             let a1q = format!("{pfx}.b{i}.a1.q");
             let a1k = format!("{pfx}.b{i}.a1.k");
@@ -824,9 +834,19 @@ impl WanTransformer {
             session.copy_f32_range(&mut s_shift_d, 0, &mod_all_d, base + 3 * dim, dim)?;
             session.copy_f32_range(&mut s_scale_d, 0, &mod_all_d, base + 4 * dim, dim)?;
             session.copy_f32_range(&mut s_gate_d, 0, &mod_all_d, base + 5 * dim, dim)?;
-            session.layer_norm_no_affine_dev(&ones_key, &hidden, seq, dim, eps, &mut norm_buf)?;
-            session.adaln_modulate_dev(&mut mod_buf, &norm_buf, &s_scale_d, seq, dim)?;
-            session.row_add_broadcast_dev(&mut mod_buf, &s_shift_d, seq, dim)?;
+            if !session.norm_then_dev(
+                crate::image_gen::ops::BlockNorm::Layer { ones_key: &ones_key },
+                &hidden,
+                crate::backend::NormThen::Modulate { scale: &s_scale_d, shift: Some(&s_shift_d) },
+                seq,
+                dim,
+                eps,
+                &mut mod_buf,
+            )? {
+                session.layer_norm_no_affine_dev(&ones_key, &hidden, seq, dim, eps, &mut norm_buf)?;
+                session.adaln_modulate_dev(&mut mod_buf, &norm_buf, &s_scale_d, seq, dim)?;
+                session.row_add_broadcast_dev(&mut mod_buf, &s_shift_d, seq, dim)?;
+            }
             let fk1 = format!("{pfx}.b{i}.ffn.in");
             let fk2 = format!("{pfx}.b{i}.ffn.out");
             session.linear_dev(&fk1, &blk.ffn_in, &mod_buf, seq, &mut ffn_buf)?;
@@ -839,9 +859,19 @@ impl WanTransformer {
         let out_base = n_blk * 6 * dim;
         session.copy_f32_range(&mut s_shift_d, 0, &mod_all_d, out_base, dim)?;
         session.copy_f32_range(&mut s_scale_d, 0, &mod_all_d, out_base + dim, dim)?;
-        session.layer_norm_no_affine_dev(&ones_key, &hidden, seq, dim, eps, &mut norm_buf)?;
-        session.adaln_modulate_dev(&mut mod_buf, &norm_buf, &s_scale_d, seq, dim)?;
-        session.row_add_broadcast_dev(&mut mod_buf, &s_shift_d, seq, dim)?;
+        if !session.norm_then_dev(
+            crate::image_gen::ops::BlockNorm::Layer { ones_key: &ones_key },
+            &hidden,
+            crate::backend::NormThen::Modulate { scale: &s_scale_d, shift: Some(&s_shift_d) },
+            seq,
+            dim,
+            eps,
+            &mut mod_buf,
+        )? {
+            session.layer_norm_no_affine_dev(&ones_key, &hidden, seq, dim, eps, &mut norm_buf)?;
+            session.adaln_modulate_dev(&mut mod_buf, &norm_buf, &s_scale_d, seq, dim)?;
+            session.row_add_broadcast_dev(&mut mod_buf, &s_shift_d, seq, dim)?;
+        }
         session.free_buf(s_gate_d);
         session.free_buf(s_scale_d);
         session.free_buf(s_shift_d);

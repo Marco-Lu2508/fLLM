@@ -521,7 +521,8 @@ fn parse(data: &[u8]) -> Result<GgufIndex, String> {
             return Err(format!("duplicate GGUF tensor {name:?}"));
         }
         let dimensions_count = c.u32()?;
-        if dimensions_count > 4 {
+        // Wan GGUF checkpoints store 3D patch_embedding.weight as 5D [pw, ph, pt, in_c, out_c].
+        if dimensions_count > 5 {
             return Err(format!(
                 "tensor {name:?} has unsupported {dimensions_count} dimensions"
             ));

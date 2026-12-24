@@ -116,7 +116,7 @@ int fllm_qgemm4k_try(cudaStream_t s, const void *W, const float *X, float *Y, co
                      int batch, void *x16, size_t x16_bytes);
 int fllm_embedding_launch(cudaStream_t s, const void *W, int kind, const int64_t *ids_dev, float *out, int cols, int n);
 int fllm_norm_then_launch(cudaStream_t s, const float *x, const float *w, const float *a, const float *b, float *out, int rows, int cols, float eps,
-                          bool layer_norm, bool tanh_gate);
+                          bool layer_norm, int gate_mode);
 int fllm_norm_rope_launch(cudaStream_t s, const float *x, const float *w, float *out, const int32_t *pos, const float *cs, const float *sn, int rows,
                           int heads, int dim, float eps);
 int fllm_concat_gelu_launch(cudaStream_t s, const float *a, const float *b, float *out, int rows, int a_cols, int b_cols);

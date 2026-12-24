@@ -1656,6 +1656,8 @@ pub enum NormThen<'a> {
     },
     /// `out += tanh(gate) * norm`
     TanhGate(&'a DeviceBuffer),
+    /// `out += gate * norm` (plain gate used by Wan blocks)
+    PlainGate(&'a DeviceBuffer),
 }
 
 /// Asynchronous stream/command queue for enqueuing operations on a device.

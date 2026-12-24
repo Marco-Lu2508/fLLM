@@ -32,29 +32,37 @@ so **Measured** and **Factor** are intentionally left empty for the T4 run.
 - FP16 tensor-core peak: `65 TFLOP/s` (NVIDIA Tesla T4 datasheet)
 - GDDR6 memory bandwidth: `320 GB/s` (NVIDIA Tesla T4 datasheet)
 - **Measured T4 kernel rates (confirmed on T4 from `agy/image-formats`):**
-  - cuBLASLt FP16: `43 TFLOP/s`, Q8_0: up to `30 TFLOP/s`, Q4_K: up to `25 TFLOP/s`
-  - Image attention (`63ab68c2`, **confirmed on T4** and merged into `agy/video-wan`):
-    `6.3 TFLOP/s` @ `1024` tokens, `9.8 TFLOP/s` @ `4096` tokens, **`16.6 TFLOP/s`** @ `16384` tokens (all 59 image checks pass; FLUX schnell Q4 1024×1024 `40.3 s → 31.7 s` for 4 steps).
-  - Previous `conv2d` rate: `2.5–3.1 TFLOP/s` — **root cause proven:** `fllm_cuda_conv2d_nchw` called FP32 `fllm_cublaslt_sgemm_nn_try` (`CUBLAS_COMPUTE_32F`, `CUDA_R_32F`, T4 FP32 CUDA-core peak `8.1 TFLOP/s`) instead of FP16 tensor cores (`65 TFLOP/s` peak / `~43 TFLOP/s` measured). **Fixed** in `api.cu` + `wan_ops.cu` via shared `fllm_cuda_conv2d_tap_gemm` using `fllm_cublaslt_hgemm_nn_fp32_try` (`inv_scale = 1/64`, `alpha = 64`, `<= 64 MiB` FP16 im2col scratch, strided temporal frames with zero gather copy or `cudaMalloc`/`cudaFree` sync). Exact pass stays FP32.
+  - **Steady-load FP16 tensor-core ceiling on T4:** **`20–21.5 TFLOP/s`** (the earlier `43 TFLOP/s` figure was a short millisecond burst; under sustained load the **70 W** power limit holds the clock at **420–645 MHz**, independent of `alpha`).
+  - Product algorithm selection: cuBLASLt now picks the **first candidate deterministically** (no runtime timing autotune, so the same seed draws the same output across restarts).
+  - Image attention (`63ab68c2` / `6ecbe844`, packed K/V): `6.3 TFLOP/s` @ `1024` tokens, `9.8 TFLOP/s` @ `4096` tokens, **`16.6 TFLOP/s`** @ `16384` tokens (measured before steady-load check; all `video-bench` timings now run **>= 2 seconds** each).
+  - Previous `conv2d` rate: `2.5–3.1 TFLOP/s` — **root cause proven:** `fllm_cuda_conv2d_nchw` called FP32 `fllm_cublaslt_sgemm_nn_try` (`CUBLAS_COMPUTE_32F`, `CUDA_R_32F`, T4 FP32 CUDA-core peak `8.1 TFLOP/s`) instead of FP16 tensor cores. **Fixed** in `api.cu` + `wan_ops.cu` via shared `fllm_cuda_conv2d_tap_gemm` using `fllm_cublaslt_hgemm_nn_fp32_try` (`inv_scale = 1/64`, `alpha = 64`, `<= 64 MiB` FP16 im2col scratch, strided temporal frames directly, `> 0` propagated as an error instead of falling back and double-adding finished chunks). Exact pass stays FP32.
 
 Per-stage work (single CFG branch; CFG=2 doubles transformer compute):
 
-| Stage | Work (FLOP / Bytes) | Limiter | Spec Floor (`65 TF/s`, `320 GB/s`) | Expected (est., from T4 kernel rates) | Measured (T4) | Factor |
+| Stage | Work (FLOP / Bytes) | Limiter | Spec Floor (`65 TF/s`, `320 GB/s`) | Expected (est., steady-load T4 `20–21.5 TF/s`) | Measured (T4) | Factor |
 | --- | --- | --- | --- | --- | --- | --- |
 | UMT5-XXL (`S=64` trimmed, 1 prompt) | `0.59 TFLOP`, `4.63B` elems (`~4.92 GB` Q8) | Bandwidth | `15.4 ms` (est.) | — | | |
-| Transformer self-attn SDPA (30L) | `197.82 TFLOP` (`6.59 TF/L`), `24.15 GB` FP32 / `12.08 GB` FP16 | **Compute** (`8191 FLOP/B` FP32) | `3.04 s` (est.) | `11.92 s` @ confirmed `16.6 TF/s` (est.); `4.60 s` @ `43 TF/s` (est.) | | |
+| Transformer self-attn SDPA (30L) | `197.82 TFLOP` (`6.59 TF/L`), `24.15 GB` FP32 / `12.08 GB` FP16 | **Compute** (`8191 FLOP/B` FP32) | `3.04 s` (est.) | `11.92 s` @ `16.6 TF/s` (est.); `9.20–9.89 s` @ `20–21.5 TF/s` (est.) | | |
 | Transformer cross-attn SDPA (30L, cached K/V, `kv=512`) | `3.09 TFLOP` | Compute | `47.6 ms` (est.) | — | | |
-| Transformer linear layers (30L: SA `18.55`, CA `9.27`, FFN `54.10`, IO `0.013`) | `81.94 TFLOP`, `1.25B` elems (`2.50 GB` FP16 / `1.33 GB` Q8 / `1.49 GB` Q4_K Marlin) | **Compute** | `1.26 s` (est.) | `1.91 s` FP16 / `2.73 s` Q8 / `3.28 s` Q4_K (est.) | | |
+| Transformer linear layers (30L: SA `18.55`, CA `9.27`, FFN `54.10`, IO `0.013`) | `81.94 TFLOP`, `1.25B` elems (`2.50 GB` FP16 / `1.33 GB` Q8 / `0.79 GB` Q4_K Marlin) | **Compute** | `1.26 s` (est.) | `3.81–4.10 s` FP16 @ `20–21.5 TF/s` (est.; Q8/Q4 steady-load pending) | | |
 | Transformer rest (norms, 3D RoPE, modulation, residual) | memory-bound elementwise | Bandwidth / launches | `~0.1–0.3 s` (est.) | — | | |
-| VAE decode (`832×480×81`, main 3D conv stages) | `~140 TFLOP` | Compute (shared FP16 TC tap GEMM) | `2.15 s` (est.) | `3.26 s` @ `43 TF/s` GEMM (est., plus FP16 im2col overhead; unmeasured on card) | | |
+| VAE decode (`832×480×81`, main 3D conv stages) | `~140 TFLOP` | Compute (shared FP16 TC tap GEMM) | `2.15 s` (est.) | `6.51–7.00 s` @ `20–21.5 TF/s` GEMM (est., plus FP16 im2col; unmeasured on card) | | |
 
 **PCIe bytes per denoising step:** `wan_transformer.rs` performs **2 host→device uploads** (latents + packed modulation tensor) and **1 device→host download** (velocity), independent of `num_layers`. Cross-attention K/V projections and 3D RoPE tables are cached on device once per prompt/shape.
+
+**Reused `image-formats` (`6ecbe844`) building blocks:**
+- `Stream::norm_then`: fused non-affine `LayerNorm` + `Modulate` used in Wan self-attention, FFN, and output norm (`NormThen::PlainGate` added with `selftest.rs` parity checks for plain `out += gate * norm(x)`).
+- `Stream::attn_encoder`: Wan self-attention automatically uses the packed-KV tensor-core kernel.
+- `Stream::linear_half_scaled`: `session.linear_dev` scales activations inside the product (`HALF_RANGE = 64.0`) and unpacks GGUF blocks once for `>= 96` rows.
+- `image_gen::worker::on_image_thread`: `POST /v1/videos/generations` runs on the persistent worker thread (tested across a 14 s pause) so per-thread CUDA buffers are not leaked when tokio stops idle threads.
+- `DeviceState::reclaim_lost`: called on the error path of `WanPipeline::generate_raw_with_ids_i2v`.
+- **Not substituted (math differs):** `Stream::norm_rope` is per-head RMS norm, whereas Wan uses `rms_norm_across_heads` across the full `heads * head_dim` row; `Stream::concat_gelu` is FLUX's concatenated MLP; `Stream::group_norm_silu_nchw` is `GroupNorm`, whereas Wan's VAE uses channel-first `WanRMS_norm` (`eps=1e-12`).
 
 **Kernel limiters (`rust/engine/cuda/wan_ops.cu` + shared `api.cu`):**
 - `wan_rope_3d`: bandwidth-bound (elementwise pair rotation over `[S, H*D]`).
 - `wan_attn_cross`: latency/bandwidth-bound at small `kv_len=512`, compute-bound at large `kv_len`.
 - `wan_rms_norm_channel`: bandwidth-bound (two passes over `C` per spatial pixel).
-- `wan_causal_conv3d`: compute-bound — now decomposed into `kt` temporal 2D spatial taps calling the shared `fllm_cuda_conv2d_tap_gemm` FP16 tensor-core GEMM (`inv_scale = 1/64`, `alpha = 64`, strided input frames directly with zero gather kernel or `cudaMalloc`/`cudaFree` sync; `<= 64 MiB` scratch in fast mode). Exact pass stays on the direct FP32 3D kernel.
+- `wan_causal_conv3d`: compute-bound — decomposed into `kt` temporal 2D spatial taps calling the shared `fllm_cuda_conv2d_tap_gemm` FP16 tensor-core GEMM (`inv_scale = 1/64`, `alpha = 64`, strided input frames directly with zero gather kernel or `cudaMalloc`/`cudaFree` sync; `<= 64 MiB` scratch in fast mode; return value `> 0` propagated as an error). Exact pass stays on the direct FP32 3D kernel.
 - `wan_modulate_token` / `wan_gate_residual_token`: bandwidth-bound elementwise.
 
 ## Running a Real `Wan2.1-T2V-1.3B` Check on a T4 (`14.5 GiB` free)

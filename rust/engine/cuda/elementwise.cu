@@ -259,7 +259,7 @@ __global__ void kv_write_q8_kernel(const float *src, uint16_t *pool, const int32
 
 // The norm of an image block together with the step behind it, in one pass over the memory. Every block takes NT_ROWS rows, so the vectors that belong to
 // the columns (weight, scale, shift, gate) are read and the tanh is computed once for all of them.
-//   THEN 0: out = norm(x) * (1 + a) + b      THEN 1: out += tanh(a) * norm(x)
+//   THEN 0: out = norm(x) * (1 + a) + b      THEN 1: out += tanh(a) * norm(x)      THEN 2: out += a * norm(x)
 // norm: x * w / rms, or with LN (x - mean) / std without weights.
 constexpr int NT_ROWS = 8;
 static __device__ __forceinline__ float nt_tanh(float v) {  // to float precision, see tanh_precise in api.cu
@@ -277,7 +277,9 @@ __global__ void __launch_bounds__(256) norm_then_kernel(const float4 *__restrict
         f[i] = add[i] = make_float4(0.f, 0.f, 0.f, 0.f);
         if (c >= cols4) continue;
         const float4 g = a[c];
-        f[i] = THEN == 1 ? make_float4(nt_tanh(g.x), nt_tanh(g.y), nt_tanh(g.z), nt_tanh(g.w)) : make_float4(1.f + g.x, 1.f + g.y, 1.f + g.z, 1.f + g.w);
+        f[i] = THEN == 1 ? make_float4(nt_tanh(g.x), nt_tanh(g.y), nt_tanh(g.z), nt_tanh(g.w))
+               : THEN == 2 ? g
+                           : make_float4(1.f + g.x, 1.f + g.y, 1.f + g.z, 1.f + g.w);
         if (!LN) {
             const float4 k = w[c];
             f[i] = make_float4(f[i].x * k.x, f[i].y * k.y, f[i].z * k.z, f[i].w * k.w);
@@ -313,7 +315,7 @@ __global__ void __launch_bounds__(256) norm_then_kernel(const float4 *__restrict
         for (int i = 0; i < PER; i++) {
             const int c = threadIdx.x + i * 256;
             if (c >= cols4) continue;
-            const float4 o = THEN == 1 ? orow[c] : add[i];
+            const float4 o = THEN >= 1 ? orow[c] : add[i];
             orow[c] = make_float4(fmaf(v[i].x * inv, f[i].x, o.x), fmaf(v[i].y * inv, f[i].y, o.y), fmaf(v[i].z * inv, f[i].z, o.z),
                                   fmaf(v[i].w * inv, f[i].w, o.w));
         }
@@ -365,19 +367,26 @@ static unsigned grid_for(size_t n, int block) {
 
 // (-1: operands that the vector kernels do not take, nothing was launched)
 int fllm_norm_then_launch(cudaStream_t s, const float *x, const float *w, const float *a, const float *b, float *out, int rows, int cols, float eps,
-                          bool layer_norm, bool tanh_gate) {
+                          bool layer_norm, int gate_mode) {
     if (rows <= 0) return 0;
     const uintptr_t all = reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(w) | reinterpret_cast<uintptr_t>(a) | reinterpret_cast<uintptr_t>(b) |
                           reinterpret_cast<uintptr_t>(out);
-    if (all % 16 != 0 || cols % 4 != 0 || cols > 4096 || (!layer_norm && !w)) return -1;
+    if (all % 16 != 0 || cols % 4 != 0 || cols > 4096 || (!layer_norm && !w) || gate_mode < 0 || gate_mode > 2) return -1;
 #define FLLM_NORM_THEN(LN, THEN)                                                                                                                            \
     norm_then_kernel<4, LN, THEN><<<(rows + NT_ROWS - 1) / NT_ROWS, 256, 0, s>>>(reinterpret_cast<const float4 *>(x), reinterpret_cast<const float4 *>(w), \
                                                                                  reinterpret_cast<const float4 *>(a), reinterpret_cast<const float4 *>(b), \
                                                                                  reinterpret_cast<float4 *>(out), rows, cols / 4, eps, 1.0f / (float)cols)
-    if (layer_norm) { if (tanh_gate) FLLM_NORM_THEN(true, 1); else FLLM_NORM_THEN(true, 0); }
-    else { if (tanh_gate) FLLM_NORM_THEN(false, 1); else FLLM_NORM_THEN(false, 0); }
+    if (layer_norm) {
+        if (gate_mode == 1) FLLM_NORM_THEN(true, 1);
+        else if (gate_mode == 2) FLLM_NORM_THEN(true, 2);
+        else FLLM_NORM_THEN(true, 0);
+    } else {
+        if (gate_mode == 1) FLLM_NORM_THEN(false, 1);
+        else if (gate_mode == 2) FLLM_NORM_THEN(false, 2);
+        else FLLM_NORM_THEN(false, 0);
+    }
 #undef FLLM_NORM_THEN
-    return fllm_check_launch(tanh_gate ? "norm+gate" : "norm+modulate");
+    return fllm_check_launch(gate_mode == 0 ? "norm+modulate" : "norm+gate");
 }
 int fllm_norm_rope_launch(cudaStream_t s, const float *x, const float *w, float *out, const int32_t *pos, const float *cs, const float *sn, int rows,
                           int heads, int dim, float eps) {

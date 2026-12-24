@@ -909,7 +909,7 @@ fn wan_single_file_comfy_safetensors_and_gguf_match_diffusers_and_reject_bad_key
 
     let lat = &refs["tr_latents"];
     let enc = &refs["tr_enc_hidden"];
-    let ts = refs["tr_timestep"][0];
+    let ts = load_ref_i64("tr_timestep")[0] as f32;
     let want = &refs["tr_out"];
 
     let (_fam_st, tr_st) = load_wan_transformer_file(&comfy_path, WeightQuant::F32, "st.tr").expect("load comfy safetensors");
@@ -1014,7 +1014,7 @@ fn wan_a14b_boundary_switch_keeps_only_one_transformer_resident() {
     let refs = load_ref_f32();
     let base = WanPipeline::load_dir(&dir, WeightQuant::F32).expect("load wan21_tiny");
     let tr2 = WanTransformer::load(&dir, WeightQuant::F32, "wan.tr2").expect("load tr2");
-    let pipe = WanPipeline::with_second_transformer(base, tr2, 0.5);
+    let pipe = WanPipeline::with_second_transformer(base, tr2, 0.875);
     assert_eq!(pipe.family(), "wan2.2-a14b");
 
     let ot = Arc::new(OverlapTracker::default());
@@ -1056,5 +1056,14 @@ fn wan_a14b_boundary_switch_keeps_only_one_transformer_resident() {
         ot.live.lock().unwrap().is_empty(),
         "all transformer weights must be released after generation"
     );
+}
+
+#[test]
+fn wan_video_worker_persists_across_14s_pause() {
+    use crate::image_gen::worker::on_image_thread;
+    let first = on_image_thread(|| std::thread::current().id()).expect("first worker call");
+    std::thread::sleep(std::time::Duration::from_secs(14));
+    let second = on_image_thread(|| std::thread::current().id()).expect("second worker call after 14s");
+    assert_eq!(first, second, "video/image worker thread must persist across 14s idle pause");
 }
 

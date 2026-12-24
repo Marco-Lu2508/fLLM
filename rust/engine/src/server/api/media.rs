@@ -362,67 +362,70 @@ pub(in crate::server) async fn videos_generations(
         return api_error(StatusCode::BAD_REQUEST, &msg);
     }
 
-    let res = tokio::task::spawn_blocking(move || -> Result<Value, String> {
-        let mut cache_guard = cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let out = crate::video_gen::generate_video_with_cache(
-            &mut cache_guard,
-            &req,
-            &cancel_worker,
-            &mut |p| {
-                if p.stage == "denoise" {
-                    tracing::info!(
-                        stage = p.stage,
-                        step = p.step,
-                        total_steps = p.total_steps,
-                        "video generation progress"
-                    );
-                } else {
-                    tracing::info!(stage = p.stage, "video generation stage");
-                }
-            },
-        )?;
-        let id = format!("vid_{}", new_id("gen"));
-        let ext = if out.container == "apng" { "png" } else { "avi" };
-        let file_name = format!("{id}.{ext}");
-        let file_path = media_dir().join(&file_name);
-        fs::write(&file_path, &out.bytes).map_err(|e| format!("save video: {e}"))?;
-        let url = format!("/api/studio/media/file/{file_name}");
-        let created = now_secs();
-        let meta = json!({
-            "id": id,
-            "kind": "video",
-            "prompt": prompt,
-            "negative_prompt": negative_prompt,
-            "width": out.width,
-            "height": out.height,
-            "num_frames": out.num_frames,
-            "fps": out.fps,
-            "steps": steps,
-            "guidance_scale": guidance_scale,
-            "seed": out.seed,
-            "family": out.family,
-            "container": out.container,
-            "mime_type": out.mime_type,
-            "weight_quant": out.weight_quant,
-            "device": out.device,
-            "cpu_fallbacks": out.cpu_fallbacks,
-            "stage_ms": out.timings.to_json(),
-            "vae_tiling": out.plan.vae_tiling,
-            "offload_text_encoder": out.plan.offload_text_encoder,
-            "offload_transformer": out.plan.offload_transformer,
-            "created": created,
-            "url": url,
-            "file": file_name,
-        });
-        write_meta(&id, &meta);
-        let mut obj = meta.clone();
-        if response_format == "b64_json" {
-            obj["b64_json"] = json!(base64::engine::general_purpose::STANDARD.encode(&out.bytes));
-        }
-        Ok(json!({
-            "created": created,
-            "data": [obj],
-        }))
+    let res = tokio::task::spawn_blocking(move || {
+        crate::image_gen::worker::on_image_thread(move || -> Result<Value, String> {
+            let mut cache_guard = cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let out = crate::video_gen::generate_video_with_cache(
+                &mut cache_guard,
+                &req,
+                &cancel_worker,
+                &mut |p| {
+                    if p.stage == "denoise" {
+                        tracing::info!(
+                            stage = p.stage,
+                            step = p.step,
+                            total_steps = p.total_steps,
+                            "video generation progress"
+                        );
+                    } else {
+                        tracing::info!(stage = p.stage, "video generation stage");
+                    }
+                },
+            )?;
+            let id = format!("vid_{}", new_id("gen"));
+            let ext = if out.container == "apng" { "png" } else { "avi" };
+            let file_name = format!("{id}.{ext}");
+            let file_path = media_dir().join(&file_name);
+            fs::write(&file_path, &out.bytes).map_err(|e| format!("save video: {e}"))?;
+            let url = format!("/api/studio/media/file/{file_name}");
+            let created = now_secs();
+            let meta = json!({
+                "id": id,
+                "kind": "video",
+                "prompt": prompt,
+                "negative_prompt": negative_prompt,
+                "width": out.width,
+                "height": out.height,
+                "num_frames": out.num_frames,
+                "fps": out.fps,
+                "steps": steps,
+                "guidance_scale": guidance_scale,
+                "seed": out.seed,
+                "family": out.family,
+                "container": out.container,
+                "mime_type": out.mime_type,
+                "weight_quant": out.weight_quant,
+                "device": out.device,
+                "cpu_fallbacks": out.cpu_fallbacks,
+                "stage_ms": out.timings.to_json(),
+                "vae_tiling": out.plan.vae_tiling,
+                "offload_text_encoder": out.plan.offload_text_encoder,
+                "offload_transformer": out.plan.offload_transformer,
+                "created": created,
+                "url": url,
+                "file": file_name,
+            });
+            write_meta(&id, &meta);
+            let mut obj = meta.clone();
+            if response_format == "b64_json" {
+                obj["b64_json"] = json!(base64::engine::general_purpose::STANDARD.encode(&out.bytes));
+            }
+            Ok(json!({
+                "created": created,
+                "data": [obj],
+            }))
+        })
+        .unwrap_or_else(Err)
     })
     .await;
     guard_drop.disarm();
