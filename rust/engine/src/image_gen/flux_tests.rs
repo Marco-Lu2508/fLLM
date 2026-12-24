@@ -335,16 +335,22 @@ fn measure_flux_transfers(dir: &Path, is_dev: bool) -> (usize, usize, usize, usi
     let weights = counts.upload_weight.load(Ordering::Relaxed);
     assert_eq!(streams, 1);
 
+    // (a new prompt of the same length: a known one skips the text encoders)
     counts.reset_transfers();
     let _ = pipe
-        .generate_pixels(&base_req, Some(&backend), "counting-cpu:0")
+        .generate_pixels(&ImageRequest { prompt: "blue dog".into(), ..base_req.clone() }, Some(&backend), "counting-cpu:0")
         .unwrap();
     let up1 = counts.uploads.load(Ordering::Relaxed);
     let dl1 = counts.downloads.load(Ordering::Relaxed);
+    counts.reset_transfers();
+    let known = pipe.generate_pixels(&ImageRequest { prompt: "blue dog".into(), ..base_req.clone() }, Some(&backend), "counting-cpu:0").unwrap();
+    assert_eq!(counts.downloads.load(Ordering::Relaxed), dl1 - 2, "a known prompt needs neither CLIP nor T5");
+    assert_eq!(known.2.len(), 3 * 16 * 16);
 
     counts.reset_transfers();
     let mut r4 = base_req;
     r4.steps = 4;
+    r4.prompt = "grey cat".into();
     let _ = pipe
         .generate_pixels(&r4, Some(&backend), "counting-cpu:0")
         .unwrap();
@@ -439,10 +445,15 @@ fn flux_memory_plan_includes_t5_and_host_weight_release() {
     assert!(!p_off.transformer.is_host_released());
     assert!(!p_off.text_encoder.is_host_released());
     assert!(!p_off.text_encoder_2.is_host_released());
-    // Nothing stays on the device between the stages: the second picture uploads every weight again, the transformer too.
+    // Nothing stays on the device between the stages: another prompt uploads every weight again, the transformer too.
     let first = counts2.upload_weight.load(Ordering::Relaxed);
-    let _ = p_off.generate_pixels(&req, Some(&backend2), "counting-cpu:0").unwrap();
+    let other = ImageRequest { prompt: "blue dog".into(), ..req.clone() };
+    let _ = p_off.generate_pixels(&other, Some(&backend2), "counting-cpu:0").unwrap();
     assert_eq!(counts2.upload_weight.load(Ordering::Relaxed), 2 * first);
+    // A prompt that is known needs no text encoder, only the transformer comes back.
+    let _ = p_off.generate_pixels(&req, Some(&backend2), "counting-cpu:0").unwrap();
+    let again = counts2.upload_weight.load(Ordering::Relaxed) - 2 * first;
+    assert!(0 < again && again < first, "{again} of {first} weights");
     drop(p_off);
     assert_eq!(counts2.live_buffers.load(Ordering::Relaxed), 0);
 }

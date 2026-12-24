@@ -27,6 +27,7 @@ use super::ops::{
     apply_complex_rope, gelu_tanh, layer_norm_no_affine, multihead_attention, rms_norm, silu,
     BackendSession, DeviceState, DeviceTracker, Linear,
 };
+use super::prompt_cache::PromptCache;
 use super::scheduler::{calculate_shift, default_z_image_sigmas, FlowMatchEulerConfig, FlowMatchEulerScheduler};
 use super::step_cache::{StepCache, FLUX_SLOTS};
 use super::t5_encoder::T5Encoder;
@@ -1797,6 +1798,9 @@ pub struct FluxPipeline {
     model_id: String,
     weight_quant: WeightQuant,
     offload_text_encoder: bool,
+    keep_image_model: std::sync::atomic::AtomicBool,
+    /// Pooled CLIP output and T5 hidden states of the last prompts.
+    prompts: PromptCache<(Vec<f32>, Vec<f32>)>,
     pub tokenizer: DiffusersTokenizer,
     pub tokenizer_2: DiffusersTokenizer,
     pub text_encoder: ClipTextEncoder,
@@ -1841,6 +1845,8 @@ impl FluxPipeline {
             model_id,
             weight_quant,
             offload_text_encoder,
+            keep_image_model: std::sync::atomic::AtomicBool::new(false),
+            prompts: PromptCache::new(),
             tokenizer,
             tokenizer_2,
             text_encoder,
@@ -1918,6 +1924,11 @@ impl FluxPipeline {
         freed
     }
 
+    /// The transformer and the VAE stay on the device while the text encoder passes through layer by layer (only with `offload_text_encoder`).
+    fn keeps_image_model(&self) -> bool {
+        self.offload_text_encoder && self.keep_image_model.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// Runs the full FLUX.1 pipeline returning `(width, height, pixels_nchw, seed, fallbacks, stage_ms)`.
     #[allow(clippy::type_complexity)]
     pub fn generate_pixels_detailed(
@@ -1976,42 +1987,57 @@ impl FluxPipeline {
                 .encode_prompt_checked(&req.prompt, req.max_sequence_length, false, false)?;
             let tokenize_ms = t_tok.elapsed().as_millis() as u64;
 
-            // 2. Text encoders (CLIP-L pooled + T5-XXL hidden states). When offloaded, release
-            // transformer/vae first so request #2 never holds encoders + transformer together.
+            // 2. Text encoders (CLIP-L pooled + T5-XXL hidden states), unless the prompt was one of the last. When offloaded, release
+            // transformer/vae first so request #2 never holds encoders + transformer together, or pass T5 through beside them.
             let t_te = Instant::now();
-            if self.offload_text_encoder {
+            let evict = self.offload_text_encoder && !self.keeps_image_model();
+            if let Some(s) = session.as_mut().filter(|_| evict) {
+                let _ = s.release_prefix("flux.");
+                let _ = s.release_prefix("vae.");
+                let _ = s.release_scratch_prefix("vae_");
+            }
+            let text_device = if session.is_some() { device_label } else { "cpu" };
+            let text_key = [&clip_tok.input_ids[..], &t5_tok.input_ids[..]];
+            let text = if let Some(known) = self.prompts.get(text_device, &text_key) {
+                known
+            } else {
                 if let Some(s) = session.as_mut() {
-                    let _ = s.release_prefix("flux.");
-                    let _ = s.release_prefix("vae.");
-                    let _ = s.release_scratch_prefix("vae_");
+                    s.set_pass_through(self.keeps_image_model());
                 }
-            }
-            let pooled = self
-                .text_encoder
-                .encode_pooled_with_session(&clip_tok.input_ids, session.as_mut())?;
-            if let Some(s) = session.as_mut() {
-                let _ = s.release_scratch_prefix("clip_");
-                let _ = s.release_scratch_prefix("half_range.");
-                if self.offload_text_encoder {
-                    let _ = s.release_prefix("text_encoder.");
-                } else if !s.shares_host_memory() && !tracker_needs_host_weights(&tracker) {
-                    let _ = self.text_encoder.release_host_weights();
-                    self.te_host_released.store(true, std::sync::atomic::Ordering::Relaxed);
+                let pooled = self
+                    .text_encoder
+                    .encode_pooled_with_session(&clip_tok.input_ids, session.as_mut())?;
+                if let Some(s) = session.as_mut() {
+                    let _ = s.release_scratch_prefix("clip_");
+                    let _ = s.release_scratch_prefix("half_range.");
+                    if self.offload_text_encoder {
+                        let _ = s.release_prefix("text_encoder.");
+                    } else if !s.shares_host_memory() && !tracker_needs_host_weights(&tracker) {
+                        let _ = self.text_encoder.release_host_weights();
+                        self.te_host_released.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
                 }
-            }
-            let t5_embeds = self
-                .text_encoder_2
-                .encode_with_session(&t5_tok.input_ids, session.as_mut())?;
-            if let Some(s) = session.as_mut() {
-                let _ = s.release_scratch_prefix("t5_");
-                let _ = s.release_scratch_prefix("half_range.");
-                if self.offload_text_encoder {
-                    let _ = s.release_prefix("text_encoder_2.");
-                } else if !s.shares_host_memory() && !tracker_needs_host_weights(&tracker) {
-                    let _ = self.text_encoder_2.release_host_weights();
-                    self.te2_host_released.store(true, std::sync::atomic::Ordering::Relaxed);
+                let t5_embeds = self
+                    .text_encoder_2
+                    .encode_with_session(&t5_tok.input_ids, session.as_mut())?;
+                if let Some(s) = session.as_mut() {
+                    let _ = s.release_scratch_prefix("t5_");
+                    let _ = s.release_scratch_prefix("half_range.");
+                    if self.offload_text_encoder {
+                        let _ = s.release_prefix("text_encoder_2.");
+                    } else if !s.shares_host_memory() && !tracker_needs_host_weights(&tracker) {
+                        let _ = self.text_encoder_2.release_host_weights();
+                        self.te2_host_released.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
                 }
-            }
+                let text = Arc::new((pooled, t5_embeds));
+                // (a result that needed the CPU has to be reported again next time)
+                if tracker.lock().is_ok_and(|t| t.cpu_fallbacks.is_empty()) {
+                    self.prompts.put(text_device, &text_key, Arc::clone(&text), (text.0.len() + text.1.len()) * 4);
+                }
+                text
+            };
+            let (pooled, t5_embeds) = (&text.0, &text.1);
             let text_encoder_ms = t_te.elapsed().as_millis() as u64;
 
             // 3. Initial latents & pack into [H_lat/2 * W_lat/2, C_lat * 4]
@@ -2063,7 +2089,7 @@ impl FluxPipeline {
             if let Some(s) = session.as_mut() {
                 let prep = self
                     .transformer
-                    .prepare_prompt_dev(&t5_embeds, txt_len, &pooled, guidance, s)?;
+                    .prepare_prompt_dev(t5_embeds, txt_len, pooled, guidance, s)?;
                 let ids = build_flux_ids(txt_len, h_p, w_p);
                 let (cos, sin) =
                     build_flux_rope(&ids, FLUX_ROPE_THETA, self.transformer.config.axes_dims_rope);
@@ -2103,9 +2129,9 @@ impl FluxPipeline {
                         &packed,
                         h_p,
                         w_p,
-                        &t5_embeds,
+                        t5_embeds,
                         txt_len,
-                        &pooled,
+                        pooled,
                         t / 1000.0,
                         guidance,
                         cache.as_mut(),
@@ -2121,7 +2147,7 @@ impl FluxPipeline {
             if let Some(s) = session.as_mut() {
                 let _ = s.release_scratch_prefix("fl_");
                 let _ = s.release_scratch_prefix("half_range.");
-                if self.offload_text_encoder {
+                if evict {
                     let _ = s.release_prefix("flux.");
                 }
             }
@@ -2211,6 +2237,10 @@ impl ImagePipeline for FluxPipeline {
 
     fn source_label(&self) -> &str {
         &self.source_label
+    }
+
+    fn set_keep_image_model(&self, keep: bool) {
+        self.keep_image_model.store(keep, std::sync::atomic::Ordering::Relaxed);
     }
 
     fn tensors_loaded(&self) -> usize {

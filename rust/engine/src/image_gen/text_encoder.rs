@@ -429,6 +429,10 @@ impl Qwen3TextEncoder {
             // Fully device-resident path: 0 float uploads, 1 download at the end.
             let mut h_dev =
                 s.embedding_lookup_dev("text_encoder.embed_tokens", &self.embed_tokens, active_ids)?;
+            if let Err(e) = s.layer_done("text_encoder.embed_tokens") {
+                s.free_buf(h_dev);
+                return Err(e);
+            }
             let q_dim = cfg.num_attention_heads * cfg.head_dim;
             let kv_dim = cfg.num_key_value_heads * cfg.head_dim;
             let rope_key = format!("text_encoder.rope.{active_len}.{}", cfg.head_dim);
@@ -588,6 +592,7 @@ impl Qwen3TextEncoder {
                         s,
                     )?;
                     s.residual_add_dev(&mut h_dev, proj_dev, active_len * cfg.hidden_size, 1.0)?;
+                    s.layer_done(&format!("{p}."))?;
                 }
                 s.download_f32(&h_dev, active_len * cfg.hidden_size)
             })();

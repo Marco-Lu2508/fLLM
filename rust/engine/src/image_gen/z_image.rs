@@ -27,7 +27,8 @@ use super::ops::{
 use super::scheduler::{calculate_shift, default_z_image_sigmas, FlowMatchEulerConfig, FlowMatchEulerScheduler};
 use super::step_cache::{StepCache, Z_IMAGE_SLOTS};
 use super::text_encoder::Qwen3TextEncoder;
-use super::tokenizer::DiffusersTokenizer;
+use super::prompt_cache::PromptCache;
+use super::tokenizer::{DiffusersTokenizer, EncodedPrompt};
 use super::vae::AutoencoderKl;
 use super::{random_seed, ImageOutput, ImagePipeline, ImageRequest, StageTimings, WeightQuant};
 
@@ -1684,6 +1685,9 @@ pub struct ZImagePipeline {
     model_id: String,
     weight_quant: WeightQuant,
     offload_text_encoder: bool,
+    keep_image_model: std::sync::atomic::AtomicBool,
+    /// Length and hidden states of the last prompts.
+    prompts: PromptCache<(usize, Vec<f32>)>,
     pub tokenizer: DiffusersTokenizer,
     pub text_encoder: Qwen3TextEncoder,
     pub transformer: ZImageTransformer,
@@ -1720,6 +1724,8 @@ impl ZImagePipeline {
             model_id,
             weight_quant,
             offload_text_encoder,
+            keep_image_model: std::sync::atomic::AtomicBool::new(false),
+            prompts: PromptCache::new(),
             tokenizer,
             text_encoder,
             transformer,
@@ -1787,6 +1793,11 @@ impl ZImagePipeline {
         freed
     }
 
+    /// The transformer and the VAE stay on the device while the text encoder passes through layer by layer (only with `offload_text_encoder`).
+    fn keeps_image_model(&self) -> bool {
+        self.offload_text_encoder && self.keep_image_model.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// Runs the full pipeline returning `(width, height, pixels_nchw, seed, fallbacks, stage_ms)`.
     #[allow(clippy::type_complexity)]
     pub fn generate_pixels_detailed(
@@ -1852,31 +1863,38 @@ impl ZImagePipeline {
             };
             let tokenize_ms = t_tok.elapsed().as_millis() as u64;
 
-            // 2. Text encoder (when offloaded, release transformer/vae first so request #2
-            // never holds text_encoder + transformer resident in VRAM at the same time).
+            // 2. Text encoder, unless the prompts were among the last (when offloaded, release transformer/vae first so request #2
+            // never holds text_encoder + transformer resident in VRAM at the same time, or pass the encoder through beside them).
             let t_te = Instant::now();
-            if self.offload_text_encoder {
-                if let Some(s) = session.as_mut() {
+            let evict = self.offload_text_encoder && !self.keeps_image_model();
+            if let Some(s) = session.as_mut() {
+                if evict {
                     let _ = s.release_prefix("transformer.");
                     let _ = s.release_prefix("vae.");
                     let _ = s.release_scratch_prefix("vae_");
                 }
+                s.set_pass_through(self.keeps_image_model());
             }
-            let (pos_len, pos_emb) = self.text_encoder.encode_penultimate_with_session(
-                &pos_tok.input_ids,
-                &pos_tok.attention_mask,
-                session.as_mut(),
-            )?;
-            let neg_encoded = if let Some(nt) = &neg_tok {
-                Some(self.text_encoder.encode_penultimate_with_session(
-                    &nt.input_ids,
-                    &nt.attention_mask,
-                    session.as_mut(),
-                )?)
-            } else {
-                None
+            let text_device = if session.is_some() { device_label } else { "cpu" };
+            let mut encoded = false;
+            let mut encode = |tok: &EncodedPrompt| -> Result<Arc<(usize, Vec<f32>)>, String> {
+                let mask: Vec<u32> = tok.attention_mask.iter().map(|&m| u32::from(m)).collect();
+                let key = [&tok.input_ids[..], &mask[..]];
+                if let Some(known) = self.prompts.get(text_device, &key) {
+                    return Ok(known);
+                }
+                encoded = true;
+                let text = Arc::new(self.text_encoder.encode_penultimate_with_session(&tok.input_ids, &tok.attention_mask, session.as_mut())?);
+                // (a result that needed the CPU has to be reported again next time)
+                if tracker.lock().is_ok_and(|t| t.cpu_fallbacks.is_empty()) {
+                    self.prompts.put(text_device, &key, Arc::clone(&text), text.1.len() * 4);
+                }
+                Ok(text)
             };
-            if let Some(s) = session.as_mut() {
+            let pos_text = encode(&pos_tok)?;
+            let neg_encoded = neg_tok.as_ref().map(&mut encode).transpose()?;
+            let (pos_len, pos_emb) = (pos_text.0, &pos_text.1);
+            if let Some(s) = session.as_mut().filter(|_| encoded) {
                 let _ = s.release_scratch_prefix("te_");
                 let _ = s.release_scratch_prefix("half_range.");
                 if self.offload_text_encoder {
@@ -1923,14 +1941,14 @@ impl ZImagePipeline {
 
             if let Some(s) = session.as_mut() {
                 // Prepare & refine caption(s) ONCE per prompt on device.
-                let pos_prep = self.transformer.prepare_caption_dev(&pos_emb, pos_len, s)?;
+                let pos_prep = self.transformer.prepare_caption_dev(pos_emb, pos_len, s)?;
                 let pos_layout = self.transformer.build_step_layout(
                     h_lat,
                     w_lat,
                     pos_prep.cap_len,
                     &pos_prep.cap_pos_ids,
                 );
-                let neg_prep = if let Some((neg_len, neg_emb)) = &neg_encoded {
+                let neg_prep = if let Some((neg_len, neg_emb)) = neg_encoded.as_deref() {
                     match self.transformer.prepare_caption_dev(neg_emb, *neg_len, s) {
                         Ok(p) => Some(p),
                         Err(e) => {
@@ -2021,13 +2039,13 @@ impl ZImagePipeline {
                         h_lat,
                         w_lat,
                         t_norm,
-                        &pos_emb,
+                        pos_emb,
                         pos_len,
                         pos_cache.as_mut(),
                         None,
                         &tracker,
                     )?;
-                    let mut pred = if let Some((neg_len, neg_emb)) = &neg_encoded {
+                    let mut pred = if let Some((neg_len, neg_emb)) = neg_encoded.as_deref() {
                         let neg_out = self.transformer.forward_single_with_session(
                             &latents,
                             h_lat,
@@ -2061,7 +2079,7 @@ impl ZImagePipeline {
             if let Some(s) = session.as_mut() {
                 let _ = s.release_scratch_prefix("tr_");
                 let _ = s.release_scratch_prefix("half_range.");
-                if self.offload_text_encoder {
+                if evict {
                     let _ = s.release_prefix("transformer.");
                 }
             }
@@ -2143,6 +2161,10 @@ impl ImagePipeline for ZImagePipeline {
 
     fn source_label(&self) -> &str {
         &self.source_label
+    }
+
+    fn set_keep_image_model(&self, keep: bool) {
+        self.keep_image_model.store(keep, std::sync::atomic::Ordering::Relaxed);
     }
 
     fn tensors_loaded(&self) -> usize {

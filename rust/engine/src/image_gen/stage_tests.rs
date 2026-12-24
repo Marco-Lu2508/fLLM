@@ -1323,20 +1323,26 @@ fn measure_transfers_for_layers(dir: &Path, expected_n_layers: usize) -> (usize,
     let weights_after_warm = counts.upload_weight.load(Ordering::Relaxed);
     assert_eq!(streams_after_warm, 1);
 
-    // 1 denoising step
+    // 1 denoising step (a new prompt: a known one skips the text encoder)
     counts.reset_transfers();
     let mut r1 = base_req.clone();
     r1.steps = 1;
+    r1.prompt = "blue dog".into();
     let _ = pipe
         .generate_pixels(&r1, Some(&backend), "counting-cpu:0")
         .unwrap();
     let up1 = counts.uploads.load(Ordering::Relaxed);
     let dl1 = counts.downloads.load(Ordering::Relaxed);
 
+    counts.reset_transfers();
+    let _ = pipe.generate_pixels(&r1, Some(&backend), "counting-cpu:0").unwrap();
+    assert_eq!(counts.downloads.load(Ordering::Relaxed), dl1 - 1, "a known prompt needs no text encoder");
+
     // 4 denoising steps
     counts.reset_transfers();
     let mut r4 = base_req;
     r4.steps = 4;
+    r4.prompt = "grey cat".into();
     let _ = pipe
         .generate_pixels(&r4, Some(&backend), "counting-cpu:0")
         .unwrap();
@@ -2724,4 +2730,167 @@ fn an_allocation_that_fails_anywhere_leaves_no_buffer_behind() {
     assert!(failures > 10, "{failures}");
     drop(pipe);
     assert_eq!(state.used_bytes.load(Ordering::SeqCst), 0);
+}
+
+/// The transformer and the VAE stay on the device, the text encoder goes through layer by layer: same picture, less memory than with everything on the
+/// device, and the next prompt uploads nothing but text encoder weights.
+#[test]
+fn an_image_model_that_stays_on_the_device_draws_the_same_picture_and_is_uploaded_once() {
+    type Open = fn(&Path, bool) -> Box<dyn super::ImagePipeline>;
+    let z: Open = |dir, offload| Box::new(ZImagePipeline::load_with_offload(dir, WeightQuant::F32, offload).unwrap());
+    let flux: Open = |dir, offload| Box::new(super::flux::FluxPipeline::load_with_offload(dir, WeightQuant::F32, offload).unwrap());
+    let testdata = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("testdata");
+    for (name, open, cfg_scale) in [("z_image_tiny", z, 0.0), ("z_image_tiny", z, 3.0), ("flux_tiny_dev", flux, 3.5)] {
+        let dir = testdata.join(name);
+        let req = |prompt: &str| ImageRequest {
+            prompt: prompt.into(),
+            negative_prompt: "blurry".into(),
+            width: 16,
+            height: 16,
+            steps: 2,
+            cfg_scale,
+            max_sequence_length: 32,
+            seed: Some(5),
+            ..Default::default()
+        };
+        // (peak memory, pictures, weight uploads per picture)
+        let run = |offload: bool, keep: bool| {
+            let pipe = open(&dir, offload);
+            pipe.set_keep_image_model(keep);
+            let (be, state) = BudgetBackend::new(1 << 30);
+            let backend: Arc<dyn Backend> = Arc::new(be);
+            let pictures: Vec<Vec<u8>> = ["red cat", "blue dog", "red cat"]
+                .iter()
+                .map(|p| {
+                    let out = pipe.generate(&req(p), Some(&backend), "budget-cpu:0").unwrap();
+                    assert!(out.cpu_fallbacks.is_empty(), "{:?}", out.cpu_fallbacks);
+                    out.png_bytes
+                })
+                .collect();
+            let held = pipe.device_bytes_held();
+            drop(pipe);
+            assert_eq!(state.live_buffers.load(Ordering::SeqCst), 0);
+            (state.peak_bytes.load(Ordering::SeqCst), held, pictures)
+        };
+        let (all_peak, all_held, all) = run(false, false);
+        let (keep_peak, keep_held, keep) = run(true, true);
+        let (stage_peak, stage_held, stage) = run(true, false);
+        assert!(all == keep && all == stage, "{name}: the pictures differ");
+        assert!(all[0] != all[1] && all[0] == all[2], "{name}: the prompt has no effect");
+        assert!(stage_peak < all_peak && keep_peak < all_peak, "{name}: peaks {stage_peak} {keep_peak} {all_peak}");
+        assert!(stage_held < keep_held && keep_held < all_held, "{name}: held {stage_held} {keep_held} {all_held}");
+
+        let pipe = open(&dir, true);
+        pipe.set_keep_image_model(true);
+        let (fake, counts) = CountingBackend::new();
+        let backend: Arc<dyn Backend> = Arc::new(fake);
+        let uploads = |prompt: &str| {
+            let before = counts.upload_weight.load(Ordering::SeqCst);
+            pipe.generate(&req(prompt), Some(&backend), "counting-cpu:0").unwrap();
+            counts.upload_weight.load(Ordering::SeqCst) - before
+        };
+        let first = uploads("red cat");
+        let second = uploads("blue dog");
+        assert!(0 < second && second < first, "{name}: {second} of {first}");
+        assert_eq!(uploads("red cat"), 0, "{name}: a known prompt uploads no weight");
+    }
+}
+
+#[test]
+fn the_plan_keeps_the_image_model_only_when_the_passing_encoder_fits_beside_it() {
+    const GIB: u64 = 1 << 30;
+    // FLUX.1 Q4_K with T5-XXL in 16 bit
+    let plan = super::MemoryPlan {
+        quant: WeightQuant::BF16,
+        text_encoder_bytes: GIB / 4,
+        text_encoder_2_bytes: 9 * GIB,
+        transformer_bytes: 6 * GIB,
+        vae_bytes: GIB / 2,
+        text_encoder_act_bytes: 0,
+        text_encoder_2_act_bytes: GIB / 8,
+        transformer_act_bytes: GIB,
+        vae_act_bytes: 3 * GIB,
+        activation_bytes: 3 * GIB,
+        total_host_bytes: 16 * GIB,
+        peak_device_bytes: 0,
+        offload_text_encoder: true,
+        keep_image_model: false,
+        vae_tile_size: None,
+        planned_width: 1024,
+        planned_height: 1024,
+        planned_max_seq: 256,
+    };
+    let stage = super::MemoryPlan { peak_device_bytes: plan.stage_peak(), ..plan };
+    assert_eq!(stage.peak_device_bytes, 9 * GIB + GIB / 8);
+    let need = 6 * GIB + GIB / 2 + 3 * GIB;
+    let kept = stage.keep_if_it_fits(Some(need));
+    assert!(kept.keep_image_model);
+    assert_eq!(kept.peak_device_bytes, need);
+    let tight = stage.keep_if_it_fits(Some(need - 1));
+    assert!(!tight.keep_image_model);
+    assert_eq!(tight.peak_device_bytes, stage.peak_device_bytes);
+    // a larger picture replans from the kept plan
+    assert!(!kept.keep_if_it_fits(Some(need - 1)).keep_image_model);
+    // a model that is on the device as a whole has nothing to keep, and without a device there is no budget
+    assert!(!super::MemoryPlan { offload_text_encoder: false, ..stage }.keep_if_it_fits(Some(100 * GIB)).keep_image_model);
+    assert!(!stage.keep_if_it_fits(None).keep_image_model);
+}
+
+/// The planner, the pipeline and the retry together: the image model stays while it fits, a LoRA takes its place, and a card that is fuller than planned
+/// ends in the plan that releases every stage.
+#[test]
+fn a_request_keeps_the_image_model_as_long_as_the_budget_allows() {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("testdata/flux_tiny_dev");
+    let req = |prompt: &str| ImageRequest {
+        prompt: prompt.into(),
+        model: Some(dir.to_str().unwrap().to_owned()),
+        quant: Some(WeightQuant::F32),
+        width: 16,
+        height: 16,
+        steps: 1,
+        cfg_scale: 3.5,
+        max_sequence_length: 16,
+        seed: Some(7),
+        ..Default::default()
+    };
+    let free = super::plan_image_memory(&dir, Some(WeightQuant::F32), None, None, None, 16, 16, 16).unwrap();
+    let stage = super::MemoryPlan { offload_text_encoder: true, ..free };
+    let kept = stage.keep_if_it_fits(Some(u64::MAX));
+    let resident = free.total_host_bytes + free.activation_bytes;
+    assert!(stage.stage_peak() < kept.peak_device_bytes && kept.peak_device_bytes < resident);
+    let budget = |peak: u64| (peak as f64 / 0.9) as u64 + 16;
+
+    for (planned, card, keeps) in [
+        (budget(kept.peak_device_bytes), 1 << 30, true),
+        (budget(stage.stage_peak()), 1 << 30, false),
+    ] {
+        let (be, state) = BudgetBackend::new(card);
+        let mut cache = super::ImageEngineCache::new(Some(("budget-cpu:0".to_owned(), Arc::new(be))));
+        for prompt in ["red cat", "blue dog"] {
+            let out = super::generate_with_cache_and_memory(&req(prompt), &mut cache, |_| (Some(planned), None)).unwrap();
+            assert!(out.text_encoder_offloaded);
+        }
+        let plan = cache.loaded_plan().unwrap();
+        assert_eq!((plan.offload_text_encoder, plan.keep_image_model), (true, keeps));
+        drop(cache);
+        assert_eq!(state.live_buffers.load(Ordering::SeqCst), 0);
+    }
+
+    // the card is as full as the strict plan needs it, although the planner was told more
+    let strict = {
+        let (be, state) = BudgetBackend::new(1 << 30);
+        let pipe = super::flux::FluxPipeline::load_with_offload(&dir, WeightQuant::F32, true).unwrap();
+        let backend: Arc<dyn Backend> = Arc::new(be);
+        for prompt in ["red cat", "blue dog"] {
+            pipe.generate_pixels(&req(prompt), Some(&backend), "budget-cpu:0").unwrap();
+        }
+        state.peak_bytes.load(Ordering::SeqCst)
+    };
+    let (be, _state) = BudgetBackend::new(strict);
+    let mut cache = super::ImageEngineCache::new(Some(("budget-cpu:0".to_owned(), Arc::new(be))));
+    for prompt in ["red cat", "blue dog"] {
+        super::generate_with_cache_and_memory(&req(prompt), &mut cache, |_| (Some(budget(kept.peak_device_bytes)), None)).unwrap();
+    }
+    let plan = cache.loaded_plan().unwrap();
+    assert_eq!((plan.offload_text_encoder, plan.keep_image_model, plan.vae_tile_size), (true, false, None));
 }

@@ -11,6 +11,7 @@ pub mod formats;
 pub mod loader;
 pub mod lora;
 pub mod ops;
+pub(crate) mod prompt_cache;
 pub mod scheduler;
 pub(crate) mod step_cache;
 pub mod t5_encoder;
@@ -115,6 +116,9 @@ pub struct MemoryPlan {
     /// True when the device cannot hold all components + activations simultaneously, so stages
     /// release each other sequentially (`transformer` released before `text_encoder` and `vae`).
     pub offload_text_encoder: bool,
+    /// With `offload_text_encoder`: the transformer and the VAE stay on the device all the same, because the text encoder fits beside them when it
+    /// passes through layer by layer.
+    pub keep_image_model: bool,
     /// Planner-selected latent-space tile size for VAE decode (`None` = untiled / default threshold).
     pub vae_tile_size: Option<usize>,
     pub planned_width: u32,
@@ -123,6 +127,33 @@ pub struct MemoryPlan {
 }
 
 impl MemoryPlan {
+    /// Peak of an offloaded model whose stages release each other.
+    fn stage_peak(&self) -> u64 {
+        self.text_encoder_bytes
+            .saturating_add(self.text_encoder_act_bytes)
+            .max(self.text_encoder_2_bytes.saturating_add(self.text_encoder_2_act_bytes))
+            .max(self.transformer_bytes.saturating_add(self.transformer_act_bytes))
+            .max(self.vae_bytes.saturating_add(self.vae_act_bytes))
+    }
+
+    /// Decides whether an offloaded model keeps its transformer and VAE on the device. Neither the picture nor the size of the VAE tiles depends on it,
+    /// it only saves uploading them again for every picture.
+    fn keep_if_it_fits(mut self, budget: Option<u64>) -> Self {
+        // An encoder of several GB is in memory one layer at a time: the largest piece is its embedding table (Qwen3-4B: a tenth, T5-XXL: a thirtieth).
+        // The first encoder of FLUX (CLIP) and small models are taken as a whole.
+        let passing = |bytes: u64| if bytes < 1 << 30 { bytes } else { bytes / 8 };
+        let beside = (passing(self.text_encoder_bytes).saturating_add(self.text_encoder_act_bytes))
+            .max(passing(self.text_encoder_2_bytes).saturating_add(self.text_encoder_2_act_bytes))
+            .max(self.transformer_act_bytes)
+            .max(self.vae_act_bytes);
+        let peak = self.transformer_bytes.saturating_add(self.vae_bytes).saturating_add(beside);
+        self.keep_image_model = self.offload_text_encoder && budget.is_some_and(|b| peak <= b);
+        if self.keep_image_model {
+            self.peak_device_bytes = peak.max(self.peak_device_bytes);
+        }
+        self
+    }
+
     /// The plan of a single-file model for another picture size and VAE tile; weights, quantization and offload mode stay.
     fn for_file_size(self, width: u32, height: u32, tile: Option<usize>) -> Self {
         let edge = |pixels: u32| (u64::from(pixels) / 8).min(tile.unwrap_or(vae::AutoencoderKl::DEFAULT_TILE_SIZE) as u64) * 8;
@@ -718,6 +749,7 @@ pub(crate) fn plan_single_file_memory_from_header(
         total_host_bytes: total_host,
         peak_device_bytes: 0,
         offload_text_encoder: false,
+        keep_image_model: false,
         vae_tile_size: None,
         planned_width: width,
         planned_height: height,
@@ -748,7 +780,7 @@ pub(crate) fn plan_single_file_memory_from_header(
             }
         }
     }
-    plan
+    plan.keep_if_it_fits(dev_budget)
 }
 
 fn estimate_stage_activations(
@@ -924,11 +956,13 @@ pub fn plan_image_memory(
                         total_host_bytes: total_host,
                         peak_device_bytes: peak_dev,
                         offload_text_encoder: offload_te,
+                        keep_image_model: false,
                         vae_tile_size: tile,
                         planned_width: width,
                         planned_height: height,
                         planned_max_seq: max_sequence_length,
-                    });
+                    }
+                    .keep_if_it_fits(dev_budget));
                 }
 
                 let gib = |b: u64| b as f64 / (1024.0 * 1024.0 * 1024.0);
@@ -1115,6 +1149,8 @@ pub trait ImagePipeline: Send + Sync {
     fn device_bytes_held(&self) -> u64 {
         0
     }
+    /// [`MemoryPlan::keep_image_model`] of the plan for the next picture.
+    fn set_keep_image_model(&self, _keep: bool) {}
     /// Drops any accelerator allocations held by this pipeline (used on error recovery / replan).
     fn release_device_state(&self) {}
     fn generate(
@@ -1616,6 +1652,7 @@ impl ImageEngineCache {
                                     }
                                 })
                                 .find(|p| budget.is_none_or(|b| p.peak_device_bytes <= b))
+                                .map(|p| p.keep_if_it_fits(budget))
                         });
                         if let Some(plan) = replanned {
                             let pipeline = Arc::clone(&l.pipeline);
@@ -1716,6 +1753,7 @@ impl ImageEngineCache {
                                         updated.planned_width = width;
                                         updated.planned_height = height;
                                         updated.planned_max_seq = max_sequence_length;
+                                        let updated = updated.keep_if_it_fits(Some(total_budget));
                                         let pipe = Arc::clone(&l.pipeline);
                                         if let Some(lm) = &mut self.loaded {
                                             lm.plan = Some(updated);
@@ -1847,6 +1885,7 @@ pub(crate) fn generate_with_cache_and_memory(
                 &pipe.linear_layers(),
             )?
         };
+        let mut keep = plan_opt.is_some_and(|p| p.keep_image_model);
         let lora_labels: Vec<String> = active_loras
             .as_ref()
             .map(|s| s.files_loaded.clone())
@@ -1860,11 +1899,16 @@ pub(crate) fn generate_with_cache_and_memory(
                         if let Some(plan) = plan_opt {
                             let held = pipe.device_bytes_held();
                             let total_budget = (df.saturating_add(held) as f64 * 0.90) as u64;
-                            if plan.peak_device_bytes.saturating_add(lora_bytes) > total_budget {
+                            let mut peak = plan.peak_device_bytes;
+                            if keep && peak.saturating_add(lora_bytes) > total_budget {
+                                keep = false;
+                                peak = plan.stage_peak();
+                            }
+                            if peak.saturating_add(lora_bytes) > total_budget {
                                 return Err(format!(
                                     "out of memory: model + LoRA weights need ~{:.2} MiB on device '{label}' (plan {:.2} MiB + LoRA {:.2} MiB), exceeding budget {:.2} MiB",
-                                    plan.peak_device_bytes.saturating_add(lora_bytes) as f64 / (1024.0 * 1024.0),
-                                    plan.peak_device_bytes as f64 / (1024.0 * 1024.0),
+                                    peak.saturating_add(lora_bytes) as f64 / (1024.0 * 1024.0),
+                                    peak as f64 / (1024.0 * 1024.0),
                                     lora_bytes as f64 / (1024.0 * 1024.0),
                                     total_budget as f64 / (1024.0 * 1024.0),
                                 ));
@@ -1880,6 +1924,7 @@ pub(crate) fn generate_with_cache_and_memory(
                 }
             }
         }
+        pipe.set_keep_image_model(keep);
         let mut out = lora::with_active_loras(active_loras, || match acc {
             Some((label, backend_arc)) => pipe.generate(r, Some(backend_arc), label),
             None => pipe.generate(r, None, "cpu"),
@@ -1919,9 +1964,13 @@ pub(crate) fn generate_with_cache_and_memory(
             } else {
                 ((req.height as u64) / 8, (req.width as u64) / 8)
             };
-            let Some((next_offload, next_tile)) =
+            // an image model that stayed on the device goes first, that changes nothing in the picture
+            let next = if maybe_plan.is_some_and(|p| p.keep_image_model) {
+                Some((true, current_tile))
+            } else {
                 next_stricter_plan(current_offload, current_tile, h_lat, w_lat)
-            else {
+            };
+            let Some((next_offload, next_tile)) = next else {
                 return Err(first_err);
             };
             let file_label = pipeline.source_label().to_owned();
@@ -1945,6 +1994,7 @@ pub(crate) fn generate_with_cache_and_memory(
             };
             let retry_plan = maybe_plan.map(|mut p| {
                 p.offload_text_encoder = next_offload;
+                p.keep_image_model = false;
                 p.vae_tile_size = next_tile;
                 let acts = if is_dir {
                     estimate_stage_activations(

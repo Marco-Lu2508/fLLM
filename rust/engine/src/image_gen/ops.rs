@@ -448,11 +448,27 @@ impl Drop for DeviceState {
 pub struct BackendSession<'a> {
     state: &'a mut DeviceState,
     tracker: &'a Mutex<DeviceTracker>,
+    pass_through: bool,
 }
 
 impl<'a> BackendSession<'a> {
     pub fn new(state: &'a mut DeviceState, tracker: &'a Mutex<DeviceTracker>) -> Self {
-        Self { state, tracker }
+        Self { state, tracker, pass_through: false }
+    }
+
+    /// Text encoders give every layer back as soon as it has run ([`Self::layer_done`]), so that the image model can stay on the device beside them.
+    pub fn set_pass_through(&mut self, on: bool) {
+        self.pass_through = on;
+    }
+
+    /// The weights under `prefix` are not needed again for this prompt.
+    pub fn layer_done(&mut self, prefix: &str) -> Result<(), String> {
+        if self.pass_through {
+            // the kernels that read them may still be queued
+            self.state.stream.synchronize().map_err(|e| format!("{prefix}: {e}"))?;
+            self.state.release_prefix(prefix);
+        }
+        Ok(())
     }
 
     pub fn shares_host_memory(&self) -> bool {
