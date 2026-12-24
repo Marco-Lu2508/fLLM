@@ -1435,6 +1435,47 @@ impl InferenceRuntime {
         if !matches!(pooling, "mean" | "last") {
             return Err("pooling must be mean or last".into());
         }
+        let mut output = vec![0.0f32; self.model.hidden_size()];
+        self.contextual_states(tokens, |_, row| {
+            if pooling == "last" {
+                output.copy_from_slice(row);
+            } else {
+                for (dst, value) in output.iter_mut().zip(row) {
+                    *dst += value / tokens.len() as f32;
+                }
+            }
+        })?;
+        let norm = output.iter().map(|n| (*n as f64).powi(2)).sum::<f64>().sqrt() as f32;
+        if norm > 0.0 {
+            for value in &mut output {
+                *value /= norm;
+            }
+        }
+        if output.iter().any(|v| !v.is_finite()) {
+            return Err("embedding produced a non-finite value".into());
+        }
+        Ok(output)
+    }
+
+    /// The hidden states (after the output norm) at the given positions of `tokens`, one row each, in the order of `positions`.
+    pub fn hidden_states(&mut self, tokens: &[i64], positions: &[usize]) -> Result<Vec<Vec<f32>>, String> {
+        if tokens.is_empty() || tokens.len() > self.model.max_context() {
+            return Err("the prompt must fit the model context".into());
+        }
+        if positions.iter().any(|p| *p >= tokens.len()) {
+            return Err("a requested position is outside the prompt".into());
+        }
+        let mut out = vec![Vec::new(); positions.len()];
+        self.contextual_states(tokens, |index, row| {
+            for (slot, _) in out.iter_mut().zip(positions).filter(|(_, p)| **p == index) {
+                *slot = row.to_vec();
+            }
+        })?;
+        Ok(out)
+    }
+
+    /// Run `tokens` in KV blocks of their own and hand out the hidden state of every position.
+    fn contextual_states(&mut self, tokens: &[i64], mut visit: impl FnMut(usize, &[f32])) -> Result<(), String> {
         let sid = self.next_sequence_id;
         self.next_sequence_id = sid.checked_add(1).ok_or("sequence id space exhausted")?;
         self.scheduler
@@ -1448,7 +1489,6 @@ impl InferenceRuntime {
                 .map_err(|e| e.to_string())?;
             let table = self.table_row(sid)?;
             let hidden = self.model.hidden_size();
-            let mut output = vec![0.0f32; hidden];
             let chunk_size = self.scheduler.cfg.max_num_batched_tokens;
             for start in (0..tokens.len()).step_by(chunk_size) {
                 let end = (start + chunk_size).min(tokens.len());
@@ -1463,30 +1503,11 @@ impl InferenceRuntime {
                     &[],
                     true,
                 )?;
-                for row in states.chunks_exact(hidden) {
-                    if pooling == "last" {
-                        output.copy_from_slice(row);
-                    } else {
-                        for (dst, value) in output.iter_mut().zip(row) {
-                            *dst += value / tokens.len() as f32;
-                        }
-                    }
+                for (i, row) in states.chunks_exact(hidden).enumerate() {
+                    visit(start + i, row);
                 }
             }
-            let norm = output
-                .iter()
-                .map(|n| (*n as f64).powi(2))
-                .sum::<f64>()
-                .sqrt() as f32;
-            if norm > 0.0 {
-                for value in &mut output {
-                    *value /= norm;
-                }
-            }
-            if output.iter().any(|v| !v.is_finite()) {
-                return Err("embedding produced a non-finite value".into());
-            }
-            Ok(output)
+            Ok(())
         })();
         self.scheduler
             .bm

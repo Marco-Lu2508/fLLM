@@ -28,6 +28,8 @@ pub(super) enum Kind {
     PplxDecider,
     Lfm2D1,
     H2oLightning,
+    /// The state at the last token is compared with the state at the end of every option.
+    Kev,
 }
 
 impl Kind {
@@ -39,6 +41,7 @@ impl Kind {
             "pplx-decider" => Self::PplxDecider,
             "lfm2-d1" => Self::Lfm2D1,
             "h2o-lightning" => Self::H2oLightning,
+            "kev" => Self::Kev,
             _ => return None,
         })
     }
@@ -59,11 +62,41 @@ pub struct DecisionSpec {
     /// Added to the logit of a level: number of levels -> one offset per level.
     score_bias: BTreeMap<usize, Vec<f64>>,
     labels: Vec<String>,
+    head: Option<Projection>,
+}
+
+/// `cls.output`: a linear layer over a hidden state.
+#[derive(Clone, Debug)]
+struct Projection {
+    weight: Vec<f32>,
+    bias: Vec<f32>,
+    inputs: usize,
+}
+
+impl Projection {
+    fn from_gguf(mapping: &MappedGguf) -> Option<Self> {
+        let find = |name: &str| mapping.index().tensors.iter().find(|t| t.name == name);
+        let read = |name: &str| -> Option<Vec<f32>> {
+            let info = find(name)?;
+            let count = usize::try_from(info.dimensions.iter().product::<u64>()).ok()?;
+            crate::compute::dequantize(mapping.tensor_bytes(name).ok()?, info.type_id, count).ok()
+        };
+        let inputs = usize::try_from(*find("cls.output.weight")?.dimensions.first()?).ok().filter(|n| *n > 0)?;
+        let weight = read("cls.output.weight")?;
+        let bias = read("cls.output.bias").unwrap_or_else(|| vec![0.0; weight.len() / inputs]);
+        (bias.len() * inputs == weight.len()).then_some(Self { weight, bias, inputs })
+    }
+
+    fn apply(&self, x: &[f32]) -> Vec<f32> {
+        self.weight.chunks_exact(self.inputs).zip(&self.bias).map(|(row, b)| row.iter().zip(x).map(|(w, x)| w * x).sum::<f32>() + b).collect()
+    }
 }
 
 impl DecisionSpec {
     pub(super) fn from_gguf(mapping: &MappedGguf) -> Option<Self> {
-        Self::from_lookup(mapping.index().metadata.iter().map(|(k, v)| (k.as_str(), v)))
+        let mut spec = Self::from_lookup(mapping.index().metadata.iter().map(|(k, v)| (k.as_str(), v)))?;
+        spec.head = Projection::from_gguf(mapping);
+        Some(spec)
     }
 
     #[cfg(test)]
@@ -73,7 +106,7 @@ impl DecisionSpec {
 
     fn from_lookup<'a>(entries: impl Iterator<Item = (&'a str, &'a Value)>) -> Option<Self> {
         let mut spec =
-            Self { type_name: String::new(), template: String::new(), temperatures: BTreeMap::new(), score_bias: BTreeMap::new(), labels: Vec::new() };
+            Self { type_name: String::new(), template: String::new(), temperatures: BTreeMap::new(), score_bias: BTreeMap::new(), labels: Vec::new(), head: None };
         for (key, value) in entries {
             if key == "tokenizer.chat_template.systemone" {
                 spec.template = crate::chat_template::normalize(value.as_str().unwrap_or_default());
@@ -109,6 +142,8 @@ pub(super) struct DecisionModel {
     max_options: usize,
     /// h2o-lightning: the special tokens that are quoted in the input, longest first.
     quoted: Vec<String>,
+    /// kev: the token that ends an option.
+    option_end: Option<u32>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -141,6 +176,8 @@ struct Question {
 struct Read {
     prompt: Vec<i64>,
     groups: Vec<Vec<u32>>,
+    /// kev: the end of every option; the question itself is read at the last token.
+    options: Vec<usize>,
 }
 
 fn single_token(tokenizer: &TokenizerBundle, text: &str) -> Option<u32> {
@@ -282,15 +319,19 @@ impl DecisionModel {
                     }
                 }
             }
-            Kind::Lfm2D1 => {}
+            Kind::Lfm2D1 | Kind::Kev => {}
         }
-        let max_options = if kind == Kind::Lfm2D1 { 255 } else { labels.len() };
+        let option_end = if kind == Kind::Kev { tokenizer.special_token_id("<|box_end|>") } else { None };
+        if kind == Kind::Kev && (option_end.is_none() || spec.head.as_ref().is_none_or(|h| h.bias.len() < 2)) {
+            return Err("the decision model has no <|box_end|> token or no cls.output head".into());
+        }
+        let max_options = if matches!(kind, Kind::Lfm2D1 | Kind::Kev) { 255 } else { labels.len() };
         if max_options < LEV_RATINGS {
             return Err("the decision model has too few labels".into());
         }
         let mut quoted = if kind == Kind::H2oLightning { tokenizer.special_texts() } else { Vec::new() };
         quoted.sort_by_key(|s| std::cmp::Reverse(s.len()));
-        Ok(Self { spec: spec.clone(), kind, labels, max_options, quoted })
+        Ok(Self { spec: spec.clone(), kind, labels, max_options, quoted, option_end })
     }
 
     pub(super) fn type_name(&self) -> &str {
@@ -342,6 +383,9 @@ impl DecisionModel {
 
     /// Done once per request.
     fn prepare_state(&self, state: &Value, tokenizer: &TokenizerBundle) -> Result<Value, String> {
+        if self.kind == Kind::Kev {
+            return Ok(Value::String(kev_text(state)?));
+        }
         if self.kind != Kind::H2oLightning {
             return Ok(map_strings(state, &escape_special));
         }
@@ -419,20 +463,30 @@ impl DecisionModel {
         Ok(out)
     }
 
-    fn render_options(&self, question: &Question, reversed: bool, d1: &[(String, Vec<u32>)]) -> Value {
+    fn render_options(&self, question: &Question, reversed: bool, d1: &[(String, Vec<u32>)]) -> Result<Value, String> {
         let count = question.options.len();
-        (0..count)
+        if self.kind == Kind::Kev {
+            return question
+                .options
+                .iter()
+                .map(|(key, description)| {
+                    let description = if description.is_null() { Value::Null } else { Value::String(kev_text(description)?) };
+                    Ok(json!({"key": escape_special(key), "description": description}))
+                })
+                .collect();
+        }
+        Ok(        (0..count)
             .map(|i| {
                 let (key, description) = &question.options[if reversed { count - 1 - i } else { i }];
                 let mut option = json!({"key": escape_special(key), "description": map_strings(description, &escape_special)});
                 match self.kind {
-                    Kind::OpenJev => {}
+                    Kind::OpenJev | Kind::Kev => {}
                     Kind::Lfm2D1 => option["label"] = json!(d1[i].0),
                     _ => option["label"] = json!(self.labels[i].1),
                 }
                 option
             })
-            .collect()
+            .collect())
     }
 
     fn h2o_context(&self, state: &Value, question: &Question) -> Result<Value, String> {
@@ -477,35 +531,43 @@ impl DecisionModel {
                 json!({
                     "id": escape_special(&question.id),
                     "type": question.kind.name(),
-                    "instructions": map_strings(&question.instructions, &escape_special),
+                    "instructions": if self.kind == Kind::Kev { Value::String(kev_text(&question.instructions)?) } else { map_strings(&question.instructions, &escape_special) },
                     "state": state,
-                    "options": self.render_options(question, order == 1, &d1),
+                    "options": self.render_options(question, order == 1, &d1)?,
                 })
             };
             if self.kind == Kind::Nimble {
                 context["questions"] = questions
                     .iter()
                     .map(|q| {
-                        json!({
+                        Ok(json!({
                             "id": escape_special(&q.id),
                             "type": q.kind.name(),
                             "instructions": map_strings(&q.instructions, &escape_special),
-                            "options": self.render_options(q, false, &[]),
-                        })
+                            "options": self.render_options(q, false, &[])?,
+                        }))
                     })
-                    .collect();
+                    .collect::<Result<Value, String>>()?;
             }
             if self.kind == Kind::Lev {
                 context = sort_keys(&context);
             }
             context["images"] = json!([]);
             let prompt = crate::chat_template::render(&self.spec.template, &context)?;
-            let prompt = tokenizer.encode_without_bos(&prompt)?.into_iter().map(i64::from).collect();
+            let prompt: Vec<i64> = tokenizer.encode_without_bos(&prompt)?.into_iter().map(i64::from).collect();
+            let options: Vec<usize> = match self.option_end {
+                Some(end) => prompt.iter().enumerate().filter(|(_, id)| **id == i64::from(end)).map(|(i, _)| i).collect(),
+                None => Vec::new(),
+            };
+            if self.option_end.is_some() && options.len() != question.options.len() {
+                return Err("unexpected layout of the decision prompt".into());
+            }
             let groups = match self.kind {
+                Kind::Kev => Vec::new(),
                 Kind::Lfm2D1 => d1.iter().map(|(_, group)| group.clone()).collect(),
                 _ => self.labels[..self.outputs(question)].iter().map(|(id, _)| vec![*id]).collect(),
             };
-            reads.push(Read { prompt, groups });
+            reads.push(Read { prompt, groups, options });
         }
         Ok(reads)
     }
@@ -584,6 +646,31 @@ impl DecisionModel {
     }
 }
 
+/// kev reads JSON as indented text whose object keys are labels.
+fn kev_text(value: &Value) -> Result<String, String> {
+    fn render(value: &Value, indent: usize) -> Result<String, String> {
+        let pad = "  ".repeat(indent);
+        Ok(match value {
+            Value::Null => String::new(),
+            Value::Bool(b) => if *b { "True" } else { "False" }.to_owned(),
+            Value::Number(_) => py_json(value, "")?,
+            Value::String(s) => s.clone(),
+            Value::Array(items) => {
+                let lines = items.iter().map(|v| Ok(format!("{pad}- {}", render(v, indent + 1)?.trim_start_matches([' ', '\t', '\n', '\r']))));
+                lines.collect::<Result<Vec<_>, String>>()?.join("\n")
+            }
+            Value::Object(map) => {
+                let lines = map.iter().map(|(key, v)| {
+                    let nested = v.is_object() || v.is_array();
+                    Ok(format!("{pad}{key}{}{}", if nested { ":\n" } else { ": " }, render(v, if nested { indent + 1 } else { 0 })?))
+                });
+                lines.collect::<Result<Vec<_>, String>>()?.join("\n")
+            }
+        })
+    }
+    Ok(escape_special(&render(value, 0)?))
+}
+
 /// 0: all options equally likely, 1: certain.
 fn choice_confidence(probs: &[f64]) -> f64 {
     if probs.len() < 2 {
@@ -606,9 +693,41 @@ fn score_confidence(probs: &[f64]) -> f64 {
     (1.0 - distance / uniform).max(0.0)
 }
 
+/// kev: the scores of the options from the hidden states at their ends and at the last token.
+#[allow(clippy::result_large_err)]
+async fn run_pointer(state: &AppState, head: &Projection, read: &Read) -> Result<(Vec<f64>, usize), Response> {
+    if read.prompt.len() > state.max_context {
+        return Err(context_length_error(state.max_context, read.prompt.len(), 0));
+    }
+    let _permit = state.admission.clone().acquire_owned().await.map_err(|_| api_error(StatusCode::SERVICE_UNAVAILABLE, "the server is stopping"))?;
+    if let Some(caller) = security::current_caller() {
+        caller.stats.prompt_tokens.fetch_add(read.prompt.len() as u64, Ordering::Relaxed);
+        if let Some(limiter) = &caller.limiter {
+            limiter.charge_tokens(read.prompt.len());
+        }
+    }
+    state.metrics.observability.prompt_tokens(read.prompt.len());
+    let mut positions = read.options.clone();
+    positions.push(read.prompt.len() - 1);
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let unavailable = || api_error(StatusCode::SERVICE_UNAVAILABLE, "the model worker stopped");
+    state.worker.send(WorkerCommand::Hidden { tokens: read.prompt.clone(), positions, output: tx }).map_err(|_| unavailable())?;
+    let mut states = rx.await.map_err(|_| unavailable())?.map_err(|e| api_error(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
+    let question = head.apply(&states.pop().unwrap_or_default());
+    let half = question.len() / 2;
+    let score = |option: &Vec<f32>| {
+        let option = head.apply(option);
+        f64::from(question[..half].iter().zip(&option[half..]).map(|(q, o)| q * o).sum::<f32>() / (half as f32).sqrt())
+    };
+    Ok((states.iter().map(score).collect(), 0))
+}
+
 #[allow(clippy::result_large_err)]
 /// Run one prompt: the score of each output, and how many prompt tokens came from the prefix cache.
-async fn run_read(state: &AppState, read: &Read, shared: usize, salt: u64) -> Result<(Vec<f64>, usize), Response> {
+async fn run_read(state: &AppState, model: &DecisionModel, read: &Read, shared: usize, salt: u64) -> Result<(Vec<f64>, usize), Response> {
+    if let (Kind::Kev, Some(head)) = (model.kind, &model.spec.head) {
+        return run_pointer(state, head, read).await;
+    }
     let sampling = crate::sampling::SamplingParams {
         logprobs: Some(0),
         read_tokens: read.groups.iter().flatten().copied().collect(),
@@ -676,11 +795,11 @@ pub(super) async fn systemone(State(state): State<Arc<AppState>>, Json(body): Js
     let alone = usize::from(shared >= SHARED_STATE_TOKENS);
     let mut results = Vec::with_capacity(reads.len());
     for (_, read) in &reads[..alone] {
-        results.push(run_read(&state, read, shared, salt).await);
+        results.push(run_read(&state, model, read, shared, salt).await);
     }
     let mut pending = Vec::with_capacity(reads.len());
     for (_, read) in &reads[alone..] {
-        pending.push(run_read(&state, read, shared, salt));
+        pending.push(run_read(&state, model, read, shared, salt));
     }
     let rest: Vec<_> = futures_util::stream::iter(pending).buffered(state.max_sequences.max(1)).collect().await;
     results.extend(rest);
@@ -727,6 +846,18 @@ mod tests {
         assert_eq!(choice_confidence(&[0.0, 1.0, 0.0]), 1.0);
         assert_eq!(score_confidence(&[0.0, 0.0, 1.0]), 1.0);
         assert!(score_confidence(&[0.5, 0.0, 0.5]) < 0.01);
+    }
+
+    #[test]
+    fn kev_reads_json_as_indented_text() {
+        let value = json!({"a": 1, "b": {"c": [true, "x <|y|>"], "d": null}, "e": 0.5});
+        assert_eq!(kev_text(&value).unwrap(), "a: 1\nb:\n  c:\n    - True\n    - x <\u{a6}y\u{a6}>\n  d: \ne: 0.5");
+    }
+
+    #[test]
+    fn a_projection_multiplies_and_adds_its_bias() {
+        let head = Projection { weight: vec![1.0, 2.0, 0.0, -1.0], bias: vec![0.5, 0.0], inputs: 2 };
+        assert_eq!(head.apply(&[3.0, 4.0]), vec![11.5, -4.0]);
     }
 
     #[test]

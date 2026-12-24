@@ -902,5 +902,6 @@ curl http://127.0.0.1:8000/v1/systemone -H 'Content-Type: application/json' -d '
 stored in the file. `usage.input_tokens` counts the prompts of all questions, `input_tokens_details.cached_tokens` what the prefix cache
 answered: a `state` shared by several questions is computed once.
 
-Supported values of `<arch>.decision.type`: `openjev`, `lev`, `nimble`, `pplx-decider`, `lfm2-d1`, `h2o-lightning`. Other kinds answer `501`
+Supported values of `<arch>.decision.type`: `openjev`, `lev`, `nimble`, `pplx-decider`, `lfm2-d1`, `h2o-lightning`, `kev`. `kev`
+scores hidden states instead of label tokens and reads the `state` again for every question. Other kinds answer `501`
 and name the kind. Images and audio are not supported yet. Special tokens written in the input stay text.

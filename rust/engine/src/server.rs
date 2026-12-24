@@ -157,6 +157,12 @@ enum WorkerCommand {
         pooling: String,
         output: tokio::sync::oneshot::Sender<Result<Vec<f32>, String>>,
     },
+    /// The hidden states at some positions of a prompt, for a decision model that scores them with its own head.
+    Hidden {
+        tokens: Vec<i64>,
+        positions: Vec<usize>,
+        output: tokio::sync::oneshot::Sender<Result<Vec<Vec<f32>>, String>>,
+    },
     /// `GET /admin/prefix-cache`: what the prefix cache holds right now.
     Stats {
         output: tokio::sync::oneshot::Sender<Value>,
@@ -1219,6 +1225,14 @@ fn accept_command(
                 let _active = metrics.observability.embedding();
                 let result = catch_unwind(AssertUnwindSafe(|| runtime.embedding(&tokens, &pooling)))
                     .unwrap_or_else(|payload| Err(record_panic(metrics, "computing an embedding", payload.as_ref())));
+                if result.is_ok() { metrics.observability.processed(tokens.len()); }
+                let _ = output.send(result);
+            }
+        }
+        WorkerCommand::Hidden { tokens, positions, output } => {
+            if !output.is_closed() {
+                let result = catch_unwind(AssertUnwindSafe(|| runtime.hidden_states(&tokens, &positions)))
+                    .unwrap_or_else(|payload| Err(record_panic(metrics, "reading hidden states", payload.as_ref())));
                 if result.is_ok() { metrics.observability.processed(tokens.len()); }
                 let _ = output.send(result);
             }

@@ -7,7 +7,7 @@ behaviour between versions).
 ## [Unreleased]
 
 ### Added
-- **Decision models ("System One", the open models in the style of Jev): `POST /v1/systemone`.** Typed questions about a text (`choice`, `score`, `noul`) are answered with calibrated probabilities instead of generated text. Request and answer follow the TypeSafe API, as in llama.cpp. Supported kinds: `openjev`, `lev`, `nimble`, `pplx-decider`, `lfm2-d1`, `h2o-lightning` (text only). The questions of a request are batched and a long shared `state` is read once. Checked against llama.cpp on a small random model of every kind: same prompt tokens, probabilities within 0.001.
+- **Decision models ("System One", the open models in the style of Jev): `POST /v1/systemone`.** Typed questions about a text (`choice`, `score`, `noul`) are answered with calibrated probabilities instead of generated text. Request and answer follow the TypeSafe API, as in llama.cpp. Supported kinds: `openjev`, `lev`, `nimble`, `pplx-decider`, `lfm2-d1`, `h2o-lightning`, `kev` (text only). The questions of a request are batched and a long shared `state` is read once. Checked against llama.cpp on a small random model of every kind: same prompt tokens, probabilities within 0.001.
 
 ### Fixed
 - **Newer llama.cpp files of Qwen3.5 load.** They fuse `attn_qkv` with `attn_gate` and `ssm_beta` with `ssm_alpha`; the loader stopped with `missing tensor blk.0.attn_qkv.weight`.
