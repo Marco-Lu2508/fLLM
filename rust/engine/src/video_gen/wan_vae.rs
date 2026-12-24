@@ -8,15 +8,18 @@
 //   `nearest-exact` 2x spatial upsample + 2D 3x3 conv)
 // - Single-head per-frame `WanAttentionBlock`
 // - Latent denormalization `z = z_norm * latents_std + latents_mean`
-// - Spatial tiling with smooth overlap blending + temporal chunk-by-chunk decoding so 832x480x81
-//   fits comfortably in a 16 GB T4.
+// - Spatial tiling with smooth overlap blending when the memory is too small for the whole picture
+// - The device decoder (`wan_vae/device.rs`) works frame by frame
 
+use std::collections::HashMap;
 use std::path::Path;
 
 use serde_json::Value;
 
 use crate::image_gen::loader::{read_json, TensorStore};
 use crate::image_gen::ops::{conv2d_nchw, dot_f32, silu, upsample_nearest_2x, BackendSession};
+
+mod device;
 
 const CACHE_T: usize = 2;
 const WAN_RMS_EPS: f32 = 1e-12;
@@ -292,6 +295,7 @@ struct Conv3d {
     pad_t: usize,
     pad_h: usize,
     pad_w: usize,
+    /// `[c_out, kt, c_in, kh, kw]`: the frames under the kernel are one block of input channels each.
     weight: Vec<f32>,
     bias: Vec<f32>,
 }
@@ -301,6 +305,13 @@ impl Conv3d {
         let (sh, weight) = store.take_f32(&format!("{key}.weight"), None)?;
         if sh.len() != 5 {
             return Err(format!("{key}.weight expected 5D shape, got {sh:?}"));
+        }
+        let (c_in, kt, area) = (sh[1], sh[2], sh[3] * sh[4]);
+        let mut by_frame = Vec::with_capacity(weight.len());
+        for filter in weight.chunks_exact(c_in * kt * area) {
+            for f in 0..kt {
+                (0..c_in).for_each(|c| by_frame.extend_from_slice(&filter[(c * kt + f) * area..][..area]));
+            }
         }
         let bias = store.take_vec(&format!("{key}.bias"), sh[0])?;
         Ok(Self {
@@ -312,7 +323,7 @@ impl Conv3d {
             pad_t: sh[2] / 2,
             pad_h: sh[3] / 2,
             pad_w: sh[4] / 2,
-            weight,
+            weight: by_frame,
             bias,
         })
     }
@@ -369,7 +380,7 @@ impl Conv3d {
                                         }
                                         let iw = iw_s as usize;
                                         sum += src[ih * w + iw]
-                                            * self.weight[(oc * self.c_in + ic) * k_tkhw + dt * k_khw + dh * self.kw + dw];
+                                            * self.weight[oc * self.c_in * k_tkhw + (dt * self.c_in + ic) * k_khw + dh * self.kw + dw];
                                     }
                                 }
                             }
@@ -972,9 +983,26 @@ impl WanVae {
         if !use_tiling || (h_lat <= tile_lat_h && w_lat <= tile_lat_w) {
             return self.decode_full_cpu(z_norm, t_lat, h_lat, w_lat);
         }
-        // Spatial overlap-blend tiling so 832x480x81 fits easily in memory.
-        let step_h = (tile_lat_h / 2).max(1);
-        let step_w = (tile_lat_w / 2).max(1);
+        self.decode_tiled(z_norm, t_lat, h_lat, w_lat, (tile_lat_h, tile_lat_w), |tile, h, w| Ok(self.decode_full_cpu(tile, t_lat, h, w)))
+            .unwrap_or_default()
+    }
+
+    /// Decodes in tiles of at most `tile` latents (height, width) with `decode` and blends them where they overlap.
+    fn decode_tiled(
+        &self,
+        z_norm: &[f32],
+        t_lat: usize,
+        h_lat: usize,
+        w_lat: usize,
+        (tile_lat_h, tile_lat_w): (usize, usize),
+        mut decode: impl FnMut(&[f32], usize, usize) -> Result<Vec<f32>, String>,
+    ) -> Result<Vec<f32>, String> {
+        if h_lat <= tile_lat_h && w_lat <= tile_lat_w {
+            return decode(z_norm, h_lat, w_lat);
+        }
+        let sf = self.config.scale_factor_spatial;
+        let step = |tile: usize| if tile > 2 * device::TILE_OVERLAP { tile - device::TILE_OVERLAP } else { (tile / 2).max(1) };
+        let (step_h, step_w) = (step(tile_lat_h), step(tile_lat_w));
         let out_c = match self.config.patch_size {
             Some(p) if p > 1 => self.conv_out.c_out / (p * p),
             _ => self.conv_out.c_out,
@@ -1005,7 +1033,7 @@ impl WanVae {
                         }
                     }
                 }
-                let dec = self.decode_full_cpu(&tile, t_lat, th, tw);
+                let dec = decode(&tile, th, tw)?;
                 let py0 = y0 * sf;
                 let px0 = x0 * sf;
                 let ph = th * sf;
@@ -1048,247 +1076,7 @@ impl WanVae {
                 }
             }
         }
-        acc
-    }
-
-    /// Device-accelerated decode (uses `wan_causal_conv3d_dev`, `wan_rms_norm_channel_dev`,
-    /// `conv2d_nchw_dev`, `upsample_nearest_2x_dev`, `silu_dev`, `residual_add_dev`).
-    pub fn decode_dev(
-        &self,
-        session: &mut BackendSession<'_>,
-        z_norm: &[f32],
-        t_lat: usize,
-        h_lat: usize,
-        w_lat: usize,
-        use_tiling: bool,
-    ) -> Result<Vec<f32>, String> {
-        let sf = self.config.scale_factor_spatial;
-        let tile_lat_h = self.config.tile_sample_min_height / sf;
-        let tile_lat_w = self.config.tile_sample_min_width / sf;
-        if use_tiling && (h_lat > tile_lat_h || w_lat > tile_lat_w) {
-            return Ok(self.decode_cpu(z_norm, t_lat, h_lat, w_lat, true));
-        }
-        // Device execution for chunk-by-chunk decode using cached 3D/2D conv weights.
-        let z = self.config.denormalize_latents(z_norm, t_lat, h_lat, w_lat);
-        let z_d = session.upload_new(&z)?;
-        let mut x_all_d = session.alloc_buf(self.post_quant_conv.c_out * t_lat * h_lat * w_lat)?;
-        session.wan_causal_conv3d_dev(
-            "wan_vae.pqc.w",
-            &self.post_quant_conv.weight,
-            Some("wan_vae.pqc.b"),
-            Some(&self.post_quant_conv.bias),
-            &z_d,
-            None,
-            self.post_quant_conv.c_in,
-            t_lat,
-            0,
-            h_lat,
-            w_lat,
-            self.post_quant_conv.c_out,
-            self.post_quant_conv.kt,
-            self.post_quant_conv.kh,
-            self.post_quant_conv.kw,
-            1,
-            self.post_quant_conv.pad_t,
-            self.post_quant_conv.pad_h,
-            self.post_quant_conv.pad_w,
-            t_lat,
-            &mut x_all_d,
-        )?;
-        session.free_buf(z_d);
-        let x_all = session.download_f32(&x_all_d, self.post_quant_conv.c_out * t_lat * h_lat * w_lat)?;
-        session.free_buf(x_all_d);
-
-        // Reuse exact causal cache logic per temporal chunk with device ops for each 3D conv & norm.
-        let z_dim = self.config.z_dim;
-        let hw_lat = h_lat * w_lat;
-        let thw_lat = t_lat * hw_lat;
-        let mut cache = vec![CacheEntry::Empty; self.n_cache_slots];
-        let mut frame_chunks: Vec<(Vec<f32>, usize, usize, usize)> = Vec::with_capacity(t_lat);
-
-        let dev_conv3d = |sess: &mut BackendSession<'_>,
-                          name: &str,
-                          conv: &Conv3d,
-                          x: &[f32],
-                          t: usize,
-                          h: usize,
-                          w: usize,
-                          cache: &mut [CacheEntry],
-                          idx: &mut usize|
-         -> Result<Vec<f32>, String> {
-            let slot = &cache[*idx];
-            let next = Self::update_cache_last2(slot, x, conv.c_in, t, h, w);
-            let cache_t = match slot {
-                CacheEntry::Frames { t: ct, .. } => *ct,
-                _ => 0,
-            };
-            let front_zero = (2 * conv.pad_t).saturating_sub(cache_t);
-            let t_out = front_zero + cache_t + t - conv.kt + 1;
-            let xd = sess.upload_new(x)?;
-            let cd = match slot {
-                CacheEntry::Frames { data, .. } => Some(sess.upload_new(data)?),
-                _ => None,
-            };
-            let mut od = sess.alloc_buf(conv.c_out * t_out * h * w)?;
-            let wk = format!("wan_vae.{name}.w");
-            let bk = format!("wan_vae.{name}.b");
-            sess.wan_causal_conv3d_dev(
-                &wk,
-                &conv.weight,
-                Some(&bk),
-                Some(&conv.bias),
-                &xd,
-                cd.as_ref(),
-                conv.c_in,
-                t,
-                cache_t,
-                h,
-                w,
-                conv.c_out,
-                conv.kt,
-                conv.kh,
-                conv.kw,
-                1,
-                conv.pad_t,
-                conv.pad_h,
-                conv.pad_w,
-                t_out,
-                &mut od,
-            )?;
-            let out = sess.download_f32(&od, conv.c_out * t_out * h * w)?;
-            sess.free_buf(xd);
-            if let Some(c_buf) = cd {
-                sess.free_buf(c_buf);
-            }
-            sess.free_buf(od);
-            cache[*idx] = next;
-            *idx += 1;
-            Ok(out)
-        };
-
-        let dev_rms_silu = |sess: &mut BackendSession<'_>,
-                            name: &str,
-                            gamma: &[f32],
-                            x: &[f32],
-                            c: usize,
-                            t: usize,
-                            h: usize,
-                            w: usize|
-         -> Result<Vec<f32>, String> {
-            let hw = h * w;
-            let thw = t * hw;
-            let mut out = vec![0.0f32; c * thw];
-            let mut frame = vec![0.0f32; c * hw];
-            let gk = format!("wan_vae.{name}.g");
-            for tt in 0..t {
-                for ch in 0..c {
-                    frame[ch * hw..(ch + 1) * hw]
-                        .copy_from_slice(&x[ch * thw + tt * hw..ch * thw + (tt + 1) * hw]);
-                }
-                let fd = sess.upload_new(&frame)?;
-                let mut nd = sess.alloc_buf(c * hw)?;
-                let mut sd = sess.alloc_buf(c * hw)?;
-                sess.wan_rms_norm_channel_dev(&gk, gamma, &fd, c, hw, WAN_RMS_EPS, &mut nd)?;
-                sess.silu_dev(&nd, c * hw, &mut sd)?;
-                let fh = sess.download_f32(&sd, c * hw)?;
-                sess.free_buf(fd);
-                sess.free_buf(nd);
-                sess.free_buf(sd);
-                for ch in 0..c {
-                    out[ch * thw + tt * hw..ch * thw + (tt + 1) * hw]
-                        .copy_from_slice(&fh[ch * hw..(ch + 1) * hw]);
-                }
-            }
-            Ok(out)
-        };
-
-        let dev_res = |sess: &mut BackendSession<'_>,
-                       name: &str,
-                       blk: &ResBlock3d,
-                       x: &[f32],
-                       t: usize,
-                       h: usize,
-                       w: usize,
-                       cache: &mut [CacheEntry],
-                       idx: &mut usize|
-         -> Result<Vec<f32>, String> {
-            let h1 = dev_rms_silu(sess, &format!("{name}.n1"), &blk.norm1_gamma, x, blk.conv1.c_in, t, h, w)?;
-            let h1 = dev_conv3d(sess, &format!("{name}.c1"), &blk.conv1, &h1, t, h, w, cache, idx)?;
-            let h2 = dev_rms_silu(sess, &format!("{name}.n2"), &blk.norm2_gamma, &h1, blk.conv2.c_in, t, h, w)?;
-            let h2 = dev_conv3d(sess, &format!("{name}.c2"), &blk.conv2, &h2, t, h, w, cache, idx)?;
-            let res = match &blk.shortcut {
-                Some(sc) => sc.forward_cpu(x, None, t, h, w),
-                None => x.to_vec(),
-            };
-            Ok(res.into_iter().zip(h2).map(|(a, b)| a + b).collect())
-        };
-
-        for i in 0..t_lat {
-            let mut x = vec![0.0f32; z_dim * hw_lat];
-            for ch in 0..z_dim {
-                x[ch * hw_lat..(ch + 1) * hw_lat]
-                    .copy_from_slice(&x_all[ch * thw_lat + i * hw_lat..ch * thw_lat + (i + 1) * hw_lat]);
-            }
-            let mut t = 1usize;
-            let mut h = h_lat;
-            let mut w = w_lat;
-            let mut idx = 0usize;
-
-            let mut cur = dev_conv3d(session, "cin", &self.conv_in, &x, t, h, w, &mut cache, &mut idx)?;
-            let mut c = self.conv_in.c_out;
-            cur = dev_res(session, "mr0", &self.mid_res0, &cur, t, h, w, &mut cache, &mut idx)?;
-            cur = Self::run_attn_cpu(&self.mid_attn, &cur, t, h, w);
-            cur = dev_res(session, "mr1", &self.mid_res1, &cur, t, h, w, &mut cache, &mut idx)?;
-
-            for (bi, ub) in self.up_blocks.iter().enumerate() {
-                let x_copy = ub.dup_up.map(|_| (cur.clone(), t, h, w));
-                for (ri, rb) in ub.resnets.iter().enumerate() {
-                    cur = dev_res(session, &format!("u{bi}.r{ri}"), rb, &cur, t, h, w, &mut cache, &mut idx)?;
-                    c = rb.conv2.c_out;
-                }
-                if let Some(ref up) = ub.upsampler {
-                    let (next, nc) = Self::run_upsampler_cpu(up, &cur, c, &mut t, &mut h, &mut w, &mut cache, &mut idx);
-                    cur = next;
-                    c = nc;
-                }
-                if let (Some((in_c, out_c, ft, fs)), Some((xc, ti, hi, wi))) = (ub.dup_up, x_copy) {
-                    let sc = dup_up_3d(&xc, in_c, out_c, ti, hi, wi, ft, fs, i == 0);
-                    for (d, s) in cur.iter_mut().zip(sc.iter()) {
-                        *d += *s;
-                    }
-                }
-            }
-
-            let norm_o = dev_rms_silu(session, "nout", &self.norm_out_gamma, &cur, c, t, h, w)?;
-            let out = dev_conv3d(session, "cout", &self.conv_out, &norm_o, t, h, w, &mut cache, &mut idx)?;
-            frame_chunks.push((out, t, h, w));
-        }
-
-        let total_t: usize = frame_chunks.iter().map(|(_, t, _, _)| *t).sum();
-        let (_, _, h_out, w_out) = frame_chunks[0];
-        let hw_out = h_out * w_out;
-        let out_c = self.conv_out.c_out;
-        let mut video = vec![0.0f32; out_c * total_t * hw_out];
-        let mut t_cur = 0usize;
-        for (chunk, ct, _, _) in frame_chunks {
-            for ch in 0..out_c {
-                for tt in 0..ct {
-                    video[ch * total_t * hw_out + (t_cur + tt) * hw_out
-                        ..ch * total_t * hw_out + (t_cur + tt + 1) * hw_out]
-                        .copy_from_slice(&chunk[ch * ct * hw_out + tt * hw_out..ch * ct * hw_out + (tt + 1) * hw_out]);
-                }
-            }
-            t_cur += ct;
-        }
-        if let Some(p) = self.config.patch_size {
-            if p > 1 {
-                video = unpatchify(&video, out_c, total_t, h_out, w_out, p);
-            }
-        }
-        for v in &mut video {
-            *v = v.clamp(-1.0, 1.0);
-        }
-        Ok(video)
+        Ok(acc)
     }
 
     pub fn estimate_weight_bytes(&self) -> u64 {

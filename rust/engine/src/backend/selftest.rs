@@ -90,7 +90,7 @@ pub const GROUPS: &[(&str, &str)] = &[
     ("fuse", "fused decode kernels against the unfused sequence: residual add + norm (+ activation conversion), rotary + cache write, gated activation + int8 quantization"),
     ("encoder", "bidirectional variable-length encoder attention, ModernBERT local/global window, pooling"),
     ("image", "image_gen primitives: attn_encoder_causal, adaln_modulate, tanh_gate_residual, conv2d_nchw, group_norm_nchw, upsample_nearest_2x, copy_range, transpose_2d, relative_l1, row_add_broadcast, row_gate_residual, quick_gelu, attn_bias; fast pass: weights uploaded for matrix products only, scaled 16-bit products, tensor-core attention and convolution, timing"),
-    ("video", "video_gen primitives (checked in both exact and fast passes): wan_rope_3d, wan_attn_cross, wan_rms_norm_channel, wan_causal_conv3d, wan_modulate_token, wan_gate_residual_token"),
+    ("video", "video_gen primitives (checked in both exact and fast passes): wan_rope_3d, wan_attn_cross, wan_rms_norm_channel, wan_modulate_token, wan_gate_residual_token"),
     ("prefill", "CUDA prompt speed-ups: per-step attention cache, norm and attention FP16 fusions, Marlin M tail (each variant against the plain one)"),
     ("actdtype", "CUDA narrow activations (FLLM_ACT_DTYPE f16/bf16): norm, residual, GLU, rope, KV write, Marlin GEMM, FFN chain, attention against the FP32 pipeline"),
     ("smallm", "CUDA Marlin small-M GEMV (1 to 4 rows) against the Marlin GEMM and the reference; prints us per call of both"),
@@ -4299,24 +4299,6 @@ impl<'a> Tester<'a> {
             self.record("wan_rms_norm_channel", &format!("c={channels} s={spatial}"), r);
         }
 
-        // 4. wan_causal_conv3d (first chunk no cache, cached chunk, temporal stride 2, medium shape exercising tap-GEMM)
-        for (c_in, t_in, cache_t, h, w, c_out, kt, kh, kw, stride_t, pad_t, pad_h, pad_w, with_bias) in [
-            (4, 1, 0, 5, 6, 6, 3, 3, 3, 1, 1, 1, 1, true),
-            (4, 2, 2, 4, 5, 6, 3, 3, 3, 1, 1, 1, 1, false),
-            (3, 2, 2, 4, 4, 6, 3, 1, 1, 1, 1, 0, 0, true),
-            (4, 4, 0, 3, 3, 4, 3, 3, 3, 2, 1, 1, 1, true),
-            (16, 2, 1, 8, 8, 16, 3, 3, 3, 1, 1, 1, 1, true),
-        ] {
-            let r = self.vid_causal_conv3d(
-                c_in, t_in, cache_t, h, w, c_out, kt, kh, kw, stride_t, pad_t, pad_h, pad_w, with_bias,
-            );
-            self.record(
-                "wan_causal_conv3d",
-                &format!("c={c_in}->{c_out} t={t_in}+cache={cache_t} {h}x{w} k={kt}x{kh}x{kw} st={stride_t}"),
-                r,
-            );
-        }
-
         // 5. wan_modulate_token (Wan2.2 TI2V per-token AdaLN)
         for count in [1, 37, 8193] {
             let r = self.vid_modulate_token(count);
@@ -4468,52 +4450,6 @@ impl<'a> Tester<'a> {
                     println!("    attn_cross      q={q_len} kv={kv_len} h={heads} d={hd}   {ms:8.2} ms   ({tflops:6.2} TFLOP/s, n={it})");
                 }
                 Err(e) => println!("    attn_cross      q={q_len} kv={kv_len} h={heads} d={hd}   ERROR: {e}"),
-            }
-        }
-
-        // 3. Causal conv3d at real Wan2.1 VAE stages: 384ch (60x104), 192ch (120x208), 96ch (240x416).
-        for (c, h, w, t_in, cache_t) in [(384usize, 60usize, 104usize, 4usize, 2usize), (192, 120, 208, 4, 2), (96, 240, 416, 4, 2)] {
-            let (kt, kh, kw, st, pad) = (3usize, 3usize, 3usize, 1usize, 1usize);
-            let t_out = t_in;
-            let hw = h * w;
-            let x_len = c * t_in * hw;
-            let c_len = c * cache_t * hw;
-            let w_len = c * c * kt * kh * kw;
-            let o_len = c * t_out * hw;
-            let res = (|| -> Result<(f64, usize), BackendError> {
-                let seed = self.rng.vector(65536, 0.25);
-                let x_bytes: Vec<u8> = seed.iter().cycle().take(x_len).flat_map(|v| v.to_le_bytes()).collect();
-                let c_bytes: Vec<u8> = seed.iter().cycle().take(c_len).flat_map(|v| v.to_le_bytes()).collect();
-                let w_bytes: Vec<u8> = seed.iter().cycle().take(w_len).flat_map(|v| v.to_le_bytes()).collect();
-                let b_bytes: Vec<u8> = seed.iter().take(c).flat_map(|v| v.to_le_bytes()).collect();
-                let mut xb = self.device.allocate_buffer(x_len * 4)?;
-                let mut cb = self.device.allocate_buffer(c_len * 4)?;
-                let mut wb = self.device.allocate_buffer(w_len * 4)?;
-                let mut bb = self.device.allocate_buffer(c * 4)?;
-                let mut ob = self.device.allocate_buffer(o_len * 4)?;
-                stream.upload(&mut xb, &x_bytes)?;
-                stream.upload(&mut cb, &c_bytes)?;
-                stream.upload(&mut wb, &w_bytes)?;
-                stream.upload(&mut bb, &b_bytes)?;
-                stream.wan_causal_conv3d(&mut ob, &xb, Some(&cb), &wb, Some(&bb), c, t_in, cache_t, h, w, c, kt, kh, kw, st, pad, pad, pad, t_out)?;
-                stream.synchronize()?;
-                let r = measure_2s(stream.as_mut(), &mut |s| {
-                    s.wan_causal_conv3d(&mut ob, &xb, Some(&cb), &wb, Some(&bb), c, t_in, cache_t, h, w, c, kt, kh, kw, st, pad, pad, pad, t_out)
-                })?;
-                let _ = self.device.free_buffer(xb);
-                let _ = self.device.free_buffer(cb);
-                let _ = self.device.free_buffer(wb);
-                let _ = self.device.free_buffer(bb);
-                let _ = self.device.free_buffer(ob);
-                Ok(r)
-            })();
-            match res {
-                Ok((ms, it)) => {
-                    let flops = 2.0 * (c as f64) * (c as f64) * (kt * kh * kw) as f64 * (t_out * hw) as f64;
-                    let tflops = flops / (ms * 1e-3) / 1e12;
-                    println!("    causal_conv3d   c={c:<3} t={t_in}+2 {h}x{w:<3} k=3x3x3  {ms:8.2} ms   ({tflops:6.2} TFLOP/s, n={it})");
-                }
-                Err(e) => println!("    causal_conv3d   c={c:<3} t={t_in}+2 {h}x{w:<3} k=3x3x3  ERROR: {e}"),
             }
         }
 
@@ -4787,131 +4723,6 @@ impl<'a> Tester<'a> {
             cpu: worst(&cpu, &want, &err_scale),
             tol,
             cpu_tol: tol,
-            ms,
-        })
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn vid_causal_conv3d(
-        &mut self,
-        c_in: usize,
-        t_in: usize,
-        cache_t: usize,
-        h: usize,
-        w: usize,
-        c_out: usize,
-        kt: usize,
-        kh: usize,
-        kw: usize,
-        stride_t: usize,
-        pad_t: usize,
-        pad_h: usize,
-        pad_w: usize,
-        with_bias: bool,
-    ) -> Result<Outcome, BackendError> {
-        let hw = h * w;
-        let x = self.rng.vector(c_in * t_in * hw, 0.5);
-        let cache = if cache_t > 0 { Some(self.rng.vector(c_in * cache_t * hw, 0.5)) } else { None };
-        let weight = self.rng.vector(c_out * c_in * kt * kh * kw, 0.5);
-        let bias = if with_bias { Some(self.rng.vector(c_out, 0.5)) } else { None };
-        let front_zero = (2 * pad_t).saturating_sub(cache_t);
-        let total_t = front_zero + cache_t + t_in;
-        let t_out = (total_t - kt) / stride_t + 1;
-        let mut want = vec![0.0f64; c_out * t_out * hw];
-        for oc in 0..c_out {
-            let b0 = bias.as_ref().map_or(0.0f64, |b| f64::from(b[oc]));
-            for ot in 0..t_out {
-                for oh in 0..h {
-                    for ow in 0..w {
-                        let mut sum = b0;
-                        for ic in 0..c_in {
-                            for dt in 0..kt {
-                                let vt = ot * stride_t + dt;
-                                if vt < front_zero {
-                                    continue;
-                                }
-                                let src_t = vt - front_zero;
-                                let (arr, lt) = if src_t < cache_t {
-                                    (cache.as_ref().unwrap(), src_t)
-                                } else {
-                                    let lt = src_t - cache_t;
-                                    if lt >= t_in {
-                                        continue;
-                                    }
-                                    (&x, lt)
-                                };
-                                let t_dim = if src_t < cache_t { cache_t } else { t_in };
-                                for dh in 0..kh {
-                                    let ih_s = (oh + dh) as isize - pad_h as isize;
-                                    if ih_s < 0 || ih_s >= h as isize {
-                                        continue;
-                                    }
-                                    let ih = ih_s as usize;
-                                    for dw in 0..kw {
-                                        let iw_s = (ow + dw) as isize - pad_w as isize;
-                                        if iw_s < 0 || iw_s >= w as isize {
-                                            continue;
-                                        }
-                                        let iw = iw_s as usize;
-                                        let xv = arr[((ic * t_dim + lt) * h + ih) * w + iw];
-                                        let wv = weight[((((oc * c_in + ic) * kt + dt) * kh + dh) * kw) + dw];
-                                        sum += f64::from(xv) * f64::from(wv);
-                                    }
-                                }
-                            }
-                        }
-                        want[((oc * t_out + ot) * h + oh) * w + ow] = sum;
-                    }
-                }
-            }
-        }
-        let err_scale: Vec<f64> = want.iter().map(|&v| v.abs().max(1.0)).collect();
-        let op = |backend: &dyn Backend, stream: &mut dyn Stream, ms: &mut f64| -> Result<Vec<f32>, BackendError> {
-            let xb = put(backend, stream, &x)?;
-            let cb = match &cache {
-                Some(c) => Some(put(backend, stream, c)?),
-                None => None,
-            };
-            let wb = put(backend, stream, &weight)?;
-            let bb = match &bias {
-                Some(b) => Some(put(backend, stream, b)?),
-                None => None,
-            };
-            let mut out = backend.allocate_buffer(want.len() * 4)?;
-            timed(ms, stream, |s| {
-                s.wan_causal_conv3d(
-                    &mut out,
-                    &xb,
-                    cb.as_ref(),
-                    &wb,
-                    bb.as_ref(),
-                    c_in,
-                    t_in,
-                    cache_t,
-                    h,
-                    w,
-                    c_out,
-                    kt,
-                    kh,
-                    kw,
-                    stride_t,
-                    pad_t,
-                    pad_h,
-                    pad_w,
-                    t_out,
-                )
-            })?;
-            get(stream, &out, want.len())
-        };
-        let (device, cpu, ms) = self.both(&op)?;
-        let exact_tol = gamma(c_in * kt * kh * kw + 1) + 1e-4;
-        // Fast pass decomposes conv3d into FP16 tensor-core tap GEMMs (inv_scale=1/64, alpha=64).
-        let tol = if self.fast { exact_tol.max(5e-3) } else { exact_tol };
-        Ok(Outcome {
-            device: worst(&device, &want, &err_scale),
-            cpu: worst(&cpu, &want, &err_scale),
-            tol,
-            cpu_tol: exact_tol,
             ms,
         })
     }
@@ -8314,7 +8125,6 @@ mod extra_group_tests {
             "wan_rope_3d",
             "wan_attn_cross",
             "wan_rms_norm_channel",
-            "wan_causal_conv3d",
             "wan_modulate_token",
             "wan_gate_residual_token",
         ];

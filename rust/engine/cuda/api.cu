@@ -3599,7 +3599,7 @@ __global__ void transpose_2d_kernel(
 }  // namespace
 
 // Shared single-tap 2D convolution via chunked im2col + FP16 TC GEMM (fast mode) or FP32 SGEMM (exact mode).
-// Used by both fllm_cuda_conv2d_nchw (w_kt=1, w_dt=0) and fllm_wan_causal_conv3d_launch (w_kt=kt, w_dt=dt).
+// `w` may hold several taps, [c_out, c_in, w_kt, kh, kw]; w_dt picks one (w_kt=1, w_dt=0 for a plain 2D convolution).
 // Returns 0 on success, -1 when nothing was computed (the caller takes the direct kernel), > 0 on an error in the middle.
 int fllm_cuda_conv2d_tap_gemm(cudaStream_t s, int dev, float *out, size_t out_stride_hw,
                               const float *x, size_t x_c_stride, const float *w, int c_in, int h, int w_in,
@@ -4165,16 +4165,6 @@ int fllm_cuda_wan_rms_norm_channel(FllmStream *st, float *out, const float *x, c
                                    int channels, int spatial, float eps) {
     PREP(st);
     return fllm_wan_rms_norm_channel_launch(st->s, x, gamma, out, channels, spatial, eps);
-}
-
-int fllm_cuda_wan_causal_conv3d(FllmStream *st, float *out, const float *x, const float *cache_in,
-                                const float *w, const float *bias, int c_in, int t_in, int cache_t,
-                                int h, int wd, int c_out, int kt, int kh, int kw,
-                                int stride_t, int pad_t, int pad_h, int pad_w, int t_out) {
-    PREP(st);
-    return fllm_wan_causal_conv3d_launch(
-        st->s, x, cache_in, w, bias, out, c_in, t_in, cache_t, h, wd, c_out, kt, kh, kw,
-        stride_t, pad_t, pad_h, pad_w, t_out);
 }
 
 int fllm_cuda_wan_modulate_token(FllmStream *st, float *out, const float *x, const float *scale,

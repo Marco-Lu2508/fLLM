@@ -1444,28 +1444,6 @@ extern "C" {
         spatial: c_int,
         eps: f32,
     ) -> c_int;
-    fn fllm_cuda_wan_causal_conv3d(
-        st: *mut RawStream,
-        out: *mut f32,
-        x: *const f32,
-        cache_in: *const f32,
-        w: *const f32,
-        bias: *const f32,
-        c_in: c_int,
-        t_in: c_int,
-        cache_t: c_int,
-        h: c_int,
-        wd: c_int,
-        c_out: c_int,
-        kt: c_int,
-        kh: c_int,
-        kw: c_int,
-        stride_t: c_int,
-        pad_t: c_int,
-        pad_h: c_int,
-        pad_w: c_int,
-        t_out: c_int,
-    ) -> c_int;
     fn fllm_cuda_wan_modulate_token(
         st: *mut RawStream,
         out: *mut f32,
@@ -9226,63 +9204,6 @@ impl Stream for CudaStream {
                 to_c(channels, "channels")?,
                 to_c(spatial, "spatial")?,
                 eps,
-            )
-        })
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn wan_causal_conv3d(
-        &mut self,
-        out: &mut DeviceBuffer,
-        x: &DeviceBuffer,
-        cache_in: Option<&DeviceBuffer>,
-        weight: &DeviceBuffer,
-        bias: Option<&DeviceBuffer>,
-        c_in: usize,
-        t_in: usize,
-        cache_t: usize,
-        h: usize,
-        w: usize,
-        c_out: usize,
-        kt: usize,
-        kh: usize,
-        kw: usize,
-        stride_t: usize,
-        pad_t: usize,
-        pad_h: usize,
-        pad_w: usize,
-        t_out: usize,
-    ) -> Result<(), BackendError> {
-        let cache_ptr = match cache_in {
-            Some(b) if cache_t > 0 => dev_ptr(b)?.cast(),
-            _ => std::ptr::null(),
-        };
-        let bias_ptr = match bias {
-            Some(b) => dev_ptr(b)?.cast(),
-            None => std::ptr::null(),
-        };
-        check(unsafe {
-            fllm_cuda_wan_causal_conv3d(
-                self.raw,
-                dev_ptr(out)?.cast(),
-                dev_ptr(x)?.cast(),
-                cache_ptr,
-                dev_ptr(weight)?.cast(),
-                bias_ptr,
-                to_c(c_in, "c_in")?,
-                to_c(t_in, "t_in")?,
-                to_c(cache_t, "cache_t")?,
-                to_c(h, "h")?,
-                to_c(w, "w")?,
-                to_c(c_out, "c_out")?,
-                to_c(kt, "kt")?,
-                to_c(kh, "kh")?,
-                to_c(kw, "kw")?,
-                to_c(stride_t, "stride_t")?,
-                to_c(pad_t, "pad_t")?,
-                to_c(pad_h, "pad_h")?,
-                to_c(pad_w, "pad_w")?,
-                to_c(t_out, "t_out")?,
             )
         })
     }

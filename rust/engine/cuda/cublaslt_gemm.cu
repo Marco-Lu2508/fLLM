@@ -717,8 +717,7 @@ int fllm_cublaslt_sgemm_nn_try(cudaStream_t s, const float *A, int lda, const fl
 }
 
 // Column-major FP16->FP32 Tensor-Core GEMM: C[m, n] = alpha * (A_f16[m, k] * B_f16[k, n]) + beta * C[m, n].
-// Shared by conv2d_nchw and wan_causal_conv3d in fast mode so convolutions run on FP16 tensor cores
-// (65 TFLOP/s peak / ~43 TFLOP/s measured on T4) instead of FP32 CUDA cores (8.1 TFLOP/s peak / ~2.5-3.1 TFLOP/s).
+// Convolutions and the attention of wide heads take it in the fast mode.
 int fllm_cublaslt_hgemm_nn_fp32_try(cudaStream_t s, const void *A_f16, int lda, const void *B_f16, int ldb,
                                     float *C, int ldc, int m, int n, int k, float alpha, float beta) {
     if (mode() == 0 || g_failed.load() || fllm_exact_math() || fllm_cc() < 75 || m <= 0 || n <= 0 || k <= 0) {

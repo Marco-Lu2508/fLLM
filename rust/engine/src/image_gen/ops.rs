@@ -549,6 +549,13 @@ impl<'a> BackendSession<'a> {
         Ok(buf)
     }
 
+    pub fn zero_dev(&mut self, buf: &mut DeviceBuffer) -> Result<(), String> {
+        if self.state.stream.zero_buffer(buf).is_ok() {
+            return Ok(());
+        }
+        self.upload_f32(buf, &vec![0.0; buf.size / 4])
+    }
+
     /// Uploads a host `f32` slice into an existing device buffer.
     pub fn upload_f32(&mut self, dst: &mut DeviceBuffer, data: &[f32]) -> Result<(), String> {
         self.state
@@ -2030,110 +2037,6 @@ impl<'a> BackendSession<'a> {
                     let scale = sqrt_c / norm;
                     for c in 0..channels {
                         yh[c * spatial + s] = xh[c * spatial + s] * scale * gamma_host[c];
-                    }
-                }
-                self.state
-                    .stream
-                    .upload(out, f32_as_bytes(&yh))
-                    .map_err(|ue| format!("upload fallback: {ue}"))
-            }
-        }
-    }
-
-    /// Device-resident causal 3D convolution with cached `weight`/`bias` and optional device `cache_in`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn wan_causal_conv3d_dev(
-        &mut self,
-        w_key: &str,
-        w_host: &[f32],
-        b_key: Option<&str>,
-        b_host: Option<&[f32]>,
-        x: &DeviceBuffer,
-        cache_in: Option<&DeviceBuffer>,
-        c_in: usize,
-        t_in: usize,
-        cache_t: usize,
-        h: usize,
-        w: usize,
-        c_out: usize,
-        kt: usize,
-        kh: usize,
-        kw: usize,
-        stride_t: usize,
-        pad_t: usize,
-        pad_h: usize,
-        pad_w: usize,
-        t_out: usize,
-        out: &mut DeviceBuffer,
-    ) -> Result<(), String> {
-        self.ensure_vec(w_key, w_host)?;
-        if let (Some(bk), Some(bh)) = (b_key, b_host) {
-            self.ensure_vec(bk, bh)?;
-        }
-        let w_buf = self.state.vectors.get(w_key).unwrap();
-        let b_buf = b_key.and_then(|bk| self.state.vectors.get(bk));
-        match self.state.stream.wan_causal_conv3d(
-            out, x, cache_in, w_buf, b_buf, c_in, t_in, cache_t, h, w, c_out, kt, kh, kw,
-            stride_t, pad_t, pad_h, pad_w, t_out,
-        ) {
-            Ok(()) => Ok(()),
-            Err(e) => {
-                self.record_fallback(&format!("wan_causal_conv3d({e})"));
-                let xh = self.download_f32(x, c_in * t_in * h * w)?;
-                let ch = match cache_in {
-                    Some(cb) if cache_t > 0 => self.download_f32(cb, c_in * cache_t * h * w)?,
-                    _ => Vec::new(),
-                };
-                let hw = h * w;
-                let thw_in = t_in * hw;
-                let thw_cache = cache_t * hw;
-                let front_zero = (2 * pad_t).saturating_sub(cache_t);
-                let k_khw = kh * kw;
-                let k_tkhw = kt * k_khw;
-                let mut yh = vec![0.0f32; c_out * t_out * hw];
-                for oc in 0..c_out {
-                    let b0 = b_host.map_or(0.0f32, |b| b[oc]);
-                    for ot in 0..t_out {
-                        for oh in 0..h {
-                            for ow in 0..w {
-                                let mut sum = b0;
-                                for ic in 0..c_in {
-                                    for dt in 0..kt {
-                                        let vt = ot * stride_t + dt;
-                                        if vt < front_zero {
-                                            continue;
-                                        }
-                                        let src_t = vt - front_zero;
-                                        let src = if src_t < cache_t {
-                                            &ch[ic * thw_cache + src_t * hw..ic * thw_cache + (src_t + 1) * hw]
-                                        } else {
-                                            let lt = src_t - cache_t;
-                                            if lt >= t_in {
-                                                continue;
-                                            }
-                                            &xh[ic * thw_in + lt * hw..ic * thw_in + (lt + 1) * hw]
-                                        };
-                                        for dh in 0..kh {
-                                            let ih_s = (oh + dh) as isize - pad_h as isize;
-                                            if ih_s < 0 || ih_s >= h as isize {
-                                                continue;
-                                            }
-                                            let ih = ih_s as usize;
-                                            for dw in 0..kw {
-                                                let iw_s = (ow + dw) as isize - pad_w as isize;
-                                                if iw_s < 0 || iw_s >= w as isize {
-                                                    continue;
-                                                }
-                                                let iw = iw_s as usize;
-                                                sum += src[ih * w + iw]
-                                                    * w_host[(oc * c_in + ic) * k_tkhw + dt * k_khw + dh * kw + dw];
-                                            }
-                                        }
-                                    }
-                                }
-                                yh[((oc * t_out + ot) * h + oh) * w + ow] = sum;
-                            }
-                        }
                     }
                 }
                 self.state
