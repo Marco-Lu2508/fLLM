@@ -19,7 +19,8 @@ def main():
     model, out = sys.argv[1:3]
     width, height, steps = (int(v) for v in sys.argv[3:6]) if len(sys.argv) > 5 else (512, 512, 4)
     pipe = Flux2KleinPipeline.from_pretrained(model, torch_dtype=torch.bfloat16)
-    pipe.to("cuda")
+    # (text encoder and transformer together do not fit on a card of 16 GB)
+    pipe.enable_model_cpu_offload()
 
     prompt_embeds, text_ids = pipe.encode_prompt(
         prompt=PROMPT,
