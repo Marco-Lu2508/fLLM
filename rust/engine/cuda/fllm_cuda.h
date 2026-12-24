@@ -157,6 +157,8 @@ int fllm_cuda_tanh_gate_residual(FllmStream *st, float *x, const float *branch, 
 int fllm_cuda_conv2d_nchw(FllmStream *st, float *out, const float *x, const float *weight, const float *bias,
                           int c_in, int h, int w, int c_out, int kh, int kw, int pad);
 void fllm_cuda_conv2d_free_scratch(int dev);
+// buffers of the large matrix products that belong to the calling thread
+void fllm_cuda_product_free_scratch(int dev);
 int fllm_cuda_group_norm_nchw(FllmStream *st, float *out, const float *x, const float *weight, const float *bias,
                               int c, int h, int w, int num_groups, float eps);
 int fllm_cuda_upsample_nearest_2x(FllmStream *st, float *out, const float *x, int c, int h, int w);

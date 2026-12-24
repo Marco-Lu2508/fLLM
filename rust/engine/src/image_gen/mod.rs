@@ -18,6 +18,7 @@ pub mod t5_encoder;
 pub mod text_encoder;
 pub mod tokenizer;
 pub mod vae;
+pub mod worker;
 pub mod z_image;
 
 #[cfg(test)]
@@ -875,6 +876,26 @@ pub fn plan_image_memory(
     height: u32,
     max_sequence_length: usize,
 ) -> Result<MemoryPlan, String> {
+    let plan = |device_share: f64| {
+        plan_image_memory_within(dir, requested, device_free_bytes, host_free_bytes, backend, width, height, max_sequence_length, device_share)
+    };
+    // A tenth of the device stays free. Before a picture is refused, even the last plan that fits with less room is better: the estimates are close, and
+    // a device that turns out to be too full reports that as an error as well.
+    plan(0.90).or_else(|_| plan(0.97))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plan_image_memory_within(
+    dir: &Path,
+    requested: Option<WeightQuant>,
+    device_free_bytes: Option<u64>,
+    host_free_bytes: Option<u64>,
+    backend: Option<&dyn Backend>,
+    width: u32,
+    height: u32,
+    max_sequence_length: usize,
+    device_share: f64,
+) -> Result<MemoryPlan, String> {
     if device_free_bytes == Some(0) {
         return Err(format!(
             "image model '{}': device reports 0 bytes free memory",
@@ -892,7 +913,7 @@ pub fn plan_image_memory(
         None => vec![WeightQuant::BF16, WeightQuant::Q8_0, WeightQuant::Q4K],
     };
     let host_budget = host_free_bytes.map(|b| (b as f64 * 0.90) as u64);
-    let dev_budget = device_free_bytes.map(|b| (b as f64 * 0.90) as u64);
+    let dev_budget = device_free_bytes.map(|b| (b as f64 * device_share) as u64);
 
     let te2_dir = dir.join("text_encoder_2");
     let has_te2 = te2_dir.is_dir();

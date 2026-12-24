@@ -13,6 +13,8 @@
 
 #define ENC_WARPS 4
 #define ENC_MAX_D 512
+// (T4 at its power limit, 4128 tokens: 17.3 TFLOP/s with 4 warps, 16.9 with 8; 32760 tokens: 20.1 and 20.8)
+#define ENC_TC_WARPS 4
 
 struct EncoderAttnArgs {
     const float *q;              // [total_tokens, heads * head_dim]
@@ -32,7 +34,8 @@ struct EncoderAttnArgs {
     // keys and values packed by encoder_pack_kv_kernel, nullptr: the attention kernel converts them itself
     const __half *kp = nullptr;       // [kv_heads][tiles][32][D_PAD]
     const __half *vp = nullptr;       // [kv_heads][tiles][D_PAD][32]
-    const float2 *kv_scale = nullptr; // [kv_heads][tiles], (keys, values)
+    const float *k_max = nullptr;     // [kv_heads][tiles], largest key of a tile
+    const float *v_max = nullptr;     // [kv_heads], largest value of a head
 };
 
 __device__ __forceinline__ bool is_token_global(int token_idx, const int32_t *globals, int n_globals) {
@@ -310,21 +313,26 @@ __global__ void __launch_bounds__(BR * FLLM_WARP) encoder_attention_tiled_kernel
 }
 
 #if !defined(__HIPCC__)
+template <bool B>
+struct EncBool {
+    static constexpr bool value = B;
+};
 __device__ __forceinline__ uint32_t enc_pack_h2(float lo, float hi) {
     const __half2 h = __floats2half2_rn(lo, hi);
     return *reinterpret_cast<const uint32_t *>(&h);
 }
 
-// Packs tiles of 32 keys and values for encoder_attention_tc_kernel: FP16, scaled per tile into [-16, 16], the values transposed, every tile in one piece.
-// The attention reads each tile once per 64 queries, so the conversion is done once here instead of there, and a tile takes half the bytes.
-template <int D_PAD>
-__global__ void __launch_bounds__(128) encoder_pack_kv_kernel(EncoderAttnArgs a, __half *kp, __half *vp, float2 *kv_scale) {
+// Packs tiles of 32 keys and values for encoder_attention_tc_kernel: FP16, scaled into [-16, 16], the values transposed, every tile in one piece.
+// The attention reads each tile once per block of queries, so the conversion is done once here instead of there, and a tile takes half the bytes.
+// Two passes (FIND_MAX first): the keys are scaled per tile, the values per head, so that the attention can sum them up in one unit.
+template <int D_PAD, bool FIND_MAX>
+__global__ void __launch_bounds__(128) encoder_pack_kv_kernel(EncoderAttnArgs a, __half *kp, __half *vp, float *k_max, float *v_max) {
 #if FLLM_TC
     constexpr int N = 32 * D_PAD / 128;
-    __shared__ float s_max[4][2];
     const int tid = threadIdx.x, tile = blockIdx.x, kh = blockIdx.y;
     const int tiles = (a.total_tokens + 31) / 32;
     const size_t src = (size_t)kh * a.head_dim, stride = (size_t)a.kv_heads * a.head_dim;
+    const size_t at = (size_t)kh * tiles + tile, base = at * 32 * D_PAD;
     float kr[N], vr[N];
     float km = 0.f, vm = 0.f;
     #pragma unroll
@@ -337,36 +345,36 @@ __global__ void __launch_bounds__(128) encoder_pack_kv_kernel(EncoderAttnArgs a,
         km = fmaxf(km, fabsf(kr[i]));
         vm = fmaxf(vm, fabsf(vr[i]));
     }
-    km = warp_max(km);
-    vm = warp_max(vm);
-    if ((tid & 31) == 0) {
-        s_max[tid >> 5][0] = km;
-        s_max[tid >> 5][1] = vm;
+    if constexpr (FIND_MAX) {
+        km = warp_max(km);
+        vm = warp_max(vm);
+        if ((tid & 31) == 0) {
+            atomicMax(reinterpret_cast<int *>(k_max + at), __float_as_int(km));  // (floats that are not negative order like their bits)
+            atomicMax(reinterpret_cast<int *>(v_max + kh), __float_as_int(vm));
+        }
+    } else {
+        km = k_max[at];
+        vm = v_max[kh];
+        const float ik = (km > 1e-30f) ? (16.f / km) : 0.f, iv = (vm > 1e-30f) ? (16.f / vm) : 0.f;
+        #pragma unroll
+        for (int i = 0; i < N; ++i) {
+            const int idx = tid + i * 128;
+            kp[base + idx] = __float2half_rn(kr[i] * ik);
+            vp[base + (size_t)(idx % D_PAD) * 32 + idx / D_PAD] = __float2half_rn(vr[i] * iv);
+        }
     }
-    __syncthreads();
-    km = fmaxf(fmaxf(s_max[0][0], s_max[1][0]), fmaxf(s_max[2][0], s_max[3][0]));
-    vm = fmaxf(fmaxf(s_max[0][1], s_max[1][1]), fmaxf(s_max[2][1], s_max[3][1]));
-    const float ik = (km > 1e-30f) ? (16.f / km) : 0.f, iv = (vm > 1e-30f) ? (16.f / vm) : 0.f;
-    const size_t at = (size_t)kh * tiles + tile, base = at * 32 * D_PAD;
-    #pragma unroll
-    for (int i = 0; i < N; ++i) {
-        const int idx = tid + i * 128;
-        kp[base + idx] = __float2half_rn(kr[i] * ik);
-        vp[base + (size_t)(idx % D_PAD) * 32 + idx / D_PAD] = __float2half_rn(vr[i] * iv);
-    }
-    if (tid == 0) kv_scale[at] = make_float2((km > 1e-30f) ? km * (1.f / 16.f) : 1.f, (vm > 1e-30f) ? vm * (1.f / 16.f) : 1.f);
 #endif
 }
 
 // FlashAttention-style bidirectional attention on tensor cores (sm_75+, Turing via two m16n8k8 in mma_util.cuh).
-// BR=64 queries/CTA (4 warps x 16 rows), BC=32 keys/tile, Q/S/P kept in registers (no SxS or S/P smem round-trip).
+// BR=16 queries per warp (ENC_TC_WARPS warps), BC=32 keys/tile, Q/S/P kept in registers (no SxS or S/P smem round-trip).
 // Per-row Q scale and per-tile K/V scale keep all FP16 operands inside [-16, 16] with FP32 online softmax & accumulation.
 // PACKED: the tiles come from encoder_pack_kv_kernel; the next one is fetched into registers while the current one is multiplied.
-template <int D_PAD, bool PACKED>
-__global__ void __launch_bounds__(128) encoder_attention_tc_kernel(EncoderAttnArgs a) {
+template <int D_PAD, bool PACKED, int WARPS>
+__global__ void __launch_bounds__(WARPS * 32) encoder_attention_tc_kernel(EncoderAttnArgs a) {
 #if FLLM_TC
-    constexpr int WARPS = 4;
-    constexpr int BR = 64;
+    constexpr int THREADS = WARPS * 32;
+    constexpr int BR = WARPS * 16;
     constexpr int BC = 32;
     constexpr int DT = D_PAD / 16;
     constexpr int K_LD = D_PAD + 8;  // 16B-aligned padded stride (half)
@@ -394,10 +402,10 @@ __global__ void __launch_bounds__(128) encoder_attention_tc_kernel(EncoderAttnAr
     const size_t q_head_off = (size_t)head_id * a.head_dim;
     const size_t kv_head_off = (size_t)kh * a.head_dim;
 
-    // Load Q [64, D_PAD] into per-warp register fragments qf[DT][4] using s_k [32, K_LD] as 2-chunk staging.
+    // Load Q [BR, D_PAD] into per-warp register fragments qf[DT][4] using s_k [32, K_LD] as staging.
     uint32_t qf[DT][4];
     #pragma unroll
-    for (int chunk = 0; chunk < 2; ++chunk) {
+    for (int chunk = 0; chunk < BR / 32; ++chunk) {
         for (int row_in_chunk = warp; row_in_chunk < 32; row_in_chunk += WARPS) {
             const int r_local = chunk * 32 + row_in_chunk;
             const int qi = qi_base + r_local;
@@ -470,7 +478,6 @@ __global__ void __launch_bounds__(128) encoder_attention_tc_kernel(EncoderAttnAr
     }
 
     float m0 = -1e38f, m1 = -1e38f;
-    bool has_m0 = false, has_m1 = false;
     float l0 = 0.f, l1 = 0.f;
     float acc[2 * DT][4];
     #pragma unroll
@@ -480,7 +487,7 @@ __global__ void __launch_bounds__(128) encoder_attention_tc_kernel(EncoderAttnAr
 
     // packed tiles start at multiples of 32, whatever the sequence starts with: keys of other sequences are masked below
     if constexpr (PACKED) tile_start &= ~(BC - 1);
-    constexpr int CHUNKS = BC * D_PAD / 8 / 128;  // 16-byte pieces of a tile per thread
+    constexpr int CHUNKS = BC * D_PAD / 8 / THREADS;  // 16-byte pieces of a tile per thread
     int4 k_next[CHUNKS], v_next[CHUNKS];
     const size_t head_tiles = (size_t)kh * ((a.total_tokens + BC - 1) / BC);
     auto fetch = [&](int j) {
@@ -488,8 +495,8 @@ __global__ void __launch_bounds__(128) encoder_attention_tc_kernel(EncoderAttnAr
         const int4 *vs = reinterpret_cast<const int4 *>(a.vp + (head_tiles + j / BC) * BC * D_PAD);
         #pragma unroll
         for (int i = 0; i < CHUNKS; ++i) {
-            k_next[i] = ks[tid + i * 128];
-            v_next[i] = vs[tid + i * 128];
+            k_next[i] = ks[tid + i * THREADS];
+            v_next[i] = vs[tid + i * THREADS];
         }
     };
     if constexpr (PACKED) {
@@ -502,13 +509,12 @@ __global__ void __launch_bounds__(128) encoder_attention_tc_kernel(EncoderAttnAr
         if constexpr (PACKED) {
             #pragma unroll
             for (int i = 0; i < CHUNKS; ++i) {
-                const int c = tid + i * 128;
+                const int c = tid + i * THREADS;
                 *reinterpret_cast<int4 *>(&s_k[c / (D_PAD / 8)][(c % (D_PAD / 8)) * 8]) = k_next[i];
                 *reinterpret_cast<int4 *>(&s_vt[c / (BC / 8)][(c % (BC / 8)) * 8]) = v_next[i];
             }
-            const float2 sc = a.kv_scale[head_tiles + j0 / BC];
-            k_s = sc.x;
-            v_s = sc.y;
+            k_s = a.k_max[head_tiles + j0 / BC] * (1.f / 16.f);
+            v_s = 1.f;  // (the sum is in units of the head, see the end)
             if (j0 + BC < tile_end) fetch(j0 + BC);
             __syncthreads();
         } else {
@@ -516,7 +522,7 @@ __global__ void __launch_bounds__(128) encoder_attention_tc_kernel(EncoderAttnAr
 
         // Pass 1: find per-tile max(|K|) and max(|V|) (L1-resident for the scaled FP16 load right after).
         float lkmax = 0.f, lvmax = 0.f;
-        for (int idx = tid; idx < total_kv; idx += 128) {
+        for (int idx = tid; idx < total_kv; idx += THREADS) {
             const int tj = idx / a.head_dim;
             const int d = idx - tj * a.head_dim;
             const size_t off = (size_t)(j0 + tj) * kv_stride + kv_head_off + d;
@@ -531,8 +537,12 @@ __global__ void __launch_bounds__(128) encoder_attention_tc_kernel(EncoderAttnAr
         }
         __syncthreads();
 
-        float kmax = fmaxf(fmaxf(s_kmax[0], s_kmax[1]), fmaxf(s_kmax[2], s_kmax[3]));
-        float vmax = fmaxf(fmaxf(s_vmax[0], s_vmax[1]), fmaxf(s_vmax[2], s_vmax[3]));
+        float kmax = 0.f, vmax = 0.f;
+        #pragma unroll
+        for (int w = 0; w < WARPS; ++w) {
+            kmax = fmaxf(kmax, s_kmax[w]);
+            vmax = fmaxf(vmax, s_vmax[w]);
+        }
         k_s = (kmax > 1e-30f) ? (kmax * (1.f / 16.f)) : 1.f;
         const float inv_ks = (kmax > 1e-30f) ? (16.f / kmax) : 0.f;
         v_s = (vmax > 1e-30f) ? (vmax * (1.f / 16.f)) : 1.f;
@@ -540,7 +550,7 @@ __global__ void __launch_bounds__(128) encoder_attention_tc_kernel(EncoderAttnAr
 
         // Pass 2: load scaled K -> s_k[tj][d] and transposed scaled V -> s_vt[d][tj] (zero-padded).
         const __half zero_h = __float2half_rn(0.f);
-        for (int idx = tid; idx < BC * D_PAD; idx += 128) {
+        for (int idx = tid; idx < BC * D_PAD; idx += THREADS) {
             const int tj = idx / D_PAD;
             const int d = idx - tj * D_PAD;
             if (tj < tile_len && d < a.head_dim) {
@@ -575,92 +585,87 @@ __global__ void __launch_bounds__(128) encoder_attention_tc_kernel(EncoderAttnAr
             }
         }
 
-        // Register-resident online softmax over 4 lanes (t = 0..3) per query row.
+        // Register-resident online softmax over 4 lanes (t = 0..3) per query row. Only the first and the last tiles of a sequence need the masks.
         const float sc0 = s0_scale * k_s;
         const float sc1 = s1_scale * k_s;
-        float tm0 = -1e38f, tm1 = -1e38f;
-        bool val0[4][2], val1[4][2];
-        #pragma unroll
-        for (int nt = 0; nt < 4; ++nt) {
-            #pragma unroll
-            for (int c = 0; c < 2; ++c) {
-                const int tj = nt * 8 + 2 * t + c;
-                const int j = j0 + tj;
-                const bool ok0 = act0 && tj < tile_len && j >= seq_s0 && j < seq_e0;
-                const bool ok1 = act1 && tj < tile_len && j >= seq_s1 && j < seq_e1;
-                val0[nt][c] = ok0;
-                val1[nt][c] = ok1;
-                const float v0 = s_acc[nt][c] * sc0;
-                const float v1 = s_acc[nt][c + 2] * sc1;
-                s_acc[nt][c] = v0;
-                s_acc[nt][c + 2] = v1;
-                if (ok0) tm0 = fmaxf(tm0, v0);
-                if (ok1) tm1 = fmaxf(tm1, v1);
-            }
-        }
-        tm0 = fmaxf(tm0, __shfl_xor_sync(0xffffffffu, tm0, 1));
-        tm0 = fmaxf(tm0, __shfl_xor_sync(0xffffffffu, tm0, 2));
-        tm1 = fmaxf(tm1, __shfl_xor_sync(0xffffffffu, tm1, 1));
-        tm1 = fmaxf(tm1, __shfl_xor_sync(0xffffffffu, tm1, 2));
-        const bool ht0 = tm0 > -1e37f;
-        const bool ht1 = tm1 > -1e37f;
-
-        float m0_new = m0, m1_new = m1;
-        float alpha0 = 1.f, alpha1 = 1.f;
-        if (ht0) {
-            m0_new = has_m0 ? fmaxf(m0, tm0) : tm0;
-            alpha0 = has_m0 ? exp2f(m0 - m0_new) : 0.f;
-            m0 = m0_new;
-            has_m0 = true;
-        }
-        if (ht1) {
-            m1_new = has_m1 ? fmaxf(m1, tm1) : tm1;
-            alpha1 = has_m1 ? exp2f(m1 - m1_new) : 0.f;
-            m1 = m1_new;
-            has_m1 = true;
-        }
-
-        #pragma unroll
-        for (int dn = 0; dn < 2 * DT; ++dn) {
-            acc[dn][0] *= alpha0;
-            acc[dn][1] *= alpha0;
-            acc[dn][2] *= alpha1;
-            acc[dn][3] *= alpha1;
-        }
-
-        float p0[4][2], p1[4][2];
-        float tl0 = 0.f, tl1 = 0.f;
-        #pragma unroll
-        for (int nt = 0; nt < 4; ++nt) {
-            #pragma unroll
-            for (int c = 0; c < 2; ++c) {
-                const float e0 = val0[nt][c] ? exp2f(s_acc[nt][c] - m0_new) : 0.f;
-                const float e1 = val1[nt][c] ? exp2f(s_acc[nt][c + 2] - m1_new) : 0.f;
-                p0[nt][c] = e0;
-                p1[nt][c] = e1;
-                tl0 += e0;
-                tl1 += e1;
-            }
-        }
-        tl0 += __shfl_xor_sync(0xffffffffu, tl0, 1);
-        tl0 += __shfl_xor_sync(0xffffffffu, tl0, 2);
-        tl1 += __shfl_xor_sync(0xffffffffu, tl1, 1);
-        tl1 += __shfl_xor_sync(0xffffffffu, tl1, 2);
-        if (ht0) l0 = l0 * alpha0 + tl0;
-        if (ht1) l1 = l1 * alpha1 + tl1;
-
-        // Pack P [16, 32] directly into mma16816 A operand registers pf[2][4] (zero smem round-trip).
         uint32_t pf[2][4];
-        pf[0][0] = enc_pack_h2(p0[0][0], p0[0][1]);
-        pf[0][1] = enc_pack_h2(p1[0][0], p1[0][1]);
-        pf[0][2] = enc_pack_h2(p0[1][0], p0[1][1]);
-        pf[0][3] = enc_pack_h2(p1[1][0], p1[1][1]);
-        pf[1][0] = enc_pack_h2(p0[2][0], p0[2][1]);
-        pf[1][1] = enc_pack_h2(p1[2][0], p1[2][1]);
-        pf[1][2] = enc_pack_h2(p0[3][0], p0[3][1]);
-        pf[1][3] = enc_pack_h2(p1[3][0], p1[3][1]);
+        auto softmax = [&](auto masked) {
+            constexpr bool MASKED = decltype(masked)::value;
+            float tm0 = -1e38f, tm1 = -1e38f;
+            bool val0[4][2], val1[4][2];
+            #pragma unroll
+            for (int nt = 0; nt < 4; ++nt) {
+                #pragma unroll
+                for (int c = 0; c < 2; ++c) {
+                    const float v0 = s_acc[nt][c] * sc0;
+                    const float v1 = s_acc[nt][c + 2] * sc1;
+                    s_acc[nt][c] = v0;
+                    s_acc[nt][c + 2] = v1;
+                    if constexpr (MASKED) {
+                        const int tj = nt * 8 + 2 * t + c;
+                        const int j = j0 + tj;
+                        val0[nt][c] = act0 && tj < tile_len && j >= seq_s0 && j < seq_e0;
+                        val1[nt][c] = act1 && tj < tile_len && j >= seq_s1 && j < seq_e1;
+                        if (val0[nt][c]) tm0 = fmaxf(tm0, v0);
+                        if (val1[nt][c]) tm1 = fmaxf(tm1, v1);
+                    } else {
+                        tm0 = fmaxf(tm0, v0);
+                        tm1 = fmaxf(tm1, v1);
+                    }
+                }
+            }
+            tm0 = fmaxf(tm0, __shfl_xor_sync(0xffffffffu, tm0, 1));
+            tm0 = fmaxf(tm0, __shfl_xor_sync(0xffffffffu, tm0, 2));
+            tm1 = fmaxf(tm1, __shfl_xor_sync(0xffffffffu, tm1, 1));
+            tm1 = fmaxf(tm1, __shfl_xor_sync(0xffffffffu, tm1, 2));
 
-        // acc += (P @ V_scaled) * v_s
+            // (most tiles bring no new maximum for any of the rows; a row without a valid key so far has the maximum -1e38 and the sum 0)
+            if (tm0 > m0 || tm1 > m1) {
+                const float m0_new = fmaxf(m0, tm0), m1_new = fmaxf(m1, tm1);
+                const float alpha0 = exp2f(m0 - m0_new), alpha1 = exp2f(m1 - m1_new);
+                m0 = m0_new;
+                m1 = m1_new;
+                l0 *= alpha0;
+                l1 *= alpha1;
+                #pragma unroll
+                for (int dn = 0; dn < 2 * DT; ++dn) {
+                    acc[dn][0] *= alpha0;
+                    acc[dn][1] *= alpha0;
+                    acc[dn][2] *= alpha1;
+                    acc[dn][3] *= alpha1;
+                }
+            }
+
+            float tl0 = 0.f, tl1 = 0.f;
+            #pragma unroll
+            for (int nt = 0; nt < 4; ++nt) {
+                float e0[2], e1[2];
+                #pragma unroll
+                for (int c = 0; c < 2; ++c) {
+                    e0[c] = exp2f(s_acc[nt][c] - m0);
+                    e1[c] = exp2f(s_acc[nt][c + 2] - m1);
+                    if constexpr (MASKED) {
+                        if (!val0[nt][c]) e0[c] = 0.f;
+                        if (!val1[nt][c]) e1[c] = 0.f;
+                    }
+                    tl0 += e0[c];
+                    tl1 += e1[c];
+                }
+                // P [16, 32] goes directly into the A operand registers of mma16816 (no round trip through shared memory)
+                pf[nt >> 1][(nt & 1) * 2] = enc_pack_h2(e0[0], e0[1]);
+                pf[nt >> 1][(nt & 1) * 2 + 1] = enc_pack_h2(e1[0], e1[1]);
+            }
+            tl0 += __shfl_xor_sync(0xffffffffu, tl0, 1);
+            tl0 += __shfl_xor_sync(0xffffffffu, tl0, 2);
+            tl1 += __shfl_xor_sync(0xffffffffu, tl1, 1);
+            tl1 += __shfl_xor_sync(0xffffffffu, tl1, 2);
+            l0 += tl0;
+            l1 += tl1;
+        };
+        if (tile_len == BC && a.batch_size == 1) softmax(EncBool<false>{});
+        else softmax(EncBool<true>{});
+
+        // acc += P @ V, in the unit of the head (packed) or of the tile
         #pragma unroll
         for (int dp = 0; dp < DT; ++dp) {
             float ot0[4] = {0.f, 0.f, 0.f, 0.f};
@@ -670,20 +675,23 @@ __global__ void __launch_bounds__(128) encoder_attention_tc_kernel(EncoderAttnAr
                 uint32_t vf0[2], vf1[2];
                 ldmatrix4(vf0[0], vf0[1], vf1[0], vf1[1],
                           &s_vt[dp * 16 + (lane & 7) + ((lane >> 4) << 3)][kp * 16 + ((lane >> 3) & 1) * 8]);
-                mma16816(ot0, pf[kp], vf0[0], vf0[1]);
-                mma16816(ot1, pf[kp], vf1[0], vf1[1]);
+                mma16816(PACKED ? acc[dp * 2] : ot0, pf[kp], vf0[0], vf0[1]);
+                mma16816(PACKED ? acc[dp * 2 + 1] : ot1, pf[kp], vf1[0], vf1[1]);
             }
-            #pragma unroll
-            for (int c = 0; c < 4; ++c) {
-                acc[dp * 2][c] += ot0[c] * v_s;
-                acc[dp * 2 + 1][c] += ot1[c] * v_s;
+            if constexpr (!PACKED) {
+                #pragma unroll
+                for (int c = 0; c < 4; ++c) {
+                    acc[dp * 2][c] += ot0[c] * v_s;
+                    acc[dp * 2 + 1][c] += ot1[c] * v_s;
+                }
             }
         }
         __syncthreads();
     }
 
-    const float inv_l0 = (l0 > 0.f) ? (1.f / l0) : 0.f;
-    const float inv_l1 = (l1 > 0.f) ? (1.f / l1) : 0.f;
+    const float unit = PACKED ? a.v_max[kh] * (1.f / 16.f) : 1.f;
+    const float inv_l0 = (l0 > 0.f) ? (unit / l0) : 0.f;
+    const float inv_l1 = (l1 > 0.f) ? (unit / l1) : 0.f;
     const size_t out0 = (size_t)r0 * q_stride + q_head_off;
     const size_t out1 = (size_t)r1 * q_stride + q_head_off;
     #pragma unroll
@@ -716,7 +724,7 @@ size_t fllm_attn_encoder_ws_bytes(int total_tokens, int heads, int kv_heads, int
     static const bool no_pack = getenv("FLLM_CUDA_NO_ATTN_PACK") != nullptr;
     // (up to 64 queries a tile is read once, packing it first would only add work)
     if (no_pack || total_tokens <= 64 || !encoder_tc(heads, kv_heads, head_dim, window, num_global)) return 0;
-    return 2 * encoder_packed_values(total_tokens, kv_heads, head_dim) * sizeof(__half) + (size_t)((total_tokens + 31) / 32) * kv_heads * sizeof(float2);
+    return 2 * encoder_packed_values(total_tokens, kv_heads, head_dim) * sizeof(__half) + ((size_t)((total_tokens + 31) / 32) + 1) * kv_heads * sizeof(float);
 }
 
 int fllm_attn_encoder_launch(cudaStream_t s, const float *q, const float *k, const float *v, float *out,
@@ -751,22 +759,29 @@ int fllm_attn_encoder_launch(cudaStream_t s, const float *q, const float *k, con
             if (packed) {
                 const size_t n = encoder_packed_values(total_tokens, kv_heads, head_dim);
                 __half *kp = static_cast<__half *>(ws), *vp = kp + n;
-                float2 *sc = reinterpret_cast<float2 *>(vp + n);
                 const dim3 tiles((total_tokens + 31) / 32, kv_heads);
-                if (head_dim <= 64) encoder_pack_kv_kernel<64><<<tiles, 128, 0, s>>>(a, kp, vp, sc);
-                else encoder_pack_kv_kernel<128><<<tiles, 128, 0, s>>>(a, kp, vp, sc);
+                float *k_max = reinterpret_cast<float *>(vp + n), *v_max = k_max + (size_t)tiles.x * kv_heads;
+                cudaMemsetAsync(k_max, 0, ((size_t)tiles.x + 1) * kv_heads * sizeof(float), s);
+                if (head_dim <= 64) {
+                    encoder_pack_kv_kernel<64, true><<<tiles, 128, 0, s>>>(a, kp, vp, k_max, v_max);
+                    encoder_pack_kv_kernel<64, false><<<tiles, 128, 0, s>>>(a, kp, vp, k_max, v_max);
+                } else {
+                    encoder_pack_kv_kernel<128, true><<<tiles, 128, 0, s>>>(a, kp, vp, k_max, v_max);
+                    encoder_pack_kv_kernel<128, false><<<tiles, 128, 0, s>>>(a, kp, vp, k_max, v_max);
+                }
                 a.kp = kp;
                 a.vp = vp;
-                a.kv_scale = sc;
+                a.k_max = k_max;
+                a.v_max = v_max;
             }
-            constexpr int BR = 64;
+            constexpr int W = ENC_TC_WARPS, BR = W * 16;
             dim3 grid((total_tokens + BR - 1) / BR, heads);
             if (head_dim <= 64) {
-                if (packed) encoder_attention_tc_kernel<64, true><<<grid, 128, 0, s>>>(a);
-                else encoder_attention_tc_kernel<64, false><<<grid, 128, 0, s>>>(a);
+                if (packed) encoder_attention_tc_kernel<64, true, W><<<grid, W * 32, 0, s>>>(a);
+                else encoder_attention_tc_kernel<64, false, W><<<grid, W * 32, 0, s>>>(a);
             } else {
-                if (packed) encoder_attention_tc_kernel<128, true><<<grid, 128, 0, s>>>(a);
-                else encoder_attention_tc_kernel<128, false><<<grid, 128, 0, s>>>(a);
+                if (packed) encoder_attention_tc_kernel<128, true, W><<<grid, W * 32, 0, s>>>(a);
+                else encoder_attention_tc_kernel<128, false, W><<<grid, W * 32, 0, s>>>(a);
             }
             return fllm_check_launch("encoder attention");
         }

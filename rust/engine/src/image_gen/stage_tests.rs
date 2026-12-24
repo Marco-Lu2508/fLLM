@@ -2836,6 +2836,19 @@ fn the_plan_keeps_the_image_model_only_when_the_passing_encoder_fits_beside_it()
     assert!(!stage.keep_if_it_fits(None).keep_image_model);
 }
 
+#[test]
+fn a_picture_is_refused_only_when_the_strictest_plan_does_not_fit_the_free_memory() {
+    let dir = fixture_dir();
+    let plan = |free: Option<u64>| super::plan_image_memory(&dir, Some(WeightQuant::F32), free, None, None, 16, 16, 32);
+    let all = plan(None).unwrap();
+    let least = super::MemoryPlan { offload_text_encoder: true, ..all }.stage_peak();
+    let free = |share: f64| Some((least as f64 / share) as u64 + 8);
+    assert!(plan(free(0.90)).unwrap().offload_text_encoder);
+    let tight = plan(free(0.95)).unwrap();
+    assert!(tight.offload_text_encoder && !tight.keep_image_model);
+    assert!(plan(free(1.0)).unwrap_err().contains("exceeding device budget"));
+}
+
 /// The planner, the pipeline and the retry together: the image model stays while it fits, a LoRA takes its place, and a card that is fuller than planned
 /// ends in the plan that releases every stage.
 #[test]

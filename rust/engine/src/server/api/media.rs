@@ -156,7 +156,7 @@ pub(in crate::server) async fn images_generations(
     let response_format = body["response_format"].as_str().unwrap_or("b64_json").to_owned();
     let cache = Arc::clone(&state.image_cache);
 
-    let res = tokio::task::spawn_blocking(move || -> Result<Value, String> {
+    let picture = move || -> Result<Value, String> {
         let mut guard = cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut items = Vec::with_capacity(n);
         let created = now_secs();
@@ -247,12 +247,11 @@ pub(in crate::server) async fn images_generations(
             "created": created,
             "data": items,
         }))
-    })
-    .await;
-
-    match res {
-        Ok(Ok(payload)) => Json(payload).into_response(),
-        Ok(Err(msg)) => api_error(StatusCode::BAD_REQUEST, &msg),
+    };
+    match tokio::task::spawn_blocking(|| crate::image_gen::worker::on_image_thread(picture)).await {
+        Ok(Ok(Ok(payload))) => Json(payload).into_response(),
+        Ok(Ok(Err(msg))) => api_error(StatusCode::BAD_REQUEST, &msg),
+        Ok(Err(e)) => api_error(StatusCode::INTERNAL_SERVER_ERROR, &e),
         Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     }
 }
