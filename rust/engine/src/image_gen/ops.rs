@@ -2544,6 +2544,100 @@ impl WeightMatrix {
         }
     }
 
+    /// Zero-dequantization contiguous column slice `[start_col..start_col + col_count]` for splitting
+    /// fused output projections (such as FLUX.2 single-block `attn.to_out`) in their native float or
+    /// block-aligned GGML quantized bytes.
+    pub fn slice_cols(
+        &self,
+        new_name: &str,
+        start_col: usize,
+        col_count: usize,
+    ) -> Result<Self, String> {
+        let end_col = start_col
+            .checked_add(col_count)
+            .ok_or_else(|| format!("weight '{}': column slice overflow", self.name))?;
+        if end_col > self.cols {
+            return Err(format!(
+                "weight '{}': column slice {start_col}..{end_col} exceeds cols={}",
+                self.name, self.cols
+            ));
+        }
+        let guard = self
+            .host
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (rows, cols) = (self.rows, self.cols);
+        match &*guard {
+            HostWeightData::F32(data) => {
+                let mut out = Vec::with_capacity(rows * col_count);
+                for r in 0..rows {
+                    out.extend_from_slice(&data[r * cols + start_col..r * cols + end_col]);
+                }
+                Ok(Self {
+                    name: new_name.to_owned(),
+                    rows,
+                    cols: col_count,
+                    qtype: QuantType::F32,
+                    host: Mutex::new(HostWeightData::F32(out)),
+                })
+            }
+            HostWeightData::F16(data) => {
+                let mut out = Vec::with_capacity(rows * col_count);
+                for r in 0..rows {
+                    out.extend_from_slice(&data[r * cols + start_col..r * cols + end_col]);
+                }
+                Ok(Self {
+                    name: new_name.to_owned(),
+                    rows,
+                    cols: col_count,
+                    qtype: QuantType::F16,
+                    host: Mutex::new(HostWeightData::F16(out)),
+                })
+            }
+            HostWeightData::BF16(data) => {
+                let mut out = Vec::with_capacity(rows * col_count);
+                for r in 0..rows {
+                    out.extend_from_slice(&data[r * cols + start_col..r * cols + end_col]);
+                }
+                Ok(Self {
+                    name: new_name.to_owned(),
+                    rows,
+                    cols: col_count,
+                    qtype: QuantType::BF16,
+                    host: Mutex::new(HostWeightData::BF16(out)),
+                })
+            }
+            HostWeightData::Quantized { qtype, raw } => {
+                let bs = qtype.block_size();
+                let bb = qtype.block_bytes();
+                if bs == 0 || !start_col.is_multiple_of(bs) || !col_count.is_multiple_of(bs) {
+                    return Err(format!(
+                        "weight '{}': column slice {start_col}..{end_col} not aligned to {qtype:?} block_size={bs}",
+                        self.name
+                    ));
+                }
+                let rb = (cols / bs) * bb;
+                let sb = (start_col / bs) * bb;
+                let nb = (col_count / bs) * bb;
+                let mut out = Vec::with_capacity(rows * nb);
+                for r in 0..rows {
+                    out.extend_from_slice(&raw[r * rb + sb..r * rb + sb + nb]);
+                }
+                Ok(Self {
+                    name: new_name.to_owned(),
+                    rows,
+                    cols: col_count,
+                    qtype: *qtype,
+                    host: Mutex::new(HostWeightData::Quantized { qtype: *qtype, raw: out }),
+                })
+            }
+            HostWeightData::Released => Err(format!(
+                "weight '{}': cannot slice cols after host copy was released",
+                self.name
+            )),
+        }
+    }
+
     /// Zero-dequantization swap of row halves `[0..half]` and `[half..rows]` (used to convert
     /// BFL/ComfyUI FLUX `final_layer.adaLN_modulation.1` `[shift, scale]` to diffusers
     /// `norm_out.linear` `[scale, shift]`).

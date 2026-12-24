@@ -91,6 +91,21 @@ impl FlowMatchEulerConfig {
             invert_sigmas: false,
         }
     }
+
+    pub fn default_for_flux2_klein() -> Self {
+        Self {
+            num_train_timesteps: 1000.0,
+            shift: 3.0,
+            use_dynamic_shifting: true,
+            base_shift: 0.5,
+            max_shift: 1.15,
+            base_image_seq_len: 256.0,
+            max_image_seq_len: 4096.0,
+            time_shift_type: "exponential".to_owned(),
+            shift_terminal: None,
+            invert_sigmas: false,
+        }
+    }
 }
 
 /// Resolution-dependent shift `mu` from `diffusers.pipelines.z_image.pipeline_z_image.calculate_shift`.
@@ -104,6 +119,21 @@ pub fn calculate_shift(
     let m = (max_shift - base_shift) / (max_seq_len - base_seq_len);
     let b = base_shift - m * base_seq_len;
     (image_seq_len as f32) * m + b
+}
+
+/// Empirical shift `mu` from `diffusers.pipelines.flux2.pipeline_flux2_klein.compute_empirical_mu`.
+pub fn compute_empirical_mu(image_seq_len: usize, num_steps: usize) -> f32 {
+    let (a1, b1) = (8.738_095_24e-5_f64, 1.898_333_33_f64);
+    let (a2, b2) = (0.000_169_27_f64, 0.456_666_66_f64);
+    let seq = image_seq_len as f64;
+    if image_seq_len > 4300 {
+        return (a2 * seq + b2) as f32;
+    }
+    let m_200 = a2 * seq + b2;
+    let m_10 = a1 * seq + b1;
+    let a = (m_200 - m_10) / 190.0;
+    let b = m_200 - 200.0 * a;
+    (a * (num_steps as f64) + b) as f32
 }
 
 /// `get_default_z_image_sigmas(num_inference_steps)` from `diffusers`.

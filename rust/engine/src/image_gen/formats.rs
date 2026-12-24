@@ -28,6 +28,8 @@ pub enum ImageFamily {
     ZImage,
     FluxSchnell,
     FluxDev,
+    Flux2Klein,
+    Flux2KleinBase,
 }
 
 impl ImageFamily {
@@ -36,6 +38,8 @@ impl ImageFamily {
             Self::ZImage => "z-image",
             Self::FluxSchnell => "flux-schnell",
             Self::FluxDev => "flux-dev",
+            Self::Flux2Klein => "flux2-klein",
+            Self::Flux2KleinBase => "flux2-klein-base",
         }
     }
 
@@ -43,8 +47,12 @@ impl ImageFamily {
         matches!(self, Self::FluxSchnell | Self::FluxDev)
     }
 
+    pub fn is_flux2(self) -> bool {
+        matches!(self, Self::Flux2Klein | Self::Flux2KleinBase)
+    }
+
     pub fn has_guidance_embeds(self) -> bool {
-        matches!(self, Self::FluxDev)
+        matches!(self, Self::FluxDev | Self::Flux2KleinBase)
     }
 }
 
@@ -56,6 +64,8 @@ pub enum TensorFormat {
     ZImageComfy,
     /// Original BFL / ComfyUI split file or `city96` GGUF (`flux`) for FLUX.1.
     FluxBfl,
+    /// Original BFL / ComfyUI split file or `unsloth` GGUF (`flux`) for FLUX.2 Klein.
+    Flux2Bfl,
 }
 
 impl TensorFormat {
@@ -64,6 +74,7 @@ impl TensorFormat {
             Self::Diffusers => "diffusers",
             Self::ZImageComfy => "z-image-comfy",
             Self::FluxBfl => "flux-bfl",
+            Self::Flux2Bfl => "flux2-bfl",
         }
     }
 }
@@ -239,7 +250,43 @@ pub fn detect_family(tensors: &[(String, Vec<usize>)]) -> Result<(ImageFamily, T
         }
     }
 
-    // 3. FLUX.1 (diffusers layout)
+    // 3. FLUX.2 Klein (diffusers layout)
+    if let (Some(m_img), Some(sqkv)) = (
+        map.get("double_stream_modulation_img.linear.weight"),
+        map.get("single_transformer_blocks.0.attn.to_qkv_mlp_proj.weight"),
+    ) {
+        if m_img.len() == 2 && m_img[0] == 6 * m_img[1] && sqkv.len() == 2 && sqkv[1] == m_img[1] && sqkv[0] > 3 * m_img[1] {
+            let base = map.contains_key("time_guidance_embed.guidance_embedder.linear_1.weight");
+            return Ok((
+                if base { ImageFamily::Flux2KleinBase } else { ImageFamily::Flux2Klein },
+                TensorFormat::Diffusers,
+            ));
+        }
+    }
+
+    // 4. FLUX.2 Klein (BFL / ComfyUI / unsloth GGUF layout) — must precede FLUX.1 BFL check.
+    if let (Some(m_img), Some(m_single), Some(lin1)) = (
+        map.get("double_stream_modulation_img.lin.weight"),
+        map.get("single_stream_modulation.lin.weight"),
+        map.get("single_blocks.0.linear1.weight"),
+    ) {
+        if m_img.len() == 2
+            && m_img[0] == 6 * m_img[1]
+            && m_single.len() == 2
+            && m_single[0] == 3 * m_single[1]
+            && lin1.len() == 2
+            && lin1[1] == m_img[1]
+            && lin1[0] > 3 * m_img[1]
+        {
+            let base = map.contains_key("guidance_in.in_layer.weight");
+            return Ok((
+                if base { ImageFamily::Flux2KleinBase } else { ImageFamily::Flux2Klein },
+                TensorFormat::Flux2Bfl,
+            ));
+        }
+    }
+
+    // 5. FLUX.1 (diffusers layout)
     if let (Some(dq), Some(sq)) = (
         map.get("transformer_blocks.0.attn.to_q.weight"),
         map.get("single_transformer_blocks.0.attn.to_q.weight"),
@@ -253,7 +300,7 @@ pub fn detect_family(tensors: &[(String, Vec<usize>)]) -> Result<(ImageFamily, T
         }
     }
 
-    // 4. FLUX.1 (original BFL / ComfyUI / city96 GGUF layout)
+    // 6. FLUX.1 (original BFL / ComfyUI / city96 GGUF layout)
     if let (Some(qkv), Some(lin1)) = (
         map.get("double_blocks.0.img_attn.qkv.weight"),
         map.get("single_blocks.0.linear1.weight"),
@@ -759,6 +806,12 @@ impl UnifiedTensorStore {
         Ok(data)
     }
 
+    /// Strictly consumes a scalar tensor (shape `[]`) such as `bn.num_batches_tracked`.
+    pub fn consume_scalar(&mut self, name: &str) -> Result<(), String> {
+        let _ = self.take_entry(name, Some(&[]))?;
+        Ok(())
+    }
+
     pub fn take_vec_any_len(&mut self, name: &str) -> Result<Vec<f32>, String> {
         let t = self.take_entry(name, None)?;
         let shape = t.shape();
@@ -916,6 +969,23 @@ impl UnifiedTensorStore {
         })
     }
 
+    /// Same as [`Self::take_swapped_halves_linear`] for bias-free layers (FLUX.2 `final_layer.adaLN_modulation.1`).
+    pub fn take_swapped_halves_linear_no_bias(
+        &mut self,
+        prefix: &str,
+        out_name: &str,
+        out_features: usize,
+        in_features: usize,
+        quant: WeightQuant,
+        preserve_native: bool,
+    ) -> Result<Linear, String> {
+        let w = self.take_weight_matrix(&format!("{prefix}.weight"), out_features, in_features, quant, preserve_native)?;
+        Ok(Linear {
+            weight: w.swap_row_halves(out_name)?,
+            bias: None,
+        })
+    }
+
     /// Removes an optional tensor (used for known tied duplicates like T5 `shared.weight`).
     pub fn remove_optional(&mut self, name: &str) -> Option<Vec<usize>> {
         let t = self.tensors.remove(name)?;
@@ -981,4 +1051,15 @@ pub(crate) fn infer_flux_axes_dims(head_dim: usize) -> Result<[usize; 3], String
     let b = (pairs - a) / 2;
     let c = pairs - a - b;
     Ok([a * 2, b * 2, c * 2])
+}
+
+/// Splits `head_dim` into 4 even rotary axis dimensions summing to `head_dim` (`[32, 32, 32, 32]` for 128).
+pub(crate) fn infer_flux2_axes_dims(head_dim: usize) -> Result<[usize; 4], String> {
+    if !head_dim.is_multiple_of(8) || head_dim < 8 {
+        return Err(format!(
+            "cannot infer FLUX.2 axes_dims_rope for head_dim={head_dim} (must be multiple of 8)"
+        ));
+    }
+    let a = head_dim / 4;
+    Ok([a, a, a, a])
 }
