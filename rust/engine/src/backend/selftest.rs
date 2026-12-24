@@ -1295,6 +1295,8 @@ impl<'a> Tester<'a> {
             self.image_linear_cases();
             self.image_attention_cases();
             self.image_conv_cases();
+            #[cfg(feature = "cuda")]
+            self.upload_cases();
             self.image_bench_cases();
         }
         #[cfg(feature = "cuda")]
@@ -1693,6 +1695,34 @@ impl<'a> Tester<'a> {
                 o
             });
             self.record("attn_encoder", &format!("b{sequences} s{seq_len} h{heads}/{kv_heads} d{head_dim}"), r);
+        }
+    }
+
+    /// Large weights go through two pinned buffers of 16 MiB: below the limit for it, exactly one buffer, a last piece that is not full, three buffers.
+    /// Read back from the device and compared byte by byte.
+    #[cfg(feature = "cuda")]
+    fn upload_cases(&mut self) {
+        if matches!(self.device.name(), "CPU" | "npu") {
+            return;
+        }
+        for (rows, cols) in [(1000usize, 1024usize), (8192, 1024), (8200, 1030), (12300, 2048)] {
+            for quant in [QuantType::F16, QuantType::BF16] {
+                // (finite values in both formats, every byte position differs)
+                let raw: Vec<u8> = (0..rows * cols).flat_map(|i| (((i * 40_503) >> 3) as u16 & 0xbbff).to_le_bytes()).collect();
+                let r = (|| -> Result<Outcome, BackendError> {
+                    let start = std::time::Instant::now();
+                    let weight = self.device.upload_weight("upload", &raw, quant, rows, cols, None)?;
+                    let ms = start.elapsed().as_secs_f64() * 1e3;
+                    let want = if weight.quant_type == quant { raw.clone() } else { super::bf16_bytes_as_f16(&raw) };
+                    let mut got = vec![0u8; want.len()];
+                    let mut stream = self.device.create_stream()?;
+                    stream.download(&mut got, &weight.buffer)?;
+                    let wrong = got.iter().zip(&want).filter(|(a, b)| a != b).count();
+                    self.device.free_buffer(weight.buffer)?;
+                    Ok(Outcome { device: wrong as f64, cpu: 0.0, tol: 0.0, cpu_tol: 0.0, ms })
+                })();
+                self.record("weight upload", &format!("{rows}x{cols} {quant:?}"), r);
+            }
         }
     }
 

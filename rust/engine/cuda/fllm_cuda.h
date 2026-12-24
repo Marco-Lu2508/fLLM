@@ -16,6 +16,10 @@ int fllm_cuda_device_info(int dev, char *name, size_t name_len, int *cc_major, i
 int fllm_cuda_malloc(int dev, void **ptr, size_t bytes);
 int fllm_cuda_free(void *ptr);
 int fllm_cuda_h2d_sync(int dev, void *dst, const void *src, size_t bytes);
+// Two pinned buffers per device for large uploads (state is created once; != 0: none available). `send` starts the copy of buffer `which`, `wait` ends it.
+int fllm_cuda_staging_open(int dev, size_t bytes, void **a, void **b);
+int fllm_cuda_staging_send(int dev, int which, void *dst, size_t bytes);
+int fllm_cuda_staging_wait(int dev, int which);
 int fllm_cuda_memset(int dev, void *ptr, int value, size_t bytes);
 
 FllmStream *fllm_cuda_stream_create(int dev);

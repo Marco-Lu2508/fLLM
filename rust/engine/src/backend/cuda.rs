@@ -113,6 +113,9 @@ extern "C" {
     fn fllm_cuda_malloc(dev: c_int, ptr: *mut *mut c_void, bytes: usize) -> c_int;
     fn fllm_cuda_free(ptr: *mut c_void) -> c_int;
     fn fllm_cuda_h2d_sync(dev: c_int, dst: *mut c_void, src: *const c_void, bytes: usize) -> c_int;
+    fn fllm_cuda_staging_open(dev: c_int, bytes: usize, a: *mut *mut c_void, b: *mut *mut c_void) -> c_int;
+    fn fllm_cuda_staging_send(dev: c_int, which: c_int, dst: *mut c_void, bytes: usize) -> c_int;
+    fn fllm_cuda_staging_wait(dev: c_int, which: c_int) -> c_int;
     fn fllm_cuda_memset(dev: c_int, ptr: *mut c_void, value: c_int, bytes: usize) -> c_int;
     fn fllm_cuda_stream_create(dev: c_int) -> *mut RawStream;
     fn fllm_cuda_stream_destroy(st: *mut RawStream);
@@ -2281,8 +2284,79 @@ impl CudaBackend {
     }
 
     fn upload_sync(&self, dst: &DeviceBuffer, src: &[u8]) -> Result<(), BackendError> {
+        if self.upload_filled(dst, src.len(), &|at, out| out.copy_from_slice(&src[at..at + out.len()]))? {
+            return Ok(());
+        }
         // SAFETY: `dst` holds at least `src.len()` bytes (callers size it from `src`).
         check(unsafe { fllm_cuda_h2d_sync(self.device, dev_ptr(dst)? as *mut c_void, src.as_ptr().cast(), src.len()) })
+    }
+}
+
+/// Size of one of the two pinned buffers of an upload, and of the pieces that the threads fill (a multiple of every element size).
+const STAGING_BYTES: usize = 16 << 20;
+const STAGING_PIECE: usize = 1 << 20;
+/// Smaller uploads are over before two buffers can overlap.
+const STAGING_MIN: usize = 4 << 20;
+
+impl CudaBackend {
+    fn upload_floats(&self, values: &[f32]) -> Result<DeviceBuffer, BackendError> {
+        let buf = self.alloc(values.len() * 4)?;
+        let raw: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+        self.upload_sync(&buf, &raw)?;
+        Ok(buf)
+    }
+
+    /// Uploads `len` bytes that `fill(offset, out)` writes, on all cores, straight into pinned memory: one buffer is filled while the other is on its way.
+    /// Returns when everything is on the device. `false`: nothing was uploaded (a small weight, no pinned memory, or another thread is uploading), and the
+    /// caller copies from its own memory.
+    fn upload_filled(&self, dst: &DeviceBuffer, len: usize, fill: &(dyn Fn(usize, &mut [u8]) + Sync)) -> Result<bool, BackendError> {
+        use rayon::prelude::*;
+        static OFF: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var("FLLM_CUDA_STAGED_UPLOAD").is_ok_and(|v| v.trim() == "0"));
+        static BUSY: [Mutex<()>; 16] = [const { Mutex::new(()) }; 16];
+        if len < STAGING_MIN || *OFF {
+            return Ok(false);
+        }
+        // Never wait for the lock: the thread may be a rayon worker that took this upload over while it waits inside of another one.
+        let Some(Ok(_guard)) = usize::try_from(self.device).ok().and_then(|d| BUSY.get(d)).map(Mutex::try_lock) else {
+            return Ok(false);
+        };
+        let mut host = [std::ptr::null_mut::<c_void>(); 2];
+        let [a, b] = &mut host;
+        // SAFETY: the lock of the device is held; the two pointers are written before a return value of 0.
+        if unsafe { fllm_cuda_staging_open(self.device, STAGING_BYTES, a, b) } != 0 {
+            return Ok(false);
+        }
+        let base = dev_ptr(dst)?;
+        let mut sent = [false; 2];
+        let mut result = Ok(());
+        for (i, at) in (0..len).step_by(STAGING_BYTES).enumerate() {
+            let (which, n) = (i % 2, STAGING_BYTES.min(len - at));
+            if sent[which] {
+                // SAFETY: the event was recorded by the send of this buffer.
+                result = check(unsafe { fllm_cuda_staging_wait(self.device, which as c_int) });
+                sent[which] = false;
+            }
+            if result.is_err() {
+                break;
+            }
+            // SAFETY: a live pinned allocation of STAGING_BYTES that no copy reads any more and only the holder of the lock writes.
+            let out = unsafe { std::slice::from_raw_parts_mut(host[which].cast::<u8>(), n) };
+            out.par_chunks_mut(STAGING_PIECE).enumerate().for_each(|(k, piece)| fill(at + k * STAGING_PIECE, piece));
+            // SAFETY: `dst` holds at least `len` bytes (callers size it from the source) and `at + n <= len`.
+            result = check(unsafe { fllm_cuda_staging_send(self.device, which as c_int, base.add(at).cast(), n) });
+            if result.is_err() {
+                break;
+            }
+            sent[which] = true;
+        }
+        for (which, sent) in sent.into_iter().enumerate() {
+            if sent {
+                // SAFETY: as above.
+                let arrived = check(unsafe { fllm_cuda_staging_wait(self.device, which as c_int) });
+                result = result.and(arrived);
+            }
+        }
+        result.map(|()| true)
     }
 }
 
@@ -2450,6 +2524,14 @@ impl Backend for CudaBackend {
             && !std::env::var("FLLM_BF16_AS_F16").is_ok_and(|v| v.trim() == "0")
         {
             log_once("cuda-bf16-as-f16", &format!("BF16 weights are stored as FP16 on this GPU (compute capability {} has no BF16 tensor cores; first: {name}); FLLM_BF16_AS_F16=0 keeps BF16", self.cc));
+            if raw_bytes.len() >= STAGING_MIN && bias.is_none_or(|b| b.len() == rows) {
+                // converted straight into the pinned buffers: a copy of the matrix in between costs more time than the conversion
+                let buffer = self.alloc(raw_bytes.len())?;
+                if self.upload_filled(&buffer, raw_bytes.len(), &|at, out| super::bf16_piece_as_f16(&raw_bytes[at..at + out.len()], out))? {
+                    let bias = bias.map(|b| self.upload_floats(b)).transpose()?;
+                    return Ok(DeviceWeight { name: name.to_string(), buffer, quant_type: QuantType::F16, rows, cols, bias, scale: 1.0, perm: None });
+                }
+            }
             return self.upload_weight(name, &super::bf16_bytes_as_f16(raw_bytes), QuantType::F16, rows, cols, bias);
         }
         let kind = quant_type.to_gguf_type_id();

@@ -269,6 +269,53 @@ int fllm_cuda_h2d_sync(int dev, void *dst, const void *src, size_t bytes) {
     CHECK(cudaStreamSynchronize(0), "cudaStreamSynchronize(legacy)");
     return 0;
 }
+// Large uploads go through two pinned buffers: the host fills one while the other is on its way (backend/cuda.rs, `upload_filled`). A copy from pageable
+// memory runs through a small buffer of the driver with one thread and reaches a fraction of the bus. The caller holds the lock of the device.
+struct UploadStaging {
+    void *buf[2] = {nullptr, nullptr};
+    cudaEvent_t done[2] = {nullptr, nullptr};
+    cudaStream_t s = nullptr;
+    int state = 0;  // 0: not tried, 1: ready, -1: no pinned memory
+};
+static UploadStaging g_staging[16];
+int fllm_cuda_staging_open(int dev, size_t bytes, void **a, void **b) {
+    if (dev < 0 || dev >= 16) return 1;
+    UploadStaging &st = g_staging[dev];
+    if (st.state == 0) {
+        bool ok = cudaSetDevice(dev) == cudaSuccess && cudaStreamCreateWithFlags(&st.s, cudaStreamNonBlocking) == cudaSuccess;
+        for (int i = 0; i < 2 && ok; i++)
+            ok = cudaHostAlloc(&st.buf[i], bytes, cudaHostAllocDefault) == cudaSuccess && cudaEventCreateWithFlags(&st.done[i], cudaEventDisableTiming) == cudaSuccess;
+        if (!ok) {
+            for (int i = 0; i < 2; i++) {
+                if (st.buf[i]) cudaFreeHost(st.buf[i]);
+                if (st.done[i]) cudaEventDestroy(st.done[i]);
+            }
+            if (st.s) cudaStreamDestroy(st.s);
+            st = UploadStaging();
+            cudaGetLastError();  // (the caller copies from pageable memory)
+        }
+        st.state = ok ? 1 : -1;
+    }
+    *a = st.buf[0];
+    *b = st.buf[1];
+    return st.state == 1 ? 0 : 1;
+}
+// Starts the copy of buffer `which`; `fllm_cuda_staging_wait` returns when it has arrived.
+int fllm_cuda_staging_send(int dev, int which, void *dst, size_t bytes) {
+    CHECK(cudaSetDevice(dev), "cudaSetDevice");
+    UploadStaging &st = g_staging[dev];
+    CHECK(cudaMemcpyAsync(dst, st.buf[which], bytes, cudaMemcpyHostToDevice, st.s), "cudaMemcpyAsync(staging)");
+    const cudaError_t e = cudaEventRecord(st.done[which], st.s);
+    if (e != cudaSuccess) {
+        cudaStreamSynchronize(st.s);  // (the buffer must not be filled again while the copy reads it)
+        return fail("cudaEventRecord(staging)", e);
+    }
+    return 0;
+}
+int fllm_cuda_staging_wait(int dev, int which) {
+    CHECK(cudaEventSynchronize(g_staging[dev].done[which]), "cudaEventSynchronize(staging)");
+    return 0;
+}
 int fllm_cuda_memset(int dev, void *ptr, int value, size_t bytes) {
     CHECK(cudaSetDevice(dev), "cudaSetDevice");
     CHECK(cudaMemset(ptr, value, bytes), "cudaMemset");

@@ -19,6 +19,7 @@ behaviour between versions).
 - **Convolutions of the image decoder run on FP16 tensor cores (CUDA, sm_75 and newer).** The columns for the product are written as FP16 directly from the picture, four pixels per thread, and the algorithm is chosen by timing it once per shape.
 - **An image model whose text encoder does not fit beside it stays on the device all the same.** The text encoder passes through layer by layer (T5-XXL in 16 bit: one eighth of its size is reserved), so the transformer and the VAE are uploaded once instead of once per picture. The planner chooses this when it fits, otherwise the stages release each other as before. The picture does not change.
 - **Known prompts skip the text encoder.** The embeddings of the last prompts are kept in host memory (`FLLM_IMAGE_PROMPT_CACHE_MB`, 64 MB per model by default, `0` turns it off): another seed, size or number of steps for the same prompt starts with the first denoising step.
+- **Weights are uploaded through two pinned buffers (CUDA, HIP).** All cores fill one buffer while the other is on its way, and 16-bit weights are converted straight into it. This applies to language models as well (`FLLM_CUDA_STAGED_UPLOAD=0` goes back to copies from pageable memory).
 - **Step cache for image models (`step_cache`, off by default).** First Block Cache as in diffusers for Z-Image and FLUX.1, on the CPU and on every backend, for both guidance branches; the answer reports `steps_reused`. The field is in the Studio and in the desktop app. New backend operation `relative_l1`.
 
 ### Fixed

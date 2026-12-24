@@ -4155,6 +4155,15 @@ pub fn hip_ssm_enabled_for_env(hip_ssm: Option<&str>, hip_no_ssm: Option<&str>) 
 #[cfg(any(feature = "cuda", test))]
 pub(crate) fn bf16_bytes_as_f16(raw: &[u8]) -> Vec<u8> {
     use rayon::prelude::*;
+    const CHUNK: usize = 1 << 20;
+    let mut out = vec![0u8; raw.len() / 2 * 2];
+    out.par_chunks_mut(CHUNK).zip(raw.par_chunks(CHUNK)).for_each(|(out, raw)| bf16_piece_as_f16(raw, out));
+    out
+}
+
+/// [`bf16_bytes_as_f16`] for one piece on the current thread.
+#[cfg(any(feature = "cuda", test))]
+pub(crate) fn bf16_piece_as_f16(raw: &[u8], out: &mut [u8]) {
     static TABLE: std::sync::LazyLock<Vec<[u8; 2]>> = std::sync::LazyLock::new(|| {
         (0..=u16::MAX)
             .map(|bits| {
@@ -4163,15 +4172,10 @@ pub(crate) fn bf16_bytes_as_f16(raw: &[u8]) -> Vec<u8> {
             })
             .collect()
     });
-    const CHUNK: usize = 1 << 20;
     let table: &[[u8; 2]] = &TABLE;
-    let mut out = vec![0u8; raw.len() / 2 * 2];
-    out.par_chunks_mut(CHUNK).zip(raw.par_chunks(CHUNK)).for_each(|(out, raw)| {
-        for (o, r) in out.as_chunks_mut::<2>().0.iter_mut().zip(raw.as_chunks::<2>().0) {
-            *o = table[usize::from(u16::from_le_bytes(*r))];
-        }
-    });
-    out
+    for (o, r) in out.as_chunks_mut::<2>().0.iter_mut().zip(raw.as_chunks::<2>().0) {
+        *o = table[usize::from(u16::from_le_bytes(*r))];
+    }
 }
 
 #[cfg(test)]
