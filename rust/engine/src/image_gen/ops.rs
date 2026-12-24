@@ -379,7 +379,8 @@ impl DeviceState {
     /// Uploads an embedding table, once. Its rows are read one by one, which needs the plain layout of the format.
     fn ensure_embedding(&mut self, cache_key: &str, raw_bytes: &[u8], qtype: QuantType, rows: usize, cols: usize) -> Result<(), String> {
         if !self.weights.contains_key(cache_key) {
-            let uploaded = self.backend.upload_weight(cache_key, raw_bytes, qtype, rows, cols, None);
+            // (`upload_weight` may repack for products, and then no row can be read)
+            let uploaded = self.backend.upload_embedding_weight(cache_key, raw_bytes, qtype, rows, cols, None);
             self.keep_weight(cache_key, uploaded)?;
         }
         Ok(())

@@ -463,6 +463,8 @@ impl TensorStore {
     ) -> Result<WeightMatrix, String> {
         let t = self.take_raw(name, Some(&[rows, cols]))?;
         match quant {
+            // the same size without a rounding, as for a model in one file
+            WeightQuant::BF16 if t.dtype == "F16" => WeightMatrix::from_raw_quant(name, crate::backend::QuantType::F16, t.payload.as_slice().to_vec(), rows, cols),
             WeightQuant::BF16 => {
                 let data = tensor_to_bf16(&t)?;
                 Ok(WeightMatrix::from_bf16_bits(name, data, rows, cols))
