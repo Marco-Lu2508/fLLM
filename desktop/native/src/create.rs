@@ -32,6 +32,7 @@ pub enum CreateMsg {
     Size(String),
     Steps(String),
     Cfg(String),
+    StepCache(String),
     Seed(String),
     TextEncoder(String),
     TextEncoder2(String),
@@ -142,6 +143,7 @@ pub struct CreateState {
     pub size: String,
     pub steps: String,
     pub cfg_scale: String,
+    pub step_cache: String,
     pub seed: String,
     pub text_encoder: String,
     pub text_encoder_2: String,
@@ -197,6 +199,7 @@ impl Default for CreateState {
             size: "512x512".into(),
             steps: "8".into(),
             cfg_scale: "3.5".into(),
+            step_cache: String::new(),
             seed: String::new(),
             text_encoder: String::new(),
             text_encoder_2: String::new(),
@@ -279,6 +282,7 @@ pub fn update(state: &mut CreateState, base: &str, msg: CreateMsg) -> Task<Messa
         CreateMsg::Size(v) => { state.size = v; Task::none() }
         CreateMsg::Steps(v) => { state.steps = v; Task::none() }
         CreateMsg::Cfg(v) => { state.cfg_scale = v; Task::none() }
+        CreateMsg::StepCache(v) => { state.step_cache = v; Task::none() }
         CreateMsg::Seed(v) => { state.seed = v; Task::none() }
         CreateMsg::TextEncoder(v) => { state.text_encoder = v; Task::none() }
         CreateMsg::TextEncoder2(v) => { state.text_encoder_2 = v; Task::none() }
@@ -570,6 +574,12 @@ pub fn build_media_body(state: &CreateState) -> Value {
     if !state.checkpoint_path.trim().is_empty() {
         body["model"] = json!(state.checkpoint_path.trim());
     }
+    // empty or 0 is off; the engine answers a number outside 0 to 1 with the reason
+    if let Ok(threshold) = state.step_cache.trim().replace(',', ".").parse::<f64>() {
+        if threshold != 0.0 && state.tab == CreateTab::Image {
+            body["step_cache"] = json!(threshold);
+        }
+    }
     if let Ok(seed) = state.seed.trim().parse::<u64>() {
         body["seed"] = json!(seed);
     }
@@ -678,6 +688,8 @@ async fn run_generate(base: String, video: bool, body: Value) -> Result<Generate
     } else {
         format!(" · cpu_fallbacks=[{fallbacks}]")
     };
+    let reused = first.get("steps_reused").and_then(Value::as_u64).unwrap_or(0);
+    let fb_note = if reused > 0 { format!("{fb_note} · {reused} passes from the step cache") } else { fb_note };
     let ms = first.get("elapsed_ms").and_then(Value::as_u64).unwrap_or(0);
     let seed = first.get("seed").and_then(Value::as_u64).unwrap_or(0);
     let file = first
@@ -1046,6 +1058,7 @@ fn media_view<'a>(state: &'a CreateState, t: Tokens) -> Element<'a, Message> {
             column![text("Size").size(11).color(t.muted), input_field(t, "1024x1024", &state.size, CreateMsg::Size)].spacing(4).width(Length::Fill),
             column![text("Steps").size(11).color(t.muted), input_field(t, "8", &state.steps, CreateMsg::Steps)].spacing(4).width(80),
             column![text("CFG").size(11).color(t.muted), input_field(t, "0.0", &state.cfg_scale, CreateMsg::Cfg)].spacing(4).width(80),
+            column![text("Step cache").size(11).color(t.muted), input_field(t, "off", &state.step_cache, CreateMsg::StepCache)].spacing(4).width(80),
             column![text("Seed").size(11).color(t.muted), input_field(t, "random", &state.seed, CreateMsg::Seed)].spacing(4).width(120),
         ]
         .spacing(10),
@@ -1413,6 +1426,18 @@ mod tests {
         assert_eq!(body["frames"], json!(16));
         assert_eq!(body["fps"], json!(24));
         assert_eq!(body["seed"], json!(123));
+    }
+
+    #[test]
+    fn step_cache_is_sent_for_pictures_when_it_is_set() {
+        let mut s = CreateState::default();
+        assert!(build_media_body(&s).get("step_cache").is_none(), "off by default");
+        for (typed, sent) in [("0", None), ("0.0", None), ("abc", None), ("0.12", Some(0.12)), (" 0,2 ", Some(0.2)), ("7", Some(7.0))] {
+            let _ = update(&mut s, "http://127.0.0.1:9", CreateMsg::StepCache(typed.into()));
+            assert_eq!(build_media_body(&s).get("step_cache").and_then(Value::as_f64), sent, "{typed:?}");
+        }
+        s.tab = CreateTab::Video;
+        assert!(build_media_body(&s).get("step_cache").is_none());
     }
 
     #[test]

@@ -183,6 +183,78 @@ impl GroupNorm {
         }
         Ok(out)
     }
+
+    /// `silu(norm(x))` in the scratch buffer `slot`; a backend without the joint kernel needs `other` for the step between.
+    fn forward_silu_dev(
+        &self,
+        x: &DeviceBuffer,
+        h: usize,
+        w: usize,
+        slot: &'static str,
+        other: &'static str,
+        s: &mut BackendSession<'_>,
+    ) -> Result<DeviceBuffer, String> {
+        let elems = self.channels * h * w;
+        let mut out = s.scratch_buf(slot, elems)?;
+        let (wk, bk) = (format!("{}.w", self.key), format!("{}.b", self.key));
+        let run = s
+            .group_norm_silu_dev((&wk, &self.weight), (&bk, &self.bias), x, (self.channels, h, w), self.groups, 1e-6, &mut out)
+            .and_then(|done| {
+                if done {
+                    return Ok(());
+                }
+                let normed = self.forward_dev(x, h, w, other, s)?;
+                let act = s.silu_dev(&normed, elems, &mut out);
+                s.return_scratch(other, normed);
+                act
+            });
+        if let Err(e) = run {
+            s.return_scratch(slot, out);
+            return Err(e);
+        }
+        Ok(out)
+    }
+}
+
+impl GroupNorm {
+    /// [`Self::forward_silu_dev`] for an input that is not needed afterwards: `x` is a scratch buffer of `x_slot` and goes back there, the result lies in
+    /// one of `slot`. Two buffers are enough without the joint kernel as well.
+    fn replace_with_silu_dev(
+        &self,
+        mut x: DeviceBuffer,
+        h: usize,
+        w: usize,
+        x_slot: &'static str,
+        slot: &'static str,
+        s: &mut BackendSession<'_>,
+    ) -> Result<DeviceBuffer, String> {
+        let elems = self.channels * h * w;
+        let mut out = match s.scratch_buf(slot, elems) {
+            Ok(b) => b,
+            Err(e) => {
+                s.return_scratch(x_slot, x);
+                return Err(e);
+            }
+        };
+        let (wk, bk) = (format!("{}.w", self.key), format!("{}.b", self.key));
+        let run = s
+            .group_norm_silu_dev((&wk, &self.weight), (&bk, &self.bias), &x, (self.channels, h, w), self.groups, 1e-6, &mut out)
+            .and_then(|done| {
+                if done {
+                    return Ok(());
+                }
+                s.group_norm_nchw_dev(&wk, &self.weight, &bk, &self.bias, &x, self.channels, h, w, self.groups, 1e-6, &mut out)?;
+                s.silu_dev(&out, elems, &mut x)?;
+                std::mem::swap(&mut out, &mut x);
+                Ok(())
+            });
+        s.return_scratch(x_slot, x);
+        if let Err(e) = run {
+            s.return_scratch(slot, out);
+            return Err(e);
+        }
+        Ok(out)
+    }
 }
 
 struct ResnetBlock2D {
@@ -248,45 +320,15 @@ impl ResnetBlock2D {
         out_slot: &'static str,
         s: &mut BackendSession<'_>,
     ) -> Result<DeviceBuffer, String> {
-        let n1 = self.norm1.forward_dev(x, h, w, "vae_t1", s)?;
-        let mut a1 = match s.scratch_buf("vae_t2", self.norm1.channels * h * w) {
-            Ok(b) => b,
-            Err(e) => {
-                s.return_scratch("vae_t1", n1);
-                return Err(e);
-            }
-        };
-        let silu1 = s.silu_dev(&n1, self.norm1.channels * h * w, &mut a1);
-        s.return_scratch("vae_t1", n1);
-        if let Err(e) = silu1 {
-            s.return_scratch("vae_t2", a1);
-            return Err(e);
-        }
-
+        let a1 = self.norm1.forward_silu_dev(x, h, w, "vae_t2", "vae_t1", s)?;
         let c1_res = self.conv1.forward_dev(&a1, h, w, 1, "vae_t1", s);
         s.return_scratch("vae_t2", a1);
         let c1 = c1_res?;
 
-        let n2_res = self.norm2.forward_dev(&c1, h, w, "vae_t2", s);
-        s.return_scratch("vae_t1", c1);
-        let n2 = n2_res?;
-
-        let mut a2 = match s.scratch_buf("vae_t1", self.norm2.channels * h * w) {
-            Ok(b) => b,
-            Err(e) => {
-                s.return_scratch("vae_t2", n2);
-                return Err(e);
-            }
-        };
-        let silu2 = s.silu_dev(&n2, self.norm2.channels * h * w, &mut a2);
-        s.return_scratch("vae_t2", n2);
-        if let Err(e) = silu2 {
-            s.return_scratch("vae_t1", a2);
-            return Err(e);
-        }
+        let a2 = self.norm2.replace_with_silu_dev(c1, h, w, "vae_t1", "vae_t2", s)?;
 
         let c2_res = self.conv2.forward_dev(&a2, h, w, 1, out_slot, s);
-        s.return_scratch("vae_t1", a2);
+        s.return_scratch("vae_t2", a2);
         let mut c2 = c2_res?;
 
         let add_res = if let Some(sc) = &self.conv_shortcut {
@@ -513,6 +555,26 @@ impl AutoencoderKl {
     pub const DEFAULT_TILE_SIZE: usize = 64;
     pub const DEFAULT_TILE_OVERLAP: usize = 8;
 
+    /// Number and edge of the tiles along an axis of `total` latents: as few as possible with an edge of at most `tile` and an eighth, spread evenly
+    /// with at least `overlap` latents in common. (128 latents: two tiles of 68. Tiles of exactly 64 would need a third one that computes seven eighths of
+    /// the second again, so 1024 x 1024 pixels cost twice as much.)
+    fn tiles_along(total: usize, tile: usize, overlap: usize) -> (usize, usize) {
+        if total <= tile {
+            return (1, total);
+        }
+        let limit = tile + tile / 8;
+        let mut n = 2;
+        while (total + (n - 1) * overlap).div_ceil(n) > limit {
+            n += 1;
+        }
+        (n, (total + (n - 1) * overlap).div_ceil(n))
+    }
+
+    /// Edge of the tiles that a decoder with this tile size uses along an axis of `total` latents (for memory estimates).
+    pub fn tile_edge(total: usize, tile: Option<usize>) -> usize {
+        Self::tiles_along(total, tile.unwrap_or(Self::DEFAULT_TILE_SIZE).max(4), Self::DEFAULT_TILE_OVERLAP).1
+    }
+
     pub fn load(dir: &Path) -> Result<Self, String> {
         let cfg = VaeConfig::from_json(&read_json(&dir.join("config.json"))?)?;
         let mut store = TensorStore::open_component(dir, "vae")?;
@@ -736,11 +798,7 @@ impl AutoencoderKl {
     /// Decodes raw latents `[latent_channels, h_lat, w_lat]` (BEFORE `scaling_factor`/`shift_factor` inverse)
     /// into `[out_channels, h_out, w_out]` matching `ZImagePipeline`.
     pub fn decode_scaled(&self, latents: &[f32], h_lat: usize, w_lat: usize) -> Result<(usize, usize, Vec<f32>), String> {
-        let scaled: Vec<f32> = latents
-            .iter()
-            .map(|&v| v / self.config.scaling_factor + self.config.shift_factor)
-            .collect();
-        self.decode(&scaled, h_lat, w_lat)
+        self.decode(&self.unscaled(latents), h_lat, w_lat)
     }
 
     /// Automatically switches to tiled decoding for large latent grids (`> 64x64`).
@@ -766,7 +824,22 @@ impl AutoencoderKl {
         tracker: &Mutex<DeviceTracker>,
     ) -> Result<(usize, usize, Vec<f32>), String> {
         let tile = tile_override.unwrap_or(Self::DEFAULT_TILE_SIZE);
+        let mut session = session;
         if h_lat > tile || w_lat > tile {
+            // In one piece when the memory that is free now is enough for it: the normalization of every tile only knows its own part of the picture, so
+            // tiles differ slightly from the model as it was trained (and from each other). Not when the plan asks for smaller tiles than usual.
+            if let Some(s) = session.as_deref_mut().filter(|_| tile_override.is_none()) {
+                let need = self.bytes_for(h_lat, w_lat);
+                if s.free_bytes_for_large_buffers().is_some_and(|free| need.saturating_add(need / 8) <= free) {
+                    let scaled = self.unscaled(latents);
+                    match self.decode_with_session(&scaled, h_lat, w_lat, Some(&mut *s), tracker) {
+                        Err(e) if super::is_oom_error(&e) => {
+                            let _ = s.release_scratch_prefix("vae_");
+                        }
+                        done => return done,
+                    }
+                }
+            }
             return self.decode_tiled_scaled_with_session(
                 latents,
                 h_lat,
@@ -777,11 +850,20 @@ impl AutoencoderKl {
                 tracker,
             );
         }
-        let scaled: Vec<f32> = latents
-            .iter()
-            .map(|&v| v / self.config.scaling_factor + self.config.shift_factor)
-            .collect();
-        self.decode_with_session(&scaled, h_lat, w_lat, session, tracker)
+        self.decode_with_session(&self.unscaled(latents), h_lat, w_lat, session, tracker)
+    }
+
+    /// Latents as the decoder takes them.
+    fn unscaled(&self, latents: &[f32]) -> Vec<f32> {
+        latents.iter().map(|&v| v / self.config.scaling_factor + self.config.shift_factor).collect()
+    }
+
+    /// Device memory for decoding this many latents in one piece, without the weights.
+    fn bytes_for(&self, h_lat: usize, w_lat: usize) -> u64 {
+        let channels: Vec<u64> = self.config.block_out_channels.iter().map(|&c| c as u64).collect();
+        let scale = self.config.scale_factor();
+        let edge = |latents: usize| (latents * scale) as u32;
+        super::estimate_vae_act_bytes_from_cfg(&channels, self.config.mid_block_add_attention, edge(w_lat), edge(h_lat), Some(h_lat.max(w_lat))).2
     }
 
     /// Tiled VAE decode in latent space with linear feather blending across overlaps.
@@ -806,7 +888,6 @@ impl AutoencoderKl {
         }
         let ts = tile_size.max(4);
         let ov = overlap.min(ts / 2);
-        let stride = ts - ov;
         let scale = self.config.scale_factor();
         let out_c = self.config.out_channels;
         let out_h = h_lat * scale;
@@ -815,29 +896,20 @@ impl AutoencoderKl {
         let mut acc = vec![0.0f32; out_c * out_h * out_w];
         let mut weight_sum = vec![0.0f32; out_h * out_w];
 
-        let starts = |total: usize| -> Vec<usize> {
-            if total <= ts {
-                return vec![0];
-            }
-            let mut s = Vec::new();
-            let mut pos = 0usize;
-            while pos + ts < total {
-                s.push(pos);
-                pos += stride;
-            }
-            s.push(total - ts);
-            s
+        let starts = |total: usize| -> (Vec<usize>, usize) {
+            let (n, edge) = Self::tiles_along(total, ts, ov);
+            ((0..n).map(|i| i * (total - edge) / (n - 1).max(1)).collect(), edge)
         };
 
-        let y_starts = starts(h_lat);
-        let x_starts = starts(w_lat);
+        let (y_starts, tile_h) = starts(h_lat);
+        let (x_starts, tile_w) = starts(w_lat);
         let ov_px = ov * scale;
 
         for (yi, &y0) in y_starts.iter().enumerate() {
-            let th = (h_lat - y0).min(ts);
+            let th = tile_h;
             let y1 = y0 + th;
             for (xi, &x0) in x_starts.iter().enumerate() {
-                let tw = (w_lat - x0).min(ts);
+                let tw = tile_w;
                 let x1 = x0 + tw;
                 let mut tile = vec![0.0f32; c_lat * th * tw];
                 for ch in 0..c_lat {
@@ -1012,22 +1084,9 @@ impl AutoencoderKl {
                 }
 
                 let cur = x.take().unwrap();
-                let normed_r = self.conv_norm_out.forward_dev(&cur, h, w, "vae_t1", s);
+                let act_r = self.conv_norm_out.forward_silu_dev(&cur, h, w, "vae_t2", "vae_t1", s);
                 s.return_scratch(cur_slot, cur);
-                let normed = normed_r?;
-                let mut act = match s.scratch_buf("vae_t2", self.conv_norm_out.channels * h * w) {
-                    Ok(b) => b,
-                    Err(e) => {
-                        s.return_scratch("vae_t1", normed);
-                        return Err(e);
-                    }
-                };
-                let act_r = s.silu_dev(&normed, self.conv_norm_out.channels * h * w, &mut act);
-                s.return_scratch("vae_t1", normed);
-                if let Err(e) = act_r {
-                    s.return_scratch("vae_t2", act);
-                    return Err(e);
-                }
+                let act = act_r?;
                 let out_r = self.conv_out.forward_dev(&act, h, w, 1, "vae_t1", s);
                 s.return_scratch("vae_t2", act);
                 let out_dev = out_r?;
@@ -1408,4 +1467,24 @@ fn consume_encoder_unified(
     let _ = take_gn_u(store, "encoder.conv_norm_out", last_c, g)?;
     let _ = take_conv_u(store, "encoder.conv_out", 2 * cfg.latent_channels, last_c, 3)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::AutoencoderKl;
+
+    #[test]
+    fn tiles_cover_the_picture_with_the_overlap_and_without_a_spare_one() {
+        let of = |total, tile| AutoencoderKl::tiles_along(total, tile, 8);
+        assert_eq!((of(64, 64), of(96, 64), of(128, 64), of(192, 64), of(256, 64)), ((1, 64), (2, 52), (2, 68), (3, 70), (4, 70)));
+        for tile in [16, 24, 32, 48, 64] {
+            for total in 1..=520 {
+                let (n, edge) = of(total, tile);
+                assert!(edge <= tile + tile / 8 && edge <= total, "{total} in tiles of {tile}: {edge}");
+                let starts: Vec<usize> = (0..n).map(|i| i * (total - edge) / (n - 1).max(1)).collect();
+                assert_eq!(starts[n - 1] + edge, total);
+                assert!(starts.windows(2).all(|s| s[1] > s[0] && s[1] + 8 <= s[0] + edge), "{total} in tiles of {tile}: {starts:?}");
+            }
+        }
+    }
 }

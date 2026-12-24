@@ -837,6 +837,9 @@ impl Stream for CountingStream {
     ) -> Result<(), BackendError> {
         self.inner.sampling_logits(token_ids_out, logits, params)
     }
+    fn relative_l1(&mut self, a: &DeviceBuffer, b: &DeviceBuffer, elems: usize) -> Result<f32, BackendError> {
+        self.inner.relative_l1(a, b, elems)
+    }
     fn row_add_broadcast(
         &mut self,
         x: &mut DeviceBuffer,
@@ -1320,20 +1323,26 @@ fn measure_transfers_for_layers(dir: &Path, expected_n_layers: usize) -> (usize,
     let weights_after_warm = counts.upload_weight.load(Ordering::Relaxed);
     assert_eq!(streams_after_warm, 1);
 
-    // 1 denoising step
+    // 1 denoising step (a new prompt: a known one skips the text encoder)
     counts.reset_transfers();
     let mut r1 = base_req.clone();
     r1.steps = 1;
+    r1.prompt = "blue dog".into();
     let _ = pipe
         .generate_pixels(&r1, Some(&backend), "counting-cpu:0")
         .unwrap();
     let up1 = counts.uploads.load(Ordering::Relaxed);
     let dl1 = counts.downloads.load(Ordering::Relaxed);
 
+    counts.reset_transfers();
+    let _ = pipe.generate_pixels(&r1, Some(&backend), "counting-cpu:0").unwrap();
+    assert_eq!(counts.downloads.load(Ordering::Relaxed), dl1 - 1, "a known prompt needs no text encoder");
+
     // 4 denoising steps
     counts.reset_transfers();
     let mut r4 = base_req;
     r4.steps = 4;
+    r4.prompt = "grey cat".into();
     let _ = pipe
         .generate_pixels(&r4, Some(&backend), "counting-cpu:0")
         .unwrap();
@@ -2306,9 +2315,8 @@ fn memory_stage_hwm_matches_plan_for_512_and_1024_all_quants() {
                 // --- Stage 3: VAE (4 stages [128, 256, 512, 512], tiled to DEFAULT_TILE_SIZE=64) ---
                 acct.reset_stage_hwm();
                 let vae_w_buf = s.alloc_buf((vae_w as usize).div_ceil(4)).unwrap();
-                let tile = super::vae::AutoencoderKl::DEFAULT_TILE_SIZE;
-                let mut cur_h = h_lat.min(tile);
-                let mut cur_w = w_lat.min(tile);
+                let mut cur_h = super::vae::AutoencoderKl::tile_edge(h_lat, None);
+                let mut cur_w = super::vae::AutoencoderKl::tile_edge(w_lat, None);
                 let mut cur_slot = "vae_a";
                 let next_slot = |c: &'static str| if c == "vae_a" { "vae_b" } else { "vae_a" };
                 let mut x = s.scratch_buf(cur_slot, vae_channels[3] * cur_h * cur_w).unwrap();
@@ -2565,5 +2573,336 @@ fn is_oom_error_matches_whole_phrases_only() {
     }
 }
 
+/// (threshold, steps, reused passes, pixels with the cache, pixels without it) as diffusers computed them.
+pub(super) fn step_cache_reference(dir: &Path) -> (f32, u32, u32, Vec<f32>, Vec<f32>) {
+    let meta = read_json(&dir.join("refs/step_cache.json")).unwrap();
+    let mut refs = load_ref_f32(&dir.join("refs/step_cache.safetensors"));
+    (
+        meta["threshold"].as_f64().unwrap() as f32,
+        meta["steps"].as_u64().unwrap() as u32,
+        meta["reused"].as_u64().unwrap() as u32,
+        refs.remove("pixels").unwrap().1,
+        refs.remove("pixels_full").unwrap().1,
+    )
+}
 
+/// (request, backend, label) -> (pixels, fallbacks, reused passes)
+pub(super) type PictureFn<'a> = &'a dyn Fn(&ImageRequest, Option<&Arc<dyn Backend>>, &str) -> (Vec<f32>, Vec<String>, u32);
 
+/// Runs `run` with and without the cache on both paths and compares pictures and reused passes with diffusers.
+pub(super) fn check_step_cache(dir: &Path, base: &ImageRequest, run: PictureFn<'_>) {
+    let (threshold, steps, reused, expected, full) = step_cache_reference(dir);
+    let off = ImageRequest { steps, step_cache: None, ..base.clone() };
+    let on = ImageRequest { step_cache: Some(threshold), ..off.clone() };
+    let clamp = |px: &[f32]| px.iter().map(|v| v.clamp(-1.0, 1.0)).collect::<Vec<f32>>();
+    let backend: Arc<dyn Backend> = Arc::new(CpuBackend::new());
+    for (backend, label) in [(None, "cpu"), (Some(&backend), "backend-cpu-test")] {
+        // the cached request runs twice: nothing of the first run may be left for the second one
+        for (req, want, passes) in [(&on, &expected, reused), (&on, &expected, reused), (&off, &full, 0)] {
+            let (px, fallbacks, got) = run(req, backend, label);
+            assert!(fallbacks.is_empty(), "{label}: {fallbacks:?}");
+            assert_eq!(got, passes, "{label}: reused passes, threshold {:?}", req.step_cache);
+            let err = max_abs_diff(&clamp(&px), want);
+            assert!(err < 1e-4, "{label}: threshold {:?} differs from diffusers by {err}", req.step_cache);
+        }
+    }
+    assert!(max_abs_diff(&expected, &full) > 1e-3, "the reference must show the effect of the cache");
+}
+
+fn z_image_reference_request() -> ImageRequest {
+    let dir = fixture_dir();
+    let meta = read_json(&dir.join("refs/meta.json")).unwrap();
+    let mut refs = load_ref_f32(&dir.join("refs/pipeline.safetensors"));
+    ImageRequest {
+        prompt: meta["prompt"].as_str().unwrap().to_owned(),
+        width: meta["width"].as_u64().unwrap() as u32,
+        height: meta["height"].as_u64().unwrap() as u32,
+        max_sequence_length: meta["max_sequence_length"].as_u64().unwrap() as usize,
+        initial_latents: Some(refs.remove("initial_latents").unwrap().1),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn step_cache_matches_first_block_cache_of_diffusers() {
+    let dir = fixture_dir();
+    let pipe = ZImagePipeline::load(&dir, WeightQuant::F32).unwrap();
+    check_step_cache(&dir, &z_image_reference_request(), &|req, backend, label| {
+        let (_, _, px, _, fallbacks, stages) = pipe.generate_pixels_detailed(req, backend, label).unwrap();
+        (px, fallbacks, stages.steps_reused)
+    });
+}
+
+#[test]
+fn step_cache_keeps_a_state_per_guidance_branch() {
+    let pipe = ZImagePipeline::load(&fixture_dir(), WeightQuant::F32).unwrap();
+    let req = ImageRequest {
+        negative_prompt: "a quite different and longer text".into(),
+        cfg_scale: 3.0,
+        steps: 12,
+        ..z_image_reference_request()
+    };
+    let run = |step_cache, backend: Option<&Arc<dyn Backend>>, label| {
+        let req = ImageRequest { step_cache, ..req.clone() };
+        let (_, _, px, _, _, stages) = pipe.generate_pixels_detailed(&req, backend, label).unwrap();
+        (px, stages.steps_reused)
+    };
+    let backend: Arc<dyn Backend> = Arc::new(CpuBackend::new());
+    let (full, _) = run(None, None, "cpu");
+    // a threshold that nothing meets changes no bit and reuses nothing
+    let (px, reused) = run(Some(1e-9), None, "cpu");
+    assert_eq!((max_abs_diff(&px, &full), reused), (0.0, 0));
+    let (host, host_reused) = run(Some(0.9), None, "cpu");
+    let (dev, dev_reused) = run(Some(0.9), Some(&backend), "backend-cpu-test");
+    assert!(host_reused > 0 && host_reused < 24, "{host_reused}");
+    assert_eq!(host_reused, dev_reused);
+    let err = max_abs_diff(&host, &dev);
+    assert!(err < 1e-4, "device path differs from the host path by {err}");
+}
+
+#[test]
+fn step_cache_without_memory_is_dropped_before_anything_else() {
+    let off = ImageRequest {
+        model: Some(fixture_dir().to_str().unwrap().to_owned()),
+        quant: Some(WeightQuant::F32),
+        steps: 6,
+        ..z_image_reference_request()
+    };
+    let on = ImageRequest { step_cache: Some(1.0), ..off.clone() };
+    let run = |req: &ImageRequest, cap: u64| {
+        let (backend, state) = BudgetBackend::new(cap);
+        let mut cache = super::ImageEngineCache::new(Some(("budget-cpu:0".to_owned(), Arc::new(backend))));
+        let out = super::generate_with_cache_and_memory(req, &mut cache, |_| (Some(64 << 20), Some(64 << 20))).unwrap();
+        assert!(!out.text_encoder_offloaded, "the cache goes first, not the text encoder");
+        drop(cache);
+        assert_eq!(state.used_bytes.load(Ordering::SeqCst), 0, "every buffer is freed");
+        (out.png_bytes, out.steps_reused, state.peak_bytes.load(Ordering::Relaxed))
+    };
+    let (full, _, peak) = run(&off, 64 << 20);
+    let (cached, reused, _) = run(&on, 64 << 20);
+    assert!(reused > 0 && cached != full);
+    let (picture, reused, _) = run(&on, peak);
+    assert!(picture == full && reused == 0, "reused {reused}");
+}
+
+#[test]
+fn step_cache_threshold_is_checked_and_its_buffers_are_planned() {
+    let req = ImageRequest { prompt: "x".into(), model: Some("/nonexistent".into()), ..Default::default() };
+    for bad in [0.0, -0.1, 1.5, f32::NAN, f32::INFINITY] {
+        let req = ImageRequest { step_cache: Some(bad), ..req.clone() };
+        let err = super::generate_with_cache(&req, &mut super::ImageEngineCache::new(None)).unwrap_err();
+        assert!(err.contains("step_cache"), "{bad}: {err}");
+    }
+    assert_eq!(super::step_cache::reserve_bytes(&req), 0);
+    let on = ImageRequest { step_cache: Some(0.1), max_sequence_length: 512, ..req };
+    let one = super::step_cache::reserve_bytes(&on);
+    assert!(one >= 3 * 4 * (64 * 64 + 512) * 3840, "{one}");
+    assert_eq!(super::step_cache::reserve_bytes(&ImageRequest { cfg_scale: 4.0, ..on }), 2 * one);
+}
+
+/// A device that runs full in any allocation of a request keeps nothing of it: later requests get the same memory and picture.
+#[test]
+fn an_allocation_that_fails_anywhere_leaves_no_buffer_behind() {
+    let dir = fixture_dir();
+    let req = ImageRequest { steps: 2, step_cache: Some(0.5), ..z_image_reference_request() };
+    let (backend, state) = BudgetBackend::new(64 << 20);
+    let backend: Arc<dyn Backend> = Arc::new(backend);
+    let pipe = ZImagePipeline::load(&dir, WeightQuant::F32).unwrap();
+    let picture = |req: &ImageRequest| pipe.generate_pixels(req, Some(&backend), "budget-cpu:0");
+    let (_, _, want, _) = picture(&req).unwrap();
+    let held = state.used_bytes.load(Ordering::SeqCst);
+    let peak = state.peak_bytes.load(Ordering::Relaxed);
+    let mut failures = 0;
+    for part in 0..40 {
+        state.cap_bytes.store(held + (peak - held) * part / 40, Ordering::SeqCst);
+        if let Err(e) = picture(&req) {
+            assert!(super::is_oom_error(&e), "{e}");
+            failures += 1;
+            let left = state.used_bytes.load(Ordering::SeqCst);
+            assert!(left <= held, "limit {part}/40: {left} bytes left, {held} before");
+        }
+        state.cap_bytes.store(64 << 20, Ordering::SeqCst);
+        let (_, _, px, _) = picture(&req).unwrap();
+        assert_eq!(max_abs_diff(&px, &want), 0.0);
+        assert_eq!(state.used_bytes.load(Ordering::SeqCst), held);
+    }
+    assert!(failures > 10, "{failures}");
+    drop(pipe);
+    assert_eq!(state.used_bytes.load(Ordering::SeqCst), 0);
+}
+
+/// The transformer and the VAE stay on the device, the text encoder goes through layer by layer: same picture, less memory than with everything on the
+/// device, and the next prompt uploads nothing but text encoder weights.
+#[test]
+fn an_image_model_that_stays_on_the_device_draws_the_same_picture_and_is_uploaded_once() {
+    type Open = fn(&Path, bool) -> Box<dyn super::ImagePipeline>;
+    let z: Open = |dir, offload| Box::new(ZImagePipeline::load_with_offload(dir, WeightQuant::F32, offload).unwrap());
+    let flux: Open = |dir, offload| Box::new(super::flux::FluxPipeline::load_with_offload(dir, WeightQuant::F32, offload).unwrap());
+    let testdata = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("testdata");
+    for (name, open, cfg_scale) in [("z_image_tiny", z, 0.0), ("z_image_tiny", z, 3.0), ("flux_tiny_dev", flux, 3.5)] {
+        let dir = testdata.join(name);
+        let req = |prompt: &str| ImageRequest {
+            prompt: prompt.into(),
+            negative_prompt: "blurry".into(),
+            width: 16,
+            height: 16,
+            steps: 2,
+            cfg_scale,
+            max_sequence_length: 32,
+            seed: Some(5),
+            ..Default::default()
+        };
+        // (peak memory, pictures, weight uploads per picture)
+        let run = |offload: bool, keep: bool| {
+            let pipe = open(&dir, offload);
+            pipe.set_keep_image_model(keep);
+            let (be, state) = BudgetBackend::new(1 << 30);
+            let backend: Arc<dyn Backend> = Arc::new(be);
+            let pictures: Vec<Vec<u8>> = ["red cat", "blue dog", "red cat"]
+                .iter()
+                .map(|p| {
+                    let out = pipe.generate(&req(p), Some(&backend), "budget-cpu:0").unwrap();
+                    assert!(out.cpu_fallbacks.is_empty(), "{:?}", out.cpu_fallbacks);
+                    out.png_bytes
+                })
+                .collect();
+            let held = pipe.device_bytes_held();
+            drop(pipe);
+            assert_eq!(state.live_buffers.load(Ordering::SeqCst), 0);
+            (state.peak_bytes.load(Ordering::SeqCst), held, pictures)
+        };
+        let (all_peak, all_held, all) = run(false, false);
+        let (keep_peak, keep_held, keep) = run(true, true);
+        let (stage_peak, stage_held, stage) = run(true, false);
+        assert!(all == keep && all == stage, "{name}: the pictures differ");
+        assert!(all[0] != all[1] && all[0] == all[2], "{name}: the prompt has no effect");
+        assert!(stage_peak < all_peak && keep_peak < all_peak, "{name}: peaks {stage_peak} {keep_peak} {all_peak}");
+        assert!(stage_held < keep_held && keep_held < all_held, "{name}: held {stage_held} {keep_held} {all_held}");
+
+        let pipe = open(&dir, true);
+        pipe.set_keep_image_model(true);
+        let (fake, counts) = CountingBackend::new();
+        let backend: Arc<dyn Backend> = Arc::new(fake);
+        let uploads = |prompt: &str| {
+            let before = counts.upload_weight.load(Ordering::SeqCst);
+            pipe.generate(&req(prompt), Some(&backend), "counting-cpu:0").unwrap();
+            counts.upload_weight.load(Ordering::SeqCst) - before
+        };
+        let first = uploads("red cat");
+        let second = uploads("blue dog");
+        assert!(0 < second && second < first, "{name}: {second} of {first}");
+        assert_eq!(uploads("red cat"), 0, "{name}: a known prompt uploads no weight");
+    }
+}
+
+#[test]
+fn the_plan_keeps_the_image_model_only_when_the_passing_encoder_fits_beside_it() {
+    const GIB: u64 = 1 << 30;
+    // FLUX.1 Q4_K with T5-XXL in 16 bit
+    let plan = super::MemoryPlan {
+        quant: WeightQuant::BF16,
+        text_encoder_bytes: GIB / 4,
+        text_encoder_2_bytes: 9 * GIB,
+        transformer_bytes: 6 * GIB,
+        vae_bytes: GIB / 2,
+        text_encoder_act_bytes: 0,
+        text_encoder_2_act_bytes: GIB / 8,
+        transformer_act_bytes: GIB,
+        vae_act_bytes: 3 * GIB,
+        activation_bytes: 3 * GIB,
+        total_host_bytes: 16 * GIB,
+        peak_device_bytes: 0,
+        offload_text_encoder: true,
+        keep_image_model: false,
+        vae_tile_size: None,
+        planned_width: 1024,
+        planned_height: 1024,
+        planned_max_seq: 256,
+    };
+    let stage = super::MemoryPlan { peak_device_bytes: plan.stage_peak(), ..plan };
+    assert_eq!(stage.peak_device_bytes, 9 * GIB + GIB / 8);
+    let need = 6 * GIB + GIB / 2 + 3 * GIB;
+    let kept = stage.keep_if_it_fits(Some(need));
+    assert!(kept.keep_image_model);
+    assert_eq!(kept.peak_device_bytes, need);
+    let tight = stage.keep_if_it_fits(Some(need - 1));
+    assert!(!tight.keep_image_model);
+    assert_eq!(tight.peak_device_bytes, stage.peak_device_bytes);
+    // a larger picture replans from the kept plan
+    assert!(!kept.keep_if_it_fits(Some(need - 1)).keep_image_model);
+    // a model that is on the device as a whole has nothing to keep, and without a device there is no budget
+    assert!(!super::MemoryPlan { offload_text_encoder: false, ..stage }.keep_if_it_fits(Some(100 * GIB)).keep_image_model);
+    assert!(!stage.keep_if_it_fits(None).keep_image_model);
+}
+
+#[test]
+fn a_picture_is_refused_only_when_the_strictest_plan_does_not_fit_the_free_memory() {
+    let dir = fixture_dir();
+    let plan = |free: Option<u64>| super::plan_image_memory(&dir, Some(WeightQuant::F32), free, None, None, 16, 16, 32);
+    let all = plan(None).unwrap();
+    let least = super::MemoryPlan { offload_text_encoder: true, ..all }.stage_peak();
+    let free = |share: f64| Some((least as f64 / share) as u64 + 8);
+    assert!(plan(free(0.90)).unwrap().offload_text_encoder);
+    let tight = plan(free(0.95)).unwrap();
+    assert!(tight.offload_text_encoder && !tight.keep_image_model);
+    assert!(plan(free(1.0)).unwrap_err().contains("exceeding device budget"));
+}
+
+/// The planner, the pipeline and the retry together: the image model stays while it fits, a LoRA takes its place, and a card that is fuller than planned
+/// ends in the plan that releases every stage.
+#[test]
+fn a_request_keeps_the_image_model_as_long_as_the_budget_allows() {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("testdata/flux_tiny_dev");
+    let req = |prompt: &str| ImageRequest {
+        prompt: prompt.into(),
+        model: Some(dir.to_str().unwrap().to_owned()),
+        quant: Some(WeightQuant::F32),
+        width: 16,
+        height: 16,
+        steps: 1,
+        cfg_scale: 3.5,
+        max_sequence_length: 16,
+        seed: Some(7),
+        ..Default::default()
+    };
+    let free = super::plan_image_memory(&dir, Some(WeightQuant::F32), None, None, None, 16, 16, 16).unwrap();
+    let stage = super::MemoryPlan { offload_text_encoder: true, ..free };
+    let kept = stage.keep_if_it_fits(Some(u64::MAX));
+    let resident = free.total_host_bytes + free.activation_bytes;
+    assert!(stage.stage_peak() < kept.peak_device_bytes && kept.peak_device_bytes < resident);
+    let budget = |peak: u64| (peak as f64 / 0.9) as u64 + 16;
+
+    for (planned, card, keeps) in [
+        (budget(kept.peak_device_bytes), 1 << 30, true),
+        (budget(stage.stage_peak()), 1 << 30, false),
+    ] {
+        let (be, state) = BudgetBackend::new(card);
+        let mut cache = super::ImageEngineCache::new(Some(("budget-cpu:0".to_owned(), Arc::new(be))));
+        for prompt in ["red cat", "blue dog"] {
+            let out = super::generate_with_cache_and_memory(&req(prompt), &mut cache, |_| (Some(planned), None)).unwrap();
+            assert!(out.text_encoder_offloaded);
+        }
+        let plan = cache.loaded_plan().unwrap();
+        assert_eq!((plan.offload_text_encoder, plan.keep_image_model), (true, keeps));
+        drop(cache);
+        assert_eq!(state.live_buffers.load(Ordering::SeqCst), 0);
+    }
+
+    // the card is as full as the strict plan needs it, although the planner was told more
+    let strict = {
+        let (be, state) = BudgetBackend::new(1 << 30);
+        let pipe = super::flux::FluxPipeline::load_with_offload(&dir, WeightQuant::F32, true).unwrap();
+        let backend: Arc<dyn Backend> = Arc::new(be);
+        for prompt in ["red cat", "blue dog"] {
+            pipe.generate_pixels(&req(prompt), Some(&backend), "budget-cpu:0").unwrap();
+        }
+        state.peak_bytes.load(Ordering::SeqCst)
+    };
+    let (be, _state) = BudgetBackend::new(strict);
+    let mut cache = super::ImageEngineCache::new(Some(("budget-cpu:0".to_owned(), Arc::new(be))));
+    for prompt in ["red cat", "blue dog"] {
+        super::generate_with_cache_and_memory(&req(prompt), &mut cache, |_| (Some(budget(kept.peak_device_bytes)), None)).unwrap();
+    }
+    let plan = cache.loaded_plan().unwrap();
+    assert_eq!((plan.offload_text_encoder, plan.keep_image_model, plan.vae_tile_size), (true, false, None));
+}

@@ -22,11 +22,13 @@ use crate::backend::{Backend, DeviceBuffer};
 use super::loader::{read_json, ModelIndex, TensorStore};
 use super::ops::{
     apply_complex_rope, layer_norm_no_affine, multihead_attention, rms_norm, silu, BackendSession,
-    DeviceState, DeviceTracker, Linear,
+    BlockNorm, DeviceState, DeviceTracker, Linear,
 };
 use super::scheduler::{calculate_shift, default_z_image_sigmas, FlowMatchEulerConfig, FlowMatchEulerScheduler};
+use super::step_cache::{StepCache, Z_IMAGE_SLOTS};
 use super::text_encoder::Qwen3TextEncoder;
-use super::tokenizer::DiffusersTokenizer;
+use super::prompt_cache::PromptCache;
+use super::tokenizer::{DiffusersTokenizer, EncodedPrompt};
 use super::vae::AutoencoderKl;
 use super::{random_seed, ImageOutput, ImagePipeline, ImageRequest, StageTimings, WeightQuant};
 
@@ -401,11 +403,6 @@ impl ZImageBlock {
         } else {
             None
         };
-        let mut slice_buf = if mod_buf.is_some() {
-            Some(s.scratch_buf("tr_mod_slice", d)?)
-        } else {
-            None
-        };
         let mut norm_buf = s.scratch_buf("tr_norm", seq_d)?;
         let mut h_buf = s.scratch_buf("tr_h", seq_d)?;
         let mut q_buf = s.scratch_buf("tr_q", seq_d)?;
@@ -418,31 +415,22 @@ impl ZImageBlock {
         let mut gated_buf = s.scratch_buf("tr_gated", seq_h)?;
 
         let run = (|| -> Result<(), String> {
-            let has_mod = match (&self.adaln, adaln_input, mod_buf.as_mut()) {
+            let modulation = match (&self.adaln, adaln_input, mod_buf.as_mut()) {
                 (Some(lin), Some(c), Some(mb)) => {
                     lin.forward_dev(&format!("{p}.adaln"), c, 1, mb, s)?;
-                    true
+                    Some(&*mb)
                 }
-                _ => false,
+                _ => None,
             };
 
             // Attention block
-            s.rms_norm_dev(
-                &format!("{p}.attention_norm1"),
-                &self.attention_norm1,
-                x,
-                seq_len,
-                d,
-                cfg.norm_eps,
-                &mut norm_buf,
-            )?;
-            let attn_in = if has_mod {
-                let mb = mod_buf.as_ref().unwrap();
-                let sb = slice_buf.as_mut().unwrap();
-                s.slice_vec_dev(mb, 0, d, sb)?;
-                s.adaln_modulate_dev(&mut h_buf, &norm_buf, sb, seq_len, d)?;
+            let key = format!("{p}.attention_norm1");
+            let attn_in = if let Some(mb) = modulation {
+                let norm = BlockNorm::Rms { key: &key, weight: &self.attention_norm1 };
+                s.norm_modulate_dev(norm, x, mb, 0, None, seq_len, d, cfg.norm_eps, &mut norm_buf, &mut h_buf)?;
                 &h_buf
             } else {
+                s.rms_norm_dev(&key, &self.attention_norm1, x, seq_len, d, cfg.norm_eps, &mut norm_buf)?;
                 &norm_buf
             };
             let (q_key, k_key, v_key) = (format!("{p}.to_q"), format!("{p}.to_k"), format!("{p}.to_v"));
@@ -456,54 +444,79 @@ impl ZImageBlock {
                 ],
             )?;
 
-            if let Some(nq) = &self.norm_q {
+            let mut rotated = false;
+            if let (Some(nq), Some(nk)) = (&self.norm_q, &self.norm_k) {
+                let (nq_key, nk_key) = (format!("{p}.norm_q"), format!("{p}.norm_k"));
                 let mut qn = s.scratch_buf("tr_qn", seq_d)?;
-                let nr = s.rms_norm_dev(
-                    &format!("{p}.norm_q"),
-                    nq,
-                    &q_buf,
-                    seq_len * cfg.n_heads,
-                    head_dim,
-                    1e-5,
-                    &mut qn,
+                let mut kn = match s.scratch_buf("tr_kn", seq_d) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        s.return_scratch("tr_qn", qn);
+                        return Err(e);
+                    }
+                };
+                let norms = [(nq_key.as_str(), nq.as_slice()), (nk_key.as_str(), nk.as_slice())];
+                let done = s.norm_rope_dev(
+                    norms, &q_buf, &k_buf, (rope_key, cos, sin), 0, seq_len, cfg.n_heads, head_dim, 1e-5, &mut qn, &mut kn,
                 );
-                if let Err(e) = nr {
-                    s.return_scratch("tr_qn", qn);
-                    return Err(e);
+                if done == Ok(true) {
+                    std::mem::swap(&mut q_buf, &mut qn);
+                    std::mem::swap(&mut k_buf, &mut kn);
                 }
-                std::mem::swap(&mut q_buf, &mut qn);
                 s.return_scratch("tr_qn", qn);
-            }
-            if let Some(nk) = &self.norm_k {
-                let mut kn = s.scratch_buf("tr_kn", seq_d)?;
-                let nr = s.rms_norm_dev(
-                    &format!("{p}.norm_k"),
-                    nk,
-                    &k_buf,
-                    seq_len * cfg.n_heads,
-                    head_dim,
-                    1e-5,
-                    &mut kn,
-                );
-                if let Err(e) = nr {
-                    s.return_scratch("tr_kn", kn);
-                    return Err(e);
-                }
-                std::mem::swap(&mut k_buf, &mut kn);
                 s.return_scratch("tr_kn", kn);
+                rotated = done?;
             }
-            s.rope_qk_dev(
-                rope_key,
-                cos,
-                sin,
-                &mut q_buf,
-                &mut k_buf,
-                seq_len,
-                cfg.n_heads,
-                cfg.n_heads,
-                head_dim,
-                false,
-            )?;
+            if !rotated {
+                if let Some(nq) = &self.norm_q {
+                    let mut qn = s.scratch_buf("tr_qn", seq_d)?;
+                    let nr = s.rms_norm_dev(
+                        &format!("{p}.norm_q"),
+                        nq,
+                        &q_buf,
+                        seq_len * cfg.n_heads,
+                        head_dim,
+                        1e-5,
+                        &mut qn,
+                    );
+                    if let Err(e) = nr {
+                        s.return_scratch("tr_qn", qn);
+                        return Err(e);
+                    }
+                    std::mem::swap(&mut q_buf, &mut qn);
+                    s.return_scratch("tr_qn", qn);
+                }
+                if let Some(nk) = &self.norm_k {
+                    let mut kn = s.scratch_buf("tr_kn", seq_d)?;
+                    let nr = s.rms_norm_dev(
+                        &format!("{p}.norm_k"),
+                        nk,
+                        &k_buf,
+                        seq_len * cfg.n_heads,
+                        head_dim,
+                        1e-5,
+                        &mut kn,
+                    );
+                    if let Err(e) = nr {
+                        s.return_scratch("tr_kn", kn);
+                        return Err(e);
+                    }
+                    std::mem::swap(&mut k_buf, &mut kn);
+                    s.return_scratch("tr_kn", kn);
+                }
+                s.rope_qk_dev(
+                    rope_key,
+                    cos,
+                    sin,
+                    &mut q_buf,
+                    &mut k_buf,
+                    seq_len,
+                    cfg.n_heads,
+                    cfg.n_heads,
+                    head_dim,
+                    false,
+                )?;
+            }
             s.attn_bidirectional_dev(
                 &q_buf,
                 &k_buf,
@@ -516,41 +529,23 @@ impl ZImageBlock {
             )?;
             self.to_out
                 .forward_dev(&format!("{p}.to_out"), &attn_buf, seq_len, &mut out_buf, s)?;
-            s.rms_norm_dev(
-                &format!("{p}.attention_norm2"),
-                &self.attention_norm2,
-                &out_buf,
-                seq_len,
-                d,
-                cfg.norm_eps,
-                &mut norm_buf,
-            )?;
-            if has_mod {
-                let mb = mod_buf.as_ref().unwrap();
-                let sb = slice_buf.as_mut().unwrap();
-                s.slice_vec_dev(mb, d, d, sb)?;
-                s.tanh_gate_residual_dev(x, &norm_buf, sb, seq_len, d)?;
+            let key = format!("{p}.attention_norm2");
+            if let Some(mb) = modulation {
+                let norm = BlockNorm::Rms { key: &key, weight: &self.attention_norm2 };
+                s.norm_tanh_gate_dev(norm, x, &out_buf, mb, d, seq_len, d, cfg.norm_eps, &mut norm_buf)?;
             } else {
+                s.rms_norm_dev(&key, &self.attention_norm2, &out_buf, seq_len, d, cfg.norm_eps, &mut norm_buf)?;
                 s.residual_add_dev(x, &norm_buf, seq_d, 1.0)?;
             }
 
             // FFN block
-            s.rms_norm_dev(
-                &format!("{p}.ffn_norm1"),
-                &self.ffn_norm1,
-                x,
-                seq_len,
-                d,
-                cfg.norm_eps,
-                &mut norm_buf,
-            )?;
-            let ffn_in = if has_mod {
-                let mb = mod_buf.as_ref().unwrap();
-                let sb = slice_buf.as_mut().unwrap();
-                s.slice_vec_dev(mb, 2 * d, d, sb)?;
-                s.adaln_modulate_dev(&mut h_buf, &norm_buf, sb, seq_len, d)?;
+            let key = format!("{p}.ffn_norm1");
+            let ffn_in = if let Some(mb) = modulation {
+                let norm = BlockNorm::Rms { key: &key, weight: &self.ffn_norm1 };
+                s.norm_modulate_dev(norm, x, mb, 2 * d, None, seq_len, d, cfg.norm_eps, &mut norm_buf, &mut h_buf)?;
                 &h_buf
             } else {
+                s.rms_norm_dev(&key, &self.ffn_norm1, x, seq_len, d, cfg.norm_eps, &mut norm_buf)?;
                 &norm_buf
             };
             let (w1k, w3k) = (format!("{p}.w1"), format!("{p}.w3"));
@@ -565,21 +560,12 @@ impl ZImageBlock {
             s.swiglu_dev(&g1_buf, &g3_buf, seq_h, &mut gated_buf)?;
             self.w2
                 .forward_dev(&format!("{p}.w2"), &gated_buf, seq_len, &mut out_buf, s)?;
-            s.rms_norm_dev(
-                &format!("{p}.ffn_norm2"),
-                &self.ffn_norm2,
-                &out_buf,
-                seq_len,
-                d,
-                cfg.norm_eps,
-                &mut norm_buf,
-            )?;
-            if has_mod {
-                let mb = mod_buf.as_ref().unwrap();
-                let sb = slice_buf.as_mut().unwrap();
-                s.slice_vec_dev(mb, 3 * d, d, sb)?;
-                s.tanh_gate_residual_dev(x, &norm_buf, sb, seq_len, d)?;
+            let key = format!("{p}.ffn_norm2");
+            if let Some(mb) = modulation {
+                let norm = BlockNorm::Rms { key: &key, weight: &self.ffn_norm2 };
+                s.norm_tanh_gate_dev(norm, x, &out_buf, mb, 3 * d, seq_len, d, cfg.norm_eps, &mut norm_buf)?;
             } else {
+                s.rms_norm_dev(&key, &self.ffn_norm2, &out_buf, seq_len, d, cfg.norm_eps, &mut norm_buf)?;
                 s.residual_add_dev(x, &norm_buf, seq_d, 1.0)?;
             }
             Ok(())
@@ -587,9 +573,6 @@ impl ZImageBlock {
 
         if let Some(mb) = mod_buf {
             s.return_scratch("tr_mod", mb);
-        }
-        if let Some(sb) = slice_buf {
-            s.return_scratch("tr_mod_slice", sb);
         }
         s.return_scratch("tr_norm", norm_buf);
         s.return_scratch("tr_h", h_buf);
@@ -658,15 +641,8 @@ impl FinalLayer {
             s.silu_dev(c, c_dim, &mut sc_buf)?;
             self.adaln_lin
                 .forward_dev("transformer.final_layer.adaln", &sc_buf, 1, &mut scale_buf, s)?;
-            s.layer_norm_no_affine_dev(
-                "transformer.final_layer.ln_ones",
-                x,
-                seq_len,
-                dim,
-                1e-6,
-                &mut ln_buf,
-            )?;
-            s.adaln_modulate_dev(&mut mod_buf, &ln_buf, &scale_buf, seq_len, dim)?;
+            let norm = BlockNorm::Layer { ones_key: "transformer.final_layer.ln_ones" };
+            s.norm_modulate_dev(norm, x, &scale_buf, 0, None, seq_len, dim, 1e-6, &mut ln_buf, &mut mod_buf)?;
             self.linear
                 .forward_dev("transformer.final_layer.linear", &mod_buf, seq_len, &mut out_buf, s)
         })();
@@ -1385,6 +1361,7 @@ impl ZImageTransformer {
         layout: &StepLayout,
         adaln_input: &DeviceBuffer,
         cap_dev: &DeviceBuffer,
+        mut cache: Option<&mut StepCache>,
         s: &mut BackendSession<'_>,
     ) -> Result<Vec<f32>, String> {
         let cfg = &self.config;
@@ -1430,7 +1407,11 @@ impl ZImageTransformer {
             // Build unified sequence on device: [x, cap].
             s.copy_f32_range(&mut u_dev, 0, &x_dev, 0, layout.x_len * d)?;
             s.copy_f32_range(&mut u_dev, layout.x_len * d, cap_dev, 0, layout.cap_len * d)?;
-            for layer in &self.layers {
+            let mut reuse = false;
+            for (i, layer) in self.layers.iter().enumerate() {
+                if let (0, Some(c)) = (i, cache.as_deref_mut()) {
+                    c.before_first_block(s, &u_dev, u_len * d)?;
+                }
                 layer.forward_dev(
                     &mut u_dev,
                     u_len,
@@ -1441,10 +1422,19 @@ impl ZImageTransformer {
                     Some(adaln_input),
                     s,
                 )?;
+                if let (0, Some(c)) = (i, cache.as_deref_mut()) {
+                    reuse = c.after_first_block(s, &u_dev, u_len * d, layout.ori_x_len * d)?;
+                    if reuse {
+                        break;
+                    }
+                }
             }
 
             // Final layer is pointwise per token: slice `ori_x_len` image tokens before projecting.
             s.slice_vec_dev(&u_dev, 0, layout.ori_x_len * d, &mut x_final_in)?;
+            if let Some(c) = cache {
+                c.finish(s, &mut x_final_in, layout.ori_x_len * d, reuse)?;
+            }
             let proj_dev = self
                 .final_layer
                 .forward_dev(&x_final_in, layout.ori_x_len, d, adaln_input, s)?;
@@ -1520,13 +1510,14 @@ impl ZImageTransformer {
             t_norm,
             cap_feats,
             cap_tokens,
+            None,
             session.as_mut(),
             tracker,
         )
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn forward_single_with_session(
+    pub(super) fn forward_single_with_session(
         &self,
         latent: &[f32],
         h_lat: usize,
@@ -1534,6 +1525,7 @@ impl ZImageTransformer {
         t_norm: f32,
         cap_feats: &[f32],
         cap_tokens: usize,
+        mut cache: Option<&mut StepCache>,
         session: Option<&mut BackendSession<'_>>,
         _tracker: &Mutex<DeviceTracker>,
     ) -> Result<Vec<f32>, String> {
@@ -1545,7 +1537,7 @@ impl ZImageTransformer {
             let res = (|| -> Result<Vec<f32>, String> {
                 let layout = self.build_step_layout(h_lat, w_lat, prep.cap_len, &prep.cap_pos_ids)?;
                 let adaln = self.t_embedder.forward_dev(t_norm * cfg.t_scale, s)?;
-                let step = self.forward_step_dev(latent, &layout, &adaln, &prep.cap_dev, s);
+                let step = self.forward_step_dev(latent, &layout, &adaln, &prep.cap_dev, cache, s);
                 s.free_buf(adaln);
                 step
             })();
@@ -1595,7 +1587,12 @@ impl ZImageTransformer {
         let mut unified = Vec::with_capacity(u_len * cfg.dim);
         unified.extend_from_slice(&x);
         unified.extend_from_slice(&cap);
-        for layer in &self.layers {
+        let tail = layout.ori_x_len * cfg.dim;
+        let mut reuse = false;
+        for (i, layer) in self.layers.iter().enumerate() {
+            if let (0, Some(c)) = (i, cache.as_deref_mut()) {
+                c.before_first_block_cpu(&unified);
+            }
             layer.forward_cpu(
                 &mut unified,
                 u_len,
@@ -1604,6 +1601,15 @@ impl ZImageTransformer {
                 &layout.u_sin,
                 Some(&adaln_input),
             )?;
+            if let (0, Some(c)) = (i, cache.as_deref_mut()) {
+                reuse = c.after_first_block_cpu(&unified, tail);
+                if reuse {
+                    break;
+                }
+            }
+        }
+        if let Some(c) = cache {
+            c.finish_cpu(&mut unified[..tail], reuse);
         }
 
         let projected = self.final_layer.forward_cpu(
@@ -1653,6 +1659,9 @@ pub struct ZImagePipeline {
     model_id: String,
     weight_quant: WeightQuant,
     offload_text_encoder: bool,
+    keep_image_model: std::sync::atomic::AtomicBool,
+    /// Length and hidden states of the last prompts.
+    prompts: PromptCache<(usize, Vec<f32>)>,
     pub tokenizer: DiffusersTokenizer,
     pub text_encoder: Qwen3TextEncoder,
     pub transformer: ZImageTransformer,
@@ -1689,6 +1698,8 @@ impl ZImagePipeline {
             model_id,
             weight_quant,
             offload_text_encoder,
+            keep_image_model: std::sync::atomic::AtomicBool::new(false),
+            prompts: PromptCache::new(),
             tokenizer,
             text_encoder,
             transformer,
@@ -1756,6 +1767,11 @@ impl ZImagePipeline {
         freed
     }
 
+    /// The transformer and the VAE stay on the device while the text encoder passes through layer by layer (only with `offload_text_encoder`).
+    fn keeps_image_model(&self) -> bool {
+        self.offload_text_encoder && self.keep_image_model.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// Runs the full pipeline returning `(width, height, pixels_nchw, seed, fallbacks, stage_ms)`.
     #[allow(clippy::type_complexity)]
     pub fn generate_pixels_detailed(
@@ -1821,31 +1837,38 @@ impl ZImagePipeline {
             };
             let tokenize_ms = t_tok.elapsed().as_millis() as u64;
 
-            // 2. Text encoder (when offloaded, release transformer/vae first so request #2
-            // never holds text_encoder + transformer resident in VRAM at the same time).
+            // 2. Text encoder, unless the prompts were among the last (when offloaded, release transformer/vae first so request #2
+            // never holds text_encoder + transformer resident in VRAM at the same time, or pass the encoder through beside them).
             let t_te = Instant::now();
-            if self.offload_text_encoder {
-                if let Some(s) = session.as_mut() {
+            let evict = self.offload_text_encoder && !self.keeps_image_model();
+            if let Some(s) = session.as_mut() {
+                if evict {
                     let _ = s.release_prefix("transformer.");
                     let _ = s.release_prefix("vae.");
                     let _ = s.release_scratch_prefix("vae_");
                 }
+                s.set_pass_through(self.keeps_image_model());
             }
-            let (pos_len, pos_emb) = self.text_encoder.encode_penultimate_with_session(
-                &pos_tok.input_ids,
-                &pos_tok.attention_mask,
-                session.as_mut(),
-            )?;
-            let neg_encoded = if let Some(nt) = &neg_tok {
-                Some(self.text_encoder.encode_penultimate_with_session(
-                    &nt.input_ids,
-                    &nt.attention_mask,
-                    session.as_mut(),
-                )?)
-            } else {
-                None
+            let text_device = if session.is_some() { device_label } else { "cpu" };
+            let mut encoded = false;
+            let mut encode = |tok: &EncodedPrompt| -> Result<Arc<(usize, Vec<f32>)>, String> {
+                let mask: Vec<u32> = tok.attention_mask.iter().map(|&m| u32::from(m)).collect();
+                let key = [&tok.input_ids[..], &mask[..]];
+                if let Some(known) = self.prompts.get(text_device, &key) {
+                    return Ok(known);
+                }
+                encoded = true;
+                let text = Arc::new(self.text_encoder.encode_penultimate_with_session(&tok.input_ids, &tok.attention_mask, session.as_mut())?);
+                // (a result that needed the CPU has to be reported again next time)
+                if tracker.lock().is_ok_and(|t| t.cpu_fallbacks.is_empty()) {
+                    self.prompts.put(text_device, &key, Arc::clone(&text), text.1.len() * 4);
+                }
+                Ok(text)
             };
-            if let Some(s) = session.as_mut() {
+            let pos_text = encode(&pos_tok)?;
+            let neg_encoded = neg_tok.as_ref().map(&mut encode).transpose()?;
+            let (pos_len, pos_emb) = (pos_text.0, &pos_text.1);
+            if let Some(s) = session.as_mut().filter(|_| encoded) {
                 let _ = s.release_scratch_prefix("te_");
                 let _ = s.release_scratch_prefix("half_range.");
                 if self.offload_text_encoder {
@@ -1887,17 +1910,19 @@ impl ZImagePipeline {
             let raw_sigmas = default_z_image_sigmas(req.steps as usize);
             scheduler.set_timesteps(&raw_sigmas, Some(mu))?;
             let timesteps = scheduler.timesteps.clone();
+            let mut pos_cache = StepCache::new(req.step_cache, Z_IMAGE_SLOTS[0]);
+            let mut neg_cache = StepCache::new(req.step_cache, Z_IMAGE_SLOTS[1]);
 
             if let Some(s) = session.as_mut() {
                 // Prepare & refine caption(s) ONCE per prompt on device.
-                let pos_prep = self.transformer.prepare_caption_dev(&pos_emb, pos_len, s)?;
+                let pos_prep = self.transformer.prepare_caption_dev(pos_emb, pos_len, s)?;
                 let pos_layout = self.transformer.build_step_layout(
                     h_lat,
                     w_lat,
                     pos_prep.cap_len,
                     &pos_prep.cap_pos_ids,
                 );
-                let neg_prep = if let Some((neg_len, neg_emb)) = &neg_encoded {
+                let neg_prep = if let Some((neg_len, neg_emb)) = neg_encoded.as_deref() {
                     match self.transformer.prepare_caption_dev(neg_emb, *neg_len, s) {
                         Ok(p) => Some(p),
                         Err(e) => {
@@ -1935,6 +1960,7 @@ impl ZImagePipeline {
                                 &pos_layout,
                                 &adaln,
                                 &pos_prep.cap_dev,
+                                pos_cache.as_mut(),
                                 s,
                             )?;
                             let pred = if let (Some(np), Some(nl)) = (&neg_prep, &neg_layout) {
@@ -1943,6 +1969,7 @@ impl ZImagePipeline {
                                     nl,
                                     &adaln,
                                     &np.cap_dev,
+                                    neg_cache.as_mut(),
                                     s,
                                 )?;
                                 pos_out
@@ -1986,12 +2013,13 @@ impl ZImagePipeline {
                         h_lat,
                         w_lat,
                         t_norm,
-                        &pos_emb,
+                        pos_emb,
                         pos_len,
+                        pos_cache.as_mut(),
                         None,
                         &tracker,
                     )?;
-                    let mut pred = if let Some((neg_len, neg_emb)) = &neg_encoded {
+                    let mut pred = if let Some((neg_len, neg_emb)) = neg_encoded.as_deref() {
                         let neg_out = self.transformer.forward_single_with_session(
                             &latents,
                             h_lat,
@@ -1999,6 +2027,7 @@ impl ZImagePipeline {
                             t_norm,
                             neg_emb,
                             *neg_len,
+                            neg_cache.as_mut(),
                             None,
                             &tracker,
                         )?;
@@ -2017,13 +2046,14 @@ impl ZImagePipeline {
                 }
             }
             let transformer_ms = t_tr.elapsed().as_millis() as u64;
+            let steps_reused = pos_cache.iter().chain(&neg_cache).map(StepCache::reused).sum();
 
             // 5. VAE decode (auto-tiled for large latent grids or planner override)
             let t_vae = Instant::now();
             if let Some(s) = session.as_mut() {
                 let _ = s.release_scratch_prefix("tr_");
                 let _ = s.release_scratch_prefix("half_range.");
-                if self.offload_text_encoder {
+                if evict {
                     let _ = s.release_prefix("transformer.");
                 }
             }
@@ -2046,6 +2076,7 @@ impl ZImagePipeline {
                 transformer_ms,
                 vae_ms,
                 total_ms: t_total.elapsed().as_millis() as u64,
+                steps_reused,
             };
             Ok((out_w as u32, out_h as u32, pixels, seed, stage_ms))
         })();
@@ -2056,6 +2087,7 @@ impl ZImagePipeline {
             } else if let Some(st) = dev_guard.as_mut() {
                 let _ = st.release_prefix("lora.");
                 let _ = st.release_all_scratch();
+                st.reclaim_lost();
                 st.end_request();
                 if super::is_oom_error(err) {
                     let te_gone = self.te_host_released.load(std::sync::atomic::Ordering::Relaxed);
@@ -2103,6 +2135,10 @@ impl ImagePipeline for ZImagePipeline {
 
     fn source_label(&self) -> &str {
         &self.source_label
+    }
+
+    fn set_keep_image_model(&self, keep: bool) {
+        self.keep_image_model.store(keep, std::sync::atomic::Ordering::Relaxed);
     }
 
     fn tensors_loaded(&self) -> usize {
@@ -2154,6 +2190,7 @@ impl ImagePipeline for ZImagePipeline {
             cpu_fallbacks,
             text_encoder_offloaded: self.offload_text_encoder,
             elapsed_ms: stage_ms.total_ms,
+            steps_reused: stage_ms.steps_reused,
             stage_ms,
             tensors_loaded: self.total_tensors,
             files_used: self.files_used.clone(),

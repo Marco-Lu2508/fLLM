@@ -11,11 +11,14 @@ pub mod formats;
 pub mod loader;
 pub mod lora;
 pub mod ops;
+pub(crate) mod prompt_cache;
 pub mod scheduler;
+pub(crate) mod step_cache;
 pub mod t5_encoder;
 pub mod text_encoder;
 pub mod tokenizer;
 pub mod vae;
+pub mod worker;
 pub mod z_image;
 
 #[cfg(test)]
@@ -23,6 +26,8 @@ mod formats_tests;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+pub use step_cache::check_threshold as check_step_cache;
 
 use crate::backend::Backend;
 use crate::devices::AcceleratorBackend;
@@ -112,6 +117,9 @@ pub struct MemoryPlan {
     /// True when the device cannot hold all components + activations simultaneously, so stages
     /// release each other sequentially (`transformer` released before `text_encoder` and `vae`).
     pub offload_text_encoder: bool,
+    /// With `offload_text_encoder`: the transformer and the VAE stay on the device all the same, because the text encoder fits beside them when it
+    /// passes through layer by layer.
+    pub keep_image_model: bool,
     /// Planner-selected latent-space tile size for VAE decode (`None` = untiled / default threshold).
     pub vae_tile_size: Option<usize>,
     pub planned_width: u32,
@@ -120,9 +128,36 @@ pub struct MemoryPlan {
 }
 
 impl MemoryPlan {
+    /// Peak of an offloaded model whose stages release each other.
+    fn stage_peak(&self) -> u64 {
+        self.text_encoder_bytes
+            .saturating_add(self.text_encoder_act_bytes)
+            .max(self.text_encoder_2_bytes.saturating_add(self.text_encoder_2_act_bytes))
+            .max(self.transformer_bytes.saturating_add(self.transformer_act_bytes))
+            .max(self.vae_bytes.saturating_add(self.vae_act_bytes))
+    }
+
+    /// Decides whether an offloaded model keeps its transformer and VAE on the device. Neither the picture nor the size of the VAE tiles depends on it,
+    /// it only saves uploading them again for every picture.
+    fn keep_if_it_fits(mut self, budget: Option<u64>) -> Self {
+        // An encoder of several GB is in memory one layer at a time: the largest piece is its embedding table (Qwen3-4B: a tenth, T5-XXL: a thirtieth).
+        // The first encoder of FLUX (CLIP) and small models are taken as a whole.
+        let passing = |bytes: u64| if bytes < 1 << 30 { bytes } else { bytes / 8 };
+        let beside = (passing(self.text_encoder_bytes).saturating_add(self.text_encoder_act_bytes))
+            .max(passing(self.text_encoder_2_bytes).saturating_add(self.text_encoder_2_act_bytes))
+            .max(self.transformer_act_bytes)
+            .max(self.vae_act_bytes);
+        let peak = self.transformer_bytes.saturating_add(self.vae_bytes).saturating_add(beside);
+        self.keep_image_model = self.offload_text_encoder && budget.is_some_and(|b| peak <= b);
+        if self.keep_image_model {
+            self.peak_device_bytes = peak.max(self.peak_device_bytes);
+        }
+        self
+    }
+
     /// The plan of a single-file model for another picture size and VAE tile; weights, quantization and offload mode stay.
     fn for_file_size(self, width: u32, height: u32, tile: Option<usize>) -> Self {
-        let edge = |pixels: u32| (u64::from(pixels) / 8).min(tile.unwrap_or(vae::AutoencoderKl::DEFAULT_TILE_SIZE) as u64) * 8;
+        let edge = |pixels: u32| vae::AutoencoderKl::tile_edge(pixels as usize / 8, tile) as u64 * 8;
         let vae_act = if width > 0 && height > 0 {
             (3u64 * 256 + 128).saturating_mul(edge(height).max(1)).saturating_mul(edge(width).max(1)).saturating_mul(4)
         } else {
@@ -478,9 +513,8 @@ fn estimate_vae_act_bytes_from_cfg(
     let scale = 1u64 << channels.len().saturating_sub(1);
     let h_lat = (height as u64) / scale;
     let w_lat = (width as u64) / scale;
-    let tile = tile_size.unwrap_or(vae::AutoencoderKl::DEFAULT_TILE_SIZE) as u64;
-    let mut cur_h = h_lat.min(tile);
-    let mut cur_w = w_lat.min(tile);
+    let mut cur_h = vae::AutoencoderKl::tile_edge(h_lat as usize, tile_size) as u64;
+    let mut cur_w = vae::AutoencoderKl::tile_edge(w_lat as usize, tile_size) as u64;
     let mut prev_c = *channels.last().unwrap();
     let mut peak_elems = 0u64;
     let mut max_im2col_bytes = 0u64;
@@ -715,6 +749,7 @@ pub(crate) fn plan_single_file_memory_from_header(
         total_host_bytes: total_host,
         peak_device_bytes: 0,
         offload_text_encoder: false,
+        keep_image_model: false,
         vae_tile_size: None,
         planned_width: width,
         planned_height: height,
@@ -745,7 +780,7 @@ pub(crate) fn plan_single_file_memory_from_header(
             }
         }
     }
-    plan
+    plan.keep_if_it_fits(dev_budget)
 }
 
 fn estimate_stage_activations(
@@ -840,6 +875,26 @@ pub fn plan_image_memory(
     height: u32,
     max_sequence_length: usize,
 ) -> Result<MemoryPlan, String> {
+    let plan = |device_share: f64| {
+        plan_image_memory_within(dir, requested, device_free_bytes, host_free_bytes, backend, width, height, max_sequence_length, device_share)
+    };
+    // A tenth of the device stays free. Before a picture is refused, even the last plan that fits with less room is better: the estimates are close, and
+    // a device that turns out to be too full reports that as an error as well.
+    plan(0.90).or_else(|_| plan(0.97))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plan_image_memory_within(
+    dir: &Path,
+    requested: Option<WeightQuant>,
+    device_free_bytes: Option<u64>,
+    host_free_bytes: Option<u64>,
+    backend: Option<&dyn Backend>,
+    width: u32,
+    height: u32,
+    max_sequence_length: usize,
+    device_share: f64,
+) -> Result<MemoryPlan, String> {
     if device_free_bytes == Some(0) {
         return Err(format!(
             "image model '{}': device reports 0 bytes free memory",
@@ -857,7 +912,7 @@ pub fn plan_image_memory(
         None => vec![WeightQuant::BF16, WeightQuant::Q8_0, WeightQuant::Q4K],
     };
     let host_budget = host_free_bytes.map(|b| (b as f64 * 0.90) as u64);
-    let dev_budget = device_free_bytes.map(|b| (b as f64 * 0.90) as u64);
+    let dev_budget = device_free_bytes.map(|b| (b as f64 * device_share) as u64);
 
     let te2_dir = dir.join("text_encoder_2");
     let has_te2 = te2_dir.is_dir();
@@ -921,11 +976,13 @@ pub fn plan_image_memory(
                         total_host_bytes: total_host,
                         peak_device_bytes: peak_dev,
                         offload_text_encoder: offload_te,
+                        keep_image_model: false,
                         vae_tile_size: tile,
                         planned_width: width,
                         planned_height: height,
                         planned_max_seq: max_sequence_length,
-                    });
+                    }
+                    .keep_if_it_fits(dev_budget));
                 }
 
                 let gib = |b: u64| b as f64 / (1024.0 * 1024.0 * 1024.0);
@@ -991,6 +1048,8 @@ pub struct StageTimings {
     pub transformer_ms: u64,
     pub vae_ms: u64,
     pub total_ms: u64,
+    /// Transformer passes that the step cache answered (not a time, not part of [`Self::to_json`]).
+    pub steps_reused: u32,
 }
 
 impl StageTimings {
@@ -1033,6 +1092,8 @@ pub struct ImageRequest {
     pub vae: Option<String>,
     /// Per-request LoRA overlays (applied dynamically without mutating base weights).
     pub loras: Vec<lora::LoraSpec>,
+    /// First Block Cache threshold (relative L1 distance, above 0 up to 1). `None` computes every step.
+    pub step_cache: Option<f32>,
 }
 
 impl Default for ImageRequest {
@@ -1055,6 +1116,7 @@ impl Default for ImageRequest {
             text_encoder_2: None,
             vae: None,
             loras: Vec::new(),
+            step_cache: None,
         }
     }
 }
@@ -1077,6 +1139,8 @@ pub struct ImageOutput {
     /// True when the text encoder was kept off-device or freed before denoising to fit memory.
     pub text_encoder_offloaded: bool,
     pub stage_ms: StageTimings,
+    /// Transformer passes answered by the step cache (two passes per step with guidance), 0 without `step_cache`.
+    pub steps_reused: u32,
     pub tensors_loaded: usize,
     pub elapsed_ms: u64,
     /// Exact files/sources resolved and used for this image (transformer, encoders, VAE, tokenizers, LoRAs).
@@ -1105,6 +1169,8 @@ pub trait ImagePipeline: Send + Sync {
     fn device_bytes_held(&self) -> u64 {
         0
     }
+    /// [`MemoryPlan::keep_image_model`] of the plan for the next picture.
+    fn set_keep_image_model(&self, _keep: bool) {}
     /// Drops any accelerator allocations held by this pipeline (used on error recovery / replan).
     fn release_device_state(&self) {}
     fn generate(
@@ -1606,6 +1672,7 @@ impl ImageEngineCache {
                                     }
                                 })
                                 .find(|p| budget.is_none_or(|b| p.peak_device_bytes <= b))
+                                .map(|p| p.keep_if_it_fits(budget))
                         });
                         if let Some(plan) = replanned {
                             let pipeline = Arc::clone(&l.pipeline);
@@ -1706,6 +1773,7 @@ impl ImageEngineCache {
                                         updated.planned_width = width;
                                         updated.planned_height = height;
                                         updated.planned_max_seq = max_sequence_length;
+                                        let updated = updated.keep_if_it_fits(Some(total_budget));
                                         let pipe = Arc::clone(&l.pipeline);
                                         if let Some(lm) = &mut self.loaded {
                                             lm.plan = Some(updated);
@@ -1774,6 +1842,13 @@ pub(crate) fn generate_with_cache_and_memory(
     if req.prompt.trim().is_empty() {
         return Err("prompt is required".to_owned());
     }
+    step_cache::check_threshold(req.step_cache)?;
+    // the plan does not know the step cache: its buffers count as taken
+    let cache_bytes = step_cache::reserve_bytes(req);
+    let mut free_memory = |label: &str| {
+        let (device, host) = free_memory(label);
+        (device.map(|b| b.saturating_sub(cache_bytes).max(1)), host)
+    };
     let model_ref = req
         .model
         .as_deref()
@@ -1830,6 +1905,7 @@ pub(crate) fn generate_with_cache_and_memory(
                 &pipe.linear_layers(),
             )?
         };
+        let mut keep = plan_opt.is_some_and(|p| p.keep_image_model);
         let lora_labels: Vec<String> = active_loras
             .as_ref()
             .map(|s| s.files_loaded.clone())
@@ -1843,11 +1919,16 @@ pub(crate) fn generate_with_cache_and_memory(
                         if let Some(plan) = plan_opt {
                             let held = pipe.device_bytes_held();
                             let total_budget = (df.saturating_add(held) as f64 * 0.90) as u64;
-                            if plan.peak_device_bytes.saturating_add(lora_bytes) > total_budget {
+                            let mut peak = plan.peak_device_bytes;
+                            if keep && peak.saturating_add(lora_bytes) > total_budget {
+                                keep = false;
+                                peak = plan.stage_peak();
+                            }
+                            if peak.saturating_add(lora_bytes) > total_budget {
                                 return Err(format!(
                                     "out of memory: model + LoRA weights need ~{:.2} MiB on device '{label}' (plan {:.2} MiB + LoRA {:.2} MiB), exceeding budget {:.2} MiB",
-                                    plan.peak_device_bytes.saturating_add(lora_bytes) as f64 / (1024.0 * 1024.0),
-                                    plan.peak_device_bytes as f64 / (1024.0 * 1024.0),
+                                    peak.saturating_add(lora_bytes) as f64 / (1024.0 * 1024.0),
+                                    peak as f64 / (1024.0 * 1024.0),
                                     lora_bytes as f64 / (1024.0 * 1024.0),
                                     total_budget as f64 / (1024.0 * 1024.0),
                                 ));
@@ -1863,6 +1944,7 @@ pub(crate) fn generate_with_cache_and_memory(
                 }
             }
         }
+        pipe.set_keep_image_model(keep);
         let mut out = lora::with_active_loras(active_loras, || match acc {
             Some((label, backend_arc)) => pipe.generate(r, Some(backend_arc), label),
             None => pipe.generate(r, None, "cpu"),
@@ -1873,7 +1955,14 @@ pub(crate) fn generate_with_cache_and_memory(
         Ok(out)
     };
     let initial_plan = cache.loaded.as_ref().and_then(|l| l.plan);
-    match run_once(&pipeline, &eff_req, &accel, initial_plan, &mut free_memory) {
+    let mut first = run_once(&pipeline, &eff_req, &accel, initial_plan, &mut free_memory);
+    if eff_req.step_cache.is_some() && first.as_ref().is_err_and(|e| is_oom_error(e)) {
+        // the buffers of the step cache are the only memory that the picture does not need
+        tracing::warn!("image step cache off for this picture: no memory left for its buffers");
+        eff_req.step_cache = None;
+        first = run_once(&pipeline, &eff_req, &accel, initial_plan, &mut free_memory);
+    }
+    match first {
         Ok(out) => Ok(out),
         Err(first_err) if is_oom_error(&first_err) => {
             // Capture current plan details before dropping every device allocation.
@@ -1895,9 +1984,13 @@ pub(crate) fn generate_with_cache_and_memory(
             } else {
                 ((req.height as u64) / 8, (req.width as u64) / 8)
             };
-            let Some((next_offload, next_tile)) =
+            // an image model that stayed on the device goes first, that changes nothing in the picture
+            let next = if maybe_plan.is_some_and(|p| p.keep_image_model) {
+                Some((true, current_tile))
+            } else {
                 next_stricter_plan(current_offload, current_tile, h_lat, w_lat)
-            else {
+            };
+            let Some((next_offload, next_tile)) = next else {
                 return Err(first_err);
             };
             let file_label = pipeline.source_label().to_owned();
@@ -1921,6 +2014,7 @@ pub(crate) fn generate_with_cache_and_memory(
             };
             let retry_plan = maybe_plan.map(|mut p| {
                 p.offload_text_encoder = next_offload;
+                p.keep_image_model = false;
                 p.vae_tile_size = next_tile;
                 let acts = if is_dir {
                     estimate_stage_activations(
@@ -1945,10 +2039,9 @@ pub(crate) fn generate_with_cache_and_memory(
                         quant,
                     )
                 } else {
-                    let t_eff = next_tile.unwrap_or(vae::AutoencoderKl::DEFAULT_TILE_SIZE) as u64;
                     let vae_act = if req.width > 0 && req.height > 0 {
-                        let s_h = (h_lat.min(t_eff) * 8).max(1);
-                        let s_w = (w_lat.min(t_eff) * 8).max(1);
+                        let s_h = (vae::AutoencoderKl::tile_edge(h_lat as usize, next_tile) as u64 * 8).max(1);
+                        let s_w = (vae::AutoencoderKl::tile_edge(w_lat as usize, next_tile) as u64 * 8).max(1);
                         (3u64 * 256 + 128)
                             .saturating_mul(s_h)
                             .saturating_mul(s_w)
@@ -2057,8 +2150,8 @@ mod tests {
             let got = cache.get_or_load_for_size_with(file.to_str().unwrap(), None, "cuda:0", None, edge, edge, seq, |_| (Some(free_mib * MIB), None));
             (got, cache.loaded_plan().unwrap())
         };
-        // the decoder of a 1024 x 1024 picture works in tiles of 64: 300 + 896 MiB, in tiles of 48: 300 + 504 MiB
-        for (edge, seq, free, tile, peak) in [(1024, 256, 1400, None, 1196), (1536, 256, 1000, Some(48), 804), (1536, 512, 1400, None, 1196)] {
+        // the decoder of a 1024 x 1024 picture works in tiles of 68: 300 + 1011 MiB; 1536 x 1536 in tiles of 70: 300 + 1071 MiB, or of 54: 300 + 637 MiB
+        for (edge, seq, free, tile, peak) in [(1024, 256, 1500, None, 1311), (1536, 256, 1100, Some(48), 937), (1536, 512, 1600, None, 1371)] {
             let (got, plan) = request(edge, seq, free);
             let (pipeline, got_tile) = got.unwrap();
             assert!(Arc::ptr_eq(&first, &pipeline), "{edge} seq {seq}: loaded again");

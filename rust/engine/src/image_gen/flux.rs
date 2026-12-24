@@ -25,9 +25,11 @@ use super::clip_encoder::ClipTextEncoder;
 use super::loader::{read_json, ModelIndex, TensorStore};
 use super::ops::{
     apply_complex_rope, gelu_tanh, layer_norm_no_affine, multihead_attention, rms_norm, silu,
-    BackendSession, DeviceState, DeviceTracker, Linear,
+    BackendSession, BlockNorm, DeviceState, DeviceTracker, Linear,
 };
+use super::prompt_cache::PromptCache;
 use super::scheduler::{calculate_shift, default_z_image_sigmas, FlowMatchEulerConfig, FlowMatchEulerScheduler};
+use super::step_cache::{StepCache, FLUX_SLOTS};
 use super::t5_encoder::T5Encoder;
 use super::tokenizer::DiffusersTokenizer;
 use super::vae::AutoencoderKl;
@@ -36,6 +38,7 @@ use super::{random_seed, ImageOutput, ImagePipeline, ImageRequest, StageTimings,
 
 const TIMESTEP_FREQ_DIM: usize = 256;
 const FLUX_NORM_EPS: f32 = 1e-6;
+const FLUX_NORM: BlockNorm<'static> = BlockNorm::Layer { ones_key: "flux.ln_ones" };
 const FLUX_ROPE_THETA: f64 = 10_000.0;
 const DEFAULT_GUIDANCE_DEV: f32 = 3.5;
 
@@ -477,18 +480,10 @@ impl FluxDoubleBlock {
                 .forward_dev(&format!("{p}.norm1_ctx"), temb_silu, 1, &mut m_txt, s)?;
 
             // AdaLayerNormZero for image
-            s.layer_norm_no_affine_dev("flux.ln_ones", img, img_len, d, FLUX_NORM_EPS, &mut ln_img)?;
-            s.slice_vec_dev(&m_img, d, d, &mut sb)?;
-            s.adaln_modulate_dev(&mut n_img, &ln_img, &sb, img_len, d)?;
-            s.slice_vec_dev(&m_img, 0, d, &mut sb)?;
-            s.row_add_broadcast_dev(&mut n_img, &sb, img_len, d)?;
+            s.norm_modulate_dev(FLUX_NORM, img, &m_img, d, Some(0), img_len, d, FLUX_NORM_EPS, &mut ln_img, &mut n_img)?;
 
             // AdaLayerNormZero for text
-            s.layer_norm_no_affine_dev("flux.ln_ones", txt, txt_len, d, FLUX_NORM_EPS, &mut ln_txt)?;
-            s.slice_vec_dev(&m_txt, d, d, &mut sb)?;
-            s.adaln_modulate_dev(&mut n_txt, &ln_txt, &sb, txt_len, d)?;
-            s.slice_vec_dev(&m_txt, 0, d, &mut sb)?;
-            s.row_add_broadcast_dev(&mut n_txt, &sb, txt_len, d)?;
+            s.norm_modulate_dev(FLUX_NORM, txt, &m_txt, d, Some(0), txt_len, d, FLUX_NORM_EPS, &mut ln_txt, &mut n_txt)?;
 
             let (iq_k, ik_k, iv_k) = (format!("{p}.to_q"), format!("{p}.to_k"), format!("{p}.to_v"));
             s.linear_group_dev(
@@ -500,18 +495,6 @@ impl FluxDoubleBlock {
                     (iv_k.as_str(), &self.to_v, &mut iv),
                 ],
             )?;
-            let mut tmp_i = s.scratch_buf("fl_db_qki", img_len * d)?;
-            let r1 = s.rms_norm_dev(&format!("{p}.norm_q"), &self.norm_q, &iq, img_len * h, hd, FLUX_NORM_EPS, &mut tmp_i);
-            if r1.is_ok() {
-                std::mem::swap(&mut iq, &mut tmp_i);
-            }
-            let r2 = r1.and_then(|()| s.rms_norm_dev(&format!("{p}.norm_k"), &self.norm_k, &ik, img_len * h, hd, FLUX_NORM_EPS, &mut tmp_i));
-            if r2.is_ok() {
-                std::mem::swap(&mut ik, &mut tmp_i);
-            }
-            s.return_scratch("fl_db_qki", tmp_i);
-            r2?;
-
             let (tq_k, tk_k, tv_k) = (format!("{p}.add_q"), format!("{p}.add_k"), format!("{p}.add_v"));
             s.linear_group_dev(
                 &n_txt,
@@ -522,27 +505,45 @@ impl FluxDoubleBlock {
                     (tv_k.as_str(), &self.add_v, &mut tv),
                 ],
             )?;
-            let mut tmp_t = s.scratch_buf("fl_db_qkt", txt_len * d)?;
-            let rt1 = s.rms_norm_dev(&format!("{p}.norm_added_q"), &self.norm_added_q, &tq, txt_len * h, hd, FLUX_NORM_EPS, &mut tmp_t);
-            if rt1.is_ok() {
-                std::mem::swap(&mut tq, &mut tmp_t);
-            }
-            let rt2 = rt1.and_then(|()| s.rms_norm_dev(&format!("{p}.norm_added_k"), &self.norm_added_k, &tk, txt_len * h, hd, FLUX_NORM_EPS, &mut tmp_t));
-            if rt2.is_ok() {
-                std::mem::swap(&mut tk, &mut tmp_t);
-            }
-            s.return_scratch("fl_db_qkt", tmp_t);
-            rt2?;
-
-            // Concat [txt, img] on device
-            s.copy_f32_range(&mut jq, 0, &tq, 0, txt_len * d)?;
-            s.copy_f32_range(&mut jq, txt_len * d, &iq, 0, img_len * d)?;
-            s.copy_f32_range(&mut jk, 0, &tk, 0, txt_len * d)?;
-            s.copy_f32_range(&mut jk, txt_len * d, &ik, 0, img_len * d)?;
+            // One sequence [txt, img]; without the kernel for it the parts are normed, joined and rotated one after the other.
             s.copy_f32_range(&mut jv, 0, &tv, 0, txt_len * d)?;
             s.copy_f32_range(&mut jv, txt_len * d, &iv, 0, img_len * d)?;
+            let keys = ["norm_added_q", "norm_added_k", "norm_q", "norm_k"].map(|n| format!("{p}.{n}"));
+            let rope = (rope_key, cos, sin);
+            let t_norms = [(keys[0].as_str(), self.norm_added_q.as_slice()), (keys[1].as_str(), self.norm_added_k.as_slice())];
+            let i_norms = [(keys[2].as_str(), self.norm_q.as_slice()), (keys[3].as_str(), self.norm_k.as_slice())];
+            let joined = s.norm_rope_dev(t_norms, &tq, &tk, rope, 0, txt_len, h, hd, FLUX_NORM_EPS, &mut jq, &mut jk)?
+                && s.norm_rope_dev(i_norms, &iq, &ik, rope, txt_len, img_len, h, hd, FLUX_NORM_EPS, &mut jq, &mut jk)?;
+            if !joined {
+                let mut tmp_i = s.scratch_buf("fl_db_qki", img_len * d)?;
+                let r1 = s.rms_norm_dev(&format!("{p}.norm_q"), &self.norm_q, &iq, img_len * h, hd, FLUX_NORM_EPS, &mut tmp_i);
+                if r1.is_ok() {
+                    std::mem::swap(&mut iq, &mut tmp_i);
+                }
+                let r2 = r1.and_then(|()| s.rms_norm_dev(&format!("{p}.norm_k"), &self.norm_k, &ik, img_len * h, hd, FLUX_NORM_EPS, &mut tmp_i));
+                if r2.is_ok() {
+                    std::mem::swap(&mut ik, &mut tmp_i);
+                }
+                s.return_scratch("fl_db_qki", tmp_i);
+                r2?;
 
-            s.rope_qk_dev(rope_key, cos, sin, &mut jq, &mut jk, u_len, h, h, hd, false)?;
+                let mut tmp_t = s.scratch_buf("fl_db_qkt", txt_len * d)?;
+                let rt1 = s.rms_norm_dev(&format!("{p}.norm_added_q"), &self.norm_added_q, &tq, txt_len * h, hd, FLUX_NORM_EPS, &mut tmp_t);
+                if rt1.is_ok() {
+                    std::mem::swap(&mut tq, &mut tmp_t);
+                }
+                let rt2 = rt1.and_then(|()| s.rms_norm_dev(&format!("{p}.norm_added_k"), &self.norm_added_k, &tk, txt_len * h, hd, FLUX_NORM_EPS, &mut tmp_t));
+                if rt2.is_ok() {
+                    std::mem::swap(&mut tk, &mut tmp_t);
+                }
+                s.return_scratch("fl_db_qkt", tmp_t);
+                rt2?;
+                s.copy_f32_range(&mut jq, 0, &tq, 0, txt_len * d)?;
+                s.copy_f32_range(&mut jq, txt_len * d, &iq, 0, img_len * d)?;
+                s.copy_f32_range(&mut jk, 0, &tk, 0, txt_len * d)?;
+                s.copy_f32_range(&mut jk, txt_len * d, &ik, 0, img_len * d)?;
+                s.rope_qk_dev(rope_key, cos, sin, &mut jq, &mut jk, u_len, h, h, hd, false)?;
+            }
             s.attn_bidirectional_dev(&jq, &jk, &jv, u_len, h, h, hd, &mut j_attn)?;
 
             // Split [txt, img]
@@ -553,11 +554,7 @@ impl FluxDoubleBlock {
             self.to_out.forward_dev(&format!("{p}.to_out"), &i_attn, img_len, &mut i_out, s)?;
             s.slice_vec_dev(&m_img, 2 * d, d, &mut sb)?;
             s.row_gate_residual_dev(img, &i_out, &sb, img_len, d)?;
-            s.layer_norm_no_affine_dev("flux.ln_ones", img, img_len, d, FLUX_NORM_EPS, &mut ln_img)?;
-            s.slice_vec_dev(&m_img, 4 * d, d, &mut sb)?;
-            s.adaln_modulate_dev(&mut n_img, &ln_img, &sb, img_len, d)?;
-            s.slice_vec_dev(&m_img, 3 * d, d, &mut sb)?;
-            s.row_add_broadcast_dev(&mut n_img, &sb, img_len, d)?;
+            s.norm_modulate_dev(FLUX_NORM, img, &m_img, 4 * d, Some(3 * d), img_len, d, FLUX_NORM_EPS, &mut ln_img, &mut n_img)?;
             self.ff0.forward_dev(&format!("{p}.ff0"), &n_img, img_len, &mut i_ff, s)?;
             s.gelu_tanh_dev(&i_ff, img_len * ffd, &mut i_ffa)?;
             self.ff2.forward_dev(&format!("{p}.ff2"), &i_ffa, img_len, &mut i_out, s)?;
@@ -569,11 +566,7 @@ impl FluxDoubleBlock {
                 .forward_dev(&format!("{p}.to_add_out"), &t_attn, txt_len, &mut t_out, s)?;
             s.slice_vec_dev(&m_txt, 2 * d, d, &mut sb)?;
             s.row_gate_residual_dev(txt, &t_out, &sb, txt_len, d)?;
-            s.layer_norm_no_affine_dev("flux.ln_ones", txt, txt_len, d, FLUX_NORM_EPS, &mut ln_txt)?;
-            s.slice_vec_dev(&m_txt, 4 * d, d, &mut sb)?;
-            s.adaln_modulate_dev(&mut n_txt, &ln_txt, &sb, txt_len, d)?;
-            s.slice_vec_dev(&m_txt, 3 * d, d, &mut sb)?;
-            s.row_add_broadcast_dev(&mut n_txt, &sb, txt_len, d)?;
+            s.norm_modulate_dev(FLUX_NORM, txt, &m_txt, 4 * d, Some(3 * d), txt_len, d, FLUX_NORM_EPS, &mut ln_txt, &mut n_txt)?;
             self.ff_ctx0
                 .forward_dev(&format!("{p}.ff_ctx0"), &n_txt, txt_len, &mut t_ff, s)?;
             s.gelu_tanh_dev(&t_ff, txt_len * ffd, &mut t_ffa)?;
@@ -728,12 +721,9 @@ impl FluxSingleBlock {
         let run = (|| -> Result<(), String> {
             self.norm_lin
                 .forward_dev(&format!("{p}.norm"), temb_silu, 1, &mut mod_buf, s)?;
-            s.layer_norm_no_affine_dev("flux.ln_ones", x, u_len, d, FLUX_NORM_EPS, &mut ln)?;
-            s.slice_vec_dev(&mod_buf, d, d, &mut sb)?;
-            s.adaln_modulate_dev(&mut nx, &ln, &sb, u_len, d)?;
-            s.slice_vec_dev(&mod_buf, 0, d, &mut sb)?;
-            s.row_add_broadcast_dev(&mut nx, &sb, u_len, d)?;
+            s.norm_modulate_dev(FLUX_NORM, x, &mod_buf, d, Some(0), u_len, d, FLUX_NORM_EPS, &mut ln, &mut nx)?;
 
+            let (nqk, nkk) = (format!("{p}.norm_q"), format!("{p}.norm_k"));
             let (mlpk, qk, kk, vk) = (
                 format!("{p}.proj_mlp"),
                 format!("{p}.to_q"),
@@ -750,25 +740,40 @@ impl FluxSingleBlock {
                     (vk.as_str(), &self.to_v, &mut v),
                 ],
             )?;
-            s.gelu_tanh_dev(&mlp, u_len * self.mlp_dim, &mut mlp_a)?;
-            let mut tmp = s.scratch_buf("fl_sb_qk", u_len * d)?;
-            let r1 = s.rms_norm_dev(&format!("{p}.norm_q"), &self.norm_q, &q, u_len * h, hd, FLUX_NORM_EPS, &mut tmp);
-            if r1.is_ok() {
-                std::mem::swap(&mut q, &mut tmp);
+            let norms = [(nqk.as_str(), self.norm_q.as_slice()), (nkk.as_str(), self.norm_k.as_slice())];
+            let rope = (rope_key, cos, sin);
+            let mut rq = s.scratch_buf("fl_sb_rq", u_len * d)?;
+            let mut rk = match s.scratch_buf("fl_sb_rk", u_len * d) {
+                Ok(b) => b,
+                Err(e) => {
+                    s.return_scratch("fl_sb_rq", rq);
+                    return Err(e);
+                }
+            };
+            let done = s.norm_rope_dev(norms, &q, &k, rope, 0, u_len, h, hd, FLUX_NORM_EPS, &mut rq, &mut rk);
+            if done == Ok(true) {
+                std::mem::swap(&mut q, &mut rq);
+                std::mem::swap(&mut k, &mut rk);
             }
-            let r2 = r1.and_then(|()| s.rms_norm_dev(&format!("{p}.norm_k"), &self.norm_k, &k, u_len * h, hd, FLUX_NORM_EPS, &mut tmp));
-            if r2.is_ok() {
-                std::mem::swap(&mut k, &mut tmp);
+            s.return_scratch("fl_sb_rq", rq);
+            s.return_scratch("fl_sb_rk", rk);
+            if !done? {
+                let mut tmp = s.scratch_buf("fl_sb_qk", u_len * d)?;
+                let r1 = s.rms_norm_dev(&nqk, &self.norm_q, &q, u_len * h, hd, FLUX_NORM_EPS, &mut tmp);
+                if r1.is_ok() {
+                    std::mem::swap(&mut q, &mut tmp);
+                }
+                let r2 = r1.and_then(|()| s.rms_norm_dev(&nkk, &self.norm_k, &k, u_len * h, hd, FLUX_NORM_EPS, &mut tmp));
+                if r2.is_ok() {
+                    std::mem::swap(&mut k, &mut tmp);
+                }
+                s.return_scratch("fl_sb_qk", tmp);
+                r2?;
+                s.rope_qk_dev(rope_key, cos, sin, &mut q, &mut k, u_len, h, h, hd, false)?;
             }
-            s.return_scratch("fl_sb_qk", tmp);
-            r2?;
-            s.rope_qk_dev(rope_key, cos, sin, &mut q, &mut k, u_len, h, h, hd, false)?;
             s.attn_bidirectional_dev(&q, &k, &v, u_len, h, h, hd, &mut attn)?;
 
-            for r in 0..u_len {
-                s.copy_f32_range(&mut cat, r * cat_dim, &attn, r * d, d)?;
-                s.copy_f32_range(&mut cat, r * cat_dim + d, &mlp_a, r * self.mlp_dim, self.mlp_dim)?;
-            }
+            s.concat_gelu_dev(&attn, &mlp, u_len, d, self.mlp_dim, &mut mlp_a, &mut cat)?;
             self.proj_out
                 .forward_dev(&format!("{p}.proj_out"), &cat, u_len, &mut out, s)?;
             s.slice_vec_dev(&mod_buf, 2 * d, d, &mut sb)?;
@@ -1501,7 +1506,7 @@ impl FluxTransformer {
             let ids = build_flux_ids(txt_len, h_p, w_p);
             let (cos, sin) = build_flux_rope(&ids, FLUX_ROPE_THETA, self.config.axes_dims_rope);
             let rope_key = format!("flux.rope.{h_p}x{w_p}.t{txt_len}");
-            let res = self.forward_step_dev(hidden_states, h_p * w_p, timestep_norm, &prep, &rope_key, &cos, &sin, s);
+            let res = self.forward_step_dev(hidden_states, h_p * w_p, timestep_norm, &prep, &rope_key, &cos, &sin, None, s);
             s.free_buf(prep.txt_dev);
             s.free_buf(prep.base_cond_dev);
             return res;
@@ -1515,6 +1520,7 @@ impl FluxTransformer {
             pooled_projections,
             timestep_norm,
             guidance,
+            None,
         )
     }
 
@@ -1529,6 +1535,7 @@ impl FluxTransformer {
         pooled_projections: &[f32],
         timestep_norm: f32,
         guidance: Option<f32>,
+        mut cache: Option<&mut StepCache>,
     ) -> Result<Vec<f32>, String> {
         let cfg = &self.config;
         let d = cfg.inner_dim();
@@ -1556,15 +1563,30 @@ impl FluxTransformer {
         let ids = build_flux_ids(txt_len, h_p, w_p);
         let (cos, sin) = build_flux_rope(&ids, FLUX_ROPE_THETA, cfg.axes_dims_rope);
 
-        for block in &self.transformer_blocks {
+        let mut reuse = false;
+        for (i, block) in self.transformer_blocks.iter().enumerate() {
+            if let (0, Some(c)) = (i, cache.as_deref_mut()) {
+                c.before_first_block_cpu(&img);
+            }
             block.forward_cpu(&mut img, &mut txt, img_len, txt_len, &temb_silu, cfg, &cos, &sin)?;
+            if let (0, Some(c)) = (i, cache.as_deref_mut()) {
+                reuse = c.after_first_block_cpu(&img, img_len * d);
+                if reuse {
+                    break;
+                }
+            }
         }
 
         let mut unified = Vec::with_capacity(u_len * d);
         unified.extend_from_slice(&txt);
         unified.extend_from_slice(&img);
-        for block in &self.single_transformer_blocks {
-            block.forward_cpu(&mut unified, u_len, &temb_silu, cfg, &cos, &sin)?;
+        if !reuse {
+            for block in &self.single_transformer_blocks {
+                block.forward_cpu(&mut unified, u_len, &temb_silu, cfg, &cos, &sin)?;
+            }
+        }
+        if let Some(c) = cache {
+            c.finish_cpu(&mut unified[txt_len * d..], reuse);
         }
         let final_img = &unified[txt_len * d..];
         let norm_m = self.norm_out_lin.forward(&temb_silu, 1)?;
@@ -1654,6 +1676,7 @@ impl FluxTransformer {
         rope_key: &str,
         cos: &[f32],
         sin: &[f32],
+        mut cache: Option<&mut StepCache>,
         s: &mut BackendSession<'_>,
     ) -> Result<Vec<f32>, String> {
         let cfg = &self.config;
@@ -1675,7 +1698,6 @@ impl FluxTransformer {
         let mut final_img = s.scratch_buf("fl_fimg", img_len * d)?;
         let mut ln_out = s.scratch_buf("fl_lno", img_len * d)?;
         let mut mod_out = s.scratch_buf("fl_modo", 2 * d)?;
-        let mut sb = s.scratch_buf("fl_out_sb", d)?;
         let mut temb_silu = s.scratch_buf("fl_tsilu", d)?;
         let mut out_h = s.scratch_buf("fl_outh", img_len * d)?;
         let mut proj_dev = s.scratch_buf("fl_proj", img_len * cfg.out_channels)?;
@@ -1691,7 +1713,11 @@ impl FluxTransformer {
             s.free_buf(temb);
             r_silu?;
 
-            for block in &self.transformer_blocks {
+            let mut reuse = false;
+            for (i, block) in self.transformer_blocks.iter().enumerate() {
+                if let (0, Some(c)) = (i, cache.as_deref_mut()) {
+                    c.before_first_block(s, &img_dev, img_len * d)?;
+                }
                 block.forward_dev(
                     &mut img_dev,
                     &mut txt_dev,
@@ -1704,23 +1730,31 @@ impl FluxTransformer {
                     sin,
                     s,
                 )?;
+                if let (0, Some(c)) = (i, cache.as_deref_mut()) {
+                    reuse = c.after_first_block(s, &img_dev, img_len * d, img_len * d)?;
+                    if reuse {
+                        break;
+                    }
+                }
             }
 
-            s.copy_f32_range(&mut u_dev, 0, &txt_dev, 0, txt_len * d)?;
-            s.copy_f32_range(&mut u_dev, txt_len * d, &img_dev, 0, img_len * d)?;
-            for block in &self.single_transformer_blocks {
-                block.forward_dev(&mut u_dev, u_len, &temb_silu, cfg, rope_key, cos, sin, s)?;
+            if reuse {
+                s.copy_f32_range(&mut final_img, 0, &img_dev, 0, img_len * d)?;
+            } else {
+                s.copy_f32_range(&mut u_dev, 0, &txt_dev, 0, txt_len * d)?;
+                s.copy_f32_range(&mut u_dev, txt_len * d, &img_dev, 0, img_len * d)?;
+                for block in &self.single_transformer_blocks {
+                    block.forward_dev(&mut u_dev, u_len, &temb_silu, cfg, rope_key, cos, sin, s)?;
+                }
+                s.slice_vec_dev(&u_dev, txt_len * d, img_len * d, &mut final_img)?;
             }
-
-            s.slice_vec_dev(&u_dev, txt_len * d, img_len * d, &mut final_img)?;
+            if let Some(c) = cache {
+                c.finish(s, &mut final_img, img_len * d, reuse)?;
+            }
             self.norm_out_lin
                 .forward_dev("flux.norm_out", &temb_silu, 1, &mut mod_out, s)?;
-            s.layer_norm_no_affine_dev("flux.ln_ones", &final_img, img_len, d, FLUX_NORM_EPS, &mut ln_out)?;
             // AdaLayerNormContinuous order: scale, shift.
-            s.slice_vec_dev(&mod_out, 0, d, &mut sb)?;
-            s.adaln_modulate_dev(&mut out_h, &ln_out, &sb, img_len, d)?;
-            s.slice_vec_dev(&mod_out, d, d, &mut sb)?;
-            s.row_add_broadcast_dev(&mut out_h, &sb, img_len, d)?;
+            s.norm_modulate_dev(FLUX_NORM, &final_img, &mod_out, 0, Some(d), img_len, d, FLUX_NORM_EPS, &mut ln_out, &mut out_h)?;
             self.proj_out
                 .forward_dev("flux.proj_out", &out_h, img_len, &mut proj_dev, s)?;
             s.download_f32(&proj_dev, img_len * cfg.out_channels)
@@ -1734,7 +1768,6 @@ impl FluxTransformer {
         s.return_scratch("fl_fimg", final_img);
         s.return_scratch("fl_lno", ln_out);
         s.return_scratch("fl_modo", mod_out);
-        s.return_scratch("fl_out_sb", sb);
         s.return_scratch("fl_tsilu", temb_silu);
         s.return_scratch("fl_outh", out_h);
         s.return_scratch("fl_proj", proj_dev);
@@ -1762,6 +1795,9 @@ pub struct FluxPipeline {
     model_id: String,
     weight_quant: WeightQuant,
     offload_text_encoder: bool,
+    keep_image_model: std::sync::atomic::AtomicBool,
+    /// Pooled CLIP output and T5 hidden states of the last prompts.
+    prompts: PromptCache<(Vec<f32>, Vec<f32>)>,
     pub tokenizer: DiffusersTokenizer,
     pub tokenizer_2: DiffusersTokenizer,
     pub text_encoder: ClipTextEncoder,
@@ -1806,6 +1842,8 @@ impl FluxPipeline {
             model_id,
             weight_quant,
             offload_text_encoder,
+            keep_image_model: std::sync::atomic::AtomicBool::new(false),
+            prompts: PromptCache::new(),
             tokenizer,
             tokenizer_2,
             text_encoder,
@@ -1883,6 +1921,11 @@ impl FluxPipeline {
         freed
     }
 
+    /// The transformer and the VAE stay on the device while the text encoder passes through layer by layer (only with `offload_text_encoder`).
+    fn keeps_image_model(&self) -> bool {
+        self.offload_text_encoder && self.keep_image_model.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// Runs the full FLUX.1 pipeline returning `(width, height, pixels_nchw, seed, fallbacks, stage_ms)`.
     #[allow(clippy::type_complexity)]
     pub fn generate_pixels_detailed(
@@ -1941,42 +1984,57 @@ impl FluxPipeline {
                 .encode_prompt_checked(&req.prompt, req.max_sequence_length, false, false)?;
             let tokenize_ms = t_tok.elapsed().as_millis() as u64;
 
-            // 2. Text encoders (CLIP-L pooled + T5-XXL hidden states). When offloaded, release
-            // transformer/vae first so request #2 never holds encoders + transformer together.
+            // 2. Text encoders (CLIP-L pooled + T5-XXL hidden states), unless the prompt was one of the last. When offloaded, release
+            // transformer/vae first so request #2 never holds encoders + transformer together, or pass T5 through beside them.
             let t_te = Instant::now();
-            if self.offload_text_encoder {
+            let evict = self.offload_text_encoder && !self.keeps_image_model();
+            if let Some(s) = session.as_mut().filter(|_| evict) {
+                let _ = s.release_prefix("flux.");
+                let _ = s.release_prefix("vae.");
+                let _ = s.release_scratch_prefix("vae_");
+            }
+            let text_device = if session.is_some() { device_label } else { "cpu" };
+            let text_key = [&clip_tok.input_ids[..], &t5_tok.input_ids[..]];
+            let text = if let Some(known) = self.prompts.get(text_device, &text_key) {
+                known
+            } else {
                 if let Some(s) = session.as_mut() {
-                    let _ = s.release_prefix("flux.");
-                    let _ = s.release_prefix("vae.");
-                    let _ = s.release_scratch_prefix("vae_");
+                    s.set_pass_through(self.keeps_image_model());
                 }
-            }
-            let pooled = self
-                .text_encoder
-                .encode_pooled_with_session(&clip_tok.input_ids, session.as_mut())?;
-            if let Some(s) = session.as_mut() {
-                let _ = s.release_scratch_prefix("clip_");
-                let _ = s.release_scratch_prefix("half_range.");
-                if self.offload_text_encoder {
-                    let _ = s.release_prefix("text_encoder.");
-                } else if !s.shares_host_memory() && !tracker_needs_host_weights(&tracker) {
-                    let _ = self.text_encoder.release_host_weights();
-                    self.te_host_released.store(true, std::sync::atomic::Ordering::Relaxed);
+                let pooled = self
+                    .text_encoder
+                    .encode_pooled_with_session(&clip_tok.input_ids, session.as_mut())?;
+                if let Some(s) = session.as_mut() {
+                    let _ = s.release_scratch_prefix("clip_");
+                    let _ = s.release_scratch_prefix("half_range.");
+                    if self.offload_text_encoder {
+                        let _ = s.release_prefix("text_encoder.");
+                    } else if !s.shares_host_memory() && !tracker_needs_host_weights(&tracker) {
+                        let _ = self.text_encoder.release_host_weights();
+                        self.te_host_released.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
                 }
-            }
-            let t5_embeds = self
-                .text_encoder_2
-                .encode_with_session(&t5_tok.input_ids, session.as_mut())?;
-            if let Some(s) = session.as_mut() {
-                let _ = s.release_scratch_prefix("t5_");
-                let _ = s.release_scratch_prefix("half_range.");
-                if self.offload_text_encoder {
-                    let _ = s.release_prefix("text_encoder_2.");
-                } else if !s.shares_host_memory() && !tracker_needs_host_weights(&tracker) {
-                    let _ = self.text_encoder_2.release_host_weights();
-                    self.te2_host_released.store(true, std::sync::atomic::Ordering::Relaxed);
+                let t5_embeds = self
+                    .text_encoder_2
+                    .encode_with_session(&t5_tok.input_ids, session.as_mut())?;
+                if let Some(s) = session.as_mut() {
+                    let _ = s.release_scratch_prefix("t5_");
+                    let _ = s.release_scratch_prefix("half_range.");
+                    if self.offload_text_encoder {
+                        let _ = s.release_prefix("text_encoder_2.");
+                    } else if !s.shares_host_memory() && !tracker_needs_host_weights(&tracker) {
+                        let _ = self.text_encoder_2.release_host_weights();
+                        self.te2_host_released.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
                 }
-            }
+                let text = Arc::new((pooled, t5_embeds));
+                // (a result that needed the CPU has to be reported again next time)
+                if tracker.lock().is_ok_and(|t| t.cpu_fallbacks.is_empty()) {
+                    self.prompts.put(text_device, &text_key, Arc::clone(&text), (text.0.len() + text.1.len()) * 4);
+                }
+                text
+            };
+            let (pooled, t5_embeds) = (&text.0, &text.1);
             let text_encoder_ms = t_te.elapsed().as_millis() as u64;
 
             // 3. Initial latents & pack into [H_lat/2 * W_lat/2, C_lat * 4]
@@ -2013,6 +2071,7 @@ impl FluxPipeline {
             let raw_sigmas = default_z_image_sigmas(req.steps as usize);
             scheduler.set_timesteps(&raw_sigmas, mu)?;
             let timesteps = scheduler.timesteps.clone();
+            let mut cache = StepCache::new(req.step_cache, FLUX_SLOTS);
             let guidance = if self.transformer.config.guidance_embeds {
                 Some(if req.cfg_scale > 0.0 {
                     req.cfg_scale
@@ -2027,7 +2086,7 @@ impl FluxPipeline {
             if let Some(s) = session.as_mut() {
                 let prep = self
                     .transformer
-                    .prepare_prompt_dev(&t5_embeds, txt_len, &pooled, guidance, s)?;
+                    .prepare_prompt_dev(t5_embeds, txt_len, pooled, guidance, s)?;
                 let ids = build_flux_ids(txt_len, h_p, w_p);
                 let (cos, sin) =
                     build_flux_rope(&ids, FLUX_ROPE_THETA, self.transformer.config.axes_dims_rope);
@@ -2043,6 +2102,7 @@ impl FluxPipeline {
                             &rope_key,
                             &cos,
                             &sin,
+                            cache.as_mut(),
                             s,
                         )?;
                         if step_idx == 0
@@ -2066,23 +2126,25 @@ impl FluxPipeline {
                         &packed,
                         h_p,
                         w_p,
-                        &t5_embeds,
+                        t5_embeds,
                         txt_len,
-                        &pooled,
+                        pooled,
                         t / 1000.0,
                         guidance,
+                        cache.as_mut(),
                     )?;
                     packed = scheduler.step(&pred, step_idx, &packed)?;
                 }
             }
             let transformer_ms = t_tr.elapsed().as_millis() as u64;
+            let steps_reused = cache.as_ref().map_or(0, StepCache::reused);
 
             // 5. Unpack & VAE decode (reusing AutoencoderKL)
             let t_vae = Instant::now();
             if let Some(s) = session.as_mut() {
                 let _ = s.release_scratch_prefix("fl_");
                 let _ = s.release_scratch_prefix("half_range.");
-                if self.offload_text_encoder {
+                if evict {
                     let _ = s.release_prefix("flux.");
                 }
             }
@@ -2106,6 +2168,7 @@ impl FluxPipeline {
                 transformer_ms,
                 vae_ms,
                 total_ms: t_total.elapsed().as_millis() as u64,
+                steps_reused,
             };
             Ok((out_w as u32, out_h as u32, pixels, seed, stage_ms))
         })();
@@ -2116,6 +2179,7 @@ impl FluxPipeline {
             } else if let Some(st) = dev_guard.as_mut() {
                 let _ = st.release_prefix("lora.");
                 let _ = st.release_all_scratch();
+                st.reclaim_lost();
                 st.end_request();
                 if super::is_oom_error(err) {
                     let te_gone = self.te_host_released.load(std::sync::atomic::Ordering::Relaxed);
@@ -2172,6 +2236,10 @@ impl ImagePipeline for FluxPipeline {
         &self.source_label
     }
 
+    fn set_keep_image_model(&self, keep: bool) {
+        self.keep_image_model.store(keep, std::sync::atomic::Ordering::Relaxed);
+    }
+
     fn tensors_loaded(&self) -> usize {
         self.total_tensors
     }
@@ -2221,6 +2289,7 @@ impl ImagePipeline for FluxPipeline {
             cpu_fallbacks,
             text_encoder_offloaded: self.offload_text_encoder,
             elapsed_ms: stage_ms.total_ms,
+            steps_reused: stage_ms.steps_reused,
             stage_ms,
             tensors_loaded: self.total_tensors,
             files_used: self.files_used.clone(),

@@ -629,6 +629,40 @@ curl -s http://127.0.0.1:8000/v1/images/embeddings \
   -d '{"image_url":"data:image/png;base64,iVBORw0KGgo…"}'
 ```
 
+## POST /v1/images/generations
+
+Draws pictures with a diffusion model (Z-Image-Turbo, FLUX.1 schnell and dev). The model is loaded by the first request and stays loaded.
+
+| Field | Default | Meaning |
+|---|---|---|
+| `prompt` | required | Text of the picture |
+| `model` | required | Diffusers directory, Hugging Face repo id, or a `.safetensors` / `.gguf` file (path, `owner/repo:path/to/file`, `hf://owner/repo/path/to/file`) |
+| `size` | `1024x1024` | Width x height |
+| `steps` | 8 | Denoising steps, 1 to 64 |
+| `cfg_scale` | 0 | Guidance: a second pass per step with `negative_prompt` (Z-Image), the guidance embedding (FLUX.1 dev) |
+| `negative_prompt` | empty | Used with `cfg_scale` above 0 |
+| `seed` | random | The answer contains the seed that was used |
+| `n` | 1 | Number of pictures, 1 to 4, with the seeds `seed`, `seed + 1`, ... |
+| `quant` | automatic | `f32`, `bf16`, `q8_0` or `q4_k` for the weights; automatic takes the best one that fits into the free memory |
+| `max_sequence_length` | 512 | Longest prompt in tokens |
+| `text_encoder`, `text_encoder_2`, `vae` | known defaults | Separate files for a single-file model |
+| `loras` | none | Paths, or objects with `path` and `strength` |
+| `step_cache` | off | Threshold of the step cache, above 0 up to 1, see below |
+| `response_format` | `b64_json` | `url` leaves the picture data out of the answer |
+
+Besides the picture an entry of `data` reports `device`, `weight_quant`, `files_used`, `cpu_fallbacks`, the time of each stage in `stage_ms`
+and `steps_reused`.
+
+### Step cache
+
+With `step_cache` the first transformer block of every step runs and is compared with the last fully computed step (relative L1 distance of its
+residual). At or below the threshold the other blocks are skipped and their last result is added again. This is the First Block Cache of
+diffusers with the same meaning of the threshold; the tests compare pictures and skipped steps with diffusers. The picture changes, so it is off
+unless a request asks for it. It helps with many steps (FLUX.1 dev with 20 to 50); the few steps of a distilled model such as Z-Image-Turbo or
+FLUX.1 schnell differ too much from each other. `steps_reused` counts the skipped passes, with guidance there are two passes per step. The cache
+needs memory for three tensors of the hidden states per pass (up to 230 MB per pass at 1024x1024); without that memory the picture is drawn
+without it and `steps_reused` is 0.
+
 ## POST /tokenize
 
 Request: `content` (string, required), `add_special` (boolean).

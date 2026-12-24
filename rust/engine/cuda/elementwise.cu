@@ -257,9 +257,143 @@ __global__ void kv_write_q8_kernel(const float *src, uint16_t *pool, const int32
     }
 }
 
+// The norm of an image block together with the step behind it, in one pass over the memory. Every block takes NT_ROWS rows, so the vectors that belong to
+// the columns (weight, scale, shift, gate) are read and the tanh is computed once for all of them.
+//   THEN 0: out = norm(x) * (1 + a) + b      THEN 1: out += tanh(a) * norm(x)
+// norm: x * w / rms, or with LN (x - mean) / std without weights.
+constexpr int NT_ROWS = 8;
+static __device__ __forceinline__ float nt_tanh(float v) {  // to float precision, see tanh_precise in api.cu
+    const float e = expm1f(2.0f * fminf(fmaxf(v, -9.0f), 9.0f));
+    return e / (e + 2.0f);
+}
+template <int PER, bool LN, int THEN>
+__global__ void __launch_bounds__(256) norm_then_kernel(const float4 *__restrict__ x, const float4 *__restrict__ w, const float4 *__restrict__ a,
+                                                        const float4 *__restrict__ b, float4 *out, int rows, int cols4, float eps, float inv_cols) {
+    __shared__ float scratch[32];
+    float4 f[PER], add[PER];  // factor and offset of the columns of this thread
+#pragma unroll
+    for (int i = 0; i < PER; i++) {
+        const int c = threadIdx.x + i * 256;
+        f[i] = add[i] = make_float4(0.f, 0.f, 0.f, 0.f);
+        if (c >= cols4) continue;
+        const float4 g = a[c];
+        f[i] = THEN == 1 ? make_float4(nt_tanh(g.x), nt_tanh(g.y), nt_tanh(g.z), nt_tanh(g.w)) : make_float4(1.f + g.x, 1.f + g.y, 1.f + g.z, 1.f + g.w);
+        if (!LN) {
+            const float4 k = w[c];
+            f[i] = make_float4(f[i].x * k.x, f[i].y * k.y, f[i].z * k.z, f[i].w * k.w);
+        }
+        if (THEN == 0 && b) add[i] = b[c];
+    }
+    for (int r = blockIdx.x * NT_ROWS; r < rows && r < (int)(blockIdx.x + 1) * NT_ROWS; r++) {
+        const float4 *xr = x + (size_t)r * cols4;
+        float4 *orow = out + (size_t)r * cols4;
+        float4 v[PER];
+        float sum = 0.f;
+#pragma unroll
+        for (int i = 0; i < PER; i++) {
+            const int c = threadIdx.x + i * 256;
+            v[i] = c < cols4 ? xr[c] : make_float4(0.f, 0.f, 0.f, 0.f);
+            if (LN) sum += v[i].x + v[i].y + v[i].z + v[i].w;
+            else sum = fmaf(v[i].x, v[i].x, fmaf(v[i].y, v[i].y, fmaf(v[i].z, v[i].z, fmaf(v[i].w, v[i].w, sum))));
+        }
+        float total = block_sum(sum, scratch);  // (it waits for all threads before it writes: the scratch of the last row is free then)
+        if (LN) {
+            const float mean = total * inv_cols;
+            sum = 0.f;
+#pragma unroll
+            for (int i = 0; i < PER; i++) {
+                if (threadIdx.x + i * 256 >= cols4) continue;
+                v[i] = make_float4(v[i].x - mean, v[i].y - mean, v[i].z - mean, v[i].w - mean);
+                sum = fmaf(v[i].x, v[i].x, fmaf(v[i].y, v[i].y, fmaf(v[i].z, v[i].z, fmaf(v[i].w, v[i].w, sum))));
+            }
+            total = block_sum(sum, scratch);
+        }
+        const float inv = 1.0f / sqrtf(total * inv_cols + eps);
+#pragma unroll
+        for (int i = 0; i < PER; i++) {
+            const int c = threadIdx.x + i * 256;
+            if (c >= cols4) continue;
+            const float4 o = THEN == 1 ? orow[c] : add[i];
+            orow[c] = make_float4(fmaf(v[i].x * inv, f[i].x, o.x), fmaf(v[i].y * inv, f[i].y, o.y), fmaf(v[i].z * inv, f[i].z, o.z),
+                                  fmaf(v[i].w * inv, f[i].w, o.w));
+        }
+    }
+}
+
+// RMS norm of every head vector (at most 128 values) and its rotation in adjacent pairs: one warp per vector.
+__global__ void __launch_bounds__(256) norm_rope_kernel(const float4 *__restrict__ x, const float4 *__restrict__ w, float4 *__restrict__ out,
+                                                        const int32_t *__restrict__ pos, const float2 *__restrict__ cs, const float2 *__restrict__ sn,
+                                                        size_t vectors, int heads, int dim4, float eps, float inv_dim) {
+    const int lane = threadIdx.x & 31;
+    const bool in = lane < dim4;
+    const float4 g = in ? w[lane] : make_float4(0.f, 0.f, 0.f, 0.f);
+    for (size_t i = (size_t)blockIdx.x * 8 + (threadIdx.x >> 5); i < vectors; i += (size_t)gridDim.x * 8) {
+        const float4 v = in ? x[i * dim4 + lane] : make_float4(0.f, 0.f, 0.f, 0.f);
+        const float total = warp_sum(fmaf(v.x, v.x, fmaf(v.y, v.y, fmaf(v.z, v.z, v.w * v.w))));
+        const float inv = 1.0f / sqrtf(total * inv_dim + eps);
+        if (!in) continue;
+        const size_t t = (size_t)pos[i / heads] * dim4 + lane;
+        const float2 c = cs[t], s = sn[t];
+        float4 o;
+        rope_pair(v.x * (inv * g.x), v.y * (inv * g.y), c.x, s.x, o.x, o.y);
+        rope_pair(v.z * (inv * g.z), v.w * (inv * g.w), c.y, s.y, o.z, o.w);
+        out[i * dim4 + lane] = o;
+    }
+}
+
+// out[r] = [a[r], gelu_tanh(b[r])]
+__global__ void concat_gelu_kernel(const float4 *__restrict__ a, const float4 *__restrict__ b, float4 *__restrict__ out, size_t rows, int a4, int b4) {
+    const int cols = a4 + b4;
+    const size_t total = rows * cols;
+    for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < total; i += (size_t)gridDim.x * blockDim.x) {
+        const size_t r = i / cols;
+        const int c = (int)(i - r * cols);
+        if (c < a4) {
+            out[i] = a[r * a4 + c];
+        } else {
+            const float4 v = b[r * b4 + (c - a4)];
+            out[i] = make_float4(fllm_glu(v.x, 1.f, 1), fllm_glu(v.y, 1.f, 1), fllm_glu(v.z, 1.f, 1),
+                                 fllm_glu(v.w, 1.f, 1));
+        }
+    }
+}
+
 static unsigned grid_for(size_t n, int block) {
     size_t g = (n + block - 1) / block;
     return (unsigned)(g > 65535 ? 65535 : (g == 0 ? 1 : g));
+}
+
+// (-1: operands that the vector kernels do not take, nothing was launched)
+int fllm_norm_then_launch(cudaStream_t s, const float *x, const float *w, const float *a, const float *b, float *out, int rows, int cols, float eps,
+                          bool layer_norm, bool tanh_gate) {
+    if (rows <= 0) return 0;
+    const uintptr_t all = reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(w) | reinterpret_cast<uintptr_t>(a) | reinterpret_cast<uintptr_t>(b) |
+                          reinterpret_cast<uintptr_t>(out);
+    if (all % 16 != 0 || cols % 4 != 0 || cols > 4096 || (!layer_norm && !w)) return -1;
+#define FLLM_NORM_THEN(LN, THEN)                                                                                                                            \
+    norm_then_kernel<4, LN, THEN><<<(rows + NT_ROWS - 1) / NT_ROWS, 256, 0, s>>>(reinterpret_cast<const float4 *>(x), reinterpret_cast<const float4 *>(w), \
+                                                                                 reinterpret_cast<const float4 *>(a), reinterpret_cast<const float4 *>(b), \
+                                                                                 reinterpret_cast<float4 *>(out), rows, cols / 4, eps, 1.0f / (float)cols)
+    if (layer_norm) { if (tanh_gate) FLLM_NORM_THEN(true, 1); else FLLM_NORM_THEN(true, 0); }
+    else { if (tanh_gate) FLLM_NORM_THEN(false, 1); else FLLM_NORM_THEN(false, 0); }
+#undef FLLM_NORM_THEN
+    return fllm_check_launch(tanh_gate ? "norm+gate" : "norm+modulate");
+}
+int fllm_norm_rope_launch(cudaStream_t s, const float *x, const float *w, float *out, const int32_t *pos, const float *cs, const float *sn, int rows,
+                          int heads, int dim, float eps) {
+    if (rows <= 0) return 0;
+    const size_t vectors = (size_t)rows * heads;
+    norm_rope_kernel<<<grid_for(vectors, 8), 256, 0, s>>>(reinterpret_cast<const float4 *>(x), reinterpret_cast<const float4 *>(w), reinterpret_cast<float4 *>(out),
+                                                          pos, reinterpret_cast<const float2 *>(cs), reinterpret_cast<const float2 *>(sn), vectors, heads,
+                                                          dim / 4, eps, 1.0f / (float)dim);
+    return fllm_check_launch("norm+rope");
+}
+int fllm_concat_gelu_launch(cudaStream_t s, const float *a, const float *b, float *out, int rows, int a_cols, int b_cols) {
+    if (rows <= 0) return 0;
+    if ((reinterpret_cast<uintptr_t>(a) | reinterpret_cast<uintptr_t>(b) | reinterpret_cast<uintptr_t>(out)) % 16 != 0 || a_cols % 4 != 0 || b_cols % 4 != 0) return -1;
+    concat_gelu_kernel<<<grid_for((size_t)rows * (a_cols + b_cols) / 4, 256), 256, 0, s>>>(reinterpret_cast<const float4 *>(a), reinterpret_cast<const float4 *>(b),
+                                                                                          reinterpret_cast<float4 *>(out), (size_t)rows, a_cols / 4, b_cols / 4);
+    return fllm_check_launch("concat+gelu");
 }
 
 int fllm_rms_norm_launch(cudaStream_t s, const float *x, const float *w, float *out, int rows, int cols, float eps) {

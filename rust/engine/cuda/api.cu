@@ -269,6 +269,53 @@ int fllm_cuda_h2d_sync(int dev, void *dst, const void *src, size_t bytes) {
     CHECK(cudaStreamSynchronize(0), "cudaStreamSynchronize(legacy)");
     return 0;
 }
+// Large uploads go through two pinned buffers: the host fills one while the other is on its way (backend/cuda.rs, `upload_filled`). A copy from pageable
+// memory runs through a small buffer of the driver with one thread and reaches a fraction of the bus. The caller holds the lock of the device.
+struct UploadStaging {
+    void *buf[2] = {nullptr, nullptr};
+    cudaEvent_t done[2] = {nullptr, nullptr};
+    cudaStream_t s = nullptr;
+    int state = 0;  // 0: not tried, 1: ready, -1: no pinned memory
+};
+static UploadStaging g_staging[16];
+int fllm_cuda_staging_open(int dev, size_t bytes, void **a, void **b) {
+    if (dev < 0 || dev >= 16) return 1;
+    UploadStaging &st = g_staging[dev];
+    if (st.state == 0) {
+        bool ok = cudaSetDevice(dev) == cudaSuccess && cudaStreamCreateWithFlags(&st.s, cudaStreamNonBlocking) == cudaSuccess;
+        for (int i = 0; i < 2 && ok; i++)
+            ok = cudaHostAlloc(&st.buf[i], bytes, cudaHostAllocDefault) == cudaSuccess && cudaEventCreateWithFlags(&st.done[i], cudaEventDisableTiming) == cudaSuccess;
+        if (!ok) {
+            for (int i = 0; i < 2; i++) {
+                if (st.buf[i]) cudaFreeHost(st.buf[i]);
+                if (st.done[i]) cudaEventDestroy(st.done[i]);
+            }
+            if (st.s) cudaStreamDestroy(st.s);
+            st = UploadStaging();
+            cudaGetLastError();  // (the caller copies from pageable memory)
+        }
+        st.state = ok ? 1 : -1;
+    }
+    *a = st.buf[0];
+    *b = st.buf[1];
+    return st.state == 1 ? 0 : 1;
+}
+// Starts the copy of buffer `which`; `fllm_cuda_staging_wait` returns when it has arrived.
+int fllm_cuda_staging_send(int dev, int which, void *dst, size_t bytes) {
+    CHECK(cudaSetDevice(dev), "cudaSetDevice");
+    UploadStaging &st = g_staging[dev];
+    CHECK(cudaMemcpyAsync(dst, st.buf[which], bytes, cudaMemcpyHostToDevice, st.s), "cudaMemcpyAsync(staging)");
+    const cudaError_t e = cudaEventRecord(st.done[which], st.s);
+    if (e != cudaSuccess) {
+        cudaStreamSynchronize(st.s);  // (the buffer must not be filled again while the copy reads it)
+        return fail("cudaEventRecord(staging)", e);
+    }
+    return 0;
+}
+int fllm_cuda_staging_wait(int dev, int which) {
+    CHECK(cudaEventSynchronize(g_staging[dev].done[which]), "cudaEventSynchronize(staging)");
+    return 0;
+}
 int fllm_cuda_memset(int dev, void *ptr, int value, size_t bytes) {
     CHECK(cudaSetDevice(dev), "cudaSetDevice");
     CHECK(cudaMemset(ptr, value, bytes), "cudaMemset");
@@ -306,6 +353,7 @@ struct FllmStream {
     float *scan_ws = nullptr;  // scratch of the chunk-parallel scan of the recurrent layers (scan.cu), grown on demand
     void *enc_ws = nullptr;    // packed keys and values of the bidirectional attention (attn_encoder.cu), grown on demand
     size_t enc_ws_bytes = 0;
+    double *l1_out = nullptr;  // partial sums of fllm_cuda_relative_l1, allocated by its first call
     size_t scan_floats = 0;
     void *x16;        // FP16 copy of the activations for the tensor-core GEMM
     size_t x16_bytes;
@@ -461,6 +509,7 @@ void fllm_cuda_stream_destroy(FllmStream *st) {
     cudaFree(st->q4z_ws);
             st->epoch++;
     cudaFree(st->argmax_out);
+    cudaFree(st->l1_out);
     for (void *p : st->act_tmp) cudaFree(p);
     cudaFree(st->act_check);
     cudaFree(st->sample_scratch);
@@ -767,13 +816,15 @@ int fllm_cuda_linear(FllmStream *st, const void *w, int kind, const float *x, fl
 int fllm_cuda_linear_scaled(FllmStream *st, const void *w, int kind, const float *x, float *y, const float *bias, int rows,
                             int cols, int batch, float x_scale, float y_scale) {
     CHECK(cudaSetDevice(st->dev), "cudaSetDevice");
-    if ((kind != (int)KIND_F16 && kind != (int)KIND_BF16) || batch < 9 || fllm_exact_math()) return -1;
+    const bool dense = kind == (int)KIND_F16 || kind == (int)KIND_BF16;
+    if (batch < 9 || fllm_exact_math()) return -1;
     if (int e = flush_add(st)) return e;
     if (int e = flush_glu(st)) return e;
     st->q4z_ready = false;
     st->fp4_ready = false;
     fllm_x_gen = st->x_gen;
-    const int rc = fllm_cublaslt_gemm_scaled_try(st->s, w, kind, x, y, bias, rows, cols, batch, x_scale, y_scale, st->x16, st->x16_bytes);
+    const int rc = dense ? fllm_cublaslt_gemm_scaled_try(st->s, w, kind, x, y, bias, rows, cols, batch, x_scale, y_scale, st->x16, st->x16_bytes)
+                         : fllm_linear_qdequant_scaled(st->s, w, kind, x, y, bias, rows, cols, batch, x_scale, y_scale);
     fllm_x_gen = 0;
     if (rc == 0) {
         st->x16_ready = false;
@@ -3298,26 +3349,38 @@ __global__ void im2col_nchw_chunk_kernel(
 __global__ void im2col_nchw_chunk_f16_kernel(
     __half *col, const float *x, size_t x_c_stride, int c_in, int h, int w, int kh, int kw, int pad_h, int pad_w,
     int w_out, int p0, int chunk, float inv_scale) {
-    const size_t k_dim = (size_t)c_in * kh * kw;
-    const size_t total = k_dim * (size_t)chunk;
-    const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= total) return;
-    const int k_idx = (int)(idx / (size_t)chunk);
-    const int c_idx = (int)(idx - (size_t)k_idx * chunk);
+    // One block per column (channel and position in the kernel), four pixels per thread: a block for 256 values spent its time on being started.
+    const int k_idx = blockIdx.x;
     const int k2 = kh * kw;
     const int ic = k_idx / k2;
     const int rem = k_idx - ic * k2;
     const int ky = rem / kw;
     const int kx = rem - ky * kw;
-    const int p = p0 + c_idx;
-    const int oy = p / w_out;
-    const int ox = p - oy * w_out;
-    const int iy = oy + ky - pad_h;
-    const int ix = ox + kx - pad_w;
-    const float v = (iy >= 0 && iy < h && ix >= 0 && ix < w)
-                        ? x[(size_t)ic * x_c_stride + (size_t)iy * w + ix] * inv_scale
-                        : 0.0f;
-    col[idx] = __float2half_rn(v);
+    const float *src = x + (size_t)ic * x_c_stride;
+    __half *dst = col + (size_t)k_idx * chunk;
+    const bool whole = (chunk & 3) == 0;  // (four halves are written at once: every column starts at a multiple of 8 bytes)
+    for (int c = (int)threadIdx.x * 4; c < chunk; c += (int)blockDim.x * 4) {
+        int oy = (p0 + c) / w_out;
+        int ox = (p0 + c) - oy * w_out;
+        __align__(8) __half v[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int iy = oy + ky - pad_h;
+            const int ix = ox + kx - pad_w;
+            v[i] = __float2half_rn((c + i < chunk && iy >= 0 && iy < h && ix >= 0 && ix < w) ? src[(size_t)iy * w + ix] * inv_scale : 0.0f);
+            if (++ox == w_out) {
+                ox = 0;
+                ++oy;
+            }
+        }
+        if (whole) {
+            *reinterpret_cast<uint2 *>(dst + c) = *reinterpret_cast<const uint2 *>(v);
+        } else {
+#pragma unroll
+            for (int i = 0; i < 4; ++i)
+                if (c + i < chunk) dst[c + i] = v[i];
+        }
+    }
 }
 
 __global__ void conv_f32_to_f16_kernel(__half *dst, const float *src, size_t n, float scale) {
@@ -3425,54 +3488,80 @@ extern "C" void fllm_cuda_conv2d_free_scratch(int dev) {
     g_im2col_bufs.erase(it);
 }
 
-__global__ void group_norm_nchw_kernel(
-    float *out, const float *x, const float *weight, const float *bias,
-    int c, int h, int w, int num_groups, float eps) {
-    const int g = blockIdx.x;
-    if (g >= num_groups) return;
-    const int cpg = c / num_groups;
-    const int hw = h * w;
-    const size_t group_elems = (size_t)cpg * hw;
-    const int c0 = g * cpg;
-    const int c1 = c0 + cpg;
-
-    __shared__ double s_sum[256];
-    double local_sum = 0.0;
-    for (size_t i = threadIdx.x; i < group_elems; i += blockDim.x) {
-        const int ch = c0 + (int)(i / hw);
-        const int sp = (int)(i - (size_t)(ch - c0) * hw);
-        local_sum += (double)x[(size_t)ch * hw + sp];
+// GroupNorm in three steps. The sums of x and x^2 come from pieces of GN_PIECE values that many blocks work on at once: a thread adds 256 values in FP32,
+// the thread sums are added in FP64. The pieces are added in their order, so the result does not depend on the schedule.
+constexpr int GN_PIECE = 65536;
+static __device__ __forceinline__ double2 block_sum_pair(double2 v, double2 *scratch) {
+    for (int d = 16; d > 0; d >>= 1) {
+        v.x += __shfl_xor_sync(0xffffffffu, v.x, d);
+        v.y += __shfl_xor_sync(0xffffffffu, v.y, d);
     }
-    s_sum[threadIdx.x] = local_sum;
     __syncthreads();
-    for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
-        if (threadIdx.x < stride) s_sum[threadIdx.x] += s_sum[threadIdx.x + stride];
-        __syncthreads();
-    }
-    const float mean = (float)(s_sum[0] / (double)group_elems);
+    if ((threadIdx.x & 31) == 0) scratch[threadIdx.x >> 5] = v;
     __syncthreads();
-
-    double local_var = 0.0;
-    for (size_t i = threadIdx.x; i < group_elems; i += blockDim.x) {
-        const int ch = c0 + (int)(i / hw);
-        const int sp = (int)(i - (size_t)(ch - c0) * hw);
-        const double d = (double)(x[(size_t)ch * hw + sp] - mean);
-        local_var += d * d;
+    double2 t = scratch[0];
+    for (int i = 1; i < (int)(blockDim.x >> 5); ++i) {
+        t.x += scratch[i].x;
+        t.y += scratch[i].y;
     }
-    s_sum[threadIdx.x] = local_var;
-    __syncthreads();
-    for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
-        if (threadIdx.x < stride) s_sum[threadIdx.x] += s_sum[threadIdx.x + stride];
-        __syncthreads();
-    }
-    const float inv = rsqrtf((float)(s_sum[0] / (double)group_elems) + eps);
-    for (int ch = c0; ch < c1; ++ch) {
-        const float gam = weight[ch];
-        const float bet = bias[ch];
-        const size_t base = (size_t)ch * hw;
-        for (int sp = threadIdx.x; sp < hw; sp += blockDim.x) {
-            out[base + sp] = (x[base + sp] - mean) * inv * gam + bet;
+    return t;
+}
+template <bool VEC>
+__global__ void __launch_bounds__(256) group_norm_sums_kernel(const float *__restrict__ x, double2 *__restrict__ sums, size_t n) {
+    __shared__ double2 scratch[8];
+    const size_t from = (size_t)blockIdx.x * GN_PIECE;
+    const float *p = x + blockIdx.y * n + from;
+    const int len = n - from < (size_t)GN_PIECE ? (int)(n - from) : GN_PIECE;
+    float a = 0.f, b = 0.f;
+    if constexpr (VEC) {
+        for (int i = threadIdx.x * 4; i < len; i += 1024) {
+            const float4 v = *reinterpret_cast<const float4 *>(p + i);
+            a += (v.x + v.y) + (v.z + v.w);
+            b += (v.x * v.x + v.y * v.y) + (v.z * v.z + v.w * v.w);
         }
+    } else {
+        for (int i = threadIdx.x; i < len; i += 256) {
+            a += p[i];
+            b += p[i] * p[i];
+        }
+    }
+    const double2 t = block_sum_pair(make_double2(a, b), scratch);
+    if (threadIdx.x == 0) sums[(size_t)blockIdx.y * gridDim.x + blockIdx.x] = t;
+}
+// (mean, 1 / sqrt(variance + eps)) of every group
+__global__ void __launch_bounds__(256) group_norm_stats_kernel(const double2 *__restrict__ sums, float2 *__restrict__ stats, int pieces, size_t n, float eps) {
+    __shared__ double2 scratch[8];
+    double2 v = make_double2(0.0, 0.0);
+    for (int i = threadIdx.x; i < pieces; i += 256) {
+        const double2 q = sums[(size_t)blockIdx.x * pieces + i];
+        v.x += q.x;
+        v.y += q.y;
+    }
+    v = block_sum_pair(v, scratch);
+    if (threadIdx.x != 0) return;
+    const double mean = v.x / (double)n, var = v.y / (double)n - mean * mean;
+    stats[blockIdx.x] = make_float2((float)mean, (float)(1.0 / sqrt((var > 0.0 ? var : 0.0) + (double)eps)));
+}
+template <bool VEC, bool SILU>
+__global__ void __launch_bounds__(256) group_norm_apply_kernel(float *__restrict__ out, const float *__restrict__ x, const float *__restrict__ weight,
+                                                               const float *__restrict__ bias, const float2 *__restrict__ stats, int cpg, int hw) {
+    constexpr int PIECE = 16384;  // pixels of one channel per block
+    const int ch = blockIdx.y, from = blockIdx.x * PIECE, to = hw - from < PIECE ? hw : from + PIECE;
+    const float2 st = stats[ch / cpg];
+    const float k = st.y * weight[ch], c = bias[ch], mean = st.x;
+    const float *p = x + (size_t)ch * hw;
+    float *q = out + (size_t)ch * hw;
+    const auto f = [&](float v) {
+        v = fmaf(v - mean, k, c);
+        return SILU ? v / (1.0f + expf(-v)) : v;
+    };
+    if constexpr (VEC) {
+        for (int i = from + threadIdx.x * 4; i < to; i += 1024) {
+            const float4 v = *reinterpret_cast<const float4 *>(p + i);
+            *reinterpret_cast<float4 *>(q + i) = make_float4(f(v.x), f(v.y), f(v.z), f(v.w));
+        }
+    } else {
+        for (int i = from + threadIdx.x; i < to; i += 256) q[i] = f(p[i]);
     }
 }
 
@@ -3505,7 +3594,7 @@ __global__ void transpose_2d_kernel(
 
 // Shared single-tap 2D convolution via chunked im2col + FP16 TC GEMM (fast mode) or FP32 SGEMM (exact mode).
 // Used by both fllm_cuda_conv2d_nchw (w_kt=1, w_dt=0) and fllm_wan_causal_conv3d_launch (w_kt=kt, w_dt=dt).
-// Returns 0 on success, -1 when unsupported (caller falls back to direct kernel).
+// Returns 0 on success, -1 when nothing was computed (the caller takes the direct kernel), > 0 on an error in the middle.
 int fllm_cuda_conv2d_tap_gemm(cudaStream_t s, int dev, float *out, size_t out_stride_hw,
                               const float *x, size_t x_c_stride, const float *w, int c_in, int h, int w_in,
                               int c_out, int kh, int kw, int pad_h, int pad_w,
@@ -3519,6 +3608,7 @@ int fllm_cuda_conv2d_tap_gemm(cudaStream_t s, int dev, float *out, size_t out_st
     if (hw_out > (size_t)0x7fffffff || out_stride_hw > (size_t)0x7fffffff) return -1;
     const int k2 = kh * kw;
     const int k_dim = c_in * k2;
+    size_t start = 0;  // output pixels that the fast path finished before it had to give up: with beta = 1 they must not be added twice
     const size_t w_elems = (size_t)c_out * (size_t)k_dim;
     const auto align256 = [](size_t n) -> size_t { return (n + 255) & ~(size_t)255; };
 
@@ -3533,6 +3623,7 @@ int fllm_cuda_conv2d_tap_gemm(cudaStream_t s, int dev, float *out, size_t out_st
             const size_t avail_col = kMaxFastBufBytes - w_bytes;
             size_t max_chunk = avail_col / ((size_t)k_dim * sizeof(__half));
             if (max_chunk > 65536) max_chunk = 65536;
+            max_chunk &= ~(size_t)63;
             if (max_chunk > hw_out) max_chunk = hw_out;
             if (max_chunk >= 16) {
                 // 1x1 conv with pad=0 and contiguous input can skip im2col when the whole frame fits.
@@ -3569,10 +3660,7 @@ int fllm_cuda_conv2d_tap_gemm(cudaStream_t s, int dev, float *out, size_t out_st
                             bool ok = true;
                             for (size_t p0 = 0; p0 < hw_out; p0 += max_chunk) {
                                 const int chunk = (int)((hw_out - p0 < max_chunk) ? (hw_out - p0) : max_chunk);
-                                const size_t col_elems = (size_t)k_dim * (size_t)chunk;
-                                const int ib = 256;
-                                const int ig = (int)((col_elems + ib - 1) / ib);
-                                im2col_nchw_chunk_f16_kernel<<<ig, ib, 0, s>>>(
+                                im2col_nchw_chunk_f16_kernel<<<k_dim, 256, 0, s>>>(
                                     col_f16, x, x_c_stride, c_in, h, w_in, kh, kw, pad_h, pad_w,
                                     w_out, (int)p0, chunk, kInvScale);
                                 if (cudaGetLastError() != cudaSuccess) {
@@ -3586,6 +3674,7 @@ int fllm_cuda_conv2d_tap_gemm(cudaStream_t s, int dev, float *out, size_t out_st
                                     ok = false;
                                     break;
                                 }
+                                start = p0 + chunk;
                             }
                             if (ok) return 0;
                         }
@@ -3596,24 +3685,28 @@ int fllm_cuda_conv2d_tap_gemm(cudaStream_t s, int dev, float *out, size_t out_st
     }
 
     // Exact / fallback FP32 path: chunked im2col (<= 128 MiB) + cublasLt SGEMM or tiled shared-memory GEMM.
-    if (pad_h != pad_w || x_c_stride != hw_in) return -1;
+    // (-1 lets the caller compute everything itself, which is right only while nothing was written)
+    const int give_up = start == 0 ? -1 : fllm_set_error("conv2d: the product failed after %zu of %zu pixels", start, hw_out);
+    if (pad_h != pad_w || x_c_stride != hw_in) return give_up;
     const int pad = pad_h;
     const bool direct_1x1 = (kh == 1 && kw == 1 && pad == 0 && w_kt == 1);
     if (direct_1x1) {
-        const int m = (int)hw_out;
-        if (fllm_cublaslt_sgemm_nn_try(s, x, m, w, c_in, out, (int)out_stride_hw, m, c_out, c_in, beta) != 0) {
+        const int lda = (int)hw_out, m = (int)(hw_out - start);
+        x += start;
+        out += start;
+        if (fllm_cublaslt_sgemm_nn_try(s, x, lda, w, c_in, out, (int)out_stride_hw, m, c_out, c_in, beta) != 0) {
             dim3 block(16, 16);
             dim3 grid((m + 15) / 16, (c_out + 15) / 16);
             conv2d_gemm_tiled_kernel<<<grid, block, 0, s>>>(
-                x, m, w, c_in, out, (int)out_stride_hw, m, c_out, c_in, beta);
-            if (cudaGetLastError() != cudaSuccess) return -1;
+                x, lda, w, c_in, out, (int)out_stride_hw, m, c_out, c_in, beta);
+            if (cudaGetLastError() != cudaSuccess) return give_up;
         }
         return 0;
     }
 
     constexpr size_t kMaxColBytes = (size_t)128 << 20;
     const size_t w_f32_bytes = (w_kt == 1) ? 0 : align256(w_elems * sizeof(float));
-    if (w_f32_bytes >= kMaxColBytes) return -1;
+    if (w_f32_bytes >= kMaxColBytes) return give_up;
     const size_t avail = kMaxColBytes - w_f32_bytes;
     size_t max_chunk = avail / ((size_t)k_dim * sizeof(float));
     if (max_chunk > 32768) max_chunk = 32768;
@@ -3621,25 +3714,25 @@ int fllm_cuda_conv2d_tap_gemm(cudaStream_t s, int dev, float *out, size_t out_st
     if (max_chunk > hw_out) max_chunk = hw_out;
     const size_t col_bytes = (size_t)k_dim * max_chunk * sizeof(float);
     uint8_t *buf = static_cast<uint8_t *>(get_im2col_buf(dev, w_f32_bytes + col_bytes));
-    if (!buf) return -1;
+    if (!buf) return give_up;
     const float *w_use = w;
     if (w_kt != 1) {
         float *w_pack = reinterpret_cast<float *>(buf);
         const int wb = 256;
         const int wg = (int)((w_elems + wb - 1) / wb);
         conv_tap_w_f32_pack_kernel<<<wg, wb, 0, s>>>(w_pack, w, c_out, c_in, k2, w_kt, w_dt);
-        if (cudaGetLastError() != cudaSuccess) return -1;
+        if (cudaGetLastError() != cudaSuccess) return give_up;
         w_use = w_pack;
     }
     float *col = reinterpret_cast<float *>(buf + w_f32_bytes);
-    for (size_t p0 = 0; p0 < hw_out; p0 += max_chunk) {
+    for (size_t p0 = start; p0 < hw_out; p0 += max_chunk) {
         const int chunk = (int)((hw_out - p0 < max_chunk) ? (hw_out - p0) : max_chunk);
         const size_t col_elems = (size_t)k_dim * (size_t)chunk;
         const int ib = 256;
         const int ig = (int)((col_elems + ib - 1) / ib);
         im2col_nchw_chunk_kernel<<<ig, ib, 0, s>>>(
             col, x, c_in, h, w_in, kh, kw, pad, w_out, (int)p0, chunk);
-        if (cudaGetLastError() != cudaSuccess) return -1;
+        if (cudaGetLastError() != cudaSuccess) return p0 == 0 ? -1 : fllm_set_error("conv2d: im2col failed after %zu of %zu pixels", p0, hw_out);
         float *out_chunk = out + p0;
         if (fllm_cublaslt_sgemm_nn_try(s, col, chunk, w_use, k_dim, out_chunk, (int)out_stride_hw,
                                        chunk, c_out, k_dim, beta) != 0) {
@@ -3647,7 +3740,7 @@ int fllm_cuda_conv2d_tap_gemm(cudaStream_t s, int dev, float *out, size_t out_st
             dim3 grid((chunk + 15) / 16, (c_out + 15) / 16);
             conv2d_gemm_tiled_kernel<<<grid, block, 0, s>>>(
                 col, chunk, w_use, k_dim, out_chunk, (int)out_stride_hw, chunk, c_out, k_dim, beta);
-            if (cudaGetLastError() != cudaSuccess) return -1;
+            if (cudaGetLastError() != cudaSuccess) return p0 == 0 ? -1 : fllm_set_error("conv2d: the product failed after %zu of %zu pixels", p0, hw_out);
         }
     }
     return 0;
@@ -3694,6 +3787,30 @@ int fllm_cuda_adaln_modulate(FllmStream *st, float *out, const float *x, const f
     return 0;
 }
 
+int fllm_cuda_norm_then(FllmStream *st, const float *x, const float *w, const float *a, const float *b, float *out, int rows, int cols, float eps,
+                        int layer_norm, int tanh_gate) {
+    PREP(st);
+    return fllm_norm_then_launch(st->s, x, w, a, b, out, rows, cols, eps, layer_norm != 0, tanh_gate != 0);
+}
+
+int fllm_cuda_norm_rope(FllmStream *st, const float *q, const float *k, const float *qw, const float *kw, float *q_out, float *k_out,
+                        const int32_t *positions, int rows, const float *cs, const float *sn, int heads, int dim, float eps) {
+    const uintptr_t vec = reinterpret_cast<uintptr_t>(q) | reinterpret_cast<uintptr_t>(k) | reinterpret_cast<uintptr_t>(qw) | reinterpret_cast<uintptr_t>(kw) |
+                          reinterpret_cast<uintptr_t>(q_out) | reinterpret_cast<uintptr_t>(k_out);
+    if (vec % 16 != 0 || (reinterpret_cast<uintptr_t>(cs) | reinterpret_cast<uintptr_t>(sn)) % 8 != 0 || dim % 4 != 0 || dim > 128) return -1;
+    PREP(st);
+    void *d = nullptr;
+    if (int e = stage(st, 0, positions, (size_t)rows * sizeof(int32_t), &d)) return e;
+    const int32_t *pos = static_cast<const int32_t *>(d);
+    if (int e = fllm_norm_rope_launch(st->s, q, qw, q_out, pos, cs, sn, rows, heads, dim, eps)) return e;
+    return fllm_norm_rope_launch(st->s, k, kw, k_out, pos, cs, sn, rows, heads, dim, eps);
+}
+
+int fllm_cuda_concat_gelu(FllmStream *st, const float *a, const float *b, float *out, int rows, int a_cols, int b_cols) {
+    PREP(st);
+    return fllm_concat_gelu_launch(st->s, a, b, out, rows, a_cols, b_cols);
+}
+
 int fllm_cuda_tanh_gate_residual(FllmStream *st, float *x, const float *branch, const float *gate, int rows, int dim) {
     PREP(st);
     const size_t total = (size_t)rows * dim;
@@ -3716,9 +3833,11 @@ int fllm_cuda_conv2d_nchw(FllmStream *st, float *out, const float *x, const floa
     const int k_dim = c_in * kh * kw;
     const size_t work = total * (size_t)k_dim;
 
-    if (work >= 16384 && h_out > 0 && w_out > 0 &&
-        fllm_cuda_conv2d_tap_gemm(st->s, st->dev, out, hw_out, x, 0, weight,
-                                  c_in, h, w, c_out, kh, kw, pad, pad, 1, 0, 0.0f) == 0) {
+    const int rc = work >= 16384 && h_out > 0 && w_out > 0
+                       ? fllm_cuda_conv2d_tap_gemm(st->s, st->dev, out, hw_out, x, 0, weight, c_in, h, w, c_out, kh, kw, pad, pad, 1, 0, 0.0f)
+                       : -1;
+    if (rc > 0) return rc;
+    if (rc == 0) {
         const int bb = 256;
         const int bg = (int)((total + bb - 1) / bb);
         conv2d_add_bias_kernel<<<bg, bb, 0, st->s>>>(out, bias, hw_out, c_out);
@@ -3735,12 +3854,27 @@ int fllm_cuda_conv2d_nchw(FllmStream *st, float *out, const float *x, const floa
 }
 
 int fllm_cuda_group_norm_nchw(FllmStream *st, float *out, const float *x, const float *weight, const float *bias,
-                              int c, int h, int w, int num_groups, float eps) {
+                              int c, int h, int w, int num_groups, float eps, int silu) {
     PREP(st);
-    if (num_groups <= 0) return 0;
-    group_norm_nchw_kernel<<<num_groups, 256, 0, st->s>>>(out, x, weight, bias, c, h, w, num_groups, eps);
-    CHECK(cudaGetLastError(), "group_norm_nchw");
-    return 0;
+    if (num_groups <= 0 || c < num_groups || h <= 0 || w <= 0) return 0;
+    const int cpg = c / num_groups, hw = h * w;
+    const size_t n = (size_t)cpg * hw;
+    const int pieces = (int)((n + GN_PIECE - 1) / GN_PIECE);
+    // (the scratch of the convolutions: every kernel of this stream that used it is done when these run)
+    const size_t sums_bytes = (size_t)pieces * num_groups * sizeof(double2);
+    auto *sums = static_cast<double2 *>(get_im2col_buf(st->dev, sums_bytes + num_groups * sizeof(float2)));
+    if (!sums) return fllm_set_error("group_norm_nchw: no memory for the sums");
+    auto *stats = reinterpret_cast<float2 *>(reinterpret_cast<uint8_t *>(sums) + sums_bytes);
+    const bool vec = hw % 4 == 0 && (reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(out)) % 16 == 0;
+    const dim3 by_piece(pieces, num_groups), by_channel((hw + 16383) / 16384, cpg * num_groups);
+    if (vec) group_norm_sums_kernel<true><<<by_piece, 256, 0, st->s>>>(x, sums, n);
+    else group_norm_sums_kernel<false><<<by_piece, 256, 0, st->s>>>(x, sums, n);
+    group_norm_stats_kernel<<<num_groups, 256, 0, st->s>>>(sums, stats, pieces, n, eps);
+    if (vec && silu) group_norm_apply_kernel<true, true><<<by_channel, 256, 0, st->s>>>(out, x, weight, bias, stats, cpg, hw);
+    else if (vec) group_norm_apply_kernel<true, false><<<by_channel, 256, 0, st->s>>>(out, x, weight, bias, stats, cpg, hw);
+    else if (silu) group_norm_apply_kernel<false, true><<<by_channel, 256, 0, st->s>>>(out, x, weight, bias, stats, cpg, hw);
+    else group_norm_apply_kernel<false, false><<<by_channel, 256, 0, st->s>>>(out, x, weight, bias, stats, cpg, hw);
+    return fllm_check_launch("group norm");
 }
 
 int fllm_cuda_upsample_nearest_2x(FllmStream *st, float *out, const float *x, int c, int h, int w) {
@@ -3780,6 +3914,36 @@ int fllm_cuda_transpose_2d(FllmStream *st, float *out, const float *x, int rows,
 }  // extern "C"
 
 namespace {
+
+constexpr int L1_BLOCKS = 1024;
+
+// Per block the sums of |a - b| and |b| over every gridDim.x-th group of 256 values; the host adds the blocks up.
+// Each thread adds few values in FP32 (64 for 16.8 million), the partial sums are FP64.
+__global__ void __launch_bounds__(256) relative_l1_kernel(double *out, const float *a, const float *b, size_t n) {
+    __shared__ double s[256][2];
+    const int tid = threadIdx.x;
+    const size_t stride = (size_t)gridDim.x * 256;
+    float diff = 0.f, base = 0.f;
+    for (size_t i = (size_t)blockIdx.x * 256 + tid; i < n; i += stride) {
+        const float y = b[i];
+        diff += fabsf(a[i] - y);
+        base += fabsf(y);
+    }
+    s[tid][0] = diff;
+    s[tid][1] = base;
+    __syncthreads();
+    for (int half = 128; half > 0; half >>= 1) {
+        if (tid < half) {
+            s[tid][0] += s[tid + half][0];
+            s[tid][1] += s[tid + half][1];
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        out[blockIdx.x * 2] = s[0][0];
+        out[blockIdx.x * 2 + 1] = s[0][1];
+    }
+}
 
 __global__ void row_add_broadcast_kernel(float *x, const float *bias, size_t total, int dim) {
     const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -3905,6 +4069,26 @@ __global__ void attn_bias_kernel(
 }  // namespace
 
 extern "C" {
+
+int fllm_cuda_relative_l1(FllmStream *st, const float *a, const float *b, size_t n, float *host_out) {
+    PREP(st);
+    if (n == 0) return fllm_set_error("relative_l1: empty input");
+    if (!st->l1_out) CHECK(cudaMalloc(&st->l1_out, 2 * L1_BLOCKS * sizeof(double)), "cudaMalloc(relative_l1)");
+    const size_t groups = (n + 255) / 256;
+    const int grid = groups < (size_t)L1_BLOCKS ? (int)groups : L1_BLOCKS;
+    relative_l1_kernel<<<grid, 256, 0, st->s>>>(st->l1_out, a, b, n);
+    CHECK(cudaGetLastError(), "relative_l1");
+    double part[2 * L1_BLOCKS];
+    CHECK(cudaMemcpyAsync(part, st->l1_out, (size_t)grid * 2 * sizeof(double), cudaMemcpyDeviceToHost, st->s), "relative_l1 download");
+    CHECK(cudaStreamSynchronize(st->s), "relative_l1 sync");
+    double diff = 0.0, base = 0.0;
+    for (int i = 0; i < grid; ++i) {
+        diff += part[2 * i];
+        base += part[2 * i + 1];
+    }
+    *host_out = (float)(diff / base);
+    return 0;
+}
 
 int fllm_cuda_row_add_broadcast(FllmStream *st, float *x, const float *bias, int rows, int dim) {
     PREP(st);

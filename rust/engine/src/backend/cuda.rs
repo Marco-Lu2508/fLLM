@@ -113,6 +113,9 @@ extern "C" {
     fn fllm_cuda_malloc(dev: c_int, ptr: *mut *mut c_void, bytes: usize) -> c_int;
     fn fllm_cuda_free(ptr: *mut c_void) -> c_int;
     fn fllm_cuda_h2d_sync(dev: c_int, dst: *mut c_void, src: *const c_void, bytes: usize) -> c_int;
+    fn fllm_cuda_staging_open(dev: c_int, bytes: usize, a: *mut *mut c_void, b: *mut *mut c_void) -> c_int;
+    fn fllm_cuda_staging_send(dev: c_int, which: c_int, dst: *mut c_void, bytes: usize) -> c_int;
+    fn fllm_cuda_staging_wait(dev: c_int, which: c_int) -> c_int;
     fn fllm_cuda_memset(dev: c_int, ptr: *mut c_void, value: c_int, bytes: usize) -> c_int;
     fn fllm_cuda_stream_create(dev: c_int) -> *mut RawStream;
     fn fllm_cuda_stream_destroy(st: *mut RawStream);
@@ -1284,6 +1287,36 @@ extern "C" {
         rows: c_int,
         dim: c_int,
     ) -> c_int;
+    fn fllm_cuda_norm_then(
+        st: *mut RawStream,
+        x: *const f32,
+        w: *const f32,
+        a: *const f32,
+        b: *const f32,
+        out: *mut f32,
+        rows: c_int,
+        cols: c_int,
+        eps: f32,
+        layer_norm: c_int,
+        tanh_gate: c_int,
+    ) -> c_int;
+    fn fllm_cuda_norm_rope(
+        st: *mut RawStream,
+        q: *const f32,
+        k: *const f32,
+        qw: *const f32,
+        kw: *const f32,
+        q_out: *mut f32,
+        k_out: *mut f32,
+        positions: *const i32,
+        rows: c_int,
+        cs: *const f32,
+        sn: *const f32,
+        heads: c_int,
+        dim: c_int,
+        eps: f32,
+    ) -> c_int;
+    fn fllm_cuda_concat_gelu(st: *mut RawStream, a: *const f32, b: *const f32, out: *mut f32, rows: c_int, a_cols: c_int, b_cols: c_int) -> c_int;
     fn fllm_cuda_tanh_gate_residual(
         st: *mut RawStream,
         x: *mut f32,
@@ -1307,6 +1340,7 @@ extern "C" {
         pad: c_int,
     ) -> c_int;
     fn fllm_cuda_conv2d_free_scratch(dev: c_int);
+    fn fllm_cuda_product_free_scratch(dev: c_int);
     fn fllm_cuda_group_norm_nchw(
         st: *mut RawStream,
         out: *mut f32,
@@ -1318,6 +1352,7 @@ extern "C" {
         w: c_int,
         num_groups: c_int,
         eps: f32,
+        silu: c_int,
     ) -> c_int;
     fn fllm_cuda_upsample_nearest_2x(
         st: *mut RawStream,
@@ -1342,6 +1377,8 @@ extern "C" {
         rows: c_int,
         cols: c_int,
     ) -> c_int;
+    fn fllm_cuda_dequant_gemm_ready() -> c_int;
+    fn fllm_cuda_relative_l1(st: *mut RawStream, a: *const f32, b: *const f32, n: usize, out: *mut f32) -> c_int;
     fn fllm_cuda_row_add_broadcast(
         st: *mut RawStream,
         x: *mut f32,
@@ -1956,6 +1993,18 @@ impl CudaBackend {
     }
 
     /// Whether the Marlin GEMM takes every batch of a `rows x cols` Q4_K weight, so that the plain blocks can stay off the device.
+    /// Whether a weight for matrix products only stays in its GGUF blocks: a product of many rows unpacks the matrix once to FP16 and runs on
+    /// cuBLASLt (T4: 42 TFLOP/s), while the Marlin GEMMs unpack it again for every block of rows (22 TFLOP/s).
+    fn keeps_blocks(&self, quant_type: QuantType, rows: usize, cols: usize) -> bool {
+        let block = match quant_type {
+            QuantType::Q8_0 => 32,
+            QuantType::Q4_K => 256,
+            _ => return false,
+        };
+        // SAFETY: plain call; it loads cuBLASLt once.
+        !self.rocm && !self.act().is_narrow() && rows.is_multiple_of(8) && cols.is_multiple_of(block) && unsafe { fllm_cuda_dequant_gemm_ready() } != 0
+    }
+
     fn q4k_marlin_alone(&self, rows: usize, cols: usize) -> bool {
         !self.rocm
             && self.cc >= 75
@@ -2335,8 +2384,79 @@ impl CudaBackend {
     }
 
     fn upload_sync(&self, dst: &DeviceBuffer, src: &[u8]) -> Result<(), BackendError> {
+        if self.upload_filled(dst, src.len(), &|at, out| out.copy_from_slice(&src[at..at + out.len()]))? {
+            return Ok(());
+        }
         // SAFETY: `dst` holds at least `src.len()` bytes (callers size it from `src`).
         check(unsafe { fllm_cuda_h2d_sync(self.device, dev_ptr(dst)? as *mut c_void, src.as_ptr().cast(), src.len()) })
+    }
+}
+
+/// Size of one of the two pinned buffers of an upload, and of the pieces that the threads fill (a multiple of every element size).
+const STAGING_BYTES: usize = 16 << 20;
+const STAGING_PIECE: usize = 1 << 20;
+/// Smaller uploads are over before two buffers can overlap.
+const STAGING_MIN: usize = 4 << 20;
+
+impl CudaBackend {
+    fn upload_floats(&self, values: &[f32]) -> Result<DeviceBuffer, BackendError> {
+        let buf = self.alloc(values.len() * 4)?;
+        let raw: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+        self.upload_sync(&buf, &raw)?;
+        Ok(buf)
+    }
+
+    /// Uploads `len` bytes that `fill(offset, out)` writes, on all cores, straight into pinned memory: one buffer is filled while the other is on its way.
+    /// Returns when everything is on the device. `false`: nothing was uploaded (a small weight, no pinned memory, or another thread is uploading), and the
+    /// caller copies from its own memory.
+    fn upload_filled(&self, dst: &DeviceBuffer, len: usize, fill: &(dyn Fn(usize, &mut [u8]) + Sync)) -> Result<bool, BackendError> {
+        use rayon::prelude::*;
+        static OFF: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var("FLLM_CUDA_STAGED_UPLOAD").is_ok_and(|v| v.trim() == "0"));
+        static BUSY: [Mutex<()>; 16] = [const { Mutex::new(()) }; 16];
+        if len < STAGING_MIN || *OFF {
+            return Ok(false);
+        }
+        // Never wait for the lock: the thread may be a rayon worker that took this upload over while it waits inside of another one.
+        let Some(Ok(_guard)) = usize::try_from(self.device).ok().and_then(|d| BUSY.get(d)).map(Mutex::try_lock) else {
+            return Ok(false);
+        };
+        let mut host = [std::ptr::null_mut::<c_void>(); 2];
+        let [a, b] = &mut host;
+        // SAFETY: the lock of the device is held; the two pointers are written before a return value of 0.
+        if unsafe { fllm_cuda_staging_open(self.device, STAGING_BYTES, a, b) } != 0 {
+            return Ok(false);
+        }
+        let base = dev_ptr(dst)?;
+        let mut sent = [false; 2];
+        let mut result = Ok(());
+        for (i, at) in (0..len).step_by(STAGING_BYTES).enumerate() {
+            let (which, n) = (i % 2, STAGING_BYTES.min(len - at));
+            if sent[which] {
+                // SAFETY: the event was recorded by the send of this buffer.
+                result = check(unsafe { fllm_cuda_staging_wait(self.device, which as c_int) });
+                sent[which] = false;
+            }
+            if result.is_err() {
+                break;
+            }
+            // SAFETY: a live pinned allocation of STAGING_BYTES that no copy reads any more and only the holder of the lock writes.
+            let out = unsafe { std::slice::from_raw_parts_mut(host[which].cast::<u8>(), n) };
+            out.par_chunks_mut(STAGING_PIECE).enumerate().for_each(|(k, piece)| fill(at + k * STAGING_PIECE, piece));
+            // SAFETY: `dst` holds at least `len` bytes (callers size it from the source) and `at + n <= len`.
+            result = check(unsafe { fllm_cuda_staging_send(self.device, which as c_int, base.add(at).cast(), n) });
+            if result.is_err() {
+                break;
+            }
+            sent[which] = true;
+        }
+        for (which, sent) in sent.into_iter().enumerate() {
+            if sent {
+                // SAFETY: as above.
+                let arrived = check(unsafe { fllm_cuda_staging_wait(self.device, which as c_int) });
+                result = result.and(arrived);
+            }
+        }
+        result.map(|()| true)
     }
 }
 
@@ -2421,7 +2541,10 @@ impl Backend for CudaBackend {
 
     fn release_conv_scratch(&self) {
         // SAFETY: mutex-guarded per-device cleanup synchronizing before freeing im2col scratch.
-        unsafe { fllm_cuda_conv2d_free_scratch(self.device) };
+        unsafe {
+            fllm_cuda_conv2d_free_scratch(self.device);
+            fllm_cuda_product_free_scratch(self.device);
+        }
     }
 
     fn device_weight_bytes(&self, quant_type: QuantType, rows: usize, cols: usize) -> u64 {
@@ -2440,7 +2563,9 @@ impl Backend for CudaBackend {
         )
     }
     fn device_linear_weight_bytes(&self, quant_type: QuantType, rows: usize, cols: usize) -> u64 {
-        if quant_type == QuantType::Q4_K && self.q4k_marlin_alone(rows, cols) {
+        if self.keeps_blocks(quant_type, rows, cols) {
+            super::cuda_device_weight_bytes(quant_type, rows, cols, self.cc, self.rocm, false, false, false)
+        } else if quant_type == QuantType::Q4_K && self.q4k_marlin_alone(rows, cols) {
             q4k_marlin_bytes(rows, cols) as u64
         } else {
             self.device_weight_bytes(quant_type, rows, cols)
@@ -2456,15 +2581,21 @@ impl Backend for CudaBackend {
         cols: usize,
         bias: Option<&[f32]>,
     ) -> Result<DeviceWeight, BackendError> {
-        if quant_type != QuantType::Q4_K || !self.q4k_marlin_alone(rows, cols) || raw_bytes.len() != rows * (cols / 256) * 144 {
+        let keep = self.keeps_blocks(quant_type, rows, cols);
+        if keep && quant_type == QuantType::Q8_0 {
+            return self.upload_q8_0_raw(name, raw_bytes, rows, cols, bias);
+        }
+        if quant_type != QuantType::Q4_K || !(keep || self.q4k_marlin_alone(rows, cols)) || raw_bytes.len() != rows * (cols / 256) * 144 {
             return self.upload_weight(name, raw_bytes, quant_type, rows, cols, bias);
         }
         if let Some(b) = bias.filter(|b| b.len() != rows) {
             return Err(invalid(format!("{name}: bias has {} values for {rows} rows", b.len())));
         }
-        let words = q4_k_marlin_device_layout(raw_bytes, rows, cols);
+        let marlin = (!keep).then(|| q4_k_marlin_device_layout(raw_bytes, rows, cols));
+        let words = marlin.as_deref().unwrap_or(raw_bytes);
         let buffer = self.alloc(words.len())?;
-        self.upload_sync(&buffer, &words)?;
+        self.upload_sync(&buffer, words)?;
+        let quant_type = if keep { QuantType::Q4_K } else { QuantType::Q4_K_Marlin };
         let bias = match bias {
             Some(b) => {
                 let buf = self.alloc(b.len() * 4)?;
@@ -2474,7 +2605,7 @@ impl Backend for CudaBackend {
             }
             None => None,
         };
-        Ok(DeviceWeight { name: name.to_string(), buffer, quant_type: QuantType::Q4_K_Marlin, rows, cols, bias, scale: 1.0, perm: None })
+        Ok(DeviceWeight { name: name.to_string(), buffer, quant_type, rows, cols, bias, scale: 1.0, perm: None })
     }
 
     fn upload_weight(
@@ -2496,6 +2627,14 @@ impl Backend for CudaBackend {
             && !std::env::var("FLLM_BF16_AS_F16").is_ok_and(|v| v.trim() == "0")
         {
             log_once("cuda-bf16-as-f16", &format!("BF16 weights are stored as FP16 on this GPU (compute capability {} has no BF16 tensor cores; first: {name}); FLLM_BF16_AS_F16=0 keeps BF16", self.cc));
+            if raw_bytes.len() >= STAGING_MIN && bias.is_none_or(|b| b.len() == rows) {
+                // converted straight into the pinned buffers: a copy of the matrix in between costs more time than the conversion
+                let buffer = self.alloc(raw_bytes.len())?;
+                if self.upload_filled(&buffer, raw_bytes.len(), &|at, out| super::bf16_piece_as_f16(&raw_bytes[at..at + out.len()], out))? {
+                    let bias = bias.map(|b| self.upload_floats(b)).transpose()?;
+                    return Ok(DeviceWeight { name: name.to_string(), buffer, quant_type: QuantType::F16, rows, cols, bias, scale: 1.0, perm: None });
+                }
+            }
             return self.upload_weight(name, &super::bf16_bytes_as_f16(raw_bytes), QuantType::F16, rows, cols, bias);
         }
         let kind = quant_type.to_gguf_type_id();
@@ -5052,7 +5191,8 @@ impl Stream for CudaStream {
         x_scale: f32,
         y_scale: f32,
     ) -> Result<bool, BackendError> {
-        if self.act.is_narrow() || !matches!(weight.quant_type, QuantType::F16 | QuantType::BF16) {
+        // (the library declines every other format)
+        if self.act.is_narrow() || weight.perm.is_some() {
             return Ok(false);
         }
         let (rows, cols) = (weight.rows, weight.cols);
@@ -8612,6 +8752,132 @@ impl Stream for CudaStream {
         })
     }
 
+    fn supports_block_fusions(&self) -> bool {
+        !self.act.is_narrow()
+    }
+
+    fn norm_then(
+        &mut self,
+        out: &mut DeviceBuffer,
+        x: &DeviceBuffer,
+        weight: Option<&DeviceBuffer>,
+        then: NormThen<'_>,
+        rows: usize,
+        dim: usize,
+        eps: f32,
+    ) -> Result<bool, BackendError> {
+        if self.act.is_narrow() {
+            return Ok(false);
+        }
+        let (a, b, tanh_gate) = match then {
+            NormThen::Modulate { scale, shift } => (scale, shift, false),
+            NormThen::TanhGate(gate) => (gate, None, true),
+        };
+        let short = |v: Option<&DeviceBuffer>| v.is_some_and(|v| v.size < dim * 4);
+        if x.size < rows * dim * 4 || out.size < rows * dim * 4 || short(weight) || short(Some(a)) || short(b) {
+            return Err(invalid("norm_then buffer smaller than rows x dim / dim"));
+        }
+        let vector = |v: Option<&DeviceBuffer>| v.map_or(Ok(std::ptr::null()), |v| dev_ptr(v).map(|p| p as *const f32));
+        // SAFETY: sizes checked above.
+        let rc = unsafe {
+            fllm_cuda_norm_then(
+                self.raw,
+                dev_ptr(x)?.cast(),
+                vector(weight)?,
+                vector(Some(a))?,
+                vector(b)?,
+                dev_ptr(out)?.cast(),
+                to_c(rows, "rows")?,
+                to_c(dim, "dim")?,
+                eps,
+                c_int::from(weight.is_none()),
+                c_int::from(tanh_gate),
+            )
+        };
+        if rc == -1 {
+            return Ok(false);
+        }
+        check(rc).map(|()| true)
+    }
+
+    fn norm_rope(
+        &mut self,
+        out: (&mut DeviceBuffer, &mut DeviceBuffer),
+        q: &DeviceBuffer,
+        k: &DeviceBuffer,
+        norms: (&DeviceBuffer, &DeviceBuffer),
+        positions: &[usize],
+        params: &RopeParams,
+        eps: f32,
+    ) -> Result<bool, BackendError> {
+        if self.act.is_narrow() || params.neox || params.rope_dim != params.dim || params.heads != params.kv_heads || positions.is_empty() {
+            return Ok(false);
+        }
+        params.validate(positions, q.size, k.size)?;
+        if out.0.size < q.size || out.1.size < k.size || norms.0.size < params.dim * 4 || norms.1.size < params.dim * 4 {
+            return Err(invalid("norm_rope buffer smaller than its input / the head width"));
+        }
+        let cos = self.table(&params.cos)?;
+        let sin = self.table(&params.sin)?;
+        let pos: Vec<i32> = positions.iter().map(|&p| p as i32).collect();
+        // SAFETY: `validate` checked table coverage and the sizes of q and k, the others are checked above.
+        let rc = unsafe {
+            fllm_cuda_norm_rope(
+                self.raw,
+                dev_ptr(q)?.cast(),
+                dev_ptr(k)?.cast(),
+                dev_ptr(norms.0)?.cast(),
+                dev_ptr(norms.1)?.cast(),
+                dev_ptr(out.0)?.cast(),
+                dev_ptr(out.1)?.cast(),
+                pos.as_ptr(),
+                to_c(positions.len(), "rows")?,
+                cos,
+                sin,
+                to_c(params.heads, "heads")?,
+                to_c(params.dim, "head width")?,
+                eps,
+            )
+        };
+        if rc == -1 {
+            return Ok(false);
+        }
+        check(rc).map(|()| true)
+    }
+
+    fn concat_gelu(
+        &mut self,
+        out: &mut DeviceBuffer,
+        a: &DeviceBuffer,
+        b: &DeviceBuffer,
+        rows: usize,
+        a_dim: usize,
+        b_dim: usize,
+    ) -> Result<bool, BackendError> {
+        if self.act.is_narrow() {
+            return Ok(false);
+        }
+        if a.size < rows * a_dim * 4 || b.size < rows * b_dim * 4 || out.size < rows * (a_dim + b_dim) * 4 {
+            return Err(invalid("concat_gelu buffer smaller than its rows"));
+        }
+        // SAFETY: sizes checked above.
+        let rc = unsafe {
+            fllm_cuda_concat_gelu(
+                self.raw,
+                dev_ptr(a)?.cast(),
+                dev_ptr(b)?.cast(),
+                dev_ptr(out)?.cast(),
+                to_c(rows, "rows")?,
+                to_c(a_dim, "width")?,
+                to_c(b_dim, "width")?,
+            )
+        };
+        if rc == -1 {
+            return Ok(false);
+        }
+        check(rc).map(|()| true)
+    }
+
     fn tanh_gate_residual(
         &mut self,
         x: &mut DeviceBuffer,
@@ -8690,8 +8956,45 @@ impl Stream for CudaStream {
                 to_c(w, "w")?,
                 to_c(num_groups, "num_groups")?,
                 eps,
+                0,
             )
         })
+    }
+
+    fn group_norm_silu_nchw(
+        &mut self,
+        out: &mut DeviceBuffer,
+        x: &DeviceBuffer,
+        weight: &DeviceBuffer,
+        bias: &DeviceBuffer,
+        shape: (usize, usize, usize),
+        num_groups: usize,
+        eps: f32,
+    ) -> Result<bool, BackendError> {
+        let (c, h, w) = shape;
+        if self.act.is_narrow() {
+            return Ok(false);
+        }
+        if x.size < c * h * w * 4 || out.size < c * h * w * 4 || weight.size < c * 4 || bias.size < c * 4 {
+            return Err(invalid("group_norm_silu_nchw buffer smaller than the picture / its channels"));
+        }
+        // SAFETY: sizes checked above.
+        check(unsafe {
+            fllm_cuda_group_norm_nchw(
+                self.raw,
+                dev_ptr(out)?.cast(),
+                dev_ptr(x)?.cast(),
+                dev_ptr(weight)?.cast(),
+                dev_ptr(bias)?.cast(),
+                to_c(c, "c")?,
+                to_c(h, "h")?,
+                to_c(w, "w")?,
+                to_c(num_groups, "num_groups")?,
+                eps,
+                1,
+            )
+        })
+        .map(|()| true)
     }
 
     fn upsample_nearest_2x(
@@ -8755,6 +9058,16 @@ impl Stream for CudaStream {
                 to_c(cols, "cols")?,
             )
         })
+    }
+
+    fn relative_l1(&mut self, a: &DeviceBuffer, b: &DeviceBuffer, elems: usize) -> Result<f32, BackendError> {
+        if a.size / 4 < elems || b.size / 4 < elems {
+            return Err(invalid("relative_l1 buffer smaller than elems"));
+        }
+        let mut out = 0.0f32;
+        // SAFETY: sizes checked above; the call waits for the result.
+        check(unsafe { fllm_cuda_relative_l1(self.raw, dev_ptr(a)?.cast(), dev_ptr(b)?.cast(), elems, &mut out) })?;
+        Ok(out)
     }
 
     fn row_add_broadcast(
@@ -9545,18 +9858,20 @@ fn q4_k_marlin_device_layout(raw: &[u8], rows: usize, cols: usize) -> Vec<u8> {
 /// of 256 the device stores each row as `[scales: blocks * 2][quants: blocks * 32]` (same size) so every
 /// quant vector starts on a 16-byte boundary.
 fn q8_0_device_layout(raw: &[u8], rows: usize, cols: usize) -> Vec<u8> {
+    use rayon::prelude::*;
     let blocks = cols / 32;
     let padded = padded_blocks(cols);
     let (row_bytes, out_row) = (blocks * 34, padded * 34);
     let mut out = vec![0u8; rows * out_row];
-    for r in 0..rows {
-        let src = &raw[r * row_bytes..(r + 1) * row_bytes];
-        let dst = &mut out[r * out_row..(r + 1) * out_row];
+    if blocks == 0 {
+        return out;
+    }
+    out.par_chunks_mut(out_row).zip(raw.par_chunks(row_bytes)).for_each(|(dst, src)| {
         for b in 0..blocks {
             dst[b * 2..b * 2 + 2].copy_from_slice(&src[b * 34..b * 34 + 2]);
             dst[padded * 2 + b * 32..padded * 2 + (b + 1) * 32].copy_from_slice(&src[b * 34 + 2..(b + 1) * 34]);
         }
-    }
+    });
     out
 }
 

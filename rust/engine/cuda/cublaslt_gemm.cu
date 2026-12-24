@@ -126,7 +126,15 @@ struct Context {
     float tag_scale = 1.f;
     uint64_t tag_gen = 0;
     size_t workspace_bytes = 0;
+    bool captured = false;  // a captured graph may hold x16 or w16: they are not freed any more
 };
+
+bool stream_is_capturing(cudaStream_t s) {
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    const bool on = cudaStreamIsCapturing(s, &cap) != cudaSuccess || cap != cudaStreamCaptureStatusNone;
+    cudaGetLastError();
+    return on;
+}
 
 void log_lt_once(const char *tag, const char *msg) {
     static std::mutex mu;
@@ -214,7 +222,7 @@ Context &context_for(int dev) {
 }
 
 bool make_plan_with_compute(const Api &api, Context &ctx, Plan &p, cublasComputeType_t compute, int rows, int cols, int batch, cudaDataType in,
-                            bool biased, bool narrow_out, cudaStream_t s, const void *W, const void *X_buf, void *Y, const float *bias, int c_ld, bool tune) {
+                            bool biased, bool narrow_out, cudaStream_t s, const void *W, const void *X_buf, void *Y, const float *bias, int c_ld) {
     if (c_ld <= 0) c_ld = rows;
     if (api.desc_create(&p.desc, compute, CUDA_R_32F) != CUBLAS_STATUS_SUCCESS) return false;
     const cublasOperation_t trans = CUBLAS_OP_T, none = CUBLAS_OP_N;
@@ -239,10 +247,11 @@ bool make_plan_with_compute(const Api &api, Context &ctx, Plan &p, cublasCompute
     const uint64_t ws = ctx.workspace ? ctx.workspace_bytes : 0;
     cublasLtMatmulHeuristicResult_t results[8];
     int found = 0;
-    // Time up to 8 heuristic candidates, once per shape, for few rows and for callers that repeat a large shape many times (`tune`, diffusion models:
-    // on sm_75 the first candidate for 1056..4128 rows can be a slow one). Not for the prompts of language models: nearly every prompt has another
-    // length, and the measurement would cost far more than the product.
-    const int want = ((batch <= 64 || tune) && W && X_buf && Y) ? 8 : 1;
+    // Time up to 8 heuristic candidates, once per shape, for few rows. Not for the prompts of language models: nearly every prompt has another length,
+    // and the measurement would cost far more than the product. Not for diffusion models either: a T4 under steady load runs at its power limit, there
+    // the first candidate was the fastest for every shape of Z-Image, and a choice by timing makes the same seed draw a slightly different picture after
+    // a restart.
+    const int want = (batch <= 64 && W && X_buf && Y) ? 8 : 1;
     bool ok = api.pref_set(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws, sizeof ws) == CUBLAS_STATUS_SUCCESS &&
               api.heuristic(ctx.handle, p.desc, p.a, p.b, p.c, p.c, pref, want, results, &found) == CUBLAS_STATUS_SUCCESS && found > 0 &&
               results[0].state == CUBLAS_STATUS_SUCCESS;
@@ -286,9 +295,8 @@ bool make_plan_with_compute(const Api &api, Context &ctx, Plan &p, cublasCompute
 }
 
 bool make_plan(const Api &api, Context &ctx, Plan &p, int rows, int cols, int batch, cudaDataType in, bool biased, bool narrow_out = false,
-               cudaStream_t s = nullptr, const void *W = nullptr, const void *X_buf = nullptr, void *Y = nullptr, const float *bias = nullptr, int c_ld = 0,
-               bool tune = false) {
-    if (make_plan_with_compute(api, ctx, p, CUBLAS_COMPUTE_32F, rows, cols, batch, in, biased, narrow_out, s, W, X_buf, Y, bias, c_ld, tune)) {
+               cudaStream_t s = nullptr, const void *W = nullptr, const void *X_buf = nullptr, void *Y = nullptr, const float *bias = nullptr, int c_ld = 0) {
+    if (make_plan_with_compute(api, ctx, p, CUBLAS_COMPUTE_32F, rows, cols, batch, in, biased, narrow_out, s, W, X_buf, Y, bias, c_ld)) {
         return true;
     }
     if (p.desc) api.desc_destroy(p.desc);
@@ -296,7 +304,7 @@ bool make_plan(const Api &api, Context &ctx, Plan &p, int rows, int cols, int ba
     if (p.b) api.layout_destroy(p.b);
     if (p.c) api.layout_destroy(p.c);
     p = Plan();
-    if (in == CUDA_R_16F && make_plan_with_compute(api, ctx, p, CUBLAS_COMPUTE_32F_FAST_16F, rows, cols, batch, in, biased, narrow_out, s, W, X_buf, Y, bias, c_ld, tune)) {
+    if (in == CUDA_R_16F && make_plan_with_compute(api, ctx, p, CUBLAS_COMPUTE_32F_FAST_16F, rows, cols, batch, in, biased, narrow_out, s, W, X_buf, Y, bias, c_ld)) {
         log_lt_once("fast16f", "using CUBLAS_COMPUTE_32F_FAST_16F fallback for FP16 GEMM");
         return true;
     }
@@ -319,7 +327,40 @@ bool ensure_workspace(Context &ctx) {
     return false;
 }
 
+// A larger buffer for the converted activations, false: no memory (the old one is gone then as well, unless a graph holds it).
+bool grow_x16(Context &ctx, size_t bytes) {
+    const size_t twice = 2 * ctx.x16_bytes;
+    if (ctx.x16 && !ctx.captured) cudaFree(ctx.x16);  // (waits for the kernels that use it)
+    ctx.x16 = nullptr;
+    ctx.x16_bytes = 0;
+    ctx.tag_gen = 0;
+    for (const size_t want : {bytes > twice ? bytes : twice, bytes}) {
+        void *p = nullptr;
+        if (cudaMalloc(&p, want) == cudaSuccess) {
+            ctx.x16 = p;
+            ctx.x16_bytes = want;
+            return true;
+        }
+        cudaGetLastError();
+    }
+    return false;
+}
+
 }  // namespace
+
+// Frees the activation and weight buffers of the calling thread (an image model that is done with a picture); the plans stay.
+extern "C" void fllm_cuda_product_free_scratch(int dev) {
+    Context &ctx = context_for(dev);
+    if (ctx.captured || (!ctx.x16 && !ctx.w16)) return;
+    cudaSetDevice(dev);
+    cudaDeviceSynchronize();
+    if (ctx.x16) cudaFree(ctx.x16);
+    if (ctx.w16) cudaFree(ctx.w16);
+    ctx.x16 = ctx.w16 = nullptr;
+    ctx.x16_bytes = ctx.w16_bytes = 0;
+    ctx.tag_gen = 0;
+    cudaGetLastError();
+}
 
 void *fllm_cublaslt_x16_buffer(cudaStream_t s, size_t bytes) {
     // Turing (sm_75) takes FP16 weights too: its FP16 tensor cores are what cuBLASLt picks there (BF16 needs sm_80)
@@ -327,22 +368,10 @@ void *fllm_cublaslt_x16_buffer(cudaStream_t s, size_t bytes) {
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) return nullptr;
     Context &ctx = context_for(dev);
+    const bool capturing = stream_is_capturing(s);
+    ctx.captured |= capturing;
     if (ctx.x16 && ctx.x16_bytes >= bytes) return ctx.x16;
-    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
-    if (cudaStreamIsCapturing(s, &cap) != cudaSuccess || cap != cudaStreamCaptureStatusNone) {
-        cudaGetLastError();
-        return nullptr;
-    }
-    // (not freed, like the growth in fllm_cublaslt_gemm_try: a captured graph may hold the old pointer)
-    void *p = nullptr;
-    const size_t want = bytes > 2 * ctx.x16_bytes ? bytes : 2 * ctx.x16_bytes;
-    if (cudaMalloc(&p, want) != cudaSuccess) {
-        cudaGetLastError();
-        return nullptr;
-    }
-    ctx.x16 = p;
-    ctx.x16_bytes = want;
-    return p;
+    return !capturing && grow_x16(ctx, bytes) ? ctx.x16 : nullptr;
 }
 
 void *fllm_cublaslt_w16_buffer(cudaStream_t s, size_t bytes) {
@@ -350,18 +379,18 @@ void *fllm_cublaslt_w16_buffer(cudaStream_t s, size_t bytes) {
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) return nullptr;
     Context &ctx = context_for(dev);
+    const bool capturing = stream_is_capturing(s);
+    ctx.captured |= capturing;
     if (ctx.w16 && ctx.w16_bytes >= bytes) return ctx.w16;
-    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
-    if (cudaStreamIsCapturing(s, &cap) != cudaSuccess || cap != cudaStreamCaptureStatusNone) {
-        cudaGetLastError();
-        return nullptr;
-    }
+    if (capturing) return nullptr;
+    if (ctx.w16 && !ctx.captured) cudaFree(ctx.w16);
+    ctx.w16 = nullptr;
+    ctx.w16_bytes = 0;
     void *p = nullptr;
     if (cudaMalloc(&p, bytes) != cudaSuccess) {
         cudaGetLastError();
         return nullptr;
     }
-    if (ctx.w16) cudaFree(ctx.w16);
     ctx.w16 = p;
     ctx.w16_bytes = bytes;
     return p;
@@ -402,10 +431,7 @@ int fllm_cublaslt_gemm_narrow_try(cudaStream_t s, const void *W, int kind, const
             g_failed = true;
             return -1;
         }
-        if (!ctx.workspace && cudaMalloc(&ctx.workspace, kWorkspace) != cudaSuccess) {
-            cudaGetLastError();
-            return -1;
-        }
+        if (!ensure_workspace(ctx)) return -1;
     }
     static const bool no_epilogue = getenv("FLLM_CUBLASLT_NO_BIAS_EPILOGUE") != nullptr;
     const bool want_bias = bias != nullptr && !no_epilogue && (reinterpret_cast<uintptr_t>(bias) & 15) == 0;
@@ -475,6 +501,7 @@ static int cublaslt_gemm_scaled_strided_impl(cudaStream_t s, const void *W, int 
     cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
     const bool capturing = cudaStreamIsCapturing(s, &cap) != cudaSuccess || cap != cudaStreamCaptureStatusNone;
     cudaGetLastError();
+    ctx.captured |= capturing;
     const size_t x_bytes = (size_t)batch * cols * 2;
     void *x16_ptr = ctx.x16;
     bool using_fallback_x16 = false;
@@ -489,36 +516,23 @@ static int cublaslt_gemm_scaled_strided_impl(cudaStream_t s, const void *W, int 
             ensure_workspace(ctx);
         }
         if (x_bytes > ctx.x16_bytes) {
-            // Try reusing caller's already-allocated stream x16 scratch if ctx.x16 cannot grow under tight VRAM.
-            void *p = nullptr;
-            const size_t want = x_bytes > 2 * ctx.x16_bytes ? x_bytes : 2 * ctx.x16_bytes;
-            if (cudaMalloc(&p, want) == cudaSuccess) {
-                ctx.x16 = p;
-                ctx.x16_bytes = want;
-                x16_ptr = p;
+            if (grow_x16(ctx, x_bytes)) {
+                x16_ptr = ctx.x16;
+            } else if (x16_fallback && x16_fallback_bytes >= x_bytes) {
+                // the caller's scratch of the stream, when the memory is too tight for a buffer of our own
+                x16_ptr = x16_fallback;
+                using_fallback_x16 = true;
+                log_lt_once("x16-fallback", "ctx.x16 allocation failed; reusing stream x16 scratch");
             } else {
-                cudaGetLastError();
-                if (want > x_bytes && cudaMalloc(&p, x_bytes) == cudaSuccess) {
-                    ctx.x16 = p;
-                    ctx.x16_bytes = x_bytes;
-                    x16_ptr = p;
-                } else {
-                    cudaGetLastError();
-                    if (x16_fallback && x16_fallback_bytes >= x_bytes) {
-                        x16_ptr = x16_fallback;
-                        using_fallback_x16 = true;
-                        log_lt_once("x16-fallback", "ctx.x16 allocation failed; reusing stream x16 scratch");
-                    } else {
-                        log_lt_once("x16-oom", "x16 scratch allocation failed; falling back to built-in GEMM");
-                        return -1;
-                    }
-                }
+                log_lt_once("x16-oom", "x16 scratch allocation failed; falling back to built-in GEMM");
+                return -1;
             }
         }
     }
     // (the epilogue needs a 16-byte aligned bias; FLLM_CUBLASLT_NO_BIAS_EPILOGUE keeps the separate kernel)
     static const bool no_epilogue = getenv("FLLM_CUBLASLT_NO_BIAS_EPILOGUE") != nullptr;
     const bool want_bias = bias != nullptr && !no_epilogue && (reinterpret_cast<uintptr_t>(bias) & 15) == 0;
+    // (bit 1 is the narrow product)
     const auto key = std::make_tuple(rows, cols, batch, kind, want_bias ? 1 : 0, c_ld);
     auto it = ctx.plans.find(key);
     if (it == ctx.plans.end() && capturing) return -1;
@@ -560,13 +574,12 @@ static int cublaslt_gemm_scaled_strided_impl(cudaStream_t s, const void *W, int 
     if (it == ctx.plans.end()) {
         Plan p;
         const cudaDataType in = kind == KIND_F16 ? CUDA_R_16F : CUDA_R_16BF;
-        const bool tune = x_scale != 1.f;  // only the products of the image models come with a scale
-        if (!make_plan(lt, ctx, p, rows, cols, batch, in, want_bias, false, s, W, x16_ptr, Y, bias, c_ld, tune)) {
+        if (!make_plan(lt, ctx, p, rows, cols, batch, in, want_bias, false, s, W, x16_ptr, Y, bias, c_ld)) {
             // no algorithm with the epilogue: the plan without it and the separate bias kernel; no algorithm at all: remember that with an empty plan
             if (want_bias) {
                 if (p.desc) lt.desc_destroy(p.desc);
                 p = Plan();
-                if (!make_plan(lt, ctx, p, rows, cols, batch, in, false, false, s, W, x16_ptr, Y, nullptr, c_ld, tune)) p.desc = nullptr;
+                if (!make_plan(lt, ctx, p, rows, cols, batch, in, false, false, s, W, x16_ptr, Y, nullptr, c_ld)) p.desc = nullptr;
             } else {
                 p.desc = nullptr;
             }
@@ -606,6 +619,17 @@ int fllm_cublaslt_gemm_try_strided(cudaStream_t s, const void *W, int kind, cons
     return cublaslt_gemm_scaled_strided_impl(s, W, kind, X, Y, bias, rows, cols, batch, c_ld, 1.f, 1.f, nullptr, 0);
 }
 
+int fllm_cublaslt_gemm_scaled_strided_try(cudaStream_t s, const void *W, int kind, const float *X, float *Y, const float *bias, int rows, int cols, int batch, int c_ld,
+                                          float x_scale, float y_scale) {
+    return cublaslt_gemm_scaled_strided_impl(s, W, kind, X, Y, bias, rows, cols, batch, c_ld, x_scale, y_scale, nullptr, 0);
+}
+
+// Whether GGUF weights are better kept in their own blocks for products of many rows (qdequant_cublaslt_try in linear.cu).
+extern "C" int fllm_cuda_dequant_gemm_ready() {
+    static const bool disabled = getenv("FLLM_CUDA_NO_QDEQUANT_LT") != nullptr;
+    return !disabled && mode() != 0 && !g_failed.load() && !fllm_exact_math() && fllm_cc() >= 75 && api().ok;
+}
+
 int fllm_cublaslt_gemm_scaled_try(cudaStream_t s, const void *W, int kind, const float *X, float *Y, const float *bias, int rows, int cols, int batch,
                                   float x_scale, float y_scale, void *x16_fallback, size_t x16_fallback_bytes) {
     return cublaslt_gemm_scaled_strided_impl(s, W, kind, X, Y, bias, rows, cols, batch, rows, x_scale, y_scale, x16_fallback, x16_fallback_bytes);
@@ -639,10 +663,7 @@ int fllm_cublaslt_sgemm_nn_try(cudaStream_t s, const float *A, int lda, const fl
             g_failed = true;
             return -1;
         }
-        if (!ctx.workspace && cudaMalloc(&ctx.workspace, kWorkspace) != cudaSuccess) {
-            cudaGetLastError();
-            return -1;
-        }
+        if (!ensure_workspace(ctx)) return -1;
     }
     static thread_local std::map<std::tuple<int, int, int, int, int, int, int>, Plan> s_plans;
     const auto key = std::make_tuple(dev, m, n, k, lda, ldb, ldc);
@@ -721,10 +742,7 @@ int fllm_cublaslt_hgemm_nn_fp32_try(cudaStream_t s, const void *A_f16, int lda, 
             g_failed = true;
             return -1;
         }
-        if (!ctx.workspace && cudaMalloc(&ctx.workspace, kWorkspace) != cudaSuccess) {
-            cudaGetLastError();
-            return -1;
-        }
+        if (!ensure_workspace(ctx)) return -1;
     }
     static thread_local std::map<std::tuple<int, int, int, int, int, int, int>, Plan> s_plans;
     const auto key = std::make_tuple(dev, m, n, k, lda, ldb, ldc);
@@ -744,7 +762,8 @@ int fllm_cublaslt_hgemm_nn_fp32_try(cudaStream_t s, const void *A_f16, int lda, 
         cublasLtMatmulPreference_t pref = nullptr;
         cublasLtMatmulHeuristicResult_t res;
         int found = 0;
-        const uint64_t ws = kWorkspace;
+        const uint64_t ws = ctx.workspace_bytes ? ctx.workspace_bytes : kWorkspace;
+        // (the first candidate, not the fastest of a measurement: the same seed has to give the same picture in every process)
         if (ok && lt.pref_create(&pref) == CUBLAS_STATUS_SUCCESS) {
             ok = lt.pref_set(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws, sizeof ws) == CUBLAS_STATUS_SUCCESS &&
                  lt.heuristic(ctx.handle, p.desc, p.a, p.b, p.c, p.c, pref, 1, &res, &found) == CUBLAS_STATUS_SUCCESS &&

@@ -80,6 +80,8 @@ bool fllm_dense_skinny_narrow_try(cudaStream_t s, bool bf16, const void *W, cons
 int fllm_cublaslt_gemm_narrow_try(cudaStream_t s, const void *W, int kind, const void *X, void *Y, const float *bias, int rows, int cols, int batch);
 int fllm_cublaslt_gemm_scaled_try(cudaStream_t s, const void *W, int kind, const float *X, float *Y, const float *bias, int rows, int cols, int batch,
                                   float x_scale, float y_scale, void *x16_fallback, size_t x16_fallback_bytes);
+int fllm_linear_qdequant_scaled(cudaStream_t s, const void *W, int kind, const float *X, float *Y, const float *bias, int rows, int cols, int batch,
+                                float x_scale, float y_scale);
 void fllm_cublaslt_x16_tag(const void *x, size_t n, int kind, uint64_t gen);
 extern thread_local float *fllm_skinny_part;
 extern thread_local size_t fllm_skinny_part_bytes;
@@ -113,6 +115,11 @@ int fllm_tc_gemm_try(cudaStream_t s, const void *W, int kind, const float *X, fl
 int fllm_qgemm4k_try(cudaStream_t s, const void *W, const float *X, float *Y, const float *bias, int rows, int cols,
                      int batch, void *x16, size_t x16_bytes);
 int fllm_embedding_launch(cudaStream_t s, const void *W, int kind, const int64_t *ids_dev, float *out, int cols, int n);
+int fllm_norm_then_launch(cudaStream_t s, const float *x, const float *w, const float *a, const float *b, float *out, int rows, int cols, float eps,
+                          bool layer_norm, bool tanh_gate);
+int fllm_norm_rope_launch(cudaStream_t s, const float *x, const float *w, float *out, const int32_t *pos, const float *cs, const float *sn, int rows,
+                          int heads, int dim, float eps);
+int fllm_concat_gelu_launch(cudaStream_t s, const float *a, const float *b, float *out, int rows, int a_cols, int b_cols);
 int fllm_rms_norm_launch(cudaStream_t s, const float *x, const float *w, float *out, int rows, int cols, float eps);
 int fllm_rms_norm_grouped_launch(cudaStream_t s, const float *x, const float *w, float *out, int rows, int cols, int groups, float eps);
 int fllm_layer_norm_launch(cudaStream_t s, const float *x, const float *w, const float *b, float *out, int rows,

@@ -16,6 +16,10 @@ int fllm_cuda_device_info(int dev, char *name, size_t name_len, int *cc_major, i
 int fllm_cuda_malloc(int dev, void **ptr, size_t bytes);
 int fllm_cuda_free(void *ptr);
 int fllm_cuda_h2d_sync(int dev, void *dst, const void *src, size_t bytes);
+// Two pinned buffers per device for large uploads (state is created once; != 0: none available). `send` starts the copy of buffer `which`, `wait` ends it.
+int fllm_cuda_staging_open(int dev, size_t bytes, void **a, void **b);
+int fllm_cuda_staging_send(int dev, int which, void *dst, size_t bytes);
+int fllm_cuda_staging_wait(int dev, int which);
 int fllm_cuda_memset(int dev, void *ptr, int value, size_t bytes);
 
 FllmStream *fllm_cuda_stream_create(int dev);
@@ -149,15 +153,26 @@ int fllm_cuda_attn_encoder_causal(FllmStream *st, const float *q, const float *k
                                   int seq_len, int heads, int kv_heads, int head_dim, float scale,
                                   const uint8_t *valid_mask_host, int has_mask);
 int fllm_cuda_adaln_modulate(FllmStream *st, float *out, const float *x, const float *scale, int rows, int dim);
+// Steps of an image block in one pass; -1: operands the kernels do not take, nothing was launched.
+int fllm_cuda_norm_then(FllmStream *st, const float *x, const float *w, const float *a, const float *b, float *out, int rows, int cols, float eps,
+                        int layer_norm, int tanh_gate);
+int fllm_cuda_norm_rope(FllmStream *st, const float *q, const float *k, const float *qw, const float *kw, float *q_out, float *k_out,
+                        const int32_t *positions, int rows, const float *cs, const float *sn, int heads, int dim, float eps);
+int fllm_cuda_concat_gelu(FllmStream *st, const float *a, const float *b, float *out, int rows, int a_cols, int b_cols);
 int fllm_cuda_tanh_gate_residual(FllmStream *st, float *x, const float *branch, const float *gate, int rows, int dim);
 int fllm_cuda_conv2d_nchw(FllmStream *st, float *out, const float *x, const float *weight, const float *bias,
                           int c_in, int h, int w, int c_out, int kh, int kw, int pad);
 void fllm_cuda_conv2d_free_scratch(int dev);
+// buffers of the large matrix products that belong to the calling thread
+void fllm_cuda_product_free_scratch(int dev);
 int fllm_cuda_group_norm_nchw(FllmStream *st, float *out, const float *x, const float *weight, const float *bias,
-                              int c, int h, int w, int num_groups, float eps);
+                              int c, int h, int w, int num_groups, float eps, int silu);
 int fllm_cuda_upsample_nearest_2x(FllmStream *st, float *out, const float *x, int c, int h, int w);
 int fllm_cuda_copy_range(FllmStream *st, void *dst, size_t dst_off, const void *src, size_t src_off, size_t len);
 int fllm_cuda_transpose_2d(FllmStream *st, float *out, const float *x, int rows, int cols);
+// 1: products of many rows with GGUF weights run fastest from the plain blocks (NVIDIA with cuBLASLt)
+int fllm_cuda_dequant_gemm_ready();
+int fllm_cuda_relative_l1(FllmStream *st, const float *a, const float *b, size_t n, float *host_out);
 int fllm_cuda_row_add_broadcast(FllmStream *st, float *x, const float *bias, int rows, int dim);
 int fllm_cuda_row_gate_residual(FllmStream *st, float *x, const float *branch, const float *gate, int rows, int dim);
 int fllm_cuda_quick_gelu(FllmStream *st, float *out, const float *x, size_t n);

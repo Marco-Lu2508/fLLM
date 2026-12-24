@@ -580,6 +580,10 @@ impl T5Encoder {
             };
             let mut h_dev =
                 s.embedding_lookup_dev("text_encoder_2.embed_tokens", &self.embed_tokens, input_ids)?;
+            if let Err(e) = s.layer_done("text_encoder_2.embed_tokens") {
+                s.free_buf(h_dev);
+                return Err(e);
+            }
             let mut norm_dev = None;
             let mut q_dev = None;
             let mut k_dev = None;
@@ -687,6 +691,7 @@ impl T5Encoder {
                     s.geglu_dev(wi0_dev, wi1_dev, seq_len * cfg.d_ff, inter_dev)?;
                     b.wo.forward_dev(&format!("{p}.wo"), inter_dev, seq_len, proj_dev, s)?;
                     s.residual_add_dev(&mut h_dev, proj_dev, seq_len * d, 1.0)?;
+                    s.layer_done(&format!("{p}."))?;
                 }
                 s.rms_norm_dev(
                     "text_encoder_2.final_ln",

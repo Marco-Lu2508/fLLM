@@ -8,14 +8,15 @@
 //! - Frees every device allocation cleanly on `Drop` (or `release_prefix`).
 //! - Falls back to CPU per op only if the active backend lacks that primitive, reporting it explicitly.
 
-use std::collections::{BTreeSet, HashMap};
+use std::cell::RefCell;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use fllm_checkpoint::{quantize_row, QType};
 use half::{bf16, f16};
 use rayon::prelude::*;
 
-use crate::backend::{Backend, BackendError, DeviceBuffer, DeviceWeight, QuantType, RopeParams, Stream};
+use crate::backend::{Backend, BackendError, DeviceBuffer, DeviceWeight, NormThen, QuantType, RopeParams, Stream};
 
 use super::WeightQuant;
 
@@ -105,6 +106,8 @@ pub struct DeviceState {
     /// smaller buffers are freed *before* allocating the larger replacement).
     scratch: HashMap<&'static str, (DeviceBuffer, u64)>,
     request_gen: u64,
+    /// Every buffer of [`Self::alloc_exact`] that was not released yet.
+    live: RefCell<HashMap<u64, DeviceBuffer>>,
 }
 
 fn restore_buf_capacity(buf: &mut DeviceBuffer) {
@@ -127,6 +130,7 @@ impl DeviceState {
             rope_tables: HashMap::new(),
             scratch: HashMap::new(),
             request_gen: 0,
+            live: RefCell::default(),
         })
     }
 
@@ -150,7 +154,7 @@ impl DeviceState {
         for k in stale_keys {
             if let Some((mut buf, _)) = self.scratch.remove(k) {
                 restore_buf_capacity(&mut buf);
-                let _ = self.backend.free_buffer(buf);
+                self.release(buf);
                 scratch_freed += 1;
             }
         }
@@ -204,14 +208,35 @@ impl DeviceState {
     }
 
     pub fn alloc_exact(&self, bytes: usize) -> Result<DeviceBuffer, String> {
-        self.backend
+        let buf = self
+            .backend
             .allocate_buffer(bytes.max(4))
-            .map_err(|e| format!("alloc({bytes}): {e}"))
+            .map_err(|e| format!("alloc({bytes}): {e}"))?;
+        self.live.borrow_mut().insert(buf.id, buf.clone());
+        Ok(buf)
+    }
+
+    /// Every buffer goes back to the backend through here.
+    fn release(&self, buf: DeviceBuffer) {
+        self.live.borrow_mut().remove(&buf.id);
+        let _ = self.backend.free_buffer(buf);
+    }
+
+    /// Frees the buffers that a failed request had in its hands: an error in the middle of a step returns past the code that gives
+    /// them back. Call it when no buffer of a request is in use. Returns their number.
+    pub fn reclaim_lost(&mut self) -> usize {
+        let kept: HashSet<u64> = self.vectors.values().chain(self.scratch.values().map(|(b, _)| b)).map(|b| b.id).collect();
+        let lost: Vec<DeviceBuffer> = self.live.borrow().values().filter(|b| !kept.contains(&b.id)).cloned().collect();
+        let count = lost.len();
+        for buf in lost {
+            self.release(buf);
+        }
+        count
     }
 
     pub fn free_buf(&self, mut buf: DeviceBuffer) {
         restore_buf_capacity(&mut buf);
-        let _ = self.backend.free_buffer(buf);
+        self.release(buf);
     }
 
     fn scratch_buf(&mut self, slot: &'static str, bytes: usize) -> Result<DeviceBuffer, String> {
@@ -227,7 +252,7 @@ impl DeviceState {
             // Free the undersized buffer *before* allocating the larger replacement so both never coexist.
             existing.capacity = cap;
             existing.size = cap;
-            let _ = self.backend.free_buffer(existing);
+            self.release(existing);
         }
         self.alloc_exact(need)
     }
@@ -237,23 +262,23 @@ impl DeviceState {
         let g = self.request_gen;
         if let Some((prev, _)) = self.scratch.get(slot) {
             if prev.capacity.max(prev.size) > buf.capacity.max(buf.size) {
-                let _ = self.backend.free_buffer(buf);
+                self.release(buf);
                 return;
             }
         }
         if let Some((mut prev, _)) = self.scratch.insert(slot, (buf, g)) {
             restore_buf_capacity(&mut prev);
-            let _ = self.backend.free_buffer(prev);
+            self.release(prev);
         }
     }
 
     fn free_device_weight(&self, mut w: DeviceWeight) {
         if let Some(mut b) = w.bias {
             restore_buf_capacity(&mut b);
-            let _ = self.backend.free_buffer(b);
+            self.release(b);
         }
         restore_buf_capacity(&mut w.buffer);
-        let _ = self.backend.free_buffer(w.buffer);
+        self.release(w.buffer);
     }
 
     /// Frees every cached weight, vector, and RoPE table whose key starts with `prefix`.
@@ -280,7 +305,7 @@ impl DeviceState {
         for k in vkeys {
             if let Some(mut b) = self.vectors.remove(&k) {
                 restore_buf_capacity(&mut b);
-                let _ = self.backend.free_buffer(b);
+                self.release(b);
                 freed += 1;
             }
         }
@@ -300,7 +325,7 @@ impl DeviceState {
         for k in keys {
             if let Some((mut buf, _)) = self.scratch.remove(k) {
                 restore_buf_capacity(&mut buf);
-                let _ = self.backend.free_buffer(buf);
+                self.release(buf);
                 freed += 1;
             }
         }
@@ -369,7 +394,7 @@ impl DeviceState {
         }
         let mut buf = self.alloc_exact(data.len() * 4)?;
         if let Err(e) = self.stream.upload(&mut buf, f32_as_bytes(data)) {
-            let _ = self.backend.free_buffer(buf);
+            self.release(buf);
             return Err(format!("upload_vector({cache_key}): {e}"));
         }
         self.vectors.insert(cache_key.to_owned(), buf);
@@ -400,6 +425,7 @@ impl Drop for DeviceState {
     fn drop(&mut self) {
         let _ = self.stream.synchronize();
         self.backend.release_conv_scratch();
+        self.reclaim_lost();
         let weights: Vec<DeviceWeight> = self.weights.drain().map(|(_, w)| w).collect();
         for w in weights {
             self.free_device_weight(w);
@@ -407,14 +433,28 @@ impl Drop for DeviceState {
         let vecs: Vec<DeviceBuffer> = self.vectors.drain().map(|(_, b)| b).collect();
         for mut b in vecs {
             restore_buf_capacity(&mut b);
-            let _ = self.backend.free_buffer(b);
+            self.release(b);
         }
         let bufs: Vec<DeviceBuffer> = self.scratch.drain().map(|(_, (b, _))| b).collect();
         for mut b in bufs {
             restore_buf_capacity(&mut b);
-            let _ = self.backend.free_buffer(b);
+            self.release(b);
         }
     }
+}
+
+/// The norm at the start of a block step.
+#[derive(Clone, Copy)]
+pub enum BlockNorm<'a> {
+    /// RMS norm with a weight vector, cached on the device under `key`.
+    Rms { key: &'a str, weight: &'a [f32] },
+    /// LayerNorm without weights; `ones_key` names the vector of ones for backends that need one.
+    Layer { ones_key: &'a str },
+}
+
+/// `len` values of `buf` from `at` on, without a copy.
+fn column_vector(buf: &DeviceBuffer, at: usize, len: usize) -> Result<DeviceBuffer, String> {
+    buf.slice(at * 4, len * 4).map_err(|e| e.to_string())
 }
 
 /// Borrowed execution session backed by a persistent [`DeviceState`].
@@ -422,11 +462,27 @@ impl Drop for DeviceState {
 pub struct BackendSession<'a> {
     state: &'a mut DeviceState,
     tracker: &'a Mutex<DeviceTracker>,
+    pass_through: bool,
 }
 
 impl<'a> BackendSession<'a> {
     pub fn new(state: &'a mut DeviceState, tracker: &'a Mutex<DeviceTracker>) -> Self {
-        Self { state, tracker }
+        Self { state, tracker, pass_through: false }
+    }
+
+    /// Text encoders give every layer back as soon as it has run ([`Self::layer_done`]), so that the image model can stay on the device beside them.
+    pub fn set_pass_through(&mut self, on: bool) {
+        self.pass_through = on;
+    }
+
+    /// The weights under `prefix` are not needed again for this prompt.
+    pub fn layer_done(&mut self, prefix: &str) -> Result<(), String> {
+        if self.pass_through {
+            // the kernels that read them may still be queued
+            self.state.stream.synchronize().map_err(|e| format!("{prefix}: {e}"))?;
+            self.state.release_prefix(prefix);
+        }
+        Ok(())
     }
 
     pub fn shares_host_memory(&self) -> bool {
@@ -447,6 +503,15 @@ impl<'a> BackendSession<'a> {
 
     pub fn release_all_scratch(&mut self) -> usize {
         self.state.release_all_scratch()
+    }
+
+    /// Bytes that are free on the device of this session now; `None` for backends whose largest buffer is far smaller than their memory.
+    pub fn free_bytes_for_large_buffers(&self) -> Option<u64> {
+        if !self.state.stream.supports_block_fusions() {
+            return None;
+        }
+        let label = self.tracker.lock().ok()?.device_label.clone();
+        super::device_free_bytes_for_label(&label)
     }
 
     pub fn record_fallback(&self, op: &str) {
@@ -653,20 +718,18 @@ impl<'a> BackendSession<'a> {
         {
             let state = &mut *self.state;
             let dw = &state.weights[weight_key];
-            if matches!(dw.quant_type, QuantType::F16 | QuantType::BF16) {
-                match state.stream.linear_half_scaled(
-                    out,
-                    x,
-                    dw,
-                    dw.bias.as_ref(),
-                    1.0 / HALF_RANGE,
-                    HALF_RANGE,
-                ) {
-                    Ok(true) => return Ok(true),
-                    Ok(false) => {}
-                    Err(BackendError::UnsupportedOperation(_) | BackendError::UnsupportedQuant(_)) => {}
-                    Err(e) => return Err(format!("linear {weight_key}: {e}")),
-                }
+            match state.stream.linear_half_scaled(
+                out,
+                x,
+                dw,
+                dw.bias.as_ref(),
+                1.0 / HALF_RANGE,
+                HALF_RANGE,
+            ) {
+                Ok(true) => return Ok(true),
+                Ok(false) => {}
+                Err(BackendError::UnsupportedOperation(_) | BackendError::UnsupportedQuant(_)) => {}
+                Err(e) => return Err(format!("linear {weight_key}: {e}")),
             }
         }
         let dw = self.state.weights.get(weight_key).unwrap();
@@ -727,67 +790,59 @@ impl<'a> BackendSession<'a> {
                     .is_some_and(|dw| runs_in_half_precision(dw.quant_type))
         });
         if all_half {
-            let all_dense_half = projs.iter().all(|(k, _, _)| {
-                self.state
-                    .weights
-                    .get(*k)
-                    .is_some_and(|dw| matches!(dw.quant_type, QuantType::F16 | QuantType::BF16))
-            });
-            if all_dense_half {
-                let mut done = 0usize;
-                let mut failed: Option<String> = None;
-                {
-                    let state = &mut *self.state;
-                    for (k, _, out) in projs.iter_mut() {
-                        let dw = &state.weights[*k];
-                        match state.stream.linear_half_scaled(
-                            out,
-                            x,
-                            dw,
-                            dw.bias.as_ref(),
-                            1.0 / HALF_RANGE,
-                            HALF_RANGE,
-                        ) {
-                            Ok(true) => done += 1,
-                            Ok(false)
-                            | Err(BackendError::UnsupportedOperation(_) | BackendError::UnsupportedQuant(_)) => {
-                                break;
-                            }
-                            Err(e) => {
-                                failed = Some(format!("linear {k}: {e}"));
-                                break;
-                            }
+            let mut done = 0usize;
+            let mut failed: Option<String> = None;
+            {
+                let state = &mut *self.state;
+                for (k, _, out) in projs.iter_mut() {
+                    let dw = &state.weights[*k];
+                    match state.stream.linear_half_scaled(
+                        out,
+                        x,
+                        dw,
+                        dw.bias.as_ref(),
+                        1.0 / HALF_RANGE,
+                        HALF_RANGE,
+                    ) {
+                        Ok(true) => done += 1,
+                        Ok(false)
+                        | Err(BackendError::UnsupportedOperation(_) | BackendError::UnsupportedQuant(_)) => {
+                            break;
+                        }
+                        Err(e) => {
+                            failed = Some(format!("linear {k}: {e}"));
+                            break;
                         }
                     }
                 }
-                if let Some(err) = failed {
-                    return Err(err);
-                }
-                if done == projs.len() {
-                    if let Some(ls) = super::lora::current_loras() {
-                        if projs.iter().any(|(_, lin, _)| ls.adapters_for(lin.weight.name()).is_some()) {
-                            for (_, lin, out) in projs.iter_mut() {
-                                ls.apply_dev(lin.weight.name(), x, batch, out, self)?;
-                            }
+            }
+            if let Some(err) = failed {
+                return Err(err);
+            }
+            if done == projs.len() {
+                if let Some(ls) = super::lora::current_loras() {
+                    if projs.iter().any(|(_, lin, _)| ls.adapters_for(lin.weight.name()).is_some()) {
+                        for (_, lin, out) in projs.iter_mut() {
+                            ls.apply_dev(lin.weight.name(), x, batch, out, self)?;
                         }
                     }
-                    return Ok(());
                 }
-                // If an earlier projection succeeded and a later one declined, apply LoRA to the
-                // completed prefix and finish the rest individually.
-                if done > 0 {
-                    if let Some(ls) = super::lora::current_loras() {
-                        if projs[..done].iter().any(|(_, lin, _)| ls.adapters_for(lin.weight.name()).is_some()) {
-                            for (_, lin, out) in projs.iter_mut().take(done) {
-                                ls.apply_dev(lin.weight.name(), x, batch, out, self)?;
-                            }
+                return Ok(());
+            }
+            // If an earlier projection succeeded and a later one declined, apply LoRA to the
+            // completed prefix and finish the rest individually.
+            if done > 0 {
+                if let Some(ls) = super::lora::current_loras() {
+                    if projs[..done].iter().any(|(_, lin, _)| ls.adapters_for(lin.weight.name()).is_some()) {
+                        for (_, lin, out) in projs.iter_mut().take(done) {
+                            ls.apply_dev(lin.weight.name(), x, batch, out, self)?;
                         }
                     }
-                    for (k, lin, out) in projs.iter_mut().skip(done) {
-                        self.linear_dev(k, lin, x, batch, out)?;
-                    }
-                    return Ok(());
                 }
+                for (k, lin, out) in projs.iter_mut().skip(done) {
+                    self.linear_dev(k, lin, x, batch, out)?;
+                }
+                return Ok(());
             }
             let down_key = format!("half_range.down.{cols}");
             self.ensure_vec(&down_key, &vec![1.0 / HALF_RANGE - 1.0; cols])?;
@@ -907,6 +962,167 @@ impl<'a> BackendSession<'a> {
                     .map_err(|ue| format!("upload fallback: {ue}"))
             }
         }
+    }
+
+    /// `out = norm(x) * (1 + scale) + shift`; scale and shift are the values of `modulation` from these positions on. `tmp` holds `rows * dim` values.
+    #[allow(clippy::too_many_arguments)]
+    pub fn norm_modulate_dev(
+        &mut self,
+        norm: BlockNorm<'_>,
+        x: &DeviceBuffer,
+        modulation: &DeviceBuffer,
+        scale_at: usize,
+        shift_at: Option<usize>,
+        rows: usize,
+        dim: usize,
+        eps: f32,
+        tmp: &mut DeviceBuffer,
+        out: &mut DeviceBuffer,
+    ) -> Result<(), String> {
+        let scale = column_vector(modulation, scale_at, dim)?;
+        let shift = shift_at.map(|at| column_vector(modulation, at, dim)).transpose()?;
+        let then = NormThen::Modulate { scale: &scale, shift: shift.as_ref() };
+        if self.norm_then_dev(norm, x, then, rows, dim, eps, out)? {
+            return Ok(());
+        }
+        self.block_norm_dev(norm, x, rows, dim, eps, tmp)?;
+        let mut vector = self.scratch_buf("block_vector", dim)?;
+        let run = (|| {
+            self.slice_vec_dev(modulation, scale_at, dim, &mut vector)?;
+            self.adaln_modulate_dev(out, tmp, &vector, rows, dim)?;
+            if let Some(at) = shift_at {
+                self.slice_vec_dev(modulation, at, dim, &mut vector)?;
+                self.row_add_broadcast_dev(out, &vector, rows, dim)?;
+            }
+            Ok(())
+        })();
+        self.return_scratch("block_vector", vector);
+        run
+    }
+
+    /// `x += tanh(gate) * norm(branch)`; the gate is the values of `modulation` from `gate_at` on. `tmp` holds `rows * dim` values.
+    #[allow(clippy::too_many_arguments)]
+    pub fn norm_tanh_gate_dev(
+        &mut self,
+        norm: BlockNorm<'_>,
+        x: &mut DeviceBuffer,
+        branch: &DeviceBuffer,
+        modulation: &DeviceBuffer,
+        gate_at: usize,
+        rows: usize,
+        dim: usize,
+        eps: f32,
+        tmp: &mut DeviceBuffer,
+    ) -> Result<(), String> {
+        let gate = column_vector(modulation, gate_at, dim)?;
+        if self.norm_then_dev(norm, branch, NormThen::TanhGate(&gate), rows, dim, eps, x)? {
+            return Ok(());
+        }
+        self.block_norm_dev(norm, branch, rows, dim, eps, tmp)?;
+        let mut vector = self.scratch_buf("block_vector", dim)?;
+        let run = self
+            .slice_vec_dev(modulation, gate_at, dim, &mut vector)
+            .and_then(|()| self.tanh_gate_residual_dev(x, tmp, &vector, rows, dim));
+        self.return_scratch("block_vector", vector);
+        run
+    }
+
+    fn block_norm_dev(
+        &mut self,
+        norm: BlockNorm<'_>,
+        x: &DeviceBuffer,
+        rows: usize,
+        dim: usize,
+        eps: f32,
+        out: &mut DeviceBuffer,
+    ) -> Result<(), String> {
+        match norm {
+            BlockNorm::Rms { key, weight } => self.rms_norm_dev(key, weight, x, rows, dim, eps, out),
+            BlockNorm::Layer { ones_key } => self.layer_norm_no_affine_dev(ones_key, x, rows, dim, eps, out),
+        }
+    }
+
+    /// `false`: the backend has no kernel for this, nothing was computed.
+    #[allow(clippy::too_many_arguments)]
+    fn norm_then_dev(
+        &mut self,
+        norm: BlockNorm<'_>,
+        x: &DeviceBuffer,
+        then: NormThen<'_>,
+        rows: usize,
+        dim: usize,
+        eps: f32,
+        out: &mut DeviceBuffer,
+    ) -> Result<bool, String> {
+        let weight = match norm {
+            BlockNorm::Rms { key, weight } => {
+                self.ensure_vec(key, weight)?;
+                self.state.vectors.get(key)
+            }
+            BlockNorm::Layer { .. } => None,
+        };
+        self.state
+            .stream
+            .norm_then(out, x, weight, then, rows, dim, eps)
+            .map_err(|e| format!("norm_then: {e}"))
+    }
+
+    /// RMS norm of the head vectors of `q` and `k` and their rotation, written to `out_q` and `out_k` from row `first` on; the rows have the positions
+    /// `first..first + rows`. `false`: the backend has no kernel for this, nothing was computed.
+    #[allow(clippy::too_many_arguments)]
+    pub fn norm_rope_dev(
+        &mut self,
+        norms: [(&str, &[f32]); 2],
+        q: &DeviceBuffer,
+        k: &DeviceBuffer,
+        rope: (&str, &[f32], &[f32]),
+        first: usize,
+        rows: usize,
+        heads: usize,
+        head_dim: usize,
+        eps: f32,
+        out_q: &mut DeviceBuffer,
+        out_k: &mut DeviceBuffer,
+    ) -> Result<bool, String> {
+        for (key, weight) in norms {
+            self.ensure_vec(key, weight)?;
+        }
+        let (cos, sin) = self.ensure_rope_tables(rope.0, rope.1, rope.2);
+        let params = RopeParams { heads, kv_heads: heads, dim: head_dim, rope_dim: head_dim, neox: false, cos, sin };
+        let positions: Vec<usize> = (first..first + rows).collect();
+        let width = heads * head_dim;
+        let mut to_q = column_vector(out_q, first * width, rows * width)?;
+        let mut to_k = column_vector(out_k, first * width, rows * width)?;
+        let state = &mut *self.state;
+        let weights = (&state.vectors[norms[0].0], &state.vectors[norms[1].0]);
+        state
+            .stream
+            .norm_rope((&mut to_q, &mut to_k), q, k, weights, &positions, &params, eps)
+            .map_err(|e| format!("norm_rope: {e}"))
+    }
+
+    /// `out[r] = [a[r], gelu_tanh(b[r])]`; `tmp` has the size of `b`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn concat_gelu_dev(
+        &mut self,
+        a: &DeviceBuffer,
+        b: &DeviceBuffer,
+        rows: usize,
+        a_dim: usize,
+        b_dim: usize,
+        tmp: &mut DeviceBuffer,
+        out: &mut DeviceBuffer,
+    ) -> Result<(), String> {
+        if self.state.stream.concat_gelu(out, a, b, rows, a_dim, b_dim).map_err(|e| format!("concat_gelu: {e}"))? {
+            return Ok(());
+        }
+        self.gelu_tanh_dev(b, rows * b_dim, tmp)?;
+        let width = a_dim + b_dim;
+        for r in 0..rows {
+            self.copy_f32_range(out, r * width, a, r * a_dim, a_dim)?;
+            self.copy_f32_range(out, r * width + a_dim, tmp, r * b_dim, b_dim)?;
+        }
+        Ok(())
     }
 
     /// Device-resident non-affine LayerNorm using a cached ones vector.
@@ -1135,6 +1351,19 @@ impl<'a> BackendSession<'a> {
         }
     }
 
+    /// `sum |a - b| / sum |b|` over the first `elems` values, NaN when both sums are 0.
+    pub fn relative_l1_dev(&mut self, a: &DeviceBuffer, b: &DeviceBuffer, elems: usize) -> Result<f32, String> {
+        match self.state.stream.relative_l1(a, b, elems) {
+            Ok(d) => Ok(d),
+            Err(e) => {
+                self.record_fallback(&format!("relative_l1({e})"));
+                let ah = self.download_f32(a, elems)?;
+                let bh = self.download_f32(b, elems)?;
+                Ok(super::step_cache::relative_l1(&ah, &bh))
+            }
+        }
+    }
+
     /// Device-resident AdaLN row modulation: `out[r, c] = x[r, c] * (1.0 + scale[c])`.
     pub fn adaln_modulate_dev(
         &mut self,
@@ -1272,6 +1501,27 @@ impl<'a> BackendSession<'a> {
                     .map_err(|ue| format!("upload fallback: {ue}"))
             }
         }
+    }
+
+    /// GroupNorm and SiLU in one pass. `false`: the backend has no kernel for this, nothing was computed.
+    #[allow(clippy::too_many_arguments)]
+    pub fn group_norm_silu_dev(
+        &mut self,
+        w: (&str, &[f32]),
+        b: (&str, &[f32]),
+        x: &DeviceBuffer,
+        shape: (usize, usize, usize),
+        num_groups: usize,
+        eps: f32,
+        out: &mut DeviceBuffer,
+    ) -> Result<bool, String> {
+        self.ensure_vec(w.0, w.1)?;
+        self.ensure_vec(b.0, b.1)?;
+        let state = &mut *self.state;
+        state
+            .stream
+            .group_norm_silu_nchw(out, x, &state.vectors[w.0], &state.vectors[b.0], shape, num_groups, eps)
+            .map_err(|e| format!("group_norm_silu: {e}"))
     }
 
     /// Device-resident nearest-neighbor 2x upsampling on NCHW `[c, h, w]`.

@@ -1646,6 +1646,18 @@ impl BackendCapabilities {
     }
 }
 
+/// The step behind the norm in [`Stream::norm_then`]; the vectors have one value per column.
+#[derive(Clone, Copy)]
+pub enum NormThen<'a> {
+    /// `out = norm * (1 + scale) + shift`
+    Modulate {
+        scale: &'a DeviceBuffer,
+        shift: Option<&'a DeviceBuffer>,
+    },
+    /// `out += tanh(gate) * norm`
+    TanhGate(&'a DeviceBuffer),
+}
+
 /// Asynchronous stream/command queue for enqueuing operations on a device.
 pub trait Stream: Send {
     /// Type of the activation buffers of this stream (`FLLM_ACT_DTYPE`, see `act_dtype`). Buffers are still sized for FP32; a narrow stream
@@ -2060,7 +2072,7 @@ pub trait Stream: Send {
         bias: Option<&DeviceBuffer>,
     ) -> Result<(), BackendError>;
 
-    /// Optional fused scaled dense FP16/BF16 linear projection:
+    /// Optional fused scaled linear projection on FP16 tensor cores (dense 16-bit weights, and GGUF blocks that are unpacked first):
     /// `out = y_scale * (x * x_scale) * weight^T + bias`.
     /// Returns `Ok(true)` if executed, `Ok(false)` if declined (caller falls back to unfused scaling).
     #[allow(clippy::too_many_arguments)]
@@ -3588,6 +3600,72 @@ pub trait Stream: Send {
         Err(BackendError::UnsupportedOperation("adaln_modulate".into()))
     }
 
+    /// Does this stream run [`Stream::norm_then`], [`Stream::norm_rope`], [`Stream::concat_gelu`] and [`Stream::group_norm_silu_nchw`] for the shapes of the image models?
+    fn supports_block_fusions(&self) -> bool {
+        false
+    }
+
+    /// The norm of an image block and the step behind it in one pass. `weight` present: RMS norm with it, absent: LayerNorm without weights.
+    /// [`NormThen::Modulate`]: `out = norm(x) * (1 + scale) + shift`; [`NormThen::TanhGate`]: `out += tanh(gate) * norm(x)`.
+    /// `Ok(false)`: not supported for these operands, nothing was computed (the caller runs the separate operations).
+    #[allow(clippy::too_many_arguments)]
+    fn norm_then(
+        &mut self,
+        _out: &mut DeviceBuffer,
+        _x: &DeviceBuffer,
+        _weight: Option<&DeviceBuffer>,
+        _then: NormThen<'_>,
+        _rows: usize,
+        _dim: usize,
+        _eps: f32,
+    ) -> Result<bool, BackendError> {
+        Ok(false)
+    }
+
+    /// RMS norm of every head vector of `q` and `k` (weights `norms`) and their rotary embedding in one pass, into `out`. `Ok(false)` as in
+    /// [`Stream::norm_then`].
+    #[allow(clippy::too_many_arguments)]
+    fn norm_rope(
+        &mut self,
+        _out: (&mut DeviceBuffer, &mut DeviceBuffer),
+        _q: &DeviceBuffer,
+        _k: &DeviceBuffer,
+        _norms: (&DeviceBuffer, &DeviceBuffer),
+        _positions: &[usize],
+        _params: &RopeParams,
+        _eps: f32,
+    ) -> Result<bool, BackendError> {
+        Ok(false)
+    }
+
+    /// GroupNorm of a picture `[c, h, w]` and SiLU in one pass. `Ok(false)` as in [`Stream::norm_then`].
+    #[allow(clippy::too_many_arguments)]
+    fn group_norm_silu_nchw(
+        &mut self,
+        _out: &mut DeviceBuffer,
+        _x: &DeviceBuffer,
+        _weight: &DeviceBuffer,
+        _bias: &DeviceBuffer,
+        _shape: (usize, usize, usize),
+        _num_groups: usize,
+        _eps: f32,
+    ) -> Result<bool, BackendError> {
+        Ok(false)
+    }
+
+    /// `out[r] = [a[r], gelu_tanh(b[r])]`. `Ok(false)` as in [`Stream::norm_then`].
+    fn concat_gelu(
+        &mut self,
+        _out: &mut DeviceBuffer,
+        _a: &DeviceBuffer,
+        _b: &DeviceBuffer,
+        _rows: usize,
+        _a_dim: usize,
+        _b_dim: usize,
+    ) -> Result<bool, BackendError> {
+        Ok(false)
+    }
+
     /// In-place AdaLN gated residual: `x[r, c] += tanh(gate[c]) * branch[r, c]` for `[rows, dim]`.
     fn tanh_gate_residual(
         &mut self,
@@ -3669,6 +3747,11 @@ pub trait Stream: Send {
         _cols: usize,
     ) -> Result<(), BackendError> {
         Err(BackendError::UnsupportedOperation("transpose_2d".into()))
+    }
+
+    /// `sum |a - b| / sum |b|` over the first `elems` FP32 values, NaN when both sums are 0. Waits for the result.
+    fn relative_l1(&mut self, _a: &DeviceBuffer, _b: &DeviceBuffer, _elems: usize) -> Result<f32, BackendError> {
+        Err(BackendError::UnsupportedOperation("relative_l1".into()))
     }
 
     /// In-place broadcast row addition: `x[r, c] += bias[c]` for `[rows, dim]`.
@@ -4245,6 +4328,15 @@ pub fn hip_ssm_enabled_for_env(hip_ssm: Option<&str>, hip_no_ssm: Option<&str>) 
 #[cfg(any(feature = "cuda", test))]
 pub(crate) fn bf16_bytes_as_f16(raw: &[u8]) -> Vec<u8> {
     use rayon::prelude::*;
+    const CHUNK: usize = 1 << 20;
+    let mut out = vec![0u8; raw.len() / 2 * 2];
+    out.par_chunks_mut(CHUNK).zip(raw.par_chunks(CHUNK)).for_each(|(out, raw)| bf16_piece_as_f16(raw, out));
+    out
+}
+
+/// [`bf16_bytes_as_f16`] for one piece on the current thread.
+#[cfg(any(feature = "cuda", test))]
+pub(crate) fn bf16_piece_as_f16(raw: &[u8], out: &mut [u8]) {
     static TABLE: std::sync::LazyLock<Vec<[u8; 2]>> = std::sync::LazyLock::new(|| {
         (0..=u16::MAX)
             .map(|bits| {
@@ -4253,15 +4345,10 @@ pub(crate) fn bf16_bytes_as_f16(raw: &[u8]) -> Vec<u8> {
             })
             .collect()
     });
-    const CHUNK: usize = 1 << 20;
     let table: &[[u8; 2]] = &TABLE;
-    let mut out = vec![0u8; raw.len() / 2 * 2];
-    out.par_chunks_mut(CHUNK).zip(raw.par_chunks(CHUNK)).for_each(|(out, raw)| {
-        for (o, r) in out.as_chunks_mut::<2>().0.iter_mut().zip(raw.as_chunks::<2>().0) {
-            *o = table[usize::from(u16::from_le_bytes(*r))];
-        }
-    });
-    out
+    for (o, r) in out.as_chunks_mut::<2>().0.iter_mut().zip(raw.as_chunks::<2>().0) {
+        *o = table[usize::from(u16::from_le_bytes(*r))];
+    }
 }
 
 #[cfg(test)]

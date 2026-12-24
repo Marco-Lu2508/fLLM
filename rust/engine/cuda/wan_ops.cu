@@ -329,9 +329,19 @@ int fllm_wan_causal_conv3d_launch(cudaStream_t s, const float *x, const float *c
                     const float *x_tap = in_cache ? (cache_in + (size_t)local_t * hw)
                                                   : (x + (size_t)local_t * hw);
                     const size_t tap_stride = in_cache ? cache_c_stride : x_c_stride;
-                    if (fllm_cuda_conv2d_tap_gemm(s, dev, out_frame, out_stride_hw, x_tap, tap_stride, w,
-                                                  c_in, h, wd, c_out, kh, kw, pad_h, pad_w,
-                                                  kt, dt, first ? 0.0f : 1.0f) != 0) {
+                    const int tap_rc = fllm_cuda_conv2d_tap_gemm(
+                        s, dev, out_frame, out_stride_hw, x_tap, tap_stride, w,
+                        c_in, h, wd, c_out, kh, kw, pad_h, pad_w,
+                        kt, dt, first ? 0.0f : 1.0f);
+                    if (tap_rc > 0) {
+                        return tap_rc;
+                    }
+                    if (tap_rc < 0) {
+                        // Nothing was computed for this tap; if an earlier tap already wrote into out_frame,
+                        // falling back to the full direct kernel would overwrite/double-add those frames.
+                        if (ot > 0 || !first) {
+                            return fllm_set_error("wan_causal_conv3d: tap GEMM declined mid-convolution");
+                        }
                         ok = false;
                         break;
                     }
