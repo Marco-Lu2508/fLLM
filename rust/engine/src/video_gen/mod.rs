@@ -21,7 +21,7 @@ use crate::image_gen::loader::ModelIndex;
 use crate::image_gen::ops::{BackendSession, DeviceState, DeviceTracker};
 use crate::image_gen::prompt_cache::PromptCache;
 use crate::image_gen::t5_encoder::T5Encoder;
-use crate::image_gen::{random_seed, resolve_model_dir, ImageEngineCache, WeightQuant};
+use crate::image_gen::{random_seed, resolve_model_target, ImageEngineCache, ResolvedModelTarget, WeightQuant};
 
 use scheduler::{UniPcConfig, UniPcScheduler};
 use wan_tokenizer::WanTokenizer;
@@ -36,6 +36,8 @@ pub struct VideoStageTimings {
     pub vae_decode_ms: f64,
     pub encode_ms: f64,
     pub total_ms: f64,
+    /// The picture was decoded in tiles (not part of `stage_ms`).
+    pub vae_tiled: bool,
 }
 
 impl VideoStageTimings {
@@ -75,7 +77,10 @@ pub struct VideoMemoryPlan {
 /// Request parameters for pure-Rust video generation.
 #[derive(Debug, Clone)]
 pub struct VideoRequest {
+    /// Diffusers folder, repository id, or one transformer file (safetensors or GGUF).
     pub model: Option<String>,
+    /// The transformer file for the late steps of a Wan2.2 A14B whose first one is `model`.
+    pub model_low_noise: Option<String>,
     pub prompt: String,
     pub negative_prompt: String,
     pub width: usize,
@@ -249,14 +254,6 @@ impl WanPipeline {
             .get("boundary_ratio")
             .and_then(serde_json::Value::as_f64);
 
-        let tokenizer = WanTokenizer::load(&dir.join("tokenizer"))?;
-        let text_encoder = T5Encoder::load(&dir.join("text_encoder"), quant)?;
-        if !text_encoder.is_umt5() {
-            return Err(format!(
-                "WanPipeline expected UMT5EncoderModel (per-layer relative_attention_bias) in '{}'",
-                dir.join("text_encoder").display()
-            ));
-        }
         let transformer = WanTransformer::load(dir, quant, "wan.tr")?;
         let tr2_dir = dir.join("transformer_2");
         let transformer_2 = if tr2_dir.is_dir() && tr2_dir.join("config.json").is_file() {
@@ -268,17 +265,49 @@ impl WanPipeline {
         } else {
             None
         };
-        let vae = WanVae::load_decoder(dir)?;
-        let vae_encoder = if expand_timesteps {
-            WanVaeEncoder::load(dir).ok()
-        } else {
-            None
-        };
-        let scheduler_cfg = UniPcConfig::from_dir(&dir.join("scheduler"))?;
+        Self::assemble(dir, &dir.join("text_encoder"), quant, transformer, transformer_2, boundary_ratio, expand_timesteps)
+    }
 
+    /// One transformer file (two for Wan2.2 A14B). `base` holds tokenizer, VAE and scheduler in the diffusers layout.
+    pub fn load_files(file: &Path, low_noise: Option<&Path>, base: &Path, text_encoder: &Path, quant: WeightQuant) -> Result<Self, String> {
+        let (family, transformer) = wan_formats::load_wan_transformer_file(file, quant, "wan.tr")?;
+        let second = match low_noise {
+            Some(path) => {
+                let (other, tr) = wan_formats::load_wan_transformer_file(path, quant, "wan.tr2")?;
+                if other != family {
+                    return Err(format!("'{}' is {}, but '{}' is {}: not the two parts of one model", path.display(), other.as_str(), file.display(), family.as_str()));
+                }
+                Some(tr)
+            }
+            None => None,
+        };
+        let boundary = second.is_some().then_some(wan_formats::A14B_BOUNDARY_RATIO);
+        Self::assemble(base, text_encoder, quant, transformer, second, boundary, family.default_expand_timesteps())
+    }
+
+    fn assemble(
+        base: &Path,
+        text_encoder: &Path,
+        quant: WeightQuant,
+        transformer: WanTransformer,
+        transformer_2: Option<WanTransformer>,
+        boundary_ratio: Option<f64>,
+        expand_timesteps: bool,
+    ) -> Result<Self, String> {
+        let tokenizer = WanTokenizer::load(&base.join("tokenizer"))?;
+        let encoder = T5Encoder::load(text_encoder, quant)?;
+        if !encoder.is_umt5() {
+            return Err(format!(
+                "WanPipeline expected UMT5EncoderModel (per-layer relative_attention_bias) in '{}'",
+                text_encoder.display()
+            ));
+        }
+        let vae = WanVae::load_decoder(base)?;
+        let vae_encoder = if expand_timesteps { WanVaeEncoder::load(base).ok() } else { None };
+        let scheduler_cfg = UniPcConfig::from_dir(&base.join("scheduler"))?;
         Ok(Self {
             tokenizer,
-            text_encoder,
+            text_encoder: encoder,
             transformer,
             transformer_2,
             boundary_ratio,
@@ -634,7 +663,8 @@ impl WanPipeline {
                         session.release_prefix(other);
                     }
                 }
-                let v = self.vae.decode_dev(&mut session, &latents, t_lat, h_lat, w_lat, plan.vae_tiling)?;
+                let (v, tiled) = self.vae.decode_dev(&mut session, &latents, t_lat, h_lat, w_lat, plan.vae_tiling)?;
+                timings.vae_tiled = tiled;
                 session.release_prefix("wan_vae.");
                 v
             };
@@ -938,10 +968,64 @@ pub fn open_video_pipeline_dir(dir: &Path, quant: WeightQuant) -> Result<Box<dyn
     ))
 }
 
+/// Where the weights of a video model come from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum VideoFiles {
+    Dir(PathBuf),
+    File { path: PathBuf, low_noise: Option<PathBuf> },
+}
+
+impl VideoFiles {
+    fn resolve(model: &str, low_noise: Option<&str>) -> Result<Self, String> {
+        let target = |r: &str| resolve_model_target(r).map_err(|e| format!("{}: {e}", missing_video_model_error(Some(r))));
+        let low = low_noise.map(str::trim).filter(|s| !s.is_empty()).map(target).transpose()?;
+        match (target(model)?, low) {
+            (ResolvedModelTarget::Dir(dir), None) => Ok(Self::Dir(dir)),
+            (ResolvedModelTarget::File { path, .. }, None) => Ok(Self::File { path, low_noise: None }),
+            (ResolvedModelTarget::File { path, .. }, Some(ResolvedModelTarget::File { path: low, .. })) => Ok(Self::File { path, low_noise: Some(low) }),
+            _ => Err("model_low_noise is the second file of a Wan2.2 A14B whose first file is `model`; a folder already holds both".to_owned()),
+        }
+    }
+
+    fn transformer_config(&self) -> Result<wan_transformer::WanTransformerConfig, String> {
+        match self {
+            Self::Dir(dir) => wan_transformer::WanTransformerConfig::load(&dir.join("transformer")),
+            Self::File { path, .. } => wan_formats::inspect_wan_file(path).map(|(_, cfg, ..)| cfg),
+        }
+    }
+
+    fn open(&self, quant: WeightQuant) -> Result<Box<dyn VideoPipeline>, String> {
+        match self {
+            Self::Dir(dir) => open_video_pipeline_dir(dir, quant),
+            Self::File { path, low_noise } => {
+                // (the header is read before anything is fetched: a file of another model fails at once)
+                let (family, ..) = wan_formats::inspect_wan_file(path)?;
+                let base = wan_formats::fetch_companions(family)?;
+                let text_encoder = wan_formats::fetch_text_encoder()?;
+                Ok(Box::new(WanPipeline::load_files(path, low_noise.as_deref(), &base, &text_encoder, quant)?))
+            }
+        }
+    }
+}
+
+/// The most exact weights whose transformer fits on the device beside the values of this video. Unknown free memory: 16 bit.
+fn quant_for(cfg: &wan_transformer::WanTransformerConfig, req: &VideoRequest, free: Option<u64>) -> WeightQuant {
+    let Some(free) = free else { return WeightQuant::BF16 };
+    let (dim, ffn) = (cfg.dim() as u64, cfg.ffn_dim as u64);
+    let elems = cfg.num_layers as u64 * (8 * dim * dim + 2 * dim * ffn);
+    let scale = if cfg.in_channels > 16 { 16 } else { 8 };
+    let [pt, ph, pw] = cfg.patch_size.map(|p| p as u64);
+    let (w, h) = (req.width as u64 / scale / pw, req.height as u64 / scale / ph);
+    let tokens = w * h * ((req.num_frames.max(1) as u64 - 1) / 4 + 1).div_ceil(pt);
+    let values = tokens * (12 * dim + 2 * ffn) * 4 + cfg.num_layers as u64 * 2 * 2 * 512 * dim * 4;
+    let fits = |bytes_per_elem: f64| ((elems as f64 * bytes_per_elem) as u64 + values) as f64 * 1.1 <= free as f64;
+    [WeightQuant::BF16, WeightQuant::Q8_0].into_iter().find(|q| fits(q.bytes_per_matrix_elem())).unwrap_or(WeightQuant::Q4K)
+}
+
 /// Persistent cache keeping the loaded video pipeline and reusable `DeviceState` across requests.
 pub struct VideoEngineCache {
     runtime_backend: Option<Arc<dyn Backend>>,
-    loaded_key: Option<(PathBuf, WeightQuant)>,
+    loaded_key: Option<(VideoFiles, WeightQuant)>,
     pipeline: Option<Box<dyn VideoPipeline>>,
     device_state: Option<DeviceState>,
 }
@@ -981,7 +1065,7 @@ pub fn generate_video_with_cache(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| missing_video_model_error(None))?;
-    let dir = resolve_model_dir(model_ref).map_err(|e| format!("{}: {e}", missing_video_model_error(Some(model_ref))))?;
+    let files = VideoFiles::resolve(model_ref, req.model_low_noise.as_deref())?;
     let (device_label, backend): (String, Arc<dyn Backend>) = match cache.runtime_backend.clone() {
         Some(b) => (b.name().to_owned(), b),
         None => match ImageEngineCache::from_runtime_backend(None).resolve_backend(None)? {
@@ -989,12 +1073,21 @@ pub fn generate_video_with_cache(
             None => ("cpu".to_owned(), Arc::new(crate::backend::cpu::CpuBackend::new())),
         },
     };
-    let quant = req.quant.unwrap_or(WeightQuant::BF16);
-
-    let key = (dir.clone(), quant);
+    let quant = match req.quant {
+        Some(q) => q,
+        None => {
+            let held = cache.device_state.as_ref().map_or(0, DeviceState::allocated_bytes);
+            let free = crate::image_gen::device_free_bytes_for_label(&device_label).map(|f| f.saturating_add(held));
+            let best = quant_for(&files.transformer_config()?, req, free);
+            // (smaller weights that are loaded already stay: loading takes longer than many videos)
+            let small_enough = |q: &WeightQuant| q.bytes_per_matrix_elem() <= best.bytes_per_matrix_elem();
+            cache.loaded_key.as_ref().filter(|(f, q)| *f == files && small_enough(q)).map_or(best, |(_, q)| *q)
+        }
+    };
+    let key = (files, quant);
     if cache.loaded_key.as_ref() != Some(&key) {
         cache.unload();
-        let pipe = open_video_pipeline_dir(&dir, quant)?;
+        let pipe = key.0.open(quant)?;
         let state = DeviceState::open(Arc::clone(&backend), &device_label)?;
         cache.pipeline = Some(pipe);
         cache.device_state = Some(state);

@@ -5,20 +5,44 @@
 //! GGUF quantized matrices stay in their native GGML block format (`Q4_K`, `Q5_K`, `Q6_K`,
 //! `Q8_0`, `F16`, `BF16`, ...) without converting to FP32 first.
 
-use std::collections::BTreeMap;
-use std::path::Path;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 
 use crate::image_gen::formats::UnifiedTensorStore;
 use crate::image_gen::WeightQuant;
 use crate::video_gen::wan_transformer::{WanTransformer, WanTransformerConfig};
 
-/// Verified ungated default Hugging Face references for single-file Wan checkpoints.
-pub const DEFAULT_WAN_TEXT_ENCODER: &str =
-    "city96/umt5-xxl-encoder-gguf:umt5-xxl-encoder-Q8_0.gguf";
-pub const DEFAULT_WAN21_VAE: &str =
-    "Comfy-Org/Wan_2.1_ComfyUI_repackaged:split_files/vae/wan_2.1_vae.safetensors";
-pub const DEFAULT_WAN22_VAE: &str =
-    "Comfy-Org/Wan_2.2_ComfyUI_Repackaged:split_files/vae/wan2.2_vae.safetensors";
+/// Share of the noise schedule at which Wan2.2 A14B changes to its second transformer (`boundary_ratio` of its `model_index.json`).
+pub const A14B_BOUNDARY_RATIO: f64 = 0.875;
+
+/// The repository whose UMT5-XXL goes with a single transformer file: every Wan model has the same one, here in 16 bit instead of 32.
+const TEXT_ENCODER_REPO: (&str, &str) = ("Wan-AI", "Wan2.2-TI2V-5B-Diffusers");
+
+/// Fetches tokenizer, VAE and scheduler for a single transformer file and returns their folder.
+pub fn fetch_companions(family: WanModelFamily) -> Result<PathBuf, String> {
+    let files = [
+        "tokenizer/tokenizer.json",
+        "tokenizer/tokenizer_config.json",
+        "tokenizer/special_tokens_map.json",
+        "scheduler/scheduler_config.json",
+        "vae/config.json",
+        "vae/diffusion_pytorch_model.safetensors",
+    ];
+    crate::hub::resolve_hf_subdir_files("Wan-AI", family.companion_repo(), "", &files, None, false).map(|(dir, _)| dir)
+}
+
+/// Fetches the text encoder for a single transformer file and returns its folder.
+pub fn fetch_text_encoder() -> Result<PathBuf, String> {
+    let (owner, repo) = TEXT_ENCODER_REPO;
+    let get = |files: &[&str]| crate::hub::resolve_hf_subdir_files(owner, repo, "text_encoder", files, None, false).map(|(dir, _)| dir);
+    let dir = get(&["config.json", "model.safetensors.index.json"])?;
+    let index = crate::image_gen::loader::read_json(&dir.join("model.safetensors.index.json"))?;
+    let shards: BTreeSet<&str> = index["weight_map"].as_object().into_iter().flatten().filter_map(|(_, file)| file.as_str()).collect();
+    if shards.is_empty() {
+        return Err(format!("{owner}/{repo}: the index of the text encoder names no file"));
+    }
+    get(&shards.into_iter().collect::<Vec<_>>())
+}
 
 /// Detected Wan architecture derived strictly from tensor names and shapes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,10 +75,10 @@ impl WanModelFamily {
         }
     }
 
-    pub fn default_vae(self) -> &'static str {
+    fn companion_repo(self) -> &'static str {
         match self {
-            Self::Wan22Ti2v5B => DEFAULT_WAN22_VAE,
-            _ => DEFAULT_WAN21_VAE,
+            Self::Wan22Ti2v5B => "Wan2.2-TI2V-5B-Diffusers",
+            _ => "Wan2.1-T2V-1.3B-Diffusers",
         }
     }
 

@@ -663,6 +663,33 @@ FLUX.1 schnell differ too much from each other. `steps_reused` counts the skippe
 needs memory for three tensors of the hidden states per pass (up to 230 MB per pass at 1024x1024); without that memory the picture is drawn
 without it and `steps_reused` is 0.
 
+## POST /v1/videos/generations
+
+Draws videos with a Wan model: Wan2.1 T2V (1.3B, 14B), Wan2.2 TI2V 5B (text or a start picture) and Wan2.2 T2V A14B. The model is loaded by the first
+request and stays loaded; one video at a time.
+
+| Field | Default | Meaning |
+|---|---|---|
+| `prompt` | required | Text of the video |
+| `model` | required | Diffusers directory, Hugging Face repo id, or a transformer in one `.safetensors` / `.gguf` file (path, `owner/repo:path/to/file`). For a single file tokenizer, VAE, scheduler and the UMT5-XXL encoder (11 GB) come from the repositories of `Wan-AI` |
+| `model_low_noise` | none | The second file of a Wan2.2 A14B, for the late steps; `model` is then the high-noise file |
+| `size` | `832x480` | Width x height, multiples of 16 |
+| `num_frames` | 17 | 4 k + 1: 5, 17, 33, 81, ... |
+| `fps` | 16 | Frames per second of the file, 1 to 120 |
+| `steps` | 20 | Denoising steps, 1 to 100 |
+| `guidance` | 5.0 | Classifier-free guidance; 1.0 saves the second pass per step |
+| `negative_prompt` | empty | Used by the second pass |
+| `image` | none | Start picture as base64 or data URL (Wan2.2 TI2V only) |
+| `seed` | random | The answer contains the seed that was used |
+| `quant` | automatic | `f32`, `bf16`, `q8_0` or `q4_k`; automatic takes the best one whose transformer fits beside the values of the video |
+| `loras` | none | Paths, or objects with `path` and `strength` |
+| `step_cache` | off | Threshold of the step cache, see [above](#step-cache) |
+| `response_format` | `avi` | `avi` (MJPEG), `apng` (lossless, plays in a browser), `b64_json` (the AVI in the answer as well) |
+
+An entry of `data` has the `url` of the file and reports `device`, `weight_quant`, `cpu_fallbacks`, `stage_ms`, `vae_tiling` and `steps_reused`.
+`GET /api/studio/media/video/status` tells stage and step of the running video, `POST /api/studio/media/video/cancel` ends it after its step; closing the
+connection ends it as well. Measured times and memory are in [colab-t4-2026-12.md](colab-t4-2026-12.md#6-video-generation).
+
 ## POST /tokenize
 
 Request: `content` (string, required), `add_special` (boolean).

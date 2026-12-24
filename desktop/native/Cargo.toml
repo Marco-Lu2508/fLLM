@@ -54,6 +54,7 @@ winresource = "0.1"
 [dev-dependencies]
 iced_test = "0.14"
 tempfile = "3"
+png = "0.18"
 
 [[test]]
 name = "all"

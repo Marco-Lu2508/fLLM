@@ -1443,7 +1443,7 @@ pub fn open_pipeline_file(
     }
 }
 
-fn device_free_bytes_for_label(label: &str) -> Option<u64> {
+pub(crate) fn device_free_bytes_for_label(label: &str) -> Option<u64> {
     if label.eq_ignore_ascii_case("cpu") {
         return None;
     }

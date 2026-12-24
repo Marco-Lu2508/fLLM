@@ -166,6 +166,7 @@
         const body = {
           prompt,
           model,
+          model_low_noise: $('vidLowNoise')?.value.trim() || undefined,
           negative_prompt: $('vidNegPrompt')?.value.trim() || undefined,
           size: $('vidSize')?.value || '832x480',
           num_frames,

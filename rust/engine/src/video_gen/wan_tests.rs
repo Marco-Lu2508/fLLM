@@ -18,8 +18,9 @@ use crate::image_gen::WeightQuant;
 
 use super::scheduler::{UniPcConfig, UniPcScheduler};
 use super::wan_tokenizer::WanTokenizer;
-use super::wan_transformer::{compute_wan_rope_3d, WanTransformer};
+use super::wan_transformer::{compute_wan_rope_3d, WanTransformer, WanTransformerConfig};
 use super::wan_vae::WanVae;
+use super::{generate_video_with_cache, quant_for, VideoEngineCache, VideoRequest};
 use super::{missing_video_model_error, VideoPipeline, WanPipeline};
 
 fn fixture_dir() -> PathBuf {
@@ -204,7 +205,7 @@ fn wan_vae_decode_multichunk_matches_diffusers_fixture() {
     let tracker = Mutex::new(DeviceTracker::new("cpu"));
     let dev_out = {
         let mut session = BackendSession::new(&mut state, &tracker);
-        vae.decode_dev(&mut session, z, 3, 4, 4, false).expect("decode_dev")
+        vae.decode_dev(&mut session, z, 3, 4, 4, false).expect("decode_dev").0
     };
     let (ae_d, re_d) = max_rel_err(&dev_out, want);
     assert!(re_d <= 1e-4, "VAE dev mismatch: max_abs={ae_d:.3e} max_rel={re_d:.3e}");
@@ -662,6 +663,73 @@ fn wan_tokenizer_loads_fixture() {
     assert!(ids.contains(&tok.eos_id));
 }
 
+#[test]
+fn weights_are_as_exact_as_the_memory_allows() {
+    let cfg = |heads, layers, channels, ffn_dim| WanTransformerConfig {
+        num_attention_heads: heads,
+        attention_head_dim: 128,
+        num_layers: layers,
+        in_channels: channels,
+        out_channels: channels,
+        ffn_dim,
+        ..WanTransformerConfig::load(&fixture_dir().join("transformer")).unwrap()
+    };
+    let (small, large) = (cfg(12, 30, 16, 8960), cfg(40, 40, 16, 13824));
+    let req = |width, height, num_frames| VideoRequest { width, height, num_frames, ..tiny_request() };
+    let gib = |n: u64| Some(n << 30);
+    for (cfg, r, free, want) in [
+        (&small, req(832, 480, 81), gib(14), WeightQuant::BF16),
+        (&small, req(832, 480, 81), gib(7), WeightQuant::Q8_0),
+        (&small, req(832, 480, 81), gib(4), WeightQuant::Q4K),
+        (&large, req(832, 480, 17), gib(14), WeightQuant::Q4K),
+        (&large, req(832, 480, 17), gib(23), WeightQuant::Q8_0),
+        (&large, req(832, 480, 17), gib(47), WeightQuant::BF16),
+        (&large, req(832, 480, 17), None, WeightQuant::BF16),
+    ] {
+        assert_eq!(quant_for(cfg, &r, free), want, "{} frames, {free:?}", r.num_frames);
+    }
+}
+
+fn tiny_request() -> VideoRequest {
+    VideoRequest {
+        model: None,
+        model_low_noise: None,
+        prompt: "a fox".into(),
+        negative_prompt: String::new(),
+        width: 16,
+        height: 16,
+        num_frames: 5,
+        fps: 8,
+        steps: 1,
+        guidance_scale: 1.0,
+        seed: Some(1),
+        quant: None,
+        response_format: "apng".into(),
+        max_sequence_length: 8,
+        image: None,
+        step_cache: None,
+        loras: Vec::new(),
+    }
+}
+
+#[test]
+fn a_file_of_another_model_fails_before_anything_is_fetched() {
+    let file = std::env::temp_dir().join(format!("fllm_not_wan_{}.safetensors", std::process::id()));
+    write_test_safetensors(&file, &[("lm_head.weight".to_owned(), "F32".to_owned(), vec![1], vec![0; 4])]);
+    let run = |req: &VideoRequest| {
+        let mut cache = VideoEngineCache::from_runtime_backend(Some(Arc::new(CpuBackend::new())));
+        generate_video_with_cache(&mut cache, req, &AtomicBool::new(false), &mut |_| {}).unwrap_err()
+    };
+    let mut req = VideoRequest { model: Some(file.display().to_string()), ..tiny_request() };
+    let err = run(&req);
+    assert!(err.contains("lm_head.weight"), "{err}");
+    req.model = Some(fixture_dir().display().to_string());
+    req.model_low_noise = Some(file.display().to_string());
+    let err = run(&req);
+    assert!(err.contains("model_low_noise"), "{err}");
+    let _ = std::fs::remove_file(&file);
+}
+
 /// Every stage of a published Wan 2.1 model on a GPU against `scripts/generate_wan_real_refs.py`: `FLLM_WAN_DIR` is the model, `FLLM_WAN_REF` the reference.
 /// Prints the relative error of each stage; the limits only catch a wrong computation, not a rounding.
 #[test]
@@ -713,7 +781,7 @@ fn wan_real_model_stages() {
         kv.release(&mut s);
         check(name, &eps, 0.05);
     }
-    let video = pipe.vae.decode_dev(&mut s, &refs["final"].1, t, h, w, false).unwrap();
+    let video = pipe.vae.decode_dev(&mut s, &refs["final"].1, t, h, w, false).unwrap().0;
     check("video", &video, 0.05);
     println!("CPU fallbacks: {:?}", tracker.lock().unwrap().cpu_fallbacks);
     assert!(bad.is_empty(), "{bad:?}");
@@ -787,7 +855,7 @@ fn wan22_vae_encode_and_residual_decode_match_diffusers_fixture() {
     let tracker = Mutex::new(DeviceTracker::new("cpu"));
     let dev_out = {
         let mut session = BackendSession::new(&mut state, &tracker);
-        dec.decode_dev(&mut session, &refs["z_norm"], 3, 2, 2, false).expect("decode_dev")
+        dec.decode_dev(&mut session, &refs["z_norm"], 3, 2, 2, false).expect("decode_dev").0
     };
     let (ae_dd, re_dd) = max_rel_err(&dev_out, &refs["vae_decoded"]);
     assert!(ae_dd <= 1e-5 || re_dd <= 1e-4, "Wan2.2 VAE decode dev mismatch: abs={ae_dd:.3e} rel={re_dd:.3e}");
@@ -1019,6 +1087,24 @@ fn wan_single_file_comfy_safetensors_and_gguf_match_diffusers_and_reject_bad_key
     let out_g = tr_g.forward_cpu(lat, 3, 4, 4, ts, enc, 6).expect("gguf forward_cpu");
     let (ae_g, re_g) = max_rel_err(&out_g, want);
     assert!(ae_g <= 1e-5 || re_g <= 1e-4, "gguf mismatch: abs={ae_g:.3e} rel={re_g:.3e}");
+
+    // The whole pipeline out of one file gives the video of the folder; two files give a model that changes its transformer.
+    let pipe = WanPipeline::load_files(&gguf_path, None, &dir, &dir.join("text_encoder"), WeightQuant::F32).expect("pipeline from a file");
+    assert!(pipe.transformer_2.is_none() && pipe.boundary_ratio.is_none());
+    let ids = |key: &str| load_ref_i32(key).iter().map(|&x| x as u32).collect::<Vec<u32>>();
+    let mut state = DeviceState::open(Arc::new(CpuBackend::new()), "cpu").unwrap();
+    let tracker = Mutex::new(DeviceTracker::new("cpu"));
+    let plan = pipe.plan_memory(8, 8, 5, None);
+    let (_, video, _) = pipe
+        .generate_raw_with_ids(
+            &ids("full_pos_ids"), &ids("full_neg_ids"), &refs["full_latents_init"], 3, 4, 4, 2, 3.5, &plan,
+            &mut state, &tracker, &AtomicBool::new(false), &mut |_| {},
+        )
+        .expect("video from a file");
+    let (ae_v, re_v) = max_rel_err(&video, &refs["full_video"]);
+    assert!(re_v <= 1e-4, "video from a file: max_abs={ae_v:.3e} max_rel={re_v:.3e}");
+    let two = WanPipeline::load_files(&gguf_path, Some(&comfy_path), &dir, &dir.join("text_encoder"), WeightQuant::F32).expect("two files");
+    assert_eq!((two.transformer_2.is_some(), two.boundary_ratio), (true, Some(0.875)));
 
     // 3. Negative test: unknown tensor must fail naming it.
     let mut bad_extra = comfy_tensors.clone();
@@ -1447,7 +1533,7 @@ fn wan_vae_decode_dev_frame_io_and_no_fallbacks() {
         {
             let mut session = BackendSession::new(&mut state, &tracker);
             // Warm up cached decoder weights once.
-            let out0 = vae.decode_dev(&mut session, &z_norm, t_lat, h_lat, w_lat, false).expect("decode_dev warmup");
+            let out0 = vae.decode_dev(&mut session, &z_norm, t_lat, h_lat, w_lat, false).expect("decode_dev warmup").0;
             let (ae, re) = max_rel_err(&out0, &expected);
             assert!(ae <= 1e-4 || re <= 1e-4, "{subdir} decode_dev mismatch: abs={ae:.3e} rel={re:.3e}");
 

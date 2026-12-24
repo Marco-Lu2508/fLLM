@@ -517,6 +517,7 @@ pub(in crate::server) async fn videos_generations(
 
     let req = crate::video_gen::VideoRequest {
         model,
+        model_low_noise: body["model_low_noise"].as_str().map(str::to_owned),
         prompt: prompt.clone(),
         negative_prompt: negative_prompt.clone(),
         width: width as usize,
@@ -527,7 +528,8 @@ pub(in crate::server) async fn videos_generations(
         guidance_scale,
         seed,
         quant,
-        response_format: response_format.clone(),
+        // (`url` and `b64_json` say how the file is handed over, not what it is)
+        response_format: if matches!(response_format.as_str(), "url" | "b64_json") { "avi".to_owned() } else { response_format.clone() },
         max_sequence_length,
         image,
         step_cache,
@@ -594,7 +596,7 @@ pub(in crate::server) async fn videos_generations(
                 "device": out.device,
                 "cpu_fallbacks": out.cpu_fallbacks,
                 "stage_ms": out.timings.to_json(),
-                "vae_tiling": out.plan.vae_tiling,
+                "vae_tiling": out.timings.vae_tiled,
                 "offload_text_encoder": out.plan.offload_text_encoder,
                 "offload_transformer": out.plan.offload_transformer,
                 "created": created,

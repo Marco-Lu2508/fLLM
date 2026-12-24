@@ -13,7 +13,7 @@ pub(super) const TILE_OVERLAP: usize = 8;
 
 impl WanVae {
     /// Decodes on the device: in one piece when the memory that is free now is enough, otherwise in the largest tiles that fit. Devices that do not tell
-    /// their free memory take the tiles of the configuration if `use_tiling` asks for them.
+    /// their free memory take the tiles of the configuration if `use_tiling` asks for them. Also tells whether there were tiles.
     pub fn decode_dev(
         &self,
         session: &mut BackendSession<'_>,
@@ -22,7 +22,7 @@ impl WanVae {
         h_lat: usize,
         w_lat: usize,
         use_tiling: bool,
-    ) -> Result<Vec<f32>, String> {
+    ) -> Result<(Vec<f32>, bool), String> {
         let smallest = self.smallest_tile();
         let (mut th, mut tw) = match session.free_bytes_for_large_buffers() {
             Some(free) => self.tile_for(free, h_lat, w_lat),
@@ -35,7 +35,7 @@ impl WanVae {
                 Err(e) if crate::image_gen::is_oom_error(&e) && (th > smallest.0 || tw > smallest.1) => {
                     (th, tw) = halve((th, tw), smallest);
                 }
-                done => return done,
+                done => return done.map(|video| (video, (th, tw) != (h_lat, w_lat))),
             }
         }
     }

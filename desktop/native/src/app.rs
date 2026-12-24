@@ -8297,6 +8297,11 @@ impl App {
             _ => None,
         });
         let closes = iced::window::close_requests().map(Message::CloseRequested);
+        let video = if self.page == View::Create && self.create.preview_frames.len() > 1 {
+            time::every(Duration::from_secs(1) / self.create.preview_fps.max(1)).map(|_| Message::Create(crate::create::CreateMsg::PreviewTick))
+        } else {
+            Subscription::none()
+        };
         let paste = iced::event::listen_with(|event, _status, _id| match event {
             iced::Event::Keyboard(iced::keyboard::Event::KeyPressed { key, modifiers, .. }) if modifiers.command() && !modifiers.alt() && key.as_ref() == iced::keyboard::Key::Character("v") => Some(Message::PasteKey),
             _ => None,
@@ -8314,7 +8319,7 @@ impl App {
         let minimized = if self.page == View::Code && self.code.browser.open { iced::time::every(std::time::Duration::from_secs(2)).map(|_| Message::MinimizedProbe) } else { Subscription::none() };
         // the copy on the computer is brought up to date every twenty seconds (`ssPush`)
         let past = if self.store.prefs.session_index && !matches!(self.server, Server::Down(_)) { iced::time::every(std::time::Duration::from_secs(20)).map(|_| Message::PastPush) } else { Subscription::none() };
-        Subscription::batch([retry, poll, hero, inbox, dropped, browser_keys, closes, shell, past, minimized, place, instance, paste])
+        Subscription::batch([retry, poll, hero, inbox, dropped, browser_keys, closes, shell, past, minimized, place, instance, paste, video])
     }
 
     // ---- view ------------------------------------------------------------------------------------------------------------
