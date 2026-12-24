@@ -310,6 +310,7 @@ fn clone_flux_with_doubled_layers(src: &Path, dst: &Path) {
     out.extend_from_slice(&(hdr_bytes.len() as u64).to_le_bytes());
     out.extend_from_slice(&hdr_bytes);
     out.extend_from_slice(&payload);
+    drop(tensors); // (Windows does not write to a file that is still mapped)
     fs::write(st_path, out).unwrap();
 }
 
