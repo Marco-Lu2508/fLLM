@@ -139,7 +139,8 @@ impl UnetConfig {
         let blocks = |i: usize| (self.transformer_layers[i] * (2 * self.layers_per_block + 1)) as u64;
         let mid = *self.transformer_layers.last().unwrap_or(&0) as u64 * *self.block_out_channels.last().unwrap_or(&0) as u64;
         let text: u64 = levels.map(|i| blocks(i) * self.block_out_channels[i] as u64).sum::<u64>() + mid;
-        skips + work + 2 * 2 * text * text_len as u64
+        // the prompt and the negative prompt go through the UNet together
+        2 * (skips + work + 2 * text * text_len as u64)
     }
 }
 
@@ -238,6 +239,26 @@ impl Reader<'_, '_> {
     }
 }
 
+/// `n` pictures of `h x w` latent pixels, one behind the other in every buffer (the prompt and the negative prompt of one step).
+#[derive(Clone, Copy, PartialEq)]
+struct Size {
+    n: usize,
+    h: usize,
+    w: usize,
+}
+
+impl Size {
+    /// Pixels of all pictures.
+    fn pixels(self) -> usize {
+        self.n * self.h * self.w
+    }
+}
+
+/// Picture `i` of a buffer with `len` values per picture; the memory is shared.
+fn part(buf: &DeviceBuffer, i: usize, len: usize) -> Result<DeviceBuffer, String> {
+    buf.slice(i * len * 4, len * 4).map_err(|e| format!("unet: {e}"))
+}
+
 enum ConvWeight<'a> {
     Model(&'a [f32]),
     Merged(Arc<Vec<f32>>),
@@ -292,15 +313,20 @@ impl Conv {
         }
     }
 
-    fn forward(&self, x: &DeviceBuffer, size: (usize, usize), slot: &'static str, s: &mut BackendSession) -> Result<DeviceBuffer, String> {
-        let mut out = s.scratch_buf(slot, self.c_out * size.0 * size.1)?;
+    fn forward(&self, x: &DeviceBuffer, size: Size, slot: &'static str, s: &mut BackendSession) -> Result<DeviceBuffer, String> {
+        let mut out = s.scratch_buf(slot, self.c_out * size.pixels())?;
         self.forward_into(x, size, &mut out, s)?;
         Ok(out)
     }
 
-    fn forward_into(&self, x: &DeviceBuffer, (h, w): (usize, usize), out: &mut DeviceBuffer, s: &mut BackendSession) -> Result<(), String> {
+    fn forward_into(&self, x: &DeviceBuffer, size: Size, out: &mut DeviceBuffer, s: &mut BackendSession) -> Result<(), String> {
         let (wk, weight) = self.weight(s)?;
-        s.conv2d_nchw_dev(&wk, &weight, &self.key[1], &self.bias, x, self.c_in, h, w, self.c_out, self.k, self.k, self.k / 2, out)
+        let Size { n, h, w } = size;
+        for i in 0..n {
+            let (x, mut y) = (part(x, i, self.c_in * h * w)?, part(out, i, self.c_out * h * w)?);
+            s.conv2d_nchw_dev(&wk, &weight, &self.key[1], &self.bias, &x, self.c_in, h, w, self.c_out, self.k, self.k, self.k / 2, &mut y)?;
+        }
+        Ok(())
     }
 }
 
@@ -319,11 +345,14 @@ impl Norm {
         })
     }
 
-    fn group(&self, x: &DeviceBuffer, (h, w): (usize, usize), groups: usize, eps: f32, slot: &'static str, s: &mut BackendSession) -> Result<DeviceBuffer, String> {
-        let c = self.weight.len();
-        let mut out = s.scratch_buf(slot, c * h * w)?;
+    fn group(&self, x: &DeviceBuffer, size: Size, groups: usize, eps: f32, slot: &'static str, s: &mut BackendSession) -> Result<DeviceBuffer, String> {
+        let (c, Size { n, h, w }) = (self.weight.len(), size);
+        let out = s.scratch_buf(slot, c * size.pixels())?;
         let [wk, bk] = &self.key;
-        s.group_norm_nchw_dev(wk, &self.weight, bk, &self.bias, x, c, h, w, groups, eps, &mut out)?;
+        for i in 0..n {
+            let (x, mut y) = (part(x, i, c * h * w)?, part(&out, i, c * h * w)?);
+            s.group_norm_nchw_dev(wk, &self.weight, bk, &self.bias, &x, c, h, w, groups, eps, &mut y)?;
+        }
         Ok(out)
     }
 
@@ -331,18 +360,22 @@ impl Norm {
     fn group_silu(
         &self,
         x: &DeviceBuffer,
-        (h, w): (usize, usize),
+        size: Size,
         groups: usize,
         [slot, other]: [&'static str; 2],
         s: &mut BackendSession,
     ) -> Result<DeviceBuffer, String> {
-        let c = self.weight.len();
-        let mut out = s.scratch_buf(slot, c * h * w)?;
+        let (c, Size { n, h, w }) = (self.weight.len(), size);
+        let mut out = s.scratch_buf(slot, c * size.pixels())?;
         let [wk, bk] = &self.key;
-        if !s.group_norm_silu_dev((wk, &self.weight), (bk, &self.bias), x, (c, h, w), groups, RESNET_EPS, &mut out)? {
-            let normed = self.group(x, (h, w), groups, RESNET_EPS, other, s)?;
-            s.silu_dev(&normed, c * h * w, &mut out)?;
-            s.return_scratch(other, normed);
+        for i in 0..n {
+            let (one, mut y) = (part(x, i, c * h * w)?, part(&out, i, c * h * w)?);
+            if !s.group_norm_silu_dev((wk, &self.weight), (bk, &self.bias), &one, (c, h, w), groups, RESNET_EPS, &mut y)? {
+                let normed = self.group(x, size, groups, RESNET_EPS, other, s)?;
+                s.silu_dev(&normed, c * size.pixels(), &mut out)?;
+                s.return_scratch(other, normed);
+                break;
+            }
         }
         Ok(out)
     }
@@ -363,6 +396,8 @@ struct Resnet {
     norm2: Norm,
     conv2: Conv,
     shortcut: Option<Conv>,
+    /// Place in [`Conditioning::biases`].
+    index: usize,
 }
 
 impl Resnet {
@@ -378,31 +413,34 @@ impl Resnet {
             time,
             norm2: Norm::take(r, &format!("{layer}.norm2"), c_out)?,
             conv2: Conv::take(r, &format!("{layer}.conv2"), c_out, c_out, 3)?,
+            index: 0,
             shortcut: if c_in == c_out { None } else { Some(Conv::take(r, &format!("{layer}.conv_shortcut"), c_out, c_in, 1)?) },
         })
     }
 
-    fn forward(&self, x: &DeviceBuffer, temb: &DeviceBuffer, size: (usize, usize), groups: usize, slot: &'static str, s: &mut BackendSession) -> Result<DeviceBuffer, String> {
-        let (h, w) = size;
-        let c = &self.conv1;
-        let mut bias = s.scratch_buf("un_bias", c.c_out)?;
-        linear(&self.time, temb, 1, &mut bias, s)?;
+    /// The time embedding of this step is the bias of the first convolution.
+    fn forward(&self, x: &DeviceBuffer, now: &Now, size: Size, slot: &'static str, s: &mut BackendSession) -> Result<DeviceBuffer, String> {
+        let Size { n, h, w } = size;
+        let (c, groups) = (&self.conv1, now.groups);
         let a = self.norm1.group_silu(x, size, groups, ["un_r1", "un_r2"], s)?;
-        let mut b = s.scratch_buf("un_r2", c.c_out * h * w)?;
+        let b = s.scratch_buf("un_r2", c.c_out * size.pixels())?;
         let (wk, weight) = c.weight(s)?;
-        s.conv2d_nchw_bias_dev(&wk, &weight, &bias, &a, c.c_in, h, w, c.c_out, 3, 1, &mut b)?;
+        for i in 0..n {
+            let bias = part(&now.cond.biases[self.index], now.step * n + i, c.c_out)?;
+            let (a, mut b) = (part(&a, i, c.c_in * h * w)?, part(&b, i, c.c_out * h * w)?);
+            s.conv2d_nchw_bias_dev(&wk, &weight, &bias, &a, c.c_in, h, w, c.c_out, 3, 1, &mut b)?;
+        }
         s.return_scratch("un_r1", a);
-        s.return_scratch("un_bias", bias);
         let a = self.norm2.group_silu(&b, size, groups, ["un_r1", "un_r3"], s)?;
         s.return_scratch("un_r2", b);
         let mut out = self.conv2.forward(&a, size, slot, s)?;
         s.return_scratch("un_r1", a);
         if let Some(sc) = &self.shortcut {
             let b = sc.forward(x, size, "un_r2", s)?;
-            s.residual_add_dev(&mut out, &b, c.c_out * h * w, 1.0)?;
+            s.residual_add_dev(&mut out, &b, c.c_out * size.pixels(), 1.0)?;
             s.return_scratch("un_r2", b);
         } else {
-            s.residual_add_dev(&mut out, x, c.c_out * h * w, 1.0)?;
+            s.residual_add_dev(&mut out, x, c.c_out * size.pixels(), 1.0)?;
         }
         Ok(out)
     }
@@ -481,8 +519,10 @@ impl Block {
         self.attn1.linears().into_iter().chain(self.attn2.linears()).chain([&self.ff_up, &self.ff_gate, &self.ff_out])
     }
 
-    fn forward(&self, x: &mut DeviceBuffer, rows: usize, heads: usize, text: &[DeviceBuffer; 2], text_len: usize, s: &mut BackendSession) -> Result<(), String> {
+    /// `x`: the tokens of all pictures, `text`: keys and values of the prompt of each. Products take all rows at once, attention one picture.
+    fn forward(&self, x: &mut DeviceBuffer, one: usize, heads: usize, text: &[&[DeviceBuffer; 2]], text_len: usize, s: &mut BackendSession) -> Result<(), String> {
         let dim = self.norms[0].weight.len();
+        let rows = text.len() * one;
         let (n, head_dim) = (rows * dim, dim / heads);
         let mut normed = s.scratch_buf("un_n", n)?;
         let mut q = s.scratch_buf("un_q", n)?;
@@ -493,7 +533,10 @@ impl Block {
         let a = &self.attn1;
         let keys = [key(&a.q), key(&a.k), key(&a.v)];
         s.linear_group_dev(&normed, rows, &mut [(&keys[0], &a.q, &mut q), (&keys[1], &a.k, &mut k), (&keys[2], &a.v, &mut v)])?;
-        s.attn_bidirectional_dev(&q, &k, &v, rows, heads, heads, head_dim, &mut y)?;
+        for i in 0..text.len() {
+            let of = |b: &DeviceBuffer| part(b, i, one * dim);
+            s.attn_bidirectional_dev(&of(&q)?, &of(&k)?, &of(&v)?, one, heads, heads, head_dim, &mut of(&y)?)?;
+        }
         s.return_scratch("un_k", k);
         s.return_scratch("un_v", v);
         linear(&a.out, &y, rows, &mut normed, s)?;
@@ -501,7 +544,10 @@ impl Block {
 
         self.norms[1].layer(x, rows, &mut normed, s)?;
         linear(&self.attn2.q, &normed, rows, &mut q, s)?;
-        s.wan_attn_cross_dev(&q, &text[0], &text[1], rows, text_len, heads, heads, head_dim, &mut y)?;
+        for (i, [k, v]) in text.iter().enumerate() {
+            let of = |b: &DeviceBuffer| part(b, i, one * dim);
+            s.wan_attn_cross_dev(&of(&q)?, k, v, one, text_len, heads, heads, head_dim, &mut of(&y)?)?;
+        }
         linear(&self.attn2.out, &y, rows, &mut normed, s)?;
         s.residual_add_dev(x, &normed, n, 1.0)?;
         s.return_scratch("un_q", q);
@@ -546,23 +592,49 @@ impl Transformer {
         })
     }
 
-    fn forward(&self, x: &mut DeviceBuffer, (h, w): (usize, usize), groups: usize, text: &CrossKv, s: &mut BackendSession) -> Result<(), String> {
-        let (rows, dim) = (h * w, self.norm.weight.len());
-        let normed = self.norm.group(x, (h, w), groups, 1e-6, "un_t1", s)?;
+    fn forward(&self, x: &mut DeviceBuffer, size: Size, now: &Now, s: &mut BackendSession) -> Result<(), String> {
+        let (one, rows, dim) = (size.h * size.w, size.pixels(), self.norm.weight.len());
+        let normed = self.norm.group(x, size, now.groups, 1e-6, "un_t1", s)?;
         let mut flat = s.scratch_buf("un_t2", rows * dim)?;
-        s.transpose_2d_dev(&normed, dim, rows, &mut flat)?;
+        for i in 0..size.n {
+            s.transpose_2d_dev(&part(&normed, i, one * dim)?, dim, one, &mut part(&flat, i, one * dim)?)?;
+        }
         let mut tokens = normed;
         linear(&self.proj_in, &flat, rows, &mut tokens, s)?;
         for (i, block) in self.blocks.iter().enumerate() {
-            block.forward(&mut tokens, rows, self.heads, &text.blocks[self.first + i], text.len, s)?;
+            let text: Vec<_> = now.cond.texts.iter().map(|t| &t.blocks[self.first + i]).collect();
+            block.forward(&mut tokens, one, self.heads, &text, now.cond.texts[0].len, s)?;
         }
         linear(&self.proj_out, &tokens, rows, &mut flat, s)?;
-        s.transpose_2d_dev(&flat, rows, dim, &mut tokens)?;
+        for i in 0..size.n {
+            s.transpose_2d_dev(&part(&flat, i, one * dim)?, one, dim, &mut part(&tokens, i, one * dim)?)?;
+        }
         s.residual_add_dev(x, &tokens, rows * dim, 1.0)?;
         s.return_scratch("un_t1", tokens);
         s.return_scratch("un_t2", flat);
         Ok(())
     }
+}
+
+/// Everything that is computed once per request: the prompts, and the time embedding of every step at the places where it enters.
+pub struct Conditioning {
+    texts: Vec<CrossKv>,
+    /// Per resnet `[steps, prompts, c_out]`. As one product of many rows; one row per step and layer cost 3 ms each on a T4.
+    biases: Vec<DeviceBuffer>,
+}
+
+impl Conditioning {
+    pub fn release(self, s: &mut BackendSession) {
+        self.texts.into_iter().for_each(|t| t.release(s));
+        self.biases.into_iter().for_each(|b| s.free_buf(b));
+    }
+}
+
+/// What the layers need to know about the current step.
+struct Now<'a> {
+    cond: &'a Conditioning,
+    step: usize,
+    groups: usize,
 }
 
 /// Keys and values of one prompt for every cross-attention, on the device. They do not depend on the step.
@@ -655,7 +727,10 @@ impl SdxlUnet {
         }
         let norm_out = Norm::take(r, "conv_norm_out", c)?;
         let conv_out = Conv::take(r, "conv_out", cfg.out_channels, c, 3)?;
-        Ok(Self { conv_in, time, add, down, mid, up, norm_out, conv_out, config })
+        let mut unet = Self { conv_in, time, add, down, mid, up, norm_out, conv_out, config };
+        let resnets = unet.down.iter_mut().chain(&mut unet.up).flat_map(|l| &mut l.resnets).chain(&mut unet.mid.0);
+        resnets.enumerate().for_each(|(i, r)| r.index = i);
+        Ok(unet)
     }
 
     fn transformers(&self) -> impl Iterator<Item = &Transformer> {
@@ -663,11 +738,10 @@ impl SdxlUnet {
     }
 
     pub fn linears(&self) -> Vec<&Linear> {
-        let resnets = self.down.iter().chain(&self.up).flat_map(|l| &l.resnets).chain(&self.mid.0);
         self.time
             .iter()
             .chain(&self.add)
-            .chain(resnets.map(|r| &r.time))
+            .chain(self.resnets().map(|r| &r.time))
             .chain(self.transformers().flat_map(|t| [&t.proj_in, &t.proj_out].into_iter().chain(t.blocks.iter().flat_map(Block::linears))))
             .collect()
     }
@@ -675,11 +749,10 @@ impl SdxlUnet {
     /// Name, inputs (`in * k * k`) and outputs of every convolution, for LoRA adapters.
     pub fn conv_layers(&self) -> Vec<(String, usize, usize)> {
         let levels = || self.down.iter().chain(&self.up);
-        let resnets = levels().flat_map(|l| &l.resnets).chain(&self.mid.0);
         [&self.conv_in, &self.conv_out]
             .into_iter()
             .chain(levels().filter_map(|l| l.sampler.as_ref()))
-            .chain(resnets.flat_map(|r| [&r.conv1, &r.conv2].into_iter().chain(&r.shortcut)))
+            .chain(self.resnets().flat_map(|r| [&r.conv1, &r.conv2].into_iter().chain(&r.shortcut)))
             .map(|c| (c.name().to_owned(), c.c_in * c.k * c.k, c.c_out))
             .collect()
     }
@@ -704,118 +777,134 @@ impl SdxlUnet {
         Ok(CrossKv { blocks, len })
     }
 
-    /// The part of the time embedding that is the same in every step: pooled prompt and picture size (`time_ids`).
-    pub fn added_embedding(&self, pooled: &[f32], time_ids: &[f32], s: &mut BackendSession) -> Result<DeviceBuffer, String> {
-        let mut input = pooled.to_vec();
-        time_ids.iter().for_each(|&t| input.extend(sinusoidal(t, self.config.addition_time_embed_dim)));
-        if input.len() != self.config.addition_input_dim {
-            return Err(format!("unet: {} added values, expected {}", input.len(), self.config.addition_input_dim));
+    /// `prompts`: hidden states (`len` rows) and pooled output of each prompt; `times`: the time steps of the request.
+    pub fn condition(&self, prompts: &[(&[f32], &[f32])], len: usize, time_ids: &[f32], times: &[f32], s: &mut BackendSession) -> Result<Conditioning, String> {
+        let cfg = &self.config;
+        let texts = prompts.iter().map(|(text, _)| self.cross_kv(text, len, s)).collect::<Result<_, _>>()?;
+        let sizes: Vec<f32> = time_ids.iter().flat_map(|&t| sinusoidal(t, cfg.addition_time_embed_dim)).collect();
+        let mut added = Vec::new();
+        for (_, pooled) in prompts {
+            if pooled.len() + sizes.len() != cfg.addition_input_dim {
+                return Err(format!("unet: {} added values, expected {}", pooled.len() + sizes.len(), cfg.addition_input_dim));
+            }
+            added.extend(pooled.iter().chain(&sizes));
         }
-        let mut out = s.alloc_buf(self.add[1].weight.rows())?;
-        mlp(&self.add, &input, &mut out, s)?;
-        Ok(out)
+        let added = mlp(&self.add, &added, prompts.len(), s)?;
+        let time: Vec<f32> = times.iter().flat_map(|&t| sinusoidal(t, cfg.block_out_channels[0])).collect();
+        let time = mlp(&self.time, &time, times.len(), s)?;
+        let dim = 4 * cfg.block_out_channels[0];
+        let sums: Vec<f32> = time.chunks_exact(dim).flat_map(|t| added.chunks_exact(dim).flat_map(move |a| t.iter().zip(a).map(|(t, a)| t + a))).collect();
+        let (rows, sums) = (times.len() * prompts.len(), s.upload_new(&sums)?);
+        let mut temb = s.alloc_buf(rows * dim)?;
+        s.silu_dev(&sums, rows * dim, &mut temb)?;
+        s.free_buf(sums);
+        let mut biases = Vec::new();
+        for resnet in self.resnets() {
+            let mut bias = s.alloc_buf(rows * resnet.conv1.c_out)?;
+            linear(&resnet.time, &temb, rows, &mut bias, s)?;
+            biases.push(bias);
+        }
+        s.free_buf(temb);
+        Ok(Conditioning { texts, biases })
     }
 
-    /// One pass: `out` gets the prediction for the latents `x` (`[in_channels, h, w]`) at time step `t`. `added` is [`Self::added_embedding`].
-    #[allow(clippy::too_many_arguments)]
-    pub fn forward(
-        &self,
-        x: &DeviceBuffer,
-        (h, w): (usize, usize),
-        t: f32,
-        added: &DeviceBuffer,
-        text: &CrossKv,
-        out: &mut DeviceBuffer,
-        s: &mut BackendSession,
-    ) -> Result<(), String> {
-        let cfg = &self.config;
-        let groups = cfg.norm_groups;
-        let temb_dim = 4 * cfg.block_out_channels[0];
-        let mut emb = s.scratch_buf("un_emb", temb_dim)?;
-        mlp(&self.time, &sinusoidal(t, cfg.block_out_channels[0]), &mut emb, s)?;
-        s.residual_add_dev(&mut emb, added, temb_dim, 1.0)?;
-        let mut temb = s.scratch_buf("un_temb", temb_dim)?;
-        s.silu_dev(&emb, temb_dim, &mut temb)?;
-        s.return_scratch("un_emb", emb);
+    fn resnets(&self) -> impl Iterator<Item = &Resnet> {
+        self.down.iter().chain(&self.up).flat_map(|l| &l.resnets).chain(&self.mid.0)
+    }
+
+    /// One pass at step number `step`: `out` gets the predictions `[prompts, out_channels, h, w]` for the latents `x` (`[in_channels, h, w]`).
+    pub fn forward(&self, x: &DeviceBuffer, (h, w): (usize, usize), step: usize, cond: &Conditioning, out: &mut DeviceBuffer, s: &mut BackendSession) -> Result<(), String> {
+        let now = &Now { cond, step, groups: self.config.norm_groups };
+        let n = cond.texts.len();
 
         // Every result of the way down is also a skip connection, so it stays in a buffer of its own.
-        let mut size = (h, w);
-        let mut skips = vec![(self.conv_in.forward(x, size, SKIP_SLOTS[0], s)?, self.conv_in.c_out)];
+        let start = Size { n, h, w };
+        let mut size = start;
+        let first = s.scratch_buf(SKIP_SLOTS[0], self.conv_in.c_out * size.pixels())?;
+        let len = self.conv_in.c_out * h * w;
+        self.conv_in.forward_into(x, Size { n: 1, h, w }, &mut part(&first, 0, len)?, s)?;
+        for i in 1..n {
+            s.copy_f32_range(&mut part(&first, i, len)?, 0, &first, 0, len)?;
+        }
+        let mut skips = vec![(first, self.conv_in.c_out)];
         for level in &self.down {
             for (j, resnet) in level.resnets.iter().enumerate() {
-                let mut y = resnet.forward(&skips[skips.len() - 1].0, &temb, size, groups, SKIP_SLOTS[skips.len()], s)?;
+                let mut y = resnet.forward(&skips[skips.len() - 1].0, now, size, SKIP_SLOTS[skips.len()], s)?;
                 if let Some(attention) = level.attentions.get(j) {
-                    attention.forward(&mut y, size, groups, text, s)?;
+                    attention.forward(&mut y, size, now, s)?;
                 }
                 skips.push((y, resnet.conv2.c_out));
             }
             if let Some(c) = &level.sampler {
-                let small = (size.0.div_ceil(2), size.1.div_ceil(2));
-                let mut y = s.scratch_buf(SKIP_SLOTS[skips.len()], c.c_out * small.0 * small.1)?;
+                let small = Size { n, h: size.h.div_ceil(2), w: size.w.div_ceil(2) };
+                let y = s.scratch_buf(SKIP_SLOTS[skips.len()], c.c_out * small.pixels())?;
                 let (wk, weight) = c.weight(s)?;
-                s.conv2d_s2_pad1_dev((&wk, &weight), (&c.key[1], &c.bias), &skips[skips.len() - 1].0, c.c_in, size.0, size.1, c.c_out, &mut y)?;
+                for i in 0..n {
+                    let (from, mut to) = (part(&skips[skips.len() - 1].0, i, c.c_in * size.h * size.w)?, part(&y, i, c.c_out * small.h * small.w)?);
+                    s.conv2d_s2_pad1_dev((&wk, &weight), (&c.key[1], &c.bias), &from, c.c_in, size.h, size.w, c.c_out, &mut to)?;
+                }
                 skips.push((y, c.c_out));
                 size = small;
             }
         }
 
         let ([first, second], attention) = &self.mid;
-        let mut y = first.forward(&skips[skips.len() - 1].0, &temb, size, groups, "un_a", s)?;
-        attention.forward(&mut y, size, groups, text, s)?;
-        let mut x = second.forward(&y, &temb, size, groups, "un_b", s)?;
+        let mut y = first.forward(&skips[skips.len() - 1].0, now, size, "un_a", s)?;
+        attention.forward(&mut y, size, now, s)?;
+        let mut x = second.forward(&y, now, size, "un_b", s)?;
         s.return_scratch("un_a", y);
         let mut channels = second.conv2.c_out;
 
         for level in &self.up {
             for (j, resnet) in level.resnets.iter().enumerate() {
                 let (skip, c_skip) = skips.pop().ok_or("unet: no skip connection left")?;
-                let n = size.0 * size.1;
-                let mut joined = s.scratch_buf("un_join", (channels + c_skip) * n)?;
-                s.copy_f32_range(&mut joined, 0, &x, 0, channels * n)?;
-                s.copy_f32_range(&mut joined, channels * n, &skip, 0, c_skip * n)?;
+                let (a, b) = (channels * size.h * size.w, c_skip * size.h * size.w);
+                let mut joined = s.scratch_buf("un_join", n * (a + b))?;
+                for i in 0..n {
+                    s.copy_f32_range(&mut joined, i * (a + b), &x, i * a, a)?;
+                    s.copy_f32_range(&mut joined, i * (a + b) + a, &skip, i * b, b)?;
+                }
                 s.return_scratch(SKIP_SLOTS[skips.len()], skip);
                 s.return_scratch("un_b", x);
-                x = resnet.forward(&joined, &temb, size, groups, "un_b", s)?;
+                x = resnet.forward(&joined, now, size, "un_b", s)?;
                 s.return_scratch("un_join", joined);
                 channels = resnet.conv2.c_out;
                 if let Some(attention) = level.attentions.get(j) {
-                    attention.forward(&mut x, size, groups, text, s)?;
+                    attention.forward(&mut x, size, now, s)?;
                 }
             }
             if let Some(c) = &level.sampler {
-                let large = (size.0 * 2, size.1 * 2);
-                let mut big = s.scratch_buf("un_join", channels * large.0 * large.1)?;
-                s.upsample_nearest_2x_dev(&x, channels, size.0, size.1, &mut big)?;
+                let large = Size { n, h: size.h * 2, w: size.w * 2 };
+                let mut big = s.scratch_buf("un_join", channels * large.pixels())?;
+                s.upsample_nearest_2x_dev(&x, n * channels, size.h, size.w, &mut big)?;
                 s.return_scratch("un_b", x);
                 x = c.forward(&big, large, "un_b", s)?;
                 s.return_scratch("un_join", big);
                 size = large;
             }
         }
-        if size != (h, w) {
+        if size != start {
             return Err(format!("unet: {h}x{w} latents cannot be halved {} times", self.down.len() - 1));
         }
-        let y = self.norm_out.group_silu(&x, size, groups, ["un_r1", "un_r2"], s)?;
+        let y = self.norm_out.group_silu(&x, size, now.groups, ["un_r1", "un_r2"], s)?;
         s.return_scratch("un_b", x);
         self.conv_out.forward_into(&y, size, out, s)?;
         s.return_scratch("un_r1", y);
-        s.return_scratch("un_temb", temb);
         Ok(())
     }
 }
 
-/// `layers[1](silu(layers[0](input)))` for one row.
-fn mlp(layers: &[Linear; 2], input: &[f32], out: &mut DeviceBuffer, s: &mut BackendSession) -> Result<(), String> {
-    let dim = layers[0].weight.rows();
+/// `layers[1](silu(layers[0](input)))` for `rows` rows.
+fn mlp(layers: &[Linear; 2], input: &[f32], rows: usize, s: &mut BackendSession) -> Result<Vec<f32>, String> {
+    let n = rows * layers[0].weight.rows();
     let x = s.upload_new(input)?;
-    let (mut a, mut b) = (s.scratch_buf("un_m1", dim)?, s.scratch_buf("un_m2", dim)?);
-    linear(&layers[0], &x, 1, &mut a, s)?;
-    s.silu_dev(&a, dim, &mut b)?;
-    linear(&layers[1], &b, 1, out, s)?;
-    s.free_buf(x);
-    s.return_scratch("un_m1", a);
-    s.return_scratch("un_m2", b);
-    Ok(())
+    let (mut a, mut b) = (s.alloc_buf(n)?, s.alloc_buf(n)?);
+    linear(&layers[0], &x, rows, &mut a, s)?;
+    s.silu_dev(&a, n, &mut b)?;
+    linear(&layers[1], &b, rows, &mut a, s)?;
+    let out = s.download_f32(&a, n)?;
+    [x, a, b].into_iter().for_each(|b| s.free_buf(b));
+    Ok(out)
 }
 
 /// Cosines, then sines (`flip_sin_to_cos`).

@@ -94,15 +94,26 @@ fn every_stage_is_that_of_diffusers() {
 
     let side = m["size"].as_u64().unwrap() as usize / 2;
     let size = (2 * side) as f32;
-    let text = pipe.unet.cross_kv(&refs["embeds"], len, &mut s).unwrap();
-    let added = pipe.unet.added_embedding(&refs["pooled"], &[size, size, 0.0, 0.0, size, size], &mut s).unwrap();
+    // two prompts at two time steps: every result has to be the one of its own prompt and step
+    let other: (Vec<f32>, Vec<f32>) = (refs["embeds"].iter().map(|v| -v).collect(), vec![0.0; refs["pooled"].len()]);
+    let ids = [size, size, 0.0, 0.0, size, size];
+    let own = (&refs["embeds"][..], &refs["pooled"][..]);
+    let cond = pipe.unet.condition(&[(&other.0, &other.1), own], len, &ids, &[7.0, 501.0], &mut s).unwrap();
+    let alone = pipe.unet.condition(&[own], len, &ids, &[501.0], &mut s).unwrap();
     let x = s.upload_new(&refs["start"]).unwrap();
-    let mut out = s.alloc_buf(refs["start"].len()).unwrap();
+    let n = refs["start"].len();
+    let mut out = s.alloc_buf(2 * n).unwrap();
+    let mut single = s.alloc_buf(n).unwrap();
     // twice: the second pass finds the buffers of the first one
     for _ in 0..2 {
-        pipe.unet.forward(&x, (side, side), 501.0, &added, &text, &mut out, &mut s).unwrap();
-        let err = error(&s.download_f32(&out, refs["start"].len()).unwrap(), &refs["unet_out"]);
-        assert!(err < 1e-5, "UNet {err:.1e}");
+        pipe.unet.forward(&x, (side, side), 1, &cond, &mut out, &mut s).unwrap();
+        pipe.unet.forward(&x, (side, side), 0, &alone, &mut single, &mut s).unwrap();
+        let both = s.download_f32(&out, 2 * n).unwrap();
+        for got in [&both[n..], &s.download_f32(&single, n).unwrap()] {
+            let err = error(got, &refs["unet_out"]);
+            assert!(err < 1e-5, "UNet {err:.1e}");
+        }
+        assert!(error(&both[..n], &refs["unet_out"]) > 1e-2);
     }
     assert!(tracker.lock().unwrap().cpu_fallbacks.is_empty());
 }
@@ -272,12 +283,14 @@ fn sdxl_real_model_stages() {
     check("pooled", &pooled, &second("pooled"));
     s.release_prefix("text_encoder");
 
-    let text = pipe.unet.cross_kv(&second("ctx"), 77, &mut s).unwrap();
-    let added = pipe.unet.added_embedding(&second("pooled"), &second("time_ids"), &mut s).unwrap();
+    let half = |name: &str, i: usize| refs[name][i * refs[name].len() / 2..(i + 1) * refs[name].len() / 2].to_vec();
+    let prompts = [0, 1].map(|i| (half("ctx", i), half("pooled", i)));
+    let prompts = prompts.each_ref().map(|(text, pooled)| (&text[..], &pooled[..]));
+    let cond = pipe.unet.condition(&prompts, 77, &second("time_ids"), &refs["t"][..1], &mut s).unwrap();
     let x = s.upload_new(&second("unet_in")).unwrap();
-    let mut out = s.alloc_buf(4 * 128 * 128).unwrap();
-    pipe.unet.forward(&x, (128, 128), refs["t"][0], &added, &text, &mut out, &mut s).unwrap();
-    check("unet", &s.download_f32(&out, 4 * 128 * 128).unwrap(), &second("unet_out"));
+    let mut out = s.alloc_buf(2 * 4 * 128 * 128).unwrap();
+    pipe.unet.forward(&x, (128, 128), 0, &cond, &mut out, &mut s).unwrap();
+    check("unet", &s.download_f32(&out, 2 * 4 * 128 * 128).unwrap(), &refs["unet_out"]);
     s.release_prefix("unet.");
     s.release_all_scratch();
     let (_, _, pixels) = pipe.vae.decode_scaled_with_session(&refs["final"], 128, 128, Some(&mut s), &tracker).unwrap();

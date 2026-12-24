@@ -3510,6 +3510,79 @@ impl<'a> Tester<'a> {
                 }
             }
         }
+        self.unet_bench_cases(stream.as_mut());
+    }
+
+    /// The products and convolutions of the SDXL UNet at 1024x1024 under steady load, for one picture and for two together (prompt and negative prompt).
+    fn unet_bench_cases(&mut self, stream: &mut dyn Stream) {
+        let steady = |stream: &mut dyn Stream, f: &mut dyn FnMut(&mut dyn Stream) -> Result<(), BackendError>| -> Result<f64, BackendError> {
+            f(stream)?;
+            stream.synchronize()?;
+            let (start, mut total, mut runs) = (std::time::Instant::now(), 0.0, 0);
+            while start.elapsed() < std::time::Duration::from_millis(1500) {
+                // (sixteen launches per synchronisation, as in a picture)
+                let mut ms = 0.0;
+                timed(&mut ms, stream, |s| (0..16).try_for_each(|_| f(s)))?;
+                total += ms;
+                runs += 16;
+            }
+            Ok(total / f64::from(runs))
+        };
+        let bytes = |v: &[f32], n: usize| -> Vec<u8> { v.iter().cycle().take(n).flat_map(|v| v.to_le_bytes()).collect() };
+        let seed = self.rng.vector(65536, 0.2);
+        let one = |name: String, flops: f64, run: Result<f64, BackendError>| match run {
+            Ok(ms) => println!("    {name:<44} {ms:8.3} ms   ({:6.2} TFLOP/s)", flops / (ms * 1e-3) / 1e12),
+            Err(e) => println!("    {name:<44} ERROR: {e}"),
+        };
+        for (rows, cols, tokens) in [(1280usize, 1280usize, 1024usize), (5120, 1280, 1024), (1280, 5120, 1024), (640, 640, 4096), (2560, 640, 4096), (640, 2560, 4096)] {
+            for batch in [tokens, 2 * tokens] {
+                let run = (|| {
+                    let raw = random_kind(&mut self.rng, 1, rows, cols);
+                    let weight = self.device.upload_linear_weight("unet_bench", &raw, QuantType::F16, rows, cols, None)?;
+                    let (mut x, mut y) = (self.device.allocate_buffer(batch * cols * 4)?, self.device.allocate_buffer(batch * rows * 4)?);
+                    stream.upload(&mut x, &bytes(&seed, batch * cols))?;
+                    let ms = steady(stream, &mut |s| s.linear_half_scaled(&mut y, &x, &weight, None, 1.0 / 64.0, 64.0).map(|_| ()));
+                    [x, y, weight.buffer].into_iter().for_each(|b| {
+                        let _ = self.device.free_buffer(b);
+                    });
+                    ms
+                })();
+                one(format!("unet linear {rows}x{cols} b={batch}"), 2.0 * (rows * cols * batch) as f64, run);
+            }
+        }
+        for (c_in, c_out, side, k) in [(320usize, 320usize, 128usize, 3usize), (960, 320, 128, 3), (640, 640, 64, 3), (1920, 640, 64, 3), (640, 640, 128, 3), (1280, 1280, 32, 3), (2560, 1280, 32, 3), (2560, 1280, 32, 1)] {
+            let run = (|| {
+                let mut buf = |n: usize| -> Result<DeviceBuffer, BackendError> {
+                    let mut b = self.device.allocate_buffer(n * 4)?;
+                    stream.upload(&mut b, &bytes(&seed, n))?;
+                    Ok(b)
+                };
+                let (x, w, bias, mut y) = (buf(c_in * side * side)?, buf(c_out * c_in * k * k)?, buf(c_out)?, buf(c_out * side * side)?);
+                let ms = steady(stream, &mut |s| s.conv2d_nchw(&mut y, &x, &w, &bias, c_in, side, side, c_out, k, k, k / 2));
+                [x, w, bias, y].into_iter().for_each(|b| {
+                    let _ = self.device.free_buffer(b);
+                });
+                ms
+            })();
+            one(format!("unet conv {c_in}->{c_out} {side}x{side} k={k}"), 2.0 * (c_in * c_out * k * k * side * side) as f64, run);
+        }
+        for (tokens, heads) in [(1024usize, 20usize), (4096, 10)] {
+            let run = (|| {
+                let n = tokens * heads * 64;
+                let mut buf = || -> Result<DeviceBuffer, BackendError> {
+                    let mut b = self.device.allocate_buffer(n * 4)?;
+                    stream.upload(&mut b, &bytes(&seed, n))?;
+                    Ok(b)
+                };
+                let (q, k, v, mut y) = (buf()?, buf()?, buf()?, buf()?);
+                let ms = steady(stream, &mut |s| s.attn_encoder(&mut y, &q, &k, &v, &[0, tokens as i32], 1, tokens, heads, heads, 64, 0.125, None, None));
+                [q, k, v, y].into_iter().for_each(|b| {
+                    let _ = self.device.free_buffer(b);
+                });
+                ms
+            })();
+            one(format!("unet attention s={tokens} h={heads}"), 4.0 * (tokens * tokens * heads * 64) as f64, run);
+        }
     }
 
     fn img_attn_encoder_causal(

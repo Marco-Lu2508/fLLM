@@ -3626,7 +3626,8 @@ int fllm_cuda_conv2d_tap_gemm(cudaStream_t s, int dev, float *out, size_t out_st
         constexpr size_t kMaxFastBufBytes = (size_t)64 << 20;
         const size_t w_bytes = align256(w_elems * sizeof(__half));
         if (w_bytes < kMaxFastBufBytes) {
-            const size_t avail_col = kMaxFastBufBytes - w_bytes;
+            // The weight of a UNet convolution (2560 -> 1280 channels: 59 MB) must not take the place of the columns: 64 pixels per product were left.
+            const size_t avail_col = w_bytes > kMaxFastBufBytes / 4 ? kMaxFastBufBytes : kMaxFastBufBytes - w_bytes;
             size_t max_chunk = avail_col / ((size_t)k_dim * sizeof(__half));
             if (max_chunk > 65536) max_chunk = 65536;
             max_chunk &= ~(size_t)63;

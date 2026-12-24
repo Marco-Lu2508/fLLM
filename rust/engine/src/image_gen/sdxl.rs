@@ -309,23 +309,23 @@ impl SdxlPipeline {
         // original size, corner of the crop, size of the picture
         let time_ids = [height, width, 0.0, 0.0, height, width];
         let text_len = self.text_encoders[0].config.max_position_embeddings;
-        let mut branches = Vec::new();
-        for (text, weight) in &prompts {
-            branches.push((self.unet.cross_kv(&text.0, text_len, s)?, self.unet.added_embedding(&text.1, &time_ids, s)?, *weight));
-        }
+        let embeds: Vec<(&[f32], &[f32])> = prompts.iter().map(|(p, _)| (&p.0[..], &p.1[..])).collect();
+        let step_times: Vec<f32> = steps.iter().map(|step| step.t).collect();
+        let cond = self.unet.condition(&embeds, text_len, &time_ids, &step_times, s)?;
         let n = latents.len();
         let mut x = s.upload_new(&latents)?;
         let mut next = s.alloc_buf(n)?;
-        let mut out = s.alloc_buf(n)?;
-        for step in steps {
+        let mut out = s.alloc_buf(prompts.len() * n)?;
+        for (at, step) in steps.iter().enumerate() {
             let mut input = s.scratch_buf("un_in", n)?;
             s.zero_dev(&mut input)?;
             s.residual_add_dev(&mut input, &x, n, step.input)?;
             s.zero_dev(&mut next)?;
             s.residual_add_dev(&mut next, &x, n, step.keep)?;
-            for (text, added, weight) in &branches {
-                self.unet.forward(&input, (h, w), step.t, added, text, &mut out, s)?;
-                s.residual_add_dev(&mut next, &out, n, step.add * weight)?;
+            self.unet.forward(&input, (h, w), at, &cond, &mut out, s)?;
+            for (i, (_, weight)) in prompts.iter().enumerate() {
+                let one = out.slice(i * n * 4, n * 4).map_err(|e| e.to_string())?;
+                s.residual_add_dev(&mut next, &one, n, step.add * weight)?;
             }
             s.return_scratch("un_in", input);
             std::mem::swap(&mut x, &mut next);
@@ -334,10 +334,7 @@ impl SdxlPipeline {
         for buf in [x, next, out] {
             s.free_buf(buf);
         }
-        for (text, added, _) in branches {
-            text.release(s);
-            s.free_buf(added);
-        }
+        cond.release(s);
         s.release_scratch_prefix("un_");
         s.release_scratch_prefix("half_range.");
         if evict {
