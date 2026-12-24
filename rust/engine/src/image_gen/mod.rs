@@ -157,7 +157,7 @@ impl MemoryPlan {
 
     /// The plan of a single-file model for another picture size and VAE tile; weights, quantization and offload mode stay.
     fn for_file_size(self, width: u32, height: u32, tile: Option<usize>) -> Self {
-        let edge = |pixels: u32| (u64::from(pixels) / 8).min(tile.unwrap_or(vae::AutoencoderKl::DEFAULT_TILE_SIZE) as u64) * 8;
+        let edge = |pixels: u32| vae::AutoencoderKl::tile_edge(pixels as usize / 8, tile) as u64 * 8;
         let vae_act = if width > 0 && height > 0 {
             (3u64 * 256 + 128).saturating_mul(edge(height).max(1)).saturating_mul(edge(width).max(1)).saturating_mul(4)
         } else {
@@ -513,9 +513,8 @@ fn estimate_vae_act_bytes_from_cfg(
     let scale = 1u64 << channels.len().saturating_sub(1);
     let h_lat = (height as u64) / scale;
     let w_lat = (width as u64) / scale;
-    let tile = tile_size.unwrap_or(vae::AutoencoderKl::DEFAULT_TILE_SIZE) as u64;
-    let mut cur_h = h_lat.min(tile);
-    let mut cur_w = w_lat.min(tile);
+    let mut cur_h = vae::AutoencoderKl::tile_edge(h_lat as usize, tile_size) as u64;
+    let mut cur_w = vae::AutoencoderKl::tile_edge(w_lat as usize, tile_size) as u64;
     let mut prev_c = *channels.last().unwrap();
     let mut peak_elems = 0u64;
     let mut max_im2col_bytes = 0u64;
@@ -2040,10 +2039,9 @@ pub(crate) fn generate_with_cache_and_memory(
                         quant,
                     )
                 } else {
-                    let t_eff = next_tile.unwrap_or(vae::AutoencoderKl::DEFAULT_TILE_SIZE) as u64;
                     let vae_act = if req.width > 0 && req.height > 0 {
-                        let s_h = (h_lat.min(t_eff) * 8).max(1);
-                        let s_w = (w_lat.min(t_eff) * 8).max(1);
+                        let s_h = (vae::AutoencoderKl::tile_edge(h_lat as usize, next_tile) as u64 * 8).max(1);
+                        let s_w = (vae::AutoencoderKl::tile_edge(w_lat as usize, next_tile) as u64 * 8).max(1);
                         (3u64 * 256 + 128)
                             .saturating_mul(s_h)
                             .saturating_mul(s_w)
@@ -2152,8 +2150,8 @@ mod tests {
             let got = cache.get_or_load_for_size_with(file.to_str().unwrap(), None, "cuda:0", None, edge, edge, seq, |_| (Some(free_mib * MIB), None));
             (got, cache.loaded_plan().unwrap())
         };
-        // the decoder of a 1024 x 1024 picture works in tiles of 64: 300 + 896 MiB, in tiles of 48: 300 + 504 MiB
-        for (edge, seq, free, tile, peak) in [(1024, 256, 1400, None, 1196), (1536, 256, 1000, Some(48), 804), (1536, 512, 1400, None, 1196)] {
+        // the decoder of a 1024 x 1024 picture works in tiles of 68: 300 + 1011 MiB; 1536 x 1536 in tiles of 70: 300 + 1071 MiB, or of 54: 300 + 637 MiB
+        for (edge, seq, free, tile, peak) in [(1024, 256, 1500, None, 1311), (1536, 256, 1100, Some(48), 937), (1536, 512, 1600, None, 1371)] {
             let (got, plan) = request(edge, seq, free);
             let (pipeline, got_tile) = got.unwrap();
             assert!(Arc::ptr_eq(&first, &pipeline), "{edge} seq {seq}: loaded again");

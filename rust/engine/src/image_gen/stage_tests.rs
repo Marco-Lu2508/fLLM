@@ -2315,9 +2315,8 @@ fn memory_stage_hwm_matches_plan_for_512_and_1024_all_quants() {
                 // --- Stage 3: VAE (4 stages [128, 256, 512, 512], tiled to DEFAULT_TILE_SIZE=64) ---
                 acct.reset_stage_hwm();
                 let vae_w_buf = s.alloc_buf((vae_w as usize).div_ceil(4)).unwrap();
-                let tile = super::vae::AutoencoderKl::DEFAULT_TILE_SIZE;
-                let mut cur_h = h_lat.min(tile);
-                let mut cur_w = w_lat.min(tile);
+                let mut cur_h = super::vae::AutoencoderKl::tile_edge(h_lat, None);
+                let mut cur_w = super::vae::AutoencoderKl::tile_edge(w_lat, None);
                 let mut cur_slot = "vae_a";
                 let next_slot = |c: &'static str| if c == "vae_a" { "vae_b" } else { "vae_a" };
                 let mut x = s.scratch_buf(cur_slot, vae_channels[3] * cur_h * cur_w).unwrap();

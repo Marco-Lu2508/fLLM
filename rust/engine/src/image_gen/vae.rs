@@ -513,6 +513,26 @@ impl AutoencoderKl {
     pub const DEFAULT_TILE_SIZE: usize = 64;
     pub const DEFAULT_TILE_OVERLAP: usize = 8;
 
+    /// Number and edge of the tiles along an axis of `total` latents: as few as possible with an edge of at most `tile` and an eighth, spread evenly
+    /// with at least `overlap` latents in common. (128 latents: two tiles of 68. Tiles of exactly 64 would need a third one that computes seven eighths of
+    /// the second again, so 1024 x 1024 pixels cost twice as much.)
+    fn tiles_along(total: usize, tile: usize, overlap: usize) -> (usize, usize) {
+        if total <= tile {
+            return (1, total);
+        }
+        let limit = tile + tile / 8;
+        let mut n = 2;
+        while (total + (n - 1) * overlap).div_ceil(n) > limit {
+            n += 1;
+        }
+        (n, (total + (n - 1) * overlap).div_ceil(n))
+    }
+
+    /// Edge of the tiles that a decoder with this tile size uses along an axis of `total` latents (for memory estimates).
+    pub fn tile_edge(total: usize, tile: Option<usize>) -> usize {
+        Self::tiles_along(total, tile.unwrap_or(Self::DEFAULT_TILE_SIZE).max(4), Self::DEFAULT_TILE_OVERLAP).1
+    }
+
     pub fn load(dir: &Path) -> Result<Self, String> {
         let cfg = VaeConfig::from_json(&read_json(&dir.join("config.json"))?)?;
         let mut store = TensorStore::open_component(dir, "vae")?;
@@ -806,7 +826,6 @@ impl AutoencoderKl {
         }
         let ts = tile_size.max(4);
         let ov = overlap.min(ts / 2);
-        let stride = ts - ov;
         let scale = self.config.scale_factor();
         let out_c = self.config.out_channels;
         let out_h = h_lat * scale;
@@ -815,29 +834,20 @@ impl AutoencoderKl {
         let mut acc = vec![0.0f32; out_c * out_h * out_w];
         let mut weight_sum = vec![0.0f32; out_h * out_w];
 
-        let starts = |total: usize| -> Vec<usize> {
-            if total <= ts {
-                return vec![0];
-            }
-            let mut s = Vec::new();
-            let mut pos = 0usize;
-            while pos + ts < total {
-                s.push(pos);
-                pos += stride;
-            }
-            s.push(total - ts);
-            s
+        let starts = |total: usize| -> (Vec<usize>, usize) {
+            let (n, edge) = Self::tiles_along(total, ts, ov);
+            ((0..n).map(|i| i * (total - edge) / (n - 1).max(1)).collect(), edge)
         };
 
-        let y_starts = starts(h_lat);
-        let x_starts = starts(w_lat);
+        let (y_starts, tile_h) = starts(h_lat);
+        let (x_starts, tile_w) = starts(w_lat);
         let ov_px = ov * scale;
 
         for (yi, &y0) in y_starts.iter().enumerate() {
-            let th = (h_lat - y0).min(ts);
+            let th = tile_h;
             let y1 = y0 + th;
             for (xi, &x0) in x_starts.iter().enumerate() {
-                let tw = (w_lat - x0).min(ts);
+                let tw = tile_w;
                 let x1 = x0 + tw;
                 let mut tile = vec![0.0f32; c_lat * th * tw];
                 for ch in 0..c_lat {
@@ -1408,4 +1418,24 @@ fn consume_encoder_unified(
     let _ = take_gn_u(store, "encoder.conv_norm_out", last_c, g)?;
     let _ = take_conv_u(store, "encoder.conv_out", 2 * cfg.latent_channels, last_c, 3)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::AutoencoderKl;
+
+    #[test]
+    fn tiles_cover_the_picture_with_the_overlap_and_without_a_spare_one() {
+        let of = |total, tile| AutoencoderKl::tiles_along(total, tile, 8);
+        assert_eq!((of(64, 64), of(96, 64), of(128, 64), of(192, 64), of(256, 64)), ((1, 64), (2, 52), (2, 68), (3, 70), (4, 70)));
+        for tile in [16, 24, 32, 48, 64] {
+            for total in 1..=520 {
+                let (n, edge) = of(total, tile);
+                assert!(edge <= tile + tile / 8 && edge <= total, "{total} in tiles of {tile}: {edge}");
+                let starts: Vec<usize> = (0..n).map(|i| i * (total - edge) / (n - 1).max(1)).collect();
+                assert_eq!(starts[n - 1] + edge, total);
+                assert!(starts.windows(2).all(|s| s[1] > s[0] && s[1] + 8 <= s[0] + edge), "{total} in tiles of {tile}: {starts:?}");
+            }
+        }
+    }
 }
