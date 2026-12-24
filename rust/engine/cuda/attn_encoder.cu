@@ -768,11 +768,7 @@ int fllm_attn_encoder_launch(cudaStream_t s, const float *q, const float *k, con
                 if (packed) encoder_attention_tc_kernel<128, true><<<grid, 128, 0, s>>>(a);
                 else encoder_attention_tc_kernel<128, false><<<grid, 128, 0, s>>>(a);
             }
-            cudaError_t status = cudaGetLastError();
-            if (status != cudaSuccess) {
-                return fllm_set_error("encoder_attention_tc_kernel: %s", cudaGetErrorString(status));
-            }
-            return 0;
+            return fllm_check_launch("encoder attention");
         }
 #endif
         if (head_dim <= 128) {
@@ -792,9 +788,5 @@ int fllm_attn_encoder_launch(cudaStream_t s, const float *q, const float *k, con
         int blocks = total_tokens * heads;
         encoder_attention_kernel<<<blocks, ENC_WARPS * 32, 0, s>>>(a);
     }
-    cudaError_t status = cudaGetLastError();
-    if (status != cudaSuccess) {
-        return fllm_set_error("encoder_attention_kernel: %s", cudaGetErrorString(status));
-    }
-    return 0;
+    return fllm_check_launch("encoder attention");
 }
