@@ -312,6 +312,16 @@ pub(in crate::server) async fn videos_generations(
         .as_str()
         .unwrap_or("avi")
         .to_ascii_lowercase();
+    let image = match body["image"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => {
+            let b64 = raw.split_once(',').map_or(raw, |(_, rest)| rest);
+            match base64::engine::general_purpose::STANDARD.decode(b64) {
+                Ok(bytes) => Some(bytes),
+                Err(e) => return api_error(StatusCode::BAD_REQUEST, &format!("invalid base64 image: {e}")),
+            }
+        }
+        None => None,
+    };
     let cache = Arc::clone(&state.video_cache);
     let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut guard_drop = CancelOnDrop::new(Arc::clone(&cancel));
@@ -331,6 +341,7 @@ pub(in crate::server) async fn videos_generations(
         quant,
         response_format: response_format.clone(),
         max_sequence_length,
+        image,
     };
     if let Err(msg) = req.validate() {
         guard_drop.disarm();

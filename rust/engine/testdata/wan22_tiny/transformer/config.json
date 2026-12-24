@@ -1,0 +1,27 @@
+{
+  "patch_size": [
+    1,
+    2,
+    2
+  ],
+  "num_attention_heads": 2,
+  "attention_head_dim": 24,
+  "in_channels": 4,
+  "out_channels": 4,
+  "text_dim": 32,
+  "freq_dim": 16,
+  "ffn_dim": 96,
+  "num_layers": 2,
+  "cross_attn_norm": true,
+  "qk_norm": "rms_norm_across_heads",
+  "eps": 1e-06,
+  "image_dim": null,
+  "added_kv_proj_dim": null,
+  "rope_max_seq_len": 64,
+  "pos_embed_seq_len": null,
+  "_use_default_values": [
+    "added_kv_proj_dim",
+    "pos_embed_seq_len",
+    "image_dim"
+  ]
+}

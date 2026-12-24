@@ -884,4 +884,344 @@ impl WanTransformer {
         let proj = self.proj_out.forward(&x_out, seq)?;
         Ok(self.unpatchify_latents(&proj, t, h, w))
     }
+
+    /// Computes per-token `(temb [seq, dim], t_proj [seq, 6 * dim])` for Wan2.2 TI2V `expand_timesteps`.
+    fn compute_timestep_cond_expanded(&self, timesteps: &[f32]) -> Result<(Vec<f32>, Vec<f32>), String> {
+        let seq = timesteps.len();
+        let dim = self.config.dim();
+        let mut freqs = Vec::with_capacity(seq * self.config.freq_dim);
+        for &ts in timesteps {
+            freqs.extend_from_slice(&sinusoidal_timestep_embedding(ts, self.config.freq_dim));
+        }
+        let h1 = self.time_embed_1.forward(&freqs, seq)?;
+        let h1_silu: Vec<f32> = h1.into_iter().map(silu).collect();
+        let temb = self.time_embed_2.forward(&h1_silu, seq)?;
+        let temb_silu: Vec<f32> = temb.iter().copied().map(silu).collect();
+        let t_proj = self.time_proj.forward(&temb_silu, seq)?;
+        debug_assert_eq!(t_proj.len(), seq * 6 * dim);
+        Ok((temb, t_proj))
+    }
+
+    /// Reference pure-CPU FP32 forward pass with per-token timesteps (`[seq]`, Wan2.2 TI2V).
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_cpu_expanded(
+        &self,
+        latents: &[f32],
+        t: usize,
+        h: usize,
+        w: usize,
+        timesteps: &[f32],
+        encoder_hidden: &[f32],
+        kv_len: usize,
+    ) -> Result<Vec<f32>, String> {
+        let dim = self.config.dim();
+        let heads = self.config.num_attention_heads;
+        let hd = self.config.attention_head_dim;
+        let eps = self.config.eps;
+        let rope = compute_wan_rope_3d(&self.config, t, h, w)?;
+        let seq = rope.tokens;
+        if timesteps.len() != seq {
+            return Err(format!(
+                "expand_timesteps: expected {seq} timesteps, got {}",
+                timesteps.len()
+            ));
+        }
+
+        let (temb, t_proj) = self.compute_timestep_cond_expanded(timesteps)?;
+        let te1 = self.text_embed_1.forward(encoder_hidden, kv_len)?;
+        let te1_g: Vec<f32> = te1.into_iter().map(gelu_tanh).collect();
+        let txt_emb = self.text_embed_2.forward(&te1_g, kv_len)?;
+
+        let patches = self.patchify_latents(latents, t, h, w);
+        let mut hidden = self.patch_embedding.forward(&patches, seq)?;
+
+        let apply_rope = |x: &mut [f32]| {
+            let half = hd / 2;
+            for tok in 0..seq {
+                for hh in 0..heads {
+                    let base = (tok * heads + hh) * hd;
+                    for i in 0..half {
+                        let c = rope.cos_half[tok * half + i];
+                        let s = rope.sin_half[tok * half + i];
+                        let x0 = x[base + 2 * i];
+                        let x1 = x[base + 2 * i + 1];
+                        x[base + 2 * i] = x0 * c - x1 * s;
+                        x[base + 2 * i + 1] = x0 * s + x1 * c;
+                    }
+                }
+            }
+        };
+
+        for blk in &self.blocks {
+            let ss = &blk.scale_shift_table;
+            // Self-attention
+            let mut x1 = layer_norm_no_affine(&hidden, seq, dim, eps);
+            for r in 0..seq {
+                let tp = &t_proj[r * 6 * dim..];
+                for c in 0..dim {
+                    let sh = ss[c] + tp[c];
+                    let sc = ss[dim + c] + tp[dim + c];
+                    x1[r * dim + c] = x1[r * dim + c] * (1.0 + sc) + sh;
+                }
+            }
+            let mut q = rms_norm(&blk.attn1.to_q.forward(&x1, seq)?, seq, dim, Some(&blk.attn1.norm_q), eps);
+            let mut k = rms_norm(&blk.attn1.to_k.forward(&x1, seq)?, seq, dim, Some(&blk.attn1.norm_k), eps);
+            let v = blk.attn1.to_v.forward(&x1, seq)?;
+            apply_rope(&mut q);
+            apply_rope(&mut k);
+            let a1 = multihead_attention(&q, &k, &v, seq, heads, heads, hd, None, false);
+            let o1 = blk.attn1.to_out.forward(&a1, seq)?;
+            for r in 0..seq {
+                let tp = &t_proj[r * 6 * dim..];
+                for c in 0..dim {
+                    hidden[r * dim + c] += o1[r * dim + c] * (ss[2 * dim + c] + tp[2 * dim + c]);
+                }
+            }
+
+            // Cross-attention (no gate)
+            let x2 = match (&blk.norm2_weight, &blk.norm2_bias) {
+                (Some(nw), Some(nb)) => layer_norm_affine(&hidden, seq, dim, nw, nb, eps),
+                _ => layer_norm_no_affine(&hidden, seq, dim, eps),
+            };
+            let q2 = rms_norm(&blk.attn2.to_q.forward(&x2, seq)?, seq, dim, Some(&blk.attn2.norm_q), eps);
+            let k2 = rms_norm(&blk.attn2.to_k.forward(&txt_emb, kv_len)?, kv_len, dim, Some(&blk.attn2.norm_k), eps);
+            let v2 = blk.attn2.to_v.forward(&txt_emb, kv_len)?;
+            let scale = 1.0 / (hd as f32).sqrt();
+            let mut a2 = vec![0.0f32; seq * dim];
+            for qi in 0..seq {
+                for hh in 0..heads {
+                    let qv = &q2[(qi * heads + hh) * hd..(qi * heads + hh + 1) * hd];
+                    let dst = &mut a2[(qi * heads + hh) * hd..(qi * heads + hh + 1) * hd];
+                    let mut m = f32::NEG_INFINITY;
+                    let mut l = 0.0f32;
+                    for ki in 0..kv_len {
+                        let kv = &k2[(ki * heads + hh) * hd..(ki * heads + hh + 1) * hd];
+                        let sc = crate::image_gen::ops::dot_f32(qv, kv) * scale;
+                        let vv = &v2[(ki * heads + hh) * hd..(ki * heads + hh + 1) * hd];
+                        if sc > m {
+                            let alpha = if m.is_finite() { (m - sc).exp() } else { 0.0 };
+                            l = l * alpha + 1.0;
+                            m = sc;
+                            for (d, &val) in dst.iter_mut().zip(vv.iter()) {
+                                *d = *d * alpha + val;
+                            }
+                        } else {
+                            let p = (sc - m).exp();
+                            l += p;
+                            for (d, &val) in dst.iter_mut().zip(vv.iter()) {
+                                *d += p * val;
+                            }
+                        }
+                    }
+                    let inv = 1.0 / l;
+                    for d in dst.iter_mut() {
+                        *d *= inv;
+                    }
+                }
+            }
+            let o2 = blk.attn2.to_out.forward(&a2, seq)?;
+            for (d, &o) in hidden.iter_mut().zip(o2.iter()) {
+                *d += o;
+            }
+
+            // FFN
+            let mut x3 = layer_norm_no_affine(&hidden, seq, dim, eps);
+            for r in 0..seq {
+                let tp = &t_proj[r * 6 * dim..];
+                for c in 0..dim {
+                    let sh = ss[3 * dim + c] + tp[3 * dim + c];
+                    let sc = ss[4 * dim + c] + tp[4 * dim + c];
+                    x3[r * dim + c] = x3[r * dim + c] * (1.0 + sc) + sh;
+                }
+            }
+            let fh = blk.ffn_in.forward(&x3, seq)?;
+            let fa: Vec<f32> = fh.into_iter().map(gelu_tanh).collect();
+            let fo = blk.ffn_out.forward(&fa, seq)?;
+            for r in 0..seq {
+                let tp = &t_proj[r * 6 * dim..];
+                for c in 0..dim {
+                    hidden[r * dim + c] += fo[r * dim + c] * (ss[5 * dim + c] + tp[5 * dim + c]);
+                }
+            }
+        }
+
+        // Output norm + per-token modulation + proj_out + unpatchify.
+        let mut x_out = layer_norm_no_affine(&hidden, seq, dim, eps);
+        for r in 0..seq {
+            let te = &temb[r * dim..];
+            for c in 0..dim {
+                let sh = self.scale_shift_table[c] + te[c];
+                let sc = self.scale_shift_table[dim + c] + te[c];
+                x_out[r * dim + c] = x_out[r * dim + c] * (1.0 + sc) + sh;
+            }
+        }
+        let proj = self.proj_out.forward(&x_out, seq)?;
+        Ok(self.unpatchify_latents(&proj, t, h, w))
+    }
+
+    /// Device-resident forward pass with per-token timesteps (`expand_timesteps`, Wan2.2 TI2V),
+    /// using `wan_modulate_token_dev` and `wan_gate_residual_token_dev` with one packed upload per step.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_dev_expanded_with_cached_kv(
+        &self,
+        session: &mut BackendSession<'_>,
+        latents: &[f32],
+        t: usize,
+        h: usize,
+        w: usize,
+        timesteps: &[f32],
+        rope: &WanRopeTables,
+        cross_kv: &WanCrossKvCache,
+    ) -> Result<Vec<f32>, String> {
+        let dim = self.config.dim();
+        let heads = self.config.num_attention_heads;
+        let hd = self.config.attention_head_dim;
+        let eps = self.config.eps;
+        let seq = rope.tokens;
+        let kv_len = cross_kv.kv_len;
+        let pfx = &self.prefix;
+        if timesteps.len() != seq {
+            return Err(format!(
+                "expand_timesteps: expected {seq} timesteps, got {}",
+                timesteps.len()
+            ));
+        }
+
+        let (temb, t_proj) = self.compute_timestep_cond_expanded(timesteps)?;
+        let patches = self.patchify_latents(latents, t, h, w);
+        let patches_dev = session.upload_new(&patches)?;
+
+        // Pack all per-block per-token modulation vectors + output shift/scale into ONE upload.
+        let n_blk = self.blocks.len();
+        let sd = seq * dim;
+        let mut mod_packed = Vec::with_capacity((n_blk * 6 + 2) * sd);
+        for blk in &self.blocks {
+            let ss = &blk.scale_shift_table;
+            for j in 0..6 {
+                for r in 0..seq {
+                    let tp = &t_proj[r * 6 * dim + j * dim..];
+                    for c in 0..dim {
+                        mod_packed.push(ss[j * dim + c] + tp[c]);
+                    }
+                }
+            }
+        }
+        for r in 0..seq {
+            let te = &temb[r * dim..];
+            for c in 0..dim {
+                mod_packed.push(self.scale_shift_table[c] + te[c]);
+            }
+        }
+        for r in 0..seq {
+            let te = &temb[r * dim..];
+            for c in 0..dim {
+                mod_packed.push(self.scale_shift_table[dim + c] + te[c]);
+            }
+        }
+        let mod_all_d = session.upload_new(&mod_packed)?;
+        let mut shift_d = session.alloc_buf(sd)?;
+        let mut scale_d = session.alloc_buf(sd)?;
+        let mut gate_d = session.alloc_buf(sd)?;
+
+        let mut hidden = session.alloc_buf(sd)?;
+        let kp = format!("{pfx}.patch_emb");
+        session.linear_dev(&kp, &self.patch_embedding, &patches_dev, seq, &mut hidden)?;
+        session.free_buf(patches_dev);
+
+        let ones_key = format!("{pfx}.ones_{dim}");
+        let mut norm_buf = session.alloc_buf(sd)?;
+        let mut mod_buf = session.alloc_buf(sd)?;
+        let mut q_buf = session.alloc_buf(sd)?;
+        let mut k_buf = session.alloc_buf(sd)?;
+        let mut v_buf = session.alloc_buf(sd)?;
+        let mut qn_buf = session.alloc_buf(sd)?;
+        let mut kn_buf = session.alloc_buf(sd)?;
+        let mut attn_buf = session.alloc_buf(sd)?;
+        let mut out_buf = session.alloc_buf(sd)?;
+        let mut ffn_buf = session.alloc_buf(seq * self.config.ffn_dim)?;
+        let mut ffn_act = session.alloc_buf(seq * self.config.ffn_dim)?;
+
+        let cos_key = format!("{}.cos", rope.key);
+        let sin_key = format!("{}.sin", rope.key);
+
+        for (i, blk) in self.blocks.iter().enumerate() {
+            let base = i * 6 * sd;
+            session.copy_f32_range(&mut shift_d, 0, &mod_all_d, base, sd)?;
+            session.copy_f32_range(&mut scale_d, 0, &mod_all_d, base + sd, sd)?;
+            session.copy_f32_range(&mut gate_d, 0, &mod_all_d, base + 2 * sd, sd)?;
+
+            session.layer_norm_no_affine_dev(&ones_key, &hidden, seq, dim, eps, &mut norm_buf)?;
+            session.wan_modulate_token_dev(&mut mod_buf, &norm_buf, &scale_d, &shift_d, sd)?;
+
+            let a1q = format!("{pfx}.b{i}.a1.q");
+            let a1k = format!("{pfx}.b{i}.a1.k");
+            let a1v = format!("{pfx}.b{i}.a1.v");
+            let a1o = format!("{pfx}.b{i}.a1.o");
+            let a1nq = format!("{pfx}.b{i}.a1.nq");
+            let a1nk = format!("{pfx}.b{i}.a1.nk");
+            session.linear_dev(&a1q, &blk.attn1.to_q, &mod_buf, seq, &mut q_buf)?;
+            session.linear_dev(&a1k, &blk.attn1.to_k, &mod_buf, seq, &mut k_buf)?;
+            session.linear_dev(&a1v, &blk.attn1.to_v, &mod_buf, seq, &mut v_buf)?;
+            session.rms_norm_dev(&a1nq, &blk.attn1.norm_q, &q_buf, seq, dim, eps, &mut qn_buf)?;
+            session.rms_norm_dev(&a1nk, &blk.attn1.norm_k, &k_buf, seq, dim, eps, &mut kn_buf)?;
+            session.wan_rope_3d_dev(&cos_key, &sin_key, &rope.cos_half, &rope.sin_half, &mut qn_buf, seq, heads, hd)?;
+            session.wan_rope_3d_dev(&cos_key, &sin_key, &rope.cos_half, &rope.sin_half, &mut kn_buf, seq, heads, hd)?;
+            session.attn_bidirectional_dev(&qn_buf, &kn_buf, &v_buf, seq, heads, heads, hd, &mut attn_buf)?;
+            session.linear_dev(&a1o, &blk.attn1.to_out, &attn_buf, seq, &mut out_buf)?;
+            session.wan_gate_residual_token_dev(&mut hidden, &out_buf, &gate_d, sd)?;
+
+            if let (Some(nw), Some(nb)) = (&blk.norm2_weight, &blk.norm2_bias) {
+                let n2wk = format!("{pfx}.b{i}.n2.w");
+                let n2bk = format!("{pfx}.b{i}.n2.b");
+                session.layer_norm_affine_dev(&n2wk, nw, &n2bk, nb, &hidden, seq, dim, eps, &mut norm_buf)?;
+            } else {
+                session.layer_norm_no_affine_dev(&ones_key, &hidden, seq, dim, eps, &mut norm_buf)?;
+            }
+            let a2q = format!("{pfx}.b{i}.a2.q");
+            let a2o = format!("{pfx}.b{i}.a2.o");
+            let a2nq = format!("{pfx}.b{i}.a2.nq");
+            session.linear_dev(&a2q, &blk.attn2.to_q, &norm_buf, seq, &mut q_buf)?;
+            session.rms_norm_dev(&a2nq, &blk.attn2.norm_q, &q_buf, seq, dim, eps, &mut qn_buf)?;
+            let (ck_buf, cv_buf) = &cross_kv.blocks[i];
+            session.wan_attn_cross_dev(&qn_buf, ck_buf, cv_buf, seq, kv_len, heads, heads, hd, &mut attn_buf)?;
+            session.linear_dev(&a2o, &blk.attn2.to_out, &attn_buf, seq, &mut out_buf)?;
+            session.residual_add_dev(&mut hidden, &out_buf, sd, 1.0)?;
+
+            session.copy_f32_range(&mut shift_d, 0, &mod_all_d, base + 3 * sd, sd)?;
+            session.copy_f32_range(&mut scale_d, 0, &mod_all_d, base + 4 * sd, sd)?;
+            session.copy_f32_range(&mut gate_d, 0, &mod_all_d, base + 5 * sd, sd)?;
+            session.layer_norm_no_affine_dev(&ones_key, &hidden, seq, dim, eps, &mut norm_buf)?;
+            session.wan_modulate_token_dev(&mut mod_buf, &norm_buf, &scale_d, &shift_d, sd)?;
+            let fk1 = format!("{pfx}.b{i}.ffn.in");
+            let fk2 = format!("{pfx}.b{i}.ffn.out");
+            session.linear_dev(&fk1, &blk.ffn_in, &mod_buf, seq, &mut ffn_buf)?;
+            session.gelu_tanh_dev(&ffn_buf, seq * self.config.ffn_dim, &mut ffn_act)?;
+            session.linear_dev(&fk2, &blk.ffn_out, &ffn_act, seq, &mut out_buf)?;
+            session.wan_gate_residual_token_dev(&mut hidden, &out_buf, &gate_d, sd)?;
+        }
+
+        let out_base = n_blk * 6 * sd;
+        session.copy_f32_range(&mut shift_d, 0, &mod_all_d, out_base, sd)?;
+        session.copy_f32_range(&mut scale_d, 0, &mod_all_d, out_base + sd, sd)?;
+        session.layer_norm_no_affine_dev(&ones_key, &hidden, seq, dim, eps, &mut norm_buf)?;
+        session.wan_modulate_token_dev(&mut mod_buf, &norm_buf, &scale_d, &shift_d, sd)?;
+        session.free_buf(gate_d);
+        session.free_buf(scale_d);
+        session.free_buf(shift_d);
+        session.free_buf(mod_all_d);
+
+        let proj_dim = self.config.out_channels * self.config.patch_volume();
+        let mut proj_buf = session.alloc_buf(seq * proj_dim)?;
+        let kout = format!("{pfx}.proj_out");
+        session.linear_dev(&kout, &self.proj_out, &mod_buf, seq, &mut proj_buf)?;
+        let proj_host = session.download_f32(&proj_buf, seq * proj_dim)?;
+
+        for b in [
+            proj_buf, ffn_act, ffn_buf, out_buf, attn_buf, kn_buf, qn_buf, v_buf, k_buf, q_buf,
+            mod_buf, norm_buf, hidden,
+        ] {
+            session.free_buf(b);
+        }
+        Ok(self.unpatchify_latents(&proj_host, t, h, w))
+    }
 }

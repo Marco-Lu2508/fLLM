@@ -23,7 +23,7 @@ use crate::image_gen::{random_seed, resolve_model_dir, ImageEngineCache, WeightQ
 use scheduler::{UniPcConfig, UniPcScheduler};
 use wan_tokenizer::WanTokenizer;
 use wan_transformer::{compute_wan_rope_3d, WanTransformer};
-use wan_vae::WanVae;
+use wan_vae::{WanVae, WanVaeEncoder};
 
 /// Per-stage execution timings returned alongside the generated video.
 #[derive(Debug, Clone, Default)]
@@ -85,6 +85,8 @@ pub struct VideoRequest {
     pub quant: Option<WeightQuant>,
     pub response_format: String, // "avi" (MJPEG RIFF AVI) or "apng" (browser-playable animated PNG)
     pub max_sequence_length: usize,
+    /// Optional encoded image bytes (PNG/JPEG/WebP) for Wan2.2 TI2V image-to-video conditioning.
+    pub image: Option<Vec<u8>>,
 }
 
 impl VideoRequest {
@@ -199,12 +201,19 @@ pub trait VideoPipeline: Send + Sync {
     fn release_host_weights(&self) -> usize;
 }
 
-/// Pure-Rust Wan2.1 T2V pipeline (`UMT5EncoderModel` + `WanTransformer3DModel` + `UniPC` + `AutoencoderKLWan`).
+/// Pure-Rust Wan pipeline supporting Wan2.1 T2V, Wan2.2 TI2V (5B T2V+I2V), and Wan2.2 A14B (two transformers with `boundary_ratio`).
 pub struct WanPipeline {
     tokenizer: WanTokenizer,
     text_encoder: T5Encoder,
     transformer: WanTransformer,
+    /// Optional low-noise second transformer for Wan2.2 A14B (`transformer_2`).
+    transformer_2: Option<WanTransformer>,
+    /// Normalized timestep ratio `[0, 1]` where Wan2.2 A14B switches from `transformer` to `transformer_2` (`0.875`).
+    boundary_ratio: Option<f64>,
+    /// True for Wan2.2 TI2V (`expand_timesteps = true` in `model_index.json`).
+    expand_timesteps: bool,
     vae: WanVae,
+    vae_encoder: Option<WanVaeEncoder>,
     scheduler_cfg: UniPcConfig,
     quant: WeightQuant,
 }
@@ -218,6 +227,15 @@ impl WanPipeline {
         let _ = index.require_component("vae", None)?;
         let _ = index.require_component("scheduler", None)?;
 
+        let idx_json = crate::image_gen::loader::read_json(&dir.join("model_index.json"))?;
+        let expand_timesteps = idx_json
+            .get("expand_timesteps")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        let boundary_ratio = idx_json
+            .get("boundary_ratio")
+            .and_then(serde_json::Value::as_f64);
+
         let tokenizer = WanTokenizer::load(&dir.join("tokenizer"))?;
         let text_encoder = T5Encoder::load(&dir.join("text_encoder"), quant)?;
         if !text_encoder.is_umt5() {
@@ -227,14 +245,33 @@ impl WanPipeline {
             ));
         }
         let transformer = WanTransformer::load(dir, quant, "wan.tr")?;
+        let tr2_dir = dir.join("transformer_2");
+        let transformer_2 = if tr2_dir.is_dir() && tr2_dir.join("config.json").is_file() {
+            let cfg2 = wan_transformer::WanTransformerConfig::load(&tr2_dir)?;
+            let mut store2 = crate::image_gen::loader::TensorStore::open_component(&tr2_dir, "transformer_2")?;
+            let m2 = WanTransformer::from_store(&mut store2, cfg2, quant, "wan.tr2")?;
+            store2.finish_strict()?;
+            Some(m2)
+        } else {
+            None
+        };
         let vae = WanVae::load_decoder(dir)?;
+        let vae_encoder = if expand_timesteps {
+            WanVaeEncoder::load(dir).ok()
+        } else {
+            None
+        };
         let scheduler_cfg = UniPcConfig::from_dir(&dir.join("scheduler"))?;
 
         Ok(Self {
             tokenizer,
             text_encoder,
             transformer,
+            transformer_2,
+            boundary_ratio,
+            expand_timesteps,
             vae,
+            vae_encoder,
             scheduler_cfg,
             quant,
         })
@@ -297,16 +334,22 @@ impl WanPipeline {
             }
 
             // Stage 2: Denoising loop with cached 3D RoPE & cached cross-attention K/V for both CFG branches.
+            // For Wan2.2 A14B, only ONE transformer (`wan.tr` or `wan.tr2`) is resident on the device at a time.
             let t1 = Instant::now();
             let mut scheduler = UniPcScheduler::new(self.scheduler_cfg.clone());
             scheduler.set_timesteps(steps)?;
             let rope = compute_wan_rope_3d(&self.transformer.config, t_lat, h_lat, w_lat)?;
+            let boundary_ts = self
+                .boundary_ratio
+                .map(|r| r * self.scheduler_cfg.num_train_timesteps as f64);
+            let use_cfg = (guidance_scale - 1.0).abs() > 1e-6;
             let mut latents = init_latents.to_vec();
 
             {
                 let mut session = BackendSession::new(device_state, tracker);
-                let pos_kv = self.transformer.cache_cross_kv_dev(&mut session, &pos_emb, pos_len)?;
-                let neg_kv = if (guidance_scale - 1.0).abs() > 1e-6 {
+                let mut active_idx: usize = 0;
+                let mut pos_kv = Some(self.transformer.cache_cross_kv_dev(&mut session, &pos_emb, pos_len)?);
+                let mut neg_kv = if use_cfg {
                     Some(self.transformer.cache_cross_kv_dev(&mut session, &neg_emb, neg_len)?)
                 } else {
                     None
@@ -314,23 +357,78 @@ impl WanPipeline {
 
                 for step_i in 0..steps {
                     if cancel.load(Ordering::Relaxed) {
-                        pos_kv.release(&mut session);
-                        if let Some(nkv) = neg_kv {
+                        if let Some(pkv) = pos_kv.take() {
+                            pkv.release(&mut session);
+                        }
+                        if let Some(nkv) = neg_kv.take() {
                             nkv.release(&mut session);
                         }
-                        if plan.offload_transformer {
+                        if plan.offload_transformer || self.transformer_2.is_some() {
                             session.release_prefix("wan.tr");
+                            session.release_scratch_prefix("wan.tr");
                         }
                         return Err("cancelled by client disconnect".to_owned());
                     }
                     let ts = scheduler.timesteps[step_i] as f32;
-                    let noise_pos = self.transformer.forward_dev_with_cached_kv(
-                        &mut session, &latents, t_lat, h_lat, w_lat, ts, &rope, &pos_kv,
-                    )?;
+                    let want_idx = if self.transformer_2.is_some()
+                        && boundary_ts.is_some_and(|b| (ts as f64) < b)
+                    {
+                        1
+                    } else {
+                        0
+                    };
+                    if want_idx != active_idx {
+                        // Release the outgoing transformer & its cached cross-KV BEFORE uploading the incoming one.
+                        if let Some(pkv) = pos_kv.take() {
+                            pkv.release(&mut session);
+                        }
+                        if let Some(nkv) = neg_kv.take() {
+                            nkv.release(&mut session);
+                        }
+                        let old_pfx = if active_idx == 0 { "wan.tr." } else { "wan.tr2." };
+                        session.release_prefix(old_pfx);
+                        session.release_scratch_prefix(old_pfx);
+                        active_idx = want_idx;
+                        let active_tr = if active_idx == 1 {
+                            self.transformer_2.as_ref().unwrap()
+                        } else {
+                            &self.transformer
+                        };
+                        pos_kv = Some(active_tr.cache_cross_kv_dev(&mut session, &pos_emb, pos_len)?);
+                        neg_kv = if use_cfg {
+                            Some(active_tr.cache_cross_kv_dev(&mut session, &neg_emb, neg_len)?)
+                        } else {
+                            None
+                        };
+                    }
+
+                    let active_tr = if active_idx == 1 {
+                        self.transformer_2.as_ref().unwrap()
+                    } else {
+                        &self.transformer
+                    };
+                    let pkv = pos_kv.as_ref().unwrap();
+                    let noise_pos = if self.expand_timesteps {
+                        let ts_vec = vec![ts; rope.tokens];
+                        active_tr.forward_dev_expanded_with_cached_kv(
+                            &mut session, &latents, t_lat, h_lat, w_lat, &ts_vec, &rope, pkv,
+                        )?
+                    } else {
+                        active_tr.forward_dev_with_cached_kv(
+                            &mut session, &latents, t_lat, h_lat, w_lat, ts, &rope, pkv,
+                        )?
+                    };
                     let noise_pred = if let Some(ref nkv) = neg_kv {
-                        let noise_neg = self.transformer.forward_dev_with_cached_kv(
-                            &mut session, &latents, t_lat, h_lat, w_lat, ts, &rope, nkv,
-                        )?;
+                        let noise_neg = if self.expand_timesteps {
+                            let ts_vec = vec![ts; rope.tokens];
+                            active_tr.forward_dev_expanded_with_cached_kv(
+                                &mut session, &latents, t_lat, h_lat, w_lat, &ts_vec, &rope, nkv,
+                            )?
+                        } else {
+                            active_tr.forward_dev_with_cached_kv(
+                                &mut session, &latents, t_lat, h_lat, w_lat, ts, &rope, nkv,
+                            )?
+                        };
                         noise_neg
                             .iter()
                             .zip(noise_pos.iter())
@@ -347,11 +445,13 @@ impl WanPipeline {
                     });
                 }
 
-                pos_kv.release(&mut session);
-                if let Some(nkv) = neg_kv {
+                if let Some(pkv) = pos_kv.take() {
+                    pkv.release(&mut session);
+                }
+                if let Some(nkv) = neg_kv.take() {
                     nkv.release(&mut session);
                 }
-                if plan.offload_transformer {
+                if plan.offload_transformer || self.transformer_2.is_some() {
                     session.release_prefix("wan.tr");
                     session.release_scratch_prefix("wan.tr");
                 }
@@ -386,7 +486,13 @@ impl WanPipeline {
 
 impl VideoPipeline for WanPipeline {
     fn family(&self) -> &'static str {
-        "wan2.1"
+        if self.transformer_2.is_some() {
+            "wan2.2-a14b"
+        } else if self.expand_timesteps {
+            "wan2.2-ti2v"
+        } else {
+            "wan2.1"
+        }
     }
 
     fn weight_quant(&self) -> WeightQuant {
@@ -554,7 +660,12 @@ impl VideoPipeline for WanPipeline {
     }
 
     fn release_host_weights(&self) -> usize {
-        self.text_encoder.release_host_weights() + self.transformer.release_host_weights()
+        self.text_encoder.release_host_weights()
+            + self.transformer.release_host_weights()
+            + self
+                .transformer_2
+                .as_ref()
+                .map_or(0, WanTransformer::release_host_weights)
     }
 }
 

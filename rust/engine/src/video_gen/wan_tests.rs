@@ -636,3 +636,104 @@ fn wan_tokenizer_loads_fixture() {
     assert_eq!(mask.len(), 6);
     assert!(ids.contains(&tok.eos_id));
 }
+
+fn wan22_fixture_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("testdata/wan22_tiny")
+}
+
+fn load_ref_f32_from(dir: &Path) -> BTreeMap<String, Vec<f32>> {
+    let path = dir.join("reference/reference.safetensors");
+    let list = safetensors::read_file(&path).expect("read reference.safetensors");
+    let mut out = BTreeMap::new();
+    for t in list {
+        if t.dtype == "F32" || t.dtype == "F16" || t.dtype == "BF16" {
+            let vals = tensor_to_f32(&t).expect("tensor_to_f32");
+            out.insert(t.name, vals);
+        }
+    }
+    out
+}
+
+#[test]
+fn wan22_vae_encode_and_residual_decode_match_diffusers_fixture() {
+    let dir = wan22_fixture_dir();
+    let refs = load_ref_f32_from(&dir);
+
+    let enc = super::wan_vae::WanVaeEncoder::load(&dir).expect("load Wan2.2 VAE encoder");
+    assert!(enc.config.is_residual);
+    assert_eq!(enc.config.patch_size, Some(2));
+    let (mean, norm) = enc.encode_cpu(&refs["img_in"], 1, 16, 16);
+    let (ae_m, re_m) = max_rel_err(&mean, &refs["enc_mean"]);
+    assert!(ae_m <= 1e-5 || re_m <= 1e-4, "Wan2.2 VAE enc_mean mismatch: abs={ae_m:.3e} rel={re_m:.3e}");
+    let (ae_n, re_n) = max_rel_err(&norm, &refs["enc_norm"]);
+    assert!(ae_n <= 1e-5 || re_n <= 1e-4, "Wan2.2 VAE enc_norm mismatch: abs={ae_n:.3e} rel={re_n:.3e}");
+
+    let dec = WanVae::load_decoder(&dir).expect("load Wan2.2 VAE decoder");
+    let cpu_out = dec.decode_cpu(&refs["z_norm"], 3, 2, 2, false);
+    let want = &refs["vae_decoded"];
+    for t in 0..5 {
+        let mut ma = 0.0f32;
+        for c in 0..3 {
+            for s in 0..256 {
+                let idx = (c * 5 + t) * 256 + s;
+                ma = ma.max((cpu_out[idx] - want[idx]).abs());
+            }
+        }
+        eprintln!("wan22 dec frame {t}: max_abs={ma:.3e}");
+    }
+    let (ae_d, re_d) = max_rel_err(&cpu_out, want);
+    assert!(ae_d <= 1e-5 || re_d <= 1e-4, "Wan2.2 VAE decode CPU mismatch: abs={ae_d:.3e} rel={re_d:.3e}");
+
+    let backend: Arc<dyn Backend> = Arc::new(CpuBackend::new());
+    let mut state = DeviceState::open(backend, "cpu").unwrap();
+    let tracker = Mutex::new(DeviceTracker::new("cpu"));
+    let dev_out = {
+        let mut session = BackendSession::new(&mut state, &tracker);
+        dec.decode_dev(&mut session, &refs["z_norm"], 3, 2, 2, false).expect("decode_dev")
+    };
+    let (ae_dd, re_dd) = max_rel_err(&dev_out, &refs["vae_decoded"]);
+    assert!(ae_dd <= 1e-5 || re_dd <= 1e-4, "Wan2.2 VAE decode dev mismatch: abs={ae_dd:.3e} rel={re_dd:.3e}");
+}
+
+#[test]
+fn wan22_transformer_expand_timesteps_matches_diffusers_fixture() {
+    let dir = wan22_fixture_dir();
+    let refs = load_ref_f32_from(&dir);
+    let tr = WanTransformer::load(&dir, WeightQuant::F32, "w22.tr").expect("load Wan2.2 tr");
+    let lat = &refs["tr_latents"];
+    let enc = &refs["tr_enc_hidden"];
+    let ts_tok = &refs["tr_timestep_tok"];
+    let want = &refs["tr_out"];
+
+    let cpu_out = tr.forward_cpu_expanded(lat, 3, 4, 4, ts_tok, enc, 6).expect("forward_cpu_expanded");
+    let (ae, re) = max_rel_err(&cpu_out, want);
+    assert!(ae <= 1e-5 || re <= 1e-4, "Wan2.2 tr CPU mismatch: abs={ae:.3e} rel={re:.3e}");
+
+    let c = Arc::new(Counters::default());
+    let backend: Arc<dyn Backend> = Arc::new(CountingBackend {
+        inner: CpuBackend::new(),
+        c: Arc::clone(&c),
+    });
+    let mut state = DeviceState::open(backend, "counting-cpu").unwrap();
+    let tracker = Mutex::new(DeviceTracker::new("counting-cpu"));
+    let rope = compute_wan_rope_3d(&tr.config, 3, 4, 4).unwrap();
+    let dev_out = {
+        let mut session = BackendSession::new(&mut state, &tracker);
+        let ckv = tr.cache_cross_kv_dev(&mut session, enc, 6).unwrap();
+        let _ = tr.forward_dev_expanded_with_cached_kv(&mut session, lat, 3, 4, 4, ts_tok, &rope, &ckv).unwrap();
+        c.reset_io();
+        let o = tr.forward_dev_expanded_with_cached_kv(&mut session, lat, 3, 4, 4, ts_tok, &rope, &ckv).unwrap();
+        let fbs = tracker.lock().unwrap().cpu_fallbacks.clone();
+        assert!(fbs.is_empty(), "unexpected Wan2.2 CPU fallbacks: {fbs:?}");
+        assert_eq!(c.weight_uploads.load(Ordering::Relaxed), 0);
+        assert_eq!(c.uploads.load(Ordering::Relaxed), 2);
+        assert_eq!(c.downloads.load(Ordering::Relaxed), 1);
+        ckv.release(&mut session);
+        session.release_prefix("w22.tr");
+        o
+    };
+    let (ae_d, re_d) = max_rel_err(&dev_out, want);
+    assert!(ae_d <= 1e-5 || re_d <= 1e-4, "Wan2.2 tr dev mismatch: abs={ae_d:.3e} rel={re_d:.3e}");
+    drop(state);
+    assert_eq!(c.live_buffers.load(Ordering::Relaxed), 0);
+}

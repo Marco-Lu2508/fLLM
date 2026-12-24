@@ -32,6 +32,7 @@ pub struct WanVaeConfig {
     pub latents_mean: Vec<f32>,
     pub latents_std: Vec<f32>,
     pub patch_size: Option<usize>,
+    pub is_residual: bool,
     pub scale_factor_spatial: usize,
     pub scale_factor_temporal: usize,
     pub tile_sample_min_height: usize,
@@ -78,6 +79,7 @@ impl WanVaeConfig {
         let patch_size = v
             .get("patch_size")
             .and_then(|p| if p.is_null() { None } else { p.as_u64().map(|u| u as usize) });
+        let is_residual = v.get("is_residual").and_then(Value::as_bool).unwrap_or(false);
         Ok(Self {
             base_dim,
             z_dim,
@@ -87,6 +89,7 @@ impl WanVaeConfig {
             latents_mean,
             latents_std,
             patch_size,
+            is_residual,
             scale_factor_spatial,
             scale_factor_temporal,
             tile_sample_min_height: 256,
@@ -112,6 +115,171 @@ impl WanVaeConfig {
         }
         out
     }
+
+    pub fn normalize_latents(&self, z: &[f32], t: usize, h: usize, w: usize) -> Vec<f32> {
+        let hw = h * w;
+        let thw = t * hw;
+        let mut out = vec![0.0f32; z.len()];
+        for c in 0..self.z_dim {
+            let m = self.latents_mean[c];
+            let s = self.latents_std[c];
+            for i in 0..thw {
+                out[c * thw + i] = (z[c * thw + i] - m) / s;
+            }
+        }
+        out
+    }
+}
+
+/// Exact `diffusers.models.autoencoders.autoencoder_kl_wan.patchify`:
+/// `[C, T, H, W]` -> `[C * p * p, T, H/p, W/p]` via `permute(0, 1, 6, 4, 2, 3, 5)`.
+pub fn patchify(x: &[f32], c: usize, t: usize, h: usize, w: usize, p: usize) -> Vec<f32> {
+    if p <= 1 {
+        return x.to_vec();
+    }
+    let hp = h / p;
+    let wp = w / p;
+    let mut out = vec![0.0f32; c * p * p * t * hp * wp];
+    for ch in 0..c {
+        for f in 0..t {
+            for y in 0..hp {
+                for dy in 0..p {
+                    for xx in 0..wp {
+                        for dx in 0..p {
+                            let src = (((ch * t + f) * h + (y * p + dy)) * w) + (xx * p + dx);
+                            let oc = (ch * p + dx) * p + dy;
+                            let dst = ((oc * t + f) * hp + y) * wp + xx;
+                            out[dst] = x[src];
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Exact `diffusers.models.autoencoders.autoencoder_kl_wan.unpatchify`:
+/// `[C * p * p, T, H, W]` -> `[C, T, H*p, W*p]` via `permute(0, 1, 4, 5, 3, 6, 2)`.
+pub fn unpatchify(x: &[f32], c_patches: usize, t: usize, h: usize, w: usize, p: usize) -> Vec<f32> {
+    if p <= 1 {
+        return x.to_vec();
+    }
+    let c = c_patches / (p * p);
+    let ho = h * p;
+    let wo = w * p;
+    let mut out = vec![0.0f32; c * t * ho * wo];
+    for ch in 0..c {
+        for dy in 0..p {
+            for dx in 0..p {
+                let ic = (ch * p + dx) * p + dy;
+                for f in 0..t {
+                    for y in 0..h {
+                        for xx in 0..w {
+                            let src = ((ic * t + f) * h + y) * w + xx;
+                            let dst = (((ch * t + f) * ho + (y * p + dy)) * wo) + (xx * p + dx);
+                            out[dst] = x[src];
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Exact `AvgDown3D` shortcut used by Wan2.2 residual encoder blocks.
+fn avg_down_3d(
+    x: &[f32],
+    in_c: usize,
+    out_c: usize,
+    t: usize,
+    h: usize,
+    w: usize,
+    ft: usize,
+    fs: usize,
+) -> Vec<f32> {
+    let pad_t = (ft - t % ft) % ft;
+    let tp = t + pad_t;
+    let to = tp / ft;
+    let ho = h / fs;
+    let wo = w / fs;
+    let factor = ft * fs * fs;
+    let group_size = (in_c * factor) / out_c;
+    let mut out = vec![0.0f32; out_c * to * ho * wo];
+    let inv_g = 1.0 / group_size as f32;
+
+    for oc in 0..out_c {
+        for ot in 0..to {
+            for oh in 0..ho {
+                for ow in 0..wo {
+                    let mut sum = 0.0f32;
+                    for g in 0..group_size {
+                        let flat = oc * group_size + g;
+                        let rem1 = flat % factor;
+                        let ic = flat / factor;
+                        let df = rem1 / (fs * fs);
+                        let rem2 = rem1 % (fs * fs);
+                        let dh = rem2 / fs;
+                        let dw = rem2 % fs;
+                        let st = ot * ft + df;
+                        if st >= pad_t {
+                            let lt = st - pad_t;
+                            let ih = oh * fs + dh;
+                            let iw = ow * fs + dw;
+                            sum += x[((ic * t + lt) * h + ih) * w + iw];
+                        }
+                    }
+                    out[((oc * to + ot) * ho + oh) * wo + ow] = sum * inv_g;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Exact `DupUp3D` shortcut used by Wan2.2 residual decoder blocks.
+#[allow(clippy::too_many_arguments)]
+fn dup_up_3d(
+    x: &[f32],
+    in_c: usize,
+    out_c: usize,
+    t: usize,
+    h: usize,
+    w: usize,
+    ft: usize,
+    fs: usize,
+    first_chunk: bool,
+) -> Vec<f32> {
+    let factor = ft * fs * fs;
+    let repeats = (out_c * factor) / in_c;
+    let to_full = t * ft;
+    let t_skip = if first_chunk { ft - 1 } else { 0 };
+    let to = to_full - t_skip;
+    let ho = h * fs;
+    let wo = w * fs;
+    let mut out = vec![0.0f32; out_c * to * ho * wo];
+
+    for oc in 0..out_c {
+        for ot in t_skip..to_full {
+            let it = ot / ft;
+            let df = ot % ft;
+            for oh in 0..ho {
+                let ih = oh / fs;
+                let dh = oh % fs;
+                for ow in 0..wo {
+                    let iw = ow / fs;
+                    let dw = ow % fs;
+                    let rep_idx = (((oc * ft + df) * fs + dh) * fs) + dw;
+                    let ic = rep_idx / repeats;
+                    let dst = (((oc * to + (ot - t_skip)) * ho + oh) * wo) + ow;
+                    let src = (((ic * t + it) * h + ih) * w) + iw;
+                    out[dst] = x[src];
+                }
+            }
+        }
+    }
+    out
 }
 
 struct Conv3d {
@@ -316,6 +484,8 @@ impl Upsampler {
 struct UpBlock {
     resnets: Vec<ResBlock3d>,
     upsampler: Option<Upsampler>,
+    /// Optional `DupUp3D` residual shortcut `(in_c, out_c, factor_t, factor_s)` (Wan2.2 `is_residual`).
+    dup_up: Option<(usize, usize, usize, usize)>,
 }
 
 #[derive(Clone)]
@@ -366,17 +536,41 @@ impl WanVae {
             if resnets.is_empty() {
                 break;
             }
-            let up_key = format!("{bp}.upsamplers.0");
-            let upsampler = if store.contains(&format!("{up_key}.resample.1.weight")) {
-                let u = Upsampler::load(&mut store, &up_key)?;
-                if u.time_conv.is_some() {
-                    n_slots += 1;
-                }
-                Some(u)
+            let in_c = resnets[0].conv1.c_in;
+            let out_c = resnets.last().unwrap().conv2.c_out;
+            // Wan2.1 uses plural `upsamplers.0.*`; Wan2.2 uses singular `upsampler.*`.
+            let up_plural = format!("{bp}.upsamplers.0");
+            let up_singular = format!("{bp}.upsampler");
+            let up_key = if store.contains(&format!("{up_plural}.resample.1.weight")) {
+                Some(up_plural)
+            } else if store.contains(&format!("{up_singular}.resample.1.weight")) {
+                Some(up_singular)
             } else {
                 None
             };
-            up_blocks.push(UpBlock { resnets, upsampler });
+            let upsampler = match up_key {
+                Some(uk) => {
+                    let u = Upsampler::load(&mut store, &uk)?;
+                    if u.time_conv.is_some() {
+                        n_slots += 1;
+                    }
+                    Some(u)
+                }
+                None => None,
+            };
+            let dup_up = if cfg.is_residual {
+                upsampler.as_ref().map(|u| {
+                    let ft = if u.time_conv.is_some() { 2 } else { 1 };
+                    (in_c, out_c, ft, 2)
+                })
+            } else {
+                None
+            };
+            up_blocks.push(UpBlock {
+                resnets,
+                upsampler,
+                dup_up,
+            });
         }
         let (_sn, norm_out_gamma) = store.take_f32("decoder.norm_out.gamma", None)?;
         let conv_out = Conv3d::load(&mut store, "decoder.conv_out")?;
@@ -1031,6 +1225,7 @@ impl WanVae {
             cur = dev_res(session, "mr1", &self.mid_res1, &cur, t, h, w, &mut cache, &mut idx)?;
 
             for (bi, ub) in self.up_blocks.iter().enumerate() {
+                let x_copy = ub.dup_up.map(|_| (cur.clone(), t, h, w));
                 for (ri, rb) in ub.resnets.iter().enumerate() {
                     cur = dev_res(session, &format!("u{bi}.r{ri}"), rb, &cur, t, h, w, &mut cache, &mut idx)?;
                     c = rb.conv2.c_out;
@@ -1039,6 +1234,12 @@ impl WanVae {
                     let (next, nc) = Self::run_upsampler_cpu(up, &cur, c, &mut t, &mut h, &mut w, &mut cache, &mut idx);
                     cur = next;
                     c = nc;
+                }
+                if let (Some((in_c, out_c, ft, fs)), Some((xc, ti, hi, wi))) = (ub.dup_up, x_copy) {
+                    let sc = dup_up_3d(&xc, in_c, out_c, ti, hi, wi, ft, fs, i == 0);
+                    for (d, s) in cur.iter_mut().zip(sc.iter()) {
+                        *d += *s;
+                    }
                 }
             }
 
@@ -1062,6 +1263,11 @@ impl WanVae {
                 }
             }
             t_cur += ct;
+        }
+        if let Some(p) = self.config.patch_size {
+            if p > 1 {
+                video = unpatchify(&video, out_c, total_t, h_out, w_out, p);
+            }
         }
         for v in &mut video {
             *v = v.clamp(-1.0, 1.0);
@@ -1099,5 +1305,349 @@ impl WanVae {
             }
         }
         total
+    }
+}
+
+struct Downsampler {
+    resample_conv: Conv2d,
+    time_conv: Option<Conv3d>,
+}
+
+impl Downsampler {
+    fn load(store: &mut TensorStore, p: &str) -> Result<Self, String> {
+        let resample_conv = Conv2d::load(store, &format!("{p}.resample.1"))?;
+        let tc_key = format!("{p}.time_conv");
+        let time_conv = if store.contains(&format!("{tc_key}.weight")) {
+            Some(Conv3d::load(store, &tc_key)?)
+        } else {
+            None
+        };
+        Ok(Self {
+            resample_conv,
+            time_conv,
+        })
+    }
+}
+
+enum DownBlock {
+    Residual {
+        resnets: Vec<ResBlock3d>,
+        downsampler: Option<Downsampler>,
+        avg_down: (usize, usize, usize, usize), // (in_c, out_c, factor_t, factor_s)
+    },
+    PlainRes(ResBlock3d),
+    PlainDown(Downsampler),
+}
+
+/// Pure-Rust `AutoencoderKLWan` encoder (supports Wan2.1 & Wan2.2 residual I2V encoding).
+pub struct WanVaeEncoder {
+    pub config: WanVaeConfig,
+    quant_conv: Conv3d,
+    conv_in: Conv3d,
+    down_blocks: Vec<DownBlock>,
+    mid_res0: ResBlock3d,
+    mid_attn: AttnBlock2d,
+    mid_res1: ResBlock3d,
+    norm_out_gamma: Vec<f32>,
+    conv_out: Conv3d,
+    n_cache_slots: usize,
+}
+
+impl WanVaeEncoder {
+    pub fn load(dir: &Path) -> Result<Self, String> {
+        let comp = dir.join("vae");
+        let cfg = WanVaeConfig::load(&comp)?;
+        let mut store = TensorStore::open_component(&comp, "vae")?;
+        let quant_conv = Conv3d::load(&mut store, "quant_conv")?;
+        let conv_in = Conv3d::load(&mut store, "encoder.conv_in")?;
+        let mut down_blocks = Vec::new();
+        let mut n_slots = 1; // conv_in
+
+        for bi in 0..32 {
+            let bp = format!("encoder.down_blocks.{bi}");
+            if store.contains(&format!("{bp}.resnets.0.norm1.gamma")) {
+                let mut resnets = Vec::new();
+                for ri in 0..=cfg.num_res_blocks + 2 {
+                    let rp = format!("{bp}.resnets.{ri}");
+                    if !store.contains(&format!("{rp}.norm1.gamma")) {
+                        break;
+                    }
+                    resnets.push(ResBlock3d::load(&mut store, &rp)?);
+                    n_slots += 2;
+                }
+                let dk = format!("{bp}.downsampler");
+                let downsampler = if store.contains(&format!("{dk}.resample.1.weight")) {
+                    let d = Downsampler::load(&mut store, &dk)?;
+                    if d.time_conv.is_some() {
+                        n_slots += 1;
+                    }
+                    Some(d)
+                } else {
+                    None
+                };
+                let in_c = resnets[0].conv1.c_in;
+                let out_c = resnets.last().unwrap().conv2.c_out;
+                let ft = downsampler.as_ref().map_or(1, |d| if d.time_conv.is_some() { 2 } else { 1 });
+                let fs = if downsampler.is_some() { 2 } else { 1 };
+                down_blocks.push(DownBlock::Residual {
+                    resnets,
+                    downsampler,
+                    avg_down: (in_c, out_c, ft, fs),
+                });
+            } else if store.contains(&format!("{bp}.norm1.gamma")) {
+                down_blocks.push(DownBlock::PlainRes(ResBlock3d::load(&mut store, &bp)?));
+                n_slots += 2;
+            } else if store.contains(&format!("{bp}.resample.1.weight")) {
+                let d = Downsampler::load(&mut store, &bp)?;
+                if d.time_conv.is_some() {
+                    n_slots += 1;
+                }
+                down_blocks.push(DownBlock::PlainDown(d));
+            } else {
+                break;
+            }
+        }
+
+        let mid_res0 = ResBlock3d::load(&mut store, "encoder.mid_block.resnets.0")?;
+        let mid_attn = AttnBlock2d::load(&mut store, "encoder.mid_block.attentions.0")?;
+        let mid_res1 = ResBlock3d::load(&mut store, "encoder.mid_block.resnets.1")?;
+        n_slots += 4;
+        let (_sn, norm_out_gamma) = store.take_f32("encoder.norm_out.gamma", None)?;
+        let conv_out = Conv3d::load(&mut store, "encoder.conv_out")?;
+        n_slots += 1;
+
+        Ok(Self {
+            config: cfg,
+            quant_conv,
+            conv_in,
+            down_blocks,
+            mid_res0,
+            mid_attn,
+            mid_res1,
+            norm_out_gamma,
+            conv_out,
+            n_cache_slots: n_slots,
+        })
+    }
+
+    fn run_downsampler_cpu(
+        ds: &Downsampler,
+        x: &[f32],
+        c: usize,
+        t: &mut usize,
+        h: &mut usize,
+        w: &mut usize,
+        cache: &mut [CacheEntry],
+        idx: &mut usize,
+    ) -> (Vec<f32>, usize) {
+        let cur_t = *t;
+        let hw = *h * *w;
+        let thw = cur_t * hw;
+        let nh = *h / 2;
+        let nw = *w / 2;
+        let nhw = nh * nw;
+        let c_out = ds.resample_conv.c_out;
+
+        // ZeroPad2d((0, 1, 0, 1)) then Conv2d(stride=2, pad=0) per frame.
+        let ph = *h + 1;
+        let pw = *w + 1;
+        let mut spatial_out = vec![0.0f32; c_out * cur_t * nh * nw];
+        let mut padded = vec![0.0f32; c * ph * pw];
+        for tt in 0..cur_t {
+            padded.fill(0.0);
+            for ch in 0..c {
+                for y in 0..*h {
+                    let src = ch * thw + tt * hw + y * *w;
+                    let dst = (ch * ph + y) * pw;
+                    padded[dst..dst + *w].copy_from_slice(&x[src..src + *w]);
+                }
+            }
+            for oc in 0..c_out {
+                let b0 = ds.resample_conv.bias[oc];
+                for oy in 0..nh {
+                    for ox in 0..nw {
+                        let mut sum = b0;
+                        for ic in 0..c {
+                            for kh in 0..3 {
+                                for kw in 0..3 {
+                                    let xv = padded[(ic * ph + oy * 2 + kh) * pw + (ox * 2 + kw)];
+                                    let wv = ds.resample_conv.weight[((oc * c + ic) * 3 + kh) * 3 + kw];
+                                    sum += xv * wv;
+                                }
+                            }
+                        }
+                        spatial_out[(oc * cur_t + tt) * nhw + oy * nw + ox] = sum;
+                    }
+                }
+            }
+        }
+        *h = nh;
+        *w = nw;
+
+        if let Some(ref tc) = ds.time_conv {
+            let slot = &cache[*idx];
+            let out = match slot {
+                CacheEntry::Empty => {
+                    cache[*idx] = CacheEntry::Frames {
+                        data: spatial_out.clone(),
+                        t: cur_t,
+                    };
+                    *idx += 1;
+                    spatial_out
+                }
+                CacheEntry::Frames { data: prev, t: pt } => {
+                    // Save last frame of current chunk before running time_conv(stride=(2,1,1), pad=0).
+                    let mut last_cur = vec![0.0f32; c_out * nhw];
+                    for ch in 0..c_out {
+                        last_cur[ch * nhw..(ch + 1) * nhw].copy_from_slice(
+                            &spatial_out[ch * cur_t * nhw + (cur_t - 1) * nhw..ch * cur_t * nhw + cur_t * nhw],
+                        );
+                    }
+                    // Build cat([prev[:, -1:], spatial_out], dim=2) of temporal length 1 + cur_t.
+                    let cat_t = 1 + cur_t;
+                    let mut cat = vec![0.0f32; c_out * cat_t * nhw];
+                    for ch in 0..c_out {
+                        cat[ch * cat_t * nhw..ch * cat_t * nhw + nhw].copy_from_slice(
+                            &prev[ch * pt * nhw + (pt - 1) * nhw..ch * pt * nhw + pt * nhw],
+                        );
+                        cat[ch * cat_t * nhw + nhw..(ch + 1) * cat_t * nhw]
+                            .copy_from_slice(&spatial_out[ch * cur_t * nhw..(ch + 1) * cur_t * nhw]);
+                    }
+                    let t_out = (cat_t - tc.kt) / 2 + 1;
+                    let mut tout = vec![0.0f32; tc.c_out * t_out * nhw];
+                    for oc in 0..tc.c_out {
+                        let b0 = tc.bias[oc];
+                        for ot in 0..t_out {
+                            for s in 0..nhw {
+                                let mut sum = b0;
+                                for ic in 0..tc.c_in {
+                                    for dt in 0..tc.kt {
+                                        sum += cat[(ic * cat_t + ot * 2 + dt) * nhw + s]
+                                            * tc.weight[(oc * tc.c_in + ic) * tc.kt + dt];
+                                    }
+                                }
+                                tout[(oc * t_out + ot) * nhw + s] = sum;
+                            }
+                        }
+                    }
+                    cache[*idx] = CacheEntry::Frames {
+                        data: last_cur,
+                        t: 1,
+                    };
+                    *idx += 1;
+                    *t = t_out;
+                    tout
+                }
+                CacheEntry::Rep => unreachable!(),
+            };
+            (out, c_out)
+        } else {
+            (spatial_out, c_out)
+        }
+    }
+
+    /// Encodes `[3, T, H, W]` image/video tensor in `[-1, 1]` returning `(mean, normalized_mean)`
+    /// matching `AutoencoderKLWan.encode(x).latent_dist.mean`.
+    pub fn encode_cpu(&self, x_in: &[f32], num_frames: usize, height: usize, width: usize) -> (Vec<f32>, Vec<f32>) {
+        let (x, in_c, h0, w0) = match self.config.patch_size {
+            Some(p) if p > 1 => (patchify(x_in, 3, num_frames, height, width, p), 3 * p * p, height / p, width / p),
+            _ => (x_in.to_vec(), 3, height, width),
+        };
+        let hw0 = h0 * w0;
+        let thw0 = num_frames * hw0;
+        let mut cache = vec![CacheEntry::Empty; self.n_cache_slots];
+        let iters = 1 + (num_frames.saturating_sub(1)) / 4;
+        let mut chunks: Vec<(Vec<f32>, usize, usize, usize)> = Vec::with_capacity(iters);
+
+        for i in 0..iters {
+            let (t_start, t_len) = if i == 0 {
+                (0, 1)
+            } else {
+                let s = 1 + 4 * (i - 1);
+                (s, (1 + 4 * i).min(num_frames) - s)
+            };
+            let mut chunk = vec![0.0f32; in_c * t_len * hw0];
+            for ch in 0..in_c {
+                for tt in 0..t_len {
+                    chunk[ch * t_len * hw0 + tt * hw0..ch * t_len * hw0 + (tt + 1) * hw0].copy_from_slice(
+                        &x[ch * thw0 + (t_start + tt) * hw0..ch * thw0 + (t_start + tt + 1) * hw0],
+                    );
+                }
+            }
+            let mut t = t_len;
+            let mut h = h0;
+            let mut w = w0;
+            let mut idx = 0usize;
+            let mut cur = WanVae::run_cached_conv3d(&self.conv_in, &chunk, t, h, w, &mut cache, &mut idx);
+            let mut c = self.conv_in.c_out;
+
+            for db in &self.down_blocks {
+                match db {
+                    DownBlock::Residual {
+                        resnets,
+                        downsampler,
+                        avg_down,
+                    } => {
+                        let xc = cur.clone();
+                        let (ti, hi, wi) = (t, h, w);
+                        for rb in resnets {
+                            cur = WanVae::run_resblock_cpu(rb, &cur, t, h, w, &mut cache, &mut idx);
+                            c = rb.conv2.c_out;
+                        }
+                        if let Some(ds) = downsampler {
+                            let (next, nc) = Self::run_downsampler_cpu(ds, &cur, c, &mut t, &mut h, &mut w, &mut cache, &mut idx);
+                            cur = next;
+                            c = nc;
+                        }
+                        let sc = avg_down_3d(&xc, avg_down.0, avg_down.1, ti, hi, wi, avg_down.2, avg_down.3);
+                        for (d, s) in cur.iter_mut().zip(sc.iter()) {
+                            *d += *s;
+                        }
+                    }
+                    DownBlock::PlainRes(rb) => {
+                        cur = WanVae::run_resblock_cpu(rb, &cur, t, h, w, &mut cache, &mut idx);
+                        c = rb.conv2.c_out;
+                    }
+                    DownBlock::PlainDown(ds) => {
+                        let (next, nc) = Self::run_downsampler_cpu(ds, &cur, c, &mut t, &mut h, &mut w, &mut cache, &mut idx);
+                        cur = next;
+                        c = nc;
+                    }
+                }
+            }
+
+            cur = WanVae::run_resblock_cpu(&self.mid_res0, &cur, t, h, w, &mut cache, &mut idx);
+            cur = WanVae::run_attn_cpu(&self.mid_attn, &cur, t, h, w);
+            cur = WanVae::run_resblock_cpu(&self.mid_res1, &cur, t, h, w, &mut cache, &mut idx);
+
+            let mut norm_o = WanVae::rms_norm_cthw(&cur, &self.norm_out_gamma, c, t, h, w);
+            for v in &mut norm_o {
+                *v = silu(*v);
+            }
+            let out = WanVae::run_cached_conv3d(&self.conv_out, &norm_o, t, h, w, &mut cache, &mut idx);
+            chunks.push((out, t, h, w));
+        }
+
+        let total_t: usize = chunks.iter().map(|(_, t, _, _)| *t).sum();
+        let (_, _, h_lat, w_lat) = chunks[0];
+        let hw_lat = h_lat * w_lat;
+        let out_c = self.conv_out.c_out;
+        let mut cat = vec![0.0f32; out_c * total_t * hw_lat];
+        let mut t_cur = 0usize;
+        for (chunk, ct, _, _) in chunks {
+            for ch in 0..out_c {
+                for tt in 0..ct {
+                    cat[ch * total_t * hw_lat + (t_cur + tt) * hw_lat
+                        ..ch * total_t * hw_lat + (t_cur + tt + 1) * hw_lat]
+                        .copy_from_slice(&chunk[ch * ct * hw_lat + tt * hw_lat..ch * ct * hw_lat + (tt + 1) * hw_lat]);
+                }
+            }
+            t_cur += ct;
+        }
+        let enc = self.quant_conv.forward_cpu(&cat, None, total_t, h_lat, w_lat);
+        let z_dim = self.config.z_dim;
+        let mean = enc[..z_dim * total_t * hw_lat].to_vec();
+        let norm = self.config.normalize_latents(&mean, total_t, h_lat, w_lat);
+        (mean, norm)
     }
 }
