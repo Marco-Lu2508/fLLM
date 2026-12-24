@@ -177,6 +177,7 @@ One port, several dialects, all translated onto the same chat pipeline
 | SGLang, TGI | `/generate`, `/generate_stream`, `/info`, `/get_model_info`, `/get_server_info` |
 | llama.cpp | `/completion`, `/infill`, `/tokenize`, `/detokenize`, `/embedding`, `/props`, `/slots`, `/apply-template` |
 | Encoders | `/v1/embeddings`, `/v1/rerank`, `/rerank`, `/v1/score`, `/classify`, `/pooling` |
+| Decision models | `/v1/systemone`: typed questions about a text answered with probabilities (OpenJev, Lev, Nimble, Perplexity Decider, LFM2-D1, H2O Lightning; text only, see [docs/server-api.md](docs/server-api.md#decision-models)) |
 | Other | `/` the built-in Studio (browser app), `/health`, `/metrics` (Prometheus) |
 
 Common to the chat routes: streaming (SSE); tool calling with 19 tool-call parsers (Hermes/Qwen, Qwen3-Coder,
