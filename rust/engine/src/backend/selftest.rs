@@ -89,7 +89,7 @@ pub const GROUPS: &[(&str, &str)] = &[
     ("moebench", "timing of the device MoE operations in microseconds per call at the shapes of real models (only when asked for: --only moebench)"),
     ("fuse", "fused decode kernels against the unfused sequence: residual add + norm (+ activation conversion), rotary + cache write, gated activation + int8 quantization"),
     ("encoder", "bidirectional variable-length encoder attention, ModernBERT local/global window, pooling"),
-    ("image", "image_gen primitives: attn_encoder_causal, adaln_modulate, tanh_gate_residual, conv2d_nchw, group_norm_nchw, upsample_nearest_2x, copy_range, transpose_2d, relative_l1, row_add_broadcast, row_gate_residual, quick_gelu, attn_bias; fast pass: weights uploaded for matrix products only, scaled 16-bit products, tensor-core attention, timing"),
+    ("image", "image_gen primitives: attn_encoder_causal, adaln_modulate, tanh_gate_residual, conv2d_nchw, group_norm_nchw, upsample_nearest_2x, copy_range, transpose_2d, relative_l1, row_add_broadcast, row_gate_residual, quick_gelu, attn_bias; fast pass: weights uploaded for matrix products only, scaled 16-bit products, tensor-core attention and convolution, timing"),
     ("prefill", "CUDA prompt speed-ups: per-step attention cache, norm and attention FP16 fusions, Marlin M tail (each variant against the plain one)"),
     ("actdtype", "CUDA narrow activations (FLLM_ACT_DTYPE f16/bf16): norm, residual, GLU, rope, KV write, Marlin GEMM, FFN chain, attention against the FP32 pipeline"),
     ("smallm", "CUDA Marlin small-M GEMV (1 to 4 rows) against the Marlin GEMM and the reference; prints us per call of both"),
@@ -1294,6 +1294,7 @@ impl<'a> Tester<'a> {
         if self.enter("image") {
             self.image_linear_cases();
             self.image_attention_cases();
+            self.image_conv_cases();
             self.image_bench_cases();
         }
         #[cfg(feature = "cuda")]
@@ -1692,6 +1693,22 @@ impl<'a> Tester<'a> {
                 o
             });
             self.record("attn_encoder", &format!("b{sequences} s{seq_len} h{heads}/{kv_heads} d{head_dim}"), r);
+        }
+    }
+
+    /// Convolutions on the FP16 tensor cores: with and without the copy into columns, widths that four pixels do not divide, more pixels than one
+    /// piece of the 64 MB scratch buffer holds (the last piece is smaller), and one that stays on the direct kernel.
+    fn image_conv_cases(&mut self) {
+        for (c_in, h, w, c_out, k, pad) in [
+            (3usize, 9usize, 7usize, 5usize, 3usize, 0usize),
+            (16, 33, 31, 16, 3, 1),
+            (16, 41, 27, 8, 3, 0),
+            (32, 64, 64, 48, 1, 0),
+            (24, 50, 34, 16, 5, 2),
+            (64, 243, 251, 8, 3, 1),
+        ] {
+            let r = self.img_conv2d_nchw(c_in, h, w, c_out, k, k, pad, true);
+            self.record("conv2d_nchw", &format!("{c_in}x{h}x{w}->{c_out} k={k}x{k} p={pad}"), r);
         }
     }
 
@@ -3135,7 +3152,7 @@ impl<'a> Tester<'a> {
             (3, 9, 7, 5, 3, 0),
             (16, 33, 31, 16, 3, 1),
         ] {
-            let r = self.img_conv2d_nchw(c_in, h, w, c_out, k, k, pad);
+            let r = self.img_conv2d_nchw(c_in, h, w, c_out, k, k, pad, false);
             self.record(
                 "conv2d_nchw",
                 &format!("{c_in}x{h}x{w}->{c_out} k={k}x{k} p={pad}"),
@@ -3577,6 +3594,7 @@ impl<'a> Tester<'a> {
         kh: usize,
         kw: usize,
         pad: usize,
+        fast: bool,
     ) -> Result<Outcome, BackendError> {
         let x = self.rng.vector(c_in * h * w, 1.0);
         let weight = self.rng.vector(c_out * c_in * kh * kw, 0.5);
@@ -3584,10 +3602,12 @@ impl<'a> Tester<'a> {
         let h_out = h + 2 * pad - kh + 1;
         let w_out = w + 2 * pad - kw + 1;
         let mut want = vec![0.0f64; c_out * h_out * w_out];
+        let mut magnitude = want.clone();
         for oc in 0..c_out {
             for oy in 0..h_out {
                 for ox in 0..w_out {
                     let mut acc = f64::from(bias[oc]);
+                    let mut mag = acc.abs();
                     for ic in 0..c_in {
                         for ky in 0..kh {
                             let iy = oy as isize + ky as isize - pad as isize;
@@ -3602,14 +3622,17 @@ impl<'a> Tester<'a> {
                                 let xv = x[ic * h * w + iy as usize * w + ix as usize];
                                 let wv = weight[((oc * c_in + ic) * kh + ky) * kw + kx];
                                 acc += f64::from(xv) * f64::from(wv);
+                                mag += (f64::from(xv) * f64::from(wv)).abs();
                             }
                         }
                     }
                     want[(oc * h_out + oy) * w_out + ox] = acc;
+                    magnitude[(oc * h_out + oy) * w_out + ox] = mag;
                 }
             }
         }
-        let err_scale: Vec<f64> = want.iter().map(|&v| v.abs().max(1.0)).collect();
+        // (FP16 operands: every term has its own rounding)
+        let err_scale: Vec<f64> = if fast { magnitude } else { want.iter().map(|&v| v.abs().max(1.0)).collect() };
         let op = |backend: &dyn Backend, stream: &mut dyn Stream, ms: &mut f64| -> Result<Vec<f32>, BackendError> {
             let xb = put(backend, stream, &x)?;
             let wb = put(backend, stream, &weight)?;
@@ -3625,7 +3648,7 @@ impl<'a> Tester<'a> {
         Ok(Outcome {
             device: worst(&device, &want, &err_scale),
             cpu: worst(&cpu, &want, &err_scale),
-            tol,
+            tol: if fast { tol.max(Self::FAST_TOL) } else { tol },
             cpu_tol: tol,
             ms,
         })
