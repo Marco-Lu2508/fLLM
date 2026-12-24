@@ -3852,33 +3852,6 @@ pub trait Stream: Send {
         Err(BackendError::UnsupportedOperation("wan_rms_norm_channel".into()))
     }
 
-    /// Causal 3D convolution with optional temporal feature cache (`cache_in` prepended on T).
-    #[allow(clippy::too_many_arguments)]
-    fn wan_causal_conv3d(
-        &mut self,
-        _out: &mut DeviceBuffer,
-        _x: &DeviceBuffer,
-        _cache_in: Option<&DeviceBuffer>,
-        _weight: &DeviceBuffer,
-        _bias: Option<&DeviceBuffer>,
-        _c_in: usize,
-        _t_in: usize,
-        _cache_t: usize,
-        _h: usize,
-        _w: usize,
-        _c_out: usize,
-        _kt: usize,
-        _kh: usize,
-        _kw: usize,
-        _stride_t: usize,
-        _pad_t: usize,
-        _pad_h: usize,
-        _pad_w: usize,
-        _t_out: usize,
-    ) -> Result<(), BackendError> {
-        Err(BackendError::UnsupportedOperation("wan_causal_conv3d".into()))
-    }
-
     /// Per-token AdaLN modulation: `out[i] = x[i] * (1 + scale[i]) + shift[i]`.
     fn wan_modulate_token(
         &mut self,

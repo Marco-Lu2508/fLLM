@@ -18,6 +18,7 @@ use std::time::Instant;
 use crate::backend::Backend;
 use crate::image_gen::loader::ModelIndex;
 use crate::image_gen::ops::{BackendSession, DeviceState, DeviceTracker};
+use crate::image_gen::prompt_cache::PromptCache;
 use crate::image_gen::t5_encoder::T5Encoder;
 use crate::image_gen::{random_seed, resolve_model_dir, ImageEngineCache, WeightQuant};
 
@@ -221,6 +222,8 @@ pub struct WanPipeline {
     vae_encoder: Option<WanVaeEncoder>,
     scheduler_cfg: UniPcConfig,
     quant: WeightQuant,
+    /// Embeddings of the last prompts: the negative prompt is mostly the same one.
+    prompts: PromptCache<Vec<f32>>,
 }
 
 impl WanPipeline {
@@ -279,6 +282,7 @@ impl WanPipeline {
             vae_encoder,
             scheduler_cfg,
             quant,
+            prompts: PromptCache::new(),
         })
     }
 
@@ -355,29 +359,30 @@ impl WanPipeline {
             // Stage 1: Text encoding (UMT5-XXL with per-layer bias & padding trimmed/zeroed).
             progress(VideoProgress { stage: "text_encode", step: 0, total_steps: steps });
             let t0 = Instant::now();
-            let pos_len = pos_ids.len();
-            let neg_len = neg_ids.len();
             let pad = self.tokenizer.pad_id;
             let pos_mask: Vec<bool> = pos_ids.iter().map(|&id| id != pad).collect();
             let neg_mask: Vec<bool> = neg_ids.iter().map(|&id| id != pad).collect();
             let (pos_emb, neg_emb) = {
                 let mut session = BackendSession::new(device_state, tracker);
-                let p = self.text_encoder.encode_masked_with_session(
-                    pos_ids,
-                    &pos_mask,
-                    Some(&mut session),
-                )?;
-                let n = self.text_encoder.encode_masked_with_session(
-                    neg_ids,
-                    &neg_mask,
-                    Some(&mut session),
-                )?;
+                // (without room for all, the encoder passes through layer by layer and the image model stays where it is)
+                session.set_pass_through(plan.offload_text_encoder);
+                let device = tracker.lock().map(|t| t.device_label.clone()).unwrap_or_default();
+                let mut encode = |ids: &[u32], mask: &[bool]| -> Result<Arc<Vec<f32>>, String> {
+                    if let Some(known) = self.prompts.get(&device, &[ids]) {
+                        return Ok(known);
+                    }
+                    let text = Arc::new(self.text_encoder.encode_masked_with_session(ids, mask, Some(&mut session))?);
+                    if tracker.lock().is_ok_and(|t| t.cpu_fallbacks.is_empty()) {
+                        self.prompts.put(&device, &[ids], Arc::clone(&text), text.len() * 4);
+                    }
+                    Ok(text)
+                };
+                let both = (encode(pos_ids, &pos_mask)?, encode(neg_ids, &neg_mask)?);
                 if plan.offload_text_encoder {
                     session.release_prefix("text_encoder_2.");
                     session.release_scratch_prefix("t5_");
                 }
-                let _ = (pos_len, neg_len);
-                (p, n)
+                both
             };
             timings.text_encode_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
@@ -422,9 +427,9 @@ impl WanPipeline {
             {
                 let mut session = BackendSession::new(device_state, tracker);
                 let mut active_idx: usize = 0;
-                let mut pos_kv = Some(self.transformer.cache_cross_kv_dev(&mut session, &pos_emb, pos_len)?);
+                let mut pos_kv = Some(self.transformer.cache_cross_kv_dev(&mut session, &pos_emb, pos_ids.len())?);
                 let mut neg_kv = if use_cfg {
-                    Some(self.transformer.cache_cross_kv_dev(&mut session, &neg_emb, neg_len)?)
+                    Some(self.transformer.cache_cross_kv_dev(&mut session, &neg_emb, neg_ids.len())?)
                 } else {
                     None
                 };
@@ -493,9 +498,9 @@ impl WanPipeline {
                         } else {
                             &self.transformer
                         };
-                        pos_kv = Some(active_tr.cache_cross_kv_dev(&mut session, &pos_emb, pos_len)?);
+                        pos_kv = Some(active_tr.cache_cross_kv_dev(&mut session, &pos_emb, pos_ids.len())?);
                         neg_kv = if use_cfg {
-                            Some(active_tr.cache_cross_kv_dev(&mut session, &neg_emb, neg_len)?)
+                            Some(active_tr.cache_cross_kv_dev(&mut session, &neg_emb, neg_ids.len())?)
                         } else {
                             None
                         };
@@ -617,6 +622,13 @@ impl WanPipeline {
             let t2 = Instant::now();
             let video = {
                 let mut session = BackendSession::new(device_state, tracker);
+                // (one piece without seams is worth an upload of what makes room for it)
+                let need = self.vae.decode_bytes(h_lat, w_lat);
+                for other in ["text_encoder_2.", "wan.tr"] {
+                    if session.free_bytes_for_large_buffers().is_some_and(|free| need > free) {
+                        session.release_prefix(other);
+                    }
+                }
                 let v = self.vae.decode_dev(&mut session, &latents, t_lat, h_lat, w_lat, plan.vae_tiling)?;
                 session.release_prefix("wan_vae.");
                 v
@@ -676,10 +688,11 @@ impl VideoPipeline for WanPipeline {
         // Q4_K Marlin on CUDA stores ~0.63 B/elem (no plain blocks alongside Marlin).
         let tr_bpe = if self.quant == WeightQuant::Q4K { 0.63 } else { bpe };
         let tr_bytes = ((tr_elems as f64) * tr_bpe) as u64;
-        let te_bytes = ((self.text_encoder.config.num_layers as u64)
-            * (4 * (self.text_encoder.config.d_model as u64).pow(2)
-                + 3 * (self.text_encoder.config.d_model as u64) * (self.text_encoder.config.d_ff as u64)))
-            .saturating_mul(bpe.ceil().max(1.0) as u64);
+        let te = &self.text_encoder.config;
+        let (d, d_ff) = (te.d_model as u64, te.d_ff as u64);
+        // (the embedding table keeps 16 bit)
+        let te_layers = te.num_layers as u64 * (4 * d * d + 3 * d * d_ff);
+        let te_bytes = (te_layers as f64 * tr_bpe) as u64 + te.vocab_size as u64 * d * 2;
         let vae_bytes = self.vae.estimate_weight_bytes();
 
         // Activation peak for transformer: ~12 buffers of [seq, dim] + 2 of [seq, ffn_dim] in FP32,
@@ -693,7 +706,7 @@ impl VideoPipeline for WanPipeline {
         let act_peak = tr_act.max(vae_act);
 
         let full_resident = te_bytes.saturating_add(tr_bytes).saturating_add(vae_bytes).saturating_add(act_peak);
-        let offload_te = free_bytes.is_some_and(|f| full_resident > f);
+        let offload_te = free_bytes.is_some_and(|f| full_resident.saturating_add(full_resident / 16) > f);
         let offload_tr = free_bytes.is_some_and(|f| tr_bytes.saturating_add(vae_bytes).saturating_add(act_peak) > f);
         let vae_tiling = width > self.vae.config.tile_sample_min_width
             || height > self.vae.config.tile_sample_min_height
@@ -788,7 +801,12 @@ impl VideoPipeline for WanPipeline {
         let (pos_ids, _) = self.tokenizer.encode(&req.prompt, req.max_sequence_length)?;
         let (neg_ids, _) = self.tokenizer.encode(&req.negative_prompt, req.max_sequence_length)?;
 
-        let plan = self.plan_memory(req.width, req.height, req.num_frames, None);
+        // (what this pipeline already holds counts as free: the plan is about all of its parts)
+        let free = {
+            let held = device_state.allocated_bytes();
+            BackendSession::new(device_state, tracker).free_bytes_for_large_buffers().map(|f| f.saturating_add(held))
+        };
+        let plan = self.plan_memory(req.width, req.height, req.num_frames, free);
         let (_, video, mut timings, steps_reused) = self.generate_raw_with_ids_i2v(
             &pos_ids,
             &neg_ids,

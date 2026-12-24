@@ -430,9 +430,6 @@ impl Stream for CountingStream {
     fn wan_rms_norm_channel(&mut self, out: &mut DeviceBuffer, x: &DeviceBuffer, g: &DeviceBuffer, c: usize, s: usize, eps: f32) -> Result<(), BackendError> {
         self.inner.wan_rms_norm_channel(out, x, g, c, s, eps)
     }
-    fn wan_causal_conv3d(&mut self, out: &mut DeviceBuffer, x: &DeviceBuffer, cache_in: Option<&DeviceBuffer>, w: &DeviceBuffer, bias: Option<&DeviceBuffer>, ci: usize, ti: usize, ct: usize, h: usize, wd: usize, co: usize, kt: usize, kh: usize, kw: usize, st: usize, pt: usize, ph: usize, pw: usize, to: usize) -> Result<(), BackendError> {
-        self.inner.wan_causal_conv3d(out, x, cache_in, w, bias, ci, ti, ct, h, wd, co, kt, kh, kw, st, pt, ph, pw, to)
-    }
     fn wan_modulate_token(&mut self, out: &mut DeviceBuffer, x: &DeviceBuffer, sc: &DeviceBuffer, sh: &DeviceBuffer, n: usize) -> Result<(), BackendError> {
         self.inner.wan_modulate_token(out, x, sc, sh, n)
     }

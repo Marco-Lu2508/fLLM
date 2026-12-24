@@ -24,7 +24,6 @@ int fllm_cublaslt_hgemm_nn_fp32_try(cudaStream_t s, const void *A_f16, int lda, 
 // Shared chunked im2col + FP16 TC GEMM (fast mode) / SGEMM (exact mode) launcher for one 2D spatial tap.
 // `w` has layout [c_out, c_in, w_kt, kh, kw]; pass w_kt=1, w_dt=0 for 2D convs.
 // `x_c_stride` is channel stride in floats (pass 0 for contiguous [c_in, h, w_in]).
-// Reused by both fllm_cuda_conv2d_nchw and fllm_wan_causal_conv3d_launch (zero duplicated GEMM code).
 int fllm_cuda_conv2d_tap_gemm(cudaStream_t s, int dev, float *out, size_t out_stride_hw,
                               const float *x, size_t x_c_stride, const float *w, int c_in, int h, int w_in,
                               int c_out, int kh, int kw, int pad_h, int pad_w,
@@ -644,10 +643,6 @@ int fllm_wan_attn_cross_launch(cudaStream_t s, const float *q, const float *k, c
                                int q_len, int kv_len, int heads, int kv_heads, int head_dim, float scale);
 int fllm_wan_rms_norm_channel_launch(cudaStream_t s, const float *x, const float *gamma, float *out,
                                      int channels, int spatial, float eps);
-int fllm_wan_causal_conv3d_launch(cudaStream_t s, const float *x, const float *cache_in, const float *w,
-                                  const float *bias, float *out, int c_in, int t_in, int cache_t,
-                                  int h, int wd, int c_out, int kt, int kh, int kw,
-                                  int stride_t, int pad_t, int pad_h, int pad_w, int t_out);
 int fllm_wan_modulate_token_launch(cudaStream_t s, float *out, const float *x, const float *scale,
                                    const float *shift, size_t count);
 int fllm_wan_gate_residual_token_launch(cudaStream_t s, float *x, const float *branch, const float *gate,
