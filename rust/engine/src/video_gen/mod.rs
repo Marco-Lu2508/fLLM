@@ -6,6 +6,7 @@
 pub mod scheduler;
 pub mod video_io;
 pub mod wan_formats;
+pub mod wan_lora;
 pub mod wan_tokenizer;
 pub mod wan_transformer;
 pub mod wan_vae;
@@ -91,6 +92,8 @@ pub struct VideoRequest {
     pub image: Option<Vec<u8>>,
     /// Optional First Block Cache threshold (0 < t <= 1). None disables caching (default).
     pub step_cache: Option<f32>,
+    /// Optional LoRA adapters (diffusers or ComfyUI `.safetensors`) applied on device without mutating base weights.
+    pub loras: Vec<crate::image_gen::lora::LoraSpec>,
 }
 
 impl VideoRequest {
@@ -139,6 +142,8 @@ pub struct VideoOutput {
     pub timings: VideoStageTimings,
     pub plan: VideoMemoryPlan,
     pub steps_reused: u32,
+    pub lora_applied: usize,
+    pub lora_skipped: Vec<String>,
 }
 
 /// Clear error message returned when no loadable video model is configured.
@@ -806,29 +811,45 @@ impl VideoPipeline for WanPipeline {
         let (pos_ids, _) = self.tokenizer.encode(&req.prompt, req.max_sequence_length)?;
         let (neg_ids, _) = self.tokenizer.encode(&req.negative_prompt, req.max_sequence_length)?;
 
-        // (what this pipeline already holds counts as free: the plan is about all of its parts)
+        let (lora_set, lora_report) = wan_lora::WanLoraSet::load_and_validate(
+            &req.loras,
+            &self.transformer.linear_layers(),
+        )?;
+        let lora_bytes = lora_set.as_ref().map_or(0, wan_lora::WanLoraSet::device_bytes);
+        let lora_arc = lora_set.map(Arc::new);
+
+        // (what this pipeline already holds counts as free: the plan is about all of its parts, minus active LoRA weights)
         let free = {
             let held = device_state.allocated_bytes();
-            BackendSession::new(device_state, tracker).free_bytes_for_large_buffers().map(|f| f.saturating_add(held))
+            BackendSession::new(device_state, tracker)
+                .free_bytes_for_large_buffers()
+                .map(|f| f.saturating_add(held).saturating_sub(lora_bytes))
         };
         let plan = self.plan_memory(req.width, req.height, req.num_frames, free);
-        let (_, video, mut timings, steps_reused) = self.generate_raw_with_ids_i2v(
-            &pos_ids,
-            &neg_ids,
-            latents,
-            t_lat,
-            h_lat,
-            w_lat,
-            req.steps,
-            req.guidance_scale,
-            cond_first_frame.as_deref(),
-            req.step_cache,
-            &plan,
-            device_state,
-            tracker,
-            cancel,
-            progress,
-        )?;
+        let has_lora = lora_arc.is_some();
+        let (_, video, mut timings, steps_reused) = wan_lora::with_active_wan_loras(lora_arc, || {
+            let res = self.generate_raw_with_ids_i2v(
+                &pos_ids,
+                &neg_ids,
+                latents,
+                t_lat,
+                h_lat,
+                w_lat,
+                req.steps,
+                req.guidance_scale,
+                cond_first_frame.as_deref(),
+                req.step_cache,
+                &plan,
+                device_state,
+                tracker,
+                cancel,
+                progress,
+            );
+            if has_lora {
+                BackendSession::new(device_state, tracker).release_prefix("wan_lora.");
+            }
+            res
+        })?;
 
         let t_enc = Instant::now();
         let actual_frames = 1 + (t_lat - 1) * tf;
@@ -877,6 +898,8 @@ impl VideoPipeline for WanPipeline {
             timings,
             plan,
             steps_reused,
+            lora_applied: lora_report.applied,
+            lora_skipped: lora_report.skipped,
         })
     }
 

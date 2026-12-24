@@ -476,6 +476,38 @@ pub(in crate::server) async fn videos_generations(
         }
         None => None,
     };
+    let mut loras = Vec::new();
+    if let Some(arr) = body["loras"].as_array() {
+        for item in arr {
+            if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                loras.push(crate::image_gen::lora::LoraSpec {
+                    path: s.to_owned(),
+                    strength: 1.0,
+                });
+            } else if let Some(obj) = item.as_object() {
+                let Some(path) = obj
+                    .get("path")
+                    .or_else(|| obj.get("model"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    return api_error(StatusCode::BAD_REQUEST, "each lora entry must include a non-empty 'path'");
+                };
+                let strength = obj
+                    .get("strength")
+                    .or_else(|| obj.get("scale"))
+                    .and_then(Value::as_f64)
+                    .unwrap_or(1.0) as f32;
+                loras.push(crate::image_gen::lora::LoraSpec {
+                    path: path.to_owned(),
+                    strength,
+                });
+            } else {
+                return api_error(StatusCode::BAD_REQUEST, "each lora entry must be a string or {path, strength}");
+            }
+        }
+    }
     let cache = Arc::clone(&state.video_cache);
     let job = Arc::clone(&state.video_job);
     let job_worker = Arc::clone(&job);
@@ -499,6 +531,7 @@ pub(in crate::server) async fn videos_generations(
         max_sequence_length,
         image,
         step_cache,
+        loras,
     };
     if let Err(msg) = req.validate() {
         guard_drop.disarm();
@@ -550,6 +583,8 @@ pub(in crate::server) async fn videos_generations(
                 "fps": out.fps,
                 "steps": steps,
                 "steps_reused": out.steps_reused,
+                "lora_applied": out.lora_applied,
+                "lora_skipped": out.lora_skipped,
                 "guidance_scale": guidance_scale,
                 "seed": out.seed,
                 "family": out.family,

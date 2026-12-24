@@ -1430,4 +1430,218 @@ fn wan_full_pipeline_zero_cpu_fallbacks() {
     assert_eq!(c.live_buffers.load(Ordering::Relaxed), 0);
 }
 
+#[test]
+fn wan_lora_diffusers_and_comfy_match_merged_fp32_and_zero_extra_transfers() {
+    use super::wan_lora::{with_active_wan_loras, WanLoraSet};
+    use crate::image_gen::lora::LoraSpec;
+
+    let dir = fixture_dir();
+    let ref_dir = dir.join("reference");
+    let refs = load_ref_f32();
+    let ts = load_ref_i64("tr_timestep")[0] as f32;
+    let lat = &refs["tr_latents"];
+    let enc = &refs["tr_enc_hidden"];
+
+    let meta: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(ref_dir.join("lora_meta.json")).expect("lora_meta.json"),
+    )
+    .expect("parse lora_meta.json");
+    let strength = meta["strength"].as_f64().unwrap() as f32;
+    let expected_targets = meta["targets"].as_u64().unwrap() as usize;
+
+    let lora_list = safetensors::read_file(&ref_dir.join("lora_ref.safetensors")).expect("lora_ref");
+    let ref_of = |name: &str| -> Vec<f32> {
+        tensor_to_f32(lora_list.iter().find(|t| t.name == name).expect(name)).unwrap()
+    };
+    let out_base_ref = ref_of("out_base");
+    let out_merged_ref = ref_of("out_merged");
+
+    let tr = WanTransformer::load(&dir, WeightQuant::F32, "wan.lora_t").expect("load tr");
+    let layers = tr.linear_layers();
+    let rope = compute_wan_rope_3d(&tr.config, 3, 4, 4).unwrap();
+
+    // 1. Load both diffusers and ComfyUI LoRAs and validate against real linear layers.
+    let diff_path = ref_dir.join("lora_diffusers.safetensors");
+    let comfy_path = ref_dir.join("lora_comfy.safetensors");
+
+    let (diff_set, diff_rep) = WanLoraSet::load_and_validate(
+        &[LoraSpec { path: diff_path.display().to_string(), strength }],
+        &layers,
+    )
+    .expect("diffusers lora");
+    assert_eq!(diff_rep.applied, expected_targets);
+    assert!(diff_rep.skipped.is_empty(), "unexpected skipped: {:?}", diff_rep.skipped);
+    let diff_arc = Arc::new(diff_set.expect("non-empty diff lora"));
+    assert!(diff_arc.device_bytes() > 0);
+
+    let (comfy_set, comfy_rep) = WanLoraSet::load_and_validate(
+        &[LoraSpec { path: comfy_path.display().to_string(), strength }],
+        &layers,
+    )
+    .expect("comfy lora");
+    assert_eq!(comfy_rep.applied, expected_targets);
+    assert_eq!(comfy_rep.skipped.len(), 1, "expected text encoder dummy key skipped: {:?}", comfy_rep.skipped);
+    assert!(comfy_rep.skipped[0].contains("text encoder"));
+    let comfy_arc = Arc::new(comfy_set.expect("non-empty comfy lora"));
+
+    // 2. Compare both against exact PyTorch merged-FP32 reference AND verify zero extra transfers per step!
+    let c = Arc::new(Counters::default());
+    let backend: Arc<dyn Backend> = Arc::new(CountingBackend {
+        inner: CpuBackend::new(),
+        c: Arc::clone(&c),
+    });
+    let mut state = DeviceState::open(backend, "counting-cpu").unwrap();
+    let tracker = Mutex::new(DeviceTracker::new("counting-cpu"));
+    let mut session = BackendSession::new(&mut state, &tracker);
+
+    let base_kv = tr.cache_cross_kv_dev(&mut session, enc, 6).unwrap();
+    let base_out = tr.forward_dev_with_cached_kv(&mut session, lat, 3, 4, 4, ts, &rope, &base_kv, None).unwrap();
+    c.reset_io();
+    let _ = tr.forward_dev_with_cached_kv(&mut session, lat, 3, 4, 4, ts, &rope, &base_kv, None).unwrap();
+    let base_uploads = c.uploads.load(Ordering::Relaxed);
+    let base_downloads = c.downloads.load(Ordering::Relaxed);
+    base_kv.release(&mut session);
+
+    for (label, arc) in [("diffusers", Arc::clone(&diff_arc)), ("comfy", Arc::clone(&comfy_arc))] {
+        let (out_lora, up, down) = with_active_wan_loras(Some(arc), || {
+            let kv = tr.cache_cross_kv_dev(&mut session, enc, 6).unwrap();
+            // Warm up LoRA A/B device weight upload once.
+            let _ = tr.forward_dev_with_cached_kv(&mut session, lat, 3, 4, 4, ts, &rope, &kv, None).unwrap();
+            c.reset_io();
+            let o = tr.forward_dev_with_cached_kv(&mut session, lat, 3, 4, 4, ts, &rope, &kv, None).unwrap();
+            let u = c.uploads.load(Ordering::Relaxed);
+            let d = c.downloads.load(Ordering::Relaxed);
+            kv.release(&mut session);
+            (o, u, d)
+        });
+        assert_eq!(up, base_uploads, "{label}: LoRA added host->device uploads per step ({up} vs {base_uploads})");
+        assert_eq!(down, base_downloads, "{label}: LoRA added device->host downloads per step ({down} vs {base_downloads})");
+        assert_eq!(c.weight_uploads.load(Ordering::Relaxed), 0);
+        let (ae, re) = max_rel_err(&out_lora, &out_merged_ref);
+        assert!(ae <= 1e-4 || re <= 1e-4, "{label} LoRA vs merged FP32 mismatch: abs={ae:.3e} rel={re:.3e}");
+        let fbs = tracker.lock().unwrap().cpu_fallbacks.clone();
+        assert!(fbs.is_empty(), "{label} LoRA recorded CPU fallbacks: {fbs:?}");
+    }
+
+    // 3. Verify base weights are completely unmutated after removing LoRA.
+    let after_kv = tr.cache_cross_kv_dev(&mut session, enc, 6).unwrap();
+    let after_out = tr.forward_dev_with_cached_kv(&mut session, lat, 3, 4, 4, ts, &rope, &after_kv, None).unwrap();
+    after_kv.release(&mut session);
+    assert_eq!(base_out, after_out, "base weights must remain unchanged after LoRA overlay");
+    let (ae_b, re_b) = max_rel_err(&after_out, &out_base_ref);
+    assert!(ae_b <= 1e-4 || re_b <= 1e-4, "base mismatch: abs={ae_b:.3e} rel={re_b:.3e}");
+
+    // 4. Verify strength=0 produces base output, and stacking +strength / -strength cancels out!
+    let (zero_set, _) = WanLoraSet::load_and_validate(
+        &[LoraSpec { path: diff_path.display().to_string(), strength: 0.0 }],
+        &layers,
+    )
+    .unwrap();
+    assert!(zero_set.is_none());
+
+    let (cancel_set, cancel_rep) = WanLoraSet::load_and_validate(
+        &[
+            LoraSpec { path: diff_path.display().to_string(), strength },
+            LoraSpec { path: comfy_path.display().to_string(), strength: -strength },
+        ],
+        &layers,
+    )
+    .unwrap();
+    assert_eq!(cancel_rep.applied, 2 * expected_targets);
+    let cancel_out = with_active_wan_loras(cancel_set.map(Arc::new), || {
+        let kv = tr.cache_cross_kv_dev(&mut session, enc, 6).unwrap();
+        let o = tr.forward_dev_with_cached_kv(&mut session, lat, 3, 4, 4, ts, &rope, &kv, None).unwrap();
+        kv.release(&mut session);
+        o
+    });
+    let (ae_z, re_z) = max_rel_err(&cancel_out, &out_base_ref);
+    assert!(ae_z <= 1e-4 || re_z <= 1e-4, "stacked +s/-s LoRAs must cancel: abs={ae_z:.3e} rel={re_z:.3e}");
+
+    session.release_prefix("wan_lora.");
+    session.release_prefix("wan.lora_t");
+    drop(state);
+    assert_eq!(c.live_buffers.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn wan_lora_rejects_wrong_family_wrong_shape_and_non_finite_strength() {
+    use super::wan_lora::WanLoraSet;
+    use crate::image_gen::lora::LoraSpec;
+
+    let dir = fixture_dir();
+    let tr = WanTransformer::load(&dir, WeightQuant::F32, "wan.lora_neg").expect("load tr");
+    let layers = tr.linear_layers();
+    let tmp = std::env::temp_dir().join(format!("fllm_wan_lora_neg_{}", std::process::id()));
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    // Non-finite strength.
+    let diff_path = dir.join("reference/lora_diffusers.safetensors");
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let err = WanLoraSet::load_and_validate(
+            &[LoraSpec { path: diff_path.display().to_string(), strength: bad }],
+            &layers,
+        )
+        .unwrap_err();
+        assert!(err.contains("finite"), "{err}");
+    }
+
+    // Wrong family (Z-Image / FLUX keys).
+    let wrong_fam = tmp.join("flux_lora.safetensors");
+    let z_a = vec![0.0f32; 4 * 16];
+    let z_b = vec![0.0f32; 16 * 4];
+    write_safetensors_f32(&wrong_fam, &[
+        ("transformer_blocks.0.attn.to_q.lora_A.weight", &[4, 16], &z_a),
+        ("transformer_blocks.0.attn.to_q.lora_B.weight", &[16, 4], &z_b),
+    ]);
+    let err = WanLoraSet::load_and_validate(
+        &[LoraSpec { path: wrong_fam.display().to_string(), strength: 1.0 }],
+        &layers,
+    )
+    .unwrap_err();
+    assert!(err.contains("wan") && err.contains("0 layers"), "unexpected err: {err}");
+
+    // Wrong shape on a matching Wan target.
+    let wrong_sh = tmp.join("bad_shape.safetensors");
+    let ba = vec![0.0f32; 4 * 7];
+    let bb = vec![0.0f32; 7 * 4];
+    write_safetensors_f32(&wrong_sh, &[
+        ("blocks.0.attn1.to_q.lora_A.weight", &[4, 7], &ba),
+        ("blocks.0.attn1.to_q.lora_B.weight", &[7, 4], &bb),
+    ]);
+    let err = WanLoraSet::load_and_validate(
+        &[LoraSpec { path: wrong_sh.display().to_string(), strength: 1.0 }],
+        &layers,
+    )
+    .unwrap_err();
+    assert!(err.contains("shape mismatch"), "unexpected err: {err}");
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+fn write_safetensors_f32(path: &Path, items: &[(&str, &[usize], &[f32])]) {
+    let mut header = serde_json::Map::new();
+    let mut data: Vec<u8> = Vec::new();
+    for &(name, shape, vals) in items {
+        let start = data.len();
+        for &v in vals {
+            data.extend_from_slice(&v.to_le_bytes());
+        }
+        let end = data.len();
+        header.insert(
+            name.to_owned(),
+            serde_json::json!({
+                "dtype": "F32",
+                "shape": shape,
+                "data_offsets": [start, end],
+            }),
+        );
+    }
+    let hb = serde_json::to_vec(&serde_json::Value::Object(header)).unwrap();
+    let mut out = Vec::with_capacity(8 + hb.len() + data.len());
+    out.extend_from_slice(&(hb.len() as u64).to_le_bytes());
+    out.extend_from_slice(&hb);
+    out.extend_from_slice(&data);
+    std::fs::write(path, out).unwrap();
+}
+
 

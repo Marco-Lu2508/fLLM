@@ -645,6 +645,34 @@ impl WanTransformer {
         out
     }
 
+    /// Lists all canonical linear layers `(name, in_features, out_features)` for strict LoRA validation.
+    pub fn linear_layers(&self) -> Vec<(String, usize, usize)> {
+        let mut out = Vec::with_capacity(self.blocks.len() * 10 + 7);
+        let push = |v: &mut Vec<(String, usize, usize)>, name: String, lin: &Linear| {
+            v.push((name, lin.weight.cols(), lin.weight.rows()));
+        };
+        push(&mut out, "patch_embedding".to_owned(), &self.patch_embedding);
+        push(&mut out, "condition_embedder.time_embedder.linear_1".to_owned(), &self.time_embed_1);
+        push(&mut out, "condition_embedder.time_embedder.linear_2".to_owned(), &self.time_embed_2);
+        push(&mut out, "condition_embedder.time_proj".to_owned(), &self.time_proj);
+        push(&mut out, "condition_embedder.text_embedder.linear_1".to_owned(), &self.text_embed_1);
+        push(&mut out, "condition_embedder.text_embedder.linear_2".to_owned(), &self.text_embed_2);
+        for (i, blk) in self.blocks.iter().enumerate() {
+            push(&mut out, format!("blocks.{i}.attn1.to_q"), &blk.attn1.to_q);
+            push(&mut out, format!("blocks.{i}.attn1.to_k"), &blk.attn1.to_k);
+            push(&mut out, format!("blocks.{i}.attn1.to_v"), &blk.attn1.to_v);
+            push(&mut out, format!("blocks.{i}.attn1.to_out.0"), &blk.attn1.to_out);
+            push(&mut out, format!("blocks.{i}.attn2.to_q"), &blk.attn2.to_q);
+            push(&mut out, format!("blocks.{i}.attn2.to_k"), &blk.attn2.to_k);
+            push(&mut out, format!("blocks.{i}.attn2.to_v"), &blk.attn2.to_v);
+            push(&mut out, format!("blocks.{i}.attn2.to_out.0"), &blk.attn2.to_out);
+            push(&mut out, format!("blocks.{i}.ffn.net.0.proj"), &blk.ffn_in);
+            push(&mut out, format!("blocks.{i}.ffn.net.2"), &blk.ffn_out);
+        }
+        push(&mut out, "proj_out".to_owned(), &self.proj_out);
+        out
+    }
+
     /// Precomputes projected & RMS-normed text K/V for every transformer block once per prompt,
     /// keeping them resident on the device across all denoising steps.
     pub fn cache_cross_kv_dev(
@@ -665,10 +693,24 @@ impl WanTransformer {
         let k1 = format!("{pfx}.text_embed_1");
         let k2 = format!("{pfx}.text_embed_2");
         session.linear_dev(&k1, &self.text_embed_1, &txt_raw, kv_len, &mut txt_h)?;
+        crate::video_gen::wan_lora::apply_active_wan_lora_dev(
+            "condition_embedder.text_embedder.linear_1",
+            &txt_raw,
+            kv_len,
+            &mut txt_h,
+            session,
+        )?;
         session.free_buf(txt_raw);
         session.gelu_tanh_dev(&txt_h, kv_len * dim, &mut txt_gelu)?;
         session.free_buf(txt_h);
         session.linear_dev(&k2, &self.text_embed_2, &txt_gelu, kv_len, &mut txt_emb)?;
+        crate::video_gen::wan_lora::apply_active_wan_lora_dev(
+            "condition_embedder.text_embedder.linear_2",
+            &txt_gelu,
+            kv_len,
+            &mut txt_emb,
+            session,
+        )?;
         session.free_buf(txt_gelu);
 
         let mut blocks_kv = Vec::with_capacity(self.blocks.len());
@@ -680,8 +722,22 @@ impl WanTransformer {
             let mut k_norm = session.alloc_buf(kv_len * dim)?;
             let mut v_buf = session.alloc_buf(kv_len * dim)?;
             session.linear_dev(&kk, &blk.attn2.to_k, &txt_emb, kv_len, &mut k_raw)?;
+            crate::video_gen::wan_lora::apply_active_wan_lora_dev(
+                &format!("blocks.{i}.attn2.to_k"),
+                &txt_emb,
+                kv_len,
+                &mut k_raw,
+                session,
+            )?;
             session.rms_norm_dev(&nk, &blk.attn2.norm_k, &k_raw, kv_len, dim, eps, &mut k_norm)?;
             session.linear_dev(&kv, &blk.attn2.to_v, &txt_emb, kv_len, &mut v_buf)?;
+            crate::video_gen::wan_lora::apply_active_wan_lora_dev(
+                &format!("blocks.{i}.attn2.to_v"),
+                &txt_emb,
+                kv_len,
+                &mut v_buf,
+                session,
+            )?;
             blocks_kv.push((k_norm, v_buf));
         }
         session.free_buf(k_raw);
@@ -695,11 +751,29 @@ impl WanTransformer {
     /// Computes `(temb, t_proj)` on host for one scalar timestep (tiny: `[dim]` and `[6*dim]`).
     fn compute_timestep_cond(&self, timestep: f32) -> Result<(Vec<f32>, Vec<f32>), String> {
         let freq = sinusoidal_timestep_embedding(timestep, self.config.freq_dim);
-        let h1 = self.time_embed_1.forward(&freq, 1)?;
+        let mut h1 = self.time_embed_1.forward(&freq, 1)?;
+        crate::video_gen::wan_lora::apply_active_wan_lora_cpu(
+            "condition_embedder.time_embedder.linear_1",
+            &freq,
+            1,
+            &mut h1,
+        )?;
         let h1_silu: Vec<f32> = h1.into_iter().map(silu).collect();
-        let temb = self.time_embed_2.forward(&h1_silu, 1)?;
+        let mut temb = self.time_embed_2.forward(&h1_silu, 1)?;
+        crate::video_gen::wan_lora::apply_active_wan_lora_cpu(
+            "condition_embedder.time_embedder.linear_2",
+            &h1_silu,
+            1,
+            &mut temb,
+        )?;
         let temb_silu: Vec<f32> = temb.iter().copied().map(silu).collect();
-        let t_proj = self.time_proj.forward(&temb_silu, 1)?;
+        let mut t_proj = self.time_proj.forward(&temb_silu, 1)?;
+        crate::video_gen::wan_lora::apply_active_wan_lora_cpu(
+            "condition_embedder.time_proj",
+            &temb_silu,
+            1,
+            &mut t_proj,
+        )?;
         Ok((temb, t_proj))
     }
 
@@ -758,6 +832,7 @@ impl WanTransformer {
         let mut hidden = session.alloc_buf(sd)?;
         let kp = format!("{pfx}.patch_emb");
         session.linear_dev(&kp, &self.patch_embedding, &patches_dev, seq, &mut hidden)?;
+        crate::video_gen::wan_lora::apply_active_wan_lora_dev("patch_embedding", &patches_dev, seq, &mut hidden, session)?;
         session.free_buf(patches_dev);
 
         let ones_key = format!("{pfx}.ones_{dim}");
@@ -818,12 +893,16 @@ impl WanTransformer {
                     (a1v.as_str(), &blk.attn1.to_v, &mut v_buf),
                 ],
             )?;
+            crate::video_gen::wan_lora::apply_active_wan_lora_dev(&format!("blocks.{i}.attn1.to_q"), &mod_buf, seq, &mut q_buf, session)?;
+            crate::video_gen::wan_lora::apply_active_wan_lora_dev(&format!("blocks.{i}.attn1.to_k"), &mod_buf, seq, &mut k_buf, session)?;
+            crate::video_gen::wan_lora::apply_active_wan_lora_dev(&format!("blocks.{i}.attn1.to_v"), &mod_buf, seq, &mut v_buf, session)?;
             session.rms_norm_dev(&a1nq, &blk.attn1.norm_q, &q_buf, seq, dim, eps, &mut qn_buf)?;
             session.rms_norm_dev(&a1nk, &blk.attn1.norm_k, &k_buf, seq, dim, eps, &mut kn_buf)?;
             session.wan_rope_3d_dev(&cos_key, &sin_key, &rope.cos_half, &rope.sin_half, &mut qn_buf, seq, heads, hd)?;
             session.wan_rope_3d_dev(&cos_key, &sin_key, &rope.cos_half, &rope.sin_half, &mut kn_buf, seq, heads, hd)?;
             session.attn_bidirectional_dev(&qn_buf, &kn_buf, &v_buf, seq, heads, heads, hd, &mut attn_buf)?;
             session.linear_dev(&a1o, &blk.attn1.to_out, &attn_buf, seq, &mut out_buf)?;
+            crate::video_gen::wan_lora::apply_active_wan_lora_dev(&format!("blocks.{i}.attn1.to_out.0"), &attn_buf, seq, &mut out_buf, session)?;
             session.row_gate_residual_dev(&mut hidden, &out_buf, &s_gate_d, seq, dim)?;
 
             // 2. Cross-attention (NO gate): norm2(x) -> to_q -> qk norm -> wan_attn_cross(cached k, v) -> residual add.
@@ -838,10 +917,12 @@ impl WanTransformer {
             let a2o = format!("{pfx}.b{i}.a2.o");
             let a2nq = format!("{pfx}.b{i}.a2.nq");
             session.linear_dev(&a2q, &blk.attn2.to_q, &norm_buf, seq, &mut q_buf)?;
+            crate::video_gen::wan_lora::apply_active_wan_lora_dev(&format!("blocks.{i}.attn2.to_q"), &norm_buf, seq, &mut q_buf, session)?;
             session.rms_norm_dev(&a2nq, &blk.attn2.norm_q, &q_buf, seq, dim, eps, &mut qn_buf)?;
             let (ck_buf, cv_buf) = &cross_kv.blocks[i];
             session.wan_attn_cross_dev(&qn_buf, ck_buf, cv_buf, seq, kv_len, heads, heads, hd, &mut attn_buf)?;
             session.linear_dev(&a2o, &blk.attn2.to_out, &attn_buf, seq, &mut out_buf)?;
+            crate::video_gen::wan_lora::apply_active_wan_lora_dev(&format!("blocks.{i}.attn2.to_out.0"), &attn_buf, seq, &mut out_buf, session)?;
             session.residual_add_dev(&mut hidden, &out_buf, seq * dim, 1.0)?;
 
             // 3. FFN: c_mod(norm3(x)) -> ffn_in -> gelu_tanh -> ffn_out -> c_gate residual.
@@ -864,8 +945,10 @@ impl WanTransformer {
             let fk1 = format!("{pfx}.b{i}.ffn.in");
             let fk2 = format!("{pfx}.b{i}.ffn.out");
             session.linear_dev(&fk1, &blk.ffn_in, &mod_buf, seq, &mut ffn_buf)?;
+            crate::video_gen::wan_lora::apply_active_wan_lora_dev(&format!("blocks.{i}.ffn.net.0.proj"), &mod_buf, seq, &mut ffn_buf, session)?;
             session.gelu_tanh_dev(&ffn_buf, seq * self.config.ffn_dim, &mut ffn_act)?;
             session.linear_dev(&fk2, &blk.ffn_out, &ffn_act, seq, &mut out_buf)?;
+            crate::video_gen::wan_lora::apply_active_wan_lora_dev(&format!("blocks.{i}.ffn.net.2"), &ffn_act, seq, &mut out_buf, session)?;
             session.row_gate_residual_dev(&mut hidden, &out_buf, &s_gate_d, seq, dim)?;
             if i == 0 {
                 if let Some(sc) = step_cache.as_deref_mut() {
@@ -906,6 +989,7 @@ impl WanTransformer {
         let mut proj_buf = session.alloc_buf(seq * proj_dim)?;
         let kout = format!("{pfx}.proj_out");
         session.linear_dev(&kout, &self.proj_out, &mod_buf, seq, &mut proj_buf)?;
+        crate::video_gen::wan_lora::apply_active_wan_lora_dev("proj_out", &mod_buf, seq, &mut proj_buf, session)?;
         let proj_host = session.download_f32(&proj_buf, seq * proj_dim)?;
 
         for b in [
@@ -1356,6 +1440,7 @@ impl WanTransformer {
         let mut hidden = session.alloc_buf(sd)?;
         let kp = format!("{pfx}.patch_emb");
         session.linear_dev(&kp, &self.patch_embedding, &patches_dev, seq, &mut hidden)?;
+        crate::video_gen::wan_lora::apply_active_wan_lora_dev("patch_embedding", &patches_dev, seq, &mut hidden, session)?;
         session.free_buf(patches_dev);
 
         let ones_key = format!("{pfx}.ones_{dim}");
@@ -1421,12 +1506,16 @@ impl WanTransformer {
                     (a1v.as_str(), &blk.attn1.to_v, &mut v_buf),
                 ],
             )?;
+            crate::video_gen::wan_lora::apply_active_wan_lora_dev(&format!("blocks.{i}.attn1.to_q"), &mod_buf, seq, &mut q_buf, session)?;
+            crate::video_gen::wan_lora::apply_active_wan_lora_dev(&format!("blocks.{i}.attn1.to_k"), &mod_buf, seq, &mut k_buf, session)?;
+            crate::video_gen::wan_lora::apply_active_wan_lora_dev(&format!("blocks.{i}.attn1.to_v"), &mod_buf, seq, &mut v_buf, session)?;
             session.rms_norm_dev(&a1nq, &blk.attn1.norm_q, &q_buf, seq, dim, eps, &mut qn_buf)?;
             session.rms_norm_dev(&a1nk, &blk.attn1.norm_k, &k_buf, seq, dim, eps, &mut kn_buf)?;
             session.wan_rope_3d_dev(&cos_key, &sin_key, &rope.cos_half, &rope.sin_half, &mut qn_buf, seq, heads, hd)?;
             session.wan_rope_3d_dev(&cos_key, &sin_key, &rope.cos_half, &rope.sin_half, &mut kn_buf, seq, heads, hd)?;
             session.attn_bidirectional_dev(&qn_buf, &kn_buf, &v_buf, seq, heads, heads, hd, &mut attn_buf)?;
             session.linear_dev(&a1o, &blk.attn1.to_out, &attn_buf, seq, &mut out_buf)?;
+            crate::video_gen::wan_lora::apply_active_wan_lora_dev(&format!("blocks.{i}.attn1.to_out.0"), &attn_buf, seq, &mut out_buf, session)?;
             for &(r0, r1, ti) in &runs {
                 let len = r1 - r0;
                 let base = ti * stride_ts + i * 6 * dim;
@@ -1448,10 +1537,12 @@ impl WanTransformer {
             let a2o = format!("{pfx}.b{i}.a2.o");
             let a2nq = format!("{pfx}.b{i}.a2.nq");
             session.linear_dev(&a2q, &blk.attn2.to_q, &norm_buf, seq, &mut q_buf)?;
+            crate::video_gen::wan_lora::apply_active_wan_lora_dev(&format!("blocks.{i}.attn2.to_q"), &norm_buf, seq, &mut q_buf, session)?;
             session.rms_norm_dev(&a2nq, &blk.attn2.norm_q, &q_buf, seq, dim, eps, &mut qn_buf)?;
             let (ck_buf, cv_buf) = &cross_kv.blocks[i];
             session.wan_attn_cross_dev(&qn_buf, ck_buf, cv_buf, seq, kv_len, heads, heads, hd, &mut attn_buf)?;
             session.linear_dev(&a2o, &blk.attn2.to_out, &attn_buf, seq, &mut out_buf)?;
+            crate::video_gen::wan_lora::apply_active_wan_lora_dev(&format!("blocks.{i}.attn2.to_out.0"), &attn_buf, seq, &mut out_buf, session)?;
             session.residual_add_dev(&mut hidden, &out_buf, sd, 1.0)?;
 
             // 3. FFN: per-run norm + modulate + plain gate residual.
@@ -1480,8 +1571,10 @@ impl WanTransformer {
             let fk1 = format!("{pfx}.b{i}.ffn.in");
             let fk2 = format!("{pfx}.b{i}.ffn.out");
             session.linear_dev(&fk1, &blk.ffn_in, &mod_buf, seq, &mut ffn_buf)?;
+            crate::video_gen::wan_lora::apply_active_wan_lora_dev(&format!("blocks.{i}.ffn.net.0.proj"), &mod_buf, seq, &mut ffn_buf, session)?;
             session.gelu_tanh_dev(&ffn_buf, seq * self.config.ffn_dim, &mut ffn_act)?;
             session.linear_dev(&fk2, &blk.ffn_out, &ffn_act, seq, &mut out_buf)?;
+            crate::video_gen::wan_lora::apply_active_wan_lora_dev(&format!("blocks.{i}.ffn.net.2"), &ffn_act, seq, &mut out_buf, session)?;
             for &(r0, r1, ti) in &runs {
                 let len = r1 - r0;
                 let base = ti * stride_ts + i * 6 * dim;
@@ -1535,6 +1628,7 @@ impl WanTransformer {
         let mut proj_buf = session.alloc_buf(seq * proj_dim)?;
         let kout = format!("{pfx}.proj_out");
         session.linear_dev(&kout, &self.proj_out, &mod_buf, seq, &mut proj_buf)?;
+        crate::video_gen::wan_lora::apply_active_wan_lora_dev("proj_out", &mod_buf, seq, &mut proj_buf, session)?;
         let proj_host = session.download_f32(&proj_buf, seq * proj_dim)?;
 
         for b in [
