@@ -318,6 +318,22 @@ pub(in crate::server) async fn videos_generations(
         .or_else(|| body["cfg_scale"].as_f64())
         .unwrap_or(5.0) as f32;
     let seed = body["seed"].as_u64();
+    let step_cache = match &body["step_cache"] {
+        Value::Null | Value::Bool(false) => None,
+        v => match v.as_f64() {
+            Some(0.0) => None,
+            Some(t) => Some(t as f32),
+            None => {
+                return api_error(
+                    StatusCode::BAD_REQUEST,
+                    "step_cache must be a number above 0 and at most 1 (0 or absent: off)",
+                );
+            }
+        },
+    };
+    if let Err(msg) = crate::image_gen::check_step_cache(step_cache) {
+        return api_error(StatusCode::BAD_REQUEST, &msg);
+    }
     let max_sequence_length = body["max_sequence_length"]
         .as_u64()
         .unwrap_or(512)
@@ -356,6 +372,7 @@ pub(in crate::server) async fn videos_generations(
         response_format: response_format.clone(),
         max_sequence_length,
         image,
+        step_cache,
     };
     if let Err(msg) = req.validate() {
         guard_drop.disarm();
@@ -399,6 +416,7 @@ pub(in crate::server) async fn videos_generations(
                 "num_frames": out.num_frames,
                 "fps": out.fps,
                 "steps": steps,
+                "steps_reused": out.steps_reused,
                 "guidance_scale": guidance_scale,
                 "seed": out.seed,
                 "family": out.family,

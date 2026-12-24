@@ -706,7 +706,7 @@ impl WanTransformer {
     /// Device-resident forward pass for one denoising step using cached 3D RoPE and cached text K/V.
     /// Uploads patchified latents once, keeps all block activations on device, downloads output once.
     #[allow(clippy::too_many_arguments)]
-    pub fn forward_dev_with_cached_kv(
+    pub(crate) fn forward_dev_with_cached_kv(
         &self,
         session: &mut BackendSession<'_>,
         latents: &[f32],
@@ -716,6 +716,7 @@ impl WanTransformer {
         timestep: f32,
         rope: &WanRopeTables,
         cross_kv: &WanCrossKvCache,
+        mut step_cache: Option<&mut crate::image_gen::step_cache::StepCache>,
     ) -> Result<Vec<f32>, String> {
         let dim = self.config.dim();
         let heads = self.config.num_attention_heads;
@@ -753,28 +754,35 @@ impl WanTransformer {
         let mut s_scale_d = session.alloc_buf(dim)?;
         let mut s_gate_d = session.alloc_buf(dim)?;
 
-        let mut hidden = session.alloc_buf(seq * dim)?;
+        let sd = seq * dim;
+        let mut hidden = session.alloc_buf(sd)?;
         let kp = format!("{pfx}.patch_emb");
         session.linear_dev(&kp, &self.patch_embedding, &patches_dev, seq, &mut hidden)?;
         session.free_buf(patches_dev);
 
         let ones_key = format!("{pfx}.ones_{dim}");
-        let mut norm_buf = session.alloc_buf(seq * dim)?;
-        let mut mod_buf = session.alloc_buf(seq * dim)?;
-        let mut q_buf = session.alloc_buf(seq * dim)?;
-        let mut k_buf = session.alloc_buf(seq * dim)?;
-        let mut v_buf = session.alloc_buf(seq * dim)?;
-        let mut qn_buf = session.alloc_buf(seq * dim)?;
-        let mut kn_buf = session.alloc_buf(seq * dim)?;
-        let mut attn_buf = session.alloc_buf(seq * dim)?;
-        let mut out_buf = session.alloc_buf(seq * dim)?;
+        let mut norm_buf = session.alloc_buf(sd)?;
+        let mut mod_buf = session.alloc_buf(sd)?;
+        let mut q_buf = session.alloc_buf(sd)?;
+        let mut k_buf = session.alloc_buf(sd)?;
+        let mut v_buf = session.alloc_buf(sd)?;
+        let mut qn_buf = session.alloc_buf(sd)?;
+        let mut kn_buf = session.alloc_buf(sd)?;
+        let mut attn_buf = session.alloc_buf(sd)?;
+        let mut out_buf = session.alloc_buf(sd)?;
         let mut ffn_buf = session.alloc_buf(seq * self.config.ffn_dim)?;
         let mut ffn_act = session.alloc_buf(seq * self.config.ffn_dim)?;
 
         let cos_key = format!("{}.cos", rope.key);
         let sin_key = format!("{}.sin", rope.key);
 
+        let mut sc_reused = false;
         for (i, blk) in self.blocks.iter().enumerate() {
+            if i == 0 {
+                if let Some(sc) = step_cache.as_deref_mut() {
+                    sc.before_first_block(session, &hidden, sd)?;
+                }
+            }
             let base = i * 6 * dim;
             session.copy_f32_range(&mut s_shift_d, 0, &mod_all_d, base, dim)?;
             session.copy_f32_range(&mut s_scale_d, 0, &mod_all_d, base + dim, dim)?;
@@ -859,6 +867,17 @@ impl WanTransformer {
             session.gelu_tanh_dev(&ffn_buf, seq * self.config.ffn_dim, &mut ffn_act)?;
             session.linear_dev(&fk2, &blk.ffn_out, &ffn_act, seq, &mut out_buf)?;
             session.row_gate_residual_dev(&mut hidden, &out_buf, &s_gate_d, seq, dim)?;
+            if i == 0 {
+                if let Some(sc) = step_cache.as_deref_mut() {
+                    if sc.after_first_block(session, &hidden, sd, sd)? {
+                        sc_reused = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some(sc) = step_cache {
+            sc.finish(session, &mut hidden, sd, sc_reused)?;
         }
 
         // Output norm, modulation, projection & unpatchify.
@@ -1258,7 +1277,7 @@ impl WanTransformer {
     /// views with `norm_then_dev` and `row_gate_residual_dev`.
     /// When all timesteps are equal (no pinned frame), delegates directly to `forward_dev_with_cached_kv`.
     #[allow(clippy::too_many_arguments)]
-    pub fn forward_dev_expanded_with_cached_kv(
+    pub(crate) fn forward_dev_expanded_with_cached_kv(
         &self,
         session: &mut BackendSession<'_>,
         latents: &[f32],
@@ -1268,6 +1287,7 @@ impl WanTransformer {
         timesteps: &[f32],
         rope: &WanRopeTables,
         cross_kv: &WanCrossKvCache,
+        mut step_cache: Option<&mut crate::image_gen::step_cache::StepCache>,
     ) -> Result<Vec<f32>, String> {
         let dim = self.config.dim();
         let heads = self.config.num_attention_heads;
@@ -1304,7 +1324,17 @@ impl WanTransformer {
             runs.push((row, row + 1, ti));
         }
         if unique_ts.len() == 1 {
-            return self.forward_dev_with_cached_kv(session, latents, t, h, w, unique_ts[0], rope, cross_kv);
+            return self.forward_dev_with_cached_kv(
+                session,
+                latents,
+                t,
+                h,
+                w,
+                unique_ts[0],
+                rope,
+                cross_kv,
+                step_cache,
+            );
         }
 
         let n_blk = self.blocks.len();
@@ -1345,7 +1375,13 @@ impl WanTransformer {
         let sin_key = format!("{}.sin", rope.key);
         let row_bytes = dim * 4;
 
+        let mut sc_reused = false;
         for (i, blk) in self.blocks.iter().enumerate() {
+            if i == 0 {
+                if let Some(sc) = step_cache.as_deref_mut() {
+                    sc.before_first_block(session, &hidden, sd)?;
+                }
+            }
             // 1. Self-attention: per-run norm + modulate via DeviceBuffer::slice views.
             for &(r0, r1, ti) in &runs {
                 let len = r1 - r0;
@@ -1454,6 +1490,17 @@ impl WanTransformer {
                 let o_r = out_buf.slice(r0 * row_bytes, len * row_bytes).map_err(|e| e.to_string())?;
                 session.row_gate_residual_dev(&mut h_r, &o_r, &s_gate_d, len, dim)?;
             }
+            if i == 0 {
+                if let Some(sc) = step_cache.as_deref_mut() {
+                    if sc.after_first_block(session, &hidden, sd, sd)? {
+                        sc_reused = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some(sc) = step_cache {
+            sc.finish(session, &mut hidden, sd, sc_reused)?;
         }
 
         // Output norm + per-run modulation + proj_out + unpatchify.

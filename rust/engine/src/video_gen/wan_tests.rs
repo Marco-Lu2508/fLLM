@@ -174,7 +174,7 @@ fn wan_transformer_step_matches_diffusers_fixture() {
         let mut session = BackendSession::new(&mut state, &tracker);
         let ckv = tr.cache_cross_kv_dev(&mut session, enc, 6).expect("cache kv");
         let o = tr
-            .forward_dev_with_cached_kv(&mut session, lat, 3, 4, 4, ts, &rope, &ckv)
+            .forward_dev_with_cached_kv(&mut session, lat, 3, 4, 4, ts, &rope, &ckv, None)
             .expect("forward_dev");
         ckv.release(&mut session);
         o
@@ -473,11 +473,11 @@ fn wan_counting_backend_constant_transfers_offload_and_no_leaks() {
         let mut session = BackendSession::new(&mut state, &tracker);
         let ckv = tr.cache_cross_kv_dev(&mut session, &refs["tr_enc_hidden"], 6).unwrap();
         let _ = tr
-            .forward_dev_with_cached_kv(&mut session, &refs["tr_latents"], 3, 4, 4, 500.0, &rope, &ckv)
+            .forward_dev_with_cached_kv(&mut session, &refs["tr_latents"], 3, 4, 4, 500.0, &rope, &ckv, None)
             .unwrap();
         c.reset_io();
         let _ = tr
-            .forward_dev_with_cached_kv(&mut session, &refs["tr_latents"], 3, 4, 4, 250.0, &rope, &ckv)
+            .forward_dev_with_cached_kv(&mut session, &refs["tr_latents"], 3, 4, 4, 250.0, &rope, &ckv, None)
             .unwrap();
         let fbs = tracker.lock().unwrap().cpu_fallbacks.clone();
         assert!(fbs.is_empty(), "unexpected CPU fallbacks: {fbs:?}");
@@ -720,9 +720,9 @@ fn wan22_transformer_expand_timesteps_matches_diffusers_fixture() {
     let dev_out = {
         let mut session = BackendSession::new(&mut state, &tracker);
         let ckv = tr.cache_cross_kv_dev(&mut session, enc, 6).unwrap();
-        let _ = tr.forward_dev_expanded_with_cached_kv(&mut session, lat, 3, 4, 4, ts_tok, &rope, &ckv).unwrap();
+        let _ = tr.forward_dev_expanded_with_cached_kv(&mut session, lat, 3, 4, 4, ts_tok, &rope, &ckv, None).unwrap();
         c.reset_io();
-        let o = tr.forward_dev_expanded_with_cached_kv(&mut session, lat, 3, 4, 4, ts_tok, &rope, &ckv).unwrap();
+        let o = tr.forward_dev_expanded_with_cached_kv(&mut session, lat, 3, 4, 4, ts_tok, &rope, &ckv, None).unwrap();
         let fbs = tracker.lock().unwrap().cpu_fallbacks.clone();
         assert!(fbs.is_empty(), "unexpected Wan2.2 CPU fallbacks: {fbs:?}");
         assert_eq!(c.weight_uploads.load(Ordering::Relaxed), 0);
@@ -1093,10 +1093,10 @@ fn wan22_expanded_modulation_upload_bytes_independent_of_tokens() {
     let ts3 = vec![0.0, 0.0, 0.0, 0.0, 500.0, 500.0, 500.0, 500.0, 500.0, 500.0, 500.0, 500.0];
     let rope3 = compute_wan_rope_3d(&tr.config, 3, 4, 4).unwrap();
     // Warm up one-time cached norm/ones/rope vectors.
-    let _ = tr.forward_dev_expanded_with_cached_kv(&mut session, lat3, 3, 4, 4, &ts3, &rope3, &ckv).unwrap();
+    let _ = tr.forward_dev_expanded_with_cached_kv(&mut session, lat3, 3, 4, 4, &ts3, &rope3, &ckv, None).unwrap();
     c.reset_io();
     let out3 = tr
-        .forward_dev_expanded_with_cached_kv(&mut session, lat3, 3, 4, 4, &ts3, &rope3, &ckv)
+        .forward_dev_expanded_with_cached_kv(&mut session, lat3, 3, 4, 4, &ts3, &rope3, &ckv, None)
         .unwrap();
     let sizes3 = c.upload_sizes.lock().unwrap().clone();
     assert_eq!(sizes3.len(), 2, "expected exactly 2 uploads (patches + packed mod)");
@@ -1114,10 +1114,10 @@ fn wan22_expanded_modulation_upload_bytes_independent_of_tokens() {
     let mut ts5 = vec![0.0f32; 4];
     ts5.resize(20, 500.0);
     let rope5 = compute_wan_rope_3d(&tr.config, 5, 4, 4).unwrap();
-    let _ = tr.forward_dev_expanded_with_cached_kv(&mut session, &lat5, 5, 4, 4, &ts5, &rope5, &ckv).unwrap();
+    let _ = tr.forward_dev_expanded_with_cached_kv(&mut session, &lat5, 5, 4, 4, &ts5, &rope5, &ckv, None).unwrap();
     c.reset_io();
     let _ = tr
-        .forward_dev_expanded_with_cached_kv(&mut session, &lat5, 5, 4, 4, &ts5, &rope5, &ckv)
+        .forward_dev_expanded_with_cached_kv(&mut session, &lat5, 5, 4, 4, &ts5, &rope5, &ckv, None)
         .unwrap();
     let sizes5 = c.upload_sizes.lock().unwrap().clone();
     assert_eq!(sizes5.len(), 2);
@@ -1131,7 +1131,7 @@ fn wan22_expanded_modulation_upload_bytes_independent_of_tokens() {
     let ts_same = vec![500.0f32; 12];
     c.reset_io();
     let _ = tr
-        .forward_dev_expanded_with_cached_kv(&mut session, lat3, 3, 4, 4, &ts_same, &rope3, &ckv)
+        .forward_dev_expanded_with_cached_kv(&mut session, lat3, 3, 4, 4, &ts_same, &rope3, &ckv, None)
         .unwrap();
     let sizes_same = c.upload_sizes.lock().unwrap().clone();
     assert_eq!(sizes_same.len(), 2);
@@ -1143,8 +1143,136 @@ fn wan22_expanded_modulation_upload_bytes_independent_of_tokens() {
 
     ckv.release(&mut session);
     session.release_prefix("w22.exp");
-    drop(session);
     drop(state);
     assert_eq!(c.live_buffers.load(Ordering::Relaxed), 0);
 }
+
+#[test]
+fn wan_step_cache_matches_diffusers_ref() {
+    let dir = fixture_dir();
+    let refs = load_ref_f32();
+    let sc_meta: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(dir.join("reference").join("step_cache.json"))
+            .expect("step_cache.json"),
+    )
+    .expect("parse step_cache.json");
+    let steps = sc_meta["steps"].as_u64().unwrap() as usize;
+    let guidance = sc_meta["guidance"].as_f64().unwrap() as f32;
+    let threshold = sc_meta["threshold"].as_f64().unwrap() as f32;
+    let expected_reused = sc_meta["reused"].as_u64().unwrap() as u32;
+
+    let sc_list = safetensors::read_file(&dir.join("reference").join("step_cache.safetensors"))
+        .expect("read step_cache.safetensors");
+    let load_f32 = |name: &str| -> Vec<f32> {
+        let t = sc_list.iter().find(|t| t.name == name).expect(name);
+        tensor_to_f32(t).expect("tensor_to_f32")
+    };
+    let lat_full_ref = load_f32("latents_full");
+    let lat_cached_ref = load_f32("latents_cached");
+
+    let pos_ids: Vec<u32> = load_ref_i32("full_pos_ids").into_iter().map(|v| v as u32).collect();
+    let neg_ids: Vec<u32> = load_ref_i32("full_neg_ids").into_iter().map(|v| v as u32).collect();
+    let init_lat = &refs["full_latents_init"];
+
+    let pipe = WanPipeline::load_dir(&dir, WeightQuant::F32).expect("load wan21_tiny");
+    let plan = pipe.plan_memory(64, 64, 5, None);
+    let mut state = DeviceState::open(Arc::new(CpuBackend::new()), "cpu").unwrap();
+    let tracker = Mutex::new(DeviceTracker::new("cpu"));
+    let cancel = AtomicBool::new(false);
+
+    let (lat_full, _, _, reused_off) = pipe
+        .generate_raw_with_ids_i2v(
+            &pos_ids, &neg_ids, init_lat, 3, 4, 4, steps, guidance, None, None, &plan, &mut state,
+            &tracker, &cancel, &mut |_| {},
+        )
+        .expect("full run");
+    assert_eq!(reused_off, 0);
+    let (ae_f, re_f) = max_rel_err(&lat_full, &lat_full_ref);
+    assert!(ae_f <= 1e-4 || re_f <= 1e-4, "full latents mismatch: abs={ae_f:.3e} rel={re_f:.3e}");
+
+    let (lat_cached, _, _, reused_on) = pipe
+        .generate_raw_with_ids_i2v(
+            &pos_ids,
+            &neg_ids,
+            init_lat,
+            3,
+            4,
+            4,
+            steps,
+            guidance,
+            None,
+            Some(threshold),
+            &plan,
+            &mut state,
+            &tracker,
+            &cancel,
+            &mut |_| {},
+        )
+        .expect("cached run");
+    assert_eq!(
+        reused_on, expected_reused,
+        "reused count mismatch: got {reused_on}, expected {expected_reused} (diffusers FirstBlockCacheConfig)"
+    );
+    let (ae_c, re_c) = max_rel_err(&lat_cached, &lat_cached_ref);
+    assert!(
+        ae_c <= 1e-4 || re_c <= 1e-4,
+        "cached latents mismatch: abs={ae_c:.3e} rel={re_c:.3e}"
+    );
+}
+
+#[test]
+fn wan_step_cache_a14b_reset_and_validation() {
+    assert!(crate::image_gen::check_step_cache(Some(0.0)).is_err());
+    assert!(crate::image_gen::check_step_cache(Some(-0.1)).is_err());
+    assert!(crate::image_gen::check_step_cache(Some(1.5)).is_err());
+    assert!(crate::image_gen::check_step_cache(Some(f32::NAN)).is_err());
+    assert!(crate::image_gen::check_step_cache(None).is_ok());
+
+    let dir = fixture_dir();
+    let refs = load_ref_f32();
+    let pos_ids: Vec<u32> = load_ref_i32("full_pos_ids").into_iter().map(|v| v as u32).collect();
+    let neg_ids: Vec<u32> = load_ref_i32("full_neg_ids").into_iter().map(|v| v as u32).collect();
+    let init_lat = &refs["full_latents_init"];
+
+    // Attach a second transformer with boundary_ratio=0.875 so the cache resets at the switch.
+    let tr2 = WanTransformer::load(&dir, WeightQuant::F32, "wan.tr2").expect("load tr2");
+    let pipe = WanPipeline::load_dir(&dir, WeightQuant::F32)
+        .expect("load wan21_tiny")
+        .with_second_transformer(tr2, 0.875);
+    let plan = pipe.plan_memory(64, 64, 5, None);
+    let c = Arc::new(Counters::default());
+    let backend: Arc<dyn Backend> = Arc::new(CountingBackend {
+        inner: CpuBackend::new(),
+        c: Arc::clone(&c),
+    });
+    let mut state = DeviceState::open(backend, "counting-cpu").unwrap();
+    let tracker = Mutex::new(DeviceTracker::new("counting-cpu"));
+    let cancel = AtomicBool::new(false);
+
+    // Threshold 1.0 would reuse every step after priming (14 of 16 passes across 8 steps),
+    // except A14B MUST reset both branch caches at the transformer switch -> at most 12 reused!
+    let (_, _, _, reused) = pipe
+        .generate_raw_with_ids_i2v(
+            &pos_ids,
+            &neg_ids,
+            init_lat,
+            3,
+            4,
+            4,
+            8,
+            3.5,
+            None,
+            Some(1.0),
+            &plan,
+            &mut state,
+            &tracker,
+            &cancel,
+            &mut |_| {},
+        )
+        .expect("A14B cached run");
+    assert_eq!(reused, 12, "A14B must prime both branches again after transformer switch (16 - 4 = 12)");
+    drop(state);
+    assert_eq!(c.live_buffers.load(Ordering::Relaxed), 0);
+}
+
 
