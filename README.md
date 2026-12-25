@@ -294,7 +294,9 @@ and the log folder.
   It also **learns from your sessions, on by default** (a switch in the Code settings, per project too): it writes a skill after a complex task that went well, revises a skill that failed (the old text is kept and
   comes back if the revision does not hold up; a skill you wrote is never overwritten), saves notes about the project and dated lines about you from your own messages. Every change is in a *What I learned* feed with Undo.
 - **Skills and MCP servers**: install skills from any GitHub repository or the skills.sh directory, and find MCP servers
-  in the official registry or on Smithery; nothing runs before you read the command and save it.
+  in the official registry or on Smithery; nothing runs before you read the command and save it. Pictures, sound and
+  files a tool returns are shown in the chat and seen by vision models, and with `--allow-engine` another assistant can
+  ask this server about its status, models and logs (changes only after a plan you confirm).
 - **Settings > Engine** for the output cache, prompt sharing, telemetry (OTLP) and the disk tier; **API keys with an
   admin right** protect the server's own settings. Settings, plugins, agents and notes live in fLLM's own folder
   (`%LOCALAPPDATA%\fLLM`, `~/.local/share/fllm`, or `FLLM_HOME`).

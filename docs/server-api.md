@@ -59,8 +59,50 @@ Decoder server (`serve --model …gguf`):
 | GET | `/get_server_info` | SGLang | Server info |
 | POST | `/generate_stream` | TGI | Streaming completion |
 | GET | `/info` | TGI | Model info |
+| POST | `/api/studio/mcp/call` | fLLM | Call a configured MCP server tool; the answer carries its media (see below) |
+| GET | `/tool-media/{file}` | fLLM | One cached MCP media block, for the caller that stored it |
+| POST | `/admin/exit` | fLLM | Stop the server after the reply (admin only) |
 
 Request bodies up to 16 MiB are accepted (`/v1/files` has its own upload limit).
+
+## MCP tool results with media
+
+`POST /api/studio/mcp/call` with `{server, name, arguments}` calls one tool of a configured MCP
+server (see `mcp.json` next to `studio.json`) and answers
+`{content, is_error, media, cards}`:
+
+- `content`: the text of the answer. A binary block is named by its route, for example
+  `[image /tool-media/<sha256>.png]`; a block that was refused is noted with the reason
+  (`[image not kept: ...]`) instead of a placeholder.
+- `media`: one entry per kept block: `{kind, mime, bytes, width, height, url, sha256}`.
+  `kind` is `image` for a checked picture and `file` for sound and other binary blocks.
+  `url` is the route below.
+- `cards`: one line per kept block for the card under the answer (for example
+  `Picture (800 x 600, 12345 bytes)` or `Audio (44100 bytes)`).
+
+Blocks are kept in the media cache (`<fllm_home>/tool-media/`, named by the SHA-256 of their
+bytes, with an `index.json` that records which API key stored each entry). A block is kept only
+when its claimed media type is on the allow list (PNG, JPEG, GIF, WebP pictures; WAV, MP3, Ogg,
+Opus, FLAC, AAC, MP4 sound; PDF and generic binary files), its size is at most 9 MiB, its bytes
+start like the claimed type, and, for a picture, its header dimensions are at most 8192 x 8192
+pixels. At most four blocks per call are kept. The cache holds at most 256 MiB and drops entries
+that were not used for 30 days, oldest first. Nothing a tool sends (a file name, a URI) becomes a
+path, and no address a tool sends is ever fetched: binary blocks arrive as base64 only.
+
+`GET /tool-media/<sha256>.<ext>` serves one cached block with its media type and a private,
+immutable cache header. It answers the same API key rule as every other route, and only the
+caller that stored the block can read it: another key (or a wrong extension, or a name that is
+not a bare hash) gets `404`. The route is local-only, like the MCP call route: from another
+machine it is refused even with a key, and so is a browser page of another origin.
+
+A chat forwards pictures of a tool answer to a vision model as an `image_url` part with the
+`/tool-media/...` route; the server resolves it from the cache before encoding. A model without
+vision receives the tool text, which names each picture's route.
+
+`POST /admin/exit` stops the server: it answers `{status: "exiting"}` and the process ends a
+moment later, letting the reply finish. Like the other `/admin/*` routes it needs this machine
+or an API key with the admin right. The engine-management MCP tool `fllm_stop` calls it after
+its plan-and-confirm step.
 
 Encoder server (`serve --model bge….gguf`, a BERT-style encoder): `/health`, `/metrics`,
 `/v1/models`, `/v1/embeddings`, `/api/embed`, `/api/embeddings`, `/tokenize`, `/detokenize`,

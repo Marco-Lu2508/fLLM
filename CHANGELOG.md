@@ -7,6 +7,19 @@ behaviour between versions).
 ## [Unreleased]
 
 ### Added
+- **MCP tool results with pictures, sound and files:** a binary block of a tool answer is kept in the media cache
+  (`/tool-media/<sha256>.<ext>`, only for the caller that stored it) instead of the text `[image]`. The chat draws
+  the picture (scaled, click for full size, *Save*), shows sound and other files by name and size with a download,
+  and forwards pictures to a vision model on the next turn; a model without vision is told where the picture is.
+  `POST /api/studio/mcp/call` answers `{content, is_error, media, cards}`. See [docs/server-api.md](docs/server-api.md).
+- **Engine-management MCP tools (`fllm-rs mcp-server --allow-engine`):** `fllm_status`, `fllm_devices`, `fllm_models`,
+  `fllm_plan`, `fllm_logs` (secrets taken out), `fllm_benchmark` and `fllm_connect_info` for another assistant; the
+  changing tools (`fllm_install`, `fllm_load`, `fllm_unload`, `fllm_stop`) return a plan first and run only with its
+  one-time confirmation token. The group is off by default. See [docs/user/agent-cli.md](docs/user/agent-cli.md).
+- **Update rollback in the desktop app:** an installed update keeps the previous version complete (journalled as
+  `update-pending.json` with the previous files beside the new ones) until you keep it. The *Updates* card offers
+  **Roll back** (previous version back byte for byte) and **Keep this version**; if the new app does not start, the
+  start puts the previous version back automatically. Free disk space is checked before an update is put in place.
 - **Realtime session:** current GA protocol types (unique event ids, nested session/audio format objects, output_audio/output_text/content_part/output_item events, function_call items), job-based streaming over cancellable STT/LLM/TTS traits with barge-in through the turn controller, and held-back speculative turns. See [docs/audio.md](docs/audio.md).
 - **Codec speed:** decoder weights packed once into 16-channel panels; convolutions run as packed GEMM over shifted rows with AVX2+FMA/NEON kernels and a portable path; vectorized sin for SnakeBeta. See the budget table in [docs/audio.md](docs/audio.md).
 - **Audio foundation crate `fllm-audio` (`rust/audio/`):** separate workspace member that does not depend on the engine. WAV/raw PCM in and out (8/16/24-bit, float), Kaiser-sinc streaming resampler (8/16/24/48 kHz), G.711 mu/A-law byte-identical to FFmpeg, log-mel front ends matching transformers Whisper and Qwen3-ASR (max diff 2.5e-5), the Qwen3-TTS 12 Hz speech codec in FP32 (decode matches the reference to 1e-3 relative on real weights; streaming joins one-shot), a native Silero VAD matching onnxruntime to under 1e-3 plus a turn controller, a partitioned-block FDAF echo canceller (29.0 dB ERLE on synthetic echo), and the OpenAI Realtime protocol as types with a pure session state machine over streaming ASR/LLM/TTS traits including held-back speculative turns. See [docs/audio.md](docs/audio.md). Not wired into the server yet.
