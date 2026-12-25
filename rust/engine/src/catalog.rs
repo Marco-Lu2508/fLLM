@@ -630,4 +630,20 @@ quants = ["Q8_0", "Q4_K_M"]
         let est = estimate_quant_bytes(0.135, "Q8_0");
         assert!(est < 200 << 20, "estimated {est} bytes for a 145 MB file");
     }
+
+    #[test]
+    fn qwen3_asr_aliases_resolve_to_their_checkpoints() {
+        // The audio tower lives only in the checkpoint (or its mmproj), so
+        // both aliases must expand to the bare checkpoint repository.
+        for (alias, repo) in [("qwen3-asr:0.6b", "Qwen/Qwen3-ASR-0.6B"), ("qwen3-asr:1.7b", "Qwen/Qwen3-ASR-1.7B")] {
+            let entry = find(alias).unwrap_or_else(|| panic!("missing catalog alias {alias}"));
+            assert_eq!(entry.repo, repo, "{alias}");
+            assert!(entry.checkpoint_bytes > 0, "{alias} must be a checkpoint entry");
+            assert_eq!(
+                expand_reference(alias, None).unwrap(),
+                Some(format!("hf://{repo}")),
+                "{alias} must expand to the checkpoint repository",
+            );
+        }
+    }
 }

@@ -736,3 +736,21 @@ default = "Q4_K_M"
 tier = 1
 released = "2026-12"
 checkpoint_gib = 7.8
+
+[[models]]
+name = "qwen3-asr:0.6b"
+repo = "Qwen/Qwen3-ASR-0.6B"
+default = "Q4_K_M"
+tier = 2
+released = "2026-01"
+checkpoint_gib = 1.8
+params = 0.6
+
+[[models]]
+name = "qwen3-asr:1.7b"
+repo = "Qwen/Qwen3-ASR-1.7B"
+default = "Q4_K_M"
+tier = 2
+released = "2026-01"
+checkpoint_gib = 4.4
+params = 1.7
