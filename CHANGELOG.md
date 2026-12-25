@@ -7,6 +7,16 @@ behaviour between versions).
 ## [Unreleased]
 
 ### Added
+- **Qwen3.5 / Qwen3.6 and Qwen3.8-Flash-Next see pictures and video.** Their vision tower (the
+  Qwen3-VL tower without DeepStack) loads from an HF folder through `fllm-rs convert`, from the
+  converted file, and from a llama.cpp `mmproj` file (`--mmproj`, or found beside the text model);
+  an mmproj file is never taken for the text model. Chat completions, Responses, Messages and
+  Ollama routes accept the pictures, several per prompt and in later turns, and `/v1/models`
+  reports `vision` and `video`. Picture prompts join the prefix cache keyed by the picture
+  content, so a second question about the same picture reuses its blocks and its recurrent state
+  and a different picture never does; speculation stays on. Checked against transformers (tiny
+  checkpoint logits to 5e-6 relative; the real Qwen3.5-0.8B tower to 1e-2 through the F16 mmproj;
+  Flash-Next tower only, the full model does not fit here). See [docs/vision-audio.md](docs/vision-audio.md).
 - **Realtime session:** current GA protocol types (unique event ids, nested session/audio format objects, output_audio/output_text/content_part/output_item events, function_call items), job-based streaming over cancellable STT/LLM/TTS traits with barge-in through the turn controller, and held-back speculative turns. See [docs/audio.md](docs/audio.md).
 - **Codec speed:** decoder weights packed once into 16-channel panels; convolutions run as packed GEMM over shifted rows with AVX2+FMA/NEON kernels and a portable path; vectorized sin for SnakeBeta. See the budget table in [docs/audio.md](docs/audio.md).
 - **Audio foundation crate `fllm-audio` (`rust/audio/`):** separate workspace member that does not depend on the engine. WAV/raw PCM in and out (8/16/24-bit, float), Kaiser-sinc streaming resampler (8/16/24/48 kHz), G.711 mu/A-law byte-identical to FFmpeg, log-mel front ends matching transformers Whisper and Qwen3-ASR (max diff 2.5e-5), the Qwen3-TTS 12 Hz speech codec in FP32 (decode matches the reference to 1e-3 relative on real weights; streaming joins one-shot), a native Silero VAD matching onnxruntime to under 1e-3 plus a turn controller, a partitioned-block FDAF echo canceller (29.0 dB ERLE on synthetic echo), and the OpenAI Realtime protocol as types with a pure session state machine over streaming ASR/LLM/TTS traits including held-back speculative turns. See [docs/audio.md](docs/audio.md). Not wired into the server yet.

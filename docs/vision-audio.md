@@ -17,16 +17,23 @@ and [`docs/audio.md`](audio.md) for the separate `fllm-audio` crate.
 | Qwen2-VL | `qwen2_vl` | image, video | logits of every position, relative error 6e-7, same arg-max; served chat |
 | Qwen2.5-VL | `qwen2_5_vl` | image, video | as above (window attention, SwiGLU tower, RMSNorm) |
 | Qwen3-VL | `qwen3_vl`, `qwen3_vl_moe` (tower) | image, video (per-frame, time stamps) | as above (learned position embeddings, DeepStack, interleaved M-RoPE); the MoE text decoder is not part of this check |
+| Qwen3.5 / Qwen3.6 | `qwen3_5`, `qwen3_5_moe` (tower) | image, video (per-frame, time stamps) | tiny random checkpoint, logits relative error 5e-6; real Qwen3.5-0.8B tower embeddings against transformers 1e-2 relative (F16 mmproj storage), served answers on 20 pictures checked by eye |
+| Qwen3.8-Flash-Next | `qwen4_exp` | image, video (per-frame, time stamps) | real tower weights only (the full model does not fit here): the unsloth mmproj tower runs through the mmproj loader; no full-model logit check |
 | SmolVLM / Idefics3 | llama.cpp `mmproj` file (`--mmproj`) | image | migrated to the same interface; only unit tests and the type checker ran in this change (no test model offline) |
 
 What "verified" means: `scripts/verify_multimodal.py` builds a tiny random checkpoint with
 `transformers`, converts it with `fllm-rs convert`, and compares the logits of a prompt with a PNG
 (and a four-frame clip) between transformers and the engine: relative error `max|a-b| / (max b -
-min b)` below 2e-3 (measured 5e-7) and equal arg-max everywhere. Negative controls in the same script
+min b)` below 2e-3 (measured 5e-7 for the older families, 5e-6 for Qwen3.5) and equal arg-max
+everywhere. Negative controls in the same script
 make sure the result depends on the image, on the M-RoPE positions and, for Qwen3-VL, on the
 DeepStack features. `--generate` also compares a greedy chat continuation served by the real server.
-No real checkpoint was downloaded; real Qwen checkpoints are expected to behave the same but have not
-been run here.
+For Qwen3.5 a real checkpoint was downloaded: the tower embeddings of Qwen3.5-0.8B match
+transformers to about 1e-2 relative through the F16 mmproj file (the storage rounding of F16), and
+the converted Q8_0 model answers picture questions sensibly on all routes below. Greedy text
+against the BF16 reference walks off early on near ties, which is the expected distance between
+BF16 and Q8_0, not a picture error. Qwen3.8-Flash-Next is far too large for this machine: only its
+tower weights were compared, through the mmproj loader.
 
 ## Using it
 
@@ -34,6 +41,18 @@ been run here.
 fllm-rs convert Qwen2.5-VL-3B-Instruct/ qwen25vl.gguf --outtype f16   # tower included
 fllm-rs serve --model qwen25vl.gguf --device cpu
 ```
+
+Qwen3.5/3.6 and Qwen3.8-Flash-Next work the same way, with the tower in the file or beside it:
+
+```
+fllm-rs convert Qwen/Qwen3.5-0.8B/ qwen35.gguf --outtype q8_0        # or keep the mmproj beside the text GGUF
+fllm-rs serve --model qwen35.gguf --device cpu
+fllm-rs serve --model Qwen3.5-0.8B-Q8_0.gguf --mmproj mmproj-F16.gguf --device cpu
+```
+
+With a llama.cpp `mmproj-*.gguf` of a `qwen3vl_merger` projector (Qwen3.5/3.6, Flash-Next) next to
+the text model, `serve` finds it on its own when no `--mmproj` is given and the projection width
+matches the language model. An mmproj file is never loaded as the text model.
 
 Chat completions with an image (data URL; remote URLs only when a fetcher is installed, see below):
 
@@ -80,9 +99,17 @@ animated GIF/APNG or the frames.
    rotate only the lanes of that axis, so no new kernel is needed.
 4. DeepStack (Qwen3-VL): features of three tower layers are added to the hidden state after decoder
    layers 0, 1, 2 at the image token positions (`RustDecoder::set_row_deepstack`).
+5. The llama.cpp mmproj tower (`clip.projector_type = qwen3vl_merger`, tensors `v.blk.*`,
+   `v.patch_embd.weight[.1]`, `v.position_embd.weight`, `mm.0`/`mm.2`) is read by
+   `vision::mmproj_qwen` into the same tower arithmetic, so an HF folder, a converted file and an
+   mmproj file give the same embeddings up to the stored precision.
 
-Sequences with media do not use the prefix cache (identical placeholder tokens would otherwise hit
-the cache of another image), and CUDA graphs are skipped for steps that carry multimodal positions.
+Prompts with media take part in the prefix cache keyed by the pictures themselves: the chain root
+mixes a hash of the media items (`scheduler::media_chain_root`), so the same picture reuses its
+blocks and its recurrent-state checkpoint, a different picture never does, and a text prompt never
+matches a media chain. Speculation stays on for media prompts (the verification pass recomputes
+the same embeddings and positions). Media blocks stay out of the disk tier, whose files name
+tokens, not pictures. CUDA graphs are skipped for steps that carry multimodal positions.
 
 ## Limits and switches
 
@@ -93,7 +120,7 @@ the cache of another image), and CUDA graphs are skipped for steps that carry mu
 | `--limit-mm-per-prompt N`, `FLLM_MAX_MEDIA_PER_PROMPT` | 4 | images and clips per prompt |
 | `--vision-concurrency N`, `FLLM_VISION_CONCURRENCY` | 2 | images preprocessed and encoded at the same time (was 1); further requests wait |
 | `FLLM_CONVERT_VISION=0` | unset | converter: do not copy the vision tower |
-| `--mmproj FILE` | none | llama.cpp projector file (SmolVLM/Idefics3), as before |
+| `--mmproj FILE` | none | llama.cpp projector file (SigLIP/Idefics3, or `qwen3vl_merger` for Qwen3.5/3.6 and Flash-Next); without it, a matching `mmproj-*.gguf` beside the text model is used |
 
 Fixed limits: 9 MiB per image, 8192 x 8192 decoded pixels, 32 frames per clip, GIF/APNG up to
 4096 frames read. Decoding formats: PNG, JPEG, GIF, WebP (still).
@@ -110,6 +137,8 @@ message.
 | Qwen2-VL | `qwen2_vl` | image, video | Fully supported |
 | Qwen2.5-VL | `qwen2_5_vl` | image, video | Fully supported |
 | Qwen3-VL | `qwen3_vl`, `qwen3_vl_moe` | image, video | Fully supported (DeepStack, learned pos) |
+| Qwen3.5 / Qwen3.6 | `qwen3_5`, `qwen3_5_moe` | image, video | Fully supported (Qwen3-VL tower without DeepStack; HF folder, converted file or mmproj) |
+| Qwen3.8-Flash-Next | `qwen4_exp` | image, video | Tower supported (HF folder or mmproj); the full model is too large for the test machine, so no end-to-end logit check yet |
 | PaliGemma / PaliGemma 2 | `paligemma`, `paligemma2` | image | Fully supported (SigLIP + linear projector, prefix-LM mask) |
 | Gemma 3 Vision | `gemma3`, `gemma3_vision` | image | Fully supported (SigLIP + 2D spatial pooling projector, bidirectional image attention) |
 | Llama 4 / MLLaMA | `mllama`, `llama4` | image | AnyRes / pixel-shuffle downsampling supported |
