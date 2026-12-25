@@ -191,7 +191,7 @@ Image generation: `/v1/images/generations` runs real **`Tongyi-MAI/Z-Image-Turbo
 
 Video generation: `/v1/videos/generations` runs **Wan2.1** T2V (1.3B, 14B), **Wan2.2** TI2V 5B (text or a start picture) and A14B in pure Rust, from a diffusers directory or a single `.safetensors` / `.gguf` transformer, with LoRA, step cache, progress and cancel; see [docs/server-api.md](docs/server-api.md#post-v1videosgenerations). Which of them ran as real models on a GPU is in [docs/colab-t4-2026-12.md](docs/colab-t4-2026-12.md#6-video-generation).
 
-Not provided: speech-to-text (`/v1/audio/transcriptions` answers 501: the Whisper frontend exists, but there is no encoder weight loader and no text decoder; `/v1/models` never reports audio), realtime in the server yet (the `fllm-audio` crate has the protocol state machine, see [docs/audio.md](docs/audio.md)), moderation, Assistants, fine-tuning and runtime LoRA switching.
+Not provided: realtime in the server yet (the `fllm-audio` crate has the protocol state machine and the engine's `RealtimeStt` adapter over Qwen3-ASR, see [docs/audio.md](docs/audio.md)), moderation, Assistants, fine-tuning and runtime LoRA switching. Speech-to-text runs on Qwen3-ASR checkpoints (`Qwen/Qwen3-ASR-0.6B` or the 1.7B size, from the Hub checkpoint or with the llama.cpp mmproj): `/v1/audio/transcriptions` and `/v1/audio/translations` decode WAV, FLAC, MP3, OGG and MP4/M4A, cut long recordings at VAD pauses and answer with real text; models without an audio tower keep the clear 501.
 
 ### Quantization and conversion
 

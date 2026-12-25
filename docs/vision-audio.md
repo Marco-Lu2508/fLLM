@@ -5,9 +5,11 @@ written by `fllm-rs convert` / `fllm-rs serve` from a Hugging Face checkpoint co
 (tensors `v.hf.*`, metadata `fllm.vision.*`); `serve` finds it and enables image input, no second
 file and no `--mmproj` needed.
 
-Audio input is not implemented in the engine: the Whisper encoder has no weight loader (it
-returns an error), the converter stores no whisper tower, and `/v1/models` never reports audio.
-What does exist is a WAV/log-mel frontend and the 501 transcription routes; see "Audio" below
+Audio input runs on Qwen3-ASR checkpoints (`Qwen/Qwen3-ASR-0.6B` and the 1.7B size): the audio
+tower (`rust/engine/src/asr/`) converts for `serve --model Qwen/Qwen3-ASR-0.6B` as well as from a
+converted file or a llama.cpp mmproj, chat `input_audio` parts reach it through the same media
+pipeline as images, and the transcription routes below answer with its transcripts. The Whisper
+encoder in `vision/audio.rs` stays a documented stub with no weight loader. See "Audio" below
 and [`docs/audio.md`](audio.md) for the separate `fllm-audio` crate.
 
 ## Supported models
@@ -115,33 +117,71 @@ message.
 | Llama 4 / MLLaMA | `mllama`, `llama4` | image | AnyRes / pixel-shuffle downsampling supported |
 | LLaVA / LLaVA-NeXT | `llava`, `llava_next` | image | AnyRes / tile slicing supported |
 | Whisper | `whisper` | audio (WAV, PCM) | Not supported: no weight loader, no converter tower; frontend only (see below) |
+| Qwen3-ASR | `qwen3_asr` | audio (chat parts, transcription routes) | Supported: tower in Rust, aliases `qwen3-asr:0.6b` / `qwen3-asr:1.7b`, mmproj `qwen3a` |
 
 ## Audio
 
-Speech recognition is not implemented in the engine, and nothing below must be read as a
-working feature:
+Speech recognition runs on Qwen3-ASR (`Qwen/Qwen3-ASR-0.6B`, and the 1.7B size with the same code):
 
-- The WAV/PCM reader (`rust/engine/src/vision/audio.rs`, `decode_wav`) and the 16 kHz log-mel
-  frontend (`log_mel_spectrogram`, 80 or 128 Slaney bins, log10 scaling, Whisper dynamic range
-  normalization) are real arithmetic and stay in use by the transcription routes below.
-- The Whisper encoder arithmetic (`WhisperEncoder::encode`: Conv1D downsampling, sinusoidal
-  positions, transformer layers) exists and is unit-tested with explicit weights, but
-  `WhisperMultimodalEncoder::load` returns an error: no code reads encoder weights from a model
-  file. The converter (`rust/checkpoint/src/vision_plan.rs`) therefore has no whisper family and
-  stores no whisper tower. A file made by hand with that family fails to load with the error.
-- `POST /v1/audio/transcriptions` and `POST /v1/audio/translations` exist and decode the input
-  (multipart form data, raw WAV bytes, or base64 data URLs, 25 MiB limit), then answer 501 with
-  the "not implemented" message: there is no text decoder behind the frontend, and the routes
-  never invent a transcript. Damaged input is a 400, readable input is the 501.
-- `/v1/models` and the Web Studio status always report `"audio": false` and no `"audio"`
-  modality, because no loaded encoder accepts audio.
+- The tower (`rust/engine/src/asr/encoder.rs`) is the upstream `Qwen3ASRAudioEncoder`: the mel
+  stream is cut into 100-frame chunks, three stride-2 3x3 convolutions with GELU narrow it,
+  `conv_out` plus per-chunk sinusoidal positions form the stream, pre-norm transformer layers
+  attend inside 104-position windows, and `ln_post` with the `proj1 -> gelu -> proj2` projector
+  maps to the decoder hidden size. Sizes come from the checkpoint `audio_config`, so both model
+  sizes share the code. Weights load from the `v.hf.*` tensors of a converted file or from a
+  llama.cpp mmproj (`clip.projector_type == "qwen3a"`, token ids resolved from the model's own
+  vocabulary). The text decoder is the ordinary Qwen3 path; the Rust `Linear`/`LayerNorm`
+  kernels run the tower on CPU, and with `--features rust-gpu` its projections can move to the
+  card through the same `Backend` operations the vision towers use.
+- Containers decode to the tower's 16 kHz mono input in pure Rust (`rust/engine/src/asr/decode.rs`):
+  WAV and raw PCM16 through `fllm-audio`; FLAC, MP3, OGG (Vorbis/Opus) and MP4/M4A (AAC/ALAC)
+  through Symphonia (MPL-2.0, see `THIRD_PARTY.md`). Resampling covers 8/16/24/48 kHz; other
+  rates and unsupported containers are refused by name. Mel features come from
+  `fllm-audio`'s `qwen3_asr_features`, not a second frontend.
+- Long recordings are cut at VAD pauses (pieces tile the whole signal, cuts land mid-silence,
+  so no word is lost or doubled at a boundary). `language` forces a language (German included)
+  or the model detects one and the `language X<asr_text>` prefix is parsed off; `prompt` becomes
+  the system context.
+- `POST /v1/audio/transcriptions` and `POST /v1/audio/translations` accept a multipart `file`
+  (plus the historic JSON base64 and raw-body forms), `response_format`
+  `json|text|srt|vtt|verbose_json`, `stream=true` text deltas ending in `[DONE]`, `language`,
+  `prompt`, `temperature` and a token budget clamped to the context. The model emits no
+  timestamps of its own, so `srt`/`vtt`/`verbose_json` segment times are the VAD cut boundaries,
+  and `timestamp_granularities` asking for `word` is a clear 400. Files are capped at 25 MiB;
+  an empty file, a broken container and sound with no speech are 400s, and a client that leaves
+  cancels the generation. A model without the tower answers 501 naming the missing tower.
+- `/v1/models` reports `audio: true` (and the `audio` modality) exactly when the loaded model
+  carries the Qwen3-ASR tower; chat `input_audio` parts reach the same tower through the media
+  pipeline, so the flag and the behaviour agree.
+- `RealtimeStt` (`rust/engine/src/asr/realtime_stt.rs`) implements
+  `fllm_audio::realtime::SpeechToText` over the tower for the realtime session: each job
+  transcribes its buffered utterance and reports incremental deltas as tokens arrive, stopping
+  on the session cancel token.
+- The Whisper encoder arithmetic (`vision/audio.rs`, `WhisperEncoder::encode`) is unchanged and
+  still has no weight loader: `WhisperMultimodalEncoder::load` returns an error and the
+  converter stores no whisper tower. Nothing above calls it.
 
 The separate `fllm-audio` crate (`rust/audio/`, see [`docs/audio.md`](audio.md)) holds the
 reusable audio front end, the Qwen3-TTS speech codec, VAD/turn control, echo handling and the
-Realtime protocol state machine. It is not wired into the engine yet.
+Realtime protocol state machine. The engine's transcription above uses its WAV, mel, resampler
+and VAD; the realtime WebSocket route itself is not in the server yet.
 
 ## Known limits
 
 * Accelerator (GPU) paths compile cleanly (L0) but execution was verified on the CPU.
 * Window attention, learned-position interpolation and the tower run in f32 on the CPU.
 * The text-only path is unchanged; requests without media parts never go through the media code.
+
+## Qwen3-ASR floor budget, 10 s of audio (0.6B, CPU)
+
+Counted work for the shipped shapes (1000 mel frames, 1300 tower positions, 28 decoder layers,
+hidden 1024): the conv stack is 210 G MACs, the transformer layers 230 G (MLP 150 G inside it),
+`conv_out` 9 G and the projector 2 G, for 451 G MACs (903 GFLOP) in the tower. At this machine's
+sustained FP32 ceilings (118 GFLOP/s at 1 thread, 166 at 4, 243 at 8) the tower floor is 7.7 s
+(1 thread), 5.4 s (4 threads) and 3.7 s (8 threads) per 10 s of audio, an RTF floor of 0.54 at
+4 threads. The decoder prefill over the ~1340-token prompt floors at about 4.3 s of matmul plus
+0.5 s of causal attention at 4 threads, and 50 output tokens floor at roughly one weight pass
+per token (about 1.1 GB at F32, far less quantized). The tower weights are 186 M parameters
+(746 MB at F32), read once per recording, not per token, so the tower stays compute-bound while
+decoding is read-bound. Measured wall times come from the real-model run recorded with the
+package; until then the measured column is intentionally absent rather than estimated.

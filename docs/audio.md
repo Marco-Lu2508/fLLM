@@ -1,6 +1,6 @@
 # Audio: the `fllm-audio` crate (front end, codec, VAD, echo, Realtime protocol)
 
-`rust/audio` (package `fllm-audio`, Apache-2.0) is a separate workspace member so audio work builds and tests without the engine crate. It does **not** depend on `fllm-engine`. The engine does not use it yet: there is no WebSocket route, no microphone/speaker code and no engine-side ASR/TTS wiring in this change. What the engine does today is unchanged and stated plainly in [`docs/vision-audio.md`](vision-audio.md): a WAV/log-mel frontend, transcription routes answering 501, and `/v1/models` reporting `audio: false`.
+`rust/audio` (package `fllm-audio`, Apache-2.0) is a separate workspace member so audio work builds and tests without the engine crate. It does **not** depend on `fllm-engine`, and the engine depends on it: Qwen3-ASR transcription (`rust/engine/src/asr/`, the `/v1/audio/transcriptions` and `/v1/audio/translations` routes and the `RealtimeStt` adapter) uses this crate's WAV reader, Kaiser resampler, Qwen3-ASR mel frontend and native Silero VAD. There is still no WebSocket route in the server; the realtime section below is the protocol state machine those routes will consume. What the engine does with audio is stated plainly in [`docs/vision-audio.md`](vision-audio.md).
 
 ## What exists
 
@@ -144,7 +144,7 @@ load; the ordering is unchanged, the tower is still the gap).
 
 ## What does not exist yet
 
-- No WebSocket server route and no engine wiring: the trait implementations for the engine (real ASR/LLM/TTS behind `SpeechToText`/`LanguageModel`/`TextToSpeech`) are future work. The fakes in `realtime` tests must never be used by a server.
+- No WebSocket server route yet: `RealtimeStt` in the engine implements `SpeechToText` over the Qwen3-ASR tower, but nothing serves `/v1/realtime` until the realtime route lands. The fakes in `realtime` tests must never be used by a server.
 - Encoder streaming is exact for chunk multiples of the 1920-sample frame; arbitrary chunk boundaries follow the reference Mimi padding-cache behavior (documented in `codec`).
 - Real-weights encode matches the reference codes exactly on the LibriSpeech clip (704/704).
 - No microphone/speaker code (that is the desktop app's layer, `cpal`), no jitter buffer, no residual-echo suppressor in the AEC (filter output only, by design).
