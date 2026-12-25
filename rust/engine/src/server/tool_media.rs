@@ -484,7 +484,7 @@ mod tests {
     /// the shared test lock: the tests of this module (and of the MCP client, which also stores
     /// into the cache) would otherwise move each other's folder mid-test.
     fn fresh() -> (std::sync::MutexGuard<'static, ()>, Scratch) {
-        let guard = super::super::test_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let guard = super::test_lock().lock().unwrap_or_else(|e| e.into_inner());
         let dir = Scratch::new("cache");
         std::env::set_var("FLLM_HOME", dir.path());
         (guard, dir)

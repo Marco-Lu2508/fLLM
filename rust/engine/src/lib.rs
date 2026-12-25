@@ -9,6 +9,7 @@ pub mod agent_extras;
 pub mod agent_import;
 pub mod agent_ops;
 pub mod mcp_server;
+pub mod mcp_engine;
 pub mod skills_cli;
 pub mod learn;
 pub mod learn_cli;

@@ -9,10 +9,12 @@ use std::collections::{BTreeSet, HashMap};
 use std::io::{BufRead, Write};
 
 pub const HELP: &str = "usage: fllm-rs mcp-server [--folder DIR] [--url http://127.0.0.1:8000] [--api-key KEY]
-                      [--allow-edit] [--allow-command] [--allow-network] [--allow-memory] [--yes] [--no-agent]
+                      [--allow-edit] [--allow-command] [--allow-network] [--allow-memory] [--allow-engine] [--yes] [--no-agent]
 Speaks MCP (JSON-RPC, one message per line) on standard input and output. Tools: the agent tools of a running fllm-rs server
-(read_file, grep, edit_file, bash ...; only those whose kind of action is allowed) and `fllm_agent`, which runs the whole coding
-agent on a task with the local model and returns its report (switch it off with --no-agent).
+(read_file, grep, edit_file, bash ...; only those whose kind of action is allowed), `fllm_agent`, which runs the whole coding
+agent on a task with the local model and returns its report (switch it off with --no-agent), and -- with --allow-engine --
+the engine tools (fllm_status, fllm_devices, fllm_models, fllm_plan, fllm_logs, fllm_benchmark, fllm_connect_info and the
+plan-first fllm_install, fllm_load, fllm_unload, fllm_stop).
 Register it in an MCP client, for example: claude mcp add fllm -- fllm-rs mcp-server --folder /path/to/project --allow-edit
 Reading and searching is always allowed; deny rules of permissions.json apply; an ask rule cannot be answered here and refuses.";
 
@@ -24,6 +26,9 @@ pub struct McpServer<'a> {
     pub allow: BTreeSet<String>,
     pub rules: Rules,
     pub agent: Option<AgentRunner<'a>>,
+    /// The engine-management tools (`--allow-engine`, off by default): a second HTTP
+    /// connection, so the loop does not borrow the one the agent tools use.
+    pub engine: Option<crate::mcp_engine::Engine>,
     tools: Vec<Value>,
     categories: HashMap<String, String>,
 }
@@ -44,7 +49,7 @@ fn text_result(text: &str, is_error: bool) -> Value {
 
 impl<'a> McpServer<'a> {
     pub fn new(backend: &'a mut dyn Backend, allow: BTreeSet<String>, rules: Rules, agent: Option<AgentRunner<'a>>) -> Self {
-        Self { backend, allow, rules, agent, tools: Vec::new(), categories: HashMap::new() }
+        Self { backend, allow, rules, agent, engine: None, tools: Vec::new(), categories: HashMap::new() }
     }
 
     fn load_tools(&mut self) -> Result<(), String> {
@@ -84,10 +89,22 @@ impl<'a> McpServer<'a> {
                 "annotations": {"readOnlyHint": !(self.allow.contains("edit") || self.allow.contains("command")), "destructiveHint": self.allow.contains("edit") || self.allow.contains("command"), "openWorldHint": self.allow.contains("network")},
             }));
         }
+        if self.engine.is_some() {
+            list.extend(crate::mcp_engine::tool_list());
+        }
         Ok(json!({"tools": list}))
     }
 
     pub fn call_tool(&mut self, name: &str, args: &Value) -> Value {
+        if crate::mcp_engine::READ_TOOLS.contains(&name) || matches!(name, "fllm_install" | "fllm_load" | "fllm_unload" | "fllm_stop") {
+            return match self.engine.as_mut() {
+                Some(engine) => match engine.call(name, args) {
+                    Ok(text) => text_result(&text, false),
+                    Err(e) => text_result(&e, true),
+                },
+                None => text_result(&format!("'{name}' needs the engine tools, which this server was not started with (--allow-engine)"), true),
+            };
+        }
         if name == "fllm_agent" {
             let Some(task) = args["task"].as_str().filter(|t| !t.trim().is_empty()) else { return text_result("the argument 'task' is missing", true) };
             let steps = args["max_steps"].as_u64().unwrap_or(30).clamp(1, 100) as usize;
@@ -178,6 +195,7 @@ pub fn run(args: &[String]) -> Result<i32, String> {
     let mut url = "http://127.0.0.1:8000".to_owned();
     let mut key = std::env::var("FLLM_API_KEY").ok().filter(|k| !k.is_empty());
     let mut no_agent = false;
+    let mut allow_engine = false;
     let mut i = 0;
     while i < args.len() {
         let next = |i: &mut usize| -> Result<String, String> {
@@ -201,6 +219,7 @@ pub fn run(args: &[String]) -> Result<i32, String> {
                 allow.insert("memory".into());
             }
             "--yes" | "-y" => allow.extend(["edit", "command", "network", "memory"].map(str::to_owned)),
+            "--allow-engine" => allow_engine = true,
             "--no-agent" => no_agent = true,
             other => return Err(format!("unknown mcp-server option: {other}")),
         }
@@ -213,7 +232,7 @@ pub fn run(args: &[String]) -> Result<i32, String> {
     http.set_folder(&folder_text)?;
 
     // the agent tool: a second connection, so the loop does not borrow the one the plain tools use
-    let mut agent_http = agent_cli::HttpBackend::new(&url, key)?;
+    let mut agent_http = agent_cli::HttpBackend::new(&url, key.clone())?;
     let (allow_for_agent, rules_for_agent, folder_for_agent) = (allow.clone(), rules.clone(), folder_text.clone());
     let mut run_agent = move |task: &str, steps: usize| -> Result<String, String> {
         let (model, context) = agent_http.model_info()?;
@@ -225,6 +244,11 @@ pub fn run(args: &[String]) -> Result<i32, String> {
     };
     let agent: Option<AgentRunner> = if no_agent { None } else { Some(&mut run_agent) };
     let mut server = McpServer::new(&mut http, allow, rules, agent);
+    if allow_engine {
+        // a third connection for the engine tools (the agent tool above keeps its own)
+        let engine_http = agent_cli::HttpBackend::new(&url, key.clone())?;
+        server.engine = Some(crate::mcp_engine::Engine::new(engine_http, url.clone()));
+    }
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();
     serve(&mut server, &mut stdin.lock(), &mut stdout.lock()).map_err(|e| e.to_string())?;

@@ -641,6 +641,7 @@ fn build(runtime: &InferenceRuntime, tokenizer: TokenizerBundle, config: ServerC
         .route("/metrics", get(metrics))
         .route("/admin/cache", get(admin_cache).delete(admin_cache_clear))
         .route("/admin/drain", post(admin_drain).delete(admin_undrain))
+        .route("/admin/exit", post(admin_exit))
         .route("/admin/telemetry", get(admin_telemetry))
         .route("/admin/config", get(admin_config))
         .route("/admin/prefix-cache", get(admin_prefix_cache).delete(admin_prefix_cache_clear))
@@ -2073,6 +2074,18 @@ async fn admin_undrain(State(state): State<Arc<AppState>>) -> Response {
     state.draining.store(false, Ordering::Relaxed);
     tracing::info!("draining cancelled");
     Json(json!({"draining": false})).into_response()
+}
+
+/// `POST /admin/exit`: stop the server (after this reply). For the engine-management MCP
+/// tool's confirmed `fllm_stop`; the route is admin-only like the other `/admin/*` routes.
+async fn admin_exit(_state: State<Arc<AppState>>) -> Response {
+    tracing::info!("exit requested over /admin/exit");
+    // let the reply (and the connection) finish before the process goes
+    tokio::spawn(async {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        std::process::exit(0);
+    });
+    Json(json!({"status": "exiting"})).into_response()
 }
 
 /// `GET /admin/cache`: what the output cache holds and how often it was used.

@@ -918,7 +918,8 @@ impl HttpBackend {
         Ok(Self { client, base, key })
     }
 
-    fn call(&self, method: reqwest::Method, path: &str, body: Option<&Value>) -> Result<Value, String> {
+    /// One request with an optional JSON body (the engine tools' POSTs go here).
+    pub(crate) fn call(&self, method: reqwest::Method, path: &str, body: Option<&Value>) -> Result<Value, String> {
         self.call_within(method, path, body, None)
     }
 
