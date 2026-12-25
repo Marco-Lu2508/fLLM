@@ -261,7 +261,7 @@ impl Prompt for TerminalPrompt {
                 let mut buf = [0u8; 1];
                 (std::io::stdin().read(&mut buf).ok()? == 1).then_some(buf[0])
             };
-            return parse_key(&mut reader, |_ms| true);
+            parse_key(&mut reader, |_ms| true)
         }
         #[cfg(not(any(unix, windows)))]
         {
@@ -278,7 +278,7 @@ impl Prompt for TerminalPrompt {
                 let mut buf = [0u8; 1];
                 (std::io::stdin().read(&mut buf).ok()? == 1).then_some(buf[0])
             };
-            return parse_key(&mut reader, |_ms| true);
+            parse_key(&mut reader, |_ms| true)
         }
     }
 
