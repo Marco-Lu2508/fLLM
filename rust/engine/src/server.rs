@@ -3000,9 +3000,11 @@ impl VisibleLogprobs {
             {
                 let end = start + visible.len();
                 for (a, b, lp, sent) in &mut self.records {
-                    if !*sent && *a >= start && *b <= end && b > a {
+                    // The text drops the space of the first SentencePiece piece ("\u{2581}Once" is shown as "Once"); the token is still visible.
+                    let from_start = *a >= start || (*b > start && self.raw[*a..start].iter().all(|c| *c == b' '));
+                    if !*sent && from_start && *b <= end && b > a {
                         content.push(lp.clone());
-                        let mut offset = *a - start;
+                        let mut offset = a.saturating_sub(start);
                         while !visible.is_char_boundary(offset) {
                             offset = offset.saturating_sub(1);
                         }
@@ -5267,6 +5269,20 @@ mod openai_field_tests {
         assert_eq!(lp["content"].as_array().unwrap().len(), 1);
         assert_eq!(lp["content"][0]["token"], "OK");
         assert_eq!(p.take("OK", true, 0)["content"], json!([]));
+    }
+    #[test]
+    fn logprobs_keep_the_first_token_when_its_leading_space_is_not_shown() {
+        let entry = |t: &str| json!({"token": t, "logprob": -1.0, "top_logprobs": []});
+        let mut p = VisibleLogprobs {
+            raw: b" Once upon".to_vec(),
+            records: vec![(0, 5, entry(" Once"), false), (5, 10, entry(" upon"), false)],
+        };
+        assert_eq!(p.take("Once", false, 0)["text_offset"], json!([0]));
+        let rest = p.take("Once upon", false, 0);
+        assert_eq!((&rest["tokens"], &rest["text_offset"]), (&json!([" upon"]), &json!([4])));
+        // hidden text that shares a token with the answer stays hidden
+        let mut p = VisibleLogprobs { raw: b"xOK".to_vec(), records: vec![(0, 3, entry("xOK"), false)] };
+        assert_eq!(p.take("OK", false, 0)["tokens"], json!([]));
     }
     #[test]
     fn completion_offsets_follow_unicode_characters_and_include_sampled_token() {
