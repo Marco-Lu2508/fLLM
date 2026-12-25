@@ -1705,6 +1705,58 @@ mod prefix_reuse_tests {
         assert_eq!(s.sequences[&3].cached_prompt_tokens, 0);
     }
 
+    /// Two prompts with the same placeholder tokens but different pictures (different media
+    /// hashes) must never share blocks; the same picture again must hit.
+    #[test]
+    fn different_pictures_never_share_cache_blocks() {
+        let cfg = SchedulerConfig {
+            block_size: 4,
+            max_num_seqs: 4,
+            max_num_batched_tokens: 64,
+            prefix_cache: true,
+            preemption: "recompute".into(),
+            ..SchedulerConfig::default()
+        };
+        let pc = PrefixCache::new(64, true, true).unwrap();
+        let mut s = Scheduler::new(cfg, BlockManager::new(64, 4).unwrap(), Some(pc), 256);
+        let prompt: Vec<i64> = (0..11).collect();
+        let mut seq1 = Sequence::new(1, "r1".into(), prompt.clone(), 8, 0.0);
+        seq1.has_media = true;
+        seq1.media_hash = 111;
+        s.add_request("r1".into(), vec![seq1]);
+        s.schedule().unwrap().unwrap();
+        s.commit_chunk(1, 11).unwrap();
+        // same token ids, different picture: no reuse
+        let mut seq2 = Sequence::new(2, "r2".into(), prompt.clone(), 8, 0.0);
+        seq2.has_media = true;
+        seq2.media_hash = 222;
+        s.add_request("r2".into(), vec![seq2]);
+        s.schedule().unwrap().unwrap();
+        assert_eq!(s.sequences[&2].cached_prompt_tokens, 0, "a different picture must not reuse blocks");
+        s.commit_chunk(2, 11).unwrap();
+        // same picture again: reuse
+        let mut seq3 = Sequence::new(3, "r3".into(), prompt.clone(), 8, 0.0);
+        seq3.has_media = true;
+        seq3.media_hash = 111;
+        s.add_request("r3".into(), vec![seq3]);
+        s.schedule().unwrap().unwrap();
+        assert_eq!(s.sequences[&3].cached_prompt_tokens, 8, "the same picture reuses blocks");
+        // and a text-only prompt with the same ids never matches a media chain
+        let seq4 = Sequence::new(4, "r4".into(), prompt, 8, 0.0);
+        s.add_request("r4".into(), vec![seq4]);
+        s.schedule().unwrap().unwrap();
+        assert_eq!(s.sequences[&4].cached_prompt_tokens, 0);
+    }
+
+    #[test]
+    fn media_chain_roots_separate_pictures_and_text() {
+        assert_eq!(media_chain_root(7, 3, 0), 7 ^ 3);
+        assert_ne!(media_chain_root(7, 3, 111), media_chain_root(7, 3, 222));
+        assert_ne!(media_chain_root(7, 3, 111), media_chain_root(7, 3, 0));
+        assert_eq!(media_chain_root(7, 3, 111), media_chain_root(7, 3, 111));
+        assert_ne!(media_chain_root(7, 3, 111), media_chain_root(7, 4, 111));
+    }
+
     #[test]
     fn decode_first_does_not_starve_decoders_or_strip_speculative_drafts() {
         let mut s = Scheduler::new(
