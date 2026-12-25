@@ -193,6 +193,10 @@ pub struct DeltaConfig {
     pub norm_eps: Option<f32>,
     /// The gated output norm multiplies with `sigmoid(z)` instead of `silu(z)` (Qwen3.8-Flash-Next, `output_gate_type: sigmoid`).
     pub sigmoid_gate: bool,
+    /// Head grouping of the recurrence: `true` tiles value heads over key heads (`j % k_heads`,
+    /// llama.cpp `qwen35` files), `false` groups them consecutively (`j / ratio`, every
+    /// Hugging Face checkpoint and fLLM's own converter output, arch `qwen3next`).
+    pub tiled_heads: bool,
 }
 
 /// Mamba-2 state-space layers: a recurrent state replaces the KV cache.
@@ -1807,6 +1811,9 @@ fn parse_delta(meta: &Map<String, Value>, arch: &str) -> Option<DeltaConfig> {
         beta_scale: float(meta, arch, "ssm.beta_scale").unwrap_or(1.0),
         norm_eps: float(meta, arch, "ssm.norm_eps"),
         sigmoid_gate: key(meta, arch, "delta.gate_sigmoid").and_then(Value::as_bool).unwrap_or(false),
+        // llama.cpp writes these models as arch `qwen35`/`qwen35moe` with tiled heads; the
+        // converter (and every HF checkpoint) writes arch `qwen3next` with grouped heads.
+        tiled_heads: arch.starts_with("qwen35"),
     })
 }
 

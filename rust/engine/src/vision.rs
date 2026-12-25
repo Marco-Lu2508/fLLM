@@ -7,6 +7,7 @@ use serde_json::Value;
 
 pub mod audio;
 pub mod media_hash;
+pub mod mmproj_qwen;
 pub mod mrope;
 pub mod pipeline;
 pub mod preprocess;
@@ -110,6 +111,76 @@ pub fn load_from_model(
         // whisper tower any more, so a model file can never carry this family. If one is
         // handed in by hand, the "unsupported vision family" error below is the honest answer.
         other => Err(format!("unsupported vision family {other:?} in the model file")),
+    }
+}
+
+/// Loads a llama.cpp mmproj file (`--mmproj FILE`) next to a text model.
+///
+/// A `qwen3vl_merger` projector (the Qwen3.5 / Qwen3.6 / Flash-Next tower in clip layout)
+/// goes to [`mmproj_qwen::MmprojQwenEncoder`]; the SigLIP/Idefics3 projector keeps the
+/// existing `VisionEncoder` path. The mmproj file is never loaded as the text model: callers
+/// pass its path explicitly (`--mmproj`) or find it with [`find_mmproj_beside`].
+pub fn load_mmproj(
+    path: &str,
+    image_token_id: i64,
+    video_token_id: Option<i64>,
+    threads: usize,
+    device: &str,
+) -> Result<std::sync::Arc<dyn MultimodalEncoder>, String> {
+    let mapping = MappedGguf::open(path).map_err(|e| e.to_string())?;
+    let meta = &mapping.index().metadata;
+    match meta.get("clip.projector_type").and_then(Value::as_str) {
+        Some("qwen3vl_merger") => Ok(std::sync::Arc::new(mmproj_qwen::MmprojQwenEncoder::from_mapping(
+            &mapping,
+            image_token_id,
+            video_token_id,
+            threads,
+            device,
+        )?)),
+        _ => Ok(std::sync::Arc::new(VisionEncoder::load(path, threads, device)?)),
+    }
+}
+
+/// `true` when `path` names a llama.cpp mmproj file (name contains `mmproj`), so folder
+/// scans and model pickers never take it for the text model.
+pub fn is_mmproj_name(name: &str) -> bool {
+    name.to_ascii_lowercase().contains("mmproj")
+}
+
+/// Finds the mmproj file beside a text model GGUF: a sibling whose name contains `mmproj`
+/// and ends in `.gguf`. When several qualify, the one whose `clip.vision.projection_dim`
+/// equals `projection_dim` wins; with no match (or still several) `None` is returned and the
+/// caller names the choice instead of guessing. An explicit `--mmproj` always wins over this
+/// search (the caller checks it first).
+pub fn find_mmproj_beside(model_path: &std::path::Path, projection_dim: usize) -> Option<std::path::PathBuf> {
+    let dir = model_path.parent()?;
+    let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+    for entry in std::fs::read_dir(dir).ok()?.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let name = path.file_name()?.to_string_lossy();
+        if is_mmproj_name(&name) && name.to_ascii_lowercase().ends_with(".gguf") {
+            // never the model itself (a text file whose name happens to contain mmproj)
+            if path.canonicalize().ok() != model_path.canonicalize().ok() {
+                candidates.push(path);
+            }
+        }
+    }
+    let matching: Vec<std::path::PathBuf> = candidates
+        .iter()
+        .filter(|p| {
+            MappedGguf::open(p.to_str().unwrap_or_default())
+                .map(|m| m.index().metadata.get("clip.vision.projection_dim").and_then(Value::as_u64) == Some(projection_dim as u64))
+                .unwrap_or(false)
+        })
+        .cloned()
+        .collect();
+    match matching.as_slice() {
+        [only] => Some(only.clone()),
+        [] if candidates.len() == 1 => candidates.into_iter().next(),
+        _ => None,
     }
 }
 

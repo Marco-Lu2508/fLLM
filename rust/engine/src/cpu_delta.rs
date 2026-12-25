@@ -362,6 +362,53 @@ unsafe fn step_avx2<const NV: usize>(
 mod tests {
     use super::*;
 
+    /// The multi-token run against the transformers recurrence for the tiny Qwen3.5 fixture
+    /// (golden from `probe/mkgolden.py`): the run must match token by token, which pins the
+    /// convolution history and the recurrent state carry-over. Skipped when the golden file
+    /// is not present (it is a probe artifact, not a checked-in fixture).
+    #[test]
+    fn golden_run_matches_transformers() {
+        let path = std::env::var("DELTA_GOLDEN").unwrap_or_default();
+        if path.is_empty() || !std::path::Path::new(&path).exists() {
+            return;
+        }
+        let golden: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let get = |k: &str| golden[k].as_array().unwrap().iter().map(|v| v.as_f64().unwrap() as f32).collect::<Vec<f32>>();
+        let (mixed, z, beta, alpha, conv, dt_bias, decay, norm, normed) =
+            (get("mixed"), get("z"), get("beta"), get("alpha_raw"), get("conv"), get("dt_bias"), get("decay"), get("norm"), get("normed"));
+        let (kh, vh, hk, hv, ksz, n) = (2usize, 2usize, 16usize, 16usize, 4usize, 23usize);
+        let conv_dim = 2 * kh * hk + vh * hv;
+        let layer = Layer {
+            k_heads: kh,
+            v_heads: vh,
+            k_dim: hk,
+            v_dim: hv,
+            conv_kernel: ksz,
+            beta_scale: 1.0,
+            eps: 1e-6,
+            tiled_heads: false,
+            sigmoid_gate: false,
+            conv: &conv,
+            dt_bias: &dt_bias,
+            decay: &decay,
+            norm: &norm,
+        };
+        let mut history = vec![0.0f32; conv_dim * (ksz - 1)];
+        let mut rec = vec![0.0f32; vh * hk * hv];
+        let mut out = vec![0.0f32; n * vh * hv];
+        run(&layer, &mut history, &mut rec, (&mixed, &z, &beta, &alpha), &mut out, n);
+        let mut worst = 0.0f32;
+        let mut worst_at = 0usize;
+        for (i, (a, b)) in out.iter().zip(normed.iter()).enumerate() {
+            let d = (a - b).abs();
+            if d > worst {
+                worst = d;
+                worst_at = i;
+            }
+        }
+        assert!(worst < 1e-4, "golden run diverges: max {worst} at {worst_at} (token {})", worst_at / (vh * hv));
+    }
+
     #[test]
     fn avx2_step_matches_scalar() {
         let (hk, hv) = (16usize, 64usize);

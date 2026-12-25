@@ -146,10 +146,11 @@ impl Sequence {
             ngram_upto: 0,
         }
     }
-    /// Speculative decoding applies: not opted out, no mirostat (its state depends on the sampled sequence), a single choice and no
-    /// image embeddings. Stochastic and grammar-constrained requests qualify (see `speculative::verify_chain`).
+    /// Speculative decoding applies: not opted out, no mirostat (its state depends on the sampled sequence) and a single
+    /// choice. Media prompts verify against the same embeddings and positions as plain decoding, so they qualify too.
+    /// Stochastic and grammar-constrained requests qualify (see `speculative::verify_chain`).
     pub fn can_speculate(&self) -> bool {
-        self.sampling.speculative && self.sampling.mirostat == 0 && self.sampling.choices == 1 && !self.has_media
+        self.sampling.speculative && self.sampling.mirostat == 0 && self.sampling.choices == 1
     }
     /// Smaller values are scheduled first (vLLM's convention).
     pub fn priority(&self) -> i32 {

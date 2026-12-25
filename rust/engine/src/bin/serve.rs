@@ -1888,19 +1888,30 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             runtime.vision = Some(vision);
         }
     }
-    if let Some(projector) = mmproj {
-        let vision =
-            fllm_engine::vision::VisionEncoder::load(&projector, threads.max(1) as usize, &device)?;
-        if vision.output_hidden != runtime.model.hidden_size()
-            || !runtime.model.chat_template().contains("<image>")
-        {
-            return Err("projector does not match this multimodal decoder/template".into());
+    if let Some(projector) = mmproj.as_deref().map(str::to_owned).or_else(|| {
+        // no explicit --mmproj: a qwen3vl_merger mmproj beside the text model (same folder)
+        // whose projection width equals the language-model hidden size is picked up
+        if no_vision {
+            return None;
         }
-        tracing::info!(
-            "Own Rust SigLIP/Idefics3 vision encoder enabled: {} image tokens",
-            vision.tokens
-        );
-        runtime.vision = Some(std::sync::Arc::new(vision));
+        let model_path = std::path::PathBuf::from(&path);
+        fllm_engine::vision::find_mmproj_beside(&model_path, runtime.model.hidden_size())
+            .map(|p| p.to_string_lossy().into_owned())
+    }) {
+        // placeholder ids of the language model (`<|image_pad|>`, `<|video_pad|>`)
+        let placeholder = |text: &str| -> Option<i64> {
+            tokenizer.encode_without_bos(text).ok().and_then(|ids| if ids.len() == 1 { Some(i64::from(ids[0])) } else { None })
+        };
+        let (image_id, video_id) = match (placeholder("<|image_pad|>"), placeholder("<|video_pad|>")) {
+            (Some(i), v) => (i, v),
+            _ => (0, None),
+        };
+        let vision = fllm_engine::vision::load_mmproj(&projector, image_id, video_id, threads.max(1) as usize, &device)?;
+        if vision.output_hidden() != runtime.model.hidden_size() {
+            return Err("projector does not match this multimodal decoder".into());
+        }
+        eprintln!("[fllm-rs] Own Rust {} vision encoder enabled (mmproj {projector})", vision.family());
+        runtime.vision = Some(vision);
     }
     let context_note = if context != requested_context { format!("{context_origin}; lowered from {requested_context} to fit the device memory") } else { context_origin };
     tracing::info!(

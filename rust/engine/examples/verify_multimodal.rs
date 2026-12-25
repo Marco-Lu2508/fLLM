@@ -52,6 +52,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if !deepstack.is_empty() && std::env::var_os("VERIFY_NO_DEEPSTACK").is_none() {
         decoder.set_row_deepstack(Some(deepstack));
     }
+    // VERIFY_HIDDEN=1 also prints the hidden state after every decoder layer (the tap), so a
+    // divergence can be located to one layer: layers are the decoder layers in order.
+    let tap_layers: Vec<usize> = if std::env::var_os("VERIFY_HIDDEN").is_some() {
+        (0..model.layer_count()).collect()
+    } else {
+        Vec::new()
+    };
+    if !tap_layers.is_empty() {
+        decoder.set_layer_tap(&tap_layers);
+    }
     let table = (0..model.table_stride()).map(|n| n as i64).collect::<Vec<_>>();
     let mut key = vec![0; model.key_buffer_len()?];
     let mut value = vec![0; model.value_buffer_len()?];
@@ -67,6 +77,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         false,
         &overrides,
     )?;
-    println!("{}", json!({"logits": logits, "grid": grid, "vocab_size": model.vocab_size()}));
+    let hidden = if tap_layers.is_empty() { Vec::new() } else { decoder.take_layer_tap() };
+    let hidden_size = model.hidden_size();
+    let layers: Vec<Vec<f32>> = if hidden.is_empty() {
+        Vec::new()
+    } else {
+        hidden.chunks_exact(ids.len() * hidden_size).map(|c| c.to_vec()).collect()
+    };
+    println!("{}", json!({"logits": logits, "grid": grid, "vocab_size": model.vocab_size(), "hidden": layers}));
     Ok(())
 }
