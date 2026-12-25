@@ -154,9 +154,9 @@ unsafe fn panel_tokens<const KIND: u32>(
 /// of a token does not change, so the bits are the batch-one bits. `None` when this CPU has no such
 /// kernel or the shapes do not fit; the caller then blocks the rows or goes token by token.
 ///
-/// Only F32: it decodes with a plain load, so the reduced traffic is what the pass waits for (34.0 ->
-/// 25.0 ms for seven rows here). F16 and BF16 spend their time in the conversion of every 16-bit value,
-/// where sharing the load bought nothing (BF16 40.7 -> 42.7 ms), so they keep the row blocks.
+/// F32 decodes with a plain load, so the reduced traffic is what the pass waits for (34.0 ->
+/// 25.0 ms for seven rows here). F16 and BF16 convert every 16-bit value once per eight columns
+/// for the whole token group instead of once per token.
 #[cfg(target_arch = "x86_64")]
 fn exact_panels(
     projections: &[Projection<'_>],
@@ -165,7 +165,7 @@ fn exact_panels(
     cols: usize,
     batch: usize,
 ) -> Option<Vec<Vec<f32>>> {
-    if kind != 0 || cols == 0 || crate::cpu_kernels::isa() == "scalar" {
+    if !matches!(kind, 0 | 1 | 30) || cols == 0 || crate::cpu_kernels::isa() == "scalar" {
         return None;
     }
     // The single-token call this pass has to match goes through the 512-bit kernels on a host that has

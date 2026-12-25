@@ -229,6 +229,72 @@ fn the_float_row_block_path_of_the_exact_pass_keeps_the_bits() {
     }
 }
 
+/// Random shapes, 1 to 16 rows, 1 to 8 threads and activations at the edges of their range, through the same entry points as a model. The
+/// measure is plain decoding: the token alone, without the guard, on one thread.
+#[test]
+fn an_exact_pass_equals_plain_decoding_for_any_shape_thread_count_and_activation() {
+    let pools: Vec<_> = [1usize, 2, 4, 8].iter().map(|&n| rayon::ThreadPoolBuilder::new().num_threads(n).build().unwrap()).collect();
+    let mut rng = Lcg(0x7e57_0008);
+    let mut pick = {
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        move |n: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 33) as usize % n
+        }
+    };
+    let mut bad = std::collections::BTreeMap::<String, usize>::new();
+    let mut checked = 0usize;
+    for kind in [0u32, 1, 30, 2, 3, 6, 7, 8, 10, 11, 12, 13, 14, 16, 17, 18, 20, 21, 22, 23, 39, 42] {
+        for round in 0..12 {
+            let rows = 1 + pick(70);
+            let cols = 256 * (1 + pick(9));
+            let weights = if matches!(kind, 0 | 1 | 30) { float_bytes(kind, rows * cols, &mut rng) } else { random_weights(kind, rows, cols, &mut rng) };
+            let run = |x: &[f32]| -> Option<Vec<f32>> {
+                if matches!(kind, 0 | 1 | 30) {
+                    crate::cpu_float::linear(&weights, kind, x, rows, cols, None)
+                } else if kind == 8 {
+                    crate::cpu_kernels::q8_linear(&weights, x, rows, cols, None)
+                } else {
+                    crate::cpu_quantized::linear(&weights, kind, x, rows, cols, None)
+                }
+            };
+            let batch = 1 + (round * 5 + pick(5)) % 16;
+            let mut x = rng.vector(batch * cols, 3.0);
+            for t in 0..batch {
+                let token = &mut x[t * cols..(t + 1) * cols];
+                match pick(7) {
+                    0 => token.fill(0.0),
+                    1 => token.iter_mut().enumerate().for_each(|(i, v)| *v = if i % 2 == 0 { 7.0 } else { -7.0 }), // every code at the limit
+                    2 => token.fill(-5.0),
+                    3 => token[cols / 2] = 1e6, // one value takes the whole range
+                    4 => token.iter_mut().for_each(|v| *v *= 1e-30),
+                    5 => token.iter_mut().for_each(|v| *v *= 1e20),
+                    _ => {}
+                }
+            }
+            let Some(plain) = (0..batch).map(|t| pools[0].install(|| run(&x[t * cols..(t + 1) * cols]))).collect::<Option<Vec<_>>>() else { break };
+            for (pool, threads) in pools.iter().zip([1, 2, 4, 8]) {
+                let all = pool.install(|| {
+                    let _guard = crate::cpu_kernels::BatchInvariant::enter();
+                    run(&x).unwrap()
+                });
+                for t in 0..batch {
+                    checked += 1;
+                    let same = all[t * rows..(t + 1) * rows].iter().zip(&plain[t]).all(|(a, b)| a.to_bits() == b.to_bits() || a.is_nan() && b.is_nan());
+                    if !same {
+                        *bad.entry(format!("kind {kind} threads {threads} batch {batch} rows {rows} cols {cols}")).or_default() += 1;
+                    }
+                }
+            }
+        }
+    }
+    println!("isa {}: {checked} tokens compared", crate::cpu_kernels::isa());
+    assert!(checked > 5000, "only {checked} tokens were compared");
+    assert!(bad.is_empty(), "{} cases differ from plain decoding: {:#?}", bad.len(), bad.iter().take(30).collect::<Vec<_>>());
+}
+
 /// What the batch-invariant variants cost: the time of one projection for one token, and for the 7 rows of a verification pass (six draft
 /// tokens) with the default and the invariant kernels. Prints the figures; a verification pass is worth it while its cost stays well
 /// below 7 single-token steps.
@@ -277,6 +343,14 @@ fn cost_of_the_invariant_kernels_in_a_verification_pass() {
         }
         let (Some(one), Some(default), Some(invariant)) = (time(1, false), time(7, false), time(7, true)) else { continue };
         println!("COST kind {kind}: 1 row {one:.2} ms, 7 rows default {default:.2} ms ({:.2}x), 7 rows invariant {invariant:.2} ms ({:.2}x)", default / one, invariant / one);
+        // `FLLM_COST_ROWS=2,4,11` adds those row counts (exact against inexact) for one shape
+        // of verification pass at a time, best of 25 as above.
+        if let Ok(rows_list) = std::env::var("FLLM_COST_ROWS") {
+            for batch in rows_list.split(',').filter_map(|b| b.trim().parse::<usize>().ok()).filter(|&b| b > 1 && b != 7) {
+                let (Some(def), Some(inv)) = (time(batch, false), time(batch, true)) else { continue };
+                println!("COST kind {kind}: {batch} rows default {def:.2} ms, invariant {inv:.2} ms ({:.2}x)", inv / def);
+            }
+        }
     }
 }
 

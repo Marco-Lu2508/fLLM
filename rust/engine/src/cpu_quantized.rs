@@ -359,6 +359,22 @@ pub fn linear_mixed(
     // once per token. PQ2_0 (`quant_prism`) runs every token by itself in a fixed order as well.
     let lattice_only = kinds.iter().all(|&kind| crate::cpu_iqgrid::handles(kind) || kind == crate::quant_prism::PQ2_0);
     if batch > 1 && crate::cpu_kernels::batch_invariant() && !lattice_only {
+        // Fast exact path on x86-64 without AVX-512 kernels: one dispatch, panel decoded once,
+        // every token in the batch-one kernel's float order (see `linear_x86`). Falls through to
+        // the row blocks and the token loop for the formats and tiers it does not cover.
+        #[cfg(target_arch = "x86_64")]
+        {
+            let isa = crate::cpu_kernels::isa();
+            if isa != "scalar" && crate::cpu_kernels::avx512().is_none() {
+                let vnni = isa == "avx-vnni";
+                let exact_k = |kind: u32| matches!(kind, 10 | 11 | 12 | 13 | 14 | 23) && (vnni || matches!(kind, 10 | 11 | 23));
+                let exact_c = |kind: u32| (matches!(kind, 2 | 3 | 6 | 7) || (kind == 42 && cols.is_multiple_of(64))) && kinds.iter().all(|&k| matches!(k, 2 | 3 | 6 | 7 | 42));
+                let exact_cb = |kind: u32| matches!(kind, 20 | 39) && kinds.iter().all(|&k| matches!(k, 20 | 39));
+                if (kinds.iter().all(|&kind| exact_k(kind)) && cols.is_multiple_of(256)) || exact_c(kinds[0]) || exact_cb(kinds[0]) {
+                    return Some(linear_x86(projections, kinds, x, cols, vnni));
+                }
+            }
+        }
         if let Some(output) = exact_by_row_blocks(projections, kinds, x, cols, batch) {
             return Some(output);
         }
@@ -603,15 +619,19 @@ fn linear_x86(
         };
         let (half_sums, group_sums) = (sums(true), sums(false));
         let blocks = nb / 8;
+        // Activation values of the exact decoded panels, computed once per call (see
+        // `cpu_kquant::ExactAux`); empty when this call takes no exact panel.
+        let exact_aux = (invariant && batch > 1 && wide.is_none())
+            .then(|| crate::cpu_kquant::ExactAux::new(kinds, &packed, nb));
         crate::cpu_schedule::row_panels(
             &mut output,
             &rows,
             batch,
             size,
             || {
-                use crate::cpu_kquant::{KBlock, PANEL_BLOCKS};
-                if !kinds.iter().any(|&k| decoded(k)) {
-                    return (Vec::new(), Vec::new());
+                use crate::cpu_kquant::{EBlock, EXACT_PANEL_BLOCKS, KBlock, PANEL_BLOCKS};
+                if !kinds.iter().any(|&k| decoded(k)) && !(invariant && batch > 1 && wide.is_none()) {
+                    return (Vec::new(), Vec::new(), Vec::new(), Vec::new());
                 }
                 // A row longer than one chunk keeps its partial sums between chunks.
                 let partial = if blocks > PANEL_BLOCKS {
@@ -619,12 +639,74 @@ fn linear_x86(
                 } else {
                     Vec::new()
                 };
-                (vec![KBlock::default(); 4 * PANEL_BLOCKS], partial)
+                let exact_partial = if blocks > EXACT_PANEL_BLOCKS {
+                    vec![[0.0f32; 8]; 4 * batch]
+                } else {
+                    Vec::new()
+                };
+                (
+                    vec![KBlock::default(); 4 * PANEL_BLOCKS],
+                    partial,
+                    vec![EBlock::default(); 4 * EXACT_PANEL_BLOCKS],
+                    exact_partial,
+                )
             },
-            |(panel, partial), member, first, out| {
+            |(panel, partial, epanel, exact_partial), member, first, out| {
                 let p = &projections[member];
                 let (w, kind) = (p.weights, kinds[member]);
                 let valid = (p.rows - first).min(size);
+                if invariant && batch > 1 && wide.is_none() && matches!(kind, 12..=14) && vnni {
+                    // Streaming exact panel: unpack each block once per token group of up to
+                    // four, in registers, in the batch-one panel kernel's float order. It beats
+                    // decoding the chunk to memory first at every batch size measured here.
+                    use crate::cpu_kquant as k;
+                    // SAFETY: `validate` bounds every row and record; `wide`/`vnni` checked the
+                    // features; the scheduler gives `out` these columns exclusively.
+                    unsafe {
+                        k::exact_stream_vnni(w, kind, first, valid, &packed, nb, batch, out);
+                    }
+                    add_bias(out, p.bias, first, batch);
+                    return;
+                }
+                if invariant && batch > 1 && wide.is_none() && matches!(kind, 10 | 11 | 23) {
+                    // Streaming exact panel for the extra formats (see above): the batch-one
+                    // kernel is `panel_extra_*` on both tiers, so T=1 of this kernel is it.
+                    use crate::cpu_kquant as k;
+                    // SAFETY: as above.
+                    unsafe {
+                        if vnni {
+                            k::exact_stream_extra_vnni(w, kind, first, valid, &packed, nb, batch, out);
+                        } else {
+                            k::exact_stream_extra_avx2(w, kind, first, valid, &packed, nb, batch, out);
+                        }
+                    }
+                    add_bias(out, p.bias, first, batch);
+                    return;
+                }
+                if invariant && batch > 1 && wide.is_none() && (vnni || matches!(kind, 10 | 11 | 23)) && matches!(kind, 10 | 11 | 12 | 13 | 14 | 23) {
+                    // Exact verification pass: decode the panel chunk once and run every token
+                    // through it in the batch-one kernel's float order (`cpu_kquant` exact decoded
+                    // panels), instead of unpacking the weights again per token. On a host without
+                    // AVX-VNNI the batch-one kernel is `gemv_avx2` for Q4_K..Q6_K, whose order the
+                    // panel kernel does not reproduce; those keep the token loop below.
+                    use crate::cpu_kquant as k;
+                    // SAFETY: `validate` bounds every row and record; `wide`/`vnni` checked the
+                    // features; the scheduler gives `out` these columns exclusively.
+                    unsafe {
+                        for blk0 in (0..blocks).step_by(k::EXACT_PANEL_BLOCKS) {
+                            let count = (blocks - blk0).min(k::EXACT_PANEL_BLOCKS);
+                            k::decode_epanel(w, kind, (first, valid), blocks, (blk0, count), epanel);
+                            let chunk = (blk0, count);
+                            if vnni {
+                                k::exact_decoded_vnni(kind, epanel, exact_aux.as_ref().expect("exact activations"), valid, &packed, nb, batch, chunk, exact_partial, out);
+                            } else {
+                                k::exact_decoded_avx2(kind, epanel, exact_aux.as_ref().expect("exact activations"), valid, &packed, nb, batch, chunk, exact_partial, out);
+                            }
+                        }
+                    }
+                    add_bias(out, p.bias, first, batch);
+                    return;
+                }
                 if decoded(kind) {
                     let sums = if crate::cpu_kquant::half_sums(kind) {
                         half_sums.as_deref()
@@ -691,6 +773,43 @@ fn linear_x86(
         r8_panels(projections, kinds, &packed, (nb, batch), vnni, &rows, &mut output);
         return output;
     }
+    if matches!(kind, 20 | 39) && invariant && batch > 1 && wide.is_none() {
+        // Exact verification pass: decode the codebook panel chunk once (shuffle to signed
+        // values) and run every token in `codebook_rows` float order. With AVX-512 kernels the
+        // batch-one path differs, so those hosts keep the token split above.
+        crate::cpu_schedule::row_panels(
+            &mut output,
+            &rows,
+            batch,
+            4,
+            || {
+                (
+                    vec![x86::CBlock::default(); 4 * x86::EXACT_CLASSIC_BLOCKS],
+                    vec![[0.0f32; 8]; 4 * batch],
+                )
+            },
+            |(panel, partial), member, first, out| {
+                let p = &projections[member];
+                let valid = (p.rows - first).min(4);
+                // SAFETY: `validate` bounds every row and record; AVX2/FMA/F16C were checked
+                // by `isa`; the scheduler gives `out` these columns exclusively.
+                unsafe {
+                    for blk0 in (0..nb).step_by(x86::EXACT_CLASSIC_BLOCKS) {
+                        let count = (nb - blk0).min(x86::EXACT_CLASSIC_BLOCKS);
+                        let biased = vnni && !crate::cpu_avx512::ident::features().avx_vnni_int8;
+                        x86::decode_codebook_panel(p.weights, kind, biased, first, valid, nb, (blk0, count), panel);
+                        if biased {
+                            x86::exact_codebook_vnni_panel(kind, panel, valid, &packed, nb, batch, (blk0, count), partial, out);
+                        } else {
+                            x86::exact_codebook_panel(kind, panel, valid, &packed, nb, batch, (blk0, count), partial, out);
+                        }
+                    }
+                }
+                add_bias(out, p.bias, first, batch);
+            },
+        );
+        return output;
+    }
     if matches!(kind, 20 | 39) {
         // IQ4_NL and MXFP4: 512-bit and AVX-VNNI codebook kernels in builds with the `avx512`
         // feature (eight-row decode panels when a 512-bit kernel exists), AVX2 otherwise.
@@ -727,6 +846,33 @@ fn linear_x86(
     }
     let (block, block_bytes) = layout(kind).expect("validated");
     let width = cols / block * block_bytes;
+    if invariant && batch > 1 && wide.is_none() && matches!(kind, 2 | 3 | 6 | 7 | 42) {
+        // Exact verification pass for the classic formats: streaming panels that unpack each
+        // block once per token group of up to four, in the batch-one kernel's float order
+        // (`x86::exact_classic_stream_*`). The Q8_0 tiles above are off when invariant.
+        crate::cpu_schedule::row_panels(
+            &mut output,
+            &rows,
+            batch,
+            4,
+            || (),
+            |_, member, first, out| {
+                let p = &projections[member];
+                let valid = (p.rows - first).min(4);
+                // SAFETY: `validate` bounds every row and record; AVX2/VNNI were checked by
+                // `isa`; the scheduler gives `out` these columns exclusively.
+                unsafe {
+                    if vnni {
+                        x86::exact_classic_stream_vnni(p.weights, kind, &packed, nb, batch, first, valid, out);
+                    } else {
+                        x86::exact_classic_stream_avx2(p.weights, kind, &packed, nb, batch, first, valid, out);
+                    }
+                }
+                add_bias(out, p.bias, first, batch);
+            },
+        );
+        return output;
+    }
     if batch == 1 {
         // The Q2_0 decode kernels take at most four rows whatever the vector width. The classic formats take eight on AVX2 too: eight
         // independent accumulators hide the latency of the FMA chain and the activation record is loaded once for eight rows (one row of
@@ -2540,6 +2686,387 @@ mod x86 {
             }
         }
     }
+
+    /// Decode `valid` (1..=4) rows of codebook blocks (IQ4_NL, MXFP4) starting at `first`,
+    /// blocks `blk0..blk0 + count`, into `panel`: the signed codebook values in `q`, their
+    /// magnitudes in `q2`, and the block scale in `d`. Rows past `valid` become zero.
+    ///
+    /// # Safety
+    /// The CPU must support AVX2/F16C; `w` holds complete rows of `nb` blocks of `kind`.
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "avx2,f16c")]
+    pub(super) unsafe fn decode_codebook_panel(
+        w: &[u8],
+        kind: u32,
+        biased: bool,
+        first: usize,
+        valid: usize,
+        nb: usize,
+        (blk0, count): (usize, usize),
+        panel: &mut [CBlock],
+    ) {
+        debug_assert!(count <= EXACT_CLASSIC_BLOCKS);
+        let width = if kind == 20 { 18 } else { 17 };
+        let stride = nb * width;
+        let values = if kind == 20 {
+            crate::cpu_kquant::IQ4_VALUES
+        } else {
+            MXFP4_VALUES
+        };
+        let table_values: [i8; 16] = if biased {
+            values.map(|v| (i32::from(v) + 128) as i8)
+        } else {
+            values
+        };
+        let table = _mm256_broadcastsi128_si256(_mm_loadu_si128(table_values.as_ptr().cast()));
+        let mask = _mm_set1_epi8(15);
+        for r in 0..4 {
+            for j in 0..EXACT_CLASSIC_BLOCKS {
+                let out = &mut panel[r * EXACT_CLASSIC_BLOCKS + j];
+                if r >= valid || j >= count {
+                    *out = CBlock::default();
+                    continue;
+                }
+                let b = w.as_ptr().add((first + r) * stride + (blk0 + j) * width);
+                let (packed, d) = if kind == 20 {
+                    (
+                        _mm_loadu_si128(b.add(2).cast()),
+                        crate::cpu_kernels::x86::half_to_float(std::ptr::read_unaligned(b.cast())),
+                    )
+                } else {
+                    (_mm_loadu_si128(b.add(1).cast()), e8m0_half(*b))
+                };
+                let index = _mm256_inserti128_si256(
+                    _mm256_castsi128_si256(_mm_and_si128(packed, mask)),
+                    _mm_and_si128(_mm_srli_epi16(packed, 4), mask),
+                    1,
+                );
+                let q = _mm256_shuffle_epi8(table, index);
+                _mm256_storeu_si256(out.q.as_mut_ptr().cast(), q);
+                _mm256_storeu_si256(out.q2.as_mut_ptr().cast(), _mm256_sign_epi8(q, q));
+                out.d = d;
+                out.m = 0.0;
+            }
+        }
+    }
+
+    macro_rules! exact_codebook {
+        ($name:ident, $body:ident, $features:literal, $biased:literal) => {
+            /// Run the `rows` (1..=4) rows of a decoded codebook chunk for every token, in
+            /// `codebook_rows` float order. Partials carry in `partial` between chunks.
+            ///
+            /// # Safety
+            /// The CPU must support AVX2/FMA/F16C; `panel` holds the decoded chunk.
+            #[allow(clippy::too_many_arguments)]
+            #[target_feature(enable = $features)]
+            pub(super) unsafe fn $name(
+                kind: u32,
+                panel: &[CBlock],
+                rows: usize,
+                x: &[X],
+                nb: usize,
+                batch: usize,
+                (blk0, count): (usize, usize),
+                partial: &mut [[f32; 8]],
+                out: &mut crate::cpu_schedule::Rows<'_>,
+            ) {
+                let (first, last) = (blk0 == 0, blk0 + count == nb);
+                macro_rules! by_rows {
+                    ($kind:literal) => {{
+                        let mut token = 0;
+                        while token < batch {
+                            let tokens = (batch - token).min(2);
+                            match (rows, tokens) {
+                                (1, 1) => $body::<$kind, 1, 1>(panel, x, nb, token, blk0, count, partial, out, first, last),
+                                (2, 1) => $body::<$kind, 2, 1>(panel, x, nb, token, blk0, count, partial, out, first, last),
+                                (3, 1) => $body::<$kind, 3, 1>(panel, x, nb, token, blk0, count, partial, out, first, last),
+                                (4, 1) => $body::<$kind, 4, 1>(panel, x, nb, token, blk0, count, partial, out, first, last),
+                                (1, _) => $body::<$kind, 1, 2>(panel, x, nb, token, blk0, count, partial, out, first, last),
+                                (2, _) => $body::<$kind, 2, 2>(panel, x, nb, token, blk0, count, partial, out, first, last),
+                                (3, _) => $body::<$kind, 3, 2>(panel, x, nb, token, blk0, count, partial, out, first, last),
+                                (4, _) => $body::<$kind, 4, 2>(panel, x, nb, token, blk0, count, partial, out, first, last),
+                                _ => unreachable!("panel has 1 to 4 rows"),
+                            }
+                            token += tokens;
+                        }
+                    }};
+                }
+                match kind {
+                    20 => by_rows!(20),
+                    39 => by_rows!(39),
+                    _ => unreachable!("codebook formats only"),
+                }
+            }
+
+            #[inline]
+            #[allow(clippy::too_many_arguments)]
+            #[target_feature(enable = $features)]
+            unsafe fn $body<const KIND: u32, const R: usize, const T: usize>(
+                panel: &[CBlock],
+                x: &[X],
+                nb: usize,
+                token: usize,
+                blk0: usize,
+                count: usize,
+                partial: &mut [[f32; 8]],
+                out: &mut crate::cpu_schedule::Rows<'_>,
+                first: bool,
+                last: bool,
+            ) {
+                let _ = KIND;
+                let ones = _mm256_set1_epi16(1);
+                let mut acc = [[_mm256_setzero_ps(); T]; R];
+                if !first {
+                    for r in 0..R {
+                        for t in 0..T {
+                            acc[r][t] = _mm256_loadu_ps(partial[4 * (token + t) + r].as_ptr());
+                        }
+                    }
+                }
+                for blk in blk0..blk0 + count {
+                    let mut qx = [_mm256_setzero_si256(); T];
+                    let mut xd = [0.0f32; T];
+                    let mut init = [_mm256_setzero_si256(); T];
+                    for t in 0..T {
+                        let xr = &x[(token + t) * nb + blk];
+                        qx[t] = _mm256_load_si256(xr.q.as_ptr().cast());
+                        xd[t] = xr.d;
+                        if $biased {
+                            init[t] = _mm256_setr_epi32(
+                                xr.init[0], xr.init[0], xr.init[0], xr.init[0], xr.init[1],
+                                xr.init[1], xr.init[1], xr.init[1],
+                            );
+                        }
+                    }
+                    for r in 0..R {
+                        let rec = &panel[r * EXACT_CLASSIC_BLOCKS + blk - blk0];
+                        let q = _mm256_loadu_si256(rec.q.as_ptr().cast());
+                        let magnitude = _mm256_loadu_si256(rec.q2.as_ptr().cast());
+                        for t in 0..T {
+                            let dot = if $biased {
+                                _mm256_dpbusd_avx_epi32(init[t], q, qx[t])
+                            } else {
+                                _mm256_madd_epi16(
+                                    _mm256_maddubs_epi16(magnitude, _mm256_sign_epi8(qx[t], q)),
+                                    ones,
+                                )
+                            };
+                            acc[r][t] = _mm256_fmadd_ps(
+                                _mm256_cvtepi32_ps(dot),
+                                _mm256_set1_ps(rec.d * xd[t]),
+                                acc[r][t],
+                            );
+                        }
+                    }
+                }
+                if !last {
+                    for r in 0..R {
+                        for t in 0..T {
+                            _mm256_storeu_ps(partial[4 * (token + t) + r].as_mut_ptr(), acc[r][t]);
+                        }
+                    }
+                    return;
+                }
+                for r in 0..R {
+                    for t in 0..T {
+                        out.row(token + t)[r] = hsum(acc[r][t]);
+                    }
+                }
+            }
+        };
+    }
+
+    exact_codebook!(exact_codebook_panel, exact_codebook_body, "avx2,fma,f16c", false);
+    exact_codebook!(exact_codebook_vnni_panel, exact_codebook_vnni_body, "avx2,fma,f16c,avxvnni", true);
+
+    /// One decoded classic block for the exact panels: the raw unsigned values the batch-one
+    /// kernel dots, with the block scale and the affine minimum. Q2_0 stores its two code
+    /// vectors in `q` and `q2`.
+    #[repr(C, align(32))]
+    #[derive(Clone, Default)]
+    pub(super) struct CBlock {
+        pub(super) q: [u8; 32],
+        pub(super) q2: [u8; 32],
+        pub(super) d: f32,
+        pub(super) m: f32,
+    }
+
+    /// Blocks of a row decoded at a time by the exact classic panels.
+    pub(super) const EXACT_CLASSIC_BLOCKS: usize = 8;
+
+    // Streaming exact classic panels: the batch-one `gemv_*_format` bodies with token groups
+    // of up to four, unpacking each block once per group. Q2_0 follows `gemv_q2_*_rows`.
+    macro_rules! exact_classic_stream {
+        ($name:ident, $body:ident, $features:literal, $small:ident) => {
+            /// `rows` (1..=4) classic-format rows from `first` for every token, in the
+            /// batch-one decode kernel's float order.
+            ///
+            /// # Safety
+            /// The CPU must support the enabled features; `w` holds complete rows of
+            /// `x.len()` blocks (of `x.len() / 2` blocks for Q2_0) through `first + rows`.
+            #[allow(clippy::too_many_arguments)]
+            #[target_feature(enable = $features)]
+            pub(super) unsafe fn $name(
+                w: &[u8],
+                kind: u32,
+                x: &[X],
+                nb: usize,
+                batch: usize,
+                first: usize,
+                rows: usize,
+                out: &mut crate::cpu_schedule::Rows<'_>,
+            ) {
+                macro_rules! by_tokens {
+                    ($kind:literal) => {{
+                        let mut token = 0;
+                        while token < batch {
+                            let tokens = (batch - token).min(4);
+                            match (rows, tokens) {
+                                (1, 1) => $body::<$kind, 1, 1>(w, x, nb, token, first, out),
+                                (2, 1) => $body::<$kind, 2, 1>(w, x, nb, token, first, out),
+                                (3, 1) => $body::<$kind, 3, 1>(w, x, nb, token, first, out),
+                                (4, 1) => $body::<$kind, 4, 1>(w, x, nb, token, first, out),
+                                (1, 2) => $body::<$kind, 1, 2>(w, x, nb, token, first, out),
+                                (2, 2) => $body::<$kind, 2, 2>(w, x, nb, token, first, out),
+                                (3, 2) => $body::<$kind, 3, 2>(w, x, nb, token, first, out),
+                                (4, 2) => $body::<$kind, 4, 2>(w, x, nb, token, first, out),
+                                (1, 3) => $body::<$kind, 1, 3>(w, x, nb, token, first, out),
+                                (2, 3) => $body::<$kind, 2, 3>(w, x, nb, token, first, out),
+                                (3, 3) => $body::<$kind, 3, 3>(w, x, nb, token, first, out),
+                                (4, 3) => $body::<$kind, 4, 3>(w, x, nb, token, first, out),
+                                (1, _) => $body::<$kind, 1, 4>(w, x, nb, token, first, out),
+                                (2, _) => $body::<$kind, 2, 4>(w, x, nb, token, first, out),
+                                (3, _) => $body::<$kind, 3, 4>(w, x, nb, token, first, out),
+                                (4, _) => $body::<$kind, 4, 4>(w, x, nb, token, first, out),
+                                _ => unreachable!("panel has 1 to 4 rows"),
+                            }
+                            token += tokens;
+                        }
+                    }};
+                }
+                match kind {
+                    2 => by_tokens!(2),
+                    3 => by_tokens!(3),
+                    6 => by_tokens!(6),
+                    7 => by_tokens!(7),
+                    42 => by_tokens!(42),
+                    _ => unreachable!("classic formats only"),
+                }
+            }
+
+            #[inline]
+            #[allow(clippy::too_many_arguments)]
+            #[target_feature(enable = $features)]
+            unsafe fn $body<const KIND: u32, const ROWS: usize, const T: usize>(
+                w: &[u8],
+                x: &[X],
+                nb: usize,
+                token: usize,
+                first: usize,
+                out: &mut crate::cpu_schedule::Rows<'_>,
+            ) {
+                if KIND == 42 {
+                    let blocks = nb / 2;
+                    let stride = blocks * 18;
+                    assert!(w.len() >= (first + ROWS) * stride);
+                    let mut a = [[_mm256_setzero_ps(); T]; ROWS];
+                    for blk in 0..blocks {
+                        let mut qx = [_mm256_setzero_si256(); T];
+                        let mut qx2 = [_mm256_setzero_si256(); T];
+                        let mut init = [_mm256_setzero_si256(); T];
+                        let mut init2 = [_mm256_setzero_si256(); T];
+                        let mut xd = [0.0f32; T];
+                        let mut xd2 = [0.0f32; T];
+                        for t in 0..T {
+                            let pair = &x[(token + t) * nb + 2 * blk..(token + t) * nb + 2 * blk + 2];
+                            qx[t] = _mm256_load_si256(pair[0].q.as_ptr().cast());
+                            qx2[t] = _mm256_load_si256(pair[1].q.as_ptr().cast());
+                            init[t] = signed_lane_bias::<0>(qx[t]);
+                            init2[t] = signed_lane_bias::<0>(qx2[t]);
+                            xd[t] = pair[0].d;
+                            xd2[t] = pair[1].d;
+                        }
+                        for r in 0..ROWS {
+                            let b = w.as_ptr().add((first + r) * stride + blk * 18);
+                            let (w0, w1, d) = decode_q2_block(b);
+                            for t in 0..T {
+                                a[r][t] = _mm256_fmadd_ps(
+                                    _mm256_cvtepi32_ps($small(init[t], w0, qx[t])),
+                                    _mm256_set1_ps(d * xd[t]),
+                                    a[r][t],
+                                );
+                                a[r][t] = _mm256_fmadd_ps(
+                                    _mm256_cvtepi32_ps($small(init2[t], w1, qx2[t])),
+                                    _mm256_set1_ps(d * xd2[t]),
+                                    a[r][t],
+                                );
+                            }
+                        }
+                    }
+                    for r in 0..ROWS {
+                        for t in 0..T {
+                            out.row(token + t)[r] = hsum(a[r][t]);
+                        }
+                    }
+                    return;
+                }
+                let width = match KIND {
+                    2 => 18,
+                    3 => 20,
+                    6 => 22,
+                    _ => 24,
+                };
+                let blocks = nb;
+                let stride = blocks * width;
+                let mut a = [[_mm256_setzero_ps(); T]; ROWS];
+                let mut offsets = [[0.0f32; T]; ROWS];
+                for blk in 0..blocks {
+                    let mut qx = [_mm256_setzero_si256(); T];
+                    let mut init = [_mm256_setzero_si256(); T];
+                    let mut xd = [0.0f32; T];
+                    let mut xsum = [0.0f32; T];
+                    for t in 0..T {
+                        let xr = &x[(token + t) * nb + blk];
+                        qx[t] = _mm256_load_si256(xr.q.as_ptr().cast());
+                        init[t] = if KIND == 2 {
+                            signed_lane_bias::<3>(qx[t])
+                        } else if KIND == 6 {
+                            signed_lane_bias::<4>(qx[t])
+                        } else {
+                            _mm256_setzero_si256()
+                        };
+                        xd[t] = xr.d;
+                        xsum[t] = xr.sum[0];
+                    }
+                    for r in 0..ROWS {
+                        let start = (first + r) * stride + blk * width;
+                        let (wq, d, m) = decode_classic_group(&w[start..start + width], KIND);
+                        for t in 0..T {
+                            let dot = $small(init[t], wq, qx[t]);
+                            a[r][t] = _mm256_fmadd_ps(
+                                _mm256_cvtepi32_ps(dot),
+                                _mm256_set1_ps(d * xd[t]),
+                                a[r][t],
+                            );
+                            if KIND == 3 || KIND == 7 {
+                                offsets[r][t] = m.mul_add(xsum[t], offsets[r][t]);
+                            }
+                        }
+                    }
+                }
+                for r in 0..ROWS {
+                    for t in 0..T {
+                        out.row(token + t)[r] = hsum(a[r][t]) + offsets[r][t];
+                    }
+                }
+            }
+        };
+    }
+
+    exact_classic_stream!(exact_classic_stream_avx2, exact_classic_stream_body_avx2, "avx2,fma,f16c", dot_small_avx2);
+    exact_classic_stream!(exact_classic_stream_vnni, exact_classic_stream_body_vnni, "avx2,fma,f16c,avxvnni", dot_small_vnni);
+
+
 }
 
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
@@ -3965,6 +4492,147 @@ mod tests {
                         got[e].iter().zip(&want).all(|(a, b)| (a - b).abs() <= 2e-3 * peak),
                         "kinds {kinds:?} expert {e}"
                     );
+                }
+            }
+        }
+    }
+
+    // The exact decoded classic panels (Q4_0..Q5_1, Q2_0) must give every token the bits of the
+    // batch-one decode kernels (`gemv_*` / `gemv_q2`) run token by token.
+    #[test]
+    fn exact_classic_panels_give_each_token_its_batch_one_bits() {
+        use crate::cpu_selftest::{random_weights, Lcg};
+        if crate::cpu_kernels::isa() == "scalar" {
+            return;
+        }
+        let vnni = crate::cpu_kernels::isa() == "avx-vnni";
+        if crate::cpu_kernels::avx512().is_some() {
+            return; // the batch-one path there is the 512-bit kernel, not covered here
+        }
+        let mut rng = Lcg(0xc1a5);
+        for kind in [2u32, 3, 6, 7, 42] {
+            for (rows, cols) in [(9usize, 256usize), (13, 512), (7, 1280)] {
+                if kind == 42 && !cols.is_multiple_of(64) {
+                    continue;
+                }
+                let weights = random_weights(kind, rows, cols, &mut rng);
+                for batch in [1usize, 2, 3, 5, 7, 11] {
+                    let x = rng.vector(batch * cols, 3.0);
+                    let packed = prepare(&x, cols, kind);
+                    let nb = cols / 32;
+                    // Reference: one token at a time through the batch-one kernel.
+                    let mut want = vec![0.0f32; batch * rows];
+                    for t in 0..batch {
+                        let mut one = vec![vec![0.0f32; rows]];
+                        crate::cpu_schedule::row_panels(&mut one, &[rows], 1, 4, || (), |_, _, first, out| {
+                            let valid = (rows - first).min(4);
+                            // SAFETY: features checked above; weights hold complete rows.
+                            unsafe {
+                                if kind == 42 {
+                                    super::x86::gemv_q2(&weights, &packed[t * nb..(t + 1) * nb], first, &mut out.row(0)[..valid], None, vnni);
+                                } else if vnni {
+                                    super::x86::gemv_vnni(&weights, kind, &packed[t * nb..(t + 1) * nb], first, &mut out.row(0)[..valid]);
+                                } else {
+                                    super::x86::gemv_avx2(&weights, kind, &packed[t * nb..(t + 1) * nb], first, &mut out.row(0)[..valid]);
+                                }
+                            }
+                        });
+                        want[t * rows..(t + 1) * rows].copy_from_slice(&one[0]);
+                    }
+                    // Streaming exact panels over the whole batch in one dispatch.
+                    let mut have = vec![vec![0.0f32; batch * rows]];
+                    crate::cpu_schedule::row_panels(
+                        &mut have,
+                        &[rows],
+                        batch,
+                        4,
+                        || (),
+                        |_, _, first, out| {
+                            let valid = (rows - first).min(4);
+                            // SAFETY: features checked above; weights and records complete.
+                            unsafe {
+                                if vnni {
+                                    super::x86::exact_classic_stream_vnni(&weights, kind, &packed, nb, batch, first, valid, out);
+                                } else {
+                                    super::x86::exact_classic_stream_avx2(&weights, kind, &packed, nb, batch, first, valid, out);
+                                }
+                            }
+                        },
+                    );
+                    for (i, (a, b)) in have[0].iter().zip(&want).enumerate() {
+                        assert_eq!(a.to_bits(), b.to_bits(), "kind {kind} rows {rows} cols {cols} batch {batch} cell {i}: {a} vs {b}");
+                    }
+                }
+            }
+        }
+    }
+
+    // The exact decoded codebook panels (IQ4_NL, MXFP4) must give every token the bits of
+    // `codebook_avx2` run token by token.
+    #[test]
+    fn exact_codebook_panels_give_each_token_its_batch_one_bits() {
+        use crate::cpu_selftest::{random_weights, Lcg};
+        if crate::cpu_kernels::isa() == "scalar" || crate::cpu_kernels::avx512().is_some() {
+            return;
+        }
+        let vnni = crate::cpu_kernels::isa() == "avx-vnni";
+        let mut rng = Lcg(0xc0de);
+        for kind in [20u32, 39] {
+            for (rows, cols) in [(9usize, 256usize), (13, 512), (7, 1024)] {
+                let weights = random_weights(kind, rows, cols, &mut rng);
+                for batch in [1usize, 2, 3, 5, 7, 11] {
+                    let x = rng.vector(batch * cols, 3.0);
+                    let packed = prepare(&x, cols, kind);
+                    let nb = cols / 32;
+                    let mut want = vec![0.0f32; batch * rows];
+                    for t in 0..batch {
+                        let mut one = vec![vec![0.0f32; rows]];
+                        crate::cpu_schedule::row_panels(&mut one, &[rows], 1, 4, || (), |_, _, first, out| {
+                            let valid = (rows - first).min(4);
+                            // SAFETY: features checked above; weights hold complete rows.
+                            unsafe {
+                                if vnni {
+                                    let done = crate::cpu_avx512::codebook::panel(&weights, kind, first, valid, &packed[t * nb..(t + 1) * nb], nb, 1, out);
+                                    assert!(done, "the batch-one VNNI codebook kernel applies");
+                                } else {
+                                    super::x86::codebook_avx2(&weights, kind, first, valid, &packed[t * nb..(t + 1) * nb], nb, 1, out);
+                                }
+                            }
+                        });
+                        want[t * rows..(t + 1) * rows].copy_from_slice(&one[0]);
+                    }
+                    let mut have = vec![vec![0.0f32; batch * rows]];
+                    crate::cpu_schedule::row_panels(
+                        &mut have,
+                        &[rows],
+                        batch,
+                        4,
+                        || {
+                            (
+                                vec![super::x86::CBlock::default(); 4 * super::x86::EXACT_CLASSIC_BLOCKS],
+                                vec![[0.0f32; 8]; 4 * batch],
+                            )
+                        },
+                        |(panel, partial), _, first, out| {
+                            let valid = (rows - first).min(4);
+                            // SAFETY: features checked above; weights and records complete.
+                            unsafe {
+                                for blk0 in (0..nb).step_by(super::x86::EXACT_CLASSIC_BLOCKS) {
+                                    let count = (nb - blk0).min(super::x86::EXACT_CLASSIC_BLOCKS);
+                                    let biased = vnni && !crate::cpu_avx512::ident::features().avx_vnni_int8;
+                                    super::x86::decode_codebook_panel(&weights, kind, biased, first, valid, nb, (blk0, count), panel);
+                                    if biased {
+                                        super::x86::exact_codebook_vnni_panel(kind, panel, valid, &packed, nb, batch, (blk0, count), partial, out);
+                                    } else {
+                                        super::x86::exact_codebook_panel(kind, panel, valid, &packed, nb, batch, (blk0, count), partial, out);
+                                    }
+                                }
+                            }
+                        },
+                    );
+                    for (i, (a, b)) in have[0].iter().zip(&want).enumerate() {
+                        assert_eq!(a.to_bits(), b.to_bits(), "kind {kind} rows {rows} cols {cols} batch {batch} cell {i}: {a} vs {b}");
+                    }
                 }
             }
         }

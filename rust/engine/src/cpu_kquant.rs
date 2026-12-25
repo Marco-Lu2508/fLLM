@@ -1323,6 +1323,194 @@ kernel_extra!(
     dot_avx2
 );
 
+// Streaming exact panels for Q2_K, Q3_K and IQ4_XS: the `kernel_extra` bodies with token
+// groups of up to four, so a block is unpacked once for the group. Same float order per token
+// as the batch-one `panel_extra_*` kernels.
+macro_rules! exact_stream_extra {
+    ($name:ident, $body:ident, $features:literal, $dot:ident) => {
+        /// Compute `rows` (1..=4) consecutive Q2_K, Q3_K or IQ4_XS output rows starting at
+        /// `first` for every token, in the batch-one panel kernel's float order.
+        ///
+        /// # Safety
+        /// The CPU must support the enabled features; `w` must hold `first + rows` complete
+        /// rows of `nb / 8` blocks and `x` must hold `batch * nb` activation records.
+        #[allow(clippy::too_many_arguments)]
+        #[target_feature(enable = $features)]
+        pub(crate) unsafe fn $name(
+            w: &[u8],
+            kind: u32,
+            first: usize,
+            rows: usize,
+            x: &[X],
+            nb: usize,
+            batch: usize,
+            out: &mut Rows<'_>,
+        ) {
+            macro_rules! by_tokens {
+                ($kind:literal) => {{
+                    let mut token = 0;
+                    while token < batch {
+                        let tokens = (batch - token).min(4);
+                        match (rows, tokens) {
+                            (1, 1) => $body::<$kind, 1, 1>(w, first, x, nb, token, out),
+                            (2, 1) => $body::<$kind, 2, 1>(w, first, x, nb, token, out),
+                            (3, 1) => $body::<$kind, 3, 1>(w, first, x, nb, token, out),
+                            (4, 1) => $body::<$kind, 4, 1>(w, first, x, nb, token, out),
+                            (1, 2) => $body::<$kind, 1, 2>(w, first, x, nb, token, out),
+                            (2, 2) => $body::<$kind, 2, 2>(w, first, x, nb, token, out),
+                            (3, 2) => $body::<$kind, 3, 2>(w, first, x, nb, token, out),
+                            (4, 2) => $body::<$kind, 4, 2>(w, first, x, nb, token, out),
+                            (1, 3) => $body::<$kind, 1, 3>(w, first, x, nb, token, out),
+                            (2, 3) => $body::<$kind, 2, 3>(w, first, x, nb, token, out),
+                            (3, 3) => $body::<$kind, 3, 3>(w, first, x, nb, token, out),
+                            (4, 3) => $body::<$kind, 4, 3>(w, first, x, nb, token, out),
+                            (1, _) => $body::<$kind, 1, 4>(w, first, x, nb, token, out),
+                            (2, _) => $body::<$kind, 2, 4>(w, first, x, nb, token, out),
+                            (3, _) => $body::<$kind, 3, 4>(w, first, x, nb, token, out),
+                            (4, _) => $body::<$kind, 4, 4>(w, first, x, nb, token, out),
+                            _ => unreachable!("panel has 1 to 4 rows"),
+                        }
+                        token += tokens;
+                    }
+                }};
+            }
+            match kind {
+                Q2K => by_tokens!(10),
+                Q3K => by_tokens!(11),
+                IQ4XS => by_tokens!(23),
+                _ => unreachable!("not a Q2_K, Q3_K or IQ4_XS projection"),
+            }
+        }
+
+        #[inline]
+        #[allow(clippy::too_many_arguments)]
+        #[target_feature(enable = $features)]
+        unsafe fn $body<const KIND: u32, const R: usize, const T: usize>(
+            w: &[u8],
+            first: usize,
+            x: &[X],
+            nb: usize,
+            token: usize,
+            out: &mut Rows<'_>,
+        ) {
+            let blocks = nb / 8;
+            let width = block_bytes(KIND);
+            let stride = blocks * width;
+            let zero = _mm256_setzero_si256();
+            let table = _mm256_broadcastsi128_si256(_mm_loadu_si128(IQ4_VALUES.as_ptr().cast()));
+            let mut acc = [[_mm256_setzero_ps(); T]; R];
+            for blk in 0..blocks {
+                if blk + PREFETCH_BLOCKS < blocks {
+                    for r in 0..R {
+                        let at = (first + r) * stride + (blk + PREFETCH_BLOCKS) * width;
+                        for line in (0..width).step_by(64) {
+                            _mm_prefetch::<_MM_HINT_T0>(w.as_ptr().add(at + line).cast());
+                        }
+                    }
+                }
+                let xs: [&[X]; T] = std::array::from_fn(|t| {
+                    &x[(token + t) * nb + blk * 8..(token + t) * nb + blk * 8 + 8]
+                });
+                let mut lane_bias = [[zero; 8]; T];
+                let mut half_sums = [zero; T];
+                for t in 0..T {
+                    if KIND == Q3K {
+                        for g in 0..8 {
+                            lane_bias[t][g] =
+                                q3_lane_bias(_mm256_load_si256(xs[t][g].q.as_ptr().cast()));
+                        }
+                    } else if KIND == Q2K {
+                        let s = |i: usize| (-xs[t][i / 2].init[i % 2] >> 5) as i16;
+                        half_sums[t] = _mm256_setr_epi16(
+                            s(0), s(1), s(2), s(3), s(4), s(5), s(6), s(7), s(8), s(9), s(10),
+                            s(11), s(12), s(13), s(14), s(15),
+                        );
+                    }
+                }
+                for r in 0..R {
+                    let start = (first + r) * stride + blk * width;
+                    let raw = &w[start..start + width];
+                    let mut sumi = [zero; T];
+                    let d;
+                    if KIND == IQ4XS {
+                        d = half(raw, 0);
+                        for g in 0..8 {
+                            let (q, scale) = iq4xs_group(raw, g, table);
+                            let scale = _mm256_set1_epi16(scale as i16);
+                            for t in 0..T {
+                                let qx = _mm256_load_si256(xs[t][g].q.as_ptr().cast());
+                                sumi[t] =
+                                    _mm256_add_epi32(sumi[t], dot_signed_scaled(q, qx, scale));
+                            }
+                        }
+                    } else {
+                        d = half(raw, if KIND == Q2K { 80 } else { 108 });
+                        let block_scales =
+                            if KIND == Q3K { q3_scale_vectors(raw) } else { q2_scale_vectors(raw) };
+                        for pair in 0..4usize {
+                            let (q1, q2) = if KIND == Q2K {
+                                (q2_values(raw, 2 * pair), q2_values(raw, 2 * pair + 1))
+                            } else {
+                                (q3_values(raw, 2 * pair), q3_values(raw, 2 * pair + 1))
+                            };
+                            let scales = block_scales[pair];
+                            for t in 0..T {
+                                let x1 = _mm256_load_si256(xs[t][2 * pair].q.as_ptr().cast());
+                                let x2 = _mm256_load_si256(xs[t][2 * pair + 1].q.as_ptr().cast());
+                                let (i1, i2) = if KIND == Q3K {
+                                    (lane_bias[t][2 * pair], lane_bias[t][2 * pair + 1])
+                                } else {
+                                    (zero, zero)
+                                };
+                                let p1 = $dot(i1, q1, x1);
+                                let p2 = $dot(i2, q2, x2);
+                                let scaled = _mm256_madd_epi16(_mm256_packs_epi32(p1, p2), scales);
+                                sumi[t] = _mm256_add_epi32(sumi[t], scaled);
+                            }
+                        }
+                    }
+                    for t in 0..T {
+                        let scale = _mm256_set1_ps(d * xs[t][0].d);
+                        acc[r][t] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(sumi[t]), scale, acc[r][t]);
+                        if KIND == Q2K {
+                            let packed = _mm_loadu_si128(raw.as_ptr().cast());
+                            let mins = _mm256_cvtepu8_epi16(_mm_and_si128(
+                                _mm_srli_epi16(packed, 4),
+                                _mm_set1_epi8(15),
+                            ));
+                            let product = _mm256_cvtepi32_ps(_mm256_madd_epi16(mins, half_sums[t]));
+                            acc[r][t] = _mm256_fnmadd_ps(
+                                product,
+                                _mm256_set1_ps(half(raw, 82) * xs[t][0].d),
+                                acc[r][t],
+                            );
+                        }
+                    }
+                }
+            }
+            for t in 0..T {
+                for (r, y) in out.row(token + t).iter_mut().take(R).enumerate() {
+                    *y = hsum(acc[r][t]);
+                }
+            }
+        }
+    };
+}
+
+exact_stream_extra!(
+    exact_stream_extra_vnni,
+    exact_stream_extra_body_vnni,
+    "avx2,fma,f16c,avxvnni",
+    dot_vnni
+);
+exact_stream_extra!(
+    exact_stream_extra_avx2,
+    exact_stream_extra_body_avx2,
+    "avx2,fma,f16c",
+    dot_avx2
+);
+
+
 // ---------------------------------------------------------------------------------------------
 // Predecoded panels (prompts)
 //
@@ -1749,6 +1937,685 @@ predecoded_kernel!(
     "avx2,fma,f16c",
     dot_avx2
 );
+
+// ---------------------------------------------------------------------------------------------
+// Exact decoded panels (verification pass)
+//
+// One worker decodes its four-row panel chunk once, then runs every token through the chunk.
+// A token's float operations are those of the batch-one panel kernel (`panel_body_*` for
+// Q4_K..Q6_K, `panel_extra_body_*` for Q2_K, Q3_K and IQ4_XS): the integer dots are exact, the
+// per-block `sumi` lanes pair the same two groups, the block scale and minimum are applied with
+// the same FMA and FNMADD, and the horizontal sum is the same. Only the source of the unpacked
+// weights differs (decoded once instead of unpacked per token pair), so every token gets the
+// bits it gets alone while the weights are read and unpacked once for the whole batch. The
+// accumulators of a chunk carry over in `partial`, as in the predecoded prompt kernels.
+// ---------------------------------------------------------------------------------------------
+
+/// Blocks of a row decoded at a time by the exact panel (its four rows of eight blocks fit L1
+/// together with one token pair of activations).
+pub(crate) const EXACT_PANEL_BLOCKS: usize = 8;
+
+/// One 256-value block of a weight row, decoded for the exact panel: the same words the
+/// batch-one panel kernel builds from the raw block (scale vectors for the pack and madd, and
+/// the minimums in the order its correction reads).
+#[repr(C, align(32))]
+#[derive(Clone)]
+pub(crate) struct EBlock {
+    /// Unsigned weights; group `g` (32 values) at `32 * g` (IQ4_XS: signed codebook values).
+    q: [u8; 256],
+    /// Scale words for group pair `p` at `16 * p`, as in `KBlock`.
+    scales: [i16; 64],
+    /// Minimums in the order the batch-one kernel's correction reads (see the dot kernels).
+    mins: [i16; 16],
+    /// The Q4_K/Q5_K minimums packed as one 64-bit word, as `unpack_scales` returns them.
+    mins_word: u64,
+    /// One scale per 32-value group (IQ4_XS only; the other formats leave this zero).
+    group_scale: [i16; 8],
+    d: f32,
+    dmin: f32,
+}
+
+impl Default for EBlock {
+    fn default() -> Self {
+        Self {
+            q: [0; 256],
+            scales: [0; 64],
+            mins: [0; 16],
+            mins_word: 0,
+            group_scale: [0; 8],
+            d: 0.0,
+            dmin: 0.0,
+        }
+    }
+}
+
+/// Decode one block of `raw` into `out`, with the vectors the batch-one panel kernel builds
+/// from it: Q4_K/Q5_K scales and minimums (`q4k_scales`), Q6_K/Q3_K group scales with the
+/// offset folded into `mins`, Q2_K scales and minimums, IQ4_XS signed values and group scales.
+///
+/// # Safety
+/// The CPU must support AVX2/F16C and `raw` hold one block of `kind`.
+#[target_feature(enable = "avx2,f16c")]
+pub(crate) unsafe fn decode_eblock(raw: &[u8], kind: u32, out: &mut EBlock) {
+    let zero = _mm256_setzero_si256();
+    let (q_base, scale_base) = (out.q.as_mut_ptr(), out.scales.as_mut_ptr());
+    let q_at = |pair: usize, half: usize| q_base.add(pair * 64 + half * 32).cast::<__m256i>();
+    let scale_at = |pair: usize| scale_base.add(pair * 16).cast::<__m256i>();
+    if kind == Q4K || kind == Q5K {
+        out.d = half(raw, 0);
+        out.dmin = half(raw, 2);
+        let (scales, mins_word) = unpack_scales(raw);
+        let scales16 = _mm_cvtepu8_epi16(_mm_cvtsi64_si128(scales as i64));
+        let low4 = _mm256_set1_epi8(15);
+        let qs = if kind == Q5K { 48 } else { 16 };
+        let high_bits = if kind == Q5K {
+            _mm256_loadu_si256(raw.as_ptr().add(16).cast())
+        } else {
+            zero
+        };
+        for pair in 0..4usize {
+            let packed = _mm256_loadu_si256(raw.as_ptr().add(qs + pair * 32).cast());
+            let mut lo = _mm256_and_si256(packed, low4);
+            let mut hi = _mm256_and_si256(_mm256_srli_epi16(packed, 4), low4);
+            if kind == Q5K {
+                let one = _mm256_set1_epi8(1);
+                let lo_bit = _mm256_and_si256(
+                    _mm256_srl_epi16(high_bits, _mm_cvtsi32_si128((2 * pair) as i32)),
+                    one,
+                );
+                let hi_bit = _mm256_and_si256(
+                    _mm256_srl_epi16(high_bits, _mm_cvtsi32_si128((2 * pair + 1) as i32)),
+                    one,
+                );
+                lo = _mm256_or_si256(lo, _mm256_slli_epi16(lo_bit, 4));
+                hi = _mm256_or_si256(hi, _mm256_slli_epi16(hi_bit, 4));
+            }
+            _mm256_store_si256(q_at(pair, 0), lo);
+            _mm256_store_si256(q_at(pair, 1), hi);
+            _mm256_store_si256(
+                scale_at(pair),
+                _mm256_broadcastsi128_si256(_mm_shuffle_epi8(scales16, scale_selector(pair))),
+            );
+        }
+        // The batch-one kernel reads the minimums packed in one 64-bit word; the exact
+        // panel also stores them as 16-bit words (the same values the word converts to),
+        // so the correction is one load and madd instead of a scalar conversion per block.
+        out.mins_word = mins_word;
+        let mins16 = _mm_cvtepu8_epi16(_mm_cvtsi64_si128(mins_word as i64));
+        _mm256_store_si256(out.mins.as_mut_ptr().cast(), _mm256_zextsi128_si256(mins16));
+        out.group_scale = [0; 8];
+        return;
+    }
+    out.dmin = 0.0;
+    out.group_scale = [0; 8];
+    if kind == IQ4XS {
+        out.d = half(raw, 0);
+        let table = _mm256_broadcastsi128_si256(_mm_loadu_si128(IQ4_VALUES.as_ptr().cast()));
+        for g in 0..8 {
+            let (q, scale) = iq4xs_group(raw, g, table);
+            _mm256_store_si256(out.q.as_mut_ptr().add(32 * g).cast(), q);
+            out.group_scale[g] = scale as i16;
+        }
+        return;
+    }
+    let mut mins = [0i16; 16];
+    let mut q3 = [0i32; 16];
+    if kind == Q3K {
+        q3 = q3_scales(raw);
+    }
+    out.d = half(
+        raw,
+        match kind {
+            Q2K => 80,
+            Q3K => 108,
+            _ => 208,
+        },
+    );
+    if kind == Q2K {
+        out.dmin = half(raw, 82);
+        let packed = _mm_loadu_si128(raw.as_ptr().cast());
+        let nibbles = _mm_and_si128(_mm_srli_epi16(packed, 4), _mm_set1_epi8(15));
+        _mm256_store_si256(out.mins.as_mut_ptr().cast(), _mm256_cvtepu8_epi16(nibbles));
+    }
+    for pair in 0..4usize {
+        let ((q1, a0, a1), (q2, b0, b1)) = match kind {
+            Q2K => (q2_group(raw, 2 * pair), q2_group(raw, 2 * pair + 1)),
+            Q3K => (
+                q3_group(raw, 2 * pair, &q3),
+                q3_group(raw, 2 * pair + 1, &q3),
+            ),
+            _ => (q6_group(raw, 2 * pair), q6_group(raw, 2 * pair + 1)),
+        };
+        _mm256_store_si256(q_at(pair, 0), q1);
+        _mm256_store_si256(q_at(pair, 1), q2);
+        _mm256_store_si256(
+            scale_at(pair),
+            _mm256_set_epi64x(
+                pair_scale(b1),
+                pair_scale(a1),
+                pair_scale(b0),
+                pair_scale(a0),
+            ),
+        );
+        let factor = match kind {
+            Q6K => 32,
+            Q3K => 4,
+            _ => 0,
+        };
+        for (i, scale) in [a0, a1, b0, b1].into_iter().enumerate() {
+            mins[4 * pair + i] = (factor * scale) as i16;
+        }
+    }
+    if kind != Q2K {
+        _mm256_store_si256(
+            out.mins.as_mut_ptr().cast(),
+            _mm256_loadu_si256(mins.as_ptr().cast()),
+        );
+    }
+}
+
+/// Decode blocks `blk0..blk0 + count` (at most `EXACT_PANEL_BLOCKS`) of `rows` (1..=4) rows,
+/// starting at row `first`, of a weight matrix of `blocks` blocks per row into `panel`
+/// (`panel[EXACT_PANEL_BLOCKS * row + block - blk0]`).
+///
+/// # Safety
+/// The CPU must support AVX2/F16C; `w` holds complete rows of `blocks` blocks of `kind`
+/// through row `first + rows`.
+#[target_feature(enable = "avx2,f16c")]
+pub(crate) unsafe fn decode_epanel(
+    w: &[u8],
+    kind: u32,
+    (first, rows): (usize, usize),
+    blocks: usize,
+    (blk0, count): (usize, usize),
+    panel: &mut [EBlock],
+) {
+    debug_assert!(count <= EXACT_PANEL_BLOCKS && blk0 + count <= blocks);
+    let width = block_bytes(kind);
+    let stride = blocks * width;
+    for r in 0..rows {
+        for j in 0..count {
+            let start = (first + r) * stride + (blk0 + j) * width;
+            let raw = &w[start..start + width];
+            let out = &mut panel[r * EXACT_PANEL_BLOCKS + j];
+            decode_eblock(raw, kind, out);
+        }
+    }
+}
+
+/// Per-token activation values the exact decoded kernels read per block: the lane biases of
+/// Q6_K and Q3_K, the 16-value sums of Q2_K and the 32-value group sums of Q4_K/Q5_K. They
+/// depend only on the activations, so they are computed once per call (one entry per token,
+/// block and group) instead of once per row panel. Batch-one panel kernels compute the same
+/// values per panel; carrying them in changes no bit.
+pub(crate) struct ExactAux {
+    q6_bias: Vec<__m256i>,
+    q3_bias: Vec<__m256i>,
+    half_sums: Vec<__m256i>,
+    group_sums: Vec<[i16; 8]>,
+}
+
+impl ExactAux {
+    pub(crate) fn new(kinds: &[u32], x: &[X], nb: usize) -> Self {
+        let blocks = nb / RECORDS;
+        let batch = x.len().checked_div(nb).unwrap_or(0);
+        let mut aux = Self {
+            q6_bias: Vec::new(),
+            q3_bias: Vec::new(),
+            half_sums: Vec::new(),
+            group_sums: Vec::new(),
+        };
+        // SAFETY: the caller checked AVX2 (and VNNI when the kernel needs it); `x` holds
+        // `batch * nb` complete records.
+        unsafe {
+            if kinds.contains(&Q6K) {
+                aux.q6_bias.reserve(batch * blocks * 8);
+                for rec in x.as_chunks::<8>().0 {
+                    for record in rec {
+                        aux.q6_bias.push(q6_lane_bias(_mm256_load_si256(record.q.as_ptr().cast())));
+                    }
+                }
+            }
+            if kinds.contains(&Q3K) {
+                aux.q3_bias.reserve(batch * blocks * 8);
+                for rec in x.as_chunks::<8>().0 {
+                    for record in rec {
+                        aux.q3_bias.push(q3_lane_bias(_mm256_load_si256(record.q.as_ptr().cast())));
+                    }
+                }
+            }
+            if kinds.contains(&Q2K) {
+                aux.half_sums.reserve(batch * blocks);
+                for rec in x.as_chunks::<8>().0 {
+                    let s = |i: usize| (-rec[i / 2].init[i % 2] >> 5) as i16;
+                    aux.half_sums.push(_mm256_setr_epi16(
+                        s(0), s(1), s(2), s(3), s(4), s(5), s(6), s(7), s(8), s(9), s(10), s(11),
+                        s(12), s(13), s(14), s(15),
+                    ));
+                }
+            }
+            if kinds.iter().any(|&kind| kind == Q4K || kind == Q5K) {
+                aux.group_sums.reserve(batch * blocks);
+                for rec in x.as_chunks::<8>().0 {
+                    let mut sums = [0i16; 8];
+                    for (g, sum) in sums.iter_mut().enumerate() {
+                        *sum = (-(rec[g].init[0] + rec[g].init[1]) >> 5) as i16;
+                    }
+                    aux.group_sums.push(sums);
+                }
+            }
+        }
+        aux
+    }
+}
+
+
+macro_rules! exact_panel_kernel {
+    ($name:ident, $body:ident, $features:literal, $dot:ident) => {
+        /// Run the `rows` (1..=4) output rows of a decoded chunk of `count` blocks, starting at
+        /// block `blk0`, for every token, in the batch-one panel kernel's float order (see the
+        /// section comment). Partial sums of a row carry from chunk to chunk in `partial`
+        /// (`partial[4 * token + row]`); the last chunk writes the output.
+        ///
+        /// # Safety
+        /// The CPU must support the enabled features; `panel` holds the decoded chunk
+        /// (`panel[EXACT_PANEL_BLOCKS * row + block - blk0]`, made by `decode_epanel`), `x`
+        /// holds `batch * nb` records, and `partial` four entries per token (unused when the
+        /// chunk is both first and last).
+        #[allow(clippy::too_many_arguments)]
+        #[target_feature(enable = $features)]
+        pub(crate) unsafe fn $name(
+            kind: u32,
+            panel: &[EBlock],
+            aux: &ExactAux,
+            rows: usize,
+            x: &[X],
+            nb: usize,
+            batch: usize,
+            (blk0, count): (usize, usize),
+            partial: &mut [[f32; 8]],
+            out: &mut Rows<'_>,
+        ) {
+            let span = (blk0, count, nb);
+            macro_rules! by_rows {
+                ($kind:literal) => {{
+                    let mut token = 0;
+                    while token < batch {
+                        let tokens = (batch - token).min(2);
+                        match (rows, tokens) {
+                            (1, 1) => $body::<$kind, 1, 1>(panel, aux, x, span, token, partial, out),
+                            (2, 1) => $body::<$kind, 2, 1>(panel, aux, x, span, token, partial, out),
+                            (3, 1) => $body::<$kind, 3, 1>(panel, aux, x, span, token, partial, out),
+                            (4, 1) => $body::<$kind, 4, 1>(panel, aux, x, span, token, partial, out),
+                            (1, _) => $body::<$kind, 1, 2>(panel, aux, x, span, token, partial, out),
+                            (2, _) => $body::<$kind, 2, 2>(panel, aux, x, span, token, partial, out),
+                            (3, _) => $body::<$kind, 3, 2>(panel, aux, x, span, token, partial, out),
+                            (4, _) => $body::<$kind, 4, 2>(panel, aux, x, span, token, partial, out),
+                            _ => unreachable!("panel has 1 to 4 rows"),
+                        }
+                        token += tokens;
+                    }
+                }};
+            }
+            match kind {
+                Q2K => by_rows!(10),
+                Q3K => by_rows!(11),
+                Q4K => by_rows!(12),
+                Q5K => by_rows!(13),
+                Q6K => by_rows!(14),
+                IQ4XS => by_rows!(23),
+                _ => unreachable!("no exact decoded kernel for this format"),
+            }
+        }
+
+        #[inline]
+        #[allow(clippy::too_many_arguments)]
+        #[target_feature(enable = $features)]
+        unsafe fn $body<const KIND: u32, const R: usize, const T: usize>(
+            panel: &[EBlock],
+            aux: &ExactAux,
+            x: &[X],
+            (blk0, count, nb): (usize, usize, usize),
+            token: usize,
+            partial: &mut [[f32; 8]],
+            out: &mut Rows<'_>,
+        ) {
+            let blocks = nb / RECORDS;
+            let (first, last) = (blk0 == 0, blk0 + count == blocks);
+            let zero = _mm256_setzero_si256();
+            let mut acc = [[_mm256_setzero_ps(); T]; R];
+            if !first {
+                for r in 0..R {
+                    for t in 0..T {
+                        acc[r][t] = _mm256_loadu_ps(partial[4 * (token + t) + r].as_ptr());
+                    }
+                }
+            }
+            for blk in blk0..blk0 + count {
+                let xs: [&[X]; T] = std::array::from_fn(|t| {
+                    &x[(token + t) * nb + blk * RECORDS..(token + t) * nb + (blk + 1) * RECORDS]
+                });
+                // Per-token values shared by every row of the panel: computed once per call in
+                // `aux` (the batch-one kernel computes the same values per panel).
+                let mut group_sums = [_mm_setzero_si128(); T];
+                let mut lane_bias = [[zero; 8]; T];
+                let mut half_sums = [zero; T];
+                for t in 0..T {
+                    let at = (token + t) * blocks + blk;
+                    if KIND == Q6K {
+                        lane_bias[t].copy_from_slice(&aux.q6_bias[at * 8..at * 8 + 8]);
+                    } else if KIND == Q4K || KIND == Q5K {
+                        group_sums[t] =
+                            _mm_loadu_si128(aux.group_sums[at].as_ptr().cast());
+                    } else if KIND == Q3K {
+                        lane_bias[t].copy_from_slice(&aux.q3_bias[at * 8..at * 8 + 8]);
+                    } else if KIND == Q2K {
+                        half_sums[t] = aux.half_sums[at];
+                    }
+                }
+                for r in 0..R {
+                    let block = &panel[r * EXACT_PANEL_BLOCKS + blk - blk0];
+                    let mut sumi = [zero; T];
+                    if KIND == IQ4XS {
+                        for g in 0..8 {
+                            let q = _mm256_load_si256(block.q.as_ptr().add(32 * g).cast());
+                            let scale = _mm256_set1_epi16(block.group_scale[g]);
+                            for t in 0..T {
+                                let qx = _mm256_load_si256(xs[t][g].q.as_ptr().cast());
+                                sumi[t] =
+                                    _mm256_add_epi32(sumi[t], dot_signed_scaled(q, qx, scale));
+                            }
+                        }
+                    } else {
+                        for pair in 0..4usize {
+                            let q1 = _mm256_load_si256(block.q.as_ptr().add(pair * 64).cast());
+                            let q2 =
+                                _mm256_load_si256(block.q.as_ptr().add(pair * 64 + 32).cast());
+                            let scales =
+                                _mm256_load_si256(block.scales.as_ptr().add(pair * 16).cast());
+                            for t in 0..T {
+                                let x1 = _mm256_load_si256(xs[t][2 * pair].q.as_ptr().cast());
+                                let x2 =
+                                    _mm256_load_si256(xs[t][2 * pair + 1].q.as_ptr().cast());
+                                let (i1, i2) = if KIND == Q6K {
+                                    (lane_bias[t][2 * pair], lane_bias[t][2 * pair + 1])
+                                } else if KIND == Q3K {
+                                    (lane_bias[t][2 * pair], lane_bias[t][2 * pair + 1])
+                                } else {
+                                    (zero, zero)
+                                };
+                                let scaled = _mm256_madd_epi16(
+                                    _mm256_packs_epi32($dot(i1, q1, x1), $dot(i2, q2, x2)),
+                                    scales,
+                                );
+                                sumi[t] = _mm256_add_epi32(sumi[t], scaled);
+                            }
+                        }
+                    }
+                    for t in 0..T {
+                        let scale = _mm256_set1_ps(block.d * xs[t][0].d);
+                        acc[r][t] =
+                            _mm256_fmadd_ps(_mm256_cvtepi32_ps(sumi[t]), scale, acc[r][t]);
+                        if KIND == Q4K || KIND == Q5K {
+                            let mins128 = _mm_loadu_si128(block.mins.as_ptr().cast());
+                            let correction = _mm256_zextps128_ps256(
+                                _mm_cvtepi32_ps(_mm_madd_epi16(mins128, group_sums[t])),
+                            );
+                            acc[r][t] = _mm256_fnmadd_ps(
+                                correction,
+                                _mm256_set1_ps(block.dmin * xs[t][0].d),
+                                acc[r][t],
+                            );
+                        } else if KIND == Q2K {
+                            let mins = _mm256_load_si256(block.mins.as_ptr().cast());
+                            let product =
+                                _mm256_cvtepi32_ps(_mm256_madd_epi16(mins, half_sums[t]));
+                            acc[r][t] = _mm256_fnmadd_ps(
+                                product,
+                                _mm256_set1_ps(block.dmin * xs[t][0].d),
+                                acc[r][t],
+                            );
+                        }
+                    }
+                }
+            }
+            if !last {
+                for r in 0..R {
+                    for t in 0..T {
+                        _mm256_storeu_ps(partial[4 * (token + t) + r].as_mut_ptr(), acc[r][t]);
+                    }
+                }
+                return;
+            }
+            for t in 0..T {
+                for (r, y) in out.row(token + t).iter_mut().take(R).enumerate() {
+                    *y = hsum(acc[r][t]);
+                }
+            }
+        }
+    };
+}
+
+exact_panel_kernel!(
+    exact_decoded_vnni,
+    exact_decoded_body_vnni,
+    "avx2,fma,f16c,avxvnni",
+    dot_vnni
+);
+exact_panel_kernel!(
+    exact_decoded_avx2,
+    exact_decoded_body_avx2,
+    "avx2,fma,f16c",
+    dot_avx2
+);
+
+// Streaming exact panels: the batch-one panel kernel's loops with the token count grown from
+// two to the whole batch in groups of four. The unpacked weights of a block stay in registers
+// for the group, so small batches (where decoding to memory first does not pay) still read and
+// unpack each block once for several tokens, with the batch-one float order per token.
+macro_rules! exact_stream_kernel {
+    ($name:ident, $body:ident, $features:literal, $dot:ident) => {
+        /// Compute `rows` (1..=4) consecutive output rows starting at `first` for every token,
+        /// in the batch-one panel kernel's float order, unpacking each block once per token
+        /// group of up to four.
+        ///
+        /// # Safety
+        /// The CPU must support the enabled features; `w` must hold `first + rows` complete
+        /// rows of `nb / 8` blocks and `x` must hold `batch * nb` activation records.
+        #[allow(clippy::too_many_arguments)]
+        #[target_feature(enable = $features)]
+        pub(crate) unsafe fn $name(
+            w: &[u8],
+            kind: u32,
+            first: usize,
+            rows: usize,
+            x: &[X],
+            nb: usize,
+            batch: usize,
+            out: &mut Rows<'_>,
+        ) {
+            macro_rules! by_tokens {
+                ($kind:literal) => {{
+                    let mut token = 0;
+                    while token < batch {
+                        let tokens = (batch - token).min(4);
+                        match (rows, tokens) {
+                            (1, 1) => $body::<$kind, 1, 1>(w, first, x, nb, token, out),
+                            (2, 1) => $body::<$kind, 2, 1>(w, first, x, nb, token, out),
+                            (3, 1) => $body::<$kind, 3, 1>(w, first, x, nb, token, out),
+                            (4, 1) => $body::<$kind, 4, 1>(w, first, x, nb, token, out),
+                            (1, 2) => $body::<$kind, 1, 2>(w, first, x, nb, token, out),
+                            (2, 2) => $body::<$kind, 2, 2>(w, first, x, nb, token, out),
+                            (3, 2) => $body::<$kind, 3, 2>(w, first, x, nb, token, out),
+                            (4, 2) => $body::<$kind, 4, 2>(w, first, x, nb, token, out),
+                            (1, 3) => $body::<$kind, 1, 3>(w, first, x, nb, token, out),
+                            (2, 3) => $body::<$kind, 2, 3>(w, first, x, nb, token, out),
+                            (3, 3) => $body::<$kind, 3, 3>(w, first, x, nb, token, out),
+                            (4, 3) => $body::<$kind, 4, 3>(w, first, x, nb, token, out),
+                            (1, _) => $body::<$kind, 1, 4>(w, first, x, nb, token, out),
+                            (2, _) => $body::<$kind, 2, 4>(w, first, x, nb, token, out),
+                            (3, _) => $body::<$kind, 3, 4>(w, first, x, nb, token, out),
+                            (4, _) => $body::<$kind, 4, 4>(w, first, x, nb, token, out),
+                            _ => unreachable!("panel has 1 to 4 rows"),
+                        }
+                        token += tokens;
+                    }
+                }};
+            }
+            match kind {
+                Q4K => by_tokens!(12),
+                Q5K => by_tokens!(13),
+                Q6K => by_tokens!(14),
+                _ => unreachable!("not a K quantization"),
+            }
+        }
+
+        #[inline]
+        #[allow(clippy::too_many_arguments)]
+        #[target_feature(enable = $features)]
+        unsafe fn $body<const KIND: u32, const R: usize, const T: usize>(
+            w: &[u8],
+            first: usize,
+            x: &[X],
+            nb: usize,
+            token: usize,
+            out: &mut Rows<'_>,
+        ) {
+            let blocks = nb / 8;
+            let width = block_bytes(KIND);
+            let stride = blocks * width;
+            let low4 = _mm256_set1_epi8(15);
+            let zero = _mm256_setzero_si256();
+            let mut acc = [[_mm256_setzero_ps(); T]; R];
+            for blk in 0..blocks {
+                if blk + PREFETCH_BLOCKS < blocks {
+                    for r in 0..R {
+                        let at = (first + r) * stride + (blk + PREFETCH_BLOCKS) * width;
+                        for line in (0..width).step_by(64) {
+                            _mm_prefetch::<_MM_HINT_T0>(w.as_ptr().add(at + line).cast());
+                        }
+                    }
+                }
+                let xs: [&[X]; T] = std::array::from_fn(|t| {
+                    &x[(token + t) * nb + blk * 8..(token + t) * nb + blk * 8 + 8]
+                });
+                let mut group_sums = [_mm_setzero_si128(); T];
+                let mut lane_bias = [[zero; 8]; T];
+                for t in 0..T {
+                    if KIND == Q6K {
+                        for g in 0..8 {
+                            lane_bias[t][g] =
+                                q6_lane_bias(_mm256_load_si256(xs[t][g].q.as_ptr().cast()));
+                        }
+                    } else {
+                        group_sums[t] = group_sums16(xs[t]);
+                    }
+                }
+                for r in 0..R {
+                    let start = (first + r) * stride + blk * width;
+                    let raw = &w[start..start + width];
+                    let mut sumi = [zero; T];
+                    let d;
+                    let dmin;
+                    let mut mins_word = 0;
+                    if KIND == Q6K {
+                        d = half(raw, 208);
+                        dmin = 0.0;
+                        for pair in 0..4usize {
+                            let (q1, a0, a1) = q6_group(raw, 2 * pair);
+                            let (q2, b0, b1) = q6_group(raw, 2 * pair + 1);
+                            let scales = _mm256_set_epi64x(
+                                pair_scale(b1),
+                                pair_scale(a1),
+                                pair_scale(b0),
+                                pair_scale(a0),
+                            );
+                            for t in 0..T {
+                                let x1 = _mm256_load_si256(xs[t][2 * pair].q.as_ptr().cast());
+                                let x2 = _mm256_load_si256(xs[t][2 * pair + 1].q.as_ptr().cast());
+                                let p1 = $dot(lane_bias[t][2 * pair], q1, x1);
+                                let p2 = $dot(lane_bias[t][2 * pair + 1], q2, x2);
+                                let scaled = _mm256_madd_epi16(_mm256_packs_epi32(p1, p2), scales);
+                                sumi[t] = _mm256_add_epi32(sumi[t], scaled);
+                            }
+                        }
+                    } else {
+                        d = half(raw, 0);
+                        dmin = half(raw, 2);
+                        let scales;
+                        (scales, mins_word) = unpack_scales(raw);
+                        let qs = if KIND == Q5K { 48 } else { 16 };
+                        let scales16 = _mm_cvtepu8_epi16(_mm_cvtsi64_si128(scales as i64));
+                        let high_bits = if KIND == Q5K {
+                            _mm256_loadu_si256(raw.as_ptr().add(16).cast())
+                        } else {
+                            zero
+                        };
+                        for pair in 0..4usize {
+                            let packed =
+                                _mm256_loadu_si256(raw.as_ptr().add(qs + pair * 32).cast());
+                            let mut lo = _mm256_and_si256(packed, low4);
+                            let mut hi = _mm256_and_si256(_mm256_srli_epi16(packed, 4), low4);
+                            if KIND == Q5K {
+                                let one = _mm256_set1_epi8(1);
+                                let lo_bit = _mm256_and_si256(
+                                    _mm256_srl_epi16(high_bits, _mm_cvtsi32_si128((2 * pair) as i32)),
+                                    one,
+                                );
+                                let hi_bit = _mm256_and_si256(
+                                    _mm256_srl_epi16(high_bits, _mm_cvtsi32_si128((2 * pair + 1) as i32)),
+                                    one,
+                                );
+                                lo = _mm256_or_si256(lo, _mm256_slli_epi16(lo_bit, 4));
+                                hi = _mm256_or_si256(hi, _mm256_slli_epi16(hi_bit, 4));
+                            }
+                            let scale_vector = _mm256_broadcastsi128_si256(_mm_shuffle_epi8(
+                                scales16,
+                                scale_selector(pair),
+                            ));
+                            for t in 0..T {
+                                let x_lo = _mm256_load_si256(xs[t][2 * pair].q.as_ptr().cast());
+                                let x_hi = _mm256_load_si256(xs[t][2 * pair + 1].q.as_ptr().cast());
+                                let scaled = _mm256_madd_epi16(
+                                    _mm256_packs_epi32($dot(zero, lo, x_lo), $dot(zero, hi, x_hi)),
+                                    scale_vector,
+                                );
+                                sumi[t] = _mm256_add_epi32(sumi[t], scaled);
+                            }
+                        }
+                    }
+                    for t in 0..T {
+                        let scale = _mm256_set1_ps(d * xs[t][0].d);
+                        acc[r][t] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(sumi[t]), scale, acc[r][t]);
+                        if KIND != Q6K {
+                            acc[r][t] = _mm256_fnmadd_ps(
+                                min_correction(mins_word, group_sums[t]),
+                                _mm256_set1_ps(dmin * xs[t][0].d),
+                                acc[r][t],
+                            );
+                        }
+                    }
+                }
+            }
+            for t in 0..T {
+                for (r, y) in out.row(token + t).iter_mut().take(R).enumerate() {
+                    *y = hsum(acc[r][t]);
+                }
+            }
+        }
+    };
+}
+
+exact_stream_kernel!(
+    exact_stream_vnni,
+    exact_stream_body_vnni,
+    "avx2,fma,f16c,avxvnni",
+    dot_vnni
+);
+
+
+
+
 
 
 // ---------------------------------------------------------------------------------------------
@@ -2794,6 +3661,89 @@ mod tests {
                         (have - want).abs() <= 2e-4 * scale + 1e-4,
                         "rows {rows} cols {cols} batch {batch} token {t} row {r}: {have} vs {want}"
                     );
+                }
+            }
+        }
+    }
+
+    // The exact decoded panels must give every token the bits of the batch-one panel kernel
+    // (`panel_*` / `panel_extra_*` with one token), for every format and token count.
+    #[test]
+    fn exact_decoded_panels_give_each_token_its_batch_one_bits() {
+        use crate::cpu_selftest::{random_weights, Lcg};
+        if crate::cpu_kernels::isa() == "scalar" {
+            return;
+        }
+        let vnni = crate::cpu_kernels::isa() == "avx-vnni";
+        let mut rng = Lcg(0xe7a0);
+        for kind in [10u32, 11, 12, 13, 14, 23] {
+            if !vnni && matches!(kind, 12..=14) {
+                continue; // the AVX2 batch-one kernel is `gemv_avx2`, covered elsewhere
+            }
+            for blocks in [1usize, 3, 9] {
+                let cols = blocks * 256;
+                let rows = 9usize;
+                let weights = random_weights(kind, rows, cols, &mut rng);
+                for batch in [1usize, 2, 3, 5, 7, 11] {
+                    let x = rng.vector(batch * cols, 3.0);
+                    let packed = prepare(&x, cols, kind);
+                    let nb = cols / 32;
+                    // Reference: one token at a time through the batch-one panel kernel.
+                    let mut want = vec![0.0f32; batch * rows];
+                    for t in 0..batch {
+                        let mut one = vec![vec![0.0f32; rows]];
+                        crate::cpu_schedule::row_panels(&mut one, &[rows], 1, 4, || (), |_, _, first, out| {
+                            let valid = (rows - first).min(4);
+                            // SAFETY: features checked above; weights hold complete rows.
+                            unsafe {
+                                if matches!(kind, 12..=14) {
+                                    if vnni {
+                                        super::panel_vnni(&weights, kind, first, valid, &packed[t * nb..(t + 1) * nb], nb, 1, out);
+                                    } else {
+                                        super::panel_avx2(&weights, kind, first, valid, &packed[t * nb..(t + 1) * nb], nb, 1, out);
+                                    }
+                                } else if vnni {
+                                    super::panel_extra_vnni(&weights, kind, first, valid, &packed[t * nb..(t + 1) * nb], nb, 1, out);
+                                } else {
+                                    super::panel_extra_avx2(&weights, kind, first, valid, &packed[t * nb..(t + 1) * nb], nb, 1, out);
+                                }
+                            }
+                        });
+                        want[t * rows..(t + 1) * rows].copy_from_slice(&one[0]);
+                    }
+                    // Exact decoded panels over the whole batch in one dispatch.
+                    let aux = super::ExactAux::new(&[kind], &packed, nb);
+                    let mut have = vec![vec![0.0f32; batch * rows]];
+                    crate::cpu_schedule::row_panels(
+                        &mut have,
+                        &[rows],
+                        batch,
+                        4,
+                        || {
+                            (
+                                vec![super::EBlock::default(); 4 * super::EXACT_PANEL_BLOCKS],
+                                vec![[0.0f32; 8]; 4 * batch],
+                            )
+                        },
+                        |(panel, partial), _, first, out| {
+                            let valid = (rows - first).min(4);
+                            // SAFETY: features checked above; weights and packed activations complete.
+                            unsafe {
+                                for blk0 in (0..blocks).step_by(super::EXACT_PANEL_BLOCKS) {
+                                    let count = (blocks - blk0).min(super::EXACT_PANEL_BLOCKS);
+                                    super::decode_epanel(&weights, kind, (first, valid), blocks, (blk0, count), panel);
+                                    if vnni {
+                                        super::exact_decoded_vnni(kind, panel, &aux, valid, &packed, nb, batch, (blk0, count), partial, out);
+                                    } else {
+                                        super::exact_decoded_avx2(kind, panel, &aux, valid, &packed, nb, batch, (blk0, count), partial, out);
+                                    }
+                                }
+                            }
+                        },
+                    );
+                    for (i, (a, b)) in have[0].iter().zip(&want).enumerate() {
+                        assert_eq!(a.to_bits(), b.to_bits(), "kind {kind} blocks {blocks} batch {batch} cell {i}: {a} vs {b}");
+                    }
                 }
             }
         }

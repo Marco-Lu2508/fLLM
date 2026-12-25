@@ -51,24 +51,19 @@ their own tokens, and the same seed gives the same text whatever the load of the
 THIRD_PARTY.md); the advanced parts of that policy (cost learning stretches, lookup chained after an MTP window) are not
 ported.
 
-Measured on a CPU (Qwen2.5-0.5B-Instruct Q4_K_M, 4 threads, greedy, 200 tokens, output cache off, a fresh server per run, the four
-settings alternating with the order reversed every round, medians of six rounds, tokens per second):
+Measured on a CPU (Qwen2.5-0.5B-Instruct Q4_K_M, 4 threads, greedy, 200 tokens, output cache off, a fresh server per run, the
+settings alternating with the order reversed every round, medians of six rounds on a shared host, tokens per second):
 
-| Prompt | plain | suffix, policy off | suffix, policy | policy, `FLLM_SPEC_EXACT=0` |
+| Prompt | `--speculative off` | suffix, exact pass before the streaming kernels | suffix, exact pass now | suffix, `FLLM_SPEC_EXACT=0` |
 |---|---|---|---|---|
-| story | 52.5 | 50.5 | 52.8 | 54.3 |
-| new code | 49.0 | 44.6 | 48.3 | 48.0 |
-| edit given code | 66.9 | 68.1 | 65.1 | 100.3 |
+| story | 52.2 | 51.2 | 49.4 | 53.2 |
+| new code | 50.3 | 48.2 | 49.3 | 48.2 |
+| edit given code | 49.9 | 67.1 | 89.8 | 106.3 |
 
-So on this CPU the policy costs nothing where drafts do not help, and it gains nothing either: on text that repeats, the bit-exact
-verification pass uses up what the accepted drafts save (1.5 times plain without it). The greedy text was that of plain decoding in all
-exact runs.
-
-What exactness costs (Q4_K_M, a slower session with 24.3 ms for a plain step, fixed windows on the edit prompt, `FLLM_SPEC_POLICY=off`): a step of
-2 rows 50.7 ms exact against 45.2 ms with `FLLM_SPEC_EXACT=0`; 4 rows 96.4 against 74.9; 7 rows 160.0 against 96.8;
-11 rows 265.8 against 142.5. Exactness therefore costs 12 percent at 2 rows and 87 percent at 11 rows on this CPU:
-the longer the window, the more the bit-exact pass gives back. A pass that is limited by memory reads the weights once for all its rows,
-so the 10.9 single steps that 11 rows cost here are far from the possible speed.
+So text that repeats is written 1.8 times as fast as without speculation. Where drafts do not help the medians lie between 0.95 and 1.00
+of plain decoding, inside the spread of the single runs (46 to 71 tokens/s on the story). The text was that of plain decoding in all
+exact runs; with `FLLM_SPEC_EXACT=0` the story and the new code came out differently. An earlier version of this table called the
+default start of the server "plain". Suffix speculation is on by default there, so that table compared speculation with itself.
 
 ## On by default
 
@@ -180,10 +175,17 @@ then differs after that token, and the length with it.
 
 What the engine does now: the passes that verify draft tokens, and the re-run of the accepted prefix after a rejection, run with
 batch-invariant CPU kernels (`cpu_kernels::BatchInvariant`). With them every row of a pass gets exactly the bits it gets as the only
-row of a call: no prompt panels, the batch-one AVX2 kernel per token, the experts of one token at a time. Plain decoding is unchanged;
-it uses the single-token kernels already. `FLLM_SPEC_EXACT=0` switches this off (the prompt kernels are used, the text is then equal up
-to rounding only), `FLLM_BATCH_INVARIANT=1` keeps the invariant kernels for every call (a request then gives the same bits whatever
-else the server runs beside it, at the price of slower prompts).
+row of a call: no prompt panels, each token through the batch-one kernel's float order, the experts of one token at a time. Plain
+decoding is unchanged; it uses the single-token kernels already. `FLLM_SPEC_EXACT=0` switches this off (the prompt kernels are used,
+the text is then equal up to rounding only), `FLLM_BATCH_INVARIANT=1` keeps the invariant kernels for every call (a request then
+gives the same bits whatever else the server runs beside it, at the price of slower prompts).
+
+The cost of exactness used to be a whole second decoding: most projections of a small model fell below the row-block threshold,
+so every token streamed the weights again on its own dispatch. The exact kernels now read and unpack each block once per token
+group (up to four tokens share the unpacking in registers) and run one dispatch per projection, in the batch-one kernel's float
+order, so a token keeps its single-token bits while the weights are read once. This holds on AVX2 and AVX-VNNI hosts without
+AVX-512 kernels (`wide` off); with AVX-512 or on NEON the pass keeps the row blocks and the token loop. The experts of a
+verification pass still run one token at a time.
 
 Measured on a 10-thread AVX2 CPU (no AVX-VNNI, no AVX-512), tiny random models of 256 channels:
 
@@ -193,19 +195,25 @@ Measured on a 10-thread AVX2 CPU (no AVX-VNNI, no AVX-512), tiny random models o
 | Requests (12 per model, each alone, scripted drafts wrong at every position in turn) whose text changed | Qwen3.8-Flash-Next layout Q4_K_M 4 of 12, Llama Q4_K_M 1 of 12, Qwen3.5 Q2_K / Q4_K_M and Qwen3.8 F32 0 of 12 | 0 of 12 everywhere |
 | Projection kernels, token alone against the same token in a batch of 2 to 16 rows (22 formats) | F32, F16, BF16 from 4 rows, Q3_K from 4, Q2_K from 8, Q4_K / Q5_K / Q6_K from 2 differ; Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, the lattice IQ formats (IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S), IQ4_NL, IQ4_XS, MXFP4 and Q2_0 already agree | all agree |
 
-Cost of a 7-row verification pass in units of a 1-row step (one 4096-column projection of 320 MB, fastest of 25 runs, a shared build
-host, so the spread is about 30 %): Q4_K 2.1 before and 3.5 after, Q6_K 3.2 and 3.4, Q3_K 2.9 and 3.0, Q2_K 3.4 and 3.7, IQ3_XXS 2.5 and
-2.6, F32 1.7 and 1.3, BF16 2.2 and 2.1. Only Q4_K on a CPU without AVX-VNNI pays visibly (the batch-one kernel runs per token). On
-CPUs with AVX-VNNI or AVX-512 the batch-one and the streaming kernels are the same code, so no cost is expected there; that was not measured.
+Cost of a verification pass against the inexact one (one 4096-column projection of 320 MB, 4 threads, fastest of 25 runs, an
+AVX-VNNI host; the shared host moves single figures by about 10 %): a 7-row pass cost about as much as seven single tokens
+before (Q4_K 51 ms against 35 ms inexact, Q6_K 68 ms against 29 ms, Q4_0 82 ms against 44 ms). Now Q4_K costs 29 ms (0.85x
+inexact), Q6_K 26 ms (0.96x), Q5_K similar, Q3_K 43 ms (0.92x), Q2_K 65 ms (0.94x), IQ4_XS 49 ms (0.84x), Q4_0 55 ms (1.14x),
+Q5_0 42 ms (1.31x), Q8_0 28 ms (1.22x against its tile kernels; its exact panels predate this work), BF16 29 ms (2.0x against
+the 16-row prompt panel) and F32 18 ms (1.8x against its prompt panel). At 2 and 4 rows the exact pass is at or below the
+inexact one for the K formats; at 11 rows Q4_K still costs 1.4x inexact. The DRAM floor of the 320 MB projection at 24 GB/s
+is 13 ms; the inexact pass is itself compute bound (unpacking and dots), so the exact pass cannot beat it by reading less.
+Q4_K on a CPU without AVX-VNNI still pays: its batch-one kernel (`gemv_avx2`) sums in another order than the panel kernel, so
+the pass runs it per token over row blocks.
 
-An F32 verification pass now runs as one dispatch over four-row panels: every token still goes through the batch-one tile kernel, in
-the same order of sums, but each loaded weight vector serves all tokens of the call instead of one, so the weights of a row are read
-once per eight columns. This needs the four-row AVX2 tile to be the single-token path, so it applies to hosts without a 512-bit float
-kernel; with AVX-512 BW (or BF16 dot) the single-token call takes the wide kernel and the pass keeps the row blocks. On an AVX-VNNI host, seven rows of the 320 MB projection: 34.0 -> 25.0 ms (3.86x -> 2.80x of a one-row step).
-F16 and BF16 keep the row blocks: their time goes into converting every 16-bit value, so sharing the load bought nothing there
-(BF16 40.7 -> 42.7 ms, measured twice). `batched_float_panels_give_each_token_the_single_token_bits` compares the raw `f32` bits of
-every token against a single-token call, including a column count that is not a multiple of eight and a row tail, and its three
-mutations (fma replaced by mul+add, another reduction lane, fma in the scalar tail) each fail it.
+An F32, F16 or BF16 verification pass runs as one dispatch over four-row panels: every token still goes through the batch-one
+tile kernel, in the same order of sums, but each loaded weight vector serves up to six tokens of the call instead of one, so the
+weights of a row are read once per eight columns. This needs the four-row AVX2 tile to be the single-token path, so it applies to
+hosts without a 512-bit float kernel; with AVX-512 BW (or BF16 dot) the single-token call takes the wide kernel and the pass keeps
+the row blocks. On an AVX-VNNI host, seven rows of the 320 MB projection: F32 34.0 -> 25.0 ms (3.86x -> 2.80x of a one-row step);
+BF16 goes from the row blocks (39 ms) to 29 ms on the same tile. `batched_float_panels_give_each_token_the_single_token_bits`
+compares the raw `f32` bits of every token against a single-token call, including a column count that is not a multiple of eight
+and a row tail, and its three mutations (fma replaced by mul+add, another reduction lane, fma in the scalar tail) each fail it.
 
 End to end with speculation, Qwen2.5-0.5B-Instruct converted to F32 GGUF (`fllm-rs convert --outtype f32`), CPU, 2 threads,
 `--speculative suffix`, exact pass on, three alternating rounds of the old and the new binary over three prompts (plain decoding of
@@ -220,19 +228,18 @@ The greedy text of the two modes was equal in all 18 runs. The median ratio is t
 plain baseline that drifted by 17 % between the rounds); in the round whose plain baseline matched (9.5 to 9.8 tokens/s for both
 binaries), speculative decoding went 18.3/16.9/14.5 -> 23.7/24.9/23.4 tokens/s.
 
-Nothing was measured end to end with speculation on a real model in F16, BF16 or a quantized format; those keep the row blocks.
-
+End to end on Qwen2.5-0.5B Q4_K_M the edit prompt of the table above went from 67.1 to 89.8 tokens/s, with the text of plain decoding.
+A pass over five rows took 71 ms before and 39 ms now (inexact 34 ms).
 
 What this does not prove:
 
-* The check ran on the AVX2 tier only. The AVX-VNNI, AVX-512 (also the `avx512` build feature with its AMX and 16-row prompt GEMMs)
-  and NEON kernels are not tested for bit equality; for VNNI and AVX-512 the code reading says the streaming kernels do not depend on
-  the batch size below four rows, and the prompt kernels are skipped under the guard, but the figures are not measured. The test
-  `projection_kernels_give_a_token_the_same_bits_alone_and_in_a_batch` runs on whatever CPU runs the test suite and fails if a kernel
-  breaks the rule there.
+* Bit equality was checked on the AVX2 and the AVX-VNNI tier (22 formats, random shapes, 1 to 16 rows, 1 to 8 threads, activations at
+  the edges of their range). The AVX-512 (also the `avx512` build feature with its AMX and 16-row prompt GEMMs) and NEON kernels keep the
+  token loop; `an_exact_pass_equals_plain_decoding_for_any_shape_thread_count_and_activation` runs on whatever CPU runs the test suite
+  and fails if a kernel breaks the rule there.
 * Graphics-card backends (CUDA, HIP, Vulkan, Metal) keep their own verification kernels. Rounding differences between a one-row and
   a multi-row pass on a device are not removed, so on a device the text can differ from plain decoding on a near-tie.
-* No real checkpoint was run, in particular not the 76 GB `IQ3_XXS` file of the report. Attention over long contexts (the tests use
+* The only real checkpoint in this check is Qwen2.5-0.5B (Q4_K_M and F32), not the 76 GB `IQ3_XXS` file of the report. Attention over long contexts (the tests use
   at most 64 positions) and grammar-constrained requests are not covered by a bit-equality test.
 * A request that shares the server with others is only equal to its solo run when `FLLM_BATCH_INVARIANT=1` is set: plain
   decoding of several sequences in one pass uses the multi-row kernels too.
