@@ -91,7 +91,8 @@ impl RustDecoder {
         let err = |e: crate::backend::BackendError| e.to_string();
         let hidden = self.cfg.hidden;
         let out = scratch.acquire(rows * hidden * 4).map_err(err)?;
-        let narrow = stream.act_dtype().is_narrow();
+        let saved_act = stream.act_dtype();
+        let narrow = saved_act.is_narrow();
         let native_f16 = stream.act_dtype() == crate::backend::act_dtype::ActDtype::F16
             && fast.dp4a
             && fast.kinds.iter().all(|q| matches!(q.to_gguf_type_id(), 0x8000_0110..=0x8000_0112))
@@ -137,7 +138,10 @@ impl RustDecoder {
             };
             if narrow {
                 let mut os_wide = scratch.acquire(n * hidden * 4).map_err(err)?;
-                self.moe_device_rows(stream, scratch, layer_idx, dm, fast, dev, &xs, x_shared, &mut os_wide, n, decode, None, ext_chunk.as_ref())?;
+                let done = self.moe_device_rows(stream, scratch, layer_idx, dm, fast, dev, &xs, x_shared, &mut os_wide, n, decode, None, ext_chunk.as_ref());
+                // also after an error: the stream outlives this request, and the next one reads its activations in this type
+                stream.set_act_dtype(saved_act);
+                done?;
                 if n == rows {
                     let mut out_mut = out.slice(0, out.size).map_err(err)?;
                     stream.narrow_activations(&mut out_mut, &os_wide).map_err(err)?;
@@ -166,7 +170,8 @@ impl RustDecoder {
         Ok(Some(out))
     }
 
-    /// `moe_device` for one chunk of rows: the result goes to `out`.
+    /// `moe_device` for one chunk of rows: the result goes to `out`. On a stream with narrow activations `x` and `out` are FP32 unless every kernel of
+    /// the layer takes FP16 (`native_f16`); `x_shared` is always in the type of the stream (the shared expert and its gate read it).
     #[allow(clippy::too_many_arguments)]
     fn moe_device_rows(
         &self,
@@ -484,7 +489,7 @@ impl RustDecoder {
                     shared = Some(Self::gated_run(&mut **stream2, scratch, sh_mode, &ExpertSrc::Device(sh), x_shared, rows)?);
                     if let Some(g) = dev.shared_gate.as_ref() {
                         let mut scale = scratch.acquire(rows * 4).map_err(err)?;
-                        stream2.moe_gate_scale(&mut scale, x, g, rows, hidden).map_err(err)?;
+                        stream2.moe_gate_scale(&mut scale, x_shared, g, rows, hidden).map_err(err)?;
                         gate_scale = Some(scale);
                     }
                     stream.wait_stream(&mut **stream2).map_err(err)?;
@@ -492,7 +497,7 @@ impl RustDecoder {
                     shared = Some(Self::gated_run(stream, scratch, sh_mode, &ExpertSrc::Device(sh), x_shared, rows)?);
                     if let Some(g) = dev.shared_gate.as_ref() {
                         let mut scale = scratch.acquire(rows * 4).map_err(err)?;
-                        stream.moe_gate_scale(&mut scale, x, g, rows, hidden).map_err(err)?;
+                        stream.moe_gate_scale(&mut scale, x_shared, g, rows, hidden).map_err(err)?;
                         gate_scale = Some(scale);
                     }
                 }
@@ -500,7 +505,7 @@ impl RustDecoder {
                 shared = Some(Self::gated_run(stream, scratch, sh_mode, &ExpertSrc::Device(sh), x_shared, rows)?);
                 if let Some(g) = dev.shared_gate.as_ref() {
                     let mut scale = scratch.acquire(rows * 4).map_err(err)?;
-                    stream.moe_gate_scale(&mut scale, x, g, rows, hidden).map_err(err)?;
+                    stream.moe_gate_scale(&mut scale, x_shared, g, rows, hidden).map_err(err)?;
                     gate_scale = Some(scale);
                 }
             }
@@ -512,6 +517,11 @@ impl RustDecoder {
                     shared = Some(wide);
                 }
             }
+        }
+        // the experts wrote FP32 and the caller narrows the sum: a stream left in the narrow type would read these arrays as 16-bit values
+        let combine_wide = saved_act.is_narrow() && !native_f16;
+        if combine_wide {
+            stream.set_act_dtype(crate::backend::act_dtype::ActDtype::F32);
         }
         if let Some(extra) = latent_out.take() {
             // the routed result stays in the latent space; the shared expert joins after the up projection (`moe_device_latent`)
@@ -535,6 +545,9 @@ impl RustDecoder {
             stream
                 .moe_combine_ex(out, &y, (!cfg.input_scaled).then_some(&weights), shared.as_ref(), gate_scale.as_ref(), rows, k, hidden)
                 .map_err(err)?;
+        }
+        if combine_wide {
+            stream.set_act_dtype(saved_act);
         }
         temps.extend([ids, weights, y]);
         temps.extend(shared);

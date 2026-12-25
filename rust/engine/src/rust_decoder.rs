@@ -15,6 +15,8 @@ use std::sync::Arc;
 
 mod mla_latent;
 mod moe_device;
+#[cfg(test)]
+mod moe_narrow_tests;
 mod gemma;
 use gemma::{AltupGlobal, GemmaLayer, PleGlobal};
 // Tensor / pipeline / expert parallelism: sharding of the loaded layers and the collectives (docs/multi-gpu.md).
@@ -4175,6 +4177,22 @@ impl RustDecoder {
         eligibility(&shape)
             .or_else(|| self.layers.iter().any(|l| l.xielu.is_some()).then_some("xIELU activation"))
             .or_else(|| self.layers.iter().any(|l| matches!(&l.ffn, Ffn::Moe(m) if m.latent.is_some())).then_some("latent-space experts"))
+            .or_else(|| (self.groups > 1).then_some("grouped RMS norm"))
+            // the clamped activations of a dense layer or a shared expert have FP32 kernels only (routed experts run in FP32 on a narrow stream)
+            .or_else(|| {
+                self.layers
+                    .iter()
+                    .enumerate()
+                    .any(|(i, l)| {
+                        matches!(self.dense_glu_mode(i), Some(GluMode::Clamped(_) | GluMode::SwigluOai(..)))
+                            && match &l.ffn {
+                                Ffn::Moe(m) => m.shared.is_some(),
+                                Ffn::Gated { .. } => true,
+                                _ => false,
+                            }
+                    })
+                    .then_some("clamped gated activation")
+            })
     }
 
     /// `FLLM_ACT_DTYPE`: decide the activation type of the device pipeline and tell the backend before any weight is uploaded (BF16 needs BF16 scales
