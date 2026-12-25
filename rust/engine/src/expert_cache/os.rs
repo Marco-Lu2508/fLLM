@@ -38,6 +38,7 @@ mod imp {
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
     const SC_PAGESIZE: c_int = 29;
     const MADV_RANDOM: c_int = 1;
+    const MADV_SEQUENTIAL: c_int = 2;
     const MADV_WILLNEED: c_int = 3;
     #[cfg(any(target_os = "linux", target_os = "android"))]
     const MADV_PAGEOUT: c_int = 21;
@@ -68,6 +69,13 @@ mod imp {
         }
     }
 
+    pub fn sequential(ptr: usize, len: usize) -> bool {
+        match super::page_range(ptr, len, false) {
+            Some((p, l)) => advise(p, l, MADV_SEQUENTIAL),
+            None => false,
+        }
+    }
+
     pub fn random_access(ptr: usize, len: usize) -> bool {
         match super::page_range(ptr, len, false) {
             Some((p, l)) => advise(p, l, MADV_RANDOM),
@@ -90,19 +98,19 @@ mod imp {
         }
     }
 
-    /// Resident pages among the pages at the given addresses (`None` when the system call fails).
-    pub fn resident_pages(addrs: &[usize]) -> Option<usize> {
-        let page = page_size();
-        let mut count = 0;
-        for &a in addrs {
-            let mut state = 0u8;
-            // SAFETY: one page of a mapped range; `state` receives one byte.
-            if unsafe { mincore((a & !(page - 1)) as *mut c_void, page, &mut state) } != 0 {
-                return None;
-            }
-            count += usize::from(state & 1);
+    /// Residency of every page of `ptr..ptr + len` (rounded outward to whole pages): one byte per page, 1 when resident.
+    /// One `mincore` call for the whole range; `None` when the system call fails.
+    pub fn resident_bitmap(ptr: usize, len: usize) -> Option<Vec<u8>> {
+        let (start, total) = super::page_range(ptr, len, false)?;
+        let mut vec = vec![0u8; total / page_size()];
+        // SAFETY: `vec` has one byte per page of the range; `start..start+total` is inside the caller's mapping.
+        if unsafe { mincore(start as *mut c_void, total, vec.as_mut_ptr()) } != 0 {
+            return None;
         }
-        Some(count)
+        for b in &mut vec {
+            *b &= 1;
+        }
+        Some(vec)
     }
 
     pub fn process_read_bytes() -> Option<u64> {
@@ -151,6 +159,10 @@ mod imp {
         unsafe { PrefetchVirtualMemory(GetCurrentProcess(), 1, &mut range, 0) != 0 }
     }
 
+    pub fn sequential(ptr: usize, len: usize) -> bool {
+        will_need(ptr, len)
+    }
+
     pub fn random_access(_ptr: usize, _len: usize) -> bool {
         false
     }
@@ -163,17 +175,19 @@ mod imp {
         true
     }
 
-    pub fn resident_pages(addrs: &[usize]) -> Option<usize> {
-        let mut info: Vec<WorkingSetExInformation> = addrs
-            .iter()
-            .map(|&a| WorkingSetExInformation { virtual_address: (a & !4095) as *mut c_void, virtual_attributes: 0 })
-            .collect();
+    /// Residency of every page of `ptr..ptr + len` (the working set, not the file cache): one byte per page, 1 when
+    /// in the working set; `None` when the query fails. The caller that wants file-cache residency treats `None` as
+    /// resident, so a failed query never triggers a useless read.
+    pub fn resident_bitmap(ptr: usize, len: usize) -> Option<Vec<u8>> {
+        let (p, l) = super::page_range(ptr, len, false)?;
+        let page = super::page_size();
+        let mut info: Vec<WorkingSetExInformation> = (0..l / page).map(|i| WorkingSetExInformation { virtual_address: (p + i * page) as *mut c_void, virtual_attributes: 0 }).collect();
         if info.is_empty() {
-            return Some(0);
+            return Some(Vec::new());
         }
         // SAFETY: `info` is an array of PSAPI_WORKING_SET_EX_INFORMATION whose byte size is passed.
         let ok = unsafe { K32QueryWorkingSetEx(GetCurrentProcess(), info.as_mut_ptr().cast(), (info.len() * std::mem::size_of::<WorkingSetExInformation>()) as u32) };
-        (ok != 0).then(|| info.iter().filter(|i| i.virtual_attributes & 1 == 1).count())
+        (ok != 0).then(|| info.iter().map(|i| (i.virtual_attributes & 1) as u8).collect())
     }
 
     pub fn process_read_bytes() -> Option<u64> {
@@ -189,13 +203,16 @@ mod imp {
     pub fn will_need(_ptr: usize, _len: usize) -> bool {
         false
     }
+    pub fn sequential(_ptr: usize, _len: usize) -> bool {
+        false
+    }
     pub fn random_access(_ptr: usize, _len: usize) -> bool {
         false
     }
     pub fn evict(_ptr: usize, _len: usize) -> bool {
         false
     }
-    pub fn resident_pages(_addrs: &[usize]) -> Option<usize> {
+    pub fn resident_bitmap(_ptr: usize, _len: usize) -> Option<Vec<u8>> {
         None
     }
     pub fn process_read_bytes() -> Option<u64> {
@@ -203,7 +220,7 @@ mod imp {
     }
 }
 
-pub(super) use imp::{evict, page_size, process_read_bytes, random_access, resident_pages, will_need};
+pub(super) use imp::{evict, page_size, process_read_bytes, random_access, resident_bitmap, sequential, will_need};
 
 /// Bytes the process has read from storage so far (Linux `/proc/self/io`; `None` elsewhere).
 pub fn disk_read_bytes() -> Option<u64> {

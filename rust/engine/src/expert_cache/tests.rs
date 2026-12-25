@@ -4,7 +4,7 @@ use crate::tiny_models::{build_gguf, decode, scratch, Arch, Encoding, PROMPT};
 use crate::GgufModel;
 
 fn inline(budget: Budget) -> Options {
-    Options { budget, prefetch: true, demand: true, evict: true, random_access: true, inline: true }
+    Options { budget, prefetch: true, demand: true, evict: true, random_access: true, warm_start: false, table: TableMode::Auto, experts: ExpertRead::Auto, inline: true }
 }
 
 #[test]
@@ -193,3 +193,49 @@ fn lookup_tables_are_the_embeddings_a_token_reads_a_few_rows_of() {
     assert!(!is_lookup_table("token_embd.weight", false), "a tied embedding is the output head: every token reads all of it");
     assert!(!is_lookup_table("blk.0.ffn_up_exps.weight", true) && !is_lookup_table("output.weight", true));
 }
+
+/// The queued read of an unaligned part must land at the right file offset: the missing runs are relative to the
+/// page-rounded span, so the rounding is subtracted. (Found live on OLMoE: a queued read failed with a bogus
+/// offset and every queued byte was lost while the counters still claimed progress.)
+#[cfg(target_os = "linux")]
+#[test]
+fn queued_read_of_a_cold_unaligned_part_lands_right() {
+    use std::os::fd::AsRawFd;
+    extern "C" {
+        fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8;
+        fn posix_fadvise(fd: i32, off: i64, len: i64, advice: i32) -> i32;
+    }
+    let dir = scratch("queue-offset");
+    let path = dir.join("cold.bin");
+    let n = 8usize << 20;
+    let data: Vec<u8> = (0..n).map(|i| (i % 251) as u8).collect();
+    std::fs::write(&path, &data).unwrap();
+    let file = std::fs::File::open(&path).unwrap();
+    file.sync_all().unwrap();
+    unsafe { posix_fadvise(file.as_raw_fd(), 0, 0, 4) };
+    let map = unsafe { mmap(std::ptr::null_mut(), n, 1, 1, file.as_raw_fd(), 0) };
+    assert!(map as isize != -1);
+    // A part starting mid-page at file offset 11234 (page 2, +2594 inside it).
+    let part_off = 11234usize;
+    let part_len = 200_000usize;
+    let ptr = map as usize + part_off;
+    let page = os::page_size();
+    let rounding = ptr % page;
+    let missing = missing_runs(ptr, part_len);
+    assert!(!missing.is_empty(), "cold part must have missing runs");
+    // The queue's file offsets: off + (run_at - rounding). Every one must be inside the file, and the first
+    // must be the rounded-down start of the part's first page.
+    let file_at = |at: usize| (part_off as i64 + at as i64 - rounding as i64) as u64;
+    for &(at, len) in &missing {
+        assert!(file_at(at) >= (part_off - rounding) as u64, "run {at} lands before the part page");
+        assert!(file_at(at) + len as u64 <= n as u64, "run {at}+{len} past end of file");
+    }
+    assert_eq!(file_at(missing[0].0), (part_off - rounding) as u64, "first run starts at the part's first page");
+    // Read the missing runs through the shared buffered reader: the pages must be there afterwards.
+    let reader = crate::direct_read::DirectReader::shared(&path).unwrap();
+    let ranges: Vec<(u64, usize)> = missing.iter().map(|&(at, len)| (file_at(at), len)).collect();
+    reader.read_ranges(&ranges, &Arc::new(AtomicBool::new(false))).unwrap();
+    assert!(missing_runs(ptr, part_len).is_empty(), "part is resident after the queued read");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
