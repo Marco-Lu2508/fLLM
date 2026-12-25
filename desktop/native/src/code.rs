@@ -177,6 +177,14 @@ pub struct Call {
     pub kid: Option<Box<KidView>>,
     /// A computer tool's card: the pictures (`item.image`, `item.shot`).
     pub cu: Option<Box<CuView>>,
+    /// The media an MCP tool answered with (pictures, sound, files from the server's media
+    /// cache): drawn on the card, and the pictures forwarded to a vision model.
+    pub media: Vec<MediaItem>,
+    /// The fetched bytes of `media` (same order; `None` for a block that was not fetched or
+    /// is not a picture, e.g. after a session was restored). Not kept with the session.
+    pub media_bytes: Vec<Option<Vec<u8>>>,
+    /// A media picture is shown at full size (click toggles).
+    pub media_large: bool,
     /// The user opened or closed the card (`item.open`); `None` leaves it to `defaultOpen`.
     pub open: Option<bool>,
     /// *Show all* / *Show n more lines* was pressed (`item.expanded`).
@@ -424,6 +432,9 @@ pub enum Saved {
         /// A computer card whose screenshot was not kept (`c.gone` of the page).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         gone: bool,
+        /// The media of an MCP answer, by reference only (the cache of the server holds the bytes).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        media: Vec<MediaItem>,
     },
     Note { text: String },
     /// Kept with the session like the messages of the page are, so the review rounds survive it.
@@ -464,13 +475,14 @@ fn saved_call(c: &Call) -> Saved {
         agent: c.kid.as_ref().map(|k| k.agent_type.clone()),
         // screenshots are never written to the disk: they are large, and they show the screen
         gone: c.cu.as_ref().is_some_and(|v| v.image.is_some() || v.shot.is_some() || v.gone),
+        media: c.media.clone(),
     }
 }
 
 /// The call of a kept session (`kind` is the server's: the kinds of the window's own tools do
 /// not matter for a call that is over).
 fn restored_call(saved: Saved) -> Call {
-    let Saved::Call { id, name, args, permission, ok, output, sent, children, agent, gone } = saved else {
+    let Saved::Call { id, name, args, permission, ok, output, sent, children, agent, gone, media } = saved else {
         unreachable!("restored_call is given calls")
     };
     let description = serde_json::from_str::<Value>(&args)
@@ -489,7 +501,7 @@ fn restored_call(saved: Saved) -> Call {
             })
             .collect(),
     }));
-    Call { id, name, args, permission: Permission::parse(&permission), kind: ToolKind::Server, state: CallState::Done { ok, output }, auto_note: None, check: None, sent, kid, cu: gone.then(|| Box::new(CuView { gone: true, ..Default::default() })), open: None, expanded: false }
+    Call { id, name, args, permission: Permission::parse(&permission), kind: ToolKind::Server, state: CallState::Done { ok, output }, auto_note: None, check: None, sent, kid, cu: gone.then(|| Box::new(CuView { gone: true, ..Default::default() })), media, media_bytes: Vec::new(), media_large: false, open: None, expanded: false }
 }
 
 fn todo_saved(t: &Todo) -> crate::sessions::SavedTodo {
@@ -624,6 +636,10 @@ pub enum CodeMsg {
     Approve(String),
     Deny(String),
     ToolDone(String, Result<String, String>),
+    /// An MCP tool answered: text with its media (pictures, sound, files).
+    McpDone(String, Result<(String, Vec<MediaItem>), String>),
+    /// The bytes of one media block were fetched for its card.
+    McpBytes { call: String, index: usize, bytes: Option<Vec<u8>> },
     SetMode(Mode),
     Undo(Option<u64>),
     Undone(Result<String, String>),
@@ -660,6 +676,10 @@ pub enum CodeMsg {
     /// The header of a card was pressed (`item.open`), or *Show all* / *Show n more lines* (`item.expanded`).
     ToggleCard(String),
     ExpandCard(String),
+    /// A media picture of a card was clicked: full size or scaled back.
+    MediaToggle(String),
+    /// *Save* under a media block: the bytes go to the downloads folder.
+    MediaSave(String, usize),
     /// The browser panel.
     Br(BrMsg),
     /// The sessions, the rewind and the compaction (row 79) and the blocks of the side that go with them.
@@ -1429,19 +1449,90 @@ pub async fn fetch_context(base: String) -> Result<Context, String> {
     call(&base, reqwest::Method::POST, "/api/studio/agent/instructions", Some(json!({}))).await.map(|v| parse_context(&v))
 }
 
-/// A tool of an MCP server: its answer is text, or an error.
-pub async fn call_mcp(base: String, server: String, tool: String, args: Value) -> Result<String, String> {
+/// One media block of an MCP tool's answer, as the server's cache names it (`media` of
+/// `/api/studio/mcp/call`). `url` is the server's `/tool-media/<sha>.<ext>` route; the bytes
+/// are fetched for the card and, for a picture, sent to a vision model as that route (the
+/// server resolves it from its cache). Kept with the session by ref only.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct MediaItem {
+    pub kind: String,
+    pub mime: String,
+    #[serde(default)]
+    pub bytes: u64,
+    #[serde(default)]
+    pub width: u64,
+    #[serde(default)]
+    pub height: u64,
+    pub url: String,
+    #[serde(default)]
+    pub sha256: String,
+}
+
+impl MediaItem {
+    /// The file a *Save* writes (bytes as the cache holds them).
+    pub fn file_name(&self) -> String {
+        format!("mcp-media-{}{}", &self.sha256[..self.sha256.len().min(12)], self.url.rsplit('.').next().map_or_else(String::new, |e| format!(".{e}")))
+    }
+
+    /// The words of the card under a picture.
+    pub fn picture_line(&self) -> String {
+        format!("Picture ({} x {}, {} bytes)", self.width, self.height, self.bytes)
+    }
+
+    /// The words of the card for sound or another file (name and size, with a download).
+    pub fn file_line(&self) -> String {
+        let what = if self.mime.starts_with("audio/") { "Audio" } else if self.mime == "application/pdf" { "PDF" } else { "File" };
+        format!("{what} ({} bytes)", self.bytes)
+    }
+
+    /// The drawable handle and the data URL a vision model is sent, from fetched bytes.
+    pub fn picture(&self, bytes: &[u8]) -> (iced::widget::image::Handle, String) {
+        (
+            iced::widget::image::Handle::from_bytes(bytes.to_vec()),
+            format!("data:{};base64,{}", self.mime, base64::Engine::encode(&base64::engine::general_purpose::STANDARD, bytes)),
+        )
+    }
+}
+
+/// A tool of an MCP server: its answer is text with its media, or an error.
+pub async fn call_mcp(base: String, server: String, tool: String, args: Value) -> Result<(String, Vec<MediaItem>), String> {
     let v = call(&base, reqwest::Method::POST, "/api/studio/mcp/call", Some(json!({"server": server, "name": tool, "arguments": args}))).await?;
     let content = match v.get("content") {
         Some(Value::String(s)) => s.clone(),
         Some(Value::Null) | None => String::new(),
         Some(other) => other.to_string(),
     };
+    let media: Vec<MediaItem> = v.get("media").and_then(Value::as_array).map_or_else(Vec::new, |items| {
+        items
+            .iter()
+            .filter_map(|m| {
+                Some(MediaItem {
+                    kind: m.get("kind")?.as_str()?.to_owned(),
+                    mime: m.get("mime")?.as_str()?.to_owned(),
+                    bytes: m.get("bytes").and_then(Value::as_u64).unwrap_or(0),
+                    width: m.get("width").and_then(Value::as_u64).unwrap_or(0),
+                    height: m.get("height").and_then(Value::as_u64).unwrap_or(0),
+                    url: m.get("url")?.as_str()?.to_owned(),
+                    sha256: m.get("sha256").and_then(Value::as_str).unwrap_or_default().to_owned(),
+                })
+            })
+            .collect()
+    });
     if v.get("is_error").and_then(Value::as_bool) == Some(true) {
         Err(if content.is_empty() { "The tool failed.".into() } else { content })
     } else {
-        Ok(content)
+        Ok((content, media))
     }
+}
+
+/// The bytes of one cached media block over the server's `/tool-media/` route (the same key
+/// rule as every other route; `None` when the block is gone or not ours to read).
+pub async fn fetch_media_bytes(base: String, url: String) -> Option<Vec<u8>> {
+    let resp = reqwest::Client::new().get(format!("{base}{url}")).send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    resp.bytes().await.ok().map(|b| b.to_vec())
 }
 
 pub async fn fetch_changes(base: String) -> Result<Vec<Change>, String> {
@@ -2041,6 +2132,18 @@ impl CodeState {
                             wire.push(WireMessage::with_parts("user", text, parts));
                         }
                     }
+                    // pictures an MCP tool answered with: to a vision model as a user message
+                    // with the cache refs (the server resolves them); a model without vision
+                    // gets the tool text, which already names each picture's route
+                    if self.vision {
+                        let pics: Vec<&MediaItem> = calls.iter().flat_map(|c| c.media.iter().filter(|m| m.kind == "image")).collect();
+                        if !pics.is_empty() {
+                            let text = pics.iter().map(|m| format!("[{} {}]", "picture from a tool", m.url)).collect::<Vec<_>>().join("\n");
+                            let mut parts = vec![json!({ "type": "text", "text": text.clone() })];
+                            parts.extend(pics.iter().map(|m| json!({ "type": "image_url", "image_url": { "url": m.url } })));
+                            wire.push(WireMessage::with_parts("user", text, parts));
+                        }
+                    }
                     i += calls.len();
                 }
                 Item::Call(_) => {}
@@ -2148,6 +2251,9 @@ impl CodeState {
         let call = Call {
             kid: None,
             cu: None,
+            media: Vec::new(),
+            media_bytes: Vec::new(),
+            media_large: false,
             open: None,
             expanded: false,
             id: id.clone(),
@@ -2191,6 +2297,9 @@ impl CodeState {
             sent: None,
             kid: None,
             cu: None,
+            media: Vec::new(),
+            media_bytes: Vec::new(),
+            media_large: false,
             open: None,
             expanded: false,
         }));
@@ -2568,7 +2677,7 @@ impl CodeState {
                 if let Some(c) = self.call_mut(&id) {
                     c.state = CallState::Running;
                 }
-                Task::perform(call_mcp(base, server, tool, args), move |r| Message::Code(CodeMsg::ToolDone(id.clone(), r)))
+                Task::perform(call_mcp(base, server, tool, args), move |r| Message::Code(CodeMsg::McpDone(id.clone(), r)))
             }
             // a task starts in `finish_round`, where the window's model and settings are at hand
             ToolKind::Task => Task::none(),
@@ -2798,7 +2907,7 @@ impl CodeState {
             let waiting = state == CallState::Pending;
             let tool_name = p.name.clone();
             let activity = (permission == Permission::Computer && matches!(state, CallState::Pending | CallState::Running)).then_some(waiting);
-            self.items.push(Item::Call(Call { id: id.clone(), name: p.name, args: p.args, permission, kind, state, auto_note, check: None, sent, kid: None, cu, open: None, expanded: false }));
+            self.items.push(Item::Call(Call { id: id.clone(), name: p.name, args: p.args, permission, kind, state, auto_note, check: None, sent, kid: None, cu, media: Vec::new(), media_bytes: Vec::new(), media_large: false, open: None, expanded: false }));
             if let Some(waiting) = activity {
                 self.computer_activity(&id, waiting);
             }
@@ -3062,6 +3171,32 @@ impl CodeState {
             CodeMsg::ExpandCard(id) => {
                 if let Some(c) = self.call_mut(&id) {
                     c.expanded = true;
+                }
+                Task::none()
+            }
+            CodeMsg::MediaToggle(id) => {
+                if let Some(c) = self.call_mut(&id) {
+                    c.media_large = !c.media_large;
+                }
+                Task::none()
+            }
+            CodeMsg::MediaSave(id, index) => {
+                let saved = self
+                    .call_mut(&id)
+                    .and_then(|c| {
+                        let item = c.media.get(index)?.clone();
+                        let bytes = c.media_bytes.get(index).cloned().flatten()?;
+                        Some((item, bytes))
+                    })
+                    .map(|(item, bytes)| {
+                        let dir = crate::chatlist::export_dir();
+                        let _ = std::fs::create_dir_all(&dir);
+                        std::fs::write(dir.join(item.file_name()), &bytes)
+                    });
+                if let Some(Err(e)) = saved {
+                    self.pending_toast = Some(format!("The file could not be saved: {e}"));
+                } else if saved.is_some() {
+                    self.pending_toast = Some("Saved to your downloads.".to_string());
                 }
                 Task::none()
             }
@@ -3607,6 +3742,51 @@ impl CodeState {
                     self.computer.busy.clear();
                 }
                 self.continue_if_done(env)
+            }
+            CodeMsg::McpDone(id, result) => {
+                let (media, ok) = {
+                    let Some(c) = self.call_mut(&id) else { return Task::none() };
+                    if !matches!(c.state, CallState::Running) {
+                        return Task::none();
+                    }
+                    match result {
+                        Ok((output, media)) => {
+                            c.media_bytes = vec![None; media.len()];
+                            c.media = media.clone();
+                            c.state = CallState::Done { ok: true, output };
+                            (media, true)
+                        }
+                        Err(output) => {
+                            c.state = CallState::Done { ok: false, output };
+                            (Vec::new(), false)
+                        }
+                    }
+                };
+                let mut tasks = Vec::new();
+                if ok {
+                    // fetch the pictures for the card (the server's media route, same key rule)
+                    let base = env.base.to_string();
+                    for (index, item) in media.iter().enumerate() {
+                        if item.kind == "image" {
+                            let call_id = id.clone();
+                            let url = item.url.clone();
+                            tasks.push(Task::perform(fetch_media_bytes(base.clone(), url), move |bytes| {
+                                Message::Code(CodeMsg::McpBytes { call: call_id.clone(), index, bytes })
+                            }));
+                        }
+                    }
+                }
+                tasks.push(self.continue_if_done(env));
+                Task::batch(tasks)
+            }
+            CodeMsg::McpBytes { call, index, bytes } => {
+                if let Some(c) = self.call_mut(&call) {
+                    if c.media_bytes.len() <= index {
+                        c.media_bytes.resize_with(index + 1, || None);
+                    }
+                    c.media_bytes[index] = bytes;
+                }
+                Task::none()
             }
             CodeMsg::ToolDone(id, result) => {
                 let (changed, name, args, reply, ok) = {
@@ -4516,7 +4696,7 @@ impl CodeState {
             let run_now = state == CallState::Running;
             let waiting = state == CallState::Pending;
             let tool_name = p.name.clone();
-            let call = Call { id: id.clone(), name: p.name, args: p.args, permission, kind, state, auto_note, check: None, sent, kid: None, cu: None, open: None, expanded: false };
+            let call = Call { id: id.clone(), name: p.name, args: p.args, permission, kind, state, auto_note, check: None, sent, kid: None, cu: None, media: Vec::new(), media_bytes: Vec::new(), media_large: false, open: None, expanded: false };
             if let Some(view) = self.call_mut(call_id).and_then(|c| c.kid.as_mut()) {
                 view.items.push(KidItem::Call(Box::new(call)));
             }
@@ -4752,6 +4932,49 @@ fn call_card<'a>(t: Tokens, c: &'a Call) -> Element<'a, Message> {
         if let Some(picture) = computer_body(t, c, &args) {
             body = body.push(picture);
         }
+    }
+    if open && !c.media.is_empty() {
+        // the media of an MCP answer: pictures scaled (a click shows them full-size) with
+        // *Save*; sound and other files by name and size with *Save*
+        let mut block = column![].spacing(6);
+        for (index, item) in c.media.iter().enumerate() {
+            let bytes = c.media_bytes.get(index).cloned().flatten();
+            if item.kind == "image" {
+                if let Some(bytes) = &bytes {
+                    let (handle, _) = item.picture(bytes);
+                    let picture = if c.media_large {
+                        iced::widget::image(handle).content_fit(iced::ContentFit::Contain)
+                    } else {
+                        iced::widget::image(handle).width(320).height(240).content_fit(iced::ContentFit::Contain)
+                    };
+                    let clickable = button(picture).on_press(Message::Code(CodeMsg::MediaToggle(c.id.clone()))).padding(0).style(theme::ghost_button(t));
+                    block = block.push(
+                        column![
+                            clickable,
+                            row![
+                                text(item.picture_line()).size(12).color(t.muted).width(Length::Fill),
+                                button(text("Save").size(12)).on_press(Message::Code(CodeMsg::MediaSave(c.id.clone(), index))).padding([2, 8]).style(theme::ghost_button(t)),
+                            ]
+                            .spacing(8)
+                            .align_y(Alignment::Center),
+                        ]
+                        .spacing(4),
+                    );
+                } else {
+                    block = block.push(text(format!("{} (not fetched)", item.picture_line())).size(12).color(t.muted));
+                }
+            } else {
+                block = block.push(
+                    row![
+                        text(format!("{} — {}", item.file_name(), item.file_line())).size(12).color(t.muted).width(Length::Fill),
+                        button(text("Save").size(12)).on_press_maybe(bytes.is_some().then(|| Message::Code(CodeMsg::MediaSave(c.id.clone(), index)))).padding([2, 8]).style(theme::ghost_button(t)),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                );
+            }
+        }
+        body = body.push(container(block).padding(8).width(Length::Fill).style(theme::inset(t)));
     }
     if c.state == CallState::Pending && c.kind == ToolKind::Ask {
         let question = args.get("question").and_then(Value::as_str).unwrap_or("The agent has a question.").to_string();
