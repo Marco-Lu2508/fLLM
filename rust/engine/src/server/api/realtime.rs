@@ -64,13 +64,15 @@ fn now_ms() -> u64 {
 
 /// One registered recogniser/voice implementation. `factory` builds a fresh
 /// per-session worker (workers are not shared between conversations).
+/// Builds one worker per session; `sink` reports pieces back to that
+/// session's actor (the builders' ASR/TTS crates call it from their
+/// job threads).
+pub type VoiceFactory = Arc<dyn Fn(&SessionConfig, Arc<dyn WorkerSink>) -> Box<dyn VoiceWorker> + Send + Sync>;
+
 #[allow(dead_code)]
 pub struct VoiceImpl {
     pub name: String,
-    /// Builds one worker per session; `sink` reports pieces back to that
-    /// session's actor (the builders' ASR/TTS crates call it from their
-    /// job threads).
-    pub factory: Arc<dyn Fn(&SessionConfig, Arc<dyn WorkerSink>) -> Box<dyn VoiceWorker> + Send + Sync>,
+    pub factory: VoiceFactory,
     /// Bytes the implementation expects to load (counted before loading).
     pub memory_bytes: u64,
 }
@@ -348,6 +350,8 @@ fn tools_value(tools: &[fllm_audio::realtime::ToolDef], choice: Option<&Value>) 
 
 /// Splits one generated text stream into visible content and tool calls,
 /// through the same reasoning/tool parsers as chat completions.
+type ToolCallParts = (String, String, String);
+
 struct ReplySplitter {
     reasoning: ReasoningSpec,
     tools: crate::tools::ToolSpec,
@@ -366,7 +370,7 @@ impl ReplySplitter {
     }
 
     /// Feeds the full text so far; returns (new visible text, new calls).
-    fn feed(&mut self, full: &str, done: bool, prefix: &str) -> Result<(String, Vec<(String, String, String)>), String> {
+    fn feed(&mut self, full: &str, done: bool, prefix: &str) -> Result<(String, Vec<ToolCallParts>), String> {
         let held = hold_incomplete_utf8(full, done).to_owned();
         let content_view = self.reasoning.split_views(&held, done).content;
         let (visible, calls) = self.tools.parse_reply(&content_view, done, prefix)?;
@@ -1047,8 +1051,7 @@ async fn run_session(
     let (in_tx, mut in_rx) = tokio_mpsc::channel::<Inbound>(INBOUND_CAPACITY);
     let salt = session_salt(&session_id);
     let sink = Arc::new(ActorSink { tx: in_tx.clone() });
-    let mut config = SessionConfig::default();
-    config.model = Some(state.model_name.clone());
+    let config = SessionConfig { model: Some(state.model_name.clone()), ..SessionConfig::default() };
     let llm = EngineLlm::with_config(state.clone(), llm_sender(&in_tx), sink.clone(), salt, caller.clone(), config.clone());
     let llm_config_handle = llm.config_handle();
     let sink_dyn: Arc<dyn WorkerSink> = sink.clone();

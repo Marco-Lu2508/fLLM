@@ -2952,7 +2952,7 @@ mod realtime_tests {
         let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../audio/tests/fixtures/silero_speech_in.bin");
         let raw = std::fs::read(&path).expect("silero speech fixture");
-        raw.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect()
+        raw.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect()
     }
 
     fn to_pcm16_b64(samples: &[f32]) -> String {
@@ -2987,7 +2987,7 @@ mod realtime_tests {
         }
         fn start_tts(&mut self, job: fllm_audio::realtime::JobId, text: &str, cancel: &fllm_audio::realtime::CancelToken) -> Result<(), String> {
             self.tts_started.fetch_add(1, Ordering::Relaxed);
-            let total = (text.chars().count().max(1) * self.ms_per_char * 24) as usize;
+            let total = text.chars().count().max(1) * self.ms_per_char * 24;
             let chunk = 480usize;
             let mut sent = 0usize;
             while sent < total {
@@ -3164,9 +3164,9 @@ mod realtime_tests {
         }
         let events = collect_until(&mut ws, "response.done", Duration::from_secs(60)).await;
         let kinds: Vec<&str> = events.iter().map(|e| e["type"].as_str().unwrap_or("?")).collect();
-        assert!(kinds.iter().any(|k| *k == "input_audio_buffer.speech_started"), "no speech_started in {kinds:?}");
-        assert!(kinds.iter().any(|k| *k == "input_audio_buffer.committed"), "no committed in {kinds:?}");
-        assert!(kinds.iter().any(|k| *k == "response.output_audio.delta"), "no audio out in {kinds:?}");
+        assert!(kinds.contains(&"input_audio_buffer.speech_started"), "no speech_started in {kinds:?}");
+        assert!(kinds.contains(&"input_audio_buffer.committed"), "no committed in {kinds:?}");
+        assert!(kinds.contains(&"response.output_audio.delta"), "no audio out in {kinds:?}");
         let _ = ws.send(tokio_tungstenite::tungstenite::Message::Close(None)).await;
         server.shutdown().await.unwrap();
         api::realtime::clear_registry();
