@@ -1719,6 +1719,9 @@ fn run_device_sample(stream: &mut dyn crate::backend::Stream, logits: &crate::ba
 
 pub struct RustDecoder {
     mtp: Option<MtpProjection>,
+    /// The hyper-connection NextN block loaded for MTP drafting (Qwen3.8-Flash-Next): when present,
+    /// `forward_mtp_hidden` runs it instead of the single-stream block.
+    q4_mtp: Option<qwen4::Qwen4Mtp>,
     /// Owner of the expert cache tables of the MoE layers (keeps the read-ahead thread alive).
     expert_cache: Option<crate::expert_cache::ExpertCache>,
     cfg: ModelConfig,
@@ -2268,6 +2271,26 @@ impl RustDecoder {
         }
     }
 
+    /// Load the hyper-connection NextN block (in-file or sidecar `mtp_file`) as the MTP draft decoder.
+    pub(crate) fn load_mtp_q4(model: &GgufModel, source: &MappedGguf, device: &str) -> Result<Self, String> {
+        let _ = device;
+        let (mut decoder, block) = Self::load_q4_mtp(model, source)?;
+        decoder.q4_mtp = Some(block);
+        Ok(decoder)
+    }
+
+    /// Load the MTP draft decoder, taking the NextN block from `source` when given (a separate sidecar file)
+    /// and from the model file otherwise.
+    pub(crate) fn load_mtp_mapped(model: &GgufModel, source: Option<&MappedGguf>, device: &str) -> Result<Self, String> {
+        if let Some(source) = source {
+            if Self::q4_mtp_block(source, model.config().layers).is_none() {
+                return Err("MTP: the named --mtp-file carries no Qwen3.8 NextN block (no blk.N.nextn.hc_head_down.weight)".into());
+            }
+            return Self::load_mtp_q4(model, source, device);
+        }
+        Self::load_mtp(model, device)
+    }
+
     pub(crate) fn load_mtp(model: &GgufModel, device: &str) -> Result<Self, String> {
         let arch = model.config().arch.as_str();
         if model.is_stateful() && !Self::mtp_supports_stateful(arch) {
@@ -2283,7 +2306,28 @@ impl RustDecoder {
         }
         let map = model.mapping();
         let canonical = "blk.0.nextn";
-        let appended = format!("blk.{}.nextn", model.config().layers);
+        // A Qwen3.8-Flash-Next NextN block (in-file after the trunk, or a separate sidecar named with
+        // `--mtp-file`) is a hyper-connection layer: run it through the Qwen4 block loader instead of the
+        // single-stream path below.
+        if Self::q4_mtp_block(map, model.config().layers).is_some() {
+            return Self::load_mtp_q4(model, map, device);
+        }
+        let trunk_nextn = format!("blk.{}.nextn", model.config().layers);
+        let phys_nextn = {
+            let meta = &map.index().metadata;
+            let phys: u64 = meta
+                .get(&format!("{arch}.block_count"))
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(model.config().layers as u64);
+            format!("blk.{}.nextn", phys.saturating_sub(1))
+        };
+        let appended = if has_tensor(map, &format!("{trunk_nextn}.eh_proj.weight")) {
+            trunk_nextn.clone()
+        } else if has_tensor(map, &format!("{phys_nextn}.eh_proj.weight")) {
+            phys_nextn.clone()
+        } else {
+            trunk_nextn.clone()
+        };
         let prefix = if has_tensor(map, &format!("{canonical}.eh_proj.weight")) {
             canonical
         } else {
@@ -3241,6 +3285,7 @@ impl RustDecoder {
             ngram,
             ngram_store: std::sync::Mutex::new(NgramStore::default()),
             mtp,
+            q4_mtp: None,
             expert_cache,
             profile: std::env::var_os("FLLM_RUST_PROFILE").is_some(),
             embedding,
@@ -12122,7 +12167,9 @@ impl RustDecoder {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn forward_mtp(
+    /// As `forward_mtp`, plus the output hidden row of the last row (the post-norm state its logits came from): the
+    /// hidden input of the next autoregressive MTP draft step.
+    pub(crate) fn forward_mtp_hidden(
         &self,
         ids: &[i64],
         hidden: &[f32],
@@ -12130,7 +12177,34 @@ impl RustDecoder {
         tables: &[i64],
         key: &mut [u16],
         value: &mut [u16],
-    ) -> Result<Vec<f32>, String> {
+    ) -> Result<(Vec<f32>, Vec<f32>), String> {
+        if let Some(block) = &self.q4_mtp {
+            // Hyper-connection block: `hidden` carries hc stream rows per token (the block's own output rows of
+            // the previous step, flattened); a collapsed row of `hidden` width per token is broadcast to the
+            // streams, which is how the warmup starts. The returned rows are the block's streams, so a chain
+            // feeds its own streams on, exactly as the single-stream block feeds its hidden row.
+            let hc = self.cfg.qwen4.as_ref().map(|q| q.hc).unwrap_or(1);
+            let h = self.cfg.hidden;
+            if ids.is_empty() || hidden.iter().any(|v| !v.is_finite()) {
+                return Err("invalid MTP hidden-state batch".into());
+            }
+            let streams: Vec<f32> = if hidden.len() == ids.len() * h {
+                let mut s = vec![0.0f32; ids.len() * hc * h];
+                for (r, row) in hidden.chunks_exact(h).enumerate() {
+                    for n in 0..hc {
+                        s[(r * hc + n) * h..(r * hc + n + 1) * h].copy_from_slice(row);
+                    }
+                }
+                s
+            } else if hidden.len() == ids.len() * hc * h {
+                hidden.to_vec()
+            } else {
+                return Err("invalid MTP hidden-state batch".into());
+            };
+            let (logits, out) = self.forward_q4_mtp(block, ids, &streams, lengths, tables, key, value)?;
+            let last = (ids.len() - 1) * hc * h;
+            return Ok((logits, out[last..].to_vec()));
+        }
         let mtp = self.mtp.as_ref().ok_or("decoder is not an MTP block")?;
         if ids.is_empty()
             || hidden.len() != ids.len() * self.cfg.hidden
@@ -12156,7 +12230,8 @@ impl RustDecoder {
             .enumerate()
             .map(|(i, x)| (i, x.to_vec()))
             .collect();
-        self.forward_with_embeddings(
+        let mut capture = Vec::new();
+        let logits = self.forward_with_hidden(
             ids,
             lengths,
             tables,
@@ -12165,7 +12240,15 @@ impl RustDecoder {
             &[ids.len() - 1],
             false,
             &overrides,
-        )
+            Some(&mut capture),
+        )?;
+        let h = self.cfg.hidden;
+        let last_hidden = if capture.len() == ids.len() * h {
+            capture[(ids.len() - 1) * h..].to_vec()
+        } else {
+            Vec::new()
+        };
+        Ok((logits, last_hidden))
     }
 }
 

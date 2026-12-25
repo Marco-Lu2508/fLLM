@@ -2761,9 +2761,17 @@ impl Plan {
                 }
             }
         };
+        // The block's RMS norms are the trunk norm family: where the trunk stores `1 + w`
+        // (Qwen3Next/Gemma), enorm/hnorm/shared_head_norm must carry the same offset, or the
+        // block reads centred-around-zero multipliers and never accepts a draft.
+        let add = if matches!(target, "enorm.weight" | "hnorm.weight" | "shared_head_norm.weight") {
+            self.norm_add
+        } else {
+            0.0
+        };
         Ok(Mapped::Tensor {
             name: format!("blk.{idx}.nextn.{target}"),
-            add: 0.0,
+            add,
         })
     }
 
@@ -3415,6 +3423,37 @@ mod tests {
             assert_eq!(plan.map(source).unwrap(), Mapped::Tensor { name:"blk.0.nextn.attn_q.weight".into(), add:0.0 });
         }
         assert_eq!(plan.map("model.layers.4.shared_head.norm.weight").unwrap(), Mapped::Tensor { name:"blk.0.nextn.shared_head_norm.weight".into(), add:0.0 });
+    }
+
+    /// The NextN block's RMS norms (enorm, hnorm, shared_head_norm) are the same norm family as the
+    /// trunk's: where the trunk applies the `+1` weight offset (Qwen3Next/Gemma), the block's norms
+    /// must carry it too, or the block's input projection and head read centred-around-zero weights
+    /// and no draft is ever accepted (measured on a converted real Qwen3.5-0.8B checkpoint).
+    #[test]
+    fn nextn_norms_carry_the_trunk_norm_offset() {
+        for arch in ["qwen3_5"] {
+            let mut config = base(arch);
+            // The Qwen3Next plan reads the linear-attention geometry.
+            config["linear_key_head_dim"] = json!(16);
+            config["linear_value_head_dim"] = json!(16);
+            config["linear_num_key_heads"] = json!(2);
+            config["linear_num_value_heads"] = json!(2);
+            config["linear_conv_kernel_dim"] = json!(4);
+            config["ssm_state_size"] = json!(8);
+            let plan = Plan::from_config(&config).unwrap();
+            assert_eq!(plan.norm_add, 1.0, "{arch} trunk norms carry +1");
+            for (source, target) in [
+                ("mtp.pre_fc_norm_embedding.weight", "blk.0.nextn.enorm.weight"),
+                ("mtp.pre_fc_norm_hidden.weight", "blk.0.nextn.hnorm.weight"),
+                ("mtp.norm.weight", "blk.0.nextn.shared_head_norm.weight"),
+            ] {
+                assert_eq!(
+                    plan.map(source).unwrap(),
+                    Mapped::Tensor { name: target.into(), add: 1.0 },
+                    "{arch}: {source} must carry the +1 norm offset like the trunk norms"
+                );
+            }
+        }
     }
 
     #[test]

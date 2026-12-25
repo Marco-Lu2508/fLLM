@@ -208,10 +208,27 @@ fn common_prefix(a: &[i64], b: &[i64]) -> usize {
     a.iter().zip(b).take_while(|(a, b)| a == b).count()
 }
 
+/// The argmax token of `logits` and its softmax probability (the confidence the MTP chain gates on).
+fn argmax_with_prob(logits: &[f32]) -> (usize, f32) {
+    let token = argmax(logits);
+    if logits.is_empty() {
+        return (0, 0.0);
+    }
+    let max = logits[token];
+    let mut sum = 0.0f64;
+    for &v in logits {
+        sum += f64::from((v - max).exp());
+    }
+    let p = if sum > 0.0 { (1.0 / sum) as f32 } else { 0.0 };
+    (token, p.clamp(0.0, 1.0))
+}
+
 /// The first trained NextN block proposes one token. Only committed target
 /// hidden states warm its separate KV cache; rejected target rows never enter it.
 pub(crate) struct MtpEngine {
     decoder: Option<crate::rust_decoder::RustDecoder>,
+    /// A separate NextN sidecar file (Qwen3.8-Flash-Next), loaded over this engine's model at attach time.
+    mtp_file: Option<fllm_gguf_probe::MappedGguf>,
     blocks: BlockManager,
     key: Vec<u16>,
     value: Vec<u16>,
@@ -225,9 +242,25 @@ struct MtpSequence {
     token: Option<i64>,
     logits: Vec<f32>,
     pending: Option<(usize, Vec<f32>)>,
+    /// Draft tokens chained speculatively on top of the committed cells. Their KV entries sit past `length` and are
+    /// overwritten by the next committed warmup, so rolling back own-KV after a rejection is dropping this list (and
+    /// restoring `logits` from `committed_logits`); nothing else of the committed state was touched.
+    drafts: Vec<i64>,
+    committed_logits: Vec<f32>,
+    /// Output hidden row of the last committed warmup cell (the row that produced `logits`): the hidden input of
+    /// the first chain step.
+    hidden: Vec<f32>,
+    committed_hidden: Vec<f32>,
 }
 
 impl MtpEngine {
+    /// Attach a separate NextN sidecar file to draft from (see `load_mtp`); the file stays memory-mapped for the
+    /// life of the engine.
+    pub(crate) fn with_mtp_file(mut self, mapping: fllm_gguf_probe::MappedGguf) -> Result<Self, String> {
+        self.mtp_file = Some(mapping);
+        Ok(self)
+    }
+
     pub(crate) fn new(model: &GgufModel) -> Result<Self, String> {
         // Qwen3.5's NextN block is a full-attention layer: the target keeps its DeltaNet state and rolls it back after a rejected
         // draft like for any other draft source; the MTP block itself has no recurrent state
@@ -237,6 +270,7 @@ impl MtpEngine {
         // Validate all weights at compute attachment, without running a model.
         Ok(Self {
             decoder: None,
+            mtp_file: None,
             blocks: BlockManager::new(model.pool_blocks() as i64, model.block_size() as i64)
                 .map_err(|e| e.to_string())?,
             key: vec![0; model.kv_words_per_layer(model.kv_formats().0, model.config().head_dim)],
@@ -247,7 +281,7 @@ impl MtpEngine {
         })
     }
     pub(crate) fn attach_compute(&mut self, model: &GgufModel, device: &str) -> Result<(), String> {
-        self.decoder = Some(crate::rust_decoder::RustDecoder::load_mtp(model, device)?);
+        self.decoder = Some(crate::rust_decoder::RustDecoder::load_mtp_mapped(model, self.mtp_file.as_ref(), device)?);
         Ok(())
     }
     pub(crate) fn retain(&mut self, active: &HashSet<i64>) -> Result<(), String> {
@@ -263,18 +297,100 @@ impl MtpEngine {
         }
         Ok(())
     }
-    pub(crate) fn propose(&self, sid: i64, history: &[i64], remaining: usize) -> Vec<i64> {
+    /// Roll the MTP block's own KV back to the last committed warmup: speculative chain cells past `length` are
+    /// dropped (the next warmup overwrites their slots) and the logits go back to the committed ones, so the next
+    /// proposal chains from the verified state again. The target model's recurrent state is not touched here: the
+    /// runtime rolls it back around the verification pass like for every other draft source.
+    pub(crate) fn rollback_drafts(&mut self, sid: i64) {
+        if let Some(s) = self.sequences.get_mut(&sid) {
+            s.drafts.clear();
+            if !s.committed_logits.is_empty() {
+                s.logits.clone_from(&s.committed_logits);
+            }
+            if !s.committed_hidden.is_empty() {
+                s.hidden.clone_from(&s.committed_hidden);
+            }
+        }
+    }
+
+    /// Chain up to `max_drafts` drafts autoregressively over the block's own KV: draft 1 comes from the committed
+    /// warmup logits, each further draft runs the block on the previous draft token and the block's own output hidden
+    /// row. Extension stops after the first draft whose softmax confidence falls below `min_p` (that draft is still
+    /// proposed, as in Strata's `--spec-min-p` loop), at `max_drafts`, or when `keep` (the draft policy's cost-aware
+    /// chain rule for this step: index, confidence, row cap; it also reports the best window in its state, applied
+    /// after the loop) says a further draft cannot pay. Returns the tokens and each draft's confidence. An empty
+    /// result means the committed warmup does not line up with `history` (nothing proposed).
+    pub(crate) fn propose_chain(
+        &mut self,
+        sid: i64,
+        history: &[i64],
+        remaining: usize,
+        max_drafts: usize,
+        min_p: f32,
+        keep: &mut dyn FnMut(usize, f32, usize) -> bool,
+    ) -> Result<(Vec<i64>, Vec<f32>), String> {
+        // A previous chain that was not verified (or was rejected) never becomes committed state.
+        self.rollback_drafts(sid);
         let Some(s) = self.sequences.get(&sid) else {
-            return Vec::new();
+            return Ok((Vec::new(), Vec::new()));
         };
         if remaining <= 1
+            || max_drafts == 0
             || s.length + 1 != history.len()
             || s.token != history.last().copied()
             || s.logits.is_empty()
+            || self.decoder.is_none()
         {
-            return Vec::new();
+            return Ok((Vec::new(), Vec::new()));
         }
-        vec![argmax(&s.logits) as i64]
+        let cap = max_drafts.min(remaining - 1);
+        let committed_len = s.length;
+        let mut logits = s.logits.clone();
+        let mut hidden_in = s.hidden.clone();
+        let mut tokens: Vec<i64> = Vec::with_capacity(cap);
+        let mut probs: Vec<f32> = Vec::with_capacity(cap);
+        for step in 0..cap {
+            let (token, prob) = argmax_with_prob(&logits);
+            let token = token as i64;
+            tokens.push(token);
+            probs.push(prob);
+            let go = keep(step, prob, cap + 1);
+            if step + 1 >= cap || prob < min_p || !go {
+                break;
+            }
+            if hidden_in.is_empty() {
+                return Err("MTP chain has no hidden row for its next draft step".into());
+            }
+            // Cell for this draft: target position `committed_len + step` (its token is the draft), logical length
+            // one more, the same +1 cell offset the warmup uses. Its KV lands past the committed cells, where a
+            // later warmup overwrites it after a rejection.
+            let cell_length = committed_len + step + 2;
+            self.blocks
+                .ensure_blocks(sid, cell_length as i64)
+                .map_err(|e| e.to_string())?;
+            let blocks = self.blocks.get_table(sid).map_err(|e| e.to_string())?.blocks.clone();
+            let mut table = vec![-1; self.stride];
+            for (slot, id) in table.iter_mut().zip(blocks.iter()) {
+                *slot = *id as i64;
+            }
+            let decoder = self.decoder.as_ref().ok_or("MTP compute is not initialized")?;
+            let (next_logits, next_hidden) = decoder.forward_mtp_hidden(
+                &[token],
+                &hidden_in,
+                &[cell_length as i64],
+                &table,
+                &mut self.key,
+                &mut self.value,
+            )?;
+            logits = next_logits;
+            hidden_in = next_hidden;
+        }
+        if let Some(s) = self.sequences.get_mut(&sid) {
+            s.drafts.clone_from(&tokens);
+            s.logits = logits;
+            s.hidden = hidden_in;
+        }
+        Ok((tokens, probs))
     }
     /// Positions are target positions p; the MTP input is token[p+1]. Logical
     /// cache slot p corresponds to RoPE position p+1, so no artificial zero KV
@@ -332,6 +448,8 @@ impl MtpEngine {
         if ids.is_empty() {
             return Ok(());
         }
+        // Committed warmup overwrites any speculative chain cells past the committed length.
+        s.drafts.clear();
         self.blocks
             .ensure_blocks(sid, *lengths.last().ok_or("empty MTP batch")?)
             .map_err(|e| e.to_string())?;
@@ -344,11 +462,12 @@ impl MtpEngine {
         for (slot, id) in table.iter_mut().zip(blocks) {
             *slot = *id as i64;
         }
-        s.logits = self
+        let s = self.sequences.get_mut(&sid).ok_or("missing MTP sequence")?;
+        let (logits, output_hidden) = self
             .decoder
             .as_ref()
             .ok_or("MTP compute is not initialized")?
-            .forward_mtp(
+            .forward_mtp_hidden(
                 &ids,
                 &hidden,
                 &lengths,
@@ -356,6 +475,10 @@ impl MtpEngine {
                 &mut self.key,
                 &mut self.value,
             )?;
+        s.logits = logits;
+        s.hidden = output_hidden;
+        s.committed_logits = s.logits.clone();
+        s.committed_hidden = s.hidden.clone();
         s.length += ids.len();
         s.token = ids.last().copied();
         Ok(())
@@ -473,6 +596,7 @@ mod tests {
     #[test]
     fn mtp_prompt_warmup_collects_contiguous_rows_before_compute() {
         let mut engine = MtpEngine {
+            mtp_file: None,
             decoder: None,
             blocks: BlockManager::new(8, 4).unwrap(),
             key: Vec::new(),
@@ -499,6 +623,7 @@ mod tests {
     #[test]
     fn mtp_seed_requires_current_token_and_capacity_for_verification() {
         let mut engine = MtpEngine {
+            mtp_file: None,
             decoder: None,
             blocks: BlockManager::new(8, 4).unwrap(),
             key: Vec::new(),
@@ -514,12 +639,59 @@ mod tests {
                 token: Some(9),
                 logits: vec![0.0, 2.0],
                 pending: None,
+                ..Default::default()
             },
         );
-        assert_eq!(engine.propose(1, &[4, 5, 9], 3), vec![1]);
-        assert!(engine.propose(1, &[4, 5, 8], 3).is_empty());
-        assert!(engine.propose(1, &[4, 5, 9], 1).is_empty());
-        assert!(engine.propose(1, &[4, 5, 9, 2], 3).is_empty());
+        // Without compute the chain proposes nothing (the caller decodes plainly that round).
+        assert!(engine.propose_chain(1, &[4, 5, 9], 3, 4, 0.5, &mut |_, _, _| true).unwrap().0.is_empty());
+        assert!(engine.propose_chain(1, &[4, 5, 8], 3, 4, 0.5, &mut |_, _, _| true).unwrap().0.is_empty());
+        assert!(engine.propose_chain(1, &[4, 5, 9], 1, 4, 0.5, &mut |_, _, _| true).unwrap().0.is_empty());
+        assert!(engine.propose_chain(1, &[4, 5, 9, 2], 3, 4, 0.5, &mut |_, _, _| true).unwrap().0.is_empty());
+    }
+
+    #[test]
+    fn mtp_argmax_probabilities_are_the_softmax_confidence() {
+        let (token, p) = argmax_with_prob(&[0.0, 2.0]);
+        assert_eq!(token, 1);
+        let want = 1.0 / (1.0 + (-2.0f32).exp());
+        assert!((p - want).abs() < 1e-6, "{p} vs {want}");
+        let (token, p) = argmax_with_prob(&[5.0, 5.0, 5.0]);
+        assert_eq!(token, 0);
+        assert!((p - 1.0 / 3.0).abs() < 1e-6, "{p}");
+        assert_eq!(argmax_with_prob(&[]), (0, 0.0));
+    }
+
+    #[test]
+    fn mtp_rollback_restores_the_committed_logits_and_hidden() {
+        let mut engine = MtpEngine {
+            mtp_file: None,
+            decoder: None,
+            blocks: BlockManager::new(8, 4).unwrap(),
+            key: Vec::new(),
+            value: Vec::new(),
+            stride: 2,
+            hidden: 2,
+            sequences: HashMap::new(),
+        };
+        engine.sequences.insert(
+            1,
+            MtpSequence {
+                length: 2,
+                token: Some(9),
+                logits: vec![9.0, 9.0],
+                committed_logits: vec![0.0, 2.0],
+                hidden: vec![7.0],
+                committed_hidden: vec![3.0],
+                drafts: vec![1, 2, 3],
+                ..Default::default()
+            },
+        );
+        engine.rollback_drafts(1);
+        let s = &engine.sequences[&1];
+        assert!(s.drafts.is_empty());
+        assert_eq!(s.logits, vec![0.0, 2.0]);
+        assert_eq!(s.hidden, vec![3.0]);
+        engine.rollback_drafts(99); // unknown sequence: no-op, no panic
     }
 
     #[test]

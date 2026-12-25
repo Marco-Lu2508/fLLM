@@ -54,6 +54,22 @@ struct Q4Layer {
     ple: Option<Ple>,
 }
 
+/// The Qwen3.8-Flash-Next NextN (multi-token prediction) block: a hyper-connection layer like a trunk layer, fed by the
+/// concatenation of the normalised embedding of the next token and the normalised hidden streams of the previous token
+/// (`eh_proj`, split at run time into its embedding and hidden halves). The streams persist across chained drafts: each
+/// step adds the block output to the streams through the gates and collapses them through the head mixer for the logits.
+pub(crate) struct Qwen4Mtp {
+    projection: Linear,
+    embedding_norm: Vec<f32>,
+    hidden_norm: Vec<f32>,
+    attn_gate: Gate,
+    ffn_gate: Gate,
+    head_gate: Gate,
+    /// The block's attention and MoE live as layer 0 of the one-layer decoder this block was loaded with;
+    /// this index names that layer.
+    layer_index: usize,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 struct PleState {
     len: usize,
@@ -698,6 +714,519 @@ impl RustDecoder {
     }
 }
 
+impl RustDecoder {
+    /// The prefix (`blk.N`) of a Qwen3.8-Flash-Next NextN block in `mapping`, or `None` when the file carries none.
+    /// Real files (`qwen4exp`) store the block after the trunk at `blk.<block_count - 1>` with its layer tensors
+    /// under that prefix and the NextN extras under `blk.<N>.nextn.*`; a separate sidecar file stores block 0 the
+    /// same way. Detection keys on the head mixer (`nextn.hc_head_down`), which only the NextN block carries.
+    /// Rank of a sidecar candidate path when several files beside the model could serve as its NextN block.
+    /// Lower is tried first. The repository layout puts the block under `MTP/` (the layout
+    /// `unsloth/Qwen3.8-Flash-Next-GGUF` publishes); a file in the model's own folder ranks next, then a
+    /// `mtp/` folder. A `-shared` file (the shared-expert variant) outranks the plain file of the same
+    /// quantization, which outranks a coarser quantization: within the candidates that fit, the most
+    /// complete and precise block goes first. The file name breaks the remaining ties, so the choice is
+    /// stable. (Names are matched on the path tail, case-insensitively.)
+    pub(crate) fn mtp_candidate_rank(path: &str) -> u8 {
+        let tail = path.replace('\\', "/").to_lowercase();
+        let dir_rank = if tail.contains("/mtp/") {
+            0
+        } else if tail.rsplit('/').nth(1).is_some_and(|d| !d.is_empty()) {
+            1
+        } else {
+            2
+        };
+        let name = tail.rsplit('/').next().unwrap_or(&tail);
+        let shared_rank = if name.contains("shared") { 0 } else { 1 };
+        // Q8_0 first: half the bytes to read per draft of BF16, and a draft needs no more precision. Then the finer ones first.
+        let quant_rank = ["q8_0", "q8", "bf16", "f16", "q6_k", "q5_k", "q4_k", "q4_0", "q3_k", "q2_k", "iq"]
+            .iter()
+            .position(|q| {
+                name.trim_end_matches(".gguf").ends_with(q)
+                    || name.contains(&format!("-{q}."))
+                    || name.contains(&format!("-{q}-"))
+                    || name.contains(&format!("/{q}"))
+            })
+            .map(|i| i as u8)
+            .unwrap_or(20);
+        dir_rank * 100 + shared_rank * 10 + quant_rank
+    }
+
+    /// Whether `mapping` can serve as the NextN sidecar of `model`: it carries a Qwen3.8 block whose layer
+    /// number matches the model's trunk, under the model's architecture, at the model's hidden width and
+    /// vocabulary. A sidecar file repeats the trunk metadata (the published ones are full model files whose
+    /// `blk.N` is the block), so its architecture and width are read from its own header; the vocabulary is
+    /// cross-checked against the block's head geometry (`eh_proj` output width and the norms' lengths already
+    /// pin the hidden width, `token_embd` pins the vocabulary the block's tokens come from). Returns why not,
+    /// in words a user can act on. A file without a block has no fit at all and is rejected here too, so a
+    /// discovered candidate that carries no block is simply skipped by the caller.
+    pub(crate) fn q4_mtp_fits(mapping: &MappedGguf, model: &GgufModel) -> Result<(), String> {
+        let cfg = model.config();
+        let meta = &mapping.index().metadata;
+        let arch_of = |m: &serde_json::Map<String, serde_json::Value>| {
+            m.get("general.architecture").and_then(serde_json::Value::as_str).unwrap_or("").to_owned()
+        };
+        let want_arch = arch_of(&model.mapping().index().metadata);
+        let got_arch = arch_of(meta);
+        // The same model is presented under more than one architecture name in the wild (a
+        // `qwen4exp` llama.cpp file loads here as `qwen35moe`): the names must agree after that
+        // presentation, or the sidecar belongs to another model.
+        fn presented(a: &str) -> &str {
+            match a {
+                "qwen4exp" => "qwen35moe",
+                other => other,
+            }
+        }
+        if !want_arch.is_empty() && !got_arch.is_empty() && presented(&got_arch) != presented(&want_arch) {
+            return Err(format!("it is a {got_arch} file, this model is {want_arch}"));
+        }
+        let uint_of = |m: &serde_json::Map<String, serde_json::Value>, arch: &str, key: &str| -> Option<u64> {
+            m.get(&format!("{arch}.{key}"))
+                .and_then(serde_json::Value::as_u64)
+                .or_else(|| {
+                    // A sidecar repeats the trunk keys under its own architecture name; fall back to any
+                    // architecture-prefixed value of the same key so a renamed arch cannot hide a mismatch.
+                    m.iter()
+                        .find(|(k, _)| k.ends_with(&format!(".{key}")))
+                        .and_then(|(_, v)| v.as_u64())
+                })
+        };
+        if let Some(hidden) = uint_of(meta, &got_arch, "embedding_length") {
+            if hidden as usize != cfg.hidden {
+                return Err(format!("its hidden width is {hidden}, this model needs {}", cfg.hidden));
+            }
+        }
+        if let Some(vocab) = uint_of(meta, &got_arch, "vocab_size") {
+            if vocab as usize != cfg.vocab {
+                return Err(format!("its vocabulary is {vocab}, this model needs {}", cfg.vocab));
+            }
+        }
+        // The vocabulary the block's tokens come from, when the sidecar carries its own table: its row
+        // count must be the model's vocabulary (the block reads these tokens' embeddings through the trunk).
+        if let Some(t) = mapping.index().tensors.iter().find(|t| t.name == "token_embd.weight") {
+            if let Some(&rows) = t.dimensions.get(1) {
+                if rows as usize != cfg.vocab {
+                    return Err(format!("its embedding table has {rows} rows, this model has a vocabulary of {}", cfg.vocab));
+                }
+            }
+        }
+        match Self::q4_mtp_block(mapping, cfg.layers) {
+            Some(block) => {
+                // The standalone sidecar stores its block as layer 0 of a one-block file; an in-file block
+                // sits at the trunk's layer number. Both are the same block; any other layer number is a
+                // different model's block and must not be taken.
+                let layer: usize = block.trim_start_matches("blk.").parse().unwrap_or(usize::MAX);
+                if layer != 0 && layer != cfg.layers {
+                    return Err(format!("its NextN block is layer {layer}, this trunk has {} layers", cfg.layers));
+                }
+                Ok(())
+            }
+            None => Err("it carries no Qwen3.8 NextN block".into()),
+        }
+    }
+
+    pub(crate) fn q4_mtp_block(mapping: &MappedGguf, trunk_layers: usize) -> Option<String> {
+        for n in [trunk_layers, 0] {
+            let p = format!("blk.{n}");
+            if has_tensor(mapping, &format!("{p}.hc_attn_down.weight"))
+                && has_tensor(mapping, &format!("{p}.nextn.hc_head_down.weight"))
+            {
+                return Some(p);
+            }
+        }
+        None
+    }
+
+    /// A one-layer decoder over the trunk's embedding, head, rope and KV geometry, holding `layer` as its only
+    /// layer: the state the MTP block's attention and MoE run on (the plain MTP path loads the same shape through
+    /// `load_layers_ex` with a NextN prefix).
+    fn mtp_skeleton(model: &GgufModel, layer: Layer) -> Result<Self, String> {
+        let mapping = model.mapping();
+        let mut cfg = model.config().clone();
+        cfg.layer_geoms = None;
+        // `qwen4` stays: the HC forward reads hc/lowrank from it; the generic layer loader is not used here.
+        let hidden = cfg.hidden;
+        let mut kvl = model.kv_pool_layout_for(&cfg);
+        kvl.key_offsets.truncate(1);
+        kvl.value_offsets.truncate(1);
+        kvl.key_words.truncate(1);
+        kvl.value_words.truncate(1);
+        kvl.key_total = kvl.key_words[0];
+        kvl.value_total = kvl.value_words[0];
+        Ok(Self {
+            ngram: None,
+            ngram_store: std::sync::Mutex::new(NgramStore::default()),
+            mtp: None,
+            q4_mtp: None,
+            expert_cache: None,
+            profile: false,
+            embedding: Embedding::load_named(model, "token_embd.weight")?,
+            layers: vec![layer],
+            head: Linear::load(mapping, "output", cfg.vocab, hidden)?,
+            final_norm: Norm { weight: vec![1.0; hidden], bias: None },
+            ple: None,
+            altup: None,
+            rope: model.rope_shared(),
+            groups: 1,
+            stride: model.table_stride(),
+            block_size: model.block_size(),
+            pool_blocks: model.pool_blocks(),
+            kv_kind: model.kv_kind(),
+            mla_latent: false,
+            kvl,
+            pool: rayon::ThreadPoolBuilder::new().num_threads(model.threads().max(1) as usize).build().map_err(|e| e.to_string())?,
+            prefill_pool: None,
+            zaya_input: None,
+            position_table: None,
+            embd_norm: None,
+            states: std::sync::Mutex::new(StateStore::default()),
+            step_ckpts: Default::default(),
+            device_states: std::sync::Mutex::new(DeviceStates::default()),
+            state_capacity: model.max_sequences().max(1) * 2,
+            cfg,
+            backend: None,
+            backend_stream: None,
+            backend_stream2: None,
+            backend_weights: None,
+            backend_kv: None,
+            backend_scratch: None,
+            graphs: std::sync::Mutex::new(std::collections::HashMap::new()),
+            graph_ok: std::sync::OnceLock::new(),
+            graph_failed: std::sync::atomic::AtomicBool::new(false),
+            ahead: std::sync::Mutex::new(AheadState::default()),
+            ahead_embed: std::sync::OnceLock::new(),
+            act_source_bf16: false,
+            par: None,
+            embed_stash: Default::default(),
+            tree_mask: None,
+            tree_prefix_len: 0,
+            tree_num_nodes: 0,
+            mrope: None,
+            row_positions3: std::sync::Mutex::new(None),
+            row_deepstack: std::sync::Mutex::new(None),
+            row_visible_lengths: std::sync::Mutex::new(None),
+            v4: None,
+            inkling: None,
+            inkling2: None,
+            output_res: None,
+            minimax3: None,
+            qwen4: None,
+            hc: None,
+            row_ids: std::sync::Mutex::new(Vec::new()),
+            dsa: DsaStore::default(),
+            dsa_dense: true,
+            dsa_exact_on_device: false,
+            dsa_device: false,
+            m3_device: false,
+            m3_run: false,
+            ink_device: false,
+            ink2_device: false,
+            latent_device: false,
+            xielu_device: false,
+            diff_device: false,
+            axk2_device: false,
+            doge_device: false,
+            zaya_device: false,
+            moa_device: false,
+            attn_res_device: false,
+            hc_device: false,
+            v4_device: false,
+            q4_device: false,
+            layer_tap: std::sync::Mutex::new(None),
+        })
+    }
+
+    /// Load the hyper-connection NextN block of a Qwen3.8-Flash-Next model. `model` is the trunk (geometry,
+    /// config, embedding and head); `source` carries the block tensors under `blk.{block}` (an in-file appended
+    /// block or a separate sidecar file). Returns the one-layer decoder and the block.
+    pub(crate) fn load_q4_mtp(model: &GgufModel, source: &MappedGguf) -> Result<(Self, Qwen4Mtp), String> {
+        let cfg = model.config();
+        let qc = cfg.qwen4.as_ref().ok_or("not a Qwen3.8-Flash-Next model")?;
+        let block = Self::q4_mtp_block(source, cfg.layers).ok_or("no Qwen3.8 NextN block in the MTP file")?;
+        let p = block.as_str();
+        let hidden = cfg.hidden;
+        let width = qc.hc * hidden;
+        let load = |name: &str, rows: usize, cols: usize| -> Result<Linear, String> {
+            let mut l = Linear::load(source, name, rows, cols)?;
+            l.enable_fast_cpu();
+            Ok(l)
+        };
+        let gate = |prefix: &str, inject: bool| -> Result<Gate, String> {
+            Ok(Gate {
+                norm: vector(source, &format!("{prefix}_norm.weight"), width)?,
+                down: load(&format!("{prefix}_down"), qc.lowrank, width)?,
+                up: load(&format!("{prefix}_up"), width, qc.lowrank)?,
+                inject: if inject { Some(load(&format!("{prefix}_inject"), qc.hc, width)?) } else { None },
+            })
+        };
+        let moe = cfg.moe.as_ref().ok_or("the Qwen3.8 model has no MoE configuration")?;
+        let expert = |suffix: &str, e: usize, eff: usize| -> Result<Expert, String> {
+            let rows = |kind: &str, r: usize, c: usize| -> Result<Linear, String> {
+                if suffix == "exps" {
+                    let mut l = Linear::load_rows(source, &format!("{p}.ffn_{kind}_exps.weight"), None, e * r, r, c)?;
+                    l.enable_fast_cpu();
+                    Ok(l)
+                } else {
+                    load(&format!("{p}.ffn_{kind}_{suffix}"), r, c)
+                }
+            };
+            Ok(Expert {
+                gate: Some(rows("gate", eff, hidden)?),
+                up: rows("up", eff, hidden)?,
+                down: rows("down", hidden, eff)?,
+            })
+        };
+        let experts: Vec<Expert> = (0..moe.experts).map(|e| expert("exps", e, moe.expert_ff)).collect::<Result<_, _>>()?;
+        let shared = if has_tensor(source, &format!("{p}.ffn_up_shexp.weight")) {
+            let gate_name = format!("{p}.ffn_gate_inp_shexp.weight");
+            let gate = if has_tensor(source, &gate_name) {
+                let t = Tensor::load(source, &gate_name)?;
+                if t.data.len() != hidden {
+                    return Err(format!("invalid shared expert gate {gate_name}"));
+                }
+                Some(t.data)
+            } else {
+                None
+            };
+            Some((expert("shexp", 0, moe.shared_ff)?, gate))
+        } else {
+            None
+        };
+        let q_rows = cfg.heads * cfg.head_dim;
+        let stored_q_rows = source
+            .index()
+            .tensors
+            .iter()
+            .find(|t| t.name == format!("{p}.attn_q.weight"))
+            .and_then(|t| t.dimensions.get(1).copied())
+            .unwrap_or(0) as usize;
+        let output_gate = stored_q_rows == 2 * q_rows;
+        let q_norm = if has_tensor(source, &format!("{p}.attn_q_norm.weight")) {
+            Some(vector(source, &format!("{p}.attn_q_norm.weight"), cfg.head_dim)?)
+        } else {
+            None
+        };
+        let k_norm = if has_tensor(source, &format!("{p}.attn_k_norm.weight")) {
+            Some(vector(source, &format!("{p}.attn_k_norm.weight"), cfg.head_dim)?)
+        } else {
+            None
+        };
+        let dummy = || Linear::from_parts(Tensor { shape: vec![1, 1], data: vec![0.0] }, 1, 1, None);
+        let layer = Layer {
+            attn: Attn::Std {
+                q: load(&format!("{p}.attn_q"), if output_gate { 2 * q_rows } else { q_rows }, hidden)?,
+                k: load(&format!("{p}.attn_k"), cfg.kv_heads * cfg.head_dim, hidden)?,
+                v: load(&format!("{p}.attn_v"), cfg.kv_heads * cfg.head_dim, hidden)?,
+            },
+            indexer: None,
+            shortcut: None,
+            takes_shortcut: false,
+            res: None,
+            dsa_shared: false,
+            diff: None,
+            doge: None,
+            attn_norm_gate: None,
+            ffn_norm_gate: None,
+            zaya: None,
+            moa: None,
+            q_low: None,
+            ffn_bias: None,
+            output_gate,
+            chunk: None,
+            attn_gate: None,
+            gate_per_head: false,
+            value_moe: None,
+            xielu: None,
+            sinks: None,
+            attn_sub_norm: None,
+            ffn_sub_norm: None,
+            out: load(&format!("{p}.attn_output"), hidden, q_rows)?,
+            ffn: Ffn::Moe(Box::new(Moe {
+                router: load(&format!("{p}.ffn_gate_inp"), moe.experts, hidden)?,
+                bias: None,
+                experts,
+                cache: None,
+                shared,
+                latent: None,
+                latent_norm: None,
+                tid2eid: None,
+                post_expert_norm: None,
+                shared_norm: None,
+            })),
+            attn_norm: None,
+            ffn_norm: None,
+            post_attn_norm: None,
+            post_ffn_norm: None,
+            attn_res_gate: None,
+            ffn_res_gate: None,
+            q_norm,
+            k_norm,
+            q_norm_bias: None,
+            k_norm_bias: None,
+            window: None,
+            rope_table: 0,
+            kv_shared: false,
+            k_eq_v: false,
+            gemma: None,
+            parallel: None,
+            zamba: None,
+        };
+        let _ = dummy;
+        let decoder = Self::mtp_skeleton(model, layer)?;
+        // eh_proj maps [enorm(embedding); hnorm(streams)] (2*hidden) to hidden. Files store it as
+        // [2*hidden, hidden] (llama.cpp); a transposed [hidden, 2*hidden] storage is transposed here.
+        let eh_name = format!("{p}.nextn.eh_proj.weight");
+        let eh_dims: Vec<usize> = source
+            .index()
+            .tensors
+            .iter()
+            .find(|t| t.name == eh_name)
+            .map(|t| t.dimensions.iter().map(|&d| d as usize).collect())
+            .unwrap_or_default();
+        let projection = if eh_dims == [2 * hidden, hidden] {
+            load(&format!("{p}.nextn.eh_proj"), hidden, 2 * hidden)?
+        } else if eh_dims == [hidden, 2 * hidden] {
+            let t = Tensor::load(source, &eh_name)?;
+            let mut data = vec![0.0f32; t.data.len()];
+            for o in 0..hidden {
+                for i in 0..2 * hidden {
+                    data[i + 2 * hidden * o] = t.data[o + hidden * i];
+                }
+            }
+            let mut l = Linear::from_parts(Tensor { shape: vec![2 * hidden, hidden], data }, hidden, 2 * hidden, None)?;
+            l.enable_fast_cpu();
+            l
+        } else {
+            return Err(format!("invalid eh_proj dimensions {eh_dims:?} in {eh_name}"));
+        };
+        let mtp = Qwen4Mtp {
+            projection,
+            embedding_norm: vector(source, &format!("{p}.nextn.enorm.weight"), hidden)?,
+            hidden_norm: vector(source, &format!("{p}.nextn.hnorm.weight"), width)?,
+            attn_gate: gate(&format!("{p}.hc_attn"), true)?,
+            ffn_gate: gate(&format!("{p}.hc_ffn"), true)?,
+            head_gate: gate(&format!("{p}.nextn.hc_head"), false)?,
+            layer_index: 0,
+        };
+        Ok((decoder, mtp))
+    }
+
+    /// One step of the hyper-connection NextN block over `rows` tokens whose hidden rows are `streams_in`
+    /// (rows x hc x hidden, the collapsed trunk streams broadcast or the previous block output): returns
+    /// `(logits, streams_out)` for the last row. The block's KV lands in `key`/`value` at `lengths`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn forward_q4_mtp(
+        &self,
+        mtp: &Qwen4Mtp,
+        ids: &[i64],
+        streams_in: &[f32],
+        lengths: &[i64],
+        tables: &[i64],
+        key: &mut [u16],
+        value: &mut [u16],
+    ) -> Result<(Vec<f32>, Vec<f32>), String> {
+        let qc = self.cfg.qwen4.as_ref().ok_or("not a Qwen3.8-Flash-Next model")?;
+        let (hidden, hc) = (self.cfg.hidden, qc.hc);
+        let rows = ids.len();
+        if rows == 0 || streams_in.len() != rows * hc * hidden {
+            return Err("invalid Qwen3.8 MTP stream batch".into());
+        }
+        let positions: Vec<usize> = lengths.iter().map(|&l| l.saturating_sub(1) as usize).collect();
+        // Input streams: eh_proj(enorm(embedding) ++ hnorm(streams)) per stream, embedding half broadcast.
+        let mut concat = vec![0.0f32; rows * hc * 2 * hidden];
+        for (r, &token) in ids.iter().enumerate() {
+            if token < 0 || token as usize >= self.embedding.rows {
+                return Err("MTP token ID out of vocabulary".into());
+            }
+            let mut emb = self.embedding.row(token as usize)?;
+            rms(&mut emb, &mtp.embedding_norm, self.cfg.eps);
+            let mut hid = streams_in[r * hc * hidden..(r + 1) * hc * hidden].to_vec();
+            rms(&mut hid, &mtp.hidden_norm, self.cfg.eps);
+            for n in 0..hc {
+                let at = (r * hc + n) * 2 * hidden;
+                concat[at..at + hidden].copy_from_slice(&emb);
+                concat[at + hidden..at + 2 * hidden].copy_from_slice(&hid[n * hidden..(n + 1) * hidden]);
+            }
+        }
+        let projected = mtp.projection.forward(&concat)?;
+        let mut streams = projected;
+        let (normed, weights) = mtp.attn_gate.mix(&streams, hc, hidden, self.cfg.eps)?;
+        let branch = self.q4_mtp_attention(&self.layers[mtp.layer_index], &normed, &positions, tables, lengths, key, value)?;
+        inject(&mut streams, &branch, &weights, hc, hidden);
+        let (normed, weights) = mtp.ffn_gate.mix(&streams, hc, hidden, self.cfg.eps)?;
+        let mut workspace = compute::ProjectionGroupWorkspace::default();
+        let mlp = self.ffn_forward_local(0, &self.layers[mtp.layer_index], &normed, &mut workspace)?;
+        inject(&mut streams, &mlp, &weights, hc, hidden);
+        let collapsed = mtp.head_gate.mix(&streams, hc, hidden, self.cfg.eps)?.0;
+        let logits = self.head.forward(&collapsed)?;
+        let last = (rows - 1) * self.cfg.vocab;
+        Ok((logits[last..].to_vec(), streams))
+    }
+
+    /// Dense gated softmax attention of the MTP block (layer 0 of the skeleton): the indexer of the trunk layer
+    /// this block replaces is not run, exactly as in Strata's draft block.
+    #[allow(clippy::too_many_arguments)]
+    fn q4_mtp_attention(
+        &self,
+        layer: &Layer,
+        normed: &[f32],
+        positions: &[usize],
+        tables: &[i64],
+        lengths: &[i64],
+        key: &mut [u16],
+        value: &mut [u16],
+    ) -> Result<Vec<f32>, String> {
+        let cfg = &self.cfg;
+        let Attn::Std { q: qp, k: kp, v: vp } = &layer.attn else {
+            return Err("the Qwen3.8 MTP block is not an attention layer".into());
+        };
+        let rows = positions.len();
+        let (dk, dv) = (cfg.head_dim, cfg.value_dim);
+        let (heads, kv_heads) = (cfg.heads, cfg.kv_heads);
+        let (kv_k, kv_v) = (kv_heads * dk, kv_heads * dv);
+        let rope_dims = cfg.rope.dims;
+        let table = &self.rope[layer.rope_table];
+        let mut qkv = Linear::forward_group(&[qp, kp, vp], normed)?.into_iter();
+        let (mut q, mut k, v) = qkv.next().zip(qkv.next()).zip(qkv.next()).map(|((q, k), v)| (q, k, v)).ok_or("attention projection group")?;
+        let mut gate = Vec::new();
+        if layer.output_gate {
+            let width = heads * dk;
+            let per_head = cfg.arch.starts_with("qwen35");
+            let (mut plain, mut gates) = (Vec::with_capacity(rows * width), Vec::with_capacity(rows * width));
+            for row in q.chunks_exact(2 * width) {
+                if per_head {
+                    for h in 0..heads {
+                        plain.extend_from_slice(&row[h * 2 * dk..h * 2 * dk + dk]);
+                        gates.extend_from_slice(&row[h * 2 * dk + dk..(h + 1) * 2 * dk]);
+                    }
+                } else {
+                    plain.extend_from_slice(&row[..width]);
+                    gates.extend_from_slice(&row[width..]);
+                }
+            }
+            q = plain;
+            gate = gates;
+        }
+        qk_norm_cpu(&mut q, layer.q_norm.as_deref(), layer.q_norm_bias.as_deref(), cfg.eps);
+        qk_norm_cpu(&mut k, layer.k_norm.as_deref(), layer.k_norm_bias.as_deref(), cfg.eps);
+        if cfg.layer_rotates(0) {
+            apply_rope(&mut q, heads, dk, rope_dims, cfg.rope.neox, positions, table);
+            apply_rope(&mut k, kv_heads, dk, rope_dims, cfg.rope.neox, positions, table);
+        }
+        let (fmt_k, fmt_v) = self.kv_formats();
+        for (r, &position) in positions.iter().enumerate() {
+            let block = tables[r * self.stride + position / self.block_size] as usize;
+            let slot = block * self.block_size + position % self.block_size;
+            self.write_cache(key, self.key_region(0), slot, &k[r * kv_k..(r + 1) * kv_k], fmt_k);
+            self.write_cache(value, self.value_region(0), slot, &v[r * kv_v..(r + 1) * kv_v], fmt_v);
+        }
+        let mut attn = self.attention_selected(0, &q, key, value, tables, lengths, None);
+        if !gate.is_empty() {
+            attn.iter_mut().zip(&gate).for_each(|(a, g)| *a *= cfg.attn_gate.apply(*g));
+        }
+        layer.out.forward(&attn)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -765,5 +1294,213 @@ mod tests {
         let mut streams = vec![1.0f32; 4];
         inject(&mut streams, &[2.0, 4.0], &[0.5, 2.0, 1.0, 0.0], 2, 1);
         assert_eq!(streams, [2.0, 5.0, 5.0, 1.0]);
+    }
+    #[test]
+    fn hc_mtp_block_warmup_and_chain_step() {
+        // The tiny Qwen4 fixture with the appended HC block: warm the block on collapsed rows, then chain one
+        // draft step on its own stream rows. Both must return finite logits of vocab width.
+        let dir = crate::tiny_models::scratch("q4mtp-block");
+        let base = crate::tiny_models::build_gguf(&dir, crate::tiny_models::Arch::Qwen4, crate::tiny_models::Encoding::F32, 0x51_0041);
+        let source = crate::tiny_models::qwen4exp_view_with_hc_nextn(&base);
+        let model = crate::GgufModel::from_mapping(crate::tiny_models::qwen4exp_view_with_hc_nextn(&base), 64, 1, 2).unwrap();
+        let (dec, block) = RustDecoder::load_q4_mtp(&model, &source).unwrap();
+        let hidden = model.config().hidden;
+        let vocab = model.config().vocab;
+        let rows = [5i64, 9, 3];
+        let mut streams = Vec::new();
+        for r in 0..rows.len() {
+            for _ in 0..2 {
+                streams.extend((0..hidden).map(|d| ((r * 31 + d * 7) % 13) as f32 * 0.01 - 0.05));
+            }
+        }
+        let table = vec![0i64; model.table_stride()];
+        let mut key = vec![0u16; model.key_buffer_len().unwrap()];
+        let mut value = vec![0u16; model.value_buffer_len().unwrap()];
+        let (logits, out) = dec.forward_q4_mtp(&block, &rows, &streams, &[1, 2, 3], &table.repeat(3), &mut key, &mut value).unwrap();
+        assert_eq!(logits.len(), vocab);
+        assert!(logits.iter().all(|v| v.is_finite()));
+        let last = out[out.len() - 2 * hidden..].to_vec();
+        let (logits2, _) = dec.forward_q4_mtp(&block, &[7], &last, &[4], &table, &mut key, &mut value).unwrap();
+        assert_eq!(logits2.len(), vocab);
+        assert!(logits2.iter().all(|v| v.is_finite()));
+    }
+    /// Dumps the tiny Qwen4 HC-MTP fixture's block tensors and one warmup + three-step chain through
+    /// `forward_q4_mtp` as JSON for the independent numpy reference (`work-speculation/q4_mtp_ref.py`).
+    /// Only runs when `FLLM_Q4_MTP_DUMP` names the output file.
+    #[test]
+    fn dump_q4_mtp_fixture_for_reference() {
+        let Some(out) = std::env::var_os("FLLM_Q4_MTP_DUMP") else { return };
+        let dir = crate::tiny_models::scratch("q4mtp-ref");
+        let base = crate::tiny_models::build_gguf(&dir, crate::tiny_models::Arch::Qwen4, crate::tiny_models::Encoding::F32, 0x51_0041);
+        let source = crate::tiny_models::qwen4exp_view_with_hc_nextn(&base);
+        let model = crate::GgufModel::from_mapping(crate::tiny_models::qwen4exp_view_with_hc_nextn(&base), 64, 1, 2).unwrap();
+        let (dec, block) = RustDecoder::load_q4_mtp(&model, &source).unwrap();
+        let cfg = model.config();
+        let hidden = cfg.hidden;
+        let vocab = cfg.vocab;
+        let rows = [5i64, 9, 3];
+        let mut streams = Vec::new();
+        for r in 0..rows.len() {
+            for _ in 0..2 {
+                streams.extend((0..hidden).map(|d| ((r * 31 + d * 7) % 13) as f32 * 0.01 - 0.05));
+            }
+        }
+        let table = vec![0i64; model.table_stride()];
+        let mut key = vec![0u16; model.key_buffer_len().unwrap()];
+        let mut value = vec![0u16; model.value_buffer_len().unwrap()];
+        let (logits, out_streams) = dec.forward_q4_mtp(&block, &rows, &streams, &[1, 2, 3], &table.repeat(3), &mut key, &mut value).unwrap();
+        // Proper chain: threads for steps 2 and 3 keep their own logits.
+        let mut steps: Vec<(i64, Vec<f32>, Vec<f32>)> = Vec::new();
+        steps.push((5, logits.clone(), out_streams.clone()));
+        let mut cur = out_streams[out_streams.len() - 2 * hidden..].to_vec();
+        let mut k2 = key.clone();
+        let mut v2 = value.clone();
+        for pos in 4i64..7 {
+            let tok = {
+                let last_logits = &steps.last().unwrap().1;
+                last_logits.iter().enumerate().max_by(|a, b| a.1.partial_cmp(b.1).unwrap()).map(|(i, _)| i as i64).unwrap()
+            };
+            let (l, st) = dec.forward_q4_mtp(&block, &[tok], &cur, &[pos], &table, &mut k2, &mut v2).unwrap();
+            steps.push((tok, l, st.clone()));
+            cur = st[st.len() - 2 * hidden..].to_vec();
+        }
+        let take = |name: &str| -> Vec<f32> {
+            let t = source.index().tensors.iter().find(|t| t.name == name).unwrap();
+            let _ = t;
+            crate::rust_decoder::Tensor::load(&source, name).unwrap().data
+        };
+        let layers = cfg.layers;
+        let p = format!("blk.{layers}");
+        let mut tensors = serde_json::Map::new();
+        for name in [
+            "token_embd.weight",
+            "output.weight",
+            "output_norm.weight",
+            "output_hc_norm.weight",
+            "output_hc_down.weight",
+            "output_hc_up.weight",
+        ] {
+            if source.index().tensors.iter().any(|t| t.name == name) {
+                tensors.insert(name.to_owned(), serde_json::json!(take(name)));
+            }
+        }
+        for suffix in [
+            "nextn.eh_proj.weight",
+            "nextn.enorm.weight",
+            "nextn.hnorm.weight",
+            "nextn.hc_head_norm.weight",
+            "nextn.hc_head_down.weight",
+            "nextn.hc_head_up.weight",
+            "hc_attn_norm.weight",
+            "hc_attn_down.weight",
+            "hc_attn_down_inject.weight",
+            "hc_attn_up.weight",
+            "hc_attn_inject.weight",
+            "hc_ffn_norm.weight",
+            "hc_ffn_down.weight",
+            "hc_ffn_down_inject.weight",
+            "hc_ffn_up.weight",
+            "hc_ffn_inject.weight",
+            "attn_q.weight",
+            "attn_k.weight",
+            "attn_v.weight",
+            "attn_output.weight",
+            "attn_q_norm.weight",
+            "attn_k_norm.weight",
+            "ffn_gate_inp.weight",
+            "ffn_gate_inp_shexp.weight",
+            "ffn_gate_shexp.weight",
+            "ffn_up_shexp.weight",
+            "ffn_down_shexp.weight",
+            "ffn_gate_exps.weight",
+            "ffn_up_exps.weight",
+            "ffn_down_exps.weight",
+        ] {
+            let full = format!("{p}.{suffix}");
+            if source.index().tensors.iter().any(|t| t.name == full) {
+                tensors.insert(full.clone(), serde_json::json!(take(&full)));
+            }
+        }
+        let dims: serde_json::Map<String, serde_json::Value> = source
+            .index()
+            .tensors
+            .iter()
+            .filter(|t| tensors.contains_key(&t.name))
+            .map(|t| (t.name.clone(), serde_json::json!(t.dimensions)))
+            .collect();
+        let doc = serde_json::json!({
+            "arch": cfg.arch,
+            "hidden": hidden,
+            "vocab": vocab,
+            "layers": cfg.layers,
+            "heads": cfg.heads,
+            "kv_heads": cfg.kv_heads,
+            "head_dim": cfg.head_dim,
+            "value_dim": cfg.value_dim,
+            "eps": cfg.eps,
+            "hc": cfg.qwen4.as_ref().map(|q| q.hc),
+            "lowrank": cfg.qwen4.as_ref().map(|q| q.lowrank),
+            "moe": cfg.moe.as_ref().map(|m| serde_json::json!({"experts": m.experts, "used": m.used, "expert_ff": m.expert_ff, "shared_ff": m.shared_ff})),
+            "rope": {"dims": cfg.rope.dims, "neox": cfg.rope.neox},
+            "tensors": tensors,
+            "dims": dims,
+            "warmup": {"rows": rows, "streams": streams, "logits": logits, "streams_out": out_streams},
+            "chain": steps.iter().map(|(tok, l, st)| serde_json::json!({"token": tok, "logits": l, "streams": st})).collect::<Vec<_>>(),
+        });
+        std::fs::write(&out, serde_json::to_string(&doc).unwrap()).unwrap();
+    }
+
+    /// The hyper-connection MTP block against an independent numpy reference (written from Strata's
+    /// `core/mtp.cpp` stage order and tensor mapping, `tests/fixtures/q4_mtp_ref.py`): the fixture
+    /// `tests/fixtures/q4mtp-reference.json` holds the block's tensors and the Rust block's own
+    /// warmup + three-step chain; the reference recomputes every logits row from the tensors alone.
+    /// A missing fixture fails the test. Agreement within 1e-4 relative on every row is required:
+    /// a wrong sign in the head mixer (reference mutation `sign`) or a missing head gate (mutation
+    /// `gate`) each move the logits by far more than that (measured 6e-2 and ~1.0 respectively),
+    /// so this test can fail on the faults a same-output check cannot see.
+    #[test]
+    fn hc_mtp_block_matches_the_independent_reference() {
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/q4mtp-reference.json");
+        assert!(fixture.is_file(), "missing reference fixture {} (regenerate with dump_q4_mtp_fixture_for_reference)", fixture.display());
+        let doc: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&fixture).unwrap()).unwrap();
+        let dir = crate::tiny_models::scratch("q4mtp-refcheck");
+        let base = crate::tiny_models::build_gguf(&dir, crate::tiny_models::Arch::Qwen4, crate::tiny_models::Encoding::F32, 0x51_0041);
+        let source = crate::tiny_models::qwen4exp_view_with_hc_nextn(&base);
+        let model = crate::GgufModel::from_mapping(crate::tiny_models::qwen4exp_view_with_hc_nextn(&base), 64, 1, 2).unwrap();
+        let (dec, block) = RustDecoder::load_q4_mtp(&model, &source).unwrap();
+        let hidden = model.config().hidden;
+        let arr = |v: &serde_json::Value| -> Vec<f32> {
+            v.as_array().unwrap().iter().map(|x| x.as_f64().unwrap() as f32).collect()
+        };
+        let w = &doc["warmup"];
+        let rows: Vec<i64> = w["rows"].as_array().unwrap().iter().map(|x| x.as_i64().unwrap()).collect();
+        let table = vec![0i64; model.table_stride()];
+        let mut key = vec![0u16; model.key_buffer_len().unwrap()];
+        let mut value = vec![0u16; model.value_buffer_len().unwrap()];
+        let (logits, streams) = dec.forward_q4_mtp(&block, &rows, &arr(&w["streams"]), &[1, 2, 3], &table.repeat(3), &mut key, &mut value).unwrap();
+        fn relerr(a: &[f32], b: &[f32]) -> f64 {
+            let scale = b.iter().fold(0.0f64, |m, &v| m.max(f64::from(v).abs())).max(1e-12);
+            a.iter().zip(b).fold(0.0f64, |m, (&x, &y)| m.max(f64::from((x - y).abs())) / scale * scale / scale)
+                .max(a.iter().zip(b).fold(0.0f64, |m, (&x, &y)| m.max(f64::from((x - y).abs()))) / scale)
+        }
+        let want_logits = arr(&w["logits"]);
+        let e = relerr(&logits, &want_logits);
+        assert!(e < 1e-4, "warmup logits relerr {e:.3e} against the independent reference");
+        let want_streams = arr(&w["streams_out"]);
+        let e = relerr(&streams, &want_streams);
+        assert!(e < 1e-4, "warmup streams relerr {e:.3e} against the independent reference");
+        // Chain of three draft steps on the persisted streams (argmax tokens from the fixture).
+        let mut cur = streams[streams.len() - 2 * hidden..].to_vec();
+        let mut k2 = key.clone();
+        let mut v2 = value.clone();
+        for (i, cs) in doc["chain"].as_array().unwrap().iter().enumerate().skip(1) {
+            let tok = cs["token"].as_i64().unwrap();
+            let (l, st) = dec.forward_q4_mtp(&block, &[tok], &cur, &[4 + i as i64 - 1], &table, &mut k2, &mut v2).unwrap();
+            let e = relerr(&l, &arr(&cs["logits"]));
+            assert!(e < 1e-4, "chain step {i} logits relerr {e:.3e}");
+            let e = relerr(&st, &arr(&cs["streams"]));
+            assert!(e < 1e-4, "chain step {i} streams relerr {e:.3e}");
+            cur = st[st.len() - 2 * hidden..].to_vec();
+        }
     }
 }

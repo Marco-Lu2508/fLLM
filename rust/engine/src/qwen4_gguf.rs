@@ -57,6 +57,8 @@ fn translated(meta: &Map<String, Value>, from: &str, to: &str) -> Result<Transla
     let mut out: Vec<(String, Value)> = Vec::new();
     let mut put = |key: &str, value: Value| out.push((format!("{to}.{key}"), value));
     put("block_count", Value::from(layers as u64));
+    // No nextn_predict_layers here: block_count already counts only trunk layers. Forwarding the count made
+    // config.rs subtract it a second time and drop a trunk layer on files with an appended NextN block.
     put("hc.count", Value::from(need(meta, from, "hyper_connection.count")?));
     put("hc.lowrank", Value::from(need(meta, from, "hyper_connection.low_rank")?));
     if let Some(budget) = uint(meta, from, "attention.indexer.top_k").filter(|&v| v > 0) {

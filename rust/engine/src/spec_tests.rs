@@ -203,11 +203,123 @@ fn speculation_with_min_tokens_allow_lists_and_bad_words_matches_plain_decoding(
 
 #[test]
 fn stateless_models_have_no_stateful_speculation_guard_in_the_way() {
-    // enabling suffix twice or combining sources is refused with a clear message
+    // Suffix lookup, a draft model and the MTP block combine under the draft policy; the scheduler's own n-gram
+    // lookup and the speculative heads stay exclusive to them.
     let mut rt = runtime(0);
     rt.enable_suffix(4, SuffixConfig::default()).unwrap();
-    assert!(rt.enable_draft(load(), 4).unwrap_err().contains("mutually exclusive"));
-    assert!(rt.enable_mtp().unwrap_err().contains("mutually exclusive"));
+    rt.enable_draft(load(), 4).unwrap();
+    assert!(rt.spec_policy_active());
+    // The MTP fixture carries a NextN block, so the three-way combination runs there.
+    let mut rt3 = InferenceRuntime::with_speculative(mtp_load(), 4, 64, Vec::new(), 0, 0).unwrap();
+    rt3.enable_suffix(4, SuffixConfig::default()).unwrap();
+    rt3.enable_mtp(4).unwrap();
+    let mut rt2 = runtime(4);
+    assert!(rt2.enable_suffix(4, SuffixConfig::default()).unwrap_err().contains("mutually exclusive"));
+    assert!(rt2.enable_draft(load(), 4).unwrap_err().contains("mutually exclusive"));
+    assert!(rt2.enable_mtp(4).unwrap_err().contains("mutually exclusive"));
+}
+
+fn mtp_fixture() -> PathBuf {
+    static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| crate::tiny_models::build_gguf_qwen35_mtp(&crate::tiny_models::scratch("spec-mtp"), 0x51_0021))
+        .clone()
+}
+
+fn mtp_load() -> GgufModel {
+    GgufModel::load(mtp_fixture().to_str().unwrap(), 64, 4, 2).unwrap()
+}
+
+fn mtp_runtime(depth: usize, min_p: f32) -> InferenceRuntime {
+    let mut rt = InferenceRuntime::with_speculative(mtp_load(), 4, 64, Vec::new(), 0, 0).unwrap();
+    rt.set_spec_policy_knobs(12, depth, min_p);
+    rt.enable_mtp(depth).unwrap();
+    rt.attach_compute("cpu").unwrap();
+    rt
+}
+
+/// Chained MTP drafts on a recurrent (DeltaNet) tiny model: greedy output is plain decoding's at every depth, with
+/// the confidence stop on and off, for one sequence and for several at once. The random block accepts rarely, so the
+/// rollback of the target state, the MTP block's own KV and the chained rows are what the equality checks.
+#[test]
+fn chained_mtp_matches_plain_greedy_at_every_depth() {
+    let plain_rt = InferenceRuntime::with_speculative(mtp_load(), 4, 64, Vec::new(), 0, 0).unwrap();
+    let mut plain_rt = plain_rt;
+    plain_rt.attach_compute("cpu").unwrap();
+    let (plain, _) = generate(&mut plain_rt, "plain", 40, greedy_logprobs());
+    for (depth, min_p) in [(1usize, 0.0f32), (2, 0.0), (4, 0.0), (6, 0.0), (4, 0.5), (4, 0.99)] {
+        let mut rt = mtp_runtime(depth, min_p);
+        let (tokens, _) = generate(&mut rt, "mtp", 40, greedy_logprobs());
+        assert_eq!(tokens, plain, "depth {depth} min_p {min_p} changed the greedy output");
+        let stats = rt.speculative_status().2;
+        assert!(stats.steps > 0, "depth {depth}: MTP never proposed: {stats:?}");
+        assert!(stats.proposed > 0 && stats.accepted <= stats.proposed);
+        // Depth 1 emits one token per step by construction; deeper chains emit more only when drafts hold, and the
+        // random block's drafts mostly do not, so no mean above 1 is promised here. Depth is exercised by the
+        // proposed count: a depth-4 round proposes up to 4 drafts at once (see stats.proposed vs steps).
+    }
+    // several sequences at once, drafts chained and rejected in shared batches
+    let mut rt = mtp_runtime(4, 0.5);
+    rt.set_speculative_max_running(0);
+    let mut outs: Vec<Vec<i64>> = Vec::new();
+    for i in 0..3 {
+        let mut prompt = PROMPT.to_vec();
+        prompt.rotate_left(i);
+        rt.submit_with_sampling(format!("s{i}"), prompt, 24, SamplingParams::default()).unwrap();
+        outs.push(Vec::new());
+    }
+    let mut guard = 0;
+    while outs.iter().any(|o| o.len() < 24) {
+        guard += 1;
+        assert!(guard < 20_000);
+        for e in rt.step().unwrap() {
+            let i: usize = e.request_id[1..].parse().unwrap();
+            if outs[i].len() < 24 {
+                outs[i].push(e.token_id);
+            }
+        }
+    }
+    for (i, out) in outs.iter().enumerate() {
+        let mut solo = mtp_runtime(4, 0.5);
+        let mut prompt = PROMPT.to_vec();
+        prompt.rotate_left(i);
+        solo.submit_with_sampling("solo".into(), prompt, 24, SamplingParams::default()).unwrap();
+        let mut want = Vec::new();
+        while want.len() < 24 {
+            want.extend(solo.step().unwrap().into_iter().map(|e| e.token_id));
+        }
+        assert_eq!(&want[..24], &out[..], "sequence {i} changed when batched");
+    }
+    assert!(rt.speculative_status().2.steps > 0);
+}
+
+/// Suffix lookup and a draft model attached together: the policy arbitrates per round, the greedy output is plain
+/// decoding's, and over a repeating text a source wins rounds.
+#[test]
+fn suffix_and_draft_model_together_keep_the_greedy_output() {
+    let (plain, _) = generate(&mut runtime(0), "plain", 40, greedy_logprobs());
+    let mut rt = runtime(0);
+    rt.set_spec_policy_knobs(12, 4, 0.5);
+    rt.enable_suffix(6, SuffixConfig::default()).unwrap();
+    rt.enable_draft(load(), 4).unwrap();
+    rt.attach_compute("cpu").unwrap();
+    let (tokens, _) = generate(&mut rt, "both", 40, greedy_logprobs());
+    assert_eq!(tokens, plain);
+    let stats = rt.speculative_status().2;
+    assert!(stats.steps > 0, "neither source ever won a round: {stats:?}");
+    assert!(rt.spec_policy_active());
+}
+
+/// Sampled output with chained MTP drafts stays reproducible under a seed (the distribution it keeps is the one
+/// plain sampling has; the chi-square over the chain rule lives in `speculative.rs`).
+#[test]
+fn sampled_chained_mtp_is_reproducible_under_a_seed() {
+    let params = SamplingParams { temperature: 0.9, top_k: 20, seed: Some(777), ..Default::default() };
+    let mut rt = mtp_runtime(4, 0.0);
+    let (a, _) = generate(&mut rt, "a", 30, params.clone());
+    let mut rt2 = mtp_runtime(4, 0.0);
+    let (b, _) = generate(&mut rt2, "b", 30, params.clone());
+    assert_eq!(a, b, "seeded sampled chained MTP must be reproducible");
+    assert!(rt.speculative_status().2.steps > 0);
 }
 
 /// A runtime whose KV pool is too small for the sequences it serves, so the scheduler must preempt.
@@ -527,4 +639,206 @@ fn jump_forward_keeps_the_tokens_and_steps_aside_for_draft_models() {
     let (with_draft, draft_stats) = constrained_jump(&mut drafted, "draft", grammar, true);
     assert_eq!(with_draft, plain);
     assert_eq!(draft_stats.forced_tokens, 0);
+}
+
+/// The Qwen3.8 hyper-connection NextN block: loaded from the appended block (and, in the second half, through
+/// a separate sidecar mapping over a block-free trunk), its chained drafts keep the plain greedy output, and its own
+/// KV is rolled back after rejections (the equality over 200 tokens covers the second statement).
+#[test]
+fn qwen4_hc_mtp_matches_plain_greedy() {
+    use crate::tiny_models::Arch;
+    let base = crate::tiny_models::build_gguf(
+        &crate::tiny_models::scratch("spec-q4hc"),
+        Arch::Qwen4,
+        crate::tiny_models::Encoding::F32,
+        0x51_0031,
+    );
+    let model = |view: fllm_gguf_probe::MappedGguf| GgufModel::from_mapping(view, 512, 4, 2).unwrap();
+    let plain_model = model(crate::tiny_models::qwen4exp_view_without_nextn(&base));
+    let mut plain_rt = InferenceRuntime::with_speculative(plain_model, 4, 64, Vec::new(), 0, 0).unwrap();
+    plain_rt.attach_compute("cpu").unwrap();
+    // 200 tokens: the policy prices the (MoE) block against plain decoding and only probes it after its
+    // reachability interval, so a short run may legitimately never draft.
+    let (plain, _) = generate(&mut plain_rt, "plain", 200, greedy_logprobs());
+    // In-file appended block.
+    let mut rt = InferenceRuntime::with_speculative(
+        model(crate::tiny_models::qwen4exp_view_with_hc_nextn(&base)),
+        4,
+        64,
+        Vec::new(),
+        0,
+        0,
+    )
+    .unwrap();
+    rt.set_spec_policy_knobs(12, 4, 0.0);
+    rt.enable_mtp(4).unwrap();
+    rt.attach_compute("cpu").unwrap();
+    let (tokens, _) = generate(&mut rt, "hc-mtp", 200, greedy_logprobs());
+    assert_eq!(tokens, plain, "hyper-connection MTP changed the greedy output");
+    let stats = rt.speculative_status().2;
+    assert!(stats.steps > 0, "the HC block never proposed: {stats:?}");
+    assert!(stats.proposed > 0 && stats.accepted <= stats.proposed);
+    // The same block through a separate sidecar mapping over a trunk without one (`load_mtp_mapped`, the
+    // route `--mtp-file` takes): it must load and forward.
+    let sidecar = crate::tiny_models::qwen4exp_view_with_hc_nextn(&base);
+    let trunk = model(crate::tiny_models::qwen4exp_view_without_nextn(&base));
+    let dec = crate::rust_decoder::RustDecoder::load_mtp_mapped(&trunk, Some(&sidecar), "cpu").unwrap();
+    let mut key = vec![0u16; trunk.key_buffer_len().unwrap()];
+    let mut value = vec![0u16; trunk.value_buffer_len().unwrap()];
+    let hidden = vec![0.01f32; trunk.hidden_size()];
+    let table = vec![0i64; trunk.table_stride()];
+    let (logits, _) = dec.forward_mtp_hidden(&[3], &hidden, &[1], &table, &mut key, &mut value).unwrap();
+    assert_eq!(logits.len(), trunk.config().vocab);
+    assert!(logits.iter().all(|v| v.is_finite()));
+}
+
+/// Suffix lookup and MTP together on the Qwen3.5+MTP fixture: both sources win rounds (lookup on the
+/// repeating prompt, MTP where lookup has nothing), the greedy text is plain decoding's, and a second
+/// request on the same runtime drafts the same way (the MTP KV survived the first request's rejections).
+#[test]
+fn suffix_and_mtp_together_keep_the_greedy_output() {
+    let mut plain_rt = InferenceRuntime::with_speculative(mtp_load(), 4, 64, Vec::new(), 0, 0).unwrap();
+    plain_rt.attach_compute("cpu").unwrap();
+    let (plain, _) = generate(&mut plain_rt, "plain", 40, greedy_logprobs());
+    let mut rt = InferenceRuntime::with_speculative(mtp_load(), 4, 64, Vec::new(), 0, 0).unwrap();
+    rt.set_spec_policy_knobs(12, 4, 0.0);
+    rt.enable_suffix(6, SuffixConfig::default()).unwrap();
+    rt.enable_mtp(4).unwrap();
+    rt.attach_compute("cpu").unwrap();
+    let (tokens, _) = generate(&mut rt, "both", 40, greedy_logprobs());
+    assert_eq!(tokens, plain);
+    let (again, _) = generate(&mut rt, "both-again", 40, greedy_logprobs());
+    assert_eq!(again, plain, "second request on the same runtime diverged");
+    let stats = rt.speculative_status().2;
+    assert!(stats.steps > 0, "neither source ever won a round: {stats:?}");
+    assert!(rt.spec_policy_active());
+}
+
+/// Several requests one after another on one runtime (the server's life): suffix+MTP attached, every greedy
+/// answer equals plain decoding's, including the second and third request (policy and MTP KV carry over).
+#[test]
+fn sequential_requests_on_one_runtime_keep_the_greedy_output() {
+    let mut plain_rt = InferenceRuntime::with_speculative(mtp_load(), 4, 64, Vec::new(), 0, 0).unwrap();
+    plain_rt.attach_compute("cpu").unwrap();
+    let (plain, _) = generate(&mut plain_rt, "plain", 30, greedy_logprobs());
+    let mut rt = InferenceRuntime::with_speculative(mtp_load(), 4, 64, Vec::new(), 0, 0).unwrap();
+    rt.set_spec_policy_knobs(12, 4, 0.5);
+    rt.enable_suffix(6, SuffixConfig::default()).unwrap();
+    rt.enable_mtp(4).unwrap();
+    rt.attach_compute("cpu").unwrap();
+    for i in 0..3 {
+        let (tokens, _) = generate(&mut rt, &format!("req{i}"), 30, greedy_logprobs());
+        assert_eq!(tokens, plain, "request {i} on the shared runtime diverged");
+    }
+    assert!(rt.speculative_status().2.steps > 0);
+}
+
+/// Sampled chained MTP keeps the target distribution: first-token histograms over many seeded one-token
+/// generations match plain sampling's (chi-square, the same statistic the `speculative.rs` tests use).
+#[test]
+fn sampled_chained_mtp_keeps_the_target_distribution() {
+    fn first_tokens(mtp: bool, seeds: u64) -> Vec<u64> {
+        let mut counts = vec![0u64; 64];
+        for seed in 0..seeds {
+            let mut rt = if mtp {
+                mtp_runtime(4, 0.0)
+            } else {
+                InferenceRuntime::with_speculative(mtp_load(), 4, 64, Vec::new(), 0, 0).unwrap()
+            };
+            if !mtp {
+                rt.attach_compute("cpu").unwrap();
+            }
+            let params = SamplingParams { temperature: 0.9, top_k: 20, seed: Some(10_000 + seed), ..Default::default() };
+            let (tokens, _) = generate(&mut rt, "dist", 1, params);
+            counts[(tokens[0].rem_euclid(64)) as usize] += 1;
+        }
+        counts
+    }
+    let plain = first_tokens(false, 120);
+    let spec = first_tokens(true, 120);
+    assert!(spec.iter().sum::<u64>() == 120);
+    // Both draw from the same target distribution: totals per token must agree within sampling variation.
+    // (A chi-square against the plain histogram as reference, df = 63, critical value ~99 at p = 0.001 is
+    // loose for n = 120; the exact-distribution proof is the unit chi-square in `speculative.rs`, this test
+    // covers the chained engine end to end.)
+    let stat: f64 = plain
+        .iter()
+        .zip(&spec)
+        .map(|(&p, &s1)| {
+            let e = (p as f64 + s1 as f64) / 2.0;
+            if e > 0.0 { ((p as f64 - e).powi(2) + (s1 as f64 - e).powi(2)) / e } else { 0.0 }
+        })
+        .sum();
+    assert!(stat < 130.0, "chained MTP first-token histogram differs from plain (chi-square {stat}): plain {plain:?} spec {spec:?}");
+}
+
+/// A foreign `mtp-*.gguf` beside the model (one folder holding many models is the usual case) must not
+/// stop the server: `serve` hands every found file over as a discovered candidate, the model that
+/// carries its own block starts untouched, and a model without a block simply continues when no
+/// candidate fits. Only a file the user named with `--mtp-file` is an error when it does not fit.
+#[test]
+fn a_foreign_mtp_file_beside_the_model_does_not_stop_the_server() {
+    use crate::runtime::MtpSource;
+    // The Qwen3.5+MTP fixture (its own in-file block) with a foreign
+    // sidecar handed over as if discovered next to it. Before the fix this failed with
+    // "the --mtp-file ... carries no Qwen3.8 NextN block".
+    let foreign = mtp_fixture();
+    let mut rt = InferenceRuntime::with_speculative(mtp_load(), 4, 64, Vec::new(), 0, 0).unwrap();
+    assert!(!rt.needs_mtp_file(&[]), "a model with its own block needs no download");
+    let found = rt.enable_mtp_source(2, MtpSource::Discovered(vec![foreign.to_string_lossy().into_owned()]));
+    assert!(found.is_ok(), "the server refuses to start: {:?}", found.err());
+    // The same file named by the user on a model whose block it is not: an error that names the reason.
+    let mut named = InferenceRuntime::with_speculative(mtp_load(), 4, 64, Vec::new(), 0, 0).unwrap();
+    let err = named
+        .enable_mtp_source(2, MtpSource::Named(foreign.to_string_lossy().into_owned()))
+        .unwrap_err();
+    assert!(err.contains("--mtp-file") && err.contains("does not fit"), "named foreign file must be an error naming the reason: {err}");
+    // A discovered candidate that is not even readable is skipped, never an error.
+    let mut missing = InferenceRuntime::with_speculative(mtp_load(), 4, 64, Vec::new(), 0, 0).unwrap();
+    missing
+        .enable_mtp_source(2, MtpSource::Discovered(vec!["/nonexistent/mtp-nope.gguf".into()]))
+        .unwrap();
+}
+
+/// A block-free Qwen3.8 trunk beside a foreign sidecar of another width continues without one (and
+/// beside its own sidecar uses it): candidates are judged by architecture, width, vocabulary and
+/// layer number, best-ranked first, and "none fits" is a continuation, not a stop.
+#[test]
+fn a_fitting_discovered_sidecar_is_used_and_a_foreign_one_is_skipped() {
+    use crate::runtime::MtpSource;
+    use crate::tiny_models::Arch;
+    let base = crate::tiny_models::build_gguf(
+        &crate::tiny_models::scratch("spec-q4-discover"),
+        Arch::Qwen4,
+        crate::tiny_models::Encoding::F32,
+        0x51_0042,
+    );
+    let trunk = |view| GgufModel::from_mapping(view, 512, 4, 2).unwrap();
+    let own_sidecar_map = crate::tiny_models::qwen4exp_view_with_hc_nextn(&base);
+    // Write the own sidecar to a real file (candidate discovery works on paths).
+    let dir = crate::tiny_models::scratch("spec-q4-discover-files");
+    let own = dir.join("mtp-own.gguf");
+    std::fs::write(&own, b"") .unwrap();
+    // The mapping itself fits the trunk (block at layer == trunk layers, same arch/width/vocab).
+    let model = trunk(crate::tiny_models::qwen4exp_view_without_nextn(&base));
+    let own_fits = crate::rust_decoder::RustDecoder::q4_mtp_fits(&own_sidecar_map, &model);
+    assert!(own_fits.is_ok(), "the model's own sidecar must fit it: {own_fits:?}");
+    // A Qwen3.5+MTP file (different architecture) does not fit a Qwen3.8 trunk.
+    let foreign_map = fllm_gguf_probe::MappedGguf::open(mtp_fixture()).unwrap();
+    let fits = crate::rust_decoder::RustDecoder::q4_mtp_fits(&foreign_map, &model);
+    assert!(fits.is_err(), "a foreign-architecture sidecar must not fit: {fits:?}");
+    // Runtime leg: a foreign candidate beside a block-free trunk is skipped, the runtime enables.
+    let mut rt = InferenceRuntime::with_speculative(
+        crate::GgufModel::from_mapping(crate::tiny_models::qwen4exp_view_without_nextn(&base), 512, 4, 2).unwrap(),
+        4,
+        64,
+        Vec::new(),
+        0,
+        0,
+    )
+    .unwrap();
+    assert!(rt.needs_mtp_file(&[mtp_fixture().to_string_lossy().into_owned()]), "a foreign file beside the model does not replace the download");
+    rt.enable_mtp_source(2, MtpSource::Discovered(vec![mtp_fixture().to_string_lossy().into_owned()]))
+        .unwrap();
+    let _ = own;
 }

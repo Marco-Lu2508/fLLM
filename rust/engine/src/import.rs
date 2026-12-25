@@ -271,6 +271,20 @@ fn free_space_of(_dir: &Path) -> Option<u64> {
     None
 }
 
+/// The free-space check of `check_disk` on its own (needed bytes, no converted-model part): used by
+/// the Hub sidecar fetch, which only downloads.
+pub(crate) fn check_free_space(dir: &Path, needed: u64) -> Result<(), String> {
+    match free_space(dir) {
+        Some(free) if free < needed => Err(format!(
+            "not enough free disk space for the model cache ({}): about {} needed, {} free. Free some space or set FLLM_CACHE to a larger disk",
+            dir.display(),
+            gb(needed),
+            gb(free)
+        )),
+        _ => Ok(()),
+    }
+}
+
 fn check_disk(dir: &Path, needed: u64, download: u64) -> Result<(), String> {
     match free_space(dir) {
         Some(free) if free < needed => Err(format!(

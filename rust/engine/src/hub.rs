@@ -789,6 +789,78 @@ fn resolve_reference(reference: &Reference, revision: Option<&str>, offline: boo
     resolve_with_session(&session, reference, offline, prefer_gguf)
 }
 
+/// The NextN sidecar file of a Hub repository, fetched like the model itself (size and free-space
+/// checked before the download, SHA-256 verified by the download): for `hf://` models run with
+/// `--speculative mtp` whose file carries no block of its own, the `MTP/mtp-*.gguf` (or root
+/// `mtp-*.gguf`) file this repository publishes, e.g. `MTP/mtp-Qwen3.8-Flash-Next-Q8_0.gguf` of
+/// `unsloth/Qwen3.8-Flash-Next-GGUF`. When several fit the name, the same ranking as beside a local
+/// model file applies (`mtp_candidate_rank`): the `MTP/` folder first, a `-shared` file before the
+/// plain one, then Q8_0 before BF16 and the smaller ones, then the name. Returns the local path
+/// of the fetched (or already cached) file, or `None` when the reference is not a Hub file reference
+/// or the repository publishes no such file. A local file that is already on disk is never fetched.
+pub fn resolve_mtp_sidecar_from_repo(reference: &str, revision: Option<&str>, offline: bool) -> Result<Option<PathBuf>, String> {
+    let Some((owner, repo, _file)) = parse_file_reference(reference)? else {
+        return Ok(None);
+    };
+    let parsed = Reference { owner: owner.clone(), repo: repo.clone(), file: None, quant: None };
+    let session = RepoSession::open(&parsed, revision.unwrap_or("main"), offline)?;
+    let mut candidates: Vec<String> = session
+        .names()
+        .iter()
+        .filter(|name| mtp_sidecar_name(name))
+        .map(|name| (*name).to_owned())
+        .collect();
+    if candidates.is_empty() {
+        return Ok(None);
+    }
+    candidates.sort_by(|a, b| {
+        crate::runtime::mtp_candidate_rank_pub(a)
+            .cmp(&crate::runtime::mtp_candidate_rank_pub(b))
+            .then_with(|| a.cmp(b))
+    });
+    let Some(name) = candidates.into_iter().next() else {
+        return Ok(None);
+    };
+    resolve_mtp_sidecar_named(&session, &name, offline)
+}
+
+/// Whether a repository file name is a NextN sidecar candidate: `mtp-*.gguf` at the repository root
+/// or under an `MTP/` (or `mtp/`) folder - the layouts Hub repositories publish.
+pub(crate) fn mtp_sidecar_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    let tail = lower.rsplit('/').next().unwrap_or(&lower);
+    if !tail.starts_with("mtp-") || !tail.ends_with(".gguf") {
+        return false;
+    }
+    match lower.rfind('/') {
+        None => true,
+        Some(slash) => {
+            let dir = &lower[..slash];
+            dir == "mtp" || dir.ends_with("/mtp")
+        }
+    }
+}
+
+/// Fetch (or reuse the cached copy of) the named sidecar of this repository, after the same checks the
+/// model download gets: the advertised size against the free space of the cache, then the download
+/// itself, which verifies size and SHA-256. Offline, only an already cached copy counts.
+fn resolve_mtp_sidecar_named(session: &RepoSession, name: &str, offline: bool) -> Result<Option<PathBuf>, String> {
+    let target = session.snapshot.join(name);
+    if target.is_file() {
+        return Ok(Some(target));
+    }
+    if offline {
+        return Ok(None);
+    }
+    if let Some(size) = session.size_of(name) {
+        crate::import::check_free_space(&session.snapshot, size + (256 << 20))?;
+    }
+    tracing::info!("MTP: fetching the NextN sidecar {name} of the model repository");
+    session.download(name)?;
+    let _ = session.record_revision();
+    Ok(target.is_file().then_some(target))
+}
+
 pub(crate) fn resolve_with_session(
     session: &RepoSession,
     reference: &Reference,
@@ -2699,6 +2771,126 @@ mod tests {
             select_unindexed_weight(&["pytorch_model.bin"]).unwrap(),
             "pytorch_model.bin"
         );
+    }
+    /// The fake Hub of the hub tests: serves the repository API the session opens and the file bytes
+    /// the download asks for, on a loopback port. `HF_ENDPOINT` points the client at it.
+    fn fake_hub(files: Vec<(String, Vec<u8>)>) -> (String, PathBuf) {
+        use std::io::{Read as _, Write as _};
+        let files: std::sync::Arc<Vec<(String, Vec<u8>)>> = std::sync::Arc::new(files);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let endpoint = format!("http://127.0.0.1:{port}");
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let files = files.clone();
+                std::thread::spawn(move || {
+                    let mut stream = stream;
+                    let mut request = [0u8; 8192];
+                    let n = stream.read(&mut request).unwrap_or(0);
+                    let text = String::from_utf8_lossy(&request[..n]).to_lowercase();
+                    let (status, body) = if text.contains("/api/models/") {
+                        let siblings: Vec<Value> = files
+                            .iter()
+                            .map(|(name, bytes)| {
+                                serde_json::json!({
+                                    "rfilename": name,
+                                    "lfs": {
+                                        "sha256": format!("{:x}", Sha256::digest(bytes)),
+                                        "size": bytes.len(),
+                                    },
+                                })
+                            })
+                            .collect();
+                        (
+                            "200 OK",
+                            serde_json::json!({
+                                "sha": "0123456789012345678901234567890123456789",
+                                "siblings": siblings,
+                            })
+                            .to_string()
+                            .into_bytes(),
+                        )
+                    } else if let Some((_, bytes)) = files.iter().find(|(name, _)| text.contains(&format!("/{}", name.to_lowercase()))) {
+                        ("200 OK", bytes.clone())
+                    } else {
+                        ("404 Not Found", b"missing".to_vec())
+                    };
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(&body);
+                });
+            }
+        });
+        let cache = env::temp_dir().join(format!("fllm-hub-mtp-test-{}-{port}", std::process::id()));
+        let _ = fs::remove_dir_all(&cache);
+        (endpoint, cache)
+    }
+
+    /// Serializes the tests that point `HF_ENDPOINT`/`FLLM_CACHE` at a fake Hub (process-global env).
+    static FAKE_HUB_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn an_hf_model_fetches_the_matching_mtp_sidecar_of_its_repository() {
+        let _guard = FAKE_HUB_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        // GGUF magic + padding: the download verifies the GGUF header and the SHA-256.
+        let sidecar_bytes: Vec<u8> = {
+            let mut v = b"GGUF".to_vec();
+            v.resize(4096, 7);
+            v
+        };
+        let (endpoint, cache) = fake_hub(vec![
+            ("Qwen3.8-Flash-Next-Q4_K_M.gguf".into(), b"GGUFmodel".to_vec()),
+            ("MTP/mtp-Qwen3.8-Flash-Next-Q8_0.gguf".into(), sidecar_bytes.clone()),
+            ("MTP/mtp-Qwen3.8-Flash-Next-BF16.gguf".into(), b"GGUFbf16".to_vec()),
+        ]);
+        let saved_endpoint = env::var("HF_ENDPOINT").ok();
+        let saved_cache = env::var("FLLM_CACHE").ok();
+        env::set_var("HF_ENDPOINT", &endpoint);
+        env::set_var("FLLM_CACHE", &cache);
+        let result = resolve_mtp_sidecar_from_repo(
+            "hf://unsloth/Qwen3.8-Flash-Next-GGUF/Qwen3.8-Flash-Next-Q4_K_M.gguf",
+            None,
+            false,
+        );
+        match &saved_endpoint {
+            Some(v) => env::set_var("HF_ENDPOINT", v),
+            None => env::remove_var("HF_ENDPOINT"),
+        }
+        match &saved_cache {
+            Some(v) => env::set_var("FLLM_CACHE", v),
+            None => env::remove_var("FLLM_CACHE"),
+        }
+        let path = result.unwrap_or_else(|e| panic!("the sidecar fetch failed: {e}")).expect("the repository sidecar must be fetched");
+        let name = path.file_name().unwrap().to_string_lossy().to_lowercase();
+        assert_eq!(name, "mtp-qwen3.8-flash-next-q8_0.gguf", "Q8_0 is taken before BF16: {path:?}");
+        assert!(path.parent().unwrap().ends_with("MTP"), "sidecar under MTP/: {path:?}");
+        let fetched = fs::read(&path).unwrap();
+        assert!(fetched.starts_with(b"GGUF"), "fetched sidecar is a GGUF file");
+        let _ = fs::remove_dir_all(&cache);
+    }
+
+    #[test]
+    fn a_repository_without_an_mtp_sidecar_yields_none() {
+        let _guard = FAKE_HUB_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (endpoint, cache) = fake_hub(vec![("model.gguf".into(), b"GGUFx".to_vec())]);
+        let saved_endpoint = env::var("HF_ENDPOINT").ok();
+        let saved_cache = env::var("FLLM_CACHE").ok();
+        env::set_var("HF_ENDPOINT", &endpoint);
+        env::set_var("FLLM_CACHE", &cache);
+        let result = resolve_mtp_sidecar_from_repo("hf://owner/repo/model.gguf", None, false);
+        match &saved_endpoint {
+            Some(v) => env::set_var("HF_ENDPOINT", v),
+            None => env::remove_var("HF_ENDPOINT"),
+        }
+        match &saved_cache {
+            Some(v) => env::set_var("FLLM_CACHE", v),
+            None => env::remove_var("FLLM_CACHE"),
+        }
+        assert!(matches!(result, Ok(None)), "no sidecar in the repository: {result:?}");
+        let _ = fs::remove_dir_all(&cache);
     }
 }
 

@@ -839,6 +839,31 @@ pub(crate) enum Encoding {
     Quant(&'static str),
 }
 
+/// Write the checkpoint of a Qwen3.5 tiny model with one NextN (MTP) block appended after the two trunk layers:
+/// a full-attention block (the attention geometry of trunk layer 1), the `fc` projection and its norms under the
+/// `mtp.` names the converter maps to `blk.0.nextn.*`. The block exists so spec tests can run the real MTP engine.
+pub(crate) fn write_checkpoint_qwen35_mtp(dir: &Path, seed: u64) {
+    let mut cfg = config_json(Arch::Qwen35);
+    cfg["num_nextn_predict_layers"] = json!(1);
+    write_support_files(dir, &cfg);
+    let mut rng = Rng(seed | 1);
+    let mut entries = Vec::new();
+    let embed: Vec<f32> = (0..VOCAB * HIDDEN).map(|_| rng.unit()).collect();
+    entries.push(Entry { name: "model.embed_tokens.weight".into(), shape: vec![VOCAB, HIDDEN], values: embed });
+    entries.push(linear(&mut rng, "lm_head.weight", VOCAB, HIDDEN, 1.5));
+    entries.push(zero_norm(&mut rng, "model.norm.weight", HIDDEN));
+    for layer in 0..LAYERS {
+        qwen35_layer(&mut rng, &mut entries, &format!("model.layers.{layer}"), layer == 0);
+    }
+    // The NextN block: model.layers.2 in HF layout (idx >= num layers routes to map_mtp), plus the fc pieces.
+    qwen35_layer(&mut rng, &mut entries, "model.layers.2", false);
+    entries.push(linear(&mut rng, "mtp.fc.weight", HIDDEN, 2 * HIDDEN, 1.0));
+    entries.push(norm(&mut rng, "mtp.pre_fc_norm_embedding.weight", HIDDEN));
+    entries.push(norm(&mut rng, "mtp.pre_fc_norm_hidden.weight", HIDDEN));
+    entries.push(norm(&mut rng, "mtp.shared_head.norm.weight", HIDDEN));
+    write_safetensors(&dir.join("model.safetensors"), &entries);
+}
+
 /// Build a tiny model and return the path of its GGUF file (the directory is `dir`).
 pub(crate) fn build_gguf(dir: &Path, arch: Arch, encoding: Encoding, seed: u64) -> PathBuf {
     let ckpt = dir.join("ckpt");
@@ -860,6 +885,190 @@ pub(crate) fn build_gguf(dir: &Path, arch: Arch, encoding: Encoding, seed: u64) 
         }
         _ => base,
     }
+}
+
+/// Build the Qwen3.5 tiny model with a NextN block (see `write_checkpoint_qwen35_mtp`) and return its GGUF path.
+pub(crate) fn build_gguf_qwen35_mtp(dir: &Path, seed: u64) -> PathBuf {
+    let ckpt = dir.join("ckpt");
+    fs::create_dir_all(&ckpt).unwrap();
+    write_checkpoint_qwen35_mtp(&ckpt, seed);
+    let out = dir.join("model-mtp.gguf");
+    convert_checkpoint(&ckpt, &out, ConvertOptions { output_dtype: OutputDType::F32, overwrite: false, spec_head: None })
+        .unwrap_or_else(|e| panic!("conversion of the tiny Qwen3.5+MTP checkpoint failed: {e}"));
+    out
+}
+
+/// The tiny Qwen4 (Qwen3.8-Flash-Next layout) model presented as a llama.cpp `qwen4exp` file with an appended
+/// NextN block: the converted file's tensors under llama.cpp names. The NextN tensor is an alias of the last
+/// trunk layer's (its values never run in the trunk), given the real file's name (`blk.<trunk>.nextn.eh_proj.weight`
+/// with `block_count` = trunk + 1). Metadata is translated from the converted file's engine-view keys back to
+/// the llama.cpp spellings the qwen4 view reads.
+pub(crate) fn qwen4exp_view_with_nextn(base: &Path) -> fllm_gguf_probe::MappedGguf {
+    qwen4exp_view(base, true)
+}
+
+/// The same llama.cpp view without the appended NextN block (block_count = trunk, no alias tensor).
+pub(crate) fn qwen4exp_view_without_nextn(base: &Path) -> fllm_gguf_probe::MappedGguf {
+    qwen4exp_view(base, false)
+}
+
+fn qwen4exp_view(base: &Path, with_nextn: bool) -> fllm_gguf_probe::MappedGguf {
+    use serde_json::Value;
+    let mapping = fllm_gguf_probe::MappedGguf::open(base).unwrap();
+    let meta = mapping.index().metadata.clone();
+    let arch = meta.get("general.architecture").and_then(Value::as_str).unwrap_or("qwen3next").to_owned();
+    let get = |name: &str| meta.get(&format!("{arch}.{name}")).cloned();
+    let layers = get("block_count").and_then(|v| v.as_u64()).unwrap_or(4) as usize;
+    let mut view = mapping.with_architecture_alias(&arch, "qwen4exp");
+    if with_nextn {
+        let nextn = format!("blk.{layers}.nextn.eh_proj.weight");
+        let last = format!("blk.{}.attn_q.weight", layers - 1);
+        view = view.with_tensor_aliases(&[(nextn, last)]).unwrap();
+    }
+    let mut set = |key: &str, value: Value| {
+        view = view.with_metadata(key, value);
+    };
+    set("general.architecture", Value::from("qwen4exp"));
+    set("qwen4exp.block_count", Value::from((layers + with_nextn as usize) as u64));
+    if with_nextn {
+        set("qwen4exp.nextn_predict_layers", Value::from(1u64));
+    }
+    if let Some(v) = get("hc.count") {
+        set("qwen4exp.hyper_connection.count", v);
+    }
+    if let Some(v) = get("hc.lowrank") {
+        set("qwen4exp.hyper_connection.low_rank", v);
+    }
+    if let (Some(h), Some(d), Some(b), Some(r)) = (get("indexer.heads"), get("indexer.head_dim"), get("indexer.budget"), get("indexer.compress_ratio")) {
+        set("qwen4exp.attention.indexer.head_count", h);
+        set("qwen4exp.attention.indexer.key_length", d);
+        set("qwen4exp.attention.indexer.top_k", b);
+        let ratio = r.as_u64().unwrap_or(1);
+        set(
+            "qwen4exp.attention.compress_ratios",
+            Value::Array((0..layers + with_nextn as usize).map(|_| Value::from(if ratio > 1 { ratio } else { 0u64 })).collect()),
+        );
+    }
+    if let Some(flags) = get("ple.layer_flags") {
+        let ple: Vec<Value> = flags
+            .as_array()
+            .map(|a| a.iter().enumerate().filter(|(_, f)| f.as_bool() == Some(true)).map(|(i, _)| Value::from(i as u64)).collect())
+            .unwrap_or_default();
+        set("qwen4exp.ple.layers", Value::Array(ple));
+    }
+    for (from, to) in [
+        ("ple.ngram_size", "qwen4exp.ple.ngram_size"),
+        ("ple.heads_per_ngram", "qwen4exp.ple.heads_per_ngram"),
+        ("ple.conv_kernel", "qwen4exp.ple.conv_kernel"),
+        ("ple.eos", "qwen4exp.ple.eos_token_id"),
+        ("ssm.inner_size", "qwen4exp.ssm.inner_size"),
+        ("ssm.time_step_rank", "qwen4exp.ssm.time_step_rank"),
+        ("expert_count", "qwen4exp.expert_count"),
+    ] {
+        if let Some(v) = get(from) {
+            set(to, v);
+        }
+    }
+    // The view copies ple.layer_multipliers/head_offsets/head_vocab_sizes into engine tables, and a file that
+    // carries them overrides the derived hash constants. Derive the tables from the converted file's own
+    // constants (vocab base primes, splitmix multipliers) exactly as the decoder derives them, so both paths
+    // hash identically. nth_prime_after and the splitmix multiplier are re-implemented here for the fixture.
+    let (ngram, per_ngram, embed_dim) = (
+        get("ple.ngram_size").and_then(|v| v.as_u64()).unwrap_or(3) as usize,
+        get("ple.heads_per_ngram").and_then(|v| v.as_u64()).unwrap_or(2) as usize,
+        get("ple.embed_dim").and_then(|v| v.as_u64()).unwrap_or(64) as usize,
+    );
+    let heads = (ngram - 1) * per_ngram;
+    let row = embed_dim / heads.max(1);
+    set("qwen4exp.embedding_length_per_layer_input", Value::from(row as u64));
+    fn is_prime(n: u64) -> bool {
+        if n < 2 { return false; }
+        if n.is_multiple_of(2) { return n == 2; }
+        let mut d = 3;
+        while d * d <= n {
+            if n.is_multiple_of(d) { return false; }
+            d += 2;
+        }
+        true
+    }
+    fn nth_prime_after(start: u64, count: u64) -> u64 {
+        let (mut prime, mut seen) = (start, 0u64);
+        while seen < count {
+            prime += 1;
+            if is_prime(prime) { seen += 1; }
+        }
+        prime
+    }
+    fn splitmix64(value: u64) -> u64 {
+        let mut v = value.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        v = (v ^ (v >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        v = (v ^ (v >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        v ^ (v >> 31)
+    }
+    let vocab_base = get("ple.vocab_base").and_then(|v| v.as_u64()).unwrap_or(200);
+    let vocab = get("ple.vocab").and_then(|v| v.as_u64()).unwrap_or(128);
+    let seed = get("ple.seed").and_then(|v| v.as_u64()).unwrap_or(1234);
+    let (mut sizes, mut offsets, mut total) = (Vec::new(), Vec::new(), 0u64);
+    for h in 0..heads as u64 {
+        let size = nth_prime_after(vocab_base - 1, h + 1);
+        sizes.push(size);
+        offsets.push(total);
+        total += size;
+    }
+    let max_long = i64::MAX as u64;
+    let half_bound = (max_long / vocab.max(1) / 2).max(1);
+    let multipliers: Vec<Value> = (0..ngram as u64)
+        .map(|index| {
+            let value = seed.wrapping_add(0x9E37_79B9_7F4A_7C15u64.wrapping_mul(index + 1));
+            Value::from((2 * (splitmix64(value) % half_bound) + 1) as i64)
+        })
+        .collect();
+    set("qwen4exp.ple.layer_multipliers", Value::Array(multipliers));
+    set("qwen4exp.ple.head_offsets", Value::Array(offsets.iter().map(|v| Value::from(*v as i64)).collect()));
+    set("qwen4exp.ple.head_vocab_sizes", Value::Array(sizes.iter().map(|v| Value::from(*v as i64)).collect()));
+    view
+}
+
+/// The same view with the appended NextN block carrying its hyper-connection tensors (aliased from the last
+/// trunk layer's gates, whose values only need the right shapes for the block loader): `blk.<trunk>.hc_attn_*`,
+/// `blk.<trunk>.hc_ffn_*` and `blk.<trunk>.nextn.hc_head_*` next to `eh_proj`/`enorm`/`hnorm`.
+pub(crate) fn qwen4exp_view_with_hc_nextn(base: &Path) -> fllm_gguf_probe::MappedGguf {
+    use serde_json::Value;
+    let mut view = qwen4exp_view(base, true);
+    let meta = view.index().metadata.clone();
+    let layers = meta.get("qwen4exp.block_count").and_then(Value::as_u64).unwrap_or(5) as usize - 1;
+    let last = layers - 1;
+    let pairs: Vec<(String, String)> = [
+        ("hc_attn_norm", "hc_attn_norm"),
+        ("hc_attn_down", "hc_attn_down"),
+        ("hc_attn_up", "hc_attn_up"),
+        ("hc_attn_inject", "hc_attn_inject"),
+        ("hc_ffn_norm", "hc_ffn_norm"),
+        ("hc_ffn_down", "hc_ffn_down"),
+        ("hc_ffn_up", "hc_ffn_up"),
+        ("hc_ffn_inject", "hc_ffn_inject"),
+    ]
+    .iter()
+    .map(|(suffix, src)| (format!("blk.{layers}.{suffix}.weight"), format!("blk.{last}.{src}.weight")))
+    .chain([
+        (format!("blk.{layers}.nextn.hc_head_norm.weight"), "output_hc_norm.weight".to_owned()),
+        (format!("blk.{layers}.nextn.hc_head_down.weight"), "output_hc_down.weight".to_owned()),
+        (format!("blk.{layers}.nextn.hc_head_up.weight"), "output_hc_up.weight".to_owned()),
+        (format!("blk.{layers}.nextn.enorm.weight"), "output_norm.weight".to_owned()),
+    ])
+    .collect();
+    // hnorm (over the hc streams) aliases the hc_attn norm, whose width already is hc*hidden.
+    let mut pairs = pairs;
+    pairs.push((format!("blk.{layers}.nextn.hnorm.weight"), format!("blk.{last}.hc_attn_norm.weight")));
+    // The block's attention and MoE tensors (aliased from the last trunk layer, shapes already match).
+    for suffix in [
+        "attn_q", "attn_k", "attn_v", "attn_output", "attn_q_norm", "attn_k_norm", "ffn_gate_inp", "ffn_gate_inp_shexp",
+        "ffn_gate_shexp", "ffn_up_shexp", "ffn_down_shexp", "ffn_gate_exps", "ffn_up_exps", "ffn_down_exps",
+    ] {
+        pairs.push((format!("blk.{layers}.{suffix}.weight"), format!("blk.{last}.{suffix}.weight")));
+    }
+    view = view.with_tensor_aliases(&pairs).unwrap();
+    view
 }
 
 /// What one decoding run produced: the greedy (or forced) tokens and the logits that selected them.

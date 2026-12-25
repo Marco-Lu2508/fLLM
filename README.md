@@ -261,7 +261,7 @@ not a repeated benchmark or an AMD/multi-GPU result.
   the CPU and on Vulkan/DirectX; on CUDA, HIP and Metal it stays off until its kernels have been checked on hardware; with
   `FLLM_SUFFIX_DIR` its generations are kept across a restart),
   prompt lookup, a draft model of your own (`--speculative-model`, browse for it in the load dialog) and the
-  multi-token-prediction heads of DeepSeek-V2/V3, GLM-4 MoE and Qwen3.5 (`--speculative mtp`, CPU only). Models with a recurrent
+  multi-token-prediction heads of DeepSeek-V2/V3, GLM-4 MoE, Qwen3.5 and Qwen3.8-Flash-Next (`--speculative mtp`, CPU or CUDA; the Qwen3.8 block also loads from a separate sidecar, `--mtp-file`). Suffix lookup, a draft model and MTP combine: a cost policy picks the source per round by expected tokens per millisecond, learns acceptance per sequence and rests a source that stops paying (probing it again within 32 rounds; `--spec-min-p` for the MTP chain confidence, `--lookup-max-t` for lookup windows; see [docs/speculative-decoding.md](docs/speculative-decoding.md#choosing-the-source-per-round-the-draft-policy)). Models with a recurrent
   state (Qwen3.5, Mamba, RWKV) speculate too with lookup, a draft model or (Qwen3.5) MTP, by copying the state before each verification
   pass and putting it back after a rejection (host DeltaNet layers keep a copy at every possible accepted length inside the pass instead;
   checked with small random models on the CPU and with Bonsai-2.5-27B, not on a

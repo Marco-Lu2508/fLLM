@@ -75,8 +75,48 @@ const RELOAD_IDLE_BLOCKS: usize = 16_384;
 /// Blocks per waiting prompt that are queued for the prefetch thread at once.
 const PREFETCH_BLOCKS: usize = 4_096;
 
+/// What `DraftPolicy` chose for one sequence this round, scored after verification. `draft_ms` is the measured time of
+/// generating the proposal; the verification share is added when the round is scored.
+struct SpecPending {
+    source: crate::speculative::DraftSource,
+    match_len: usize,
+    probs: Vec<f32>,
+    draft_ms: f64,
+}
+
+fn spec_policy_enabled() -> bool {
+    !matches!(std::env::var("FLLM_SPEC_POLICY").as_deref(), Ok("0") | Ok("off"))
+}
+
+fn spec_fixed_costs() -> Option<Vec<f64>> {
+    let text = std::env::var("FLLM_SPEC_FIXED_COSTS").ok()?;
+    let table: Vec<f64> = text.split(',').filter_map(|v| v.trim().parse().ok()).collect();
+    (!table.is_empty() && table.iter().all(|v| *v > 0.0)).then_some(table)
+}
+
 /// `(chain hash, tokens, block the prefix cache holds)` for each full block of a prompt.
 type PromptChain = Vec<(u64, Vec<i64>, Option<i64>)>;
+
+/// The sidecar ranking of `RustDecoder::mtp_candidate_rank`, re-exported for the Hub sidecar fetch
+/// (`hub::resolve_mtp_sidecar_from_repo`), which must rank repository files by the same rule.
+pub fn mtp_candidate_rank_pub(path: &str) -> u8 {
+    crate::rust_decoder::RustDecoder::mtp_candidate_rank(path)
+}
+
+/// Where the NextN block of a `--speculative mtp` run comes from. Only a file the user named
+/// (`--mtp-file`) may stop the server by not fitting the model; files found beside the model are
+/// candidates the model may simply not use.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MtpSource {
+    /// No sidecar: the block in the model file itself, or none.
+    InFile,
+    /// The user named this file (`--mtp-file`). It must fit this model, or enabling MTP is an error.
+    Named(String),
+    /// Sidecar files found beside the model (or fetched from its Hub repository), best first by
+    /// `mtp_candidate_rank`. The first that fits this model is used; when none fits, the run continues
+    /// without a sidecar, with one log line. Never an error.
+    Discovered(Vec<String>),
+}
 
 pub struct InferenceRuntime {
     pub model: GgufModel,
@@ -110,6 +150,17 @@ pub struct InferenceRuntime {
     spec_method: crate::speculative::SpeculativeMethod,
     /// Largest number of draft tokens per verification (`--num-speculative-tokens`).
     spec_tokens: usize,
+    /// Per-round arbitration between prompt lookup, the model draft source and plain decoding (`speculative::DraftPolicy`);
+    /// present when a combinable source (suffix, draft model or MTP) is attached and `FLLM_SPEC_POLICY` is not `off`.
+    spec_policy: Option<crate::speculative::DraftPolicy>,
+    /// Most lookup drafts offered to the policy per round (`--lookup-max-t`).
+    spec_lookup_max: usize,
+    /// Most tokens the MTP block chains per round (its depth; `--num-speculative-tokens` for `--speculative mtp`).
+    spec_mtp_depth: usize,
+    /// Confidence floor for extending an MTP chain (`--spec-min-p`).
+    spec_min_p: f32,
+    /// What the policy chose for each sequence this round, to be scored after verification.
+    spec_pending: std::collections::HashMap<i64, SpecPending>,
     spec_stats: crate::speculative::SpecStats,
     /// Statistics since the last flush to the metrics.
     spec_delta: crate::speculative::SpecStats,
@@ -259,6 +310,11 @@ impl InferenceRuntime {
                 crate::speculative::SpeculativeMethod::Off
             },
             spec_tokens: speculative_lookup,
+            spec_policy: None,
+            spec_lookup_max: 12,
+            spec_mtp_depth: 4,
+            spec_min_p: 0.5,
+            spec_pending: Default::default(),
             spec_stats: Default::default(),
             spec_delta: Default::default(),
             decoder: None,
@@ -1548,17 +1604,64 @@ impl InferenceRuntime {
         (self.spec_method, self.spec_tokens, self.spec_stats)
     }
 
-    /// Suffix-match speculation across the conversation and recent generations (`--speculative suffix`).
+    /// Create the draft policy when a combinable source is attached and the policy is not switched off. The window cap
+    /// is the largest draft count among the attached sources, at least the lookup cap.
+    fn ensure_spec_policy(&mut self) {
+        if self.spec_policy.is_some() || !spec_policy_enabled() {
+            return;
+        }
+        let mut cap = self.spec_lookup_max.max(1);
+        if self.mtp.is_some() {
+            cap = cap.max(self.spec_mtp_depth.max(1));
+        }
+        if self.draft.is_some() {
+            cap = cap.max(self.spec_tokens.max(1));
+        }
+        let max_t = (cap + 1).min(crate::speculative::SPEC_MAX_WINDOW);
+        let mut policy = crate::speculative::DraftPolicy::new(max_t, 0.03);
+        if matches!(std::env::var("FLLM_SPEC_ADAPTIVE").as_deref(), Ok("0")) {
+            policy.set_fixed_windows(true);
+        }
+        if let Some(table) = spec_fixed_costs() {
+            policy.set_fixed_costs(&table);
+        }
+        self.spec_policy = Some(policy);
+    }
+
+    /// The policy knobs of `bin/serve.rs`: the lookup window cap, the MTP chain depth and its confidence floor.
+    pub fn set_spec_policy_knobs(&mut self, lookup_max: usize, mtp_depth: usize, min_p: f32) {
+        self.spec_lookup_max = lookup_max.clamp(1, 32);
+        self.spec_mtp_depth = mtp_depth.clamp(1, 32);
+        self.spec_min_p = min_p.clamp(0.0, 1.0);
+    }
+
+    /// Whether the draft policy currently arbitrates between sources.
+    pub fn spec_policy_active(&self) -> bool {
+        self.spec_policy.is_some()
+    }
+
+    fn policy_conflict(&self) -> bool {
+        self.spec_head.is_some() || self.dspine.is_some() || self.scheduler.cfg.speculative_lookup > 0
+    }
+
+    /// Suffix-match speculation across the conversation and recent generations (`--speculative suffix`). It combines
+    /// with a draft model or the MTP block: the draft policy then picks the source per round.
     pub fn enable_suffix(&mut self, tokens: usize, config: crate::speculative::SuffixConfig) -> Result<(), String> {
-        if self.draft.is_some() || self.mtp.is_some() || self.suffix.is_some() || self.spec_head.is_some() || self.dspine.is_some() || self.scheduler.cfg.speculative_lookup > 0 {
+        if self.policy_conflict() || self.suffix.is_some() {
             return Err("speculative methods are mutually exclusive".into());
         }
         if tokens == 0 || tokens > 32 {
             return Err("the number of speculative tokens must be between 1 and 32".into());
         }
         self.suffix = Some(crate::speculative::SuffixCache::new(config));
-        self.spec_method = crate::speculative::SpeculativeMethod::Suffix;
         self.spec_tokens = tokens;
+        // The lookup proposal length is `tokens` (an explicit `--num-speculative-tokens`, or the caller's
+        // default of 6 on the CPU and 10 on CUDA); the policy cap (`spec_lookup_max`, from `--lookup-max-t` or
+        // the same length) is set by `set_spec_policy_knobs` and is not clamped by the proposal length here.
+        if self.spec_method == crate::speculative::SpeculativeMethod::Off {
+            self.spec_method = crate::speculative::SpeculativeMethod::Suffix;
+        }
+        self.ensure_spec_policy();
         Ok(())
     }
 
@@ -1604,22 +1707,119 @@ impl InferenceRuntime {
         }
     }
 
-    pub fn enable_mtp(&mut self) -> Result<(), String> {
-        if self.draft.is_some() || self.suffix.is_some() || self.spec_head.is_some() || self.dspine.is_some() || self.scheduler.cfg.speculative_lookup > 0 {
+    pub fn enable_mtp(&mut self, depth: usize) -> Result<(), String> {
+        self.enable_mtp_source(depth, MtpSource::InFile)
+    }
+
+    /// As `enable_mtp`, with a separate NextN sidecar file (Qwen3.8-Flash-Next). A file the user named
+    /// (`MtpSource::Named`) must fit this model or it is an error; a file found beside the model
+    /// (`MtpSource::Discovered`) that does not fit is skipped with one log line, never an error: one folder
+    /// routinely holds the sidecars of several models. The model file's own block, when it has one, always wins.
+    pub fn enable_mtp_file(&mut self, depth: usize, mtp_file: Option<&str>) -> Result<(), String> {
+        self.enable_mtp_source(depth, match mtp_file {
+            Some(path) => MtpSource::Named(path.to_owned()),
+            None => MtpSource::InFile,
+        })
+    }
+
+    /// Enable MTP taking a user-named sidecar, a list of discovered candidates, or only the in-file block
+    /// (`MtpSource`). Discovered candidates are tried best-first (see `mtp_candidate_rank`); the first that
+    /// fits this model's architecture, width, vocabulary and layer number is used, the rest are ignored.
+    pub fn enable_mtp_source(&mut self, depth: usize, source: MtpSource) -> Result<(), String> {
+        if self.policy_conflict() || self.mtp.is_some() {
             return Err("speculative methods are mutually exclusive".into());
+        }
+        if depth == 0 || depth > 32 {
+            return Err("the MTP chain depth must be between 1 and 32".into());
         }
         if self.decoder.is_some() {
             return Err("enable MTP before attaching compute".into());
         }
-        self.mtp = Some(crate::draft::MtpEngine::new(&self.model)?);
+        let engine = crate::draft::MtpEngine::new(&self.model)?;
+        let engine = match Self::resolve_mtp_sidecar(&self.model, &source)? {
+            Some(mapping) => engine.with_mtp_file(mapping)?,
+            None => engine,
+        };
+        self.mtp = Some(engine);
         self.spec_method = crate::speculative::SpeculativeMethod::Mtp;
-        self.spec_tokens = 1;
+        self.spec_tokens = depth;
+        self.spec_mtp_depth = depth;
         // Main-model prefix hits cannot restore the corresponding MTP KV and
         // residual states. Warm both paths from the prompt until that is supported.
         self.scheduler.cfg.prefix_cache = false;
         self.scheduler.pc = None;
+        self.ensure_spec_policy();
         Ok(())
     }
+    /// Whether a separate NextN file is worth fetching: the model is one whose block is published as a file of its own
+    /// (Qwen3.8), it carries no block itself, and none of the `found` files beside it fits.
+    pub fn needs_mtp_file(&self, found: &[String]) -> bool {
+        use crate::rust_decoder::RustDecoder;
+        let cfg = self.model.config();
+        cfg.qwen4.is_some()
+            && RustDecoder::q4_mtp_block(self.model.mapping(), cfg.layers).is_none()
+            && !found.iter().any(|path| crate::import::open_model(std::path::Path::new(path)).is_ok_and(|m| RustDecoder::q4_mtp_fits(&m, &self.model).is_ok()))
+    }
+
+    /// The sidecar NextN file for this model, under the `source` rules on `enable_mtp_file`. `None` when the
+    /// model carries its block itself (always sufficient, whatever sidecars lie around), when no candidate fits,
+    /// or - `InFile` - when there is no sidecar at all. A named file that does not fit is the only error here.
+    fn resolve_mtp_sidecar(model: &crate::GgufModel, source: &MtpSource) -> Result<Option<fllm_gguf_probe::MappedGguf>, String> {
+        use std::path::Path;
+        let cfg = model.config();
+        if crate::rust_decoder::RustDecoder::q4_mtp_block(model.mapping(), cfg.layers).is_some() {
+            if matches!(source, MtpSource::Named(path) if !path.is_empty()) {
+                tracing::warn!("MTP: the model file carries its own NextN block; the named --mtp-file is not used");
+            }
+            return Ok(None);
+        }
+        match source {
+            MtpSource::InFile => Ok(None),
+            MtpSource::Named(path) => {
+                let mapping = crate::import::open_model(Path::new(path))?;
+                if let Err(reason) = crate::rust_decoder::RustDecoder::q4_mtp_fits(&mapping, model) {
+                    return Err(format!("MTP: the --mtp-file {path} does not fit this model: {reason}"));
+                }
+                Ok(Some(mapping))
+            }
+            MtpSource::Discovered(paths) => {
+                let mut ranked: Vec<(u8, String)> = paths
+                    .iter()
+                    .filter(|p| !p.trim().is_empty())
+                    .map(|p| (crate::rust_decoder::RustDecoder::mtp_candidate_rank(p), p.clone()))
+                    .collect();
+                ranked.sort();
+                let mut skipped = 0usize;
+                for (_, path) in &ranked {
+                    let mapping = match crate::import::open_model(Path::new(path)) {
+                        Ok(mapping) => mapping,
+                        Err(error) => {
+                            skipped += 1;
+                            tracing::debug!("MTP: sidecar candidate {path} is not readable ({error}); skipped");
+                            continue;
+                        }
+                    };
+                    match crate::rust_decoder::RustDecoder::q4_mtp_fits(&mapping, model) {
+                        Ok(()) => {
+                            if skipped > 0 {
+                                tracing::info!("MTP: using sidecar {path} ({skipped} other file(s) beside the model did not fit)");
+                            }
+                            return Ok(Some(mapping));
+                        }
+                        Err(reason) => {
+                            skipped += 1;
+                            tracing::debug!("MTP: sidecar candidate {path} does not fit this model ({reason}); skipped");
+                        }
+                    }
+                }
+                if skipped > 0 {
+                    tracing::info!("MTP: no NextN sidecar beside the model fits it ({skipped} candidate(s) skipped); continuing with the block in the model file, if any");
+                }
+                Ok(None)
+            }
+        }
+    }
+
     pub fn enable_draft(&mut self, model: GgufModel, tokens: usize) -> Result<(), String> {
         let target = &self.model.mapping().index().metadata;
         let draft = &model.mapping().index().metadata;
@@ -1634,12 +1834,13 @@ impl InferenceRuntime {
                 ));
             }
         }
-        if self.draft.is_some() || self.mtp.is_some() || self.suffix.is_some() || self.spec_head.is_some() || self.dspine.is_some() || self.scheduler.cfg.speculative_lookup > 0 {
+        if self.policy_conflict() || self.draft.is_some() {
             return Err("speculative methods are mutually exclusive".into());
         }
         self.draft = Some(crate::draft::DraftEngine::new(model, tokens)?);
         self.spec_method = crate::speculative::SpeculativeMethod::Draft;
         self.spec_tokens = tokens;
+        self.ensure_spec_policy();
         Ok(())
     }
 
@@ -2350,72 +2551,192 @@ impl InferenceRuntime {
             .retain(|sid, _| self.scheduler.sequences.contains_key(sid));
         self.visible_lengths
             .retain(|sid, _| self.scheduler.sequences.contains_key(sid));
-        if let Some(draft) = &mut self.draft {
+        self.spec_pending.clear();
+        if self.spec_policy.is_some() && self.spec_head.is_none() && self.dspine.is_none() {
+            // One arbitration for every combinable source: prompt lookup (the suffix cache) against the model source
+            // (a draft model or the chained MTP block) against plain decoding, decided per sequence and round by the
+            // measured expected tokens per millisecond. The suffix cache is fed every round whether or not it wins, so
+            // its index never goes stale while the model source carries the text.
             let started = Instant::now();
-            let active = self.scheduler.sequences.keys().copied().collect();
-            draft.retain(&active)?;
-            self.scheduler.external_drafts.clear();
-            if !crowded {
+            let active = self.scheduler.sequences.keys().copied().collect::<std::collections::HashSet<_>>();
+            if let Some(draft) = &mut self.draft {
+                draft.retain(&active)?;
+            }
+            if let Some(mtp) = &mut self.mtp {
+                mtp.retain(&active)?;
+            }
+            if let Some(suffix) = &mut self.suffix {
+                suffix.retain_live(&active);
                 for &sid in &self.scheduler.running {
                     let sequence = &self.scheduler.sequences[&sid];
-                    if sequence.num_computed >= sequence.prefill_target
+                    suffix.observe_salted(sid, sequence.prefix_salt, &sequence.tokens);
+                }
+            }
+            self.scheduler.external_drafts.clear();
+            if !crowded {
+                let running = self.scheduler.running.clone();
+                for sid in running {
+                    let (eligible, remaining, tokens_snapshot, salt, sampling) = {
+                        let sequence = &self.scheduler.sequences[&sid];
+                        (
+                            sequence.num_computed >= sequence.prefill_target
+                                && sequence.can_speculate()
+                                && !self.pending_logits.contains_key(&sid),
+                            sequence.remaining_max(),
+                            sequence.tokens.clone(),
+                            sequence.prefix_salt,
+                            sequence.sampling.clone(),
+                        )
+                    };
+                    if !eligible || remaining <= 1 {
+                        continue;
+                    }
+                    let lookup_max = self.spec_lookup_max.min(remaining - 1);
+                    let (lookup_tokens, match_len) = match &self.suffix {
+                        Some(suffix) => suffix.propose_salted(sid, salt, &tokens_snapshot, lookup_max),
+                        None => (Vec::new(), 0),
+                    };
+                    let model_cap = if self.mtp.is_some() {
+                        self.spec_mtp_depth.min(remaining - 1)
+                    } else if self.draft.is_some() {
+                        self.spec_tokens.min(remaining - 1)
+                    } else {
+                        0
+                    };
+                    let pick = match &mut self.spec_policy {
+                        Some(policy) => policy.choose(sid, lookup_tokens.len(), match_len, model_cap),
+                        None => continue,
+                    };
+                    let Some(source) = pick.source else { continue };
+                    let t0 = Instant::now();
+                    match source {
+                        crate::speculative::DraftSource::Lookup => {
+                            let drafted: Vec<i64> = lookup_tokens.into_iter().take(pick.drafts).collect();
+                            if !drafted.is_empty() {
+                                self.scheduler.external_drafts.insert(sid, drafted);
+                                self.spec_pending.insert(
+                                    sid,
+                                    SpecPending { source, match_len, probs: Vec::new(), draft_ms: t0.elapsed().as_secs_f64() * 1000.0 },
+                                );
+                            }
+                        }
+                        crate::speculative::DraftSource::Model => {
+                            if let Some(draft) = &mut self.draft {
+                                let cap = pick.drafts.min(remaining - 1);
+                                let (tokens, q) = draft.propose(sid, &tokens_snapshot, remaining, cap, &sampling)?;
+                                if !tokens.is_empty() {
+                                    self.scheduler.external_drafts.insert(sid, tokens);
+                                    self.draft_q.insert(sid, q);
+                                    self.spec_pending.insert(
+                                        sid,
+                                        SpecPending { source, match_len: 0, probs: Vec::new(), draft_ms: t0.elapsed().as_secs_f64() * 1000.0 },
+                                    );
+                                }
+                            } else if let Some(mtp) = &mut self.mtp {
+                                let mut draft_policy = self.spec_policy.clone();
+                                let mut chain_state = crate::speculative::MtpChainState::default();
+                                let (mut tokens, mut probs) = mtp.propose_chain(
+                                    sid,
+                                    &tokens_snapshot,
+                                    remaining,
+                                    pick.drafts,
+                                    self.spec_min_p,
+                                    &mut |idx, p, cap_rows| match &mut draft_policy {
+                                        Some(pol) => pol.keep_draft(sid, &mut chain_state, idx, p, cap_rows),
+                                        None => true,
+                                    },
+                                )?;
+                                // The cost-aware rule may have kept a shorter window than was computed.
+                                tokens.truncate(chain_state.kept);
+                                probs.truncate(chain_state.kept);
+                                if !tokens.is_empty() {
+                                    self.scheduler.external_drafts.insert(sid, tokens);
+                                    self.spec_pending.insert(
+                                        sid,
+                                        SpecPending { source, match_len: 0, probs, draft_ms: t0.elapsed().as_secs_f64() * 1000.0 },
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            self.spec_delta.draft_ns += started.elapsed().as_nanos() as u64;
+        } else {
+            if let Some(draft) = &mut self.draft {
+                let started = Instant::now();
+                let active = self.scheduler.sequences.keys().copied().collect();
+                draft.retain(&active)?;
+                self.scheduler.external_drafts.clear();
+                if !crowded {
+                    for &sid in &self.scheduler.running {
+                        let sequence = &self.scheduler.sequences[&sid];
+                        if sequence.num_computed >= sequence.prefill_target
+                            && sequence.can_speculate()
+                            && !self.pending_logits.contains_key(&sid)
+                        {
+                            let limit = if adaptive { sequence.adaptive.length() } else { usize::MAX };
+                            let (tokens, q) = draft.propose(sid, &sequence.tokens, sequence.remaining_max(), limit, &sequence.sampling)?;
+                            if !tokens.is_empty() {
+                                self.scheduler.external_drafts.insert(sid, tokens);
+                                self.draft_q.insert(sid, q);
+                            }
+                        }
+                    }
+                }
+                self.spec_delta.draft_ns += started.elapsed().as_nanos() as u64;
+            }
+            if let Some(suffix) = &mut self.suffix {
+                let started = Instant::now();
+                let live = self.scheduler.sequences.keys().copied().collect();
+                suffix.retain_live(&live);
+                self.scheduler.external_drafts.clear();
+                for &sid in &self.scheduler.running {
+                    let sequence = &self.scheduler.sequences[&sid];
+                    suffix.observe_salted(sid, sequence.prefix_salt, &sequence.tokens);
+                    if !crowded
+                        && sequence.num_computed >= sequence.prefill_target
                         && sequence.can_speculate()
                         && !self.pending_logits.contains_key(&sid)
                     {
                         let limit = if adaptive { sequence.adaptive.length() } else { usize::MAX };
-                        let (tokens, q) = draft.propose(sid, &sequence.tokens, sequence.remaining_max(), limit, &sequence.sampling)?;
+                        let count = self.spec_tokens.min(limit).min(sequence.remaining_max().saturating_sub(1));
+                        let (tokens, _) = suffix.propose_salted(sid, sequence.prefix_salt, &sequence.tokens, count);
                         if !tokens.is_empty() {
                             self.scheduler.external_drafts.insert(sid, tokens);
-                            self.draft_q.insert(sid, q);
+                        }
+                    }
+                }
+                self.spec_delta.draft_ns += started.elapsed().as_nanos() as u64;
+            }
+            if let Some(mtp) = &mut self.mtp {
+                let active = self.scheduler.sequences.keys().copied().collect();
+                mtp.retain(&active)?;
+                self.scheduler.external_drafts.clear();
+                if !crowded {
+                    for &sid in &self.scheduler.running {
+                        let sequence = &self.scheduler.sequences[&sid];
+                        if sequence.num_computed >= sequence.prefill_target
+                            && sequence.can_speculate()
+                            && !self.pending_logits.contains_key(&sid)
+                        {
+                            let (tokens, _) = mtp.propose_chain(
+                                sid,
+                                &sequence.tokens,
+                                sequence.remaining_max(),
+                                self.spec_mtp_depth,
+                                self.spec_min_p,
+                                &mut |_, _, _| true,
+                            )?;
+                            if !tokens.is_empty() {
+                                self.scheduler.external_drafts.insert(sid, tokens);
+                            }
                         }
                     }
                 }
             }
-            self.spec_delta.draft_ns += started.elapsed().as_nanos() as u64;
-        }
-        if let Some(suffix) = &mut self.suffix {
-            let started = Instant::now();
-            let live = self.scheduler.sequences.keys().copied().collect();
-            suffix.retain_live(&live);
-            self.scheduler.external_drafts.clear();
-            for &sid in &self.scheduler.running {
-                let sequence = &self.scheduler.sequences[&sid];
-                suffix.observe_salted(sid, sequence.prefix_salt, &sequence.tokens);
-                if !crowded
-                    && sequence.num_computed >= sequence.prefill_target
-                    && sequence.can_speculate()
-                    && !self.pending_logits.contains_key(&sid)
-                {
-                    let limit = if adaptive { sequence.adaptive.length() } else { usize::MAX };
-                    let count = self.spec_tokens.min(limit).min(sequence.remaining_max().saturating_sub(1));
-                    let tokens = suffix.propose_salted(sid, sequence.prefix_salt, &sequence.tokens, count);
-                    if !tokens.is_empty() {
-                        self.scheduler.external_drafts.insert(sid, tokens);
-                    }
-                }
-            }
-            self.spec_delta.draft_ns += started.elapsed().as_nanos() as u64;
         }
         let schedule_started = Instant::now();
-        if let Some(mtp) = &mut self.mtp {
-            let active = self.scheduler.sequences.keys().copied().collect();
-            mtp.retain(&active)?;
-            self.scheduler.external_drafts.clear();
-            if !crowded {
-                for &sid in &self.scheduler.running {
-                    let sequence = &self.scheduler.sequences[&sid];
-                    if sequence.num_computed >= sequence.prefill_target
-                        && sequence.can_speculate()
-                        && !self.pending_logits.contains_key(&sid)
-                    {
-                        let tokens = mtp.propose(sid, &sequence.tokens, sequence.remaining_max());
-                        if !tokens.is_empty() {
-                            self.scheduler.external_drafts.insert(sid, tokens);
-                        }
-                    }
-                }
-            }
-        }
         if let Some(spec_head) = &mut self.spec_head {
             let started = Instant::now();
             let active = self.scheduler.sequences.keys().copied().collect();
@@ -3151,6 +3472,14 @@ impl InferenceRuntime {
                     .transpose()?
             };
             let hit_limit = sequence.remaining_max() == 0;
+            if self.spec_policy.is_some() && !self.spec_pending.contains_key(&sid) {
+                // A plain round: its measured time prices the baseline every draft source must beat.
+                let total_rows = rows.len().max(1) as f64;
+                let ms = forward_started.elapsed().as_secs_f64() * 1000.0 / total_rows;
+                if let Some(policy) = &mut self.spec_policy {
+                    policy.observe_plain(sid, ms);
+                }
+            }
             self.scheduler
                 .commit_decode(sid)
                 .map_err(|e| e.to_string())?;
@@ -3307,6 +3636,25 @@ impl InferenceRuntime {
                 }
             }
             self.spec_delta.record(cand.draft.len(), accepted);
+            if let Some(pending) = self.spec_pending.remove(&sid) {
+                if let Some(policy) = &mut self.spec_policy {
+                    // The forward pass is shared by the batch: charge this sequence its rows' share of its time,
+                    // plus the measured time of generating its proposal.
+                    let total_rows = rows.len().max(1) as f64;
+                    let share_ms = forward_started.elapsed().as_secs_f64() * 1000.0
+                        * (1.0 + cand.draft.len() as f64)
+                        / total_rows;
+                    let round_ms = pending.draft_ms + share_ms;
+                    match pending.source {
+                        crate::speculative::DraftSource::Lookup => {
+                            policy.observe_lookup(sid, cand.draft.len() + 1, accepted, pending.match_len, round_ms)
+                        }
+                        crate::speculative::DraftSource::Model => {
+                            policy.observe_model(sid, cand.draft.len() + 1, accepted, &pending.probs, round_ms)
+                        }
+                    }
+                }
+            }
             let sequence = self
                 .scheduler
                 .sequences

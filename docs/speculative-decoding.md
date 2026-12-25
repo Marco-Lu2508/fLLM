@@ -12,13 +12,61 @@ were added with it. Test levels are stated per feature in [changes/spec.md](chan
 | `ngram` (or a number, the older syntax) | longest earlier match of the conversation's last tokens (prompt lookup) | nothing | every backend |
 | `suffix` | longest match across the whole conversation and a cache of recent generations; follows the continuation most matches agree on | nothing | every backend |
 | `draft` | a small model of the same tokenizer | `--speculative-model PATH_OR_HF` (or `--draft-model`) | the same device as the target, own KV pool |
-| `mtp` | the NextN / MTP head of the checkpoint (DeepSeek-V3 style; DeepSeek-V2/V3, GLM-4 MoE, Qwen3.5), one candidate | a checkpoint with the head | CPU or CUDA (`--device cpu`, `auto` or `cuda`; the other backends are refused) |
+| `mtp` | the NextN / MTP head of the checkpoint (DeepSeek-V2/V3, GLM-4 MoE, Qwen3.5, and Qwen3.8-Flash-Next, whose block is a hyper-connection layer like a trunk layer, in the file or in a separate sidecar named with `--mtp-file`), chained autoregressively over its own KV up to `--num-speculative-tokens` drafts (default 4), stopping after the first draft whose softmax confidence falls below `--spec-min-p` (default 0.5); the draft and plain sources share one policy (below) | a checkpoint with the head | CPU or CUDA (`--device cpu`, `auto` or `cuda`; the other backends are refused) |
 | `eagle`, `eagle3`, `medusa` | | | not implemented: the flags are rejected with an explanation |
 
 Other flags: `--num-speculative-tokens N` (1 to 32, the largest number of draft tokens per verification; default 5 for `ngram` and
-`draft`, 6 for `suffix`, 10 for `suffix` on CUDA), `--speculative-min-match N` and `--speculative-cache-tokens N` (suffix source), `--speculative-window W`
-(n-gram index window). `FLLM_SPEC_ADAPTIVE=0` switches the adaptive draft length off (default on: every sequence shrinks and grows
-its draft length between 1 and the configured maximum from its recent acceptance rate).
+`draft`, 6 for `suffix`, 10 for `suffix` on CUDA; for `mtp` it is the chain depth, default 4), `--speculative-min-match N` and `--speculative-cache-tokens N` (suffix source), `--speculative-window W`
+(n-gram index window), `--spec-min-p P` (0 to 1, MTP chain confidence stop, default 0.5), `--lookup-max-t N` (1 to 32, the
+longest lookup window the policy may take; without it the configured suffix length stands for suffix alone, and 12 with MTP) and
+`--mtp-file PATH` (a separate Qwen3.8 NextN sidecar file; without it, `mtp-*.gguf` or `MTP/mtp-*.gguf` beside the model,
+or the matching file of the model's Hub repository, is found automatically as a candidate: a found file is used only
+when its architecture, hidden width, vocabulary and layer number fit this model - the MTP folder first, then Q8_0
+before BF16 and the smaller ones - and the run continues without one when none fits; only a file named with `--mtp-file` is an error when it
+does not fit). `FLLM_SPEC_ADAPTIVE=0` switches the adaptive draft length off (default on: every sequence shrinks and grows
+its draft length between 1 and the configured maximum from its recent acceptance rate; under the draft policy it makes the
+winning source draft its full available window instead). `FLLM_SPEC_POLICY=off` switches the draft
+policy below off and restores the single-source behaviour; `FLLM_SPEC_FIXED_COSTS=ms,ms,...` fixes the policy's window prices
+(round milliseconds of windows 1, 2, ... rows) so choices repeat exactly.
+
+## Choosing the source per round (the draft policy)
+
+Suffix lookup, a draft model and the MTP block can be attached together (`--speculative mtp --speculative suffix`, or a draft
+model plus suffix); the scheduler's own n-gram lookup and the speculative heads stay exclusive. When the policy is on, every
+round of every sequence picks between prompt lookup, the model source and plain decoding by expected committed tokens per
+millisecond: lookup acceptance is learned in four match-length buckets (expected tokens `1 + q + ... + q^k`), model windows
+carry the average tokens they committed, and the cost of each window size is a measured moving average (unmeasured sizes are
+scaled from measured ones). Acceptance and rates are learned per sequence (one conversation's luck never prices another's
+drafts; a new depth's expectation blends a prior that a few outcomes cannot erase), while costs and the plain-decoding price
+are shared. The model source must beat plain decoding by a 3 percent margin, so near-equal rates do not flip every round;
+lookup has no margin (a found proposal's search is already paid for, and its window size is chosen by the same prices) and
+rests only when its measured rate falls below 0.9 times plain decoding; the model source rests below plain times
+`(1 - margin)`. Every available source is probed again with one bounded-cost round after at most 32 rounds of its sequence
+in which it was available without being chosen, so no source can switch itself off for the life of the process and
+speculative decoding is never slower than plain for long on text where drafts do not pay. The MTP chain depth follows the
+same prices (confidence-bucketed acceptance against measured window costs, on top of the `--spec-min-p` stop). The policy
+only chooses which drafts are verified; the output is unchanged. Adapted from Strata's draft policy (MIT, see
+THIRD_PARTY.md); the advanced parts of that policy (cost learning stretches, lookup chained after an MTP window) are not
+ported.
+
+Measured on a CPU (Qwen2.5-0.5B-Instruct Q4_K_M, 4 threads, greedy, 200 tokens, output cache off, a fresh server per run, the four
+settings alternating with the order reversed every round, medians of six rounds, tokens per second):
+
+| Prompt | plain | suffix, policy off | suffix, policy | policy, `FLLM_SPEC_EXACT=0` |
+|---|---|---|---|---|
+| story | 52.5 | 50.5 | 52.8 | 54.3 |
+| new code | 49.0 | 44.6 | 48.3 | 48.0 |
+| edit given code | 66.9 | 68.1 | 65.1 | 100.3 |
+
+So on this CPU the policy costs nothing where drafts do not help, and it gains nothing either: on text that repeats, the bit-exact
+verification pass uses up what the accepted drafts save (1.5 times plain without it). The greedy text was that of plain decoding in all
+exact runs.
+
+What exactness costs (Q4_K_M, a slower session with 24.3 ms for a plain step, fixed windows on the edit prompt, `FLLM_SPEC_POLICY=off`): a step of
+2 rows 50.7 ms exact against 45.2 ms with `FLLM_SPEC_EXACT=0`; 4 rows 96.4 against 74.9; 7 rows 160.0 against 96.8;
+11 rows 265.8 against 142.5. Exactness therefore costs 12 percent at 2 rows and 87 percent at 11 rows on this CPU:
+the longer the window, the more the bit-exact pass gives back. A pass that is limited by memory reads the weights once for all its rows,
+so the 10.9 single steps that 11 rows cost here are far from the possible speed.
 
 ## On by default
 
@@ -69,8 +117,23 @@ multi-token prediction.
 
 Multi-token prediction (`mtp`) works for Qwen3.5 / Qwen3.5-MoE files with a NextN block (llama.cpp layout: the layer under
 `blk.N`, `eh_proj`, `enorm`, `hnorm` and `shared_head_norm` under `blk.N.nextn`; the trunk stops before block N). The block is a full
-attention layer, so only the target's state is rolled back. Bonsai-2.5-27B PQ2_0 on an i9-13900H: 82 % of the drafts accepted, 7.2
-tokens/s against 6.5 without speculation. Not available for these models: `n > 1` / forked sequences.
+attention layer, so only the target's state is rolled back. The block now chains: each further draft runs the block on the
+previous draft token and the block's own output hidden row, up to the configured depth, and stops after the first draft
+whose confidence falls below `--spec-min-p`. Its own KV past the committed cells is dropped on a rejection (the next
+committed warmup overwrites those slots). Bonsai-2.5-27B PQ2_0 on an i9-13900H: 82 % of the drafts accepted, 7.2
+tokens/s against 6.5 without speculation (one draft per round, the earlier measurement). On the smallest file that
+carries the block, Qwen3.5-0.8B converted from its checkpoint (no published GGUF carries `nextn` tensors; the
+converter appends them from `mtp.*`), measured alternating on this CPU (4 threads, greedy, 200 tokens, policy off
+for the acceptance read): depth 1 accepts 53 % (prose) to 64 % (code) of its drafts, chained depth 4 accepts
+22 to 30 % overall (about 2.2 tokens per verification step on code), and the greedy text is plain decoding's.
+It is still slower than plain decoding (28 to 30 tokens/s against 37 to 47 at depths 1 to 4): a window of 5 rows costs about 3.5 plain
+steps, so even drafts that are always right would gain only 1.4 times. The policy notices that, tries the block a few times per answer
+and stays near the plain speed. Convert such checkpoints again if they were converted before this version: the norms of the block missed
+an offset, and no draft was ever accepted.
+Not available for these models: `n > 1` / forked sequences. A Qwen3.8-Flash-Next file
+(`qwen4exp`, presented as `qwen35moe`) keeps its NextN block out of the trunk; the block itself runs as a
+hyper-connection layer (its streams persist across chained drafts), from the file or from a separate sidecar
+(`--mtp-file`, or `mtp-*.gguf` / `MTP/mtp-*.gguf` beside the model).
 
 What has been run: greedy output with scripted drafts that are wrong at different positions is token-for-token the output of plain
 decoding on small random models of Gated DeltaNet + attention (the Qwen3.5 layout), RWKV 6, RWKV 7, Mamba 2 + attention (Falcon-H1),

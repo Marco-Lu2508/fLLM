@@ -307,6 +307,562 @@ impl AdaptiveDraft {
     }
 }
 
+/// Which draft source a round proposes from. Prompt lookup covers both the conversation suffix cache and (in builds that
+/// compute it outside the scheduler) the n-gram lookup; the model source covers a separate draft model and the MTP block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DraftSource {
+    Lookup,
+    Model,
+}
+
+impl DraftSource {
+    fn index(self) -> usize {
+        match self {
+            Self::Lookup => 0,
+            Self::Model => 1,
+        }
+    }
+}
+
+/// The choice of one round: propose `drafts` tokens from `source`, or decode plainly when `source` is `None`. A
+/// `probe` pick is a bounded-cost trial of a source the learned prices currently reject: it keeps every source
+/// reachable for the life of the process, whatever one conversation taught the policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DraftPick {
+    pub source: Option<DraftSource>,
+    pub drafts: usize,
+    pub probe: bool,
+}
+
+/// Largest verification window (rows = 1 + draft tokens) the policy prices: 32 draft tokens plus the verified token.
+pub const SPEC_MAX_WINDOW: usize = 33;
+
+/// Per-round choice between prompt lookup, a model draft (separate draft model or chained MTP block) and plain decoding,
+/// by expected committed tokens per millisecond. Adapted from Strata's `draft_policy` (MIT licence, see `THIRD_PARTY.md`):
+/// lookup acceptance is bucketed by match length with decayed counts and expected tokens `1 + q + ... + q^k`; model
+/// windows carry the tokens they committed; round costs per window size are measured moving averages (sizes not yet
+/// measured are scaled from the measured ones by a prior shape).
+///
+/// Acceptance and rates are learned **per sequence**: one conversation's luck never prices another's drafts, and a new
+/// sequence starts from the priors. Costs and the plain-decoding price are machine properties and are shared. A new
+/// depth's expected tokens are the prior blended with its samples (one rejection cannot erase the prior), and every
+/// available source is probed again after at most `PROBE_INTERVAL` rounds of its sequence without being chosen, so no
+/// source can switch itself off for the life of the process. A source is otherwise taken only when its best expected
+/// rate beats plain decoding by `margin`. With fixed costs (`set_fixed_costs`) no measured time changes any price, so
+/// the same tokens give the same choices on every run; the acceptance statistics still learn.
+///
+/// The policy only chooses which drafts are verified. Verification decides every emitted token, so the output is the
+/// same whatever it picks.
+#[derive(Debug, Clone)]
+pub struct DraftPolicy {
+    max_t: usize,
+    margin: f64,
+    /// Fixed windows (`FLLM_SPEC_ADAPTIVE=0`): the winning source always drafts its full available window
+    /// instead of the length its learned prices would shrink to.
+    fixed_windows: bool,
+    fixed: bool,
+    fixed_n: usize,
+    fixed_cost: [f64; SPEC_MAX_WINDOW + 1],
+    cost: [f64; SPEC_MAX_WINDOW + 1],
+    cost_n: [f64; SPEC_MAX_WINDOW + 1],
+    last_seen: [u64; SPEC_MAX_WINDOW + 1],
+    plain_ema: f64,
+    plain_n: u64,
+    seqs: HashMap<i64, SeqPolicy>,
+    rounds: u64,
+}
+
+#[derive(Debug, Clone)]
+struct SeqPolicy {
+    model_tok: [f64; SPEC_MAX_WINDOW + 1],
+    model_n: [f64; SPEC_MAX_WINDOW + 1],
+    lookup_ok: [f64; 4],
+    lookup_bad: [f64; 4],
+    prob_ok: [f64; 8],
+    prob_n: [f64; 8],
+    rate_ema: [f64; 2],
+    rate_n: [u64; 2],
+    since: [u64; 2],
+    rounds: u64,
+}
+
+impl Default for SeqPolicy {
+    fn default() -> Self {
+        Self {
+            model_tok: [0.0; SPEC_MAX_WINDOW + 1],
+            model_n: [0.0; SPEC_MAX_WINDOW + 1],
+            lookup_ok: [0.0; 4],
+            lookup_bad: [0.0; 4],
+            prob_ok: [0.0; 8],
+            prob_n: [0.0; 8],
+            rate_ema: [0.0; 2],
+            rate_n: [0u64; 2],
+            since: [0u64; 2],
+            rounds: 0,
+        }
+    }
+}
+
+const PRIOR_Q: [f64; 4] = [0.75, 0.88, 0.93, 0.96];
+const PRIOR_N: f64 = 4.0;
+/// Pseudo-samples behind a new model depth's prior, so a handful of outcomes cannot erase it.
+const MODEL_PRIOR_N: f64 = 8.0;
+const COST_ALPHA: f64 = 0.1;
+const TOK_ALPHA: f64 = 0.05;
+const LOOKUP_DECAY: f64 = 0.97;
+const PROB_DECAY: f64 = 0.995;
+const PROBES: f64 = 3.0;
+const STALE_ROUNDS: u64 = 300;
+/// An available source that has not been chosen for this many rounds of its sequence is probed once.
+const PROBE_INTERVAL: u64 = 32;
+
+/// The match-length bucket of a lookup proposal: short matches fail far more often than long ones.
+pub fn lookup_bucket(match_len: usize) -> usize {
+    if match_len < 6 {
+        0
+    } else if match_len < 12 {
+        1
+    } else if match_len < 24 {
+        2
+    } else {
+        3
+    }
+}
+
+/// Relative cost of a verification window of `t` rows before anything was measured on this machine (plain decoding is
+/// 1.0). The measured round times replace it size by size; the shape only prices sizes not measured yet.
+fn prior_shape(t: usize) -> f64 {
+    let t = t.max(1) as f64;
+    if t <= 8.0 {
+        1.0 + 0.35 * (t - 1.0)
+    } else if t <= 16.0 {
+        3.45 + 0.4 * (t - 8.0)
+    } else {
+        6.65 + 0.1 * (t - 16.0)
+    }
+}
+
+fn model_prior(t: usize) -> f64 {
+    1.0 + 0.7 * (t.max(1) as f64 - 1.0)
+}
+
+impl DraftPolicy {
+    pub fn new(max_t: usize, margin: f64) -> Self {
+        Self {
+            max_t: max_t.clamp(1, SPEC_MAX_WINDOW),
+            margin: margin.clamp(0.0, 1.0),
+            fixed_windows: false,
+            fixed: false,
+            fixed_n: 0,
+            fixed_cost: [0.0; SPEC_MAX_WINDOW + 1],
+            cost: [0.0; SPEC_MAX_WINDOW + 1],
+            cost_n: [0.0; SPEC_MAX_WINDOW + 1],
+            last_seen: [0; SPEC_MAX_WINDOW + 1],
+            plain_ema: 0.0,
+            plain_n: 0,
+            seqs: HashMap::new(),
+            rounds: 0,
+        }
+    }
+
+    /// Fix the price of every window size (milliseconds of windows 1, 2, ... rows). No measured round time changes a
+    /// price afterwards and no size is probed for its cost: choices are repeatable for a given token stream.
+    pub fn set_fixed_costs(&mut self, ms: &[f64]) {
+        self.fixed = true;
+        self.fixed_n = 0;
+        self.fixed_cost = [0.0; SPEC_MAX_WINDOW + 1];
+        for (i, &v) in ms.iter().take(SPEC_MAX_WINDOW).enumerate() {
+            if v > 0.0 {
+                self.fixed_cost[i + 1] = v;
+                self.fixed_n = i + 1;
+            }
+        }
+        if self.fixed_n > 0 {
+            self.plain_ema = 1.0 / self.fixed_cost[1].max(f64::MIN_POSITIVE);
+            self.plain_n = self.plain_n.max(1);
+        }
+    }
+
+    pub fn fixed(&self) -> bool {
+        self.fixed
+    }
+
+    /// Fixed windows on/off (see the field): the winning source drafts its full available window.
+    pub fn set_fixed_windows(&mut self, on: bool) {
+        self.fixed_windows = on;
+    }
+
+    pub fn rounds(&self) -> u64 {
+        self.rounds
+    }
+
+    fn seq(&mut self, sid: i64) -> &mut SeqPolicy {
+        self.seqs.entry(sid).or_default()
+    }
+
+    /// Drop the learned acceptance of finished sequences; prices (shared) stay.
+    pub fn retain(&mut self, active: &std::collections::HashSet<i64>) {
+        self.seqs.retain(|sid, _| active.contains(sid));
+    }
+
+    /// Measured (or scaled, or fixed) cost in milliseconds of a verification window of `t` rows.
+    pub fn cost_ms(&self, t: usize) -> f64 {
+        let t = t.clamp(1, SPEC_MAX_WINDOW);
+        if self.fixed {
+            if t <= self.fixed_n && self.fixed_cost[t] > 0.0 {
+                return self.fixed_cost[t];
+            }
+            if self.fixed_n > 0 {
+                return self.fixed_cost[self.fixed_n] * prior_shape(t) / prior_shape(self.fixed_n);
+            }
+            return prior_shape(t);
+        }
+        if self.cost_n[t] > 0.0 {
+            return self.cost[t];
+        }
+        // Scale from the measured sizes, weighting each by how often it was seen.
+        let (mut num, mut den) = (0.0, 0.0);
+        for u in 1..=SPEC_MAX_WINDOW {
+            if self.cost_n[u] > 0.0 {
+                let w = self.cost_n[u].min(20.0);
+                num += w * self.cost[u] * prior_shape(t) / prior_shape(u);
+                den += w;
+            }
+        }
+        if den > 0.0 { num / den } else { prior_shape(t) }
+    }
+
+    /// Expected tokens of a lookup window of `k` drafts at acceptance rate `q`: `1 + q + ... + q^k`.
+    pub fn expected_lookup(k: usize, q: f64) -> f64 {
+        let mut e = 1.0;
+        let mut qi = 1.0;
+        for _ in 0..k {
+            qi *= q;
+            e += qi;
+        }
+        e
+    }
+
+    /// Expected committed tokens per millisecond of plain decoding (shared across sequences).
+    pub fn plain_value(&self) -> f64 {
+        if self.plain_n > 0 && self.plain_ema > 0.0 {
+            self.plain_ema
+        } else {
+            1.0 / self.cost_ms(1)
+        }
+    }
+
+    fn lookup_rate_in(seq: &SeqPolicy, match_len: usize) -> f64 {
+        let b = lookup_bucket(match_len);
+        (seq.lookup_ok[b] + PRIOR_N * PRIOR_Q[b]) / (seq.lookup_ok[b] + seq.lookup_bad[b] + PRIOR_N)
+    }
+
+    /// Acceptance rate of lookup drafts whose match was about `match_len` tokens long, for sequence `sid`.
+    pub fn lookup_rate(&self, sid: i64, match_len: usize) -> f64 {
+        match self.seqs.get(&sid) {
+            Some(seq) => Self::lookup_rate_in(seq, match_len),
+            None => PRIOR_Q[lookup_bucket(match_len)],
+        }
+    }
+
+    fn model_tokens_in(seq: &SeqPolicy, t: usize) -> f64 {
+        let t = t.clamp(1, SPEC_MAX_WINDOW);
+        // The prior counts as MODEL_PRIOR_N pseudo-samples: after n real samples the value is the weighted mean,
+        // so a few unlucky rounds move it part of the way and later evidence can move it back.
+        (seq.model_tok[t] * seq.model_n[t] + MODEL_PRIOR_N * model_prior(t)) / (seq.model_n[t] + MODEL_PRIOR_N)
+    }
+
+    /// Tokens a model window of `t` rows commits for sequence `sid`: its samples blended with the prior.
+    pub fn model_tokens(&self, sid: i64, t: usize) -> f64 {
+        match self.seqs.get(&sid) {
+            Some(seq) => Self::model_tokens_in(seq, t),
+            None => model_prior(t),
+        }
+    }
+
+    fn draft_rate_in(seq: &SeqPolicy, p: f32) -> f64 {
+        let p = f64::from(p.clamp(0.0, 1.0));
+        let b = ((p * 8.0) as usize).min(7);
+        (seq.prob_ok[b] + PRIOR_N * p) / (seq.prob_n[b] + PRIOR_N)
+    }
+
+    /// Measured acceptance rate of sequence `sid`'s model drafts that came with probability `p`.
+    pub fn draft_rate(&self, sid: i64, p: f32) -> f64 {
+        match self.seqs.get(&sid) {
+            Some(seq) => Self::draft_rate_in(seq, p),
+            None => f64::from(p.clamp(0.0, 1.0)),
+        }
+    }
+
+    /// Whether `source` has been rested by its own measured rate for sequence `sid` (its rounds are still counted
+    /// in that sequence's probe clock; a rested source is probed on the same interval as any unchosen source).
+    pub fn cooling(&self, sid: i64, source: DraftSource) -> bool {
+        let Some(seq) = self.seqs.get(&sid) else { return false };
+        let i = source.index();
+        // Lookup rests only when clearly losing (below 0.9x plain, the long-match floor): one rejection
+        // burst must not bench it for the rest of a short generation. The model source rests below
+        // plain x (1 - margin).
+        let floor = match source {
+            DraftSource::Lookup => 0.9,
+            DraftSource::Model => 1.0 - self.margin,
+        };
+        seq.rate_n[i] >= 16 && seq.rate_ema[i] > 0.0 && seq.rate_ema[i] < self.plain_value() * floor
+    }
+
+    fn best_lookup(&self, seq: &SeqPolicy, lookup_k: usize, match_len: usize) -> (usize, f64) {
+        let q = Self::lookup_rate_in(seq, match_len);
+        let (mut best_k, mut best_v) = (0usize, 0.0f64);
+        let mut e = 1.0;
+        let mut qi = 1.0;
+        for k in 1..=lookup_k.min(self.max_t.saturating_sub(1)) {
+            qi *= q;
+            e += qi;
+            let v = e / self.cost_ms(k + 1);
+            if v > best_v {
+                best_v = v;
+                best_k = k;
+            }
+        }
+        (best_k, best_v)
+    }
+
+    fn best_model(&self, seq: &SeqPolicy, cap: usize) -> (usize, f64) {
+        let (mut best_d, mut best_v) = (0usize, 0.0f64);
+        for d in 1..=cap.min(self.max_t.saturating_sub(1)) {
+            let v = Self::model_tokens_in(seq, d + 1) / self.cost_ms(d + 1);
+            if v > best_v {
+                best_v = v;
+                best_d = d;
+            }
+        }
+        (best_d, best_v)
+    }
+
+    fn stale(&self, t: usize) -> bool {
+        !self.fixed && self.cost_n[t] > 0.0 && self.rounds - self.last_seen[t] > STALE_ROUNDS
+    }
+
+    /// Choose this round's source for sequence `sid`. `lookup_k` is the length of the lookup proposal on the table
+    /// (0 = none) with match length `match_len`; `model_cap` is the most drafts the model source could chain to.
+    pub fn choose(&mut self, sid: i64, lookup_k: usize, match_len: usize, model_cap: usize) -> DraftPick {
+        let plain_v = self.plain_value();
+        // Snapshot this sequence's learned state (small: a few dozen counters) so the shared prices can be read
+        // freely while deciding; the probe clocks are written back below.
+        let mut seq = self.seq(sid).clone();
+        let cooling = |source: DraftSource| -> bool {
+            let i = source.index();
+            let floor = match source {
+                DraftSource::Lookup => 0.9,
+                DraftSource::Model => 1.0 - self.margin,
+            };
+            seq.rate_n[i] >= 16 && seq.rate_ema[i] > 0.0 && seq.rate_ema[i] < plain_v * floor
+        };
+        let mut best: Option<(DraftSource, usize, f64)> = None;
+        if lookup_k > 0 && !cooling(DraftSource::Lookup) {
+            let (k, v) = self.best_lookup(&seq, lookup_k, match_len);
+            // Lookup drafts whenever its expected rate is at least 0.85x plain: declining a proposal wastes
+            // the search already paid for, and flipping between two lookup window sizes is harmless (the
+            // margin guards the model source, whose drafts cost real compute per round). The measured window
+            // costs are lagging averages; priced strictly, they decline windows that empirically pay on
+            // repeating text (measured A/B on the edit prompt).
+            if k > 0 && v > plain_v * 0.85 {
+                let k = if self.fixed_windows { lookup_k.min(self.max_t.saturating_sub(1)) } else { k };
+                best = Some((DraftSource::Lookup, k, v));
+            }
+            // Long matches (bucket q >= 0.93: this text repeats) hold near-certainly, and the measured exact-pass
+            // costs overprice the long windows they justify: take the full proposal while its expected rate is
+            // at least 0.75x plain. This is the case fixed-length lookup wins on (code edits), measured A/B.
+            let q = Self::lookup_rate_in(&seq, match_len);
+            let full = lookup_k.min(self.max_t.saturating_sub(1));
+            if q >= 0.93 && full > 0 {
+                let e = Self::expected_lookup(full, q);
+                let v = e / self.cost_ms(full + 1);
+                if v >= plain_v * 0.75 && best.is_none_or(|(_, _, bv)| v > bv) {
+                    best = Some((DraftSource::Lookup, full, v));
+                }
+            }
+        }
+        if model_cap > 0 && !cooling(DraftSource::Model) {
+            let (d, v) = self.best_model(&seq, model_cap);
+            if d > 0 && v > plain_v * (1.0 + self.margin) && best.is_none_or(|(_, _, bv)| v > bv) {
+                let d = if self.fixed_windows { model_cap.min(self.max_t.saturating_sub(1)) } else { d };
+                best = Some((DraftSource::Model, d, v));
+            }
+        }
+        // A size whose cost is only guessed can keep a confident lookup out for good: try it a few times.
+        if best.is_none()
+            && lookup_k > 0
+            && !cooling(DraftSource::Lookup)
+            && lookup_k <= self.max_t.saturating_sub(1)
+        {
+            let t_full = lookup_k + 1;
+            if Self::lookup_rate_in(&seq, match_len) >= 0.85 && (self.cost_n[t_full] < PROBES || self.stale(t_full)) {
+                best = Some((DraftSource::Lookup, lookup_k, f64::INFINITY));
+            }
+        }
+        if let Some((source, drafts, _)) = best {
+            seq.since[source.index()] = 0;
+            *self.seq(sid) = seq;
+            return DraftPick { source: Some(source), drafts, probe: false };
+        }
+        // Bounded-cost reachability: an available source unchosen for PROBE_INTERVAL rounds of this sequence is
+        // tried once at its best current depth, whatever its learned prices say. Unconditional on every counter,
+        // so no learned state can switch a source off for good.
+        for source in [DraftSource::Lookup, DraftSource::Model] {
+            let i = source.index();
+            let avail = match source {
+                DraftSource::Lookup => lookup_k > 0,
+                DraftSource::Model => model_cap > 0,
+            };
+            if avail && seq.since[i] >= PROBE_INTERVAL {
+                let d = match source {
+                    DraftSource::Lookup => self.best_lookup(&seq, lookup_k, match_len).0,
+                    DraftSource::Model => self.best_model(&seq, model_cap).0,
+                };
+                if d > 0 {
+                    seq.since[i] = 0;
+                    *self.seq(sid) = seq;
+                    return DraftPick { source: Some(source), drafts: d, probe: true };
+                }
+            }
+        }
+        seq.since[0] += u64::from(lookup_k > 0);
+        seq.since[1] += u64::from(model_cap > 0);
+        *self.seq(sid) = seq;
+        DraftPick { source: None, drafts: 0, probe: false }
+    }
+
+    fn observe_cost(&mut self, t: usize, round_ms: f64) {
+        if self.fixed || round_ms <= 0.0 {
+            return;
+        }
+        let t = t.clamp(1, SPEC_MAX_WINDOW);
+        let alpha = if self.cost_n[t] < 10.0 { 1.0 / (self.cost_n[t] + 1.0) } else { COST_ALPHA };
+        self.cost[t] = if self.cost_n[t] > 0.0 {
+            (1.0 - alpha) * self.cost[t] + alpha * round_ms
+        } else {
+            round_ms
+        };
+        self.cost_n[t] += 1.0;
+        self.last_seen[t] = self.rounds;
+    }
+
+    fn observe_rate(seq: &mut SeqPolicy, source: DraftSource, accepted: usize, value_ms: f64) {
+        if value_ms <= 0.0 {
+            return;
+        }
+        let i = source.index();
+        let v = (accepted as f64 + 1.0) / value_ms;
+        seq.rate_ema[i] = if seq.rate_n[i] == 0 { v } else { 0.9 * seq.rate_ema[i] + 0.1 * v };
+        seq.rate_n[i] += 1;
+        seq.since[i] = 0;
+    }
+
+    /// Record a plain decoding round of sequence `sid` that took `round_ms` (one sequence's share of its pass).
+    pub fn observe_plain(&mut self, sid: i64, round_ms: f64) {
+        if self.fixed {
+            self.plain_ema = 1.0 / self.cost_ms(1).max(f64::MIN_POSITIVE);
+            self.plain_n = self.plain_n.max(1);
+        } else if round_ms > 0.0 {
+            let v = 1.0 / round_ms;
+            self.plain_ema = if self.plain_n == 0 { v } else { 0.9 * self.plain_ema + 0.1 * v };
+            self.plain_n += 1;
+        }
+        if let Some(seq) = self.seqs.get_mut(&sid) {
+            seq.rounds += 1;
+        }
+        self.rounds += 1;
+    }
+
+    /// Record a lookup round of sequence `sid`: window of `t` rows, `accepted` of its drafts held.
+    pub fn observe_lookup(&mut self, sid: i64, t: usize, accepted: usize, match_len: usize, round_ms: f64) {
+        self.observe_cost(t, round_ms);
+        let value_ms = if self.fixed { self.cost_ms(t) } else { round_ms };
+        let seq = self.seq(sid);
+        let b = lookup_bucket(match_len);
+        seq.lookup_ok[b] = LOOKUP_DECAY * seq.lookup_ok[b] + accepted as f64;
+        seq.lookup_bad[b] = LOOKUP_DECAY * seq.lookup_bad[b] + f64::from(accepted + 1 < t);
+        Self::observe_rate(seq, DraftSource::Lookup, accepted, value_ms);
+        seq.rounds += 1;
+        self.rounds += 1;
+    }
+
+    /// Record a model round of sequence `sid`: window of `t` rows, `accepted` of its drafts held, `probs` the
+    /// confidence of each draft that was proposed (empty for a sampled draft model).
+    pub fn observe_model(&mut self, sid: i64, t: usize, accepted: usize, probs: &[f32], round_ms: f64) {
+        self.observe_cost(t, round_ms);
+        let t = t.clamp(1, SPEC_MAX_WINDOW);
+        let value_ms = if self.fixed { self.cost_ms(t) } else { round_ms };
+        let seq = self.seq(sid);
+        let got = accepted as f64 + 1.0;
+        seq.model_tok[t] = if seq.model_n[t] > 0.0 {
+            (1.0 - TOK_ALPHA) * seq.model_tok[t] + TOK_ALPHA * got
+        } else {
+            got
+        };
+        seq.model_n[t] += 1.0;
+        // Draft j was reached when the drafts before it held; it held when j < accepted.
+        for (j, &p) in probs.iter().enumerate().take(accepted + 1) {
+            let b = (((p.clamp(0.0, 1.0)) * 8.0) as usize).min(7);
+            seq.prob_ok[b] = PROB_DECAY * seq.prob_ok[b] + f64::from(j < accepted);
+            seq.prob_n[b] = PROB_DECAY * seq.prob_n[b] + 1.0;
+        }
+        Self::observe_rate(seq, DraftSource::Model, accepted, value_ms);
+        seq.rounds += 1;
+        self.rounds += 1;
+    }
+
+    /// Cost-aware chain depth for a model draft computed one token at a time: after draft `idx` (0-based, confidence
+    /// `p`) was just computed for sequence `sid`, update `st` and say whether to compute draft `idx + 1`. Expected
+    /// tokens grow by the probability that every draft up to it holds (measured per confidence bucket, this
+    /// sequence); the chain goes on only while one or two more drafts could still beat the best window seen,
+    /// against the measured cost of each size. `st.kept` is the window to verify (best rows so far).
+    pub fn keep_draft(&self, sid: i64, st: &mut MtpChainState, idx: usize, p: f32, cap_rows: usize) -> bool {
+        let cap = cap_rows.clamp(1, self.max_t);
+        if idx == 0 {
+            *st = MtpChainState { q: 1.0, e: 1.0, best_v: 1.0 / self.cost_ms(1), best_rows: 1, kept: 0 };
+        }
+        let a = self.draft_rate(sid, p);
+        st.q *= a;
+        st.e += st.q;
+        let rows = idx + 2;
+        if rows <= cap {
+            let v = st.e / self.cost_ms(rows);
+            if v > st.best_v * (1.0 + self.margin / 3.0) {
+                st.best_v = v;
+                st.best_rows = rows;
+            }
+            if !self.fixed && self.cost_n[rows] < PROBES && st.q >= 0.15 {
+                st.best_rows = rows;
+            }
+        }
+        st.kept = st.best_rows - 1;
+        if rows + 1 > cap {
+            return false;
+        }
+        let v1 = (st.e + st.q * a) / self.cost_ms(rows + 1);
+        let v2 = if rows + 2 <= cap { (st.e + st.q * a + st.q * a * a) / self.cost_ms(rows + 2) } else { 0.0 };
+        v1.max(v2) > st.best_v * (1.0 + self.margin / 3.0)
+            || (!self.fixed && self.cost_n[rows + 1] < PROBES && st.q * a >= 0.15)
+    }
+}
+
+/// State of one in-flight model draft chain (see `DraftPolicy::keep_draft`).
+#[derive(Debug, Clone, Copy)]
+pub struct MtpChainState {
+    pub q: f64,
+    pub e: f64,
+    pub best_v: f64,
+    pub best_rows: usize,
+    pub kept: usize,
+}
+
+impl Default for MtpChainState {
+    fn default() -> Self {
+        Self { q: 1.0, e: 1.0, best_v: 0.0, best_rows: 1, kept: 0 }
+    }
+}
+
 /// Counters of one speculative method, for `/metrics` and the startup/shutdown log.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct SpecStats {
@@ -603,13 +1159,14 @@ impl SuffixCache {
     /// Up to `max_tokens` draft tokens that continue `context`, or an empty vector when no earlier occurrence of at least
     /// `min_match` tokens is known.
     pub fn propose(&self, owner: i64, context: &[i64], max_tokens: usize) -> Vec<i64> {
-        self.propose_salted(owner, 0, context, max_tokens)
+        self.propose_salted(owner, 0, context, max_tokens).0
     }
 
-    /// [`propose`](Self::propose) among the documents of the namespace `salt` only.
-    pub fn propose_salted(&self, owner: i64, namespace: u64, context: &[i64], max_tokens: usize) -> Vec<i64> {
+    /// [`propose`](Self::propose) in the namespace `salt`: what is generated under one salt never drafts for another.
+    /// Returns the draft tokens and the match length that produced them.
+    pub fn propose_salted(&self, owner: i64, namespace: u64, context: &[i64], max_tokens: usize) -> (Vec<i64>, usize) {
         if max_tokens == 0 || context.len() < self.cfg.min_match {
-            return Vec::new();
+            return (Vec::new(), 0);
         }
         let own = self.by_owner.get(&owner).copied();
         for (slot, &order) in CONTEXT_ORDERS.iter().enumerate().rev() {
@@ -647,9 +1204,12 @@ impl SuffixCache {
             if continuations.is_empty() {
                 continue;
             }
-            return follow_majority(&continuations, max_tokens);
+            let drafted = follow_majority(&continuations, max_tokens);
+            if !drafted.is_empty() {
+                return (drafted, order);
+            }
         }
-        Vec::new()
+        (Vec::new(), 0)
     }
 }
 
@@ -996,17 +1556,17 @@ mod tests {
         let context = vec![5, 6, 12, 13, 14];
         // another tenant (salt 8) sees nothing of it
         cache.observe_salted(2, 8, &context);
-        assert!(cache.propose_salted(2, 8, &context, 3).is_empty(), "a draft was taken from another salt");
+        assert!(cache.propose_salted(2, 8, &context, 3).0.is_empty(), "a draft was taken from another salt");
         // the same tenant (salt 7) does
         cache.observe_salted(3, 7, &context);
-        assert_eq!(cache.propose_salted(3, 7, &context, 3), vec![15, 16, 17]);
+        assert_eq!(cache.propose_salted(3, 7, &context, 3).0, vec![15, 16, 17]);
         // requests without a salt share with each other, as before, and not with a salted tenant
         cache.observe(4, &secret);
         cache.finish(4);
         cache.observe(5, &context);
         assert_eq!(cache.propose(5, &context, 3), vec![15, 16, 17]);
         cache.observe_salted(6, 9, &context);
-        assert!(cache.propose_salted(6, 9, &context, 3).is_empty());
+        assert!(cache.propose_salted(6, 9, &context, 3).0.is_empty());
     }
 
     /// The second layer of the separation: even if the context hashes of two salts collided, a document of another salt is skipped.
@@ -1029,10 +1589,10 @@ mod tests {
             }
         }
         cache.observe_salted(2, 8, &context);
-        assert!(cache.propose_salted(2, 8, &context, 3).is_empty(), "the salt check did not stop a colliding hash");
+        assert!(cache.propose_salted(2, 8, &context, 3).0.is_empty(), "the salt check did not stop a colliding hash");
         // the same entries do work for the owner's own salt
         cache.observe_salted(3, 7, &context);
-        assert_eq!(cache.propose_salted(3, 7, &context, 3), vec![15, 16, 17]);
+        assert_eq!(cache.propose_salted(3, 7, &context, 3).0, vec![15, 16, 17]);
     }
 
     /// A restart in miniature: the finished generations of one cache are written, read and restored into a new one, which then drafts from
@@ -1060,9 +1620,9 @@ mod tests {
         assert_eq!(second.restore(&crate::mem::suffix_tier::load(&path, "m1")), 1, "only the finished generation came back");
         let context = vec![5, 6, 12, 13, 14];
         second.observe_salted(10, 7, &context);
-        assert_eq!(second.propose_salted(10, 7, &context, 3), vec![15, 16, 17], "the restored text drafts for its own salt");
+        assert_eq!(second.propose_salted(10, 7, &context, 3).0, vec![15, 16, 17], "the restored text drafts for its own salt");
         second.observe_salted(11, 8, &context);
-        assert!(second.propose_salted(11, 8, &context, 3).is_empty(), "and for nobody else");
+        assert!(second.propose_salted(11, 8, &context, 3).0.is_empty(), "and for nobody else");
         second.observe(12, &context);
         assert!(second.propose(12, &context, 3).is_empty(), "not for the unsalted namespace either");
         let _ = std::fs::remove_dir_all(&dir);
@@ -1162,5 +1722,286 @@ mod tests {
         let (tree_nodes, origins) = make_medusa_tree(&[2, 2]);
         assert_eq!(tree_nodes.len(), 6);
         assert_eq!(origins.len(), 6);
+    }
+
+    fn policy_cost(t: usize) -> f64 {
+        19.0 + 10.5 * (t as f64 - 1.0)
+    }
+
+    #[test]
+    fn draft_policy_keeps_the_model_window_without_a_lookup_proposal() {
+        let mut p = DraftPolicy::new(6, 0.03);
+        for _ in 0..50 {
+            p.observe_model(1, 4, 2, &[], policy_cost(4));
+        }
+        for _ in 0..50 {
+            p.observe_plain(1, policy_cost(1));
+        }
+        let pick = p.choose(1, 0, 0, 3);
+        assert_eq!(pick.source, Some(DraftSource::Model));
+        assert!(pick.drafts >= 1 && pick.drafts <= 3);
+    }
+
+    #[test]
+    fn draft_policy_rejected_short_matches_fall_but_long_matches_are_taken() {
+        let mut p = DraftPolicy::new(6, 0.03);
+        for _ in 0..50 {
+            p.observe_model(1, 4, 2, &[], policy_cost(4));
+        }
+        for _ in 0..50 {
+            p.observe_plain(1, policy_cost(1));
+        }
+        for t in 2..=6 {
+            for _ in 0..5 {
+                p.observe_model(1, t, 0, &[], policy_cost(t));
+            }
+        }
+        for _ in 0..40 {
+            p.observe_lookup(1, 6, 0, 4, policy_cost(6));
+        }
+        assert!(p.lookup_rate(1, 4) < 0.15, "rate {}", p.lookup_rate(1, 4));
+        assert_ne!(p.choose(1, 5, 4, 3).source, Some(DraftSource::Lookup));
+        for _ in 0..40 {
+            p.observe_lookup(1, 6, 5, 40, policy_cost(6));
+        }
+        assert!(p.lookup_rate(1, 40) > 0.9, "rate {}", p.lookup_rate(1, 40));
+        // The rejected stretch rested the lookup source; let the rest expire (plain rounds pass meanwhile).
+        for _ in 0..80 {
+            p.observe_plain(1, policy_cost(1));
+        }
+        let pick = p.choose(1, 5, 40, 3);
+        assert_eq!(pick.source, Some(DraftSource::Lookup));
+        assert_eq!(pick.drafts, 5);
+        assert_ne!(p.choose(1, 5, 4, 3).source, Some(DraftSource::Lookup), "buckets stay separate");
+        assert!(p.choose(1, 20, 40, 3).drafts <= 5, "never beyond the window cap");
+    }
+
+    #[test]
+    fn draft_policy_mediocre_lookup_does_not_replace_a_strong_model_window() {
+        let mut p = DraftPolicy::new(8, 0.03);
+        for _ in 0..50 {
+            p.observe_model(1, 3, 2, &[], policy_cost(3));
+        }
+        for _ in 0..50 {
+            p.observe_plain(1, policy_cost(1));
+        }
+        for t in 2..=8 {
+            for _ in 0..5 {
+                p.observe_model(1, t, t - 1, &[], policy_cost(t));
+            }
+        }
+        for _ in 0..40 {
+            p.observe_lookup(1, 4, 2, 8, policy_cost(4));
+        }
+        assert_ne!(p.choose(1, 7, 8, 2).source, Some(DraftSource::Lookup));
+    }
+
+    #[test]
+    fn draft_policy_probes_an_unmeasured_size_for_a_confident_lookup() {
+        let mut p = DraftPolicy::new(6, 0.03);
+        for _ in 0..50 {
+            p.observe_model(1, 4, 3, &[], policy_cost(4));
+        }
+        for _ in 0..50 {
+            p.observe_plain(1, policy_cost(1));
+        }
+        let pick = p.choose(1, 5, 40, 3);
+        assert_eq!(pick.source, Some(DraftSource::Lookup));
+        assert_eq!(pick.drafts, 5);
+        for _ in 0..3 {
+            p.observe_lookup(1, 6, 5, 40, 8.0 * policy_cost(6));
+        }
+        // The measured very dear price decides on merit now (below even the long-match floor): no lookup pick,
+        // or a model pick, for the next rounds. (After the reachability interval a bounded probe may still
+        // fire; that is by design, and the review probes cover it.)
+        for _ in 0..10 {
+            let pick = p.choose(1, 5, 40, 3);
+            // The full dear window (5 drafts, 8x price at t=6) is not taken; a shorter honest window or the model may win.
+            assert!(pick.source != Some(DraftSource::Lookup) || pick.drafts < 5, "measured cost decides: {pick:?}");
+            if pick.source == Some(DraftSource::Model) {
+                p.observe_model(1, pick.drafts + 1, pick.drafts, &[], policy_cost(pick.drafts + 1));
+            } else {
+                p.observe_plain(1, policy_cost(1));
+            }
+        }
+    }
+
+    #[test]
+    fn draft_policy_rests_a_source_that_stops_paying_and_probes_it_again() {
+        let mut p = DraftPolicy::new(6, 0.03);
+        for _ in 0..50 {
+            p.observe_plain(1, policy_cost(1));
+        }
+        // Lookup rounds that commit one token at a dear window price are slower than plain decoding.
+        for _ in 0..24 {
+            p.observe_lookup(1, 6, 0, 40, 4.0 * policy_cost(6));
+            p.observe_plain(1, policy_cost(1));
+        }
+        assert!(p.cooling(1, DraftSource::Lookup), "dear rejected lookups rest the source");
+        assert_ne!(p.choose(1, 5, 40, 0).source, Some(DraftSource::Lookup));
+        let mut probed = false;
+        for _ in 0..200 {
+            let pick = p.choose(1, 5, 40, 0);
+            if pick.source == Some(DraftSource::Lookup) {
+                probed = true;
+                break;
+            }
+            p.observe_plain(1, policy_cost(1));
+        }
+        assert!(probed, "the rested source is probed again after its rest");
+    }
+
+    #[test]
+    fn draft_policy_fixed_windows_draft_the_full_window() {
+        // FLLM_SPEC_ADAPTIVE=0 honoured under the policy: the winning source drafts its full available
+        // window even when the learned prices would shrink it (dear rows make the adaptive pick short).
+        let mut p = DraftPolicy::new(8, 0.03);
+        p.set_fixed_costs(&(1..=8).map(policy_cost).collect::<Vec<_>>());
+        for _ in 0..5 {
+            p.observe_plain(1, policy_cost(1));
+        }
+        // A short match (bucket 1) still shrinks under dear costs; a long match (>= 24) takes the full
+        // window under the long-match rule even though its expected rate is below the margin.
+        let adaptive = p.choose(1, 6, 8, 0);
+        assert_eq!(adaptive.source, Some(DraftSource::Lookup));
+        assert!(adaptive.drafts < 6, "adaptive pick shrinks: {adaptive:?}");
+        let mut q = DraftPolicy::new(8, 0.03);
+        q.set_fixed_costs(&(1..=8).map(policy_cost).collect::<Vec<_>>());
+        q.set_fixed_windows(true);
+        for _ in 0..5 {
+            q.observe_plain(1, policy_cost(1));
+        }
+        let fixed = q.choose(1, 6, 40, 0);
+        assert_eq!(fixed.source, Some(DraftSource::Lookup));
+        assert_eq!(fixed.drafts, 6, "fixed windows draft the full proposal");
+    }
+
+    #[test]
+    fn draft_policy_fixed_costs_make_choices_repeatable() {
+        let table: Vec<f64> = (1..=6).map(policy_cost).collect();
+        let run = |noise: &dyn Fn() -> f64| {
+            let mut p = DraftPolicy::new(6, 0.03);
+            p.set_fixed_costs(&table);
+            let mut picks = Vec::new();
+            for i in 0..30 {
+                picks.push(p.choose(1, 5, 40, 3));
+                // Wildly different measured times must not move a fixed price.
+                let ms = noise();
+                if i % 2 == 0 {
+                    p.observe_lookup(1, 6, 5, 40, ms);
+                } else {
+                    p.observe_model(1, 4, 3, &[], ms);
+                }
+            }
+            picks
+        };
+        let a = run(&|| 1.0);
+        let b = run(&|| 10_000.0);
+        assert_eq!(a, b, "fixed costs: the same tokens give the same choices whatever the timing");
+        assert!(a.iter().all(|p| p.drafts <= 5));
+    }
+
+    #[test]
+    fn draft_policy_expected_lookup_tokens_grows_with_k_and_q() {
+        assert!((DraftPolicy::expected_lookup(0, 0.5) - 1.0).abs() < 1e-12);
+        assert!((DraftPolicy::expected_lookup(3, 0.5) - 1.875).abs() < 1e-12);
+        assert!(DraftPolicy::expected_lookup(5, 0.9) > DraftPolicy::expected_lookup(5, 0.5));
+        assert!((DraftPolicy::expected_lookup(4, 1.0) - 5.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn draft_policy_chain_depth_follows_confidence_and_cost() {
+        // Cheap extra rows and confident drafts: the chain keeps going.
+        let mut p = DraftPolicy::new(8, 0.03);
+        p.set_fixed_costs(&(1..=8).map(|t| 40.0 + 2.0 * (t as f64 - 1.0)).collect::<Vec<_>>());
+        let mut st = MtpChainState::default();
+        let mut kept = 0;
+        for idx in 0..6 {
+            let go = p.keep_draft(1, &mut st, idx, 0.95, 8);
+            kept = st.kept;
+            if !go {
+                break;
+            }
+        }
+        assert!(kept >= 3, "confident cheap chain kept {kept}");
+        // Dear rows: only a short chain pays.
+        let mut q = DraftPolicy::new(8, 0.03);
+        q.set_fixed_costs(&(1..=8).map(policy_cost).collect::<Vec<_>>());
+        let mut st = MtpChainState::default();
+        let go = q.keep_draft(1, &mut st, 0, 0.95, 8);
+        assert!(st.kept <= 2, "dear rows keep a short chain (kept {}, go {go})", st.kept);
+        // Unconfident drafts stop the chain at once.
+        let mut st = MtpChainState::default();
+        let _ = q.keep_draft(1, &mut st, 0, 0.05, 8);
+        assert_eq!(st.kept, 0);
+    }
+
+    #[test]
+    fn draft_policy_learns_probability_buckets_separately() {
+        let mut p = DraftPolicy::new(6, 0.03);
+        for _ in 0..60 {
+            // High-confidence drafts held, low-confidence drafts rejected at their own position.
+            p.observe_model(1, 3, 2, &[0.95, 0.9, 0.85], 10.0);
+        }
+        for _ in 0..60 {
+            p.observe_model(1, 2, 0, &[0.1], 10.0);
+        }
+        assert!(p.draft_rate(1, 0.95) > 0.8, "{}", p.draft_rate(1, 0.95));
+        assert!(p.draft_rate(1, 0.1) < 0.3, "{}", p.draft_rate(1, 0.1));
+    }
+
+    #[test]
+    fn suffix_proposal_reports_its_match_length() {
+        let mut cache = SuffixCache::new(SuffixConfig::default());
+        let old: Vec<i64> = (10..30).collect();
+        cache.observe(1, &old);
+        cache.finish(1);
+        let live: Vec<i64> = vec![0, 10, 11, 12, 13, 14, 15];
+        cache.observe(2, &live);
+        let (draft, matched) = cache.propose_salted(2, 0, &live, 4);
+        assert_eq!(draft, vec![16, 17, 18, 19]);
+        assert!(matched >= 6, "matched order {matched}");
+        let (none, matched) = cache.propose_salted(2, 0, &[99, 98, 97, 96], 4);
+        assert!(none.is_empty() && matched == 0);
+    }
+}
+
+#[cfg(test)]
+mod review_probe {
+    use super::*;
+    fn cost(t: usize) -> f64 { 20.0 + 4.0 * (t as f64 - 1.0) }
+    /// A few unlucky first rounds, then perfect drafts would be available for ever: the model source must come back.
+    #[test]
+    fn review_unlucky_start_does_not_switch_mtp_off_for_good() {
+        let mut p = DraftPolicy::new(5, 0.03);
+        for _ in 0..5 { p.observe_plain(1, cost(1)); }
+        let (mut unlucky, mut last) = (0, 0);
+        for round in 0..5000 {
+            let pick = p.choose(1, 0, 0, 4);
+            if pick.source == Some(DraftSource::Model) {
+                last = round;
+                let t = pick.drafts + 1;
+                if unlucky < 6 { unlucky += 1; p.observe_model(1, t, 0, &[0.9], cost(t)); }
+                else { p.observe_model(1, t, pick.drafts, &[0.9], cost(t)); }
+            } else { p.observe_plain(1, cost(1)); }
+        }
+        assert!(last > 4900, "last MTP round was {last} of 5000 after {unlucky} unlucky rounds, cooling {}", p.cooling(1, DraftSource::Model));
+    }
+    /// The same for lookup: one bad request must not switch short matches off for all later requests.
+    #[test]
+    fn review_bad_lookup_stretch_does_not_switch_lookup_off_for_good() {
+        let mut p = DraftPolicy::new(13, 0.03);
+        for _ in 0..5 { p.observe_plain(1, cost(1)); }
+        let (mut bad, mut last) = (0, 0);
+        for round in 0..5000 {
+            let pick = p.choose(1, 6, 4, 0);
+            if pick.source == Some(DraftSource::Lookup) {
+                last = round;
+                let t = pick.drafts + 1;
+                if bad < 12 { bad += 1; p.observe_lookup(1, t, 0, 4, cost(t)); }
+                else { p.observe_lookup(1, t, pick.drafts, 4, cost(t)); }
+            } else { p.observe_plain(1, cost(1)); }
+        }
+        assert!(last > 4900, "last lookup round was {last} of 5000 after {bad} bad rounds, cooling {}", p.cooling(1, DraftSource::Lookup));
     }
 }

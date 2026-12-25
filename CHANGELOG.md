@@ -14,10 +14,18 @@ behaviour between versions).
   `--no-chat` leaves the server running. `connect TOOL --check` tries one prompt and one tool call. Downloads check the free disk space first.
   The catalog knows the release month of its models, and entries that never worked are gone.
 - **Decision models ("System One", the open models in the style of Jev): `POST /v1/systemone`.** Typed questions about a text (`choice`, `score`, `noul`) are answered with calibrated probabilities instead of generated text. Request and answer follow the TypeSafe API, as in llama.cpp. Supported kinds: `openjev`, `lev`, `nimble`, `pplx-decider`, `lfm2-d1`, `h2o-lightning`, `kev` (text only). The questions of a request are batched and a long shared `state` is read once. Checked against llama.cpp on a small random model of every kind: same prompt tokens, probabilities within 0.001. Kev-4B Q4_K_M answers like llama.cpp (probabilities within 0.03) and reads three questions about a text of 1,000 tokens in 22.9 s on 12 threads of a Core Ultra 5 235U, llama.cpp in 29.1 s.
+- **Speculative decoding chooses its source per round.** Suffix lookup, a draft model and the MTP block can be attached together. A cost model
+  (`speculative::DraftPolicy`, adapted from the MIT draft policy of Strata) picks between them and plain decoding by the expected tokens per
+  millisecond, from measured window costs and the acceptance of the running sequence; no source switches itself off for good. The MTP block
+  drafts several tokens in a chain (`--num-speculative-tokens`, default 4; `--spec-min-p`), and Qwen3.8-Flash-Next runs its block too, from the
+  model file, from `--mtp-file`, or from a fitting `mtp-*.gguf` beside the model or in its repository. The greedy text stays that of plain
+  decoding. On the CPU this is no gain yet (52.8 against 52.5 tokens/s on a story, 65.1 against 66.9 on an edit), see `docs/speculative-decoding.md`.
 
 ### Fixed
 - **A repository name without a file chooses the best quantization that fits** (`fllm-rs run unsloth/Qwen3.5-35B-A3B-GGUF`) instead of stopping with a list of
   all files; repositories with several models still ask. Errors are printed as plain text.
+- **Converted Qwen3.5 checkpoints accept MTP drafts.** The norms of the prediction block missed the offset of the other norms, so no draft was
+  ever accepted. Now 53 % (story) to 64 % (code) of the first drafts are right on Qwen3.5-0.8B. Convert such a checkpoint again.
 - **`fllm-rs run MODEL` chooses the best quantization that fits.** The order was read the wrong way round, so a catalog name got the smallest quality that fits (Q2 instead of Q8_0 with enough memory), and for vision models the projector `mmproj-F32.gguf`, which does not load. A split file now counts with all of its parts. Projectors, imatrix data, draft models and prediction heads beside a model are no candidates, and `:Q2_K` no longer collides with `Q2_K_L`.
 - **Qwen4 and Qwen3.8-Flash-Next files with fused projections load again** (`duplicate GGUF tensor alias blk.0.ssm_beta.weight`).
 - **Files written by the newest llama.cpp load.** It stores four dimensions for every tensor (`[256, 3446, 1, 1]`); the loader stopped with

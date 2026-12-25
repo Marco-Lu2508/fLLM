@@ -586,6 +586,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut speculative_suffix = false;
     let mut speculative_min_match = 3usize;
     let mut speculative_cache_tokens = 1usize << 20;
+    let mut lookup_max_tokens: Option<usize> = None;
+    let mut spec_min_p = 0.5f32;
+    let mut mtp_file: Option<String> = None;
     let mut lora_paths = Vec::new();
     let mut sampling_options = serde_json::Map::new();
     let mut pin_cores = None;
@@ -933,6 +936,25 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     .ok()
                     .filter(|n| *n >= 1024)
                     .unwrap_or_else(|| usage("--speculative-cache-tokens expects at least 1024"));
+            }
+            "--lookup-max-t" => {
+                lookup_max_tokens = Some(
+                    value(&args, &mut i, "--lookup-max-t")
+                        .parse()
+                        .ok()
+                        .filter(|n| (1..=32).contains(n))
+                        .unwrap_or_else(|| usage("--lookup-max-t expects 1 to 32")),
+                );
+            }
+            "--spec-min-p" => {
+                spec_min_p = value(&args, &mut i, "--spec-min-p")
+                    .parse()
+                    .ok()
+                    .filter(|p: &f32| p.is_finite() && (0.0..=1.0).contains(p))
+                    .unwrap_or_else(|| usage("--spec-min-p expects a number from 0 to 1"));
+            }
+            "--mtp-file" => {
+                mtp_file = Some(value(&args, &mut i, "--mtp-file"));
             }
             "--speculative-lookup" | "-sp" => {
                 let flag = args[i].clone();
@@ -1659,8 +1681,33 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     .into(),
             );
         }
-        runtime.enable_mtp()?;
-        tracing::info!("MTP enabled: first NextN block, one target-verified candidate; prefix reuse disabled");
+        let depth = num_speculative_tokens.unwrap_or(4);
+        // Lookup cap: an explicit --lookup-max-t, else the suffix length resolved below (default 12 with MTP).
+        runtime.set_spec_policy_knobs(lookup_max_tokens.or(num_speculative_tokens).unwrap_or(12), depth, spec_min_p);
+        // A Qwen3.8 NextN block often ships as a separate sidecar file (`--mtp-file`, else `mtp-*.gguf` or
+        // `MTP/mtp-*.gguf` beside the model, else the matching file of the model's Hub repository):
+        // discovery here, where the model path - and, for an `hf://` model, its repository - is known.
+        // A named file must fit (an error otherwise); found files are only candidates, and the runtime
+        // uses the best-ranked one that fits this model and continues without one when none does.
+        let source = match &mtp_file {
+            Some(named) => fllm_engine::MtpSource::Named(named.clone()),
+            None => {
+                let mut candidates = discover_mtp_sidecars(Some(model_path.as_str()));
+                if runtime.needs_mtp_file(&candidates) {
+                    // several GB: fetched from the repository of the model only when nothing on the disk fits (offline: the cached copy)
+                    match fllm_engine::hub::resolve_mtp_sidecar_from_repo(&model_path, hub_revision.as_deref(), hub_offline) {
+                        Ok(Some(path)) => candidates.push(path.to_string_lossy().into_owned()),
+                        Ok(None) => {}
+                        Err(error) => tracing::warn!("MTP: the NextN sidecar of the model repository could not be fetched: {error}"),
+                    }
+                }
+                fllm_engine::MtpSource::Discovered(candidates)
+            }
+        };
+        runtime.enable_mtp_source(depth, source)?;
+        tracing::info!(
+            "MTP enabled: first NextN block chained up to {depth} drafts (confidence stop at {spec_min_p}, prefix reuse disabled); prompt lookup can be added with --speculative suffix"
+        );
     }
     if let Some(path) = draft_path {
         let draft = if fllm_engine::import::is_direct(&path) {
@@ -1729,6 +1776,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     if speculative_suffix {
         // CUDA: ten draft tokens (Tesla T4, Qwen2.5-0.5B: repeating text 659 -> 787 tokens/s, summary 698 -> 836, code and a free story unchanged within 1 %)
         let tokens = num_speculative_tokens.unwrap_or(if selected_backend == "cuda" { 10 } else { 6 });
+        if !speculative_mtp {
+            // Without MTP the configured suffix length is the lookup cap (an explicit --lookup-max-t may raise it);
+            // with MTP the cap set above stands unless --lookup-max-t was given.
+            let cap = lookup_max_tokens.unwrap_or(tokens);
+            runtime.set_spec_policy_knobs(cap, num_speculative_tokens.unwrap_or(4), spec_min_p);
+        }
         runtime.enable_suffix(
             tokens,
             fllm_engine::speculative::SuffixConfig { min_match: speculative_min_match, token_budget: speculative_cache_tokens },
@@ -1934,4 +1987,31 @@ fn plan_memory_step(bytes: u64) -> u64 {
     } else {
         bytes / STEP * STEP
     }
+}
+
+/// Every separate NextN sidecar candidate beside the model file: `mtp-*.gguf` in the model's
+/// directory, or `MTP/mtp-*.gguf` under it (the layout the Hub repos use). One folder routinely
+/// holds several models and their sidecars, so all of them are returned; the runtime uses the
+/// best-ranked one that fits this model (see `MtpSource::Discovered`) and ignores the rest.
+fn discover_mtp_sidecars(model_path: Option<&str>) -> Vec<String> {
+    let Some(model_path) = model_path else { return Vec::new() };
+    let Some(dir) = std::path::Path::new(model_path).parent().map(|p| p.to_path_buf()) else {
+        return Vec::new();
+    };
+    if dir.as_os_str().is_empty() {
+        return Vec::new();
+    }
+    let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+    for sub in [dir.clone(), dir.join("MTP"), dir.join("mtp")] {
+        if let Ok(entries) = std::fs::read_dir(&sub) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().to_lowercase();
+                if name.starts_with("mtp-") && name.ends_with(".gguf") {
+                    candidates.push(entry.path());
+                }
+            }
+        }
+    }
+    candidates.sort();
+    candidates.into_iter().map(|p| p.to_string_lossy().into_owned()).collect()
 }

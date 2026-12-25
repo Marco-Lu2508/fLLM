@@ -103,7 +103,7 @@ pub mod runtime;
 pub mod scheduler;
 pub mod server;
 pub mod tiny_model;
-pub use runtime::{BatchStats, InferenceRuntime, TokenEvent};
+pub use runtime::{BatchStats, InferenceRuntime, MtpSource, TokenEvent};
 
 pub mod tokenizer;
 mod tokenizer_rwkv;

@@ -465,3 +465,39 @@ fn qwen3moe_q4_k_m_speculation_matches_plain_greedy() {
 fn llama_q4_k_m_speculation_matches_plain_greedy() {
     check_all("llama q4_k_m", &model("sx-llama-q4km", Arch::Llama, Encoding::Quant("q4_k_m"), 0x51_0007), &many_jobs(6, 29));
 }
+
+/// A Qwen3.8-Flash-Next file whose NextN block is appended after the trunk (`block_count` counts it,
+/// `nextn_predict_layers` 1, `blk.<trunk>.nextn.eh_proj.weight` present) must keep every trunk layer: its logits
+/// are the same view without the block's, bit for bit.
+#[test]
+fn qwen4exp_with_appended_nextn_keeps_every_trunk_layer() {
+    let base = model("sx-q4-nextn-base", Arch::Qwen4, Encoding::F32, 0x51_0015);
+    let plain_model = crate::GgufModel::from_mapping(crate::tiny_models::qwen4exp_view_without_nextn(&base), 64, 1, 2).unwrap();
+    let trunk_layers = plain_model.config().layers;
+    let with_nextn = crate::GgufModel::from_mapping(crate::tiny_models::qwen4exp_view_with_nextn(&base), 64, 1, 2).unwrap();
+    assert_eq!(with_nextn.config().layers, trunk_layers, "the appended NextN block ate a trunk layer");
+    let prompt = [1i64, 5, 9, 3, 17, 40, 22, 8];
+    let run = |m: &crate::GgufModel| {
+        let dec = crate::rust_decoder::RustDecoder::load(m, "cpu").unwrap();
+        crate::tiny_models::decode(&dec, m, &prompt, 12, None).unwrap()
+    };
+    let (want, got) = (run(&plain_model), run(&with_nextn));
+    assert_eq!(got.tokens, want.tokens);
+    for (g, w) in got.logits.iter().zip(&want.logits) {
+        assert!(g.iter().zip(w).all(|(a, b)| a.to_bits() == b.to_bits()), "logits differ with the NextN block appended");
+    }
+}
+
+/// The HC tensor names of a real Qwen3.8 NextN block (`blk.48.hc_attn_down.weight`,
+/// `blk.48.nextn.hc_head_down.weight`, ...) must be detected: loading MTP for a file carrying them used to
+/// look for names that never occur (`hc_attn_down_inject`, `nextn.nextn.hc_head_down`) and fall through to
+/// the single-stream loader with a missing-tensor error instead of naming the block.
+#[test]
+fn qwen4exp_hc_nextn_names_are_detected() {
+    let base = model("sx-q4-nextn-base", Arch::Qwen4, Encoding::F32, 0x51_0015);
+    let with_nextn = crate::GgufModel::from_mapping(crate::tiny_models::qwen4exp_view_with_hc_nextn(&base), 64, 1, 2).unwrap();
+    let found = crate::rust_decoder::RustDecoder::q4_mtp_block(with_nextn.mapping(), with_nextn.config().layers)
+        .expect("the appended HC NextN block must be found by its real tensor names");
+    assert_eq!(found, format!("blk.{}", with_nextn.config().layers), "block found at {found}");
+    assert!(with_nextn.mapping().index().tensors.iter().any(|t| t.name == format!("{found}.nextn.hc_head_down.weight")));
+}
