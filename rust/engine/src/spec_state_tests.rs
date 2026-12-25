@@ -193,6 +193,8 @@ fn a_draft_model_with_recurrent_layers_matches_plain_greedy_decoding() {
     for (label, draft) in [("same weights", &gguf), ("other weights", &other)] {
         let mut rt = runtime(&gguf);
         rt.enable_draft(GgufModel::load(draft.to_str().unwrap(), 64, 4, 2).unwrap(), 4).unwrap();
+        // drafts pay at these prices whatever the speed of the machine
+        rt.fix_spec_costs(&(0..32).map(|i| 1.0 + 0.1 * f64::from(i)).collect::<Vec<_>>());
         rt.attach_compute("cpu").unwrap();
         let (tokens, _) = serve(&mut rt, &jobs, None, 100);
         assert_eq!(tokens, reference, "draft model with {label}: the output changed");

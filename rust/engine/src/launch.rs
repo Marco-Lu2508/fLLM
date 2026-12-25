@@ -83,6 +83,10 @@ impl Remembered {
 
 /// The input of a wizard: a line, or one key in raw mode. The real terminal and a scripted test both implement it.
 pub trait Prompt {
+    /// Whether the output understands cursor movement, so that the list is redrawn in place.
+    fn vt(&self) -> bool {
+        vt_output()
+    }
     /// Read one line (without the newline); `None` on EOF.
     fn line(&mut self) -> Option<String>;
     /// Read one key: `Up`, `Down`, `PageUp`, `PageDown`, `Home`, `End`, `Escape`, `Enter`, a character, or
@@ -1018,7 +1022,7 @@ pub fn choose(prompt: &mut dyn Prompt, rows: &[Candidate], default: usize, out: 
     }
     let selected = default.min(rows.len() - 1);
     if prompt.arrows() {
-        let vt = vt_output();
+        let vt = prompt.vt();
         let width = prompt.width();
         let height = prompt.height();
         let mut view = ListView::new(selected);
@@ -1520,6 +1524,18 @@ mod tests {
         fn arrows(&self) -> bool {
             self.arrows
         }
+        // not the console of the machine that runs the tests: a Windows CI runner has none
+        fn vt(&self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn a_console_without_cursor_movement_gets_plain_lines() {
+        let mut sink: Vec<u8> = Vec::new();
+        let lines = vec!["one".to_string(), "two".to_string()];
+        assert_eq!(redraw_block(&mut sink, 2, &lines, 80, false), 2);
+        assert_eq!(String::from_utf8(sink).unwrap(), "one\ntwo\n", "no escape sequence reaches a console that would print it");
     }
 
     fn rows() -> Vec<Candidate> {
