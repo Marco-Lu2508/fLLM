@@ -60,7 +60,7 @@ cargo build --release --locked -p fllm-engine --features rust-gpu --bin fllm-rs
 target/release/fllm-rs run unsloth/Qwen3.5-9B-GGUF:Q4_K_M
 ```
 
-`run` takes a Hugging Face link (`https://huggingface.co/owner/repo`, `hf.co/owner/repo:Q4_K_M`),
+`fllm-rs launch` is the guided first start (this computer detected, fitting models listed best first, plan shown, download with resume, server started; `--yes` repeats the last choice) and `fllm-rs plan MODEL` prints what fits before any download. `run` takes a Hugging Face link (`https://huggingface.co/owner/repo`, `hf.co/owner/repo:Q4_K_M`),
 `owner/repo[:QUANT]`, `hf://owner/repo[:QUANT]`, a catalog name such as `qwen3.5:9b` (`fllm-rs search`
 lists them) or a local `.gguf`. It starts a server on a free local port, opens a chat and stops the
 server when you quit with Ctrl-D. Extra options go to `serve`, for example `--ctx 8192 --device cpu`.

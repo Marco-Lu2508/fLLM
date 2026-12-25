@@ -484,6 +484,18 @@ fn tensor_payload_len(type_id: u32, dimensions: &[u64]) -> Result<u64, String> {
     }
 }
 fn parse(data: &[u8]) -> Result<GgufIndex, String> {
+    parse_prefix(data, false)
+}
+
+/// Parse a GGUF header from the first `data.len()` bytes of a file (a range request, a cache that holds only the
+/// front of the file): metadata and tensor entries are read, but payload ranges that run past the bytes at hand are
+/// not checked, and a tensor of a self-describing type (EXL2/EXL3) whose blob is not at hand keeps a payload length
+/// of 0. The header must be complete in `data`; [`parse`] is the strict whole-file check.
+pub fn parse_header(data: &[u8]) -> Result<GgufIndex, String> {
+    parse_prefix(data, true)
+}
+
+fn parse_prefix(data: &[u8], header_only: bool) -> Result<GgufIndex, String> {
     let mut c = Cursor::new(data);
     if c.take(4)? != b"GGUF" {
         return Err("GGUF magic invalid or byte order unsupported".to_owned());
@@ -551,7 +563,7 @@ fn parse(data: &[u8]) -> Result<GgufIndex, String> {
         None => 32,
     };
     let data_offset = align_up(c.offset, alignment)?;
-    if data_offset > data.len() {
+    if !header_only && data_offset > data.len() {
         return Err("GGUF tensor data starts past end of file".to_owned());
     }
     let data_offset_u64 = data_offset as u64;
@@ -563,14 +575,19 @@ fn parse(data: &[u8]) -> Result<GgufIndex, String> {
         // the native EXL2 / EXL3 blobs carry their own length in the header (it depends on the bit widths of the matrix)
         let payload_len = if exl::is_exl_type(type_id) {
             let at = usize::try_from(absolute).map_err(|_| format!("tensor {name:?} offset does not fit usize"))?;
-            exl::payload_len(data.get(at..).unwrap_or(&[]), type_id).map_err(|e| format!("tensor {name:?}: {e}"))?
+            match exl::payload_len(data.get(at..).unwrap_or(&[]), type_id) {
+                Ok(len) => len,
+                // a header prefix may not hold the blob yet: its length is unknown here, the size comes from the file list
+                Err(_) if header_only => 0,
+                Err(e) => return Err(format!("tensor {name:?}: {e}")),
+            }
         } else {
             tensor_payload_len(type_id, &dimensions)?
         };
         let end = absolute
             .checked_add(payload_len)
             .ok_or_else(|| format!("tensor {name:?} payload range overflow"))?;
-        if end > data.len() as u64 {
+        if !header_only && end > data.len() as u64 {
             return Err(format!(
                 "tensor {name:?} payload range {absolute}..{end} is outside the file"
             ));

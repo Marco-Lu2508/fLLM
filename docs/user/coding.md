@@ -15,6 +15,25 @@ fllm-rs connect claude-code --write    # writes .claude/settings.local.json of t
 apply. The same text is in the Studio under *Settings > Connect other apps > Connect a coding tool* (copy buttons, one tab per
 tool). `fllm-rs connect --list` names the tools.
 
+## pi, Hermes Agent, OpenClaw and oh-my-pi
+
+```sh
+fllm-rs connect pi --write          # ~/.pi/agent/models.json, providers.fllm (openai-completions)
+fllm-rs connect hermes --write      # ~/.hermes/config.yaml, providers.fllm (key by key_env, never inline)
+fllm-rs connect openclaw --write    # ~/.openclaw/openclaw.json, models.providers.fllm (JSON)
+fllm-rs connect oh-my-pi --write    # ~/.omp/agent/models.yml, providers.fllm (openai-completions)
+fllm-rs connect pi --check          # verify our section and one live prompt plus tool call
+```
+
+Each format follows the tool's own documentation (pi's `models.md`, Hermes' providers page, OpenClaw's
+custom-providers page, omp's custom-models page). Only our `fllm` section is edited; foreign providers and
+settings in the same file survive, and `--write` keeps the old content as `FILE.fllm-backup` next to the file, so
+the way back is to copy that file over it. The key is never printed: for Hermes and oh-my-pi the entry names the
+environment variable `FLLM_API_KEY` (printed as an environment line), for pi and OpenClaw the key stands in the
+file, as those formats expect (a keyless server takes the placeholder `fllm`). `--check` reports rows (our section
+in place; the server answers one prompt and one tool call with the chosen model), as text or `--json`, and exits
+0 only when every row passes.
+
 ## Choose a model and a context
 
 * Use a model that follows tool calls: Qwen3 instruct (2507) or Qwen3-Coder, Qwen2.5-Coder 7B and up, gpt-oss, Llama 3.1+, Mistral

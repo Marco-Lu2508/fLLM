@@ -114,6 +114,10 @@ pub fn parse_reference(reference: &str) -> Result<Reference, String> {
     })
 }
 
+pub(crate) fn validate_relative(name: &str) -> Result<(), String> {
+    safe_relative(name)
+}
+
 fn safe_relative(name: &str) -> Result<(), String> {
     if name.is_empty()
         || name.contains('\\')
@@ -128,6 +132,10 @@ fn safe_relative(name: &str) -> Result<(), String> {
         return Err(format!("invalid relative model filename: {name}"));
     }
     Ok(())
+}
+
+pub(crate) fn hub_home_pub() -> PathBuf {
+    hub_home()
 }
 
 fn hub_home() -> PathBuf {
@@ -201,6 +209,14 @@ pub fn apply_saved_models_dir() {
         set_models_dir(Some(PathBuf::from(dir)));
     }
 }
+pub(crate) fn token_pub() -> Option<String> {
+    token()
+}
+
+pub(crate) fn hub_url(parts: &[&str]) -> Result<reqwest::Url, String> {
+    url(parts)
+}
+
 fn token() -> Option<String> {
     env::var("HF_TOKEN")
         .ok()
@@ -285,10 +301,14 @@ fn url(parts: &[&str]) -> Result<reqwest::Url, String> {
     Ok(url)
 }
 /// What to tell the user about an HTTP error status of the Hub.
+pub(crate) fn status_hint_pub(status: reqwest::StatusCode, has_token: bool, repo: &str) -> String {
+    status_hint(status, has_token, repo)
+}
+
 pub(crate) fn status_hint(status: reqwest::StatusCode, has_token: bool, repo: &str) -> String {
     match status.as_u16() {
         401 if !has_token => format!(
-            "{repo} is private or gated (HTTP 401): create an access token at https://huggingface.co/settings/tokens, set the environment variable HF_TOKEN to it and run again"
+            "{repo} answered HTTP 401: it may not exist (check the spelling owner/repo), or it is private or gated and needs a token. If the name is right, create an access token at https://huggingface.co/settings/tokens, set HF_TOKEN to it and run again"
         ),
         401 => format!(
             "Hugging Face rejected the token in HF_TOKEN for {repo} (HTTP 401): check that the token is valid and may read this repository"
@@ -775,6 +795,13 @@ pub(crate) fn resolve_with_session(
     offline: bool,
     prefer_gguf: bool,
 ) -> Result<PathBuf, String> {
+    // A download the disk cannot hold must fail before its first byte, not with a full-disk error halfway through.
+    if !offline {
+        if let Ok(missing) = crate::plan::missing_bytes_for_resolve(session, reference, prefer_gguf) {
+            check_free_disk(&session.snapshot, missing)?;
+        }
+        // (A file list that cannot be read keeps the old behaviour: the download itself reports the problem.)
+    }
     let siblings = session.names();
     let snapshot = session.snapshot.clone();
     let has_gguf = siblings.iter().any(|s| s.to_ascii_lowercase().ends_with(".gguf"));
@@ -782,7 +809,27 @@ pub(crate) fn resolve_with_session(
         || reference.file.is_none()
             && (!siblings.contains(&"config.json") || prefer_gguf && has_gguf)
     {
-        Some(select_gguf(&siblings, reference.quant.as_deref())?.to_owned())
+        match select_gguf(&siblings, reference.quant.as_deref()) {
+            Ok(file) => Some(file.to_owned()),
+            Err(e) => {
+                // A plain repository of one model's quantizations: choose the best quant that
+                // fits this machine, like the catalog does, and say so in one line.
+                let picked = if reference.quant.is_none() {
+                    let inventory: Vec<(String, u64)> = siblings.iter().map(|n| ((*n).to_owned(), session.size_of(n).unwrap_or(0))).collect();
+                    crate::plan::pick_single_model_file(&inventory)
+                } else {
+                    None
+                };
+                match picked {
+                    Some(file) => {
+                        let quant = crate::catalog::quant_from_filename(&file).unwrap_or_default();
+                        eprintln!("[fllm-rs] chosen {file} ({quant}, the best quantization that fits this machine; name another with :QUANT or the filename)");
+                        Some(file)
+                    }
+                    None => return Err(e),
+                }
+            }
+        }
     } else {
         reference.file.clone()
     };
@@ -959,6 +1006,10 @@ fn names_quant(name: &str, quant: &str) -> bool {
     lower.match_indices(quant).any(|(at, _)| !part(lower[..at].chars().next_back()) && !part(lower[at + quant.len()..].chars().next()))
 }
 
+pub(crate) fn select_gguf_pub<'a>(files: &[&'a str], quant: Option<&str>) -> Result<&'a str, String> {
+    select_gguf(files, quant)
+}
+
 fn select_gguf<'a>(files: &[&'a str], quant: Option<&str>) -> Result<&'a str, String> {
     let mut candidates = model_ggufs(files);
     if let Some(quant) = quant.map(str::to_ascii_lowercase) {
@@ -971,9 +1022,80 @@ fn select_gguf<'a>(files: &[&'a str], quant: Option<&str>) -> Result<&'a str, St
     candidates.dedup();
     match candidates.as_slice() {
         [file] => Ok(file),
-        [] => Err(format!("no GGUF matches {}; the repository has:\n{}", quant.unwrap_or("the requested model"), model_ggufs(files).join("\n"))),
-        _ => Err(format!("GGUF selection is ambiguous; choose a filename or a more specific :QUANT. Candidates:\n{}", candidates.join("\n"))),
+        [] => Err(no_match_message(files, quant)),
+        _ => Err(ambiguous_message(&candidates)),
     }
+}
+
+/// At most ten names, then a count of the rest (never a wall of files).
+fn short_list(names: &[&str]) -> String {
+    let shown: Vec<&str> = names.iter().take(10).copied().collect();
+    let mut out = shown.join("\n");
+    if names.len() > 10 {
+        out.push_str(&format!("\n... and {} more", names.len() - 10));
+    }
+    out
+}
+
+/// The no-match message: what exists (at most ten names) and the nearest quantization, where
+/// same kind at the next size beats a different kind at the same bits (`Q4_K_XL` over `IQ4_XS`
+/// for `:Q4_K_M`).
+pub(crate) fn no_match_message(files: &[&str], quant: Option<&str>) -> String {
+    let models = model_ggufs(files);
+    let mut out = format!("no GGUF matches {}; the repository has:\n{}", quant.unwrap_or("the requested model"), short_list(&models));
+    if let Some(want) = quant {
+        if let Some(nearest) = nearest_quant_name(files, want) {
+            out.push_str(&format!("\nnearest available quantization: {nearest}"));
+        }
+    }
+    out
+}
+
+fn ambiguous_message(candidates: &[&str]) -> String {
+    format!("this repository has more than one model; name the file or add :QUANT. Candidates:\n{}", short_list(candidates))
+}
+
+/// The nearest quantization present in `files` to `want`: same family (the letters after the
+/// leading digits, ignoring a UD- prefix) first, then the closest size by the quality order.
+pub(crate) fn nearest_quant_name(files: &[&str], want: &str) -> Option<String> {
+    let family = |q: &str| {
+        let q = q.to_ascii_lowercase();
+        let q = q.strip_prefix("ud-").unwrap_or(&q);
+        let q = q.chars().skip_while(|c| c.is_ascii_digit()).collect::<String>();
+        // Same kind at the next size: drop the size tail (_m/_s/_l/_xl/_xs/_nl) so Q4_K_M and
+        // Q4_K_XL share the _k kind, while IQ4_XS (the i-q kind) does not.
+        match q.rsplit_once('_') {
+            Some((head, "m" | "s" | "l" | "xl" | "xs" | "nl" | "xxs" | "0" | "1")) => head.to_owned(),
+            _ => q,
+        }
+    };
+    let want_family = family(want);
+    let variants = crate::catalog::quant_variants(&files.iter().map(|n| ((*n).to_owned(), 0u64)).collect::<Vec<_>>());
+    if variants.is_empty() {
+        // Sizes unknown (names only): fall back to the names themselves.
+        let mut scored: Vec<(i32, String)> = files
+            .iter()
+            .filter_map(|f| crate::catalog::quant_from_filename(f))
+            .map(|q| {
+                let same = family(&q) == want_family;
+                let dist = crate::catalog::quant_rank(&q).abs_diff(crate::catalog::quant_rank(want)) as i32;
+                ((if same { 0 } else { 100 }) + dist, q)
+            })
+            .collect();
+        scored.sort();
+        scored.dedup();
+        return scored.first().map(|(_, q)| q.clone());
+    }
+    let mut scored: Vec<(i32, usize, String)> = variants
+        .iter()
+        .map(|(q, _)| {
+            let same = family(q) == want_family;
+            let dist = crate::catalog::quant_rank(q).abs_diff(crate::catalog::quant_rank(want)) as i32;
+            ((if same { 0 } else { 100 }) + dist, crate::catalog::quant_rank(q), q.clone())
+        })
+        .collect();
+    scored.sort();
+    scored.first().map(|(_, _, q)| q.clone())
 }
 
 pub(crate) fn gguf_shards(file: &str, inventory: &[&str]) -> Result<Vec<String>, String> {
@@ -1013,7 +1135,7 @@ struct FileInfo {
     sha256: Option<String>,
 }
 
-fn first_shard(selected: Option<String>, names: &[&str]) -> Result<Option<String>, String> {
+pub(crate) fn first_shard(selected: Option<String>, names: &[&str]) -> Result<Option<String>, String> {
     selected
         .map(|file| {
             if file.to_ascii_lowercase().ends_with(".gguf") {
@@ -1410,6 +1532,59 @@ pub fn download_progress() -> Option<DownloadProgress> {
 
 pub fn clear_download_progress() {
     *DOWNLOAD.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+/// Test hook: pretend the disk has `bytes` free instead of asking the operating system (the "full disk" test).
+static FREE_SPACE_OVERRIDE: std::sync::Mutex<Option<u64>> = std::sync::Mutex::new(None);
+
+/// Overrides the free-disk figure [`free_disk_bytes`] reports; `None` clears the override.
+pub fn set_free_space_override(bytes: Option<u64>) {
+    *FREE_SPACE_OVERRIDE.lock().unwrap_or_else(|e| e.into_inner()) = bytes;
+}
+
+/// Free bytes on the file system that holds `dir` (or its nearest existing parent); `None` when the system does not say.
+/// The figure is what a download may still write there, so a plan can refuse before the first byte moves.
+pub fn free_disk_bytes(dir: &Path) -> Option<u64> {
+    if let Some(bytes) = *FREE_SPACE_OVERRIDE.lock().unwrap_or_else(|e| e.into_inner()) {
+        return Some(bytes);
+    }
+    crate::import::free_space(dir)
+}
+
+/// The missing amount when `needed` bytes do not fit into the free disk space of `dir`, naming both numbers.
+pub fn disk_shortfall(dir: &Path, needed: u64) -> Option<String> {
+    let free = free_disk_bytes(dir)?;
+    if free >= needed {
+        return None;
+    }
+    Some(format!(
+        "not enough free disk space in {}: {} needed, {} free ({} missing). Free some space or set FLLM_CACHE to a larger disk",
+        dir.display(),
+        human_bytes_pub(needed),
+        human_bytes_pub(free),
+        human_bytes_pub(needed - free)
+    ))
+}
+
+/// Refuses when the free disk space of `dir` cannot hold `needed` bytes; an unknown figure never blocks a download.
+pub fn check_free_disk(dir: &Path, needed: u64) -> Result<(), String> {
+    match disk_shortfall(dir, needed) {
+        Some(message) => Err(message),
+        None => Ok(()),
+    }
+}
+
+/// Human-readable byte count for messages outside this module (`4.7 GiB`).
+pub fn human_bytes_pub(bytes: u64) -> String {
+    if bytes >= 1024_u64.pow(4) {
+        format!("{:.1} TiB", bytes as f64 / 1024_u64.pow(4) as f64)
+    } else if bytes >= 1024_u64.pow(3) {
+        format!("{:.1} GiB", bytes as f64 / 1024_u64.pow(3) as f64)
+    } else if bytes >= 1024_u64.pow(2) {
+        format!("{:.1} MiB", bytes as f64 / 1024_u64.pow(2) as f64)
+    } else {
+        format!("{bytes} B")
+    }
 }
 
 fn progress(
@@ -1846,7 +2021,7 @@ pub fn repository_files(repository: &str) -> Result<Vec<(String, u64)>, String> 
         .build()
         .map_err(|e| e.to_string())?;
     let auth = token();
-    let mut url = reqwest::Url::parse("https://huggingface.co").map_err(|e| e.to_string())?;
+    let mut url = reqwest::Url::parse(&endpoint()).map_err(|e| e.to_string())?;
     {
         let mut seg = url.path_segments_mut().map_err(|_| "invalid Hub URL")?;
         seg.extend(["api", "models", parts[0], parts[1], "revision", "main"]);
@@ -2329,6 +2504,17 @@ mod tests {
         let near = ["D-Q2_K.gguf", "D-Q2_K_L.gguf", "D-UD-Q2_K_XL.gguf"];
         assert_eq!(super::select_gguf(&near, Some("Q2_K")), Ok("D-Q2_K.gguf"));
         assert_eq!(super::select_gguf(&["example-drafty-Q4_0.gguf"], None), Ok("example-drafty-Q4_0.gguf"));
+    }
+
+    #[test]
+    fn selection_errors_are_short_and_name_the_nearest_quant() {
+        let mut files: Vec<String> = (0..23).map(|i| format!("M{i:02}-Q8_0.gguf")).collect();
+        files.push("M-UD-Q4_K_XL.gguf".into());
+        files.push("M-UD-IQ4_XS.gguf".into());
+        let refs: Vec<&str> = files.iter().map(String::as_str).collect();
+        let err = super::select_gguf(&refs, Some("Q4_K_M")).unwrap_err();
+        assert!(err.contains("nearest available quantization: Q4_K_XL"), "same kind, next size beats IQ4_XS:\n{err}");
+        assert!(err.lines().count() <= 14, "at most ten names, then a count of the rest:\n{err}");
     }
 
     #[test]

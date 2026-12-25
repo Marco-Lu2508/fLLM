@@ -698,6 +698,7 @@ dependencies = [
  "hyper-util",
  "image",
  "jsonschema",
+ "libc",
  "libloading",
  "llguidance",
  "minijinja",

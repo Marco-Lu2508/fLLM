@@ -241,6 +241,8 @@ pub mod hadamard;
 
 pub mod cli;
 pub mod hub;
+pub mod plan;
+pub mod launch;
 pub mod model_inspect;
 pub mod model_scan;
 pub mod version;

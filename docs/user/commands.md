@@ -231,7 +231,24 @@ fllm-rs completions [bash|zsh|fish|powershell]   # shell completions (default ba
 
 ## connect
 
-`fllm-rs connect TOOL [--url URL] [--model ID] [--ctx N] [--write]` prints the environment and config that point a coding tool (`claude-code`, `codex`, `opencode`, `aider`, `continue`, `cline`, `openai-sdk`, `anthropic-sdk`, `env`) at the server, shows the diff of the files it would change and writes them only with `--write`. Setup per tool and what was tested: [coding.md](coding.md).
+`fllm-rs connect TOOL [--url URL] [--model ID] [--ctx N] [--check] [--json] [--write]` prints the environment and config that point a coding tool (`claude-code`, `codex`, `opencode`, `aider`, `continue`, `cline`, `pi`, `hermes`, `openclaw`, `oh-my-pi`, `openai-sdk`, `anthropic-sdk`, `env`) at the server, shows the diff of the files it would change and writes them only with `--write`. `--check` instead verifies that our section is in the tool's configuration and that the server answers one prompt and one tool call with the chosen model (exit 0 only when every row passes; `--json` prints the rows). Only our own section of a file is edited; the old content is kept as `FILE.fllm-backup` (copy it back to undo). Setup per tool and what was tested: [coding.md](coding.md).
+
+## plan and launch
+
+```text
+fllm-rs plan MODEL [--ctx N] [--device auto|cpu|BACKEND[:N]] [--json] [--revision REV] [--local-files-only]
+fllm-rs launch [--yes] [--plan] [--ctx N] [--device auto|cpu|BACKEND[:N]] [--port N] [--host ADDR] [--no-chat] [MODEL]
+```
+
+`plan` reads only headers (a mapped GGUF header, ranged reads of a remote file, or safetensors headers plus
+`config.json`) and asks the memory planner `serve` uses: the VRAM a full placement at the context needs, what
+runs on the card, in RAM and from the SSD, the speed class, what a download still has to fetch against the free
+disk space, and the best-fitting quant of a repository with one line of reason. Text for people, `--json` for
+programs; nothing is downloaded or changed. `launch` is the guided start: it lists fitting models (installed
+first, then the catalog, best first, with size and speed class), chooses with the arrow keys or by number in a
+plain terminal, shows the plan, downloads with resume, starts the server and prints the address and the next
+step. `--yes` restarts the remembered choice, `--plan` only shows it; without a terminal stdin it needs `--yes`
+or an explicit model and says so. Waiting-time budget and the request counts behind it: [getting-started.md](../getting-started.md).
 
 ## agent, gateway
 

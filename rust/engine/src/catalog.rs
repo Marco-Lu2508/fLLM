@@ -9,12 +9,26 @@ use std::env;
 use std::fs;
 use std::path::PathBuf;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct CatalogEntry {
     pub name: String,
     pub repo: String,
     pub default_quant: String,
     pub quants: Vec<String>,
+    /// Quality tier for the first-start list (1 is the best current models, 3 is tiny or old ones).
+    pub tier: u8,
+    /// Month the model appeared on the Hub (`YYYY-MM`); empty when unknown.
+    pub released: String,
+    /// Size of a repository without GGUF files, which fLLM converts itself and which has no quantizations to choose; 0 for GGUF.
+    pub checkpoint_bytes: u64,
+    /// Billions of parameters in the files where the name says something else (tables, shared parts, rounded names); 0: as in the name.
+    pub params: f64,
+}
+
+impl CatalogEntry {
+    pub fn parameters_billion(&self) -> Option<f64> {
+        if self.params > 0.0 { Some(self.params) } else { infer_parameters_billion(&self.name) }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -42,12 +56,10 @@ const FAMILY_DEFAULTS: &[(&str, &str)] = &[
     ("qwen3.6", "qwen3.6:35b-a3b"),
     ("qwen4", "qwen4:35b-a3b"),
     ("lfm3", "lfm3:1.7b"),
-    ("minicpm5", "minicpm5:15b-a2.5b"),
-    ("nanbeige4.3", "nanbeige4.3:33b"),
-    ("ling3.2", "ling3.2:flash"),
+    ("minicpm5", "minicpm5:2b"),
+    ("nanbeige4.3", "nanbeige4.3:3b"),
     ("nemotron3", "nemotron3-nano:4b"),
     ("nemotron3.5", "nemotron3.5:30b-a3b"),
-    ("inkling2", "inkling2:mini"),
     ("gemma2", "gemma2:9b"),
     ("gemma3", "gemma3:4b"),
     ("mistral", "mistral:7b"),
@@ -167,6 +179,10 @@ fn parse_str(text: &str, _version: &mut u32) -> Vec<CatalogEntry> {
                 repo: String::new(),
                 default_quant: "Q4_K_M".to_owned(),
                 quants: Vec::new(),
+                tier: 3,
+                released: String::new(),
+                checkpoint_bytes: 0,
+                params: 0.0,
             });
             continue;
         }
@@ -199,6 +215,10 @@ fn parse_str(text: &str, _version: &mut u32) -> Vec<CatalogEntry> {
                 repo: String::new(),
                 default_quant: "Q4_K_M".to_owned(),
                 quants: Vec::new(),
+                tier: 3,
+                released: String::new(),
+                checkpoint_bytes: 0,
+                params: 0.0,
             });
         }
         let entry = current.as_mut().unwrap();
@@ -211,6 +231,14 @@ fn parse_str(text: &str, _version: &mut u32) -> Vec<CatalogEntry> {
             "quants" | "quantizations" => {
                 entry.quants = parse_string_array(value);
             }
+            "tier" => {
+                if let Ok(t) = unquote(value).parse::<u8>() {
+                    entry.tier = t.clamp(1, 3);
+                }
+            }
+            "released" | "release" => entry.released = unquote(value),
+            "params" => entry.params = value.parse().unwrap_or(0.0),
+            "checkpoint_gib" => entry.checkpoint_bytes = value.parse::<f64>().map_or(0, |gib| (gib * f64::from(1u32 << 30)) as u64),
             _ => {}
         }
     }
@@ -250,6 +278,7 @@ pub fn infer_parameters_billion(name: &str) -> Option<f64> {
     match tag.as_str() {
         "scout" => return Some(109.0),
         "maverick" => return Some(400.0),
+        "e4b" => return Some(4.0),
         _ => {}
     }
     let primary = tag.split('-').next().unwrap_or(&tag);
@@ -274,6 +303,49 @@ pub fn infer_parameters_billion(name: &str) -> Option<f64> {
     None
 }
 
+/// Active parameters per token (in billions) for a mixture-of-experts name such as `qwen3.5:35b-a3b` or
+/// `mixtral:8x7b`; `None` for a dense model, where every parameter is read for every token.
+pub fn infer_active_parameters_billion(name: &str) -> Option<f64> {
+    let tag = name.split_once(':').map_or(name, |(_, t)| t).to_ascii_lowercase();
+    if let Some((_, active)) = tag.split_once('-') {
+        // `35b-a3b`: the part after the dash is the active-parametric size when it does not start with a word
+        // like `vision`/`instruct`; a leading `a` (for active) is dropped before the size is read.
+        let active = active.trim().strip_prefix('a').unwrap_or(active.trim());
+        if let Some(v) = active.strip_suffix('b').and_then(|v| v.parse::<f64>().ok()) {
+            if v > 0.0 {
+                return Some(v);
+            }
+        }
+        if let Some(v) = active.strip_suffix('m').and_then(|v| v.parse::<f64>().ok()) {
+            if v > 0.0 {
+                return Some(v / 1000.0);
+            }
+        }
+        return None;
+    }
+    let primary = tag.split('-').next().unwrap_or(&tag);
+    if let Some((experts, per_expert)) = primary.split_once('x') {
+        if let Ok(e) = experts.parse::<f64>() {
+            if let Some(b) = per_expert.strip_suffix('b').and_then(|v| v.parse::<f64>().ok()) {
+                if e >= 2.0 && b > 0.0 {
+                    // Mixtral-style: top-2 of the experts plus the shared attention/embeddings share.
+                    return Some((2.0 * b + 1.5).min(e * b * 0.85));
+                }
+            }
+        }
+    }
+    match tag.as_str() {
+        "scout" => Some(17.0),
+        "maverick" => Some(17.0),
+        _ => None,
+    }
+}
+
+/// Family of a catalog name (the part before the first colon): one row per family at first in the list.
+pub fn family_of(name: &str) -> String {
+    name.split(':').next().unwrap_or(name).to_ascii_lowercase()
+}
+
 /// Estimates GGUF file size in bytes for a model of `params_billion` billion parameters at `quant`.
 pub fn estimate_quant_bytes(params_billion: f64, quant: &str) -> u64 {
     let bytes_per_param = match quant.to_ascii_uppercase().as_str() {
@@ -288,13 +360,13 @@ pub fn estimate_quant_bytes(params_billion: f64, quant: &str) -> u64 {
         "Q2_K" | "IQ2_M" | "IQ2_S" | "IQ2_XS" => 0.36,
         _ => 0.60,
     };
-    let overhead = 256.0 * 1024.0 * 1024.0; // tokenizer + metadata + unquantized norms/embeddings margin
+    let overhead = ((16.0 + params_billion * 8.0) * 1024.0 * 1024.0).min(256.0 * 1024.0 * 1024.0); // tokenizer + metadata; a flat 256 MiB overstated every small file
     ((params_billion * 1e9 * bytes_per_param) + overhead) as u64
 }
 
 /// Offline VRAM-aware quantization recommendation for `entry` given `available_memory` bytes.
 pub fn recommend_quant(entry: &CatalogEntry, available_memory: u64) -> String {
-    let Some(params_b) = infer_parameters_billion(&entry.name) else {
+    let Some(params_b) = entry.parameters_billion() else {
         return entry.default_quant.clone();
     };
     let budget = available_memory.saturating_sub(1024 * 1024 * 1024) / 10 * 8;
@@ -313,6 +385,20 @@ pub fn recommend_quant(entry: &CatalogEntry, available_memory: u64) -> String {
     choose_from_variants(&variants, budget).unwrap_or_else(|| entry.default_quant.clone())
 }
 
+/// The quantization for the list of a first start: the best one from 4 bits on that fits and runs fluently (`fluent` says so for a
+/// size); when none is fluent, the smallest of those that fit. `None` when not even 4 bits fit.
+pub fn fluent_quant(params_billion: f64, quants: &[String], budget: u64, fluent: impl Fn(u64) -> bool) -> Option<(String, u64)> {
+    let mut fitting: Vec<(String, u64)> = quants
+        .iter()
+        .filter(|quant| crate::launch::quant_at_least_q4(quant) && !matches!(quant.as_str(), "BF16" | "F16" | "F32"))
+        .map(|quant| (quant.clone(), estimate_quant_bytes(params_billion, quant)))
+        .filter(|(_, bytes)| *bytes <= budget)
+        .collect();
+    fitting.sort_by_key(|(_, bytes)| std::cmp::Reverse(*bytes));
+    let at = fitting.iter().position(|(_, bytes)| fluent(*bytes)).or(fitting.len().checked_sub(1))?;
+    Some(fitting.swap_remove(at))
+}
+
 /// Returns `Some(normalized hf:// reference)` when `input` is a catalog alias.
 pub fn expand_reference(input: &str, memory: Option<u64>) -> Result<Option<String>, String> {
     let input = input.trim();
@@ -324,6 +410,9 @@ pub fn expand_reference(input: &str, memory: Option<u64>) -> Result<Option<Strin
     };
     if entry.repo.is_empty() {
         return Err(format!("catalog entry {} has no repository", entry.name));
+    }
+    if entry.checkpoint_bytes > 0 {
+        return Ok(Some(format!("hf://{}", entry.repo)));
     }
     let quant = match memory {
         Some(bytes) if bytes > 0 => choose_quant(&entry.repo, bytes)
@@ -355,9 +444,9 @@ fn human_bytes(bytes: u64) -> String {
 /// The quantizations that are chosen on their own, best first. The 16 and 32 bit files stand behind the 4 bit ones: they are larger
 /// than Q8_0 without a visible gain, but better than anything below 4 bits when a repository offers nothing in between.
 const QUANT_PRIORITY: &[&str] = &[
-    "Q8_0", "Q8_K_XL", "Q6_K_XL", "Q6_K", "Q5_K_XL", "Q5_K_M", "Q5_K_S", "Q5_1", "Q5_0", "Q4_K_XL", "Q4_K_M", "Q4_K_S", "IQ4_NL",
-    "IQ4_XS", "Q4_1", "Q4_0", "BF16", "F16", "F32", "Q3_K_XL", "Q3_K_L", "Q3_K_M", "IQ3_M", "Q3_K_S", "IQ3_XS", "IQ3_XXS",
-    "Q2_K_XL", "Q2_K_L", "Q2_K", "IQ2_M", "IQ2_S", "IQ2_XS",
+    "Q8_0", "Q8_K_XL", "Q6_K_XL", "Q6_K", "Q6_K_L", "Q5_K_XL", "Q5_K_M", "Q5_K_S", "Q5_K_L", "Q5_1", "Q5_0", "Q4_K_XL", "Q4_K_M",
+    "Q4_K_S", "Q4_K_L", "IQ4_NL", "IQ4_XS", "Q4_1", "Q4_0", "BF16", "F16", "F32", "Q3_K_XL", "Q3_K_L", "Q3_K_M", "IQ3_M", "Q3_K_S",
+    "IQ3_XS", "IQ3_XXS", "Q2_K_XL", "Q2_K_L", "Q2_K", "Q2_0", "IQ2_M", "IQ2_S", "IQ2_XS", "IQ2_XXS", "IQ1_M", "IQ1_S",
 ];
 
 /// The best quantization of a repository that fits into the memory (80 % of what is left after 1 GiB), or the smallest one.
@@ -368,7 +457,7 @@ pub fn choose_quant(repo: &str, available_memory: u64) -> Result<String, String>
 
 /// The quantizations among the files of a repository with their size, a split file with the sum of its parts. The smallest file
 /// stands for a quantization that exists more than once.
-fn quant_variants(files: &[(String, u64)]) -> Vec<(String, u64)> {
+pub(crate) fn quant_variants(files: &[(String, u64)]) -> Vec<(String, u64)> {
     let names: Vec<&str> = files.iter().map(|(name, _)| name.as_str()).collect();
     let mut by_quant: BTreeMap<String, u64> = BTreeMap::new();
     for model in hub::model_ggufs(&names) {
@@ -388,6 +477,11 @@ pub fn quant_from_filename(name: &str) -> Option<String> {
         .filter(|q| upper.contains(**q))
         .max_by_key(|q| q.len())
         .map(|q| (*q).to_owned())
+}
+
+/// Rank of a quantization in the quality order (0 is the best): Q8_0 first, the smallest quants last.
+pub fn quant_rank(quant: &str) -> usize {
+    priority(quant)
 }
 
 fn priority(quant: &str) -> usize {
@@ -521,5 +615,19 @@ quants = ["Q8_0", "Q4_K_M"]
         assert!(matches!(q8g.as_str(), "Q4_K_M" | "Q5_K_M"), "got {q8g}");
         // 4 GiB VRAM (budget ~2.4 GiB) picks Q2_K for an 8B model
         assert_eq!(recommend_quant(&entry, 4 * (1 << 30)), "Q2_K");
+    }
+
+    #[test]
+    fn every_family_default_points_to_an_existing_entry() {
+        for (family, canonical) in FAMILY_DEFAULTS {
+            assert!(find(canonical).is_some(), "family {family} points to {canonical}, which is not in the catalog");
+        }
+    }
+
+    #[test]
+    fn a_small_models_estimated_size_is_close_to_its_file() {
+        // SmolLM2-135M at Q8_0 is a 145 MB file; the estimate must say so, not 395 MiB.
+        let est = estimate_quant_bytes(0.135, "Q8_0");
+        assert!(est < 200 << 20, "estimated {est} bytes for a 145 MB file");
     }
 }

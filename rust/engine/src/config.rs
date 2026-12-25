@@ -765,6 +765,18 @@ impl ModelConfig {
     }
 
     fn from_gguf_metadata(mapping: &MappedGguf) -> Result<Self, String> {
+        Self::from_gguf_metadata_inner(mapping, true)
+    }
+
+    /// Like `from_gguf`, but reads no tensor payload: rope factors (the only payload reads in the
+    /// metadata path) stay empty. For header-only planning over a mapping whose bytes are not at hand.
+    pub fn from_gguf_headers(mapping: &MappedGguf) -> Result<Self, String> {
+        let mut cfg = Self::from_gguf_metadata_inner(mapping, false)?;
+        cfg.drop_recurrent_kv(mapping);
+        Ok(cfg)
+    }
+
+    fn from_gguf_metadata_inner(mapping: &MappedGguf, read_payloads: bool) -> Result<Self, String> {
         let meta = &mapping.index().metadata;
         let arch = meta
             .get("general.architecture")
@@ -975,19 +987,25 @@ impl ModelConfig {
             flipped: key(meta, a, "rope.flipped")
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
-            factors: rope_factors(mapping, rope_dims, head_dim, "rope_freqs.weight")?.or(rope_factors(
-                mapping,
-                rope_dims,
-                head_dim,
-                "rope_factors_short.weight",
-            )?),
+            factors: if read_payloads {
+                rope_factors(mapping, rope_dims, head_dim, "rope_freqs.weight")?.or(rope_factors(
+                    mapping,
+                    rope_dims,
+                    head_dim,
+                    "rope_factors_short.weight",
+                )?)
+            } else {
+                None
+            },
         };
         let mut rope = rope;
-        if let RopeScaling::LongRope { long, .. } = &mut rope.scaling {
-            *long = rope_factors(mapping, rope_dims, head_dim, "rope_factors_long.weight")?
-                .ok_or("longrope scaling needs rope_factors_long.weight")?;
-            if rope.factors.is_none() {
-                return Err("longrope scaling needs rope_factors_short.weight".into());
+        if read_payloads {
+            if let RopeScaling::LongRope { long, .. } = &mut rope.scaling {
+                *long = rope_factors(mapping, rope_dims, head_dim, "rope_factors_long.weight")?
+                    .ok_or("longrope scaling needs rope_factors_long.weight")?;
+                if rope.factors.is_none() {
+                    return Err("longrope scaling needs rope_factors_short.weight".into());
+                }
             }
         }
         let qk_norm = if mapping

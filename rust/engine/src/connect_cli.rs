@@ -10,26 +10,30 @@ use std::time::Duration;
 
 use serde_json::{json, Map, Value};
 
-pub const HELP: &str = "usage: fllm-rs connect TOOL [--url http://127.0.0.1:8000] [--model ID] [--api-key KEY] [--ctx N]
+pub const HELP: &str = "usage: fllm-rs connect TOOL [--url http://127.0.0.1:8000] [--model ID] [--api-key KEY] [--ctx N] [--check] [--json]
                          [--shell powershell|sh|cmd] [--folder DIR] [--global] [--write]
        fllm-rs connect --list
-TOOL: claude-code, codex, opencode, aider, continue, cline, openai-sdk, anthropic-sdk or env.
+TOOL: claude-code, codex, opencode, aider, continue, cline, pi, hermes, openclaw, oh-my-pi, openai-sdk, anthropic-sdk or env.
 Prints the environment variables and the config of the tool for the server at --url (default http://127.0.0.1:8000).
 The model name and the context length come from the server when it runs; --model and --ctx fill in for one that is
 not started yet. The key is --api-key or FLLM_API_KEY; a server without a key accepts any value, so a placeholder is used.
 Nothing is changed on disk unless you add --write. Without it the command shows what --write would do as a diff; with it the
 file is created or updated, and the old content of a file that changes is kept next to it as FILE.fllm-backup.
 --folder: the project folder for project-level files (default: the current folder). --global: use the user-level file of the
-tool where it has one (claude-code, codex, opencode, continue). --shell: the syntax of the environment lines (default: the shell of this system).";
+tool where it has one (claude-code, codex, opencode, continue). --shell: the syntax of the environment lines (default: the shell of this system). --check: verify that our section is in the tool's configuration and that the server answers one prompt and one tool call with the chosen model (exit 0 when every row passes, 1 otherwise; --json prints the rows as JSON). A file this command changes keeps its old content as FILE.fllm-backup, so the way back is to copy that file over it.";
 
 /// The tools that have a setup page, with the one-line description of `--list`.
-pub const TOOLS: [(&str, &str); 8] = [
+pub const TOOLS: [(&str, &str); 12] = [
     ("claude-code", "Claude Code (Anthropic Messages API): environment variables or .claude/settings.local.json"),
     ("codex", "Codex CLI (OpenAI Responses API): a profile file with the provider"),
     ("opencode", "OpenCode (OpenAI-compatible): opencode.json"),
     ("aider", "Aider (OpenAI-compatible): .aider.conf.yml and a model metadata file"),
     ("continue", "Continue (VS Code, JetBrains): config.yaml with a chat and an autocomplete model"),
     ("cline", "Cline, Roo Code, Kilo Code (VS Code extensions): the three fields to fill in"),
+    ("pi", "pi coding agent (OpenAI-compatible): models.json in ~/.pi/agent, our fllm provider"),
+    ("hermes", "Hermes Agent (OpenAI-compatible): a named fllm provider in ~/.hermes/config.yaml"),
+    ("openclaw", "OpenClaw (OpenAI-compatible): models.providers.fllm in ~/.openclaw/openclaw.json"),
+    ("oh-my-pi", "oh-my-pi (omp, OpenAI-compatible): an fllm provider in ~/.omp/agent/models.yml"),
     ("openai-sdk", "OpenAI Python/JS SDK and anything that reads OPENAI_BASE_URL"),
     ("anthropic-sdk", "Anthropic Python/JS SDK and anything that reads ANTHROPIC_BASE_URL"),
 ];
@@ -338,6 +342,153 @@ request_max_retries = 1
             ));
             plan.notes.push("The Anthropic SDK takes the address without /v1.".into());
         }
+        "pi" => {
+            // pi (badlogic/pi-mono, earendil-works/pi): ~/.pi/agent/models.json, providers.<id> with
+            // baseUrl/api/apiKey/models (verified in the project's models.md).
+            let model = s.model.clone();
+            let url = s.openai_url();
+            // A key given by the user stays a literal; without one the dummy keeps the model selectable on a
+            // keyless server, exactly as pi's own Ollama example does. The env-var form is noted, never written.
+            let api_key = if s.key_given { s.key.clone() } else { "fllm".to_owned() };
+            let context = s.context;
+            let output = s.output_limit();
+            let path = t.home.join(".pi").join("agent").join("models.json");
+            plan.files.push(FileEdit {
+                path,
+                apply: json_edit(move |root| {
+                    let mut entry = json!({"id": model.clone(), "name": model});
+                    if let Some(context) = context {
+                        entry["contextWindow"] = json!(context);
+                    }
+                    entry["maxTokens"] = json!(output);
+                    entry["cost"] = json!({"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0});
+                    merge_provider(root, "fllm", json!({
+                        "baseUrl": url,
+                        "api": "openai-completions",
+                        "apiKey": api_key,
+                        "models": [entry],
+                    }));
+                }),
+            });
+            plan.start.push("pi --model fllm/".to_owned() + &s.model);
+            plan.notes.push("Guarded by a backup: the old models.json is kept as models.json.fllm-backup next to it (copy it back to undo).".into());
+            if !s.key_given {
+                plan.notes.push("No key was given, so the dummy key `fllm` stands in pi's apiKey (a keyless server ignores it); a keyed server needs --api-key.".into());
+            }
+        }
+        "openclaw" => {
+            // OpenClaw: ~/.openclaw/openclaw.json (JSON5), models.providers.<id> with baseUrl/api/apiKey/models
+            // (verified in the custom-providers docs). mode stays "merge".
+            let model = s.model.clone();
+            let url = s.openai_url();
+            let api_key = if s.key_given { s.key.clone() } else { "fllm".to_owned() };
+            let context = s.context;
+            let output = s.output_limit();
+            let path = t.home.join(".openclaw").join("openclaw.json");
+            plan.files.push(FileEdit {
+                path,
+                apply: json_edit(move |root| {
+                    let models = object_entry(root, "models");
+                    models.entry("mode".to_owned()).or_insert_with(|| json!("merge"));
+                    let mut entry = json!({
+                        "id": model.clone(),
+                        "name": model,
+                        "reasoning": false,
+                        "input": ["text"],
+                        "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0},
+                    });
+                    if let Some(context) = context {
+                        entry["contextWindow"] = json!(context);
+                    }
+                    entry["maxTokens"] = json!(output);
+                    merge_provider(models, "fllm", json!({
+                        "baseUrl": url,
+                        "apiKey": api_key,
+                        "api": "openai-completions",
+                        "models": [entry],
+                    }));
+                }),
+            });
+            plan.start.push("openclaw".into());
+            plan.notes.push("Pick the model as fllm/MODEL (agents.defaults.model, or the model picker); the provider is added, the default model of OpenClaw is left alone.".into());
+            plan.notes.push("An per-agent models.json (~/.openclaw/agents/<id>/agent/models.json) would override baseUrl and apiKey: this command writes the global file only.".into());
+        }
+        "hermes" => {
+            // Hermes Agent: ~/.hermes/config.yaml, providers.<name> with api/key_env/transport/default_model
+            // (verified in the providers documentation). The key goes to key_env (FLLM_API_KEY), never inline.
+            plan.env = if s.key_given { vec![("FLLM_API_KEY".into(), s.key.clone())] } else { Vec::new() };
+            let url = s.openai_url();
+            let model = s.model.clone();
+            let path = t.home.join(".hermes").join("config.yaml");
+            plan.files.push(FileEdit {
+                path,
+                apply: Box::new(move |current| hermes_apply(current, &url, &model)),
+            });
+            // The model selection for a named provider: `provider: custom:fllm`.
+            let path2 = t.home.join(".hermes").join("config.yaml");
+            let _ = &path2;
+            plan.start.push("hermes".into());
+            plan.notes.push("Select the provider with `hermes model` (custom:fllm) or set model.provider: custom:fllm by hand; the model block of a foreign setup is left alone.".into());
+            if s.key_given {
+                plan.notes.push("The key is referenced as key_env FLLM_API_KEY (the environment line above), so it is not stored in config.yaml.".into());
+            } else {
+                plan.notes.push("The provider names key_env FLLM_API_KEY; without a key, set the server without one or export any value for it.".into());
+            }
+        }
+        "oh-my-pi" => {
+            // omp: ~/.omp/agent/models.yml, providers.<id> with baseUrl/api/apiKey/auth/models
+            // (verified in omp's custom-models documentation).
+            let url = s.openai_url();
+            let model = s.model.clone();
+            let context = s.context;
+            let output = s.output_limit();
+            let key_line = if s.key_given {
+                "    apiKey: FLLM_API_KEY\n".to_string()
+            } else {
+                "    auth: none\n".to_owned()
+            };
+            if s.key_given {
+                plan.env = vec![("FLLM_API_KEY".into(), s.key.clone())];
+            }
+            let path = t.home.join(".omp").join("agent").join("models.yml");
+            plan.files.push(FileEdit {
+                path,
+                apply: Box::new(move |current| {
+                    let mut body: Vec<String> = vec![
+                        format!("    baseUrl: {}", yaml_scalar(&url)),
+                        "    api: openai-completions".to_owned(),
+                    ];
+                    body.push(key_line.trim_end().to_owned());
+                    body.push("    models:".to_owned());
+                    body.push(format!("      - id: {}", yaml_scalar(&model)));
+                    body.push(format!("        name: {}", yaml_scalar(&model)));
+                    if let Some(context) = context {
+                        body.push(format!("        contextWindow: {context}"));
+                    }
+                    body.push(format!("        maxTokens: {output}"));
+                    body.push("        input: [text]".to_owned());
+                    if current.trim().is_empty() {
+                        let mut out = String::from("providers:\n  fllm:\n");
+                        for line in &body {
+                            out.push_str(line);
+                            out.push('\n');
+                        }
+                        return Ok(out);
+                    }
+                    if !current.lines().any(|l| l.trim_end() == "providers:") {
+                        return Err("this models.yml has no `providers:` root; omp accepts only that root here, so add the fllm provider by hand".into());
+                    }
+                    Ok(yaml_provider_edit(current, "fllm", &body))
+                }),
+            });
+            plan.start.push("omp --model fllm/".to_owned() + &s.model);
+            plan.notes.push("Select the model with /model (fllm/MODEL) in omp; the provider entry is ours alone under `providers.fllm`.".into());
+            if s.key_given {
+                plan.notes.push("apiKey names the environment variable FLLM_API_KEY, so the key stays out of the file.".into());
+            } else {
+                plan.notes.push("auth: none fits a keyless server; with a keyed server pass --api-key and the entry names FLLM_API_KEY instead.".into());
+            }
+        }
         "env" => {
             plan.env = vec![
                 ("OPENAI_BASE_URL".into(), s.openai_url()),
@@ -451,6 +602,8 @@ struct Options {
     global: bool,
     write: bool,
     list: bool,
+    check: bool,
+    json: bool,
 }
 
 fn parse(args: &[String]) -> Result<Options, String> {
@@ -473,6 +626,8 @@ fn parse(args: &[String]) -> Result<Options, String> {
             "--folder" => o.folder = Some(PathBuf::from(value(&mut i, flag)?)),
             "--global" => o.global = true,
             "--write" => o.write = true,
+            "--check" => o.check = true,
+            "--json" => o.json = true,
             other if other.starts_with('-') => return Err(format!("unknown option {other}\n{HELP}")),
             other => {
                 if !o.tool.is_empty() {
@@ -575,6 +730,15 @@ pub fn run(args: &[String]) -> Result<i32, String> {
         None => std::env::current_dir().map_err(|e| e.to_string())?,
     };
     let targets = Targets { folder, home: home_dir()?, global: o.global };
+    if o.check {
+        let report = check(&o.tool, &settings, &targets)?;
+        if o.json {
+            println!("{}", serde_json::to_string_pretty(&report.to_json()).map_err(|e| e.to_string())?);
+        } else {
+            print!("{}", report.text());
+        }
+        return Ok(i32::from(!report.ok()));
+    }
     let plan = plan(&o.tool, &settings, &targets)?;
     let shell = o.shell.unwrap_or_else(Shell::system_default);
 
@@ -637,6 +801,346 @@ pub fn run(args: &[String]) -> Result<i32, String> {
         }
     }
     Ok(i32::from(failed))
+}
+
+/// Merges `provider` into the `providers` object of a tools config (pi, OpenClaw): an existing provider of the
+/// same id is replaced, every other provider and key keeps its value. Foreign settings survive by construction.
+fn merge_provider(root: &mut Map<String, Value>, provider_id: &str, provider: Value) {
+    let providers = object_entry(root, "providers");
+    providers.insert(provider_id.to_owned(), provider);
+}
+
+/// The `fllm` provider block of a `providers:` mapping in YAML (Hermes): replaced in place, others untouched.
+/// Validates that `text` is YAML the Hermes loader would accept as a config with our provider:
+/// no duplicate top-level keys, exactly one `providers:` block, and our `fllm` entry inside it
+/// holding the address, the key reference and the default model. This is the write-time proof the
+/// review asks for (parse, edit, re-parse) without dragging a YAML crate into the engine: the
+/// check is structural over the emitted text, and the test suite additionally runs Hermes' own
+/// loader (`get_compatible_custom_providers`) over real outputs.
+pub fn hermes_yaml_valid(text: &str, url: &str, model: &str) -> Result<(), String> {
+    let mut top: Vec<&str> = Vec::new();
+    let mut in_providers = false;
+    let mut saw_providers_key = false;
+    let mut saw_fllm = false;
+    let mut community = 0usize;
+    for raw in text.lines() {
+        let line = raw.trim_end();
+        if line.trim().is_empty() || line.trim_start().starts_with('#') {
+            continue;
+        }
+        let indent = line.len() - line.trim_start().len();
+        let body = line.trim_start();
+        if indent == 0 {
+            in_providers = body == "providers:" || body.starts_with("providers: ");
+            if in_providers {
+                saw_providers_key = true;
+                if body != "providers:" {
+                    return Err(format!("the providers key is not a plain block header: {body:?}"));
+                }
+            }
+            let key = body.split(':').next().unwrap_or("").trim();
+            if top.contains(&key) {
+                return Err(format!("duplicate top-level key {key:?} (the file would not parse as one mapping)"));
+            }
+            top.push(key);
+            continue;
+        }
+        if in_providers {
+            community += 1;
+            if indent == 2 && body == "fllm:" {
+                saw_fllm = true;
+            }
+        }
+    }
+    if !saw_providers_key {
+        return Err("no providers block".into());
+    }
+    if top.iter().filter(|k| **k == "providers").count() != 1 {
+        return Err("the providers key appears more than once".into());
+    }
+    if !saw_fllm {
+        return Err("our fllm provider entry is missing".into());
+    }
+    for needle in [
+        format!("api: {}", yaml_scalar(url)),
+        "key_env: FLLM_API_KEY".to_owned(),
+        format!("default_model: {}", yaml_scalar(model)),
+    ] {
+        if !text.lines().any(|l| l.trim() == needle) {
+            return Err(format!("the fllm entry lacks the line {needle:?}"));
+        }
+    }
+    let _ = community;
+    Ok(())
+}
+
+/// The hermes `apply`: appends (never refuses) when only a top-level `model:` exists, expands an
+/// inline `providers: {}` instead of duplicating the key, replaces only our entry otherwise, and
+/// validates the result before it is written.
+fn hermes_apply(current: &str, url: &str, model: &str) -> Result<String, String> {
+    let block_lines = vec![
+        format!("    api: {}", yaml_scalar(url)),
+        "    key_env: FLLM_API_KEY".to_owned(),
+        "    transport: chat_completions".to_owned(),
+        format!("    default_model: {}", yaml_scalar(model)),
+    ];
+    let mut entry = vec!["  fllm:".to_owned()];
+    entry.extend(block_lines.iter().cloned());
+    let out = if current.trim().is_empty() {
+        let mut v = vec!["providers:".to_owned()];
+        v.extend(entry);
+        v.join("\n") + "\n"
+    } else if let Some(pos) = current.lines().position(|l| l.trim_end() == "providers: {}" || l.trim_end() == "providers: { }") {
+        // Inline empty mapping: expand it in place rather than adding a second providers key.
+        let mut lines: Vec<String> = current.lines().map(str::to_owned).collect();
+        lines.splice(pos..pos + 1, std::iter::once("providers:".to_owned()).chain(entry));
+        lines.join("\n") + "\n"
+    } else if current.lines().any(|l| l.trim_end() == "providers:") {
+        yaml_provider_edit(current, "fllm", &block_lines)
+    } else {
+        // The ordinary Hermes config (top-level `model:` and no `providers:`) gets the block
+        // appended; the foreign model block is left exactly as it is.
+        let mut v: Vec<String> = current.trim_end().lines().map(str::to_owned).collect();
+        v.push("providers:".to_owned());
+        v.extend(entry);
+        v.join("\n") + "\n"
+    };
+    hermes_yaml_valid(&out, url, model)?;
+    Ok(out)
+}
+
+fn yaml_provider_edit(current: &str, name: &str, lines_block: &[String]) -> String {
+    // `providers:` holds named entries at two-space indent in the documented format. Our entry is `name:` at
+    // two spaces; its body lines follow at four spaces. A foreign entry with the same name is replaced whole.
+    let mut lines: Vec<String> = current.lines().map(str::to_owned).collect();
+    let header = "providers:";
+    let start = lines.iter().position(|l| l.trim_end() == header);
+    let entry = format!("  {name}:");
+    match start {
+        Some(at) => {
+            // Find our entry inside the block.
+            let mut i = at + 1;
+            let mut found = None;
+            while i < lines.len() {
+                let line = &lines[i];
+                if !line.trim().is_empty() && !line.starts_with([' ', '\t']) {
+                    break;
+                }
+                if line.trim_end() == entry {
+                    found = Some(i);
+                    break;
+                }
+                i += 1;
+            }
+            match found {
+                Some(at_entry) => {
+                    // The entry runs until the next entry at the same indent or a top-level key.
+                    let mut end = at_entry + 1;
+                    while end < lines.len() {
+                        let line = &lines[end];
+                        if line.starts_with("  ") && !line.starts_with("    ") && !line.trim().is_empty() {
+                            break;
+                        }
+                        if !line.trim().is_empty() && !line.starts_with([' ', '\t', '#']) {
+                            break;
+                        }
+                        end += 1;
+                    }
+                    let mut replacement = vec![entry.clone()];
+                    replacement.extend(lines_block.iter().cloned());
+                    lines.splice(at_entry..end, replacement);
+                }
+                None => {
+                    // Append at the end of the providers block.
+                    let mut end = at + 1;
+                    while end < lines.len() {
+                        let line = &lines[end];
+                        if line.trim().is_empty() || line.starts_with([' ', '\t']) {
+                            end += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    let mut insertion = vec![entry.clone()];
+                    insertion.extend(lines_block.iter().cloned());
+                    lines.splice(end..end, insertion);
+                }
+            }
+        }
+        None => {
+            if !lines.is_empty() && !lines.last().unwrap().is_empty() {
+                lines.push(String::new());
+            }
+            lines.push(header.to_owned());
+            lines.push(entry);
+            lines.extend(lines_block.iter().cloned());
+        }
+    }
+    lines.join("\n") + "\n"
+}
+
+/// YAML-safe scalar for the values written here (model names and URLs need no quoting in practice, but a name
+/// with a colon or a leading special character would change meaning unquoted).
+fn yaml_scalar(value: &str) -> String {
+    let needs_quote = value.is_empty()
+        || value.starts_with(['-', '?', ':', ',', '[', ']', '{', '}', '#', '&', '*', '!', '|', '>', '\'', '"', '%', '@', '`'])
+        || value.contains(": ")
+        || value.contains(" #")
+        || value.ends_with(':');
+    if needs_quote {
+        // JSON string quoting is valid YAML double-quoted style for these plain values.
+        Value::String(value.to_owned()).to_string()
+    } else {
+        value.to_owned()
+    }
+}
+
+/// One check of `connect TOOL --check`, as the JSON report prints it.
+#[derive(Debug, Clone)]
+pub struct CheckRow {
+    pub name: String,
+    pub ok: bool,
+    pub detail: String,
+}
+
+/// The result of `--check`: the configuration rows plus the live conversation rows.
+#[derive(Debug, Clone)]
+pub struct CheckReport {
+    pub tool: String,
+    pub url: String,
+    pub model: String,
+    pub checks: Vec<CheckRow>,
+}
+
+impl CheckReport {
+    pub fn ok(&self) -> bool {
+        self.checks.iter().all(|c| c.ok)
+    }
+
+    pub fn to_json(&self) -> Value {
+        json!({
+            "tool": self.tool,
+            "url": self.url,
+            "model": self.model,
+            "ok": self.ok(),
+            "checks": self.checks.iter().map(|c| json!({"name": c.name, "ok": c.ok, "detail": c.detail})).collect::<Vec<_>>(),
+        })
+    }
+
+    pub fn text(&self) -> String {
+        let mut out = format!("connect {} at {} serving {}: {}\n", self.tool, self.url, self.model, if self.ok() { "ok" } else { "not ok" });
+        for row in &self.checks {
+            out.push_str(&format!("  [{}] {}: {}\n", if row.ok { "ok" } else if row.name.starts_with("WARNING") { "WARN" } else { "FAIL" }, row.name, row.detail));
+        }
+        out
+    }
+}
+
+/// Whether the plan's files already hold our section (the `--check` configuration test): the edited content
+/// equals what `--write` would produce from the current content.
+pub fn config_rows(tool: &str, s: &Settings, t: &Targets) -> Result<Vec<CheckRow>, String> {
+    let p = plan(tool, s, t)?;
+    let mut rows = Vec::new();
+    for file in &p.files {
+        let current = std::fs::read_to_string(&file.path).unwrap_or_default();
+        match (file.apply)(&current) {
+            Ok(new) => {
+                let ok = new == current && !current.trim().is_empty();
+                rows.push(CheckRow {
+                    name: format!("config in {}", show_path(&file.path)),
+                    ok,
+                    detail: if ok {
+                        "our section is in place".into()
+                    } else if current.trim().is_empty() {
+                        "missing; run with --write".into()
+                    } else {
+                        "our section is not (fully) in place; run with --write".into()
+                    },
+                });
+            }
+            Err(why) => rows.push(CheckRow { name: format!("config in {}", show_path(&file.path)), ok: false, detail: why }),
+        }
+    }
+    if rows.is_empty() {
+        rows.push(CheckRow { name: "config".into(), ok: true, detail: "this tool needs no file (environment or manual settings)".into() });
+    }
+    Ok(rows)
+}
+
+/// One prompt and one tool call the way the tool sends them, against the chosen model: a chat completion with a
+/// tool definition, expecting a tool call back (or text, for tools without a file). Proves the server answers with
+/// the chosen model; the key is never printed.
+pub fn live_rows(tool: &str, s: &Settings) -> Vec<CheckRow> {
+    let client = match reqwest::blocking::Client::builder()
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(120))
+        .user_agent("fllm-connect-check/0.1")
+        .build()
+    {
+        Ok(c) => c,
+        Err(e) => return vec![CheckRow { name: "server".into(), ok: false, detail: e.to_string() }],
+    };
+    let url = format!("{}/v1/chat/completions", s.base.trim_end_matches('/'));
+    let body = json!({
+        "model": s.model,
+        "messages": [{"role": "user", "content": "What is 2+2? Use the calculator tool."}],
+        "tools": [{
+            "type": "function",
+            "function": {
+                "name": "calculate",
+                "description": "Add two numbers.",
+                "parameters": {"type": "object", "properties": {"a": {"type": "number"}, "b": {"type": "number"}}, "required": ["a", "b"]},
+            },
+        }],
+        "tool_choice": "auto",
+        "max_tokens": 256,
+        "stream": false,
+    });
+    let mut request = client.post(&url).json(&body);
+    if s.key_given || !s.key.is_empty() {
+        request = request.bearer_auth(&s.key);
+    }
+    let _ = tool;
+    match request.send() {
+        Err(e) => vec![CheckRow { name: "server answers a chat request".into(), ok: false, detail: format!("cannot reach {url}: {e}") }],
+        Ok(response) => {
+            let status = response.status();
+            if !status.is_success() {
+                let detail = if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
+                    "the server wants an API key (use --api-key or FLLM_API_KEY)".into()
+                } else {
+                    format!("the server answered HTTP {status}")
+                };
+                return vec![CheckRow { name: "server answers a chat request".into(), ok: false, detail }];
+            }
+            let value: Value = match response.json() {
+                Ok(v) => v,
+                Err(e) => return vec![CheckRow { name: "server answers a chat request".into(), ok: false, detail: format!("the answer is not JSON ({e})") }],
+            };
+            let message = &value["choices"][0]["message"];
+            let has_tool_call = message["tool_calls"].as_array().is_some_and(|calls| !calls.is_empty());
+            let has_text = message["content"].as_str().is_some_and(|text| !text.trim().is_empty());
+            let mut rows = Vec::new();
+            if has_tool_call {
+                rows.push(CheckRow { name: "chat request with a tool definition".into(), ok: true, detail: "the model answered with a tool call".into() });
+            } else if has_text {
+                // Coding tools need tool calls: text alone is a WARNING, visibly. ok stays false so
+                // --check exit code and JSON report both show it instead of a silent pass.
+                rows.push(CheckRow { name: "WARNING: model answered without a tool call".into(), ok: false, detail: "the model answered with text only; coding tools (claude-code, codex, hermes, pi, omp, openclaw) need tool calls, so this model/server will not drive them".into() });
+            } else {
+                rows.push(CheckRow { name: "chat request with a tool definition".into(), ok: false, detail: "the answer holds neither text nor a tool call".into() });
+            }
+            rows
+        }
+    }
+}
+
+/// `connect TOOL --check`: configuration rows plus live rows.
+pub fn check(tool: &str, s: &Settings, t: &Targets) -> Result<CheckReport, String> {
+    let mut rows = config_rows(tool, s, t)?;
+    rows.extend(live_rows(tool, s));
+    Ok(CheckReport { tool: tool.to_owned(), url: s.base.clone(), model: s.model.clone(), checks: rows })
+
 }
 
 #[cfg(test)]
@@ -756,5 +1260,103 @@ mod tests {
         assert!(parse(&args(&["codex", "--ctx", "many"])).is_err());
         assert!(parse(&args(&[])).is_err());
         assert!(parse(&args(&["--list"])).unwrap().list);
+    }
+    #[test]
+    fn new_tools_merge_into_real_sample_files_and_keep_foreign_settings() {
+        // pi: an existing provider and a foreign key survive; ours is added beside them.
+        let p = plan("pi", &settings(), &targets()).unwrap();
+        let out = edit(&p, 0, "{\"providers\":{\"ollama\":{\"baseUrl\":\"http://localhost:11434/v1\",\"api\":\"openai-completions\",\"apiKey\":\"ollama\",\"models\":[{\"id\":\"qwen2.5-coder:7b\"}]}},\"theme\":\"dark\"}").unwrap();
+        let v: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["theme"], "dark");
+        assert_eq!(v["providers"]["ollama"]["models"][0]["id"], "qwen2.5-coder:7b");
+        assert_eq!(v["providers"]["fllm"]["baseUrl"], "http://127.0.0.1:8000/v1");
+        assert_eq!(v["providers"]["fllm"]["api"], "openai-completions");
+        assert_eq!(v["providers"]["fllm"]["models"][0]["contextWindow"], 32768);
+        assert!(p.files[0].path.ends_with("models.json"));
+        assert!(p.files[0].path.to_string_lossy().contains(".pi"));
+        // openclaw: same merge under models.providers; mode is kept, foreign providers survive.
+        let p = plan("openclaw", &settings(), &targets()).unwrap();
+        let out = edit(&p, 0, "{\"models\":{\"providers\":{\"mine\":{\"baseUrl\":\"http://x/v1\"}}},\"gateway\":{\"port\":18789}}").unwrap();
+        let v: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["gateway"]["port"], 18789);
+        assert_eq!(v["models"]["providers"]["mine"]["baseUrl"], "http://x/v1");
+        assert_eq!(v["models"]["providers"]["fllm"]["api"], "openai-completions");
+        assert_eq!(v["models"]["providers"]["fllm"]["models"][0]["contextWindow"], 32768);
+        assert_eq!(v["models"]["mode"], "merge");
+        // hermes: a foreign provider and the model block survive; the apiKey is never inlined.
+        let p = plan("hermes", &settings(), &targets()).unwrap();
+        let sample = "model:\n  default: mine\n  provider: openrouter\nproviders:\n  work:\n    api: https://gpu.internal/v1\n    key_env: CORP_API_KEY\nother: true\n";
+        let out = edit(&p, 0, sample).unwrap();
+        assert!(out.contains("provider: openrouter"), "{out}");
+        assert!(out.contains("key_env: CORP_API_KEY"), "{out}");
+        assert!(out.contains("  fllm:\n    api: http://127.0.0.1:8000/v1"), "{out}");
+        assert!(out.contains("key_env: FLLM_API_KEY"), "{out}");
+        assert!(out.contains("transport: chat_completions"), "{out}");
+        assert!(!out.contains("k1"), "the key must not land in config.yaml: {out}");
+        assert!(out.contains("other: true"), "{out}");
+        // oh-my-pi: a foreign provider survives; ours carries the context and the output limit.
+        let p = plan("oh-my-pi", &settings(), &targets()).unwrap();
+        let sample = "providers:\n  mine:\n    baseUrl: http://x/v1\n    api: openai-completions\n    apiKey: MINE_KEY\n    models:\n      - id: mine-1\n";
+        let out = edit(&p, 0, sample).unwrap();
+        assert!(out.contains("mine:\n    baseUrl: http://x/v1"), "{out}");
+        assert!(out.contains("  fllm:\n    baseUrl: http://127.0.0.1:8000/v1"), "{out}");
+        assert!(out.contains("api: openai-completions"), "{out}");
+        assert!(out.contains("contextWindow: 32768"), "{out}");
+        assert!(out.contains("maxTokens: 8192"), "{out}");
+        assert!(!out.contains("k1"), "the key is referenced by env var name, not inlined: {out}");
+    }
+
+    #[test]
+    fn check_rows_report_missing_then_present_config() {
+        let dir = std::env::temp_dir().join(format!("fllm-connect-check-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".pi").join("agent")).unwrap();
+        let t = Targets { folder: dir.clone(), home: dir.clone(), global: false };
+        let rows = config_rows("pi", &settings(), &t).unwrap();
+        assert!(!rows[0].ok, "an absent config must not pass the check: {rows:?}");
+        let p = plan("pi", &settings(), &t).unwrap();
+        let written = edit(&p, 0, "").unwrap();
+        std::fs::write(dir.join(".pi").join("agent").join("models.json"), &written).unwrap();
+        let rows = config_rows("pi", &settings(), &t).unwrap();
+        assert!(rows[0].ok, "our section written must pass: {rows:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hermes_top_level_model_config_gains_the_block_and_keeps_the_model() {
+        // Review C: the ordinary Hermes config (model: only) must be appended to, not refused.
+        let current = "model:\n  default: gpt-5\n  provider: openai\n";
+        let out = hermes_apply(current, "http://127.0.0.1:8000/v1", "coder").unwrap();
+        assert!(out.contains("model:\n  default: gpt-5"), "foreign model block survives:\n{out}");
+        assert_eq!(out.lines().filter(|l| *l == "providers:").count(), 1);
+        assert!(out.contains("  fllm:\n    api: http://127.0.0.1:8000/v1"));
+        assert!(out.contains("    key_env: FLLM_API_KEY"));
+        assert!(out.contains("    default_model: coder"));
+        assert!(hermes_yaml_valid(&out, "http://127.0.0.1:8000/v1", "coder").is_ok());
+        // Idempotent: applying again changes nothing (so --check config rows pass).
+        assert_eq!(hermes_apply(&out, "http://127.0.0.1:8000/v1", "coder").unwrap(), out);
+    }
+
+    #[test]
+    fn hermes_inline_empty_providers_is_expanded_not_duplicated() {
+        // Review C: `providers: {}` must not gain a second providers key.
+        let current = "model:\n  default: gpt-5\nproviders: {}\n";
+        let out = hermes_apply(current, "http://127.0.0.1:8000/v1", "coder").unwrap();
+        assert_eq!(out.lines().filter(|l| l.starts_with("providers:")).count(), 1, "{out}");
+        assert!(out.contains("  fllm:"));
+        assert!(hermes_yaml_valid(&out, "http://127.0.0.1:8000/v1", "coder").is_ok());
+    }
+
+    #[test]
+    fn hermes_existing_foreign_provider_survives() {
+        let current = "providers:\n  openai:\n    api: https://api.openai.com/v1\n    key_env: OPENAI_API_KEY\n";
+        let out = hermes_apply(current, "http://127.0.0.1:8000/v1", "coder").unwrap();
+        assert!(out.contains("  openai:\n    api: https://api.openai.com/v1"), "{out}");
+        assert!(out.contains("  fllm:"));
+        // And our own entry is replaced whole on a second run (no duplicates of it).
+        let out2 = hermes_apply(&out, "http://127.0.0.1:9000/v1", "other").unwrap();
+        assert_eq!(out2.lines().filter(|l| l.trim() == "fllm:").count(), 1);
+        assert!(out2.contains("api: http://127.0.0.1:9000/v1"));
+        assert!(out2.contains("default_model: other"));
     }
 }

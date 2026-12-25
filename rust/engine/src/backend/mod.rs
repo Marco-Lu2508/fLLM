@@ -107,12 +107,19 @@ pub fn fallback_checked(op_name: &str, reason: &str) -> Result<(), BackendError>
 }
 
 /// Print `message` to stderr the first time `key` is seen in this process.
+/// Set by one-shot commands (plan, launch) that probe the device inventory: a missing optional
+/// backend is not news there, and the line would precede the command's own output.
+pub static QUIET_BACKEND_PROBES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 pub fn log_once(key: &str, message: &str) {
     // A panic while holding the lock cannot leave the set inconsistent; keep using it.
     let mut lock = FALLBACK_WARNED
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let set = lock.get_or_insert_with(HashSet::new);
+    if QUIET_BACKEND_PROBES.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
     if set.insert(key.to_string()) {
         eprintln!("[fllm-backend] {message}");
     }

@@ -126,6 +126,59 @@ Supported types: `q4_0`, `q4_1`, `q5_0`, `q5_1`, `q8_0`, `q4_k_s`, `q4_k_m`, `q5
 are copied unchanged. Details, including per-tensor mixes and GGUF split/merge, are in
 [quantization.md](quantization.md).
 
+## First start: plan, then launch
+
+Two commands make the first start safe: one says what fits before anything is downloaded, the other walks you
+from there to a running server.
+
+```sh
+fllm-rs plan qwen3.5:9b              # what this computer needs, before any download
+fllm-rs plan hf://owner/repo:Q4_K_M --json
+fllm-rs launch                       # guided start in this terminal
+fllm-rs launch --yes                 # start the remembered choice again, no questions
+fllm-rs launch --plan qwen3.5:9b     # only show the plan
+```
+
+`plan` reads only headers: a local GGUF file is mapped read-only, a remote file is read with range requests
+(the front of the file, grown until the header parses; for a split file every shard is read), a checkpoint contributes `config.json` and its
+safetensors headers (a sharded checkpoint's index lists the weight files; the index itself is not one). It then asks the same memory planner the server uses, so the plan and a later start agree:
+the VRAM a full placement at the chosen context needs, what runs on the card, in RAM and from the SSD, the speed
+class, the files a download still has to fetch against the free disk space (a finished partial download counts),
+and, for a repository, the quantizations ranked for this computer with the best fit marked and one line of reason.
+A machine without a graphics card is an ordinary case: the plan speaks of RAM and the CPU. Nothing is downloaded
+or changed. Downloads themselves check the free disk space first and name what is missing.
+
+`launch` detects this computer, shows about ten models at a time (installed first, then the best current models
+that fit at a usable speed with at least Q4, then the rest; arrow keys, Page Up/Down, Home and End move, a number
+plus Enter picks a row, letters filter including digits after letters, Esc or Ctrl-C quits; without arrow keys
+it shows the first ten rows and you type a name to search), shows the plan,
+downloads what is missing (an interrupted download resumes), starts the server on port 8000 (or the next free
+port), asks one short chat question as a smoke test, and then opens the terminal chat in the foreground: the
+server lives exactly as long as the chat, and Ctrl-C stops both. With `--no-chat` it prints the address and
+leaves the server running detached (its log is `launch.log` in the fLLM folder). The last choice is remembered,
+so `launch --yes` starts it again without questions. It works in a plain terminal without colours, over SSH and
+on Windows; with input that is not a terminal it needs `--yes` or an explicit model and says so instead of
+blocking. The plan of the preselected row is read while you read the list, so the start after Enter does not
+wait for the header again.
+
+Waiting-time budget of the plan and the first screen, measured against a fake hub with the tiny test model
+(351,904 bytes; headers and planner only, no model run):
+
+| step | work | measured |
+| --- | --- | --- |
+| plan of a remote tiny model | 1 inventory request + 1 ranged header read (the whole tiny file once), planner bisection 1.6 ms | 85.1 ms wall including process start |
+| local GGUF header | mapped header only (21 tensors) | 1.0 ms |
+| one memory-planner call | `plan_for_device` | 0.1 ms |
+| VRAM for a full placement | planner inverted by bisection | 1.6 ms |
+| candidates list (first screen) | installed scan + catalog ranking, no network | 15.9 ms (105 rows) |
+
+The ranged reads are the floor for a header that is not yet on disk: the front of the file once, grown only when
+the header is not complete in it. On a real network the same counts hold; the wall time then follows the line.
+
+Coding tools beyond the classic set are covered by `connect` (see [coding tools](user/coding.md)):
+`fllm-rs connect pi|hermes|openclaw|oh-my-pi`, and `connect TOOL --check` verifies that our section is in the
+tool's configuration and that the server answers one prompt and one tool call with the chosen model.
+
 ## 4. Serve
 
 ```sh

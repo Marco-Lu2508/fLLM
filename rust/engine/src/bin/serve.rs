@@ -435,7 +435,7 @@ fn wait_for_replaced_pid() {
 
 /// The Studio must stay usable when its model cannot be loaded (unsupported architecture, broken file, not enough memory): it then
 /// serves the model page with the reason instead of ending, so the app never sits in front of a window that stays empty.
-fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() {
     let result = run();
     if let Err(error) = &result {
         if env::var_os("FLLM_STUDIO").is_some() {
@@ -458,11 +458,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             eprintln!("error: {message}");
             fllm_engine::hub::forget_studio_model();
             if fllm_engine::server::serve_setup(&host, port, Some(message)).is_ok() {
-                return Ok(());
+                return;
             }
         }
+        // Print errors as text, never with Debug format (a String error would print its
+        // quotes and escapes if main returned it).
+        eprintln!("Error: {error}");
+        std::process::exit(1);
     }
-    result
 }
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {

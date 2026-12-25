@@ -573,7 +573,7 @@ pub(in crate::server) fn models_hub_json(loaded: Value) -> Value {
     let catalog: Vec<Value> = crate::catalog::catalog()
         .iter()
         .map(|entry| {
-            let params_b = crate::catalog::infer_parameters_billion(&entry.name).unwrap_or(7.0);
+            let params_b = entry.parameters_billion().unwrap_or(7.0);
             let rec_quant = crate::catalog::recommend_quant(entry, avail_mem);
             let est_bytes = crate::catalog::estimate_quant_bytes(params_b, &rec_quant);
             // 2-bit and 1-bit quantizations run, but answer badly: a model that fits only that way counts as too large

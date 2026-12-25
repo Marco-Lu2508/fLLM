@@ -387,6 +387,78 @@ impl GgufModel {
         })
     }
 
+    /// Like `from_mapping`, but the configuration is read from headers only (no tensor payload is
+    /// touched): for planning over a remote or merged header whose bytes are not at hand. Rope
+    /// tables are built from the factors the config carries (empty when payloads were skipped),
+    /// which is all the memory planner needs.
+    pub fn from_mapping_headers(
+        mapping: MappedGguf,
+        max_context: usize,
+        max_sequences: usize,
+        threads: i32,
+    ) -> Result<Self, String> {
+        if max_context == 0 || max_sequences == 0 || threads <= 0 {
+            return Err("context, sequence capacity, and thread count must be positive".into());
+        }
+        let mapping = canonical_architecture(mapping)?;
+        let config = ModelConfig::from_gguf_headers(&mapping)?;
+        if !SUPPORTED_ARCHITECTURES.contains(&config.arch.as_str()) {
+            return Err(format!(
+                "unsupported GGUF architecture '{}' (supported: {})",
+                config.arch,
+                SUPPORTED_ARCHITECTURES.join(", ")
+            ));
+        }
+        let chat_template = mapping.index().metadata.get("tokenizer.chat_template").and_then(Value::as_str).unwrap_or_default().to_owned();
+        let tool_chat_template = mapping.index().metadata.get("tokenizer.chat_template.tool_use").and_then(Value::as_str).unwrap_or_default().to_owned();
+        let block_size = 16usize;
+        let table_stride = max_context.div_ceil(block_size);
+        let pool_blocks = table_stride.checked_mul(max_sequences).ok_or("KV block count overflow")?;
+        let mut rope = vec![rope::build(&config.rope, config.rope.base, max_context)];
+        if let Some(local) = config.rope.local_base {
+            let mut plain = config.rope.clone();
+            plain.scaling = crate::config::RopeScaling::None;
+            plain.factors = None;
+            if let Some(dims) = plain.local_dims {
+                plain.dims = dims;
+            }
+            rope.push(rope::build(&plain, local, max_context));
+        }
+        let mut rope_bases = vec![config.rope.base];
+        if let Some(local) = config.rope.local_base {
+            rope_bases.push(local);
+        }
+        if let Some(bases) = &config.layer_rope_bases {
+            for &base in bases.iter().filter(|b| **b > 0.0) {
+                if !rope_bases.contains(&base) {
+                    let mut plain = config.rope.clone();
+                    plain.scaling = crate::config::RopeScaling::None;
+                    plain.factors = None;
+                    rope.push(rope::build(&plain, base, max_context));
+                    rope_bases.push(base);
+                }
+            }
+        }
+        Ok(Self {
+            mapping,
+            config,
+            max_context,
+            max_sequences,
+            block_size,
+            table_stride,
+            pool_blocks,
+            threads,
+            prefill_threads: 0,
+            rope: Arc::new(rope),
+            rope_bases,
+            chat_template,
+            tool_chat_template,
+            kv_kind: 1,
+            mla_latent: false,
+            adapted: HashMap::new(),
+        })
+    }
+
     pub fn load(
         model_path: &str,
         max_context: usize,
