@@ -531,6 +531,12 @@ fn parse(data: &[u8]) -> Result<GgufIndex, String> {
         for _ in 0..dimensions_count {
             dimensions.push(c.u64()?);
         }
+        // Newer llama.cpp always writes four dimensions, a matrix as [cols, rows, 1, 1]; older files leave the ones at the end out.
+        if dimensions_count == 4 {
+            while dimensions.len() > 1 && dimensions.last() == Some(&1) {
+                dimensions.pop();
+            }
+        }
         let type_id = c.u32()?;
         let relative_offset = c.u64()?;
         tensors.push((name, dimensions, type_id, relative_offset));
@@ -1088,6 +1094,35 @@ mod tests {
         let mut truncated = bytes.clone();
         truncated.pop();
         assert!(parse(&truncated).unwrap_err().contains("payload range"));
+    }
+
+    #[test]
+    fn four_written_dimensions_read_like_the_short_form() {
+        let shape_of = |written: &[u64]| {
+            let mut bytes = b"GGUF".to_vec();
+            put_u32(&mut bytes, 3);
+            put_u64(&mut bytes, 1);
+            put_u64(&mut bytes, 0);
+            put_str(&mut bytes, "weight");
+            put_u32(&mut bytes, written.len() as u32);
+            for n in written {
+                put_u64(&mut bytes, *n);
+            }
+            put_u32(&mut bytes, 0);
+            put_u64(&mut bytes, 0);
+            let data = bytes.len().next_multiple_of(32);
+            bytes.resize(data + 4 * written.iter().product::<u64>() as usize, 0);
+            let tensor = parse(&bytes).unwrap().tensors.remove(0);
+            assert_eq!(tensor.payload_len, 4 * written.iter().product::<u64>());
+            tensor.dimensions
+        };
+        assert_eq!(shape_of(&[4, 3, 1, 1]), [4, 3]);
+        assert_eq!(shape_of(&[4, 1, 1, 1]), [4]);
+        assert_eq!(shape_of(&[1, 1, 1, 1]), [1]);
+        assert_eq!(shape_of(&[4, 3, 2, 1]), [4, 3, 2]);
+        assert_eq!(shape_of(&[4, 1, 3, 1]), [4, 1, 3], "a one in the middle stays");
+        assert_eq!(shape_of(&[4, 3, 2, 5]), [4, 3, 2, 5]);
+        assert_eq!(shape_of(&[4, 1]), [4, 1], "the short form is taken as written");
     }
 
     #[test]
