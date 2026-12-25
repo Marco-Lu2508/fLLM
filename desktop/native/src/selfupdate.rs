@@ -313,6 +313,23 @@ pub fn apply_with(stage: &Path, install: &Path, exe_name: &str, from_version: &s
     if !stage.join(".complete").is_file() {
         return Err("The new version is not whole (it was not unpacked to the end).".into());
     }
+    // a macOS bundle is signed as a whole: when the install holds one (the exe inside it,
+    // or a `<name>.app` folder directly under install) and the stage holds the new bundle
+    // as one folder, the bundle folder is replaced as one unit (below)
+    let bundle = bundle_root(&install.join(exe_name)).or_else(|| {
+        std::fs::read_dir(install).ok().and_then(|entries| {
+            entries.flatten().map(|e| e.path()).find(|p| {
+                p.is_dir()
+                    && p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.ends_with(".app"))
+                    && p.join("Contents/MacOS").join(exe_name).is_file()
+            })
+        })
+    });
+    if let Some(bundle) = &bundle {
+        if let Some(staged) = bundle.file_name().and_then(|n| n.to_str()).map(|n| stage.join(n)).filter(|d| d.is_dir()) {
+            return apply_bundle(stage, bundle, &staged, exe_name, from_version, to_version);
+        }
+    }
     if !stage.join(exe_name).is_file() {
         return Err(format!("The new version has no {exe_name}."));
     }
@@ -358,19 +375,26 @@ pub fn apply_with(stage: &Path, install: &Path, exe_name: &str, from_version: &s
             let _ = std::fs::remove_file(t);
         }
         for (target, old) in moved.iter().rev() {
-            let _ = std::fs::remove_file(target);
+            // a file just copied in cannot be removed on Windows when it is the running exe:
+            // move it aside first, then put the previous one back (the same order rollback uses)
+            let aside = PathBuf::from(format!("{}{OLD}.new", target.display()));
+            let _ = std::fs::remove_file(&aside);
+            if target.exists() {
+                let _ = std::fs::rename(&target, &aside);
+            }
             let _ = std::fs::rename(old, target);
+            let _ = std::fs::remove_file(&aside);
         }
         return Err(format!("The update was not installed, nothing was changed: {e}"));
     }
     // journal first (temp file, then rename): from here on the previous files are the
     // `.fllm-old` set of this update, and the next start either commits or rolls back
     if !from_version.is_empty() || !to_version.is_empty() {
-        let replaced: Vec<String> = moved.iter().map(|(target, _)| target.strip_prefix(install).map_or_else(|_| String::new(), |r| r.display().to_string())).collect();
+        let replaced: Vec<String> = moved.iter().map(|(target, _)| target.strip_prefix(install).map_or_else(|_| String::new(), journal_path)).collect();
         let added: Vec<String> = files
             .iter()
             .filter(|rel| !moved.iter().any(|(target, _)| target == &install.join(rel)))
-            .map(|rel| rel.display().to_string())
+            .map(|rel| journal_path(rel))
             .collect();
         let pending = Pending { from_version: from_version.to_owned(), to_version: to_version.to_owned(), exe: exe_name.to_owned(), exe_existed, added, replaced };
         if let Err(e) = write_pending(install, &pending) {
@@ -381,11 +405,113 @@ pub fn apply_with(stage: &Path, install: &Path, exe_name: &str, from_version: &s
     Ok(files.len())
 }
 
+/// The folder beside a bundle (where its journal sits: next to the bundle, never inside it,
+/// so writing the journal cannot invalidate the signature).
+fn beside(bundle: &Path) -> &Path {
+    bundle.parent().unwrap_or(bundle)
+}
+
+/// The journal of a bundle update: the bundle folder itself is the one replaced unit.
+fn bundle_pending(bundle: &Path, from_version: &str, to_version: &str, exe_name: &str) -> Pending {
+    let name = bundle.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    Pending {
+        from_version: from_version.to_owned(),
+        to_version: to_version.to_owned(),
+        exe: format!("{name}/Contents/MacOS/{exe_name}"),
+        exe_existed: true,
+        added: Vec::new(),
+        replaced: vec![name],
+    }
+}
+
+/// Puts a new bundle over the old one as one unit: the old folder is renamed aside
+/// (`<name>.fllm-old` beside it), the new one copied in; any failure puts the old folder
+/// back. The journal sits beside the bundle (see `beside`), outside the signature.
+fn apply_bundle(stage: &Path, bundle: &Path, staged: &Path, exe_name: &str, from_version: &str, to_version: &str) -> Result<usize, String> {
+    let parent = beside(bundle);
+    let probe = parent.join(".fllm-write-test");
+    std::fs::write(&probe, b"").map_err(|e| format!("fLLM is installed where it cannot be changed ({}): {e}. Download the new version from its page.", parent.display()))?;
+    let _ = std::fs::remove_file(&probe);
+    if let Some(old) = pending(parent) {
+        let _ = commit(parent, &old);
+    }
+    let mut total = 0u64;
+    fn size_of(dir: &Path, total: &mut u64) {
+        let Ok(entries) = std::fs::read_dir(dir) else { return };
+        for e in entries.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                size_of(&p, total);
+            } else {
+                *total += std::fs::metadata(&p).map_or(0, |m| m.len());
+            }
+        }
+    }
+    size_of(staged, &mut total);
+    if fits_with_margin(parent, total, 16 * 1024 * 1024) == Some(false) {
+        return Err(format!("There is not enough free disk space to install the update ({} MB needed). Free some space, then try again.", total / 1_000_000));
+    }
+    let aside = PathBuf::from(format!("{}{OLD}", bundle.display()));
+    let _ = std::fs::remove_dir_all(&aside);
+    std::fs::rename(bundle, &aside).map_err(|e| format!("The previous app bundle could not be moved aside: {e}"))?;
+    if let Err(e) = copy_dir_all(staged, bundle) {
+        let _ = std::fs::remove_dir_all(bundle);
+        let _ = std::fs::rename(&aside, bundle);
+        return Err(format!("The update was not installed, nothing was changed: {e}"));
+    }
+    if !from_version.is_empty() || !to_version.is_empty() {
+        let pending = bundle_pending(bundle, from_version, to_version, exe_name);
+        if let Err(e) = write_pending(parent, &pending) {
+            return Err(format!("The update was installed, but its journal could not be written ({e}); nothing was changed back. The previous bundle is beside the new one."));
+        }
+    }
+    let _ = std::fs::remove_dir_all(stage);
+    Ok(1)
+}
+
+/// Copies a folder tree (the bundle copy of `apply_bundle`).
+fn copy_dir_all(from: &Path, to: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(to).map_err(|e| e.to_string())?;
+    for entry in std::fs::read_dir(from).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let (src, dst) = (entry.path(), to.join(entry.file_name()));
+        if src.is_dir() {
+            copy_dir_all(&src, &dst)?;
+        } else {
+            std::fs::copy(&src, &dst).map_err(|e| format!("{} could not be written: {e}", dst.display()))?;
+        }
+    }
+    Ok(())
+}
+
+/// A relative path as the journal stores it: components joined by `/`, on every system (a
+/// journal is read back on the system that wrote the update, but `/` keeps it comparable in
+/// tests and logs; `install.join` accepts it unchanged on Windows too).
+fn journal_path(rel: &Path) -> String {
+    rel.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect::<Vec<_>>().join("/")
+}
+
+/// The macOS app bundle of an install, if the exe sits in one: `.../fLLM.app/Contents/MacOS/fllm-app`
+/// belongs to `.../fLLM.app`. A bundle is signed as a whole, so an update replaces it as one
+/// unit (the folder is renamed aside and the new one copied in), never file by file inside it.
+/// `None` outside a bundle (and on every other system, where the exe's folder is the install).
+pub fn bundle_root(exe: &Path) -> Option<PathBuf> {
+    let mut at = exe.parent()?;
+    loop {
+        if at.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.ends_with(".app")) {
+            return Some(at.to_path_buf());
+        }
+        at = at.parent()?;
+    }
+}
+
 /// The journal of a pending update in `install`, if it is whole and readable.
 pub fn pending(install: &Path) -> Option<Pending> {
     let text = std::fs::read_to_string(install.join(PENDING)).ok()?;
     let v: serde_json::Value = serde_json::from_str(&text).ok()?;
     let list = |key: &str| -> Vec<String> {
+        // paths are stored with `/` (see `journal_path`); a journal written on another system
+        // may carry `\`, which `install.join` still resolves there
         v.get(key).and_then(Value::as_array).map_or_else(Vec::new, |a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect())
     };
     Some(Pending {
@@ -433,6 +559,12 @@ pub fn commit(install: &Path, pending: &Pending) -> Result<(), String> {
 /// (the old files were never edited, only renamed). A running exe cannot be overwritten on
 /// Windows: the new exe is renamed aside first (the same trick `apply` uses everywhere).
 pub fn rollback(install: &Path, pending: &Pending) -> Result<(), String> {
+    // a bundle update journalled the bundle folder itself as the replaced unit: put the
+    // previous folder back as one piece (the new one is renamed aside, never overwritten
+    // file by file inside a signed bundle)
+    if pending.replaced.iter().any(|r| r.ends_with(".app")) {
+        return rollback_bundle(install, pending);
+    }
     // files the update only added go first (the new exe among them when it is new)
     for rel in &pending.added {
         let target = install.join(rel);
@@ -474,15 +606,42 @@ pub fn rollback(install: &Path, pending: &Pending) -> Result<(), String> {
     Ok(())
 }
 
+/// Puts the previous bundle folder back as one unit (see `apply_bundle`): the new bundle is
+/// renamed aside, the previous one renamed in, and the journal goes.
+fn rollback_bundle(install: &Path, pending: &Pending) -> Result<(), String> {
+    let name = pending.replaced.iter().find(|r| r.ends_with(".app")).cloned().unwrap_or_default();
+    let bundle = install.join(&name);
+    let aside_old = PathBuf::from(format!("{}{OLD}", bundle.display()));
+    if !aside_old.is_dir() {
+        return Err(format!("The previous app bundle ({name}{OLD}) is not there, so it cannot be put back."));
+    }
+    let aside_new = PathBuf::from(format!("{}{OLD}.new", bundle.display()));
+    let _ = std::fs::remove_dir_all(&aside_new);
+    if bundle.exists() {
+        std::fs::rename(&bundle, &aside_new).map_err(|e| format!("The new app bundle could not be moved aside: {e}"))?;
+    }
+    if let Err(e) = std::fs::rename(&aside_old, &bundle) {
+        if aside_new.exists() {
+            let _ = std::fs::rename(&aside_new, &bundle);
+        }
+        return Err(format!("The previous app bundle could not be put back: {e}"));
+    }
+    let _ = std::fs::remove_dir_all(&aside_new);
+    remove_pending(install);
+    Ok(())
+}
+
 fn delete_old_files(dir: &Path) {
     fn walk(dir: &Path, depth: u32) {
         let Ok(entries) = std::fs::read_dir(dir) else { return };
         for e in entries.flatten() {
             let p = e.path();
-            if p.is_dir() && depth < 4 {
+            let is_old = p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.ends_with(OLD));
+            if p.is_dir() && !is_old && depth < 4 {
                 walk(&p, depth + 1);
-            } else if p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.ends_with(OLD)) {
-                let _ = std::fs::remove_file(&p);
+            } else if is_old {
+                // a kept-aside bundle folder is a directory: remove it as one
+                let _ = if p.is_dir() { std::fs::remove_dir_all(&p) } else { std::fs::remove_file(&p) };
             }
         }
     }
@@ -821,6 +980,45 @@ mod tests {
         assert!(refused.unwrap_err().contains("not enough free disk space"), "refused before anything moved");
         assert_eq!(std::fs::read_to_string(install.path().join("fllm-app")).unwrap(), "old", "the old version is untouched");
         assert!(stage.path().exists(), "and the staged copy is still there to retry with");
+    }
+
+    #[test]
+    fn a_bundle_is_replaced_as_one_unit_and_the_journal_sits_beside_it() {
+        // a macOS-shaped install: <root>/fLLM.app/Contents/MacOS/fllm-app
+        let root = tempfile::tempdir().unwrap();
+        let bundle = root.path().join("fLLM.app");
+        let macos = bundle.join("Contents/MacOS");
+        std::fs::create_dir_all(&macos).unwrap();
+        std::fs::write(macos.join("fllm-app"), "old app").unwrap();
+        std::fs::write(bundle.join("Contents/Info.plist"), "old plist").unwrap();
+        assert_eq!(bundle_root(&macos.join("fllm-app")), Some(bundle.clone()), "the exe belongs to the bundle");
+        assert_eq!(bundle_root(&root.path().join("fllm-app")), None, "no bundle outside one");
+
+        // the stage holds the new bundle as one folder, beside the .complete marker
+        let stage = tempfile::tempdir().unwrap();
+        let staged_bundle = stage.path().join("fLLM.app");
+        std::fs::create_dir_all(staged_bundle.join("Contents/MacOS")).unwrap();
+        std::fs::write(staged_bundle.join("Contents/MacOS/fllm-app"), "new app").unwrap();
+        std::fs::write(staged_bundle.join("Contents/Info.plist"), "new plist").unwrap();
+        std::fs::write(stage.path().join(".complete"), b"").unwrap();
+
+        // install is the folder beside the bundle (where the exe path resolves into it)
+        apply_with(stage.path(), root.path(), "fllm-app", "0.2.2", "0.3.0").unwrap();
+        assert_eq!(std::fs::read_to_string(bundle.join("Contents/MacOS/fllm-app")).unwrap(), "new app");
+        assert_eq!(std::fs::read_to_string(root.path().join("fLLM.app.fllm-old/Contents/MacOS/fllm-app")).unwrap(), "old app", "the previous bundle waits as one folder");
+        let p = pending(root.path()).expect("the journal is beside the bundle, never inside it");
+        assert!(!bundle.join(PENDING).exists(), "nothing journalled inside the signed bundle");
+        assert_eq!(p.replaced, vec!["fLLM.app".to_string()]);
+
+        rollback(root.path(), &p).unwrap();
+        assert_eq!(std::fs::read_to_string(bundle.join("Contents/MacOS/fllm-app")).unwrap(), "old app", "byte-identical bundle back");
+        assert_eq!(std::fs::read_to_string(bundle.join("Contents/Info.plist")).unwrap(), "old plist");
+        assert!(!root.path().join("fLLM.app.fllm-old").exists());
+
+        // journal paths are stored with `/` and resolve back on any separator
+        let rel = Path::new("sub").join("lib.dll");
+        assert_eq!(journal_path(&rel), "sub/lib.dll");
+        assert_eq!(journal_path(Path::new("fllm-app")), "fllm-app");
     }
 
     #[test]
