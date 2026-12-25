@@ -208,14 +208,22 @@ mod tests {
             2
         }
         fn marker(&self, kind: MediaKind) -> Option<&str> {
-            Some(if kind == MediaKind::Image { "<img>" } else { "<vid>" })
+            match kind {
+                MediaKind::Image => Some("<img>"),
+                MediaKind::Video => Some("<vid>"),
+                MediaKind::Audio => None,
+            }
         }
         fn expand(&self, media: &EncodedMedia) -> String {
             let word = if media.kind == MediaKind::Image { "IMG" } else { "VID" };
             format!("[ {} ]", vec![word; media.embeddings.len()].join(" "))
         }
         fn token_id(&self, kind: MediaKind) -> Option<i64> {
-            Some(if kind == MediaKind::Image { 100 } else { 200 })
+            match kind {
+                MediaKind::Image => Some(100),
+                MediaKind::Video => Some(200),
+                MediaKind::Audio => None,
+            }
         }
         fn encode_image(&self, _: &[u8]) -> Result<EncodedMedia, String> {
             unreachable!()
