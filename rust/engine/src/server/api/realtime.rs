@@ -1016,13 +1016,19 @@ pub async fn connect(
     let caller = security::current_caller();
     let rt_state = state.realtime_state.clone();
     let session_id = super::new_id("rt");
-    ws.max_message_size(MAX_CLIENT_MESSAGE)
-        .max_frame_size(MAX_CLIENT_MESSAGE)
-        .protocols(["realtime"])
-        .on_upgrade(move |socket| async move {
-            run_session(socket, state, rt_state, caller, idle, session_id).await;
-        })
-        .into_response()
+    let mut ws = ws.max_message_size(MAX_CLIENT_MESSAGE).max_frame_size(MAX_CLIENT_MESSAGE);
+    // Echo a requested subprotocol when the client sent one. The official
+    // Python client sends none by default, while browser clients may send
+    // `realtime` and/or the API-key token; selecting only `realtime`
+    // would leave the other forms unnegotiated.
+    let requested = ws.requested_protocols().next().cloned();
+    if let Some(protocol) = requested {
+        ws.set_selected_protocol(protocol);
+    }
+    ws.on_upgrade(move |socket| async move {
+        run_session(socket, state, rt_state, caller, idle, session_id).await;
+    })
+    .into_response()
 }
 
 // ---------- the socket loop ----------
