@@ -331,15 +331,16 @@ anything else, or a process limited to fewer processors than exist, counts as eq
    rows of the model's hidden size.
 2. **Measurement** (`cpu_threads`). After the model is loaded, unless the model is tiny (the
    largest projection of the first layer is under 8 MiB, so it fits the caches and says nothing
-   about bandwidth), `FLLM_NO_AUTOTUNE=1` is set, or `--pin-cores` is given: a matrix-vector
-   product of that projection, on the real weights through the real kernels, is timed for the
-   policy value, one step (a quarter of it) below and one and two steps above. Candidates are
-   timed in two interleaved rounds, each keeps its best time, and the smallest count within 3 %
-   of the fastest wins. The whole run is about 1.2 s (2.5 s hard stop, then the policy value is
-   used and nothing is cached). The result is logged in one line and stored in
-   `cpu-threads.json` next to the Studio settings, keyed by CPU model, cores and threads per
-   class, weight type and matrix shape, so later starts take no time. Delete the file to measure
-   again. Idle spin-pool threads of the unused candidates stay parked.
+   about bandwidth), `FLLM_NO_AUTOTUNE=1` is set, or `--pin-cores` is given: the
+   projections of a layer (attention, gate, up, down), on the real weights through the real
+   kernels, are timed for thread counts from half of the policy value to a quarter above it.
+   Each count is timed in three interleaved rounds, the median decides, and the smallest count
+   within 3 % of the fastest wins (a count above the policy value must be 8 % faster). The run
+   takes about 1.7 s (2.4 s hard stop, then the policy value is used and nothing is cached). The
+   result is logged in one line and stored in `cpu-threads.json` next to the Studio settings,
+   keyed by CPU model, cores and threads per class, allowed processors, quota, weight type and
+   matrix shape, so later starts take no time. Delete the file to measure again. See
+   [cpu-placement.md](cpu-placement.md). Idle spin-pool threads of the unused candidates stay parked.
 
 Prompt processing is compute-bound and the second hardware thread helps it, so when all cores
 are alike the decoder keeps a second, larger pool (all logical processors) for batches of 8 or

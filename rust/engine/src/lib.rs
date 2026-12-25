@@ -67,6 +67,7 @@ mod cpu_schedule;
 mod cpu_spin;
 pub mod cpu_threads;
 pub mod cpu_topology;
+pub mod cpu_placement;
 pub mod draft;
 pub mod dspine;
 pub mod expert_cache;

@@ -3406,12 +3406,9 @@ impl RustDecoder {
                 }
                 kvl
             },
-            pool: rayon::ThreadPoolBuilder::new()
-                .num_threads(model.threads().max(1) as usize)
-                .build()
-                .map_err(|e| e.to_string())?,
+            pool: crate::cpu_threads::pinned_pool(model.threads().max(1) as usize, &crate::cpu_placement::current().map_or_else(Vec::new, |p| p.cores))?,
             prefill_pool: if model.prefill_threads() > model.threads() {
-                rayon::ThreadPoolBuilder::new().num_threads(model.prefill_threads() as usize).build().ok()
+                crate::cpu_threads::pinned_pool(model.prefill_threads() as usize, &crate::cpu_placement::current().map_or_else(Vec::new, |p| if p.cores.len() >= model.prefill_threads() as usize { p.cores.clone() } else { Vec::new() })).ok()
             } else {
                 None
             },
