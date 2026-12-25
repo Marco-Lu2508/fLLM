@@ -67,7 +67,10 @@ fn now_ms() -> u64 {
 #[allow(dead_code)]
 pub struct VoiceImpl {
     pub name: String,
-    pub factory: Arc<dyn Fn(&SessionConfig) -> Box<dyn VoiceWorker> + Send + Sync>,
+    /// Builds one worker per session; `sink` reports pieces back to that
+    /// session's actor (the builders' ASR/TTS crates call it from their
+    /// job threads).
+    pub factory: Arc<dyn Fn(&SessionConfig, Arc<dyn WorkerSink>) -> Box<dyn VoiceWorker> + Send + Sync>,
     /// Bytes the implementation expects to load (counted before loading).
     pub memory_bytes: u64,
 }
@@ -605,10 +608,10 @@ pub struct RegistryStt {
 }
 
 impl RegistryStt {
-    pub fn new(config: &SessionConfig) -> Self {
+    pub fn new(config: &SessionConfig, sink: Arc<dyn WorkerSink>) -> Self {
         let worker = {
             let guard = security::lock(registry());
-            guard.asr.as_ref().map(|v| (v.factory)(config))
+            guard.asr.as_ref().map(|v| (v.factory)(config, sink))
         };
         RegistryStt { worker }
     }
@@ -639,10 +642,10 @@ pub struct RegistryTts {
 }
 
 impl RegistryTts {
-    pub fn new(config: &SessionConfig) -> Self {
+    pub fn new(config: &SessionConfig, sink: Arc<dyn WorkerSink>) -> Self {
         let worker = {
             let guard = security::lock(registry());
-            guard.tts.as_ref().map(|v| (v.factory)(config))
+            guard.tts.as_ref().map(|v| (v.factory)(config, sink))
         };
         RegistryTts { worker }
     }
@@ -1048,8 +1051,9 @@ async fn run_session(
     config.model = Some(state.model_name.clone());
     let llm = EngineLlm::with_config(state.clone(), llm_sender(&in_tx), sink.clone(), salt, caller.clone(), config.clone());
     let llm_config_handle = llm.config_handle();
-    let stt = RegistryStt::new(&config);
-    let tts = RegistryTts::new(&config);
+    let sink_dyn: Arc<dyn WorkerSink> = sink.clone();
+    let stt = RegistryStt::new(&config, sink_dyn.clone());
+    let tts = RegistryTts::new(&config, sink_dyn);
     let session = RealtimeSession::new(stt, llm, tts, config);
     let mut actor = Actor {
         session,
