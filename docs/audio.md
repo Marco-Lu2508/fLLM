@@ -191,7 +191,7 @@ import asyncio
 from openai import AsyncOpenAI
 
 async def main() -> None:
-    client = AsyncOpenAI(base_url="http://127.0.0.1:8000", api_key="fllm-test")
+    client = AsyncOpenAI(base_url="http://127.0.0.1:8000/v1", api_key="fllm-test")
     async with client.realtime.connect(model="tiny") as conn:
         await conn.session.update(session={
             "type": "realtime", "model": "tiny",

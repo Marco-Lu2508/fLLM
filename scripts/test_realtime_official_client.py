@@ -26,7 +26,9 @@ from openai.types.realtime.realtime_server_event import RealtimeServerEvent
 from pydantic import TypeAdapter
 
 ADAPTER = TypeAdapter(RealtimeServerEvent)
-BASE = os.environ.get("FLLM_RT_URL", "http://127.0.0.1:8000")
+BASE = os.environ.get("FLLM_RT_URL", "http://127.0.0.1:8000/v1").rstrip("/")
+if not BASE.endswith("/v1"):
+    BASE += "/v1"
 MODEL = os.environ.get("FLLM_RT_MODEL", "")
 API_KEY = os.environ.get("FLLM_RT_API_KEY", "fllm-test")
 FAILURES: list[str] = []
