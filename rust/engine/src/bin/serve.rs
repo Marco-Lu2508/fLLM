@@ -564,6 +564,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut http = fllm_engine::server::options::HttpOptions::default();
     let mut generation_source = fllm_engine::server::gencfg::Source::Auto;
     let mut jump_forward = fllm_engine::structured::jump_forward_default();
+    let mut slot_save_path: Option<std::path::PathBuf> = None;
     let mut default_temperature: Option<f64> = None;
     let mut default_top_p: Option<f64> = None;
     let mut default_top_k: Option<usize> = None;
@@ -824,6 +825,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             "--no-repack" => fllm_engine::cpu_kernels::set_repack(false),
             "--no-jump-forward" => jump_forward = false,
             "--jump-forward" => jump_forward = true,
+            "--slot-save-path" => {
+                let given = value(&args, &mut i, "--slot-save-path");
+                if given.trim().is_empty() {
+                    usage("--slot-save-path expects a directory");
+                }
+                slot_save_path = Some(std::path::PathBuf::from(given));
+            }
             "--tool-parser" => {
                 let name = value(&args, &mut i, "--tool-parser");
                 if !fllm_engine::tool_parsers::is_known(&name) {
@@ -1167,6 +1175,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 tool_parser: None,
                 reasoning_parser: None,
                 jump_forward: false,
+                slot_save_path: slot_save_path.clone(),
             },
         )
         .map_err(Into::into);
@@ -1913,6 +1922,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         ),
     );
     let _status_guard = StatusGuard { path: status_path };
+    if let Some(dir) = &slot_save_path {
+        let _ = std::fs::create_dir_all(dir);
+    }
     serve(
         runtime,
         tokenizer,
@@ -1929,6 +1941,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             tool_parser,
             reasoning_parser,
             jump_forward,
+            slot_save_path: slot_save_path.clone(),
         },
     )?;
     Ok(())

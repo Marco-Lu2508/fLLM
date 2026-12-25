@@ -155,6 +155,9 @@ fn to_completion_body(state: &AppState, body: &Value) -> Result<Value, String> {
     if let Some(model) = body.get("model") {
         chat["model"] = model.clone();
     }
+    if let Some(slot) = body.get("id_slot").filter(|v| !v.is_null()) {
+        chat["id_slot"] = slot.clone();
+    }
     if let Some(schema) = body.get("json_schema").filter(|s| !s.is_null()) {
         chat["response_format"] = json!({"type":"json_schema","json_schema":{
             "name": "response", "schema": schema, "strict": body["json_schema"]["strict"]
@@ -186,6 +189,9 @@ fn to_completion(reply: &Value, has_stop_words: bool) -> Value {
         json!(reply["usage"]["prompt_tokens"].as_u64().unwrap_or(0)),
     );
     out.insert("tokens_cached".into(), json!(0));
+    if let Some(slot) = reply.get("id_slot") {
+        out.insert("id_slot".into(), slot.clone());
+    }
     out.insert("timings".into(), timings_of(reply));
     Value::Object(out)
 }
@@ -219,6 +225,9 @@ fn stream_completion(stream: ChunkStream, has_stop_words: bool) -> Response {
             last.insert("tokens_predicted".into(), value["usage"]["completion_tokens"].clone());
             last.insert("tokens_evaluated".into(), value["usage"]["prompt_tokens"].clone());
             last.insert("tokens_cached".into(), json!(0));
+            if let Some(slot) = value.get("id_slot") {
+                last.insert("id_slot".into(), slot.clone());
+            }
             last.insert("timings".into(), timings_of(&value));
             yield Ok(Event::default().data(Value::Object(last).to_string()));
             return;
@@ -372,11 +381,9 @@ pub(in crate::server) async fn infill(
     run_completion(state, &body, chat, model).await
 }
 
-/// Sequences the scheduler currently runs, with idle slots filled up to the configured capacity.
-fn slots(state: &AppState) -> (usize, usize) {
-    let running = state.metrics.slots_running.load(Ordering::Relaxed) as usize;
-    let waiting = state.metrics.slots_waiting.load(Ordering::Relaxed) as usize;
-    (running, (running + waiting).max(state.max_sequences).max(1))
+/// The slots a running sequence holds (written by the worker before each step) and the number of slots of this server.
+fn slots(state: &AppState) -> (Vec<usize>, usize) {
+    (state.metrics.running_slots.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone(), state.max_sequences.max(1))
 }
 
 pub(in crate::server) async fn props(
@@ -410,7 +417,7 @@ pub(in crate::server) async fn props(
             "mirostat_eta": defaults.mirostat_eta,
             "seed": defaults.seed,
         },
-        "total_slots": slots(&state).1.max(state.max_sequences),
+        "total_slots": slots(&state).1,
         "model_path": state.model_name,
         "chat_template": state.chat_template,
         "bos_token": token(state.tokenizer.bos_ids()),
@@ -433,17 +440,42 @@ pub(in crate::server) async fn set_props(
     Json(json!({"success": true, "note": "runtime properties accepted"})).into_response()
 }
 
-/// `POST /slots/{id}?action=save|restore|erase`: prompt-cache files of single slots are not implemented.
+/// `POST /slots/{id}?action=save|restore|erase` with `{"filename": "..."}`, in the shape llama.cpp uses: save writes
+/// the slot prompt cache (its KV blocks, and for a recurrent model its state checkpoint) to a file in the directory of
+/// `--slot-save-path`; restore reads it back into the caches; erase drops the slot prompt again. Without that flag every
+/// action answers that slot files are off. The filename must be a plain file name (no path separators).
 pub(in crate::server) async fn slot_action(
+    State(state): State<Arc<AppState>>,
     axum::extract::Path(id): axum::extract::Path<usize>,
     axum::extract::Query(query): axum::extract::Query<std::collections::HashMap<String, String>>,
+    body: Option<Json<Value>>,
 ) -> Response {
-    match query.get("action").map(String::as_str) {
-        Some(action @ ("save" | "restore" | "erase")) => error(
-            StatusCode::NOT_IMPLEMENTED,
-            &format!("slot {id}: action '{action}' is not implemented; the prefix cache is managed automatically"),
-        ),
-        _ => error(StatusCode::BAD_REQUEST, "invalid action; use save, restore or erase"),
+    let action = match query.get("action").map(String::as_str) {
+        Some(action @ ("save" | "restore" | "erase")) => action.to_owned(),
+        _ => return error(StatusCode::BAD_REQUEST, "invalid action; use save, restore or erase"),
+    };
+    let filename = body.as_ref().and_then(|Json(b)| b.get("filename")).and_then(Value::as_str).unwrap_or("").to_owned();
+    if action != "erase" && filename.is_empty() {
+        return error(StatusCode::BAD_REQUEST, "filename is required for save and restore");
+    }
+    if state.slot_save_path.is_none() {
+        return error(StatusCode::NOT_IMPLEMENTED, "slot save/restore is not configured (start the server with --slot-save-path DIR)");
+    }
+    let started = std::time::Instant::now();
+    let (output, answer) = tokio::sync::oneshot::channel();
+    if state.worker.send(WorkerCommand::Slot { slot: id, action: action.clone(), filename: filename.clone(), output }).is_err() {
+        return error(StatusCode::SERVICE_UNAVAILABLE, "the inference worker is not running");
+    }
+    let outcome = match answer.await {
+        Ok(Ok(outcome)) => outcome,
+        Ok(Err(message)) => return error(StatusCode::BAD_REQUEST, &message),
+        Err(_) => return error(StatusCode::SERVICE_UNAVAILABLE, "the inference worker did not answer"),
+    };
+    let ms = started.elapsed().as_secs_f64() * 1000.0;
+    match action.as_str() {
+        "save" => Json(json!({"id_slot": id, "filename": filename, "n_saved": outcome.n_tokens, "n_written": outcome.n_bytes, "timings": {"save_ms": ms}})).into_response(),
+        "restore" => Json(json!({"id_slot": id, "filename": filename, "n_restored": outcome.n_tokens, "n_read": outcome.n_bytes, "timings": {"restore_ms": ms}})).into_response(),
+        _ => Json(json!({"id_slot": id, "n_erased": outcome.n_tokens})).into_response(),
     }
 }
 
@@ -467,7 +499,7 @@ pub(in crate::server) async fn slot_list(
         .map(|id| {
             json!({
                 "id": id,
-                "state": if id < running { "processing" } else { "idle" },
+                "state": if running.contains(&id) { "processing" } else { "idle" },
                 "n_ctx": state.max_context,
                 "prompt": "",
                 "next_token": Value::Null,

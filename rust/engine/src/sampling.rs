@@ -46,6 +46,13 @@ pub struct SamplingParams {
     /// chat). A model with recurrent layers keeps a state checkpoint at the last block boundary inside them, so that a new conversation
     /// does not read them again. 0: no hint. It never changes the result of a request.
     pub share_prefix_tokens: usize,
+    /// Token offset of the last block boundary before the last user message of a chat (the marker position, not rounded). A model with
+    /// recurrent layers keeps a state checkpoint at the last block boundary before it, so that editing the last message of a long chat
+    /// does not read the whole history again. 0: no hint. It never changes the result of a request.
+    pub boundary_prefix_tokens: usize,
+    /// `id_slot` of a llama.cpp completion: ask for that slot (its prompt cache is the slot's after it finishes);
+    /// a hint outside `0..max_seqs` is refused, and a busy hinted slot waits behind the running request.
+    pub slot_hint: Option<usize>,
     /// Decision models: report the raw logits of these tokens, in this order, as `logprobs.top` (needs `logprobs`).
     pub read_tokens: Vec<u32>,
 }
@@ -84,6 +91,8 @@ impl Default for SamplingParams {
             priority: 0,
             timeout_secs: None,
             share_prefix_tokens: 0,
+            boundary_prefix_tokens: 0,
+            slot_hint: None,
             read_tokens: Vec::new(),
         }
     }

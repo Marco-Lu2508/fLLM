@@ -383,6 +383,67 @@ pub enum CachedSequenceSnapshot {
     Compressed(CompressedSequenceSnapshot),
 }
 
+
+/// Byte cursor of the exact snapshot codec below: every read checks its bounds, so a damaged file is an error, never a panic.
+struct Cursor<'a> {
+    bytes: &'a [u8],
+    at: usize,
+}
+impl<'a> Cursor<'a> {
+    fn take(&mut self, n: usize) -> Result<&'a [u8], String> {
+        let end = self.at.checked_add(n).ok_or("state snapshot size overflow")?;
+        let out = self.bytes.get(self.at..end).ok_or("truncated state snapshot")?;
+        self.at = end;
+        Ok(out)
+    }
+    fn u8(&mut self) -> Result<u8, String> {
+        Ok(self.take(1)?[0])
+    }
+    fn u64(&mut self) -> Result<u64, String> {
+        Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
+    }
+    fn f32s(&mut self) -> Result<Vec<f32>, String> {
+        let n = self.u64()? as usize;
+        let raw = self.take(n.checked_mul(4).ok_or("state snapshot size overflow")?)?;
+        Ok(raw.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect())
+    }
+    fn i64s(&mut self) -> Result<Vec<i64>, String> {
+        let n = self.u64()? as usize;
+        let raw = self.take(n.checked_mul(8).ok_or("state snapshot size overflow")?)?;
+        Ok(raw.as_chunks::<8>().0.iter().map(|c| i64::from_le_bytes(*c)).collect())
+    }
+    fn usizes(&mut self) -> Result<Vec<usize>, String> {
+        Ok(self.i64s()?.into_iter().map(|v| v.max(0) as usize).collect())
+    }
+    fn bytes(&mut self) -> Result<Vec<u8>, String> {
+        let n = self.u64()? as usize;
+        Ok(self.take(n)?.to_vec())
+    }
+    fn done(&self) -> bool {
+        self.at == self.bytes.len()
+    }
+}
+
+fn put_f32s(out: &mut Vec<u8>, values: &[f32]) {
+    out.extend_from_slice(&(values.len() as u64).to_le_bytes());
+    for v in values {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+}
+fn put_i64s(out: &mut Vec<u8>, values: &[i64]) {
+    out.extend_from_slice(&(values.len() as u64).to_le_bytes());
+    for v in values {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+}
+fn put_usizes(out: &mut Vec<u8>, values: &[usize]) {
+    put_i64s(out, &values.iter().map(|&v| v as i64).collect::<Vec<_>>());
+}
+fn put_bytes(out: &mut Vec<u8>, values: &[u8]) {
+    out.extend_from_slice(&(values.len() as u64).to_le_bytes());
+    out.extend_from_slice(values);
+}
+
 impl CachedSequenceSnapshot {
     /// Converts an exact `SequenceSnapshot` into a resting prefix-cache entry, compressing
     /// recurrent state matrices to per-channel INT8 + `f32` scales when `compress` is enabled.
@@ -447,6 +508,137 @@ impl CachedSequenceSnapshot {
                 host_bytes + dev_bytes + c.qwen4.as_ref().map_or(0, qwen4::Q4Snapshot::bytes)
             }
         }
+    }
+
+
+    /// The exact `f32` bytes of a snapshot (its resting form on disk, and the payload inside a slot file): every layer, the
+    /// device state bytes and the Qwen4 side state, in a fixed order. Lossless: the next token after a restore is the next token
+    /// of a run that never stopped, which a compressed resting form cannot promise.
+    pub fn encode_exact(snap: &SequenceSnapshot) -> Vec<u8> {
+        let mut out = Vec::with_capacity(snap.bytes() + 64);
+        out.extend_from_slice(&(snap.host.len() as u64).to_le_bytes());
+        for layer in &snap.host {
+            match layer {
+                None => out.push(0),
+                Some(layer) => {
+                    out.push(1);
+                    out.extend_from_slice(&(layer.tokens as u64).to_le_bytes());
+                    put_f32s(&mut out, &layer.conv);
+                    put_f32s(&mut out, &layer.rec);
+                }
+            }
+        }
+        match &snap.device {
+            None => out.push(0),
+            Some((bytes, lens)) => {
+                out.push(1);
+                put_bytes(&mut out, bytes);
+                put_usizes(&mut out, lens);
+            }
+        }
+        match &snap.qwen4 {
+            None => out.push(0),
+            Some(q4) => {
+                out.push(1);
+                out.extend_from_slice(&(q4.ple.len() as u64).to_le_bytes());
+                for ple in &q4.ple {
+                    match ple {
+                        None => out.push(0),
+                        Some(ple) => {
+                            out.push(1);
+                            out.extend_from_slice(&(ple.len as u64).to_le_bytes());
+                            put_i64s(&mut out, &ple.ids);
+                            put_f32s(&mut out, &ple.hist);
+                        }
+                    }
+                }
+                out.extend_from_slice(&(q4.index.len() as u64).to_le_bytes());
+                for index in &q4.index {
+                    match index {
+                        None => out.push(0),
+                        Some(index) => {
+                            out.push(1);
+                            out.extend_from_slice(&(index.len as u64).to_le_bytes());
+                            put_f32s(&mut out, &index.raw);
+                            put_f32s(&mut out, &index.blocks);
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// The inverse of `encode_exact`. A damaged buffer is an error that names the reason.
+    pub fn decode_exact(bytes: &[u8]) -> Result<SequenceSnapshot, String> {
+        let mut cur = Cursor { bytes, at: 0 };
+        let layers = cur.u64()? as usize;
+        if layers > 4096 {
+            return Err(format!("state snapshot claims {layers} layers"));
+        }
+        let mut host = Vec::with_capacity(layers);
+        for _ in 0..layers {
+            host.push(match cur.u8()? {
+                0 => None,
+                1 => {
+                    let tokens = cur.u64()? as usize;
+                    let conv = cur.f32s()?;
+                    let rec = cur.f32s()?;
+                    Some(LayerStateSnapshot { tokens, conv, rec })
+                }
+                tag => return Err(format!("state snapshot layer tag {tag}")),
+            });
+        }
+        let device = match cur.u8()? {
+            0 => None,
+            1 => Some((cur.bytes()?, cur.usizes()?)),
+            tag => return Err(format!("state snapshot device tag {tag}")),
+        };
+        let qwen4 = match cur.u8()? {
+            0 => None,
+            1 => {
+                let ple_count = cur.u64()? as usize;
+                if ple_count > 4096 {
+                    return Err(format!("state snapshot claims {ple_count} n-gram layers"));
+                }
+                let mut ple = Vec::with_capacity(ple_count);
+                for _ in 0..ple_count {
+                    ple.push(match cur.u8()? {
+                        0 => None,
+                        1 => {
+                            let len = cur.u64()? as usize;
+                            let ids = cur.i64s()?;
+                            let hist = cur.f32s()?;
+                            Some(qwen4::PleState { len, ids, hist })
+                        }
+                        tag => return Err(format!("state snapshot n-gram tag {tag}")),
+                    });
+                }
+                let index_count = cur.u64()? as usize;
+                if index_count > 4096 {
+                    return Err(format!("state snapshot claims {index_count} indexer layers"));
+                }
+                let mut index = Vec::with_capacity(index_count);
+                for _ in 0..index_count {
+                    index.push(match cur.u8()? {
+                        0 => None,
+                        1 => {
+                            let len = cur.u64()? as usize;
+                            let raw = cur.f32s()?;
+                            let blocks = cur.f32s()?;
+                            Some(qwen4::IndexState { len, raw, blocks })
+                        }
+                        tag => return Err(format!("state snapshot indexer tag {tag}")),
+                    });
+                }
+                Some(qwen4::Q4Snapshot { ple, index })
+            }
+            tag => return Err(format!("state snapshot qwen4 tag {tag}")),
+        };
+        if !cur.done() {
+            return Err("trailing bytes in state snapshot".into());
+        }
+        Ok(SequenceSnapshot { host, device, qwen4 })
     }
 
     /// Original uncompressed `f32` byte size of the snapshot.
@@ -896,5 +1088,18 @@ mod tests {
 
         let exact_opt_out = CachedSequenceSnapshot::compress_resting(exact, false);
         assert_eq!(exact_opt_out.bytes(), raw_bytes);
+    }
+
+    #[test]
+    fn the_exact_snapshot_bytes_round_trip_and_a_damaged_one_is_refused() {
+        let layer = |tokens| Some(LayerStateSnapshot { tokens, conv: vec![0.25, -1.5], rec: vec![3.0; 7] });
+        let snap = SequenceSnapshot { host: vec![layer(9), None], device: Some((vec![1, 2, 3, 4], vec![9, 9])), qwen4: None };
+        let bytes = CachedSequenceSnapshot::encode_exact(&snap);
+        assert_eq!(CachedSequenceSnapshot::decode_exact(&bytes).unwrap(), snap);
+        assert!(CachedSequenceSnapshot::decode_exact(&bytes[..bytes.len() - 2]).is_err(), "a truncated snapshot");
+        let mut torn = bytes.clone();
+        torn.push(0);
+        assert!(CachedSequenceSnapshot::decode_exact(&torn).is_err(), "trailing bytes");
+        assert!(CachedSequenceSnapshot::decode_exact(&[]).is_err());
     }
 }

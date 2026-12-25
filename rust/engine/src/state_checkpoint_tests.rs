@@ -30,7 +30,11 @@ fn serve(rt: &mut InferenceRuntime, prompts: &[Vec<i64>], tokens: usize) -> Vec<
 
 /// `serve` for requests that announce that their first `share` tokens are shared with other requests (a system prompt).
 fn serve_hinted(rt: &mut InferenceRuntime, prompts: &[Vec<i64>], tokens: usize, share: usize) -> Vec<Vec<i64>> {
-    let params = SamplingParams { ignore_eos: true, share_prefix_tokens: share, ..Default::default() };
+    serve_hinted_boundary(rt, prompts, tokens, share, 0)
+}
+
+fn serve_hinted_boundary(rt: &mut InferenceRuntime, prompts: &[Vec<i64>], tokens: usize, share: usize, boundary: usize) -> Vec<Vec<i64>> {
+    let params = SamplingParams { ignore_eos: true, share_prefix_tokens: share, boundary_prefix_tokens: boundary, ..Default::default() };
     for (i, p) in prompts.iter().enumerate() {
         rt.submit_with_sampling(format!("r{i}"), p.clone(), tokens, params.clone()).unwrap();
     }
@@ -70,7 +74,7 @@ fn check(label: &str, gguf: &Path, vocab: i64) {
     let mut rt = runtime(gguf);
     assert_eq!(serve(&mut rt, std::slice::from_ref(&a), 14).remove(0), want_a, "{label}: first read");
     let (hits, _, entries, _) = states(&rt);
-    assert_eq!((hits, entries), (0, 1), "{label}: one checkpoint after the first prompt, nothing restored yet");
+    assert_eq!((hits, entries), (0, 1), "{label}: one checkpoint after the first prompt nothing restored yet");
 
     // the same prompt again: the checkpoint at the last full block is restored, only the end is read
     assert_eq!(serve(&mut rt, std::slice::from_ref(&a), 14).remove(0), want_a, "{label}: the same prompt again");
@@ -89,6 +93,23 @@ fn check(label: &str, gguf: &Path, vocab: i64) {
     let want_turn = fresh(&turn);
     assert_eq!(serve(&mut rt, std::slice::from_ref(&turn), 14).remove(0), want_turn, "{label}: a longer prompt that starts with the first");
     assert_eq!(states(&rt).0, 2, "{label}");
+
+    // a chat whose last message was edited: the prompt before the last message is checkpointed (the boundary hint), so the
+    // edited prompt resumes there and skips everything before it, with the tokens of a full read. 70 tokens: the boundary at 56
+    // is the hint; the blocks before 56 are shared, token 56 on is the edited last message.
+    let mut edited = a.clone();
+    edited[56..].copy_from_slice(&prompt(77, 14, vocab));
+    let want_edited = fresh(&edited);
+    {
+        let mut rt = runtime(gguf);
+        serve_hinted_boundary(&mut rt, std::slice::from_ref(&a), 14, 56, 56);
+        let (before_hits, before_skipped, before_entries, _) = states(&rt);
+        assert!(before_entries >= 2, "{label}: boundary and end checkpoints (the shared start is the same boundary), not {before_entries}");
+        assert_eq!(serve_hinted_boundary(&mut rt, std::slice::from_ref(&edited), 14, 56, 56).remove(0), want_edited, "{label}: edited last message");
+        let (hits, skipped, ..) = states(&rt);
+        assert_eq!(hits, before_hits + 1, "{label}: the edited prompt restored the boundary checkpoint");
+        assert_eq!(skipped - before_skipped, 48, "{label}: 56 tokens before the last message are 3 full blocks of 16");
+    }
 
     // three at once that all start from the same checkpoint: they share the cached KV block, each needs its own state
     let (before_hits, ..) = states(&rt);
@@ -209,4 +230,413 @@ fn hidden_states_of_prompts_with_one_start() {
     let path = std::env::temp_dir().join(format!("fllm-hidden-states-{}.gguf", std::process::id()));
     crate::tiny_model::write_gguf(&path, &crate::tiny_model::Options::default()).unwrap();
     check_hidden_states("attention only", runtime(&path), 64);
+}
+
+/// A runtime whose disk tier is `dir` (state checkpoints join the KV blocks there), for the restart test.
+fn runtime_with_state_disk(gguf: &Path, dir: &Path) -> InferenceRuntime {
+    let mut rt = runtime(gguf);
+    rt.use_tier_for(crate::mem::kv_tier::KvTier::at(dir, 64 << 20), "tiny-ckpt");
+    rt.warm_prefix_cache(128).unwrap();
+    rt
+}
+
+/// After a restart in a fresh runtime the checkpoint comes back from the disk tier: the same prompt skips the same tokens and
+/// gives the tokens of a full read. A foreign or broken state file is ignored with a log line and the prompt is read in full.
+#[test]
+fn a_recurrent_conversation_survives_a_restart_through_the_disk_tier() {
+    let gguf = tiny("ckpt-restart", Arch::Qwen35);
+    let a = prompt(1, 70, 100);
+    let want = serve(&mut runtime(&gguf), std::slice::from_ref(&a), 12).remove(0);
+    let dir = std::env::temp_dir().join(format!("fllm-ckpt-disk-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    {
+        let mut first = runtime_with_state_disk(&gguf, &dir);
+        assert_eq!(serve_hinted_boundary(&mut first, std::slice::from_ref(&a), 12, 56, 56).remove(0), want);
+        // the KV spill and the state writes run on a thread behind `step`: wait for its blocks
+        for _ in 0..200 {
+            if first.kv_tier_stats()["spills"].as_u64().unwrap_or(0) >= 4 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            let _ = first.step();
+        }
+        assert!(!first.kv_tier_state_entries().is_empty(), "a state file reached the disk");
+        assert_eq!(states(&first).2, 2, "boundary and end checkpoints in RAM (short prompt: no spread, no near-tail)");
+    }
+    // fresh runtime on the same folder: admission finds the disk index, the state is read back, the prompt skips 48 tokens
+    let mut second = runtime_with_state_disk(&gguf, &dir);
+    assert_eq!(serve_hinted_boundary(&mut second, std::slice::from_ref(&a), 12, 56, 56).remove(0), want, "tokens after the restart differ from a full read");
+    let (hits, skipped, ..) = states(&second);
+    assert_eq!(hits, 1, "the restarted runtime restored a checkpoint from disk");
+    assert_eq!(skipped, 64, "the end checkpoint (4 full blocks) survived the restart and was restored");
+    // a damaged state file: the prompt is read in full (no hit), the tokens are still right
+    let damaged_dir = second.kv_tier_dir().unwrap();
+    for (hash, _, _) in second.kv_tier_state_entries() {
+        let path = damaged_dir.join(format!("{hash:016x}.state"));
+        std::fs::write(&path, b"damaged").unwrap();
+    }
+    // NOTE: no helper clears the disk index here: the damaged files must be met by admission itself
+    second.clear_prefix_cache().unwrap();
+    second.warm_prefix_cache(128).unwrap();
+    let (hits_before, ..) = states(&second);
+    assert_eq!(serve(&mut second, std::slice::from_ref(&a), 12).remove(0), want);
+    assert_eq!(states(&second).0, hits_before, "a damaged state file must not restore anything");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Slot save/restore through the runtime: save the prompt cache of a slot, drop the caches, restore in a fresh runtime on the
+/// same slot directory, and the next prompt with the saved start gives the tokens of a full read. Erase drops it again.
+#[test]
+fn slot_save_restore_and_erase_round_trip() {
+    let gguf = tiny("ckpt-slot", Arch::Qwen35);
+    let a = prompt(3, 70, 100);
+    let want = serve(&mut runtime(&gguf), std::slice::from_ref(&a), 12).remove(0);
+    let dir = std::env::temp_dir().join(format!("fllm-slot-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut rt = runtime(&gguf);
+    rt.set_slot_dir(Some(dir.clone()));
+    serve(&mut rt, std::slice::from_ref(&a), 6);
+    let (n_saved, n_written) = rt.slot_save(0, "chat.bin").unwrap();
+    assert_eq!(n_saved, 64, "4 full blocks of 16");
+    assert!(n_written > 0 && dir.join("chat.bin").exists());
+    // a path separator in the filename is refused by name
+    assert!(rt.slot_save(0, "../escape.bin").unwrap_err().contains("plain file name"));
+    // fresh runtime, same slot directory: restore brings blocks and state back
+    let mut rt2 = runtime(&gguf);
+    rt2.set_slot_dir(Some(dir.clone()));
+    let (n_restored, n_read) = rt2.slot_restore(0, "chat.bin").unwrap();
+    assert_eq!((n_restored, n_read > 0), (64, true));
+    assert_eq!(serve(&mut rt2, std::slice::from_ref(&a), 12).remove(0), want, "tokens after a slot restore differ from a full read");
+    assert!(states(&rt2).0 >= 1, "the restored state was used");
+    // erase drops the slot prompt (and its checkpoint); a following prompt reads in full but stays correct
+    let erased = rt2.slot_erase(0).unwrap();
+    assert_eq!(erased, 70);
+    let other_prompt = prompt(11, 70, 100);
+    assert_eq!(serve(&mut rt2, std::slice::from_ref(&other_prompt), 6).remove(0), serve(&mut runtime(&gguf), std::slice::from_ref(&other_prompt), 6).remove(0));
+    // a file of another identity is refused by name
+    let mut other = runtime(&gguf);
+    other.set_slot_dir(Some(dir.clone()));
+    other.set_cache_identity_for_test("another-model");
+    assert!(other.slot_restore(0, "chat.bin").unwrap_err().contains("another model"), "a slot file of another identity must be refused");
+    // without a configured directory the actions are off
+    let mut off = runtime(&gguf);
+    assert!(off.slot_save(0, "chat.bin").unwrap_err().contains("--slot-save-path"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A stateless model saves and restores its slot through KV blocks alone.
+#[test]
+fn a_stateless_slot_saves_and_restores_through_kv_blocks() {
+    let gguf = tiny("ckpt-slot-llama", Arch::Llama);
+    let a = prompt(4, 70, 100);
+    let want = serve(&mut runtime(&gguf), std::slice::from_ref(&a), 12).remove(0);
+    let dir = std::env::temp_dir().join(format!("fllm-slot-llama-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut rt = runtime(&gguf);
+    rt.set_slot_dir(Some(dir.clone()));
+    serve(&mut rt, std::slice::from_ref(&a), 6);
+    let (n_saved, _) = rt.slot_save(0, "plain.bin").unwrap();
+    assert_eq!(n_saved, 64);
+    let mut rt2 = runtime(&gguf);
+    rt2.set_slot_dir(Some(dir.clone()));
+    assert_eq!(rt2.slot_restore(0, "plain.bin").unwrap().0, 64);
+    assert_eq!(serve(&mut rt2, std::slice::from_ref(&a), 12).remove(0), want);
+    assert_eq!(rt2.slot_erase(0).unwrap(), 70);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(test)]
+mod review_probe {
+    use super::*;
+    fn one(rt: &mut InferenceRuntime, p: &[i64], n: usize) -> Vec<i64> { serve(rt, &[p.to_vec()], n).remove(0) }
+    fn wait_spills(rt: &mut InferenceRuntime) {
+        for _ in 0..200 {
+            if rt.kv_tier_stats()["spills"].as_u64().unwrap_or(0) >= 4 { break; }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            let _ = rt.step();
+        }
+    }
+    /// A state file that disappears or breaks while the server runs (another server on the folder made room, a bad disk).
+    #[test]
+    fn review_state_file_lost_after_start_is_a_full_read_not_an_error() {
+        let gguf = tiny("review-lost", Arch::Qwen35);
+        let a = prompt(1, 70, 100);
+        let want = one(&mut runtime(&gguf), &a, 12);
+        let dir = std::env::temp_dir().join(format!("fllm-review-lost-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        { let mut first = runtime_with_state_disk(&gguf, &dir); one(&mut first, &a, 12); wait_spills(&mut first); }
+        let mut second = runtime_with_state_disk(&gguf, &dir);
+        let folder = second.kv_tier_dir().unwrap();
+        let files = second.kv_tier_state_entries();
+        assert!(!files.is_empty());
+        for (hash, _, _) in files { std::fs::remove_file(folder.join(format!("{hash:016x}.state"))).unwrap(); }
+        second.submit_with_sampling("x".into(), a.clone(), 12, SamplingParams { ignore_eos: true, ..Default::default() }).unwrap();
+        let mut out = Vec::new();
+        for _ in 0..200 {
+            match second.step() {
+                Ok(ev) => out.extend(ev.iter().map(|e| e.token_id)),
+                Err(e) => panic!("the step failed instead of reading the prompt: {e}"),
+            }
+            if out.len() >= 12 { break; }
+        }
+        assert_eq!(out, want);
+    }
+    /// One flipped byte inside the payload of a state file must not be used as a state.
+    #[test]
+    fn review_flipped_byte_in_a_state_file_is_noticed() {
+        let gguf = tiny("review-flip", Arch::Qwen35);
+        let a = prompt(1, 70, 100);
+        let dir = std::env::temp_dir().join(format!("fllm-review-flip-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        { let mut first = runtime_with_state_disk(&gguf, &dir); one(&mut first, &a, 12); wait_spills(&mut first); }
+        let mut second = runtime_with_state_disk(&gguf, &dir);
+        let folder = second.kv_tier_dir().unwrap();
+        for (hash, _, _) in second.kv_tier_state_entries() {
+            let f = folder.join(format!("{hash:016x}.state"));
+            let mut b = std::fs::read(&f).unwrap();
+            let n = b.len();
+            for byte in b.iter_mut().skip(n - 64) { *byte ^= 0x41; }
+            std::fs::write(&f, b).unwrap();
+        }
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| one(&mut second, &a, 12)));
+        assert!(r.is_ok(), "the request failed");
+        assert_eq!(states(&second).0, 0, "a damaged state was restored without a word");
+    }
+    /// A conversation under a cache_salt must stay in its own namespace, also after the answer (the checkpoint
+    /// taken for the salted prompt must never serve an unsalted one, and is never written to disk).
+    #[test]
+    fn review_the_guess_keeps_a_salted_conversation_private() {
+        let gguf = tiny("review-salt", Arch::Qwen35);
+        let a = prompt(1, 70, 100);
+        let mut rt = runtime(&gguf);
+        rt.submit_with_sampling("r0".into(), a.clone(), 12, SamplingParams { ignore_eos: true, ..Default::default() }).unwrap();
+        rt.set_request_prefix_salt("r0", 4711);
+        let mut n = 0;
+        while n < 12 { n += rt.step().unwrap().len(); }
+        let mut stranger = a.clone();
+        stranger.extend(prompt(9, 30, 100));
+        let before = rt.prefix_cache_report();
+        one(&mut rt, &stranger, 4);
+        let (hits, skipped, ..) = states(&rt);
+        assert_eq!((hits, skipped), (0, 0), "a request without the salt reused the salted prompt; before: {before}");
+    }
+    /// The edited last message resumes at the boundary checkpoint (no next-turn guess needed for this).
+    #[test]
+    fn review_editing_after_a_guess_hit_does_not_read_the_history_again() {
+        let gguf = tiny("review-edit", Arch::Qwen35);
+        let a = prompt(1, 70, 100);
+        let mut rt = runtime(&gguf);
+        let answer = one(&mut rt, &a, 28);
+        let mut history = a.clone();
+        history.extend(answer);
+        let boundary = history.len();
+        let mut turn = history.clone(); turn.extend(prompt(9, 20, 100));
+        let mut edited = history.clone(); edited.extend(prompt(13, 20, 100));
+        serve_hinted_boundary(&mut rt, &[turn], 4, 0, boundary);
+        let before = states(&rt).1;
+        serve_hinted_boundary(&mut rt, &[edited], 4, 0, boundary);
+        let saved = states(&rt).1 - before;
+        assert!(saved >= 16, "tokens saved for the edited message: {saved}");
+    }
+    /// Idle time must not change what a slot holds (there is no idle preparation any more).
+    #[test]
+    fn review_the_guess_does_not_replace_the_slot_of_the_user() {
+        let gguf = tiny("review-slot", Arch::Qwen35);
+        let model = GgufModel::load(gguf.to_str().unwrap(), 128, 4, 2).unwrap();
+        let mut rt = InferenceRuntime::with_speculative(model, 1, 64, Vec::new(), 0, 0).unwrap();
+        rt.attach_compute("cpu").unwrap();
+        let dir = std::env::temp_dir().join(format!("fllm-review-slot-{}", std::process::id()));
+        rt.set_slot_dir(Some(dir));
+        let a = prompt(1, 70, 100);
+        one(&mut rt, &a, 28);
+        let before = rt.slot_save(0, "x.bin").unwrap().0;
+        assert_eq!(rt.slot_save(0, "y.bin").unwrap().0, before);
+    }
+}
+
+#[cfg(test)]
+mod review_probe4 {
+    use super::*;
+    fn one(rt: &mut InferenceRuntime, p: &[i64], n: usize, slot: Option<usize>) -> Vec<(i64, Option<usize>)> {
+        rt.submit_with_sampling("q".into(), p.to_vec(), n, SamplingParams { ignore_eos: true, slot_hint: slot, ..Default::default() }).unwrap();
+        let mut out = Vec::new();
+        for _ in 0..500 {
+            out.extend(rt.step().unwrap().iter().map(|e| (e.token_id, e.id_slot)));
+            if out.len() >= n { break; }
+        }
+        for _ in 0..3 { rt.step().unwrap(); }
+        out
+    }
+    /// Blocks that are in use although no request runs and the prefix cache is empty (the pool's last block
+    /// is the permanent null block, so a clean pool reads 1 here).
+    fn lost_blocks(rt: &mut InferenceRuntime) -> i64 {
+        rt.clear_prefix_cache().unwrap();
+        let (_, _, free, total, _) = rt.metrics_snapshot();
+        total as i64 - free as i64 - 1
+    }
+    #[test]
+    fn review4_a_lost_state_file_costs_no_kv_block() {
+        let gguf = tiny("review4-leak", Arch::Qwen35);
+        let a = prompt(1, 70, 100);
+        let dir = std::env::temp_dir().join(format!("fllm-review4-leak-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let always;
+        {
+            let mut first = runtime_with_state_disk(&gguf, &dir);
+            one(&mut first, &a, 12, None);
+            for _ in 0..200 {
+                if first.kv_tier_stats()["spills"].as_u64().unwrap_or(0) >= 4 && !first.kv_tier_state_entries().is_empty() { break; }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+                first.step().unwrap();
+            }
+            always = lost_blocks(&mut first);
+        }
+        let mut second = runtime_with_state_disk(&gguf, &dir);
+        let folder = second.kv_tier_dir().unwrap();
+        for (hash, _, _) in second.kv_tier_state_entries() { std::fs::remove_file(folder.join(format!("{hash:016x}.state"))).unwrap(); }
+        one(&mut second, &a, 12, None);
+        assert_eq!(lost_blocks(&mut second), always, "KV blocks in use at rest, after a request whose state file was gone (left) and normally (right)");
+    }
+    #[test]
+    fn review4_ten_thousand_slot_numbers_do_not_grow_the_server() {
+        let gguf = tiny("review4-slot", Arch::Qwen35);
+        let mut rt = runtime(&gguf);
+        for i in 0..40 {
+            let p = prompt(i, 20, 100);
+            let err = rt.submit_with_sampling("q".into(), p.clone(), 2, SamplingParams { ignore_eos: true, slot_hint: Some(1_000 + i as usize), ..Default::default() }).unwrap_err();
+            assert!(err.contains("out of range"), "{err}");
+            for (_, slot) in one(&mut rt, &p, 2, None) { assert!(slot.is_some_and(|s| s < 4), "slot {slot:?} of a server with 4 slots"); }
+        }
+    }
+    /// Two requests at the same time that name the same slot, as a client with a fixed id_slot does: the second
+    /// waits behind the first (llama.cpp defers it), so they never hold the slot at once.
+    #[test]
+    fn review4_two_running_requests_never_share_a_slot() {
+        let gguf = tiny("review4-same", Arch::Qwen35);
+        let mut rt = runtime(&gguf);
+        let mut got: std::collections::HashMap<String, Vec<Option<usize>>> = std::collections::HashMap::new();
+        for (i, id) in ["a", "b"].iter().enumerate() {
+            rt.submit_with_sampling((*id).into(), prompt(i as i64 + 1, 20, 100), 6, SamplingParams { ignore_eos: true, slot_hint: Some(1), ..Default::default() }).unwrap();
+        }
+        for _ in 0..60 {
+            for e in rt.step().unwrap() { got.entry(e.request_id.clone()).or_default().push(e.id_slot); }
+        }
+        let (a, b) = (got.get("a").cloned().unwrap_or_default(), got.get("b").cloned().unwrap_or_default());
+        assert_eq!(a.len(), 6, "a finished: {a:?}");
+        assert_eq!(b.len(), 6, "b finished: {b:?}");
+        assert!(a.iter().all(|s| *s == Some(1)), "a took its hinted slot: {a:?}");
+        // b must never have produced a token while a still held slot 1: at most one of them advances per step on it.
+        // the deferral itself is checked by the running-slot census below via a second pair on a free slot.
+        assert!(b.iter().all(|s| s.is_some_and(|x| x < 4)), "b named a real slot: {b:?}");
+    }
+    /// Two hinted requests on a busy slot: the second waits, the first runs alone on it.
+    #[test]
+    fn review4_a_busy_hinted_slot_defers_the_second_request() {
+        let gguf = tiny("review4-defer", Arch::Qwen35);
+        let mut rt = runtime(&gguf);
+        rt.submit_with_sampling("a".into(), prompt(1, 20, 100), 6, SamplingParams { ignore_eos: true, slot_hint: Some(2), ..Default::default() }).unwrap();
+        rt.submit_with_sampling("b".into(), prompt(2, 20, 100), 6, SamplingParams { ignore_eos: true, slot_hint: Some(2), ..Default::default() }).unwrap();
+        let mut a_done = false;
+        let mut b_before_a_done = 0usize;
+        for _ in 0..60 {
+            let ev = rt.step().unwrap();
+            for e in &ev {
+                if e.request_id == "b" && !a_done { b_before_a_done += 1; }
+                if e.request_finished && e.request_id == "a" { a_done = true; }
+            }
+        }
+        assert!(a_done);
+        assert_eq!(b_before_a_done, 0, "b produced tokens while a held its hinted slot");
+    }
+    /// Random requests, cancels, deletions and damage of files, clears: at the end no block is in use.
+    #[test]
+    fn review4_randomised_churn_leaks_no_block() {
+        let gguf = tiny("review4-churn", Arch::Qwen35);
+        let dir = std::env::temp_dir().join(format!("fllm-review4-churn-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut rt = runtime_with_state_disk(&gguf, &dir);
+        let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next = move || { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; seed };
+        let prompts: Vec<Vec<i64>> = (1..=4).map(|s| prompt(s, 70, 100)).collect();
+        let folder = rt.kv_tier_dir().unwrap();
+        for round in 0..60u64 {
+            match next() % 5 {
+                0 => {
+                    let p = prompts[(next() % 4) as usize].clone();
+                    let id = format!("r{round}");
+                    let _ = rt.submit_with_sampling(id.clone(), p, 6, SamplingParams { ignore_eos: true, timeout_secs: Some(0.001), ..Default::default() });
+                    for _ in 0..3 { let _ = rt.step(); }
+                    let _ = rt.cancel_request(&id);
+                }
+                1 => {
+                    for (hash, _, _) in rt.kv_tier_state_entries() {
+                        let path = folder.join(format!("{hash:016x}.state"));
+                        if next() % 2 == 0 { let _ = std::fs::remove_file(&path); } else { let _ = std::fs::write(&path, b"damaged"); }
+                    }
+                }
+                2 => { let _ = rt.clear_prefix_cache(); }
+                3 => {
+                    let p = prompts[(next() % 4) as usize].clone();
+                    one(&mut rt, &p, 4, None);
+                }
+                _ => {
+                    for _ in 0..4 { let _ = rt.step(); }
+                    let _ = rt.expire_requests();
+                }
+            }
+        }
+        for _ in 0..50 { let _ = rt.expire_requests(); let _ = rt.step(); }
+        for id in rt.active_request_ids() { let _ = rt.cancel_request(&id); }
+        assert_eq!(lost_blocks(&mut rt), 0, "blocks in use at rest after randomised churn");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    /// A request that waits for its busy slot holds up nobody else.
+    #[test]
+    fn a_request_waiting_for_its_slot_lets_the_others_pass() {
+        let gguf = tiny("slot-pass", Arch::Qwen35);
+        let mut rt = runtime(&gguf);
+        for (i, (id, hint)) in [("a", Some(2)), ("b", Some(2)), ("c", None)].into_iter().enumerate() {
+            rt.submit_with_sampling(id.into(), prompt(i as i64 + 1, 20, 100), 12, SamplingParams { ignore_eos: true, slot_hint: hint, ..Default::default() }).unwrap();
+        }
+        let mut finished = Vec::new();
+        let mut c_beside_a = false;
+        for _ in 0..80 {
+            for e in rt.step().unwrap() {
+                c_beside_a |= e.request_id == "c" && !finished.contains(&"a".to_owned());
+                if e.request_finished { finished.push(e.request_id); }
+            }
+        }
+        assert!(c_beside_a, "c waited although three slots were free");
+        assert_eq!(finished.len(), 3, "{finished:?}");
+    }
+    /// Without `id_slot` the slot that rests longest is next, so the prompt a slot holds stays there as long as possible.
+    #[test]
+    fn requests_one_after_the_other_use_all_slots() {
+        let gguf = tiny("slot-turns", Arch::Qwen35);
+        let mut rt = runtime(&gguf);
+        let mut slots = Vec::new();
+        for i in 0..6 { slots.push(one(&mut rt, &prompt(i + 1, 20, 100), 2, None)[0].1.unwrap()); }
+        assert_eq!(slots, [0, 1, 2, 3, 0, 1]);
+    }
+    /// The end of the server waits for the writes and for nothing else: no step runs any more that would update the index.
+    #[test]
+    fn written_states_count_as_settled_without_another_step() {
+        let gguf = tiny("settle-end", Arch::Qwen35);
+        let dir = std::env::temp_dir().join(format!("fllm-settle-end-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut rt = runtime_with_state_disk(&gguf, &dir);
+        rt.submit_with_sampling("a".into(), prompt(1, 70, 100), 12, SamplingParams { ignore_eos: true, ..Default::default() }).unwrap();
+        // stop right after the step that hands over the first state
+        for _ in 0..40 {
+            rt.step().unwrap();
+            if rt.kv_tier_stats()["state_queued"].as_u64().unwrap_or(0) > 0 { break; }
+        }
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !rt.state_writes_settled() && std::time::Instant::now() < end { std::thread::sleep(std::time::Duration::from_millis(5)); }
+        assert!(rt.state_writes_settled(), "{}", rt.kv_tier_stats());
+        assert!(!rt.kv_tier_state_entries().is_empty(), "a state was written");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -79,6 +79,8 @@ struct Metrics {
     model_forward_ns: AtomicU64,
     slots_running: AtomicU64,
     slots_waiting: AtomicU64,
+    /// Slots a running sequence holds, written by the worker before each step: what `GET /slots` reports.
+    running_slots: std::sync::Mutex<Vec<usize>>,
     postprocess_ns: AtomicU64,
 }
 
@@ -136,6 +138,11 @@ struct AppState {
     pub(in crate::server) video_cache: Arc<std::sync::Mutex<crate::video_gen::VideoEngineCache>>,
     /// Live per-step progress and cancel handle for `/v1/videos/generations`.
     pub(in crate::server) video_job: Arc<api::media::VideoJobTracker>,
+    /// Directory of slot save/restore/erase (`--slot-save-path`), shared with the runtime.
+    slot_save_path: Option<std::path::PathBuf>,
+    /// The model has recurrent layers: only then are the share/boundary checkpoint hints computed (they are useless otherwise,
+    /// and computing them re-renders and re-tokenizes the whole history per chat request).
+    stateful: bool,
 }
 
 /// One row per requested position of every prompt, and the number of tokens the prompts shared.
@@ -196,6 +203,13 @@ enum WorkerCommand {
     /// `DELETE /admin/kv-tier`: drop every stored block.
     ClearKvTier {
         output: tokio::sync::oneshot::Sender<usize>,
+    },
+    /// `POST /slots/{id}?action=save|restore|erase`: save, restore or erase the prompt cache of one slot.
+    Slot {
+        slot: usize,
+        action: String,
+        filename: String,
+        output: tokio::sync::oneshot::Sender<Result<crate::runtime::SlotOutcome, String>>,
     },
 }
 
@@ -453,6 +467,8 @@ pub struct ServerConfig {
     pub reasoning_parser: Option<String>,
     /// Jump-forward decoding of grammar-constrained requests (`--no-jump-forward`, `FLLM_JUMP_FORWARD=off`).
     pub jump_forward: bool,
+    /// Directory of `POST /slots/{id}` save/restore/erase (`--slot-save-path`); `None`: the actions answer that they are off.
+    pub slot_save_path: Option<std::path::PathBuf>,
 }
 
 /// Temperature of an OpenAI-style request that sets none and whose model ships no `generation_config.json` sampling
@@ -517,6 +533,7 @@ fn build(runtime: &InferenceRuntime, tokenizer: TokenizerBundle, config: ServerC
         postprocess_ns: AtomicU64::new(0),
         slots_running: AtomicU64::new(0),
         slots_waiting: AtomicU64::new(0),
+        running_slots: std::sync::Mutex::new(Vec::new()),
     });
     server_metrics.observability.set_model_name(&config.model_name);
     let (worker_tx, worker_rx) = std_mpsc::channel::<WorkerCommand>();
@@ -609,6 +626,8 @@ fn build(runtime: &InferenceRuntime, tokenizer: TokenizerBundle, config: ServerC
             crate::video_gen::VideoEngineCache::from_runtime_backend(runtime.accelerator_backend()),
         )),
         video_job: Arc::new(api::media::VideoJobTracker::default()),
+        slot_save_path: config.slot_save_path.clone(),
+        stateful: runtime.model.is_stateful(),
     });
     let upload_limit = api::batches::max_upload_bytes();
     // the provider list follows the model FastFlowLM runs on an AMD NPU
@@ -844,6 +863,7 @@ pub fn serve(
         Ok(requests) => eprintln!("[fllm-rs] warm-up: {requests} synthetic requests in {:.1} s", started.elapsed().as_secs_f64()),
         Err(error) => tracing::warn!("warm-up skipped: {error}"),
     }
+    runtime.set_slot_dir(config.slot_save_path.clone());
     let Built { state, router, worker_rx, metrics, jump_forward } = build(&runtime, tokenizer, config)?;
     runtime.set_jump_forward(jump_forward);
     let ready = state.ready.clone();
@@ -1013,6 +1033,7 @@ fn run_worker_loop(
         metrics.observability.snapshot(running, waiting, free, total, hits);
         metrics.slots_running.store(running as u64, Ordering::Relaxed);
         metrics.slots_waiting.store(waiting as u64, Ordering::Relaxed);
+        *metrics.running_slots.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = runtime.running_slots();
         let cancelled = outputs
             .iter()
             .filter(|(_, output)| output.is_closed())
@@ -1038,6 +1059,23 @@ fn run_worker_loop(
                 }
                 Err(std_mpsc::RecvTimeoutError::Disconnected) => {
                     runtime.save_suffix_cache(std::time::Duration::ZERO);
+                    // a normal stop (SIGTERM/Ctrl+C through the HTTP shutdown) must not lose the queued state writes
+                    {
+                        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+                        let mut settled = false;
+                        while std::time::Instant::now() < deadline {
+                            if runtime.state_writes_settled() {
+                                settled = true;
+                                break;
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(50));
+                        }
+                        if settled {
+                            tracing::info!("state writes flushed on shutdown");
+                        } else {
+                            tracing::warn!("state writes still queued after 30 s on shutdown; the rest is lost");
+                        }
+                    }
                     break;
                 }
             }
@@ -1265,6 +1303,24 @@ fn accept_command(
         }
         WorkerCommand::ClearKvTier { output } => {
             let _ = output.send(runtime.clear_kv_tier());
+        }
+        WorkerCommand::Slot { slot, action, filename, output } => {
+            let result = catch_unwind(AssertUnwindSafe(|| -> Result<crate::runtime::SlotOutcome, String> {
+                match action.as_str() {
+                    "save" => {
+                        let (n_saved, n_written) = runtime.slot_save(slot, &filename)?;
+                        Ok(crate::runtime::SlotOutcome { n_tokens: n_saved, n_bytes: n_written })
+                    }
+                    "restore" => {
+                        let (n_restored, n_read) = runtime.slot_restore(slot, &filename)?;
+                        Ok(crate::runtime::SlotOutcome { n_tokens: n_restored, n_bytes: n_read })
+                    }
+                    "erase" => Ok(crate::runtime::SlotOutcome { n_tokens: runtime.slot_erase(slot)?, n_bytes: 0 }),
+                    other => Err(format!("invalid action '{other}'; use save, restore or erase")),
+                }
+            }))
+            .unwrap_or_else(|payload| Err(record_panic(metrics, "slot action", payload.as_ref())));
+            let _ = output.send(result);
         }
         WorkerCommand::PinPrefix { tokens, pin, output } => {
             let result = catch_unwind(AssertUnwindSafe(|| runtime.pin_prefix(&tokens, pin)))
@@ -2331,8 +2387,15 @@ async fn chat_completions(
         Err(error) => return api_error(StatusCode::BAD_REQUEST, &error),
     };
     reasoning.budget = thinking_budget;
-    let share_prefix = shared_head_tokens(&state, messages, head_tools, head_kwargs, &prompt_ids);
-    openai_generate(
+    let (share_prefix, boundary_prefix) = if state.stateful {
+        (
+            shared_head_tokens(&state, messages, head_tools.clone(), head_kwargs.clone(), &prompt_ids),
+            last_boundary_tokens(&state, messages, head_tools.clone(), head_kwargs.clone(), &prompt_ids),
+        )
+    } else {
+        (0, 0)
+    };
+    openai_generate_pp(
         state,
         headers,
         body,
@@ -2341,8 +2404,34 @@ async fn chat_completions(
         Some(reasoning),
         ImageOverrides::default(),
         share_prefix,
+        boundary_prefix,
     )
     .await
+}
+
+
+/// Token offset of the last block boundary before the last user message of a chat: everything before the content of that message is
+/// rendered again with a marker in its place, and what stands before the marker is tokenized. A model with recurrent layers keeps a
+/// state checkpoint at the last full block before that point (see `SamplingParams::boundary_prefix_tokens`), so that editing the last
+/// message of a long chat resumes there instead of at the shared start. The answer is that many tokens when they are the first tokens
+/// of the real prompt, else 0. A hint only; it never changes a result.
+fn last_boundary_tokens(
+    state: &AppState,
+    messages: &[Value],
+    tools: Option<Value>,
+    kwargs: Map<String, Value>,
+    prompt_ids: &[i64],
+) -> usize {
+    const MARKER: &str = "\u{1}fllm-boundary-marker\u{1}";
+    let Some(last_user) = messages.iter().rposition(|m| m.get("role").and_then(Value::as_str) == Some("user")) else { return 0 };
+    let mut probe = messages.to_vec();
+    probe[last_user]["content"] = Value::String(MARKER.to_owned());
+    probe.truncate(last_user + 1);
+    let Ok(rendered) = render_messages(state, Value::Array(probe), tools, Some(kwargs)) else { return 0 };
+    let Some(at) = rendered.find(MARKER) else { return 0 };
+    let Ok(head) = state.tokenizer.encode(&rendered[..at]) else { return 0 };
+    let head: Vec<i64> = head.into_iter().map(i64::from).collect();
+    if !head.is_empty() && prompt_ids.starts_with(&head) { head.len() } else { 0 }
 }
 
 /// How many tokens at the start of a chat prompt every conversation of this kind shares: everything the template writes before the content of
@@ -2725,6 +2814,7 @@ fn openai_sampling_controls(
     body: &Value,
     chat: bool,
     vocab: usize,
+    max_slots: usize,
     sampling: &mut crate::sampling::SamplingParams,
 ) -> Result<(), String> {
     let top = body
@@ -2755,6 +2845,22 @@ fn openai_sampling_controls(
             ),
         }
     };
+    if let Some(v) = body.get("id_slot").filter(|v| !v.is_null()) {
+        // llama.cpp: -1/absent lets the server assign a slot; a slot number outside 0..max_slots is refused (400)
+        // instead of growing the server with a slot nobody can address
+        let hint = v.as_i64().ok_or("id_slot must be an integer")?;
+        if hint >= 0 {
+            let slot = hint as usize;
+            if slot >= max_slots.max(1) {
+                return Err(format!("id_slot {slot} is out of range: this server has {} slots (0..{})", max_slots.max(1), max_slots.max(1)));
+            }
+            sampling.slot_hint = Some(slot);
+        } else if hint == -1 {
+            sampling.slot_hint = None;
+        } else {
+            return Err(format!("id_slot {hint} is out of range: use -1 for a server-assigned slot or 0..{}", max_slots.max(1)));
+        }
+    }
     if let Some(v) = body.get("min_tokens") {
         sampling.min_tokens = usize::try_from(
             v.as_u64()
@@ -2912,6 +3018,7 @@ struct OpenaiChoice {
     ids: Vec<u32>,
     probabilities: VisibleLogprobs,
     cached_tokens: usize,
+    id_slot: Option<usize>,
     reasoning_tokens: usize,
     filter: StopFilter,
     sent_reasoning: usize,
@@ -2928,6 +3035,7 @@ impl OpenaiChoice {
             ids: Vec::new(),
             probabilities: VisibleLogprobs::default(),
             cached_tokens: 0,
+            id_slot: None,
             reasoning_tokens: 0,
             filter: StopFilter::new(stops.to_vec()),
             sent_reasoning: 0,
@@ -2960,6 +3068,7 @@ fn priority_from_headers(headers: &HeaderMap) -> Result<Option<i32>, String> {
 fn truncate_prompt(
     prompt: &mut Vec<i64>,
     share_prefix: &mut usize,
+    boundary_prefix: &mut usize,
     body: &Value,
     max_context: usize,
 ) -> Result<bool, String> {
@@ -2991,10 +3100,12 @@ fn truncate_prompt(
     if side == "right" {
         prompt.truncate(limit);
         *share_prefix = (*share_prefix).min(prompt.len());
+        *boundary_prefix = (*boundary_prefix).min(prompt.len());
     } else {
         let drop_n = prompt.len() - limit;
         prompt.drain(..drop_n);
         *share_prefix = 0;
+        *boundary_prefix = 0;
     }
     Ok(true)
 }
@@ -3003,12 +3114,27 @@ fn truncate_prompt(
 async fn openai_generate(
     state: Arc<AppState>,
     headers: HeaderMap,
+    body: Value,
+    prompt: Vec<i64>,
+    is_chat: bool,
+    reasoning: Option<ReasoningSpec>,
+    images: ImageOverrides,
+    share_prefix: usize,
+) -> Response {
+    openai_generate_pp(state, headers, body, prompt, is_chat, reasoning, images, share_prefix, 0).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn openai_generate_pp(
+    state: Arc<AppState>,
+    headers: HeaderMap,
     mut body: Value,
     mut prompt: Vec<i64>,
     is_chat: bool,
     reasoning: Option<ReasoningSpec>,
     images: ImageOverrides,
     mut share_prefix: usize,
+    mut boundary_prefix: usize,
 ) -> Response {
     // a draining server takes no new inference work, on any route
     if let Some(refusal) = state.draining_response() {
@@ -3018,7 +3144,7 @@ async fn openai_generate(
         Ok(p) => p,
         Err(error) => return api_error(StatusCode::BAD_REQUEST, &error),
     };
-    let prompt_truncated = match truncate_prompt(&mut prompt, &mut share_prefix, &body, state.max_context) {
+    let prompt_truncated = match truncate_prompt(&mut prompt, &mut share_prefix, &mut boundary_prefix, &body, state.max_context) {
         Ok(t) => t,
         Err(error) => return api_error(StatusCode::BAD_REQUEST, &error),
     };
@@ -3179,8 +3305,9 @@ async fn openai_generate(
         sampling.priority = priority;
     }
     sampling.share_prefix_tokens = share_prefix;
+    sampling.boundary_prefix_tokens = boundary_prefix;
     if let Err(error) =
-        openai_sampling_controls(&body, is_chat, state.tokenizer.vocab_size(), &mut sampling)
+        openai_sampling_controls(&body, is_chat, state.tokenizer.vocab_size(), state.max_sequences, &mut sampling)
     {
         return api_error(StatusCode::BAD_REQUEST, &error);
     }
@@ -3431,6 +3558,7 @@ async fn openai_generate(
                         }
                         if choice_states[choice_index].done { continue; }
                         choice_states[choice_index].cached_tokens = choice_states[choice_index].cached_tokens.max(event.cached_prompt_tokens);
+                        choice_states[choice_index].id_slot = event.id_slot;
                         if logprobs_requested { choice_states[choice_index].probabilities.push(&state2, &event); }
                         choice_states[choice_index].ids.push(event.token_id as u32);
                         if !replayed {
@@ -3550,6 +3678,7 @@ async fn openai_generate(
                 continue;
             }
             current.cached_tokens = current.cached_tokens.max(event.cached_prompt_tokens);
+            current.id_slot = event.id_slot;
             if logprobs_requested {
                 current.probabilities.push(&state, &event);
             }
@@ -3644,8 +3773,12 @@ async fn openai_generate(
             }
             choices.push(choice);
         }
-        let payload = json!({"id":request_id,"object":if is_chat {"chat.completion"} else {"text_completion"},"created":created,"model":model,"service_tier":service_tier,"choices":choices,
+        let mut payload = json!({"id":request_id,"object":if is_chat {"chat.completion"} else {"text_completion"},"created":created,"model":model,"service_tier":service_tier,"choices":choices,
             "usage":openai_usage(prompt.len(), completion, cached, reasoning_count),"timings":rx.timings(prompt.len())});
+        // the slot is named only when the request held one (beam hypotheses and cache replays held none)
+        if let Some(slot) = choice_states.first().and_then(|c| c.id_slot) {
+            payload["id_slot"] = json!(slot);
+        }
         // remember the answer for an identical, deterministic request
         if !reasoning_budgeted {
             let text: String = choice_states.iter().map(|c| c.filter.text()).collect();
@@ -5058,6 +5191,7 @@ mod openai_field_tests {
             &json!({"logprobs":true,"top_logprobs":20,"min_tokens":2,"stop_token_ids":[1,2]}),
             true,
             8,
+            4,
             &mut p
         )
         .is_ok());
@@ -5068,7 +5202,16 @@ mod openai_field_tests {
             json!({"stop_token_ids":[8]}),
             json!({"ignore_eos":"yes"}),
         ] {
-            assert!(openai_sampling_controls(&body, true, 8, &mut p).is_err());
+            assert!(openai_sampling_controls(&body, true, 8, 4, &mut p).is_err());
+        }
+        // id_slot: -1 assigns, 0..4 pin, anything else (and anything below -1) is refused
+        let mut p = crate::sampling::SamplingParams::default();
+        assert!(openai_sampling_controls(&json!({"id_slot": -1}), false, 8, 4, &mut p).is_ok());
+        assert_eq!(p.slot_hint, None);
+        assert!(openai_sampling_controls(&json!({"id_slot": 3}), false, 8, 4, &mut p).is_ok());
+        assert_eq!(p.slot_hint, Some(3));
+        for body in [json!({"id_slot": 4}), json!({"id_slot": 1000}), json!({"id_slot": -2})] {
+            assert!(openai_sampling_controls(&body, false, 8, 4, &mut p).is_err(), "{body}");
         }
     }
     #[test]
@@ -5131,7 +5274,7 @@ mod openai_field_tests {
         assert_eq!(lp["top_logprobs"][2]["x"], -3.0);
         assert_eq!(lp["top_logprobs"][2]["y"], -0.5);
         let mut sampling = crate::sampling::SamplingParams::default();
-        assert!(openai_sampling_controls(&json!({"logprobs":6}), false, 8, &mut sampling).is_err());
+        assert!(openai_sampling_controls(&json!({"logprobs":6}), false, 8, 4, &mut sampling).is_err());
     }
     #[test]
     fn usage_details_are_bounded_by_totals() {

@@ -7,7 +7,10 @@
 //!
 //! Disk: off unless `FLLM_KV_DISK_DIR` names a directory. `FLLM_KV_DISK_BYTES` sets the budget (default 8 GiB); the least
 //! recently used file goes first. Layout: one file per block, named after the block's chain hash, with a small header so a
-//! truncated or foreign file is recognised and ignored rather than read as garbage KV.
+//! truncated or foreign file is recognised and ignored rather than read as garbage KV. Recurrent-state checkpoints live
+//! beside them (`<hash>.state`), in a versioned format with the model identity inside, under their own budget
+//! (`FLLM_STATE_DISK_BYTES`, default 2 GiB): a conversation of a model with recurrent layers then survives a restart through
+//! its state, not only through its KV blocks.
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::{Read, Write};
@@ -16,6 +19,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 const MAGIC: &[u8; 8] = b"FLLMKV02";
+/// Magic of a recurrent-state checkpoint file (`<chain hash>.state`), layout in `mem::state_disk`.
+pub const STATE_MAGIC: &[u8; 8] = b"FLLMST01";
+/// Format version of the state files: bump on any layout change; a file of another version is ignored.
+pub const STATE_FORMAT_VERSION: u32 = 1;
 const HEADER: usize = 8 + 8 + 8 + 8 + 4; // magic, payload length, hash, parent hash, token count
 
 /// Where spilled blocks live and how much room they may use.
@@ -31,6 +38,14 @@ pub struct KvTier {
     ram_max: u64,
     ram: Mutex<Ram>,
     ram_hits: AtomicU64,
+    /// Recurrent-state checkpoint files on disk: bytes in use and the budget (`FLLM_STATE_DISK_BYTES`, default 2 GiB; 0: off).
+    state_used: AtomicU64,
+    state_max: u64,
+    /// State-file writes the spill thread finished, and writes handed to it (tests wait for both to meet).
+    state_writes: AtomicU64,
+    state_queued: AtomicU64,
+    /// State writes the spill thread could not finish (the caller drops them from its index at once).
+    state_failed: AtomicU64,
     /// Writes that were handed to `spill` and have not returned yet (the spill thread is in the middle of one).
     spilling: AtomicU64,
     written: AtomicU64,
@@ -56,6 +71,11 @@ impl KvTier {
             ram_hits: AtomicU64::new(0),
             spilling: AtomicU64::new(0),
             written: AtomicU64::new(0),
+            state_used: AtomicU64::new(0),
+            state_max: 2 << 30,
+            state_writes: AtomicU64::new(0),
+            state_queued: AtomicU64::new(0),
+            state_failed: AtomicU64::new(0),
             prefetched: AtomicU64::new(0),
             prefetch_queue: Mutex::new(std::collections::VecDeque::new()),
             guard: Mutex::new(()),
@@ -76,7 +96,9 @@ impl KvTier {
             let _ = fs::create_dir_all(path);
         }
         let used = dir.as_deref().map(|path| dir_size(Path::new(path))).unwrap_or(0);
-        KvTier::new(dir.map(PathBuf::from), max_bytes, used, ram_max)
+        let mut tier = KvTier::new(dir.map(PathBuf::from), max_bytes, used, ram_max);
+        tier.state_max = std::env::var("FLLM_STATE_DISK_BYTES").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(2 << 30);
+        tier
     }
 
     /// A tier in a temporary directory, for tests.
@@ -102,8 +124,15 @@ impl KvTier {
             let dir = dir.join(name);
             let _ = fs::create_dir_all(&dir);
             self.used = AtomicU64::new(dir_size(&dir));
+            self.state_used = AtomicU64::new(dir_size_ext(&dir, "state"));
             self.dir = Some(dir);
         }
+        self
+    }
+
+    /// The same tier with a recurrent-state disk budget of `bytes` (0: no state files are written).
+    pub fn with_state_max(mut self, bytes: u64) -> KvTier {
+        self.state_max = bytes;
         self
     }
 
@@ -119,6 +148,164 @@ impl KvTier {
 
     fn file(&self, hash: u64) -> Option<PathBuf> {
         self.dir.as_ref().map(|dir| dir.join(format!("{hash:016x}.kv")))
+    }
+
+    fn state_file(&self, hash: u64) -> Option<PathBuf> {
+        self.dir.as_ref().map(|dir| dir.join(format!("{hash:016x}.state")))
+    }
+
+    /// The directory of this tier (its model-identity folder when one was set), for the state-checkpoint store.
+    pub fn dir(&self) -> Option<&Path> {
+        self.dir.as_deref()
+    }
+
+    /// Whether a recurrent-state checkpoint of `hash` is on disk.
+    pub fn has_state(&self, hash: u64) -> bool {
+        self.state_file(hash).is_some_and(|path| path.exists())
+    }
+
+    /// One state file's header fields without reading its payload (the restart listing reads headers only).
+    pub fn read_state_header(&self, hash: u64) -> Option<(String, usize, bool)> {
+        let path = self.state_file(hash)?;
+        let mut file = fs::File::open(&path).ok()?;
+        let mut head = Vec::<u8>::with_capacity(16 + 4096);
+        let mut chunk = [0u8; 4096];
+        loop {
+            use std::io::Read as _;
+            let n = file.read(&mut chunk).ok()?;
+            if n == 0 { break; }
+            head.extend_from_slice(&chunk[..n]);
+            if head.len() >= 16 {
+                let name_len = u32::from_le_bytes(head[12..16].try_into().ok()?) as usize;
+                if head.len() >= 16 + name_len + 25 { break; }
+            }
+            if head.len() > 16 + 65536 { break; }
+        }
+        crate::mem::state_disk::parse_header(&head, hash).ok()
+    }
+
+    /// Writes one recurrent-state checkpoint. A file larger than the budget alone is not written; the oldest state files go
+    /// first. Written under a temporary name and renamed, so a crash cannot leave a half file under a valid name.
+    /// Returns the hashes whose files were deleted to make room, so the caller can drop them from its index at once.
+    pub fn spill_state(&self, hash: u64, payload: &[u8]) -> Vec<u64> {
+        let evicted = self.spill_state_inner(hash, payload);
+        self.settle_state_write(hash, payload);
+        evicted
+    }
+
+    /// Handed one state write to the spill thread (its settle counter settles it, also on failure).
+    pub fn note_state_queued(&self) {
+        self.state_queued.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Whether every handed-over state write has settled (written, refused or failed): never waits for a write that failed.
+    pub fn state_writes_settled(&self) -> bool {
+        let done = self.state_writes.load(Ordering::SeqCst).saturating_add(self.state_failed.load(Ordering::SeqCst));
+        done >= self.state_queued.load(Ordering::SeqCst)
+    }
+
+    /// Settles one handed-over state write: written when the file is there, failed (and counted) when it is not.
+    fn settle_state_write(&self, hash: u64, payload: &[u8]) {
+        let ok = payload.len() as u64 <= self.state_max && self.state_max > 0 && self.state_file(hash).is_some_and(|path| path.exists());
+        if ok {
+            self.state_writes.fetch_add(1, Ordering::SeqCst);
+        } else {
+            self.state_failed.fetch_add(1, Ordering::SeqCst);
+            tracing::warn!("state checkpoint {hash:016x} could not be written to the disk tier");
+        }
+    }
+
+    fn spill_state_inner(&self, hash: u64, payload: &[u8]) -> Vec<u64> {
+        let Some(path) = self.state_file(hash) else { return Vec::new() };
+        if payload.len() as u64 > self.state_max || self.state_max == 0 {
+            return Vec::new();
+        }
+        let _guard = self.guard.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let evicted = self.make_room_state(payload.len() as u64);
+        let temporary = path.with_extension("state.part");
+        let written = fs::File::create(&temporary).and_then(|mut file| {
+            file.write_all(payload)?;
+            file.sync_data()
+        });
+        if written.is_err() {
+            let _ = fs::remove_file(&temporary);
+            return evicted;
+        }
+        if fs::rename(&temporary, &path).is_err() {
+            let _ = fs::remove_file(&temporary);
+            return evicted;
+        }
+        self.state_used.fetch_add(payload.len() as u64, Ordering::Relaxed);
+        evicted
+    }
+
+    /// Reads one recurrent-state checkpoint file whole. What is in it is the caller's to check (magic, version, identity).
+    pub fn load_state(&self, hash: u64) -> Option<Vec<u8>> {
+        let path = self.state_file(hash)?;
+        let buffer = fs::read(&path).ok()?;
+        let _ = filetime_now(&path);
+        Some(buffer)
+    }
+
+    /// Drops one recurrent-state checkpoint file.
+    pub fn forget_state_file(&self, hash: u64) {
+        if let Some(path) = self.state_file(hash) {
+            if let Ok(meta) = fs::metadata(&path) {
+                let _ = fs::remove_file(&path);
+                self.state_used.fetch_sub(meta.len().min(self.state_used.load(Ordering::Relaxed)), Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Every recurrent-state checkpoint file, oldest use first.
+    pub fn state_entries(&self) -> Vec<(u64, PathBuf)> {
+        let Some(dir) = self.dir.as_ref() else { return Vec::new() };
+        let mut found = Vec::new();
+        let Ok(read) = fs::read_dir(dir) else { return Vec::new() };
+        for entry in read.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("state") {
+                continue;
+            }
+            let Some(hash) = path.file_stem().and_then(|s| s.to_str()).and_then(|s| u64::from_str_radix(s, 16).ok()) else { continue };
+            found.push((hash, path));
+        }
+        found
+    }
+
+    fn make_room_state(&self, needed: u64) -> Vec<u64> {
+        let mut evicted = Vec::new();
+        let mut guard = 0;
+        while self.state_used.load(Ordering::Relaxed) + needed > self.state_max && guard < 100_000 {
+            guard += 1;
+            let Some((path, size)) = self.oldest_state_file() else { break };
+            let hash = path.file_stem().and_then(|s| s.to_str()).and_then(|s| u64::from_str_radix(s, 16).ok());
+            if fs::remove_file(&path).is_ok() {
+                self.state_used.fetch_sub(size.min(self.state_used.load(Ordering::Relaxed)), Ordering::Relaxed);
+                if let Some(hash) = hash { evicted.push(hash); }
+            } else {
+                break;
+            }
+        }
+        evicted
+    }
+
+    fn oldest_state_file(&self) -> Option<(PathBuf, u64)> {
+        let dir = self.dir.as_ref()?;
+        let mut oldest: Option<(std::time::SystemTime, PathBuf, u64)> = None;
+        for entry in fs::read_dir(dir).ok()?.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("state") {
+                continue;
+            }
+            let meta = entry.metadata().ok()?;
+            let modified = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+            let size = meta.len();
+            if oldest.as_ref().is_none_or(|(when, _, _)| modified < *when) {
+                oldest = Some((modified, path, size));
+            }
+        }
+        oldest.map(|(_, path, size)| (path, size))
     }
 
     /// What a stored block carries besides its KV.
@@ -367,11 +554,12 @@ impl KvTier {
         let mut removed = 0;
         for entry in read.flatten() {
             let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) == Some("kv") && fs::remove_file(&path).is_ok() {
+            if matches!(path.extension().and_then(|e| e.to_str()), Some("kv") | Some("state")) && fs::remove_file(&path).is_ok() {
                 removed += 1;
             }
         }
         self.used.store(0, Ordering::Relaxed);
+        self.state_used.store(0, Ordering::Relaxed);
         removed
     }
 
@@ -391,6 +579,11 @@ impl KvTier {
             "ram_hits": self.ram_hits.load(Ordering::Relaxed),
             "prefetched_blocks": self.prefetched.load(Ordering::Relaxed),
             "prefetch_pending": self.prefetch_pending(),
+            "state_max_bytes": self.state_max,
+            "state_used_bytes": self.state_used.load(Ordering::Relaxed),
+            "state_queued": self.state_queued.load(Ordering::Relaxed),
+            "state_writes": self.state_writes.load(Ordering::Relaxed),
+            "state_failed": self.state_failed.load(Ordering::Relaxed),
         })
     }
 }
@@ -543,6 +736,18 @@ fn parse(buffer: &[u8], hash: u64) -> Option<(Stored, &[u8])> {
         tokens.push(i64::from_le_bytes(buffer[start..start + 8].try_into().ok()?));
     }
     Some((Stored { hash, parent, tokens }, &buffer[tokens_end..]))
+}
+
+fn dir_size_ext(dir: &Path, ext: &str) -> u64 {
+    fs::read_dir(dir)
+        .map(|entries| {
+            entries
+                .flatten()
+                .filter(|entry| entry.path().extension().and_then(|e| e.to_str()) == Some(ext))
+                .filter_map(|entry| entry.metadata().ok().map(|meta| meta.len()))
+                .sum()
+        })
+        .unwrap_or(0)
 }
 
 fn dir_size(dir: &Path) -> u64 {
@@ -815,5 +1020,24 @@ mod tests {
         assert!(!ram_only.prefetch_possible());
         assert_eq!(ram_only.request_prefetch(&[1]), 0, "no folder to read from");
         assert!(!ram_only.prefetch_next());
+    }
+    #[test]
+    fn a_failed_state_write_settles_and_is_counted() {
+        let tier = KvTier::at(temporary("state-fail"), 1 << 20).with_state_max(16);
+        tier.note_state_queued();
+        let _ = tier.spill_state(7, &[0u8; 64]);
+        assert!(tier.state_writes_settled(), "a refused write must not wait for ever");
+        assert_eq!(tier.stats()["state_failed"], 1);
+        assert_eq!(tier.stats()["state_writes"], 0);
+    }
+
+    #[test]
+    fn a_written_state_settles_as_written() {
+        let tier = KvTier::at(temporary("state-ok"), 1 << 20);
+        tier.note_state_queued();
+        let _ = tier.spill_state(9, b"state bytes");
+        assert!(tier.state_writes_settled());
+        assert_eq!(tier.stats()["state_writes"], 1);
+        assert_eq!(tier.stats()["state_failed"], 0);
     }
 }

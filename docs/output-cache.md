@@ -41,6 +41,18 @@ With `FLLM_CACHE_SCOPE=tenant` the namespace is the `user` field of the request.
 
 A hit answers with the OpenAI shape and one extra object, `fllm_cache: {hit: true, stored_at}`.
 
+## Checkpoints of a recurrent state, and slot files
+
+A model with recurrent layers (Qwen3.5, Qwen3-Next, LFM2, Mamba, RWKV hybrids) cannot reuse a prompt start through KV blocks alone: the state at the end of the shared start has to be copied out. The scheduler keeps such checkpoints at the shared start a request announces, at the last block boundary before the last user message of a chat (so editing it resumes there), spread through a very long prompt, one chunk before the end of the prompt, and at the end of the prompt. Eviction under the memory budget (`FLLM_STATE_CACHE`) keeps the longest, most recently used ones, which leaves a useful spread of one long prompt instead of only its oldest end. Checkpoints only split prompt chunks at whole block boundaries, and only in prompts longer than one chunk for the spread and near-tail ones, so a short prompt keeps its single chunk.
+
+With a KV disk tier configured (`FLLM_KV_DISK_DIR`), the exact state of an unsalted checkpoint is also written beside its KV blocks (own budget `FLLM_STATE_DISK_BYTES`, default 2 GiB, versioned format with the model identity inside). After a restart the next prompt that starts like an earlier one restores the state from disk instead of reading the history again; a damaged or foreign file is ignored with a log line and the prompt is read in full. Checkpoints of requests with a `cache_salt` are never written: the salt is not known after a restart, and a file would name a tenant's prompt length.
+
+`POST /slots/{id}?action=save|restore|erase` with `{"filename": "..."}` saves the prompt cache of a slot (its KV blocks, and for a recurrent model its state checkpoint at the end of the prompt) to a file in the directory of `--slot-save-path`, in the llama.cpp request and answer shape (`id_slot`, `filename`, `n_saved`/`n_restored`/`n_erased`, `n_written`/`n_read`, `timings`). Without `--slot-save-path` the actions answer that they are off. The filename must be a plain file name without path separators. A prompt read under a `cache_salt` cannot be saved, and a file of another model or KV layout is refused by name.
+
+With the boundary checkpoint the tokens read again are the edited last message plus the block remainder, and a restore moves one state (from RAM, a copy; from disk, one file read) instead of the whole prompt. The floor of a continued chat is reading only the tokens that changed plus one state copy. On LFM2-350M Q8_0 (release, CPU, three alternating rounds against the previous build): a short edited last message 0.14-0.23 s against 3.7-3.9 s, a long one 0.79-1.02 s against 4.2-4.7 s, and a cold 6000-word prompt 22.7 s on both.
+
+A slot is assigned when a request is admitted: the `id_slot` a request names when that slot is free, otherwise a free slot (a busy hinted slot waits behind the running request, as in llama.cpp). The answer names the slot the request really ran on, and `GET /slots` shows the same; beam hypotheses and output-cache replays held no slot and name none. An `id_slot` outside `0..max_seqs` is refused (400) instead of growing the server.
+
 ## What it is not
 
 It is not a semantic cache: only the *same* request is a hit. Near-duplicate questions are the domain of the prefix cache

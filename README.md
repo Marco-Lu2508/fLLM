@@ -252,7 +252,7 @@ not a repeated benchmark or an AMD/multi-GPU result.
   (several decode rounds per scheduler round, off by default and CPU only until it is verified elsewhere) and
   jump-forward decoding for grammar-constrained requests (text identical to token-by-token decoding; large gains
   only with compact JSON schemas). The prefix cache grows while an answer is generated, so the next turn of a conversation finds the
-  previous answer in it (98 % of a five-turn prompt came from the cache in a measurement on a small model), and `cache_salt` /
+  previous answer in it (98 % of a five-turn prompt came from the cache in a measurement on a small model); models with recurrent layers keep state checkpoints at the shared start, before the last user message and spread through long prompts, on the KV disk tier across a restart, and `POST /slots/{id}` saves and restores a slot prompt cache (`--slot-save-path`), and `cache_salt` /
   `FLLM_PREFIX_SALT` keep the blocks of different callers apart. Optional: prompt blocks saved on disk (`FLLM_KV_DISK_DIR`; read back at
   the start, so a restart serves a long prefix from the disk, and while the server runs for a prefix the cache dropped under memory
   pressure: 0.44 s instead of 4.18 s for a 568-token prompt on a small model, [docs/dev/kv-disk-tier.md](docs/dev/kv-disk-tier.md)) and an output cache for repeated deterministic requests, streamed ones

@@ -59,6 +59,9 @@ pub struct Sequence {
     pub adaptive: crate::speculative::AdaptiveDraft,
     /// Order of arrival in the scheduler (ties of equal priority are served first come, first served).
     pub arrival: u64,
+    /// Slot this sequence runs on, assigned when it is admitted (`None` while it waits or is preempted). The number `POST /slots/{id}` and completion answers use, so a client can address
+    /// the slot of its request.
+    pub assigned_slot: Option<usize>,
     pub enqueued: std::time::Instant,
     /// The request is aborted when it has not finished by then.
     pub deadline: Option<std::time::Instant>,
@@ -69,8 +72,9 @@ pub struct Sequence {
     /// forward pass (the decoder keeps the state under the id of the first block, so that block must belong to this sequence alone).
     pub state_restore: Option<(u64, i64, i64)>,
     /// A model with recurrent layers: the block boundaries (tokens, chain hash; ascending) at which the state of this prompt is worth keeping:
-    /// the end of the shared start the request announced (`share_prefix_tokens`) and the end of the prompt. The scheduler ends a prompt chunk
-    /// exactly on each, and the runtime copies the state out when the chunk is done.
+    /// the end of the shared start the request announced (`share_prefix_tokens`), the last block boundary before the last user message
+    /// (`boundary_prefix_tokens`), spread ones in a very long prompt, one near the end of the prompt, and the end of the prompt. The scheduler
+    /// ends a prompt chunk exactly on each, and the runtime copies the state out when the chunk is done.
     pub ckpt_targets: Vec<(usize, u64)>,
     ngram_index: Option<HashMap<Vec<i64>, Vec<usize>>>,
     ngram_upto: usize,
@@ -126,6 +130,7 @@ impl Sequence {
             prefix_salt: 0,
             adaptive: crate::speculative::AdaptiveDraft::new(1, 16),
             arrival: 0,
+            assigned_slot: None,
             enqueued: std::time::Instant::now(),
             deadline: None,
             swapped_blocks: 0,
@@ -285,11 +290,19 @@ pub struct Scheduler {
     /// State checkpoints the runtime holds: chain hash of the tokens before the checkpoint -> number of tokens. The scheduler decides with
     /// this index at admission (how much of a prompt can be skipped); the runtime keeps the snapshots themselves.
     pub ckpt_index: HashMap<u64, usize>,
+    /// Checkpoints the runtime holds on the disk tier (chain hash -> tokens): admission may restore one from there, and only there
+    /// when the RAM copy was evicted. Salted checkpoints are never in this index.
+    pub ckpt_disk: HashMap<u64, usize>,
     /// Checkpoints to take now: a prompt chunk ended on the boundary a sequence asked for. Drained by the runtime (sequence, hash, tokens).
     ckpt_wanted: Vec<(i64, u64, usize)>,
     /// Prompts that started from a state checkpoint, and the prompt tokens they did not read again because of it.
     pub state_cache_hits: u64,
     pub state_cache_tokens: u64,
+    /// Slots a running sequence holds (`assigned_slot` is mirrored here for the admission check).
+    slots_in_use: std::collections::HashSet<usize>,
+    /// When each slot was given back, as a counter: the free slot that rests longest is taken next.
+    slot_released: std::collections::HashMap<usize, u64>,
+    slot_releases: u64,
 }
 
 /// Swap work for the KV pool's owner (see `Scheduler::take_swaps`).
@@ -327,9 +340,13 @@ impl Scheduler {
             dropped_swaps: Vec::new(),
             swap_used: 0,
             ckpt_index: HashMap::new(),
+            ckpt_disk: HashMap::new(),
             ckpt_wanted: Vec::new(),
             state_cache_hits: 0,
             state_cache_tokens: 0,
+            slots_in_use: std::collections::HashSet::new(),
+            slot_released: std::collections::HashMap::new(),
+            slot_releases: 0,
         }
     }
     pub fn add_request(&mut self, req_id: String, sequences: Vec<Sequence>) {
@@ -559,7 +576,7 @@ impl Scheduler {
             // A model with recurrent layers can skip a prompt start only where it has a checkpoint of its state: the longest block boundary
             // whose chain hash is in the index. Its KV blocks (the attention layers of a hybrid model) must all still be in the prefix cache.
             let limit = if self.cfg.state_checkpoints {
-                (1..=n_full).rev().find(|&k| self.ckpt_index.get(&hashes[k - 1]) == Some(&(k * self.cfg.block_size))).unwrap_or(0)
+                (1..=n_full).rev().find(|&k| self.ckpt_index.get(&hashes[k - 1]) == Some(&(k * self.cfg.block_size)) || self.ckpt_disk.get(&hashes[k - 1]) == Some(&(k * self.cfg.block_size))).unwrap_or(0)
             } else {
                 n_full
             };
@@ -617,19 +634,39 @@ impl Scheduler {
         self.prefix_cache_hits += u64::from(reused > 0);
         seq.state_restore = restore;
         seq.ckpt_targets.clear();
-        if restore.is_some() {
-            self.state_cache_hits += 1;
-            self.state_cache_tokens += (reused * self.cfg.block_size) as u64;
-        }
-        // keep the state at the end of the shared start the request announced and at the end of this prompt (its last full block), for the
-        // next prompt that starts the same way
+        // counted by the runtime when the restore actually happens (`note_state_restored`): an admitted checkpoint whose
+        // file turns out to be gone is a full read, not a hit
+        // keep the state at well placed boundaries of this prompt, for the next prompt that starts the same way: the shared start and the
+        // boundary before the last user message (a chat whose last message was edited resumes there), spread ones in a very long prompt,
+        // one near the end of the prompt (a branch that diverges just before the end keeps almost everything), and the end of the prompt
         if self.cfg.state_checkpoints && self.cfg.prefix_cache && !has_media && n_full > 0 {
             let shared_blocks = (seq.sampling.share_prefix_tokens / self.cfg.block_size).min(n_full);
-            for blocks in [shared_blocks, n_full] {
+            let boundary_blocks = (seq.sampling.boundary_prefix_tokens / self.cfg.block_size).min(n_full);
+            let mut wanted: Vec<usize> = vec![shared_blocks, boundary_blocks, n_full];
+            // In a prompt longer than one chunk, two more kinds of boundaries are worth keeping, and in a shorter prompt neither is: it
+            // fits in one chunk already, so a target inside it would only split that chunk for a checkpoint nothing can branch from
+            // before the end checkpoint.
+            let chunk_blocks = self.cfg.max_num_batched_tokens.div_ceil(self.cfg.block_size).max(1);
+            if n_full > chunk_blocks {
+                // the first block boundary inside one chunk of the end of the prompt (the Strata prompt-cache-tail rule): the last full
+                // block minus the blocks of one chunk, so a branch that diverges in the last chunk resumes one chunk before the end
+                wanted.push(n_full - chunk_blocks);
+                // spread: checkpoints at the last blocks of the 1/2, 1/4, 3/4, 1/8, 3/8, 5/8 and 7/8 fractions, so that a branch anywhere
+                // reuses most of the prompt instead of falling back to the shared start. Whole blocks only.
+                if n_full >= 8 {
+                    for (num, den) in [(1usize, 2usize), (1, 4), (3, 4), (1, 8), (3, 8), (5, 8), (7, 8)] {
+                        wanted.push((n_full * num / den).max(1));
+                    }
+                }
+            }
+            wanted.sort_unstable();
+            wanted.dedup();
+            for blocks in wanted {
                 let boundary = blocks * self.cfg.block_size;
                 if blocks > 0
                     && seq.num_computed < boundary
                     && !self.ckpt_index.contains_key(&hashes[blocks - 1])
+                    && !self.ckpt_disk.contains_key(&hashes[blocks - 1])
                     && seq.ckpt_targets.last().is_none_or(|(b, _)| *b < boundary)
                 {
                     seq.ckpt_targets.push((boundary, hashes[blocks - 1]));
@@ -663,10 +700,18 @@ impl Scheduler {
         }
         ids
     }
+    /// Whether the request asked for a slot (`id_slot`) that another request runs on. It waits for that one, as in llama.cpp,
+    /// and the requests behind it go first.
+    fn waits_for_its_slot(&self, sid: i64) -> bool {
+        self.sequences.get(&sid).and_then(|s| s.sampling.slot_hint).is_some_and(|slot| self.slots_in_use.contains(&slot))
+    }
+
     fn pick_waiting(&self) -> Option<i64> {
         match self.cfg.policy {
-            SchedulingPolicy::Fcfs => self.waiting.front().copied(),
-            SchedulingPolicy::Priority => self.waiting.iter().copied().min_by_key(|sid| self.key(*sid)),
+            SchedulingPolicy::Fcfs => self.waiting.iter().copied().find(|sid| !self.waits_for_its_slot(*sid)),
+            SchedulingPolicy::Priority => {
+                self.waiting.iter().copied().filter(|sid| !self.waits_for_its_slot(*sid)).min_by_key(|sid| self.key(*sid))
+            }
         }
     }
     /// The sequence to preempt for `needy`: the last arrival under FCFS, the worst-priority newest sequence otherwise.
@@ -682,6 +727,54 @@ impl Scheduler {
                 .unwrap_or(needy),
         }
     }
+    /// The slot the next admitted sequence gets: its `id_slot` hint when that slot is free, otherwise the least recently
+    /// used slot that is free (llama.cpp picks an empty, then the least recently used, free slot; a busy hinted slot
+    /// defers the task there, here the request waits behind the running one instead of sharing its slot).
+    /// `None` when every slot is busy.
+    fn free_slot_for(&self, sid: i64) -> Option<usize> {
+        let total = self.cfg.max_num_seqs.max(1);
+        let hint = self.sequences.get(&sid).and_then(|s| s.sampling.slot_hint).filter(|h| *h < total);
+        if let Some(h) = hint {
+            if !self.slots_in_use.contains(&h) {
+                return Some(h);
+            }
+        }
+        (0..total)
+            .filter(|slot| !self.slots_in_use.contains(slot))
+            .min_by_key(|slot| (self.slot_released.get(slot).copied().unwrap_or(0), *slot))
+    }
+
+    /// Gives the slot of `sid` back (preemption, finish, cancel): the one place that frees it.
+    fn release_slot(&mut self, sid: i64) {
+        let slot = self.sequences.get_mut(&sid).and_then(|seq| seq.assigned_slot.take());
+        if let Some(seq) = self.sequences.get_mut(&sid) {
+            seq.state_restore = None;
+        }
+        if let Some(slot) = slot {
+            let still_used = self.sequences.values().any(|s| s.assigned_slot == Some(slot));
+            if !still_used {
+                self.slots_in_use.remove(&slot);
+                self.slot_releases += 1;
+                self.slot_released.insert(slot, self.slot_releases);
+            }
+        }
+    }
+
+    /// Drops a pending state restore and gives the shared first block back: the one place that settles
+    /// `(hash, shared, own)` on every way out that is not the restore itself. After admission the sequence's table
+    /// holds the private `own` block in place of the shared one, so the shared reference is unclaimed here.
+    /// Returns `Err` only from the block allocator.
+    pub fn abandon_state_restore(&mut self, sid: i64) -> Result<(), SchedulerError> {
+        let shared = self.sequences.get(&sid).and_then(|s| s.state_restore).map(|(_, shared, _)| shared);
+        if let Some(seq) = self.sequences.get_mut(&sid) {
+            seq.state_restore = None;
+        }
+        if let Some(shared) = shared {
+            self.bm.allocator.dec_ref(shared)?;
+        }
+        Ok(())
+    }
+
     fn admit_waiting(&mut self) -> Result<(), SchedulerError> {
         while let Some(sid) = self.pick_waiting() {
             if self.running.len() >= self.cfg.max_num_seqs {
@@ -714,8 +807,14 @@ impl Scheduler {
             if let Some(position) = self.waiting.iter().position(|x| *x == sid) {
                 self.waiting.remove(position);
             }
+            // assign the slot at admission: a free hinted slot, otherwise a free one (see `free_slot_for`)
+            let slot = self.free_slot_for(sid);
             let seq = self.sequences.get_mut(&sid).unwrap();
             seq.state = "running".into();
+            seq.assigned_slot = slot;
+            if let Some(slot) = slot {
+                self.slots_in_use.insert(slot);
+            }
             self.wait_times.push(seq.enqueued.elapsed().as_secs_f64());
             self.running.push(sid);
         }
@@ -940,6 +1039,7 @@ impl Scheduler {
     /// Empties the prefix cache and gives the blocks back to the allocator. Returns how many entries were dropped.
     pub fn clear_prefix_cache(&mut self) -> Result<usize, SchedulerError> {
         self.ckpt_index.clear();
+        self.ckpt_disk.clear();
         let Some(pc) = self.pc.as_mut() else {
             return Ok(0);
         };
@@ -957,6 +1057,9 @@ impl Scheduler {
     }
 
     fn preempt(&mut self, sid: i64) -> Result<(), SchedulerError> {
+        // a preemption between admission and the state restore gives the shared block back here, not later
+        self.abandon_state_restore(sid)?;
+        self.release_slot(sid);
         let seq = self.sequences.get_mut(&sid).unwrap();
         seq.preempted = true;
         self.preemptions += 1;
@@ -1021,9 +1124,63 @@ impl Scheduler {
     pub fn note_checkpoint(&mut self, hash: u64, tokens: usize) {
         self.ckpt_index.insert(hash, tokens);
     }
-    /// The runtime dropped a checkpoint.
+
+    /// Restarts a sequence whose state restore cannot be carried out (its checkpoint file is gone or broken) as a full read:
+    /// shared blocks are given back, the progress counters go to zero and the sequence waits for re-admission, where admission
+    /// will simply not find the checkpoint any more. Returns `Err` only for scheduler-internal failures.
+    pub fn reset_sequence_full_read(&mut self, sid: i64) -> Result<(), SchedulerError> {
+        // the shared first block is not in the table (admission replaced it by the private copy): give it back
+        // through the one place that settles a pending restore, before the table is dropped
+        self.abandon_state_restore(sid)?;
+        self.release_slot(sid);
+        // drop the table (shared claimed blocks return to the cache's reference count through drop_table's path)
+        self.bm.drop_table(sid)?;
+        let seq = self.sequences.get_mut(&sid).unwrap();
+        seq.state_restore = None;
+        seq.num_computed = 0;
+        seq.cached_prompt_tokens = 0;
+        seq.blocks.clear();
+        seq.block_hashes.clear();
+        seq.last_inserted_full_blocks = 0;
+        seq.ckpt_targets.clear();
+        seq.preempted = true;
+        seq.state = "waiting".into();
+        seq.prefill_target = seq.num_tokens();
+        self.next_offset.remove(&sid);
+        if let Some(i) = self.running.iter().position(|x| *x == sid) {
+            self.running.remove(i);
+        }
+        if !self.waiting.contains(&sid) {
+            self.waiting.push_front(sid);
+        }
+        Ok(())
+    }
+
+    /// The runtime restored a checkpoint of `tokens` tokens for this sequence: count the hit and the tokens not read again.
+    pub fn note_state_restored(&mut self, tokens: usize) {
+        self.state_cache_hits += 1;
+        self.state_cache_tokens += tokens as u64;
+    }
+
+    /// The runtime dropped a checkpoint from RAM (its disk copy, if any, stays and keeps its index entry).
     pub fn forget_checkpoint(&mut self, hash: u64) {
         self.ckpt_index.remove(&hash);
+    }
+    /// The runtime holds a checkpoint on the disk tier now.
+    pub fn note_checkpoint_on_disk(&mut self, hash: u64, tokens: usize) {
+        self.ckpt_disk.insert(hash, tokens);
+    }
+    /// The runtime dropped a checkpoint from the disk tier.
+    pub fn forget_checkpoint_on_disk(&mut self, hash: u64) {
+        self.ckpt_disk.remove(&hash);
+        self.ckpt_index.remove(&hash);
+    }
+    /// Registers the checkpoints a fresh runtime found on the disk tier (chain hash -> tokens), so its first prompts can restore
+    /// them. Only entries whose KV blocks are also coming back (the warm-up registered them) are usable; admission checks that.
+    pub fn note_disk_checkpoints(&mut self, entries: &[(u64, usize)]) {
+        for &(hash, tokens) in entries {
+            self.ckpt_disk.insert(hash, tokens);
+        }
     }
     pub fn commit_decode(&mut self, sid: i64) -> Result<(), SchedulerError> {
         let nt = self.sequences[&sid].num_tokens();
@@ -1147,6 +1304,11 @@ impl Scheduler {
         Ok(())
     }
     pub fn finish(&mut self, sid: i64) {
+        // a sequence that leaves with a restore still pending (cancelled, timed out) gives the shared block back here
+        if self.sequences.get(&sid).is_some_and(|s| s.state_restore.is_some()) {
+            let _ = self.abandon_state_restore(sid);
+        }
+        self.release_slot(sid);
         if let Some(s) = self.sequences.get_mut(&sid) {
             s.state = "finished".into()
         }

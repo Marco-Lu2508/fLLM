@@ -7,8 +7,10 @@
 //! boundary (the KV blocks of the attention layers of a hybrid model come from the prefix cache up to the same point) and is keyed by the chain
 //! hash of the tokens before it, which includes the deployment seed and the `cache_salt` of the request, so two tenants never share one.
 //!
-//! The checkpoints live in host memory under a byte budget; the least recently used one goes first. A checkpoint of Qwen3.5-9B is about
-//! 100 MiB (the 16 sequence slots of the model take 1.6 GiB), so the default budget holds a handful: one per conversation that is still open.
+//! The checkpoints live in host memory under a byte budget. Eviction keeps a useful spread: a checkpoint that covers a long prefix of
+//! its prompt is worth more (a successor prompt re-reads only what is after it), and among checkpoints of one prompt the ones of a
+//! geometrically thinned ladder near the end are worth more than a dense cluster, so a branch anywhere still finds a nearby start. A
+//! checkpoint of Qwen3.5-9B is about 100 MiB (the 16 sequence slots of the model take 1.6 GiB), so the default budget holds a handful: one per conversation that is still open.
 
 use std::collections::HashMap;
 
@@ -78,6 +80,7 @@ struct Entry<S> {
     tokens: usize,
     bytes: usize,
     used: u64,
+    group: u64,
 }
 
 /// The checkpoints. `S` is the snapshot type (`SequenceSnapshot` in the runtime; a small stand-in in the tests).
@@ -86,6 +89,11 @@ pub struct StateCheckpoints<S> {
     bytes: usize,
     budget: u64,
     clock: u64,
+    /// Bytes per conversation group, for the share bound.
+    group_bytes: HashMap<u64, usize>,
+    /// Group of the last ungrouped insert and its token count (a ladder of one prompt arrives with increasing tokens).
+    last_group: u64,
+    last_tokens: usize,
     pub hits: u64,
     pub stored: u64,
     pub evicted: u64,
@@ -93,7 +101,7 @@ pub struct StateCheckpoints<S> {
 
 impl<S: Clone> StateCheckpoints<S> {
     pub fn new(budget: u64) -> Self {
-        StateCheckpoints { map: HashMap::new(), bytes: 0, budget, clock: 0, hits: 0, stored: 0, evicted: 0 }
+        StateCheckpoints { map: HashMap::new(), bytes: 0, budget, clock: 0, group_bytes: HashMap::new(), last_group: 0, last_tokens: 0, hits: 0, stored: 0, evicted: 0 }
     }
 
     pub fn len(&self) -> usize {
@@ -116,26 +124,102 @@ impl<S: Clone> StateCheckpoints<S> {
         self.map.contains_key(&hash)
     }
 
-    /// Stores a checkpoint and returns the hashes that had to go to stay inside the budget. The newest one always stays, even when it alone
-    /// is larger than the budget (a budget smaller than one state would otherwise make the feature a no-op without saying so).
+    /// The share of the budget one conversation (one prompt chain) may hold at most: a quarter. A long prompt's spread goes
+    /// first; the newest end/boundary checkpoint of every other chat goes last.
+    const GROUP_SHARE: u64 = 4;
+
+    /// Stores a checkpoint and returns the hashes that had to go. Eviction order: (1) checkpoints of a group over its share,
+    /// shortest first; (2) the oldest group with more than one checkpoint, its shortest; (3) the globally oldest. The newest
+    /// checkpoint always stays, even when it alone exceeds the budget.
     pub fn insert(&mut self, hash: u64, tokens: usize, bytes: usize, snapshot: S) -> Vec<u64> {
         self.clock += 1;
+        // ungrouped callers: a checkpoint covering more than the previous one belongs to the same prompt's ladder,
+        // anything else starts a new group (the runtime passes the real group through `insert_grouped`)
+        let group = if tokens > self.last_tokens && self.map.contains_key(&self.last_group) || (tokens > self.last_tokens && self.last_tokens > 0) {
+            self.last_group
+        } else {
+            hash
+        };
+        self.last_group = group;
+        self.last_tokens = tokens;
+        self.insert_inner(hash, group, tokens, bytes, snapshot)
+    }
+
+    /// Stores a checkpoint of conversation `group` (its chain identity): the per-prompt share bound applies to the group.
+    pub fn insert_grouped(&mut self, hash: u64, group: u64, tokens: usize, bytes: usize, snapshot: S) -> Vec<u64> {
+        self.clock += 1;
+        self.last_group = group;
+        self.last_tokens = tokens;
+        self.insert_inner(hash, group, tokens, bytes, snapshot)
+    }
+
+    fn insert_inner(&mut self, hash: u64, group: u64, tokens: usize, bytes: usize, snapshot: S) -> Vec<u64> {
         if let Some(old) = self.map.remove(&hash) {
             self.bytes -= old.bytes;
+            *self.group_bytes.entry(old.group).or_default() -= old.bytes;
         }
-        self.map.insert(hash, Entry { snapshot, tokens, bytes, used: self.clock });
+        self.map.insert(hash, Entry { snapshot, tokens, bytes, used: self.clock, group });
         self.bytes += bytes;
+        *self.group_bytes.entry(group).or_default() += bytes;
         self.stored += 1;
         let mut dropped = Vec::new();
+        let share = (self.budget / Self::GROUP_SHARE).max(1);
         while self.bytes as u64 > self.budget && self.map.len() > 1 {
-            let Some(oldest) = self.map.iter().filter(|(h, _)| **h != hash).min_by_key(|(_, e)| e.used).map(|(h, _)| *h) else { break };
-            if let Some(e) = self.map.remove(&oldest) {
+            let Some(victim) = self.pick_victim(hash, share) else { break };
+            if let Some(e) = self.map.remove(&victim) {
                 self.bytes -= e.bytes;
+                *self.group_bytes.entry(e.group).or_default() -= e.bytes;
                 self.evicted += 1;
-                dropped.push(oldest);
+                dropped.push(victim);
             }
         }
         dropped
+    }
+
+    /// The next checkpoint to evict (never `except`): a group over its share loses its shortest first; then the oldest group
+    /// still holding more than one checkpoint loses its shortest; then the globally oldest.
+    fn pick_victim(&self, except: u64, share: u64) -> Option<u64> {
+        // (1) a group over its share with more than one checkpoint (its spread): its shortest, newest excluded. A lone
+        // checkpoint bigger than the share is a whole chat's state, not a spread, and is protected by rule (3) order.
+        let mut counts_now: HashMap<u64, usize> = HashMap::new();
+        for e in self.map.values() { *counts_now.entry(e.group).or_default() += 1; }
+        let mut over: Vec<u64> = self.group_bytes.iter().filter(|(g, b)| **b as u64 > share && counts_now.get(*g).copied().unwrap_or(0) > 1).map(|(g, _)| *g).collect();
+        over.sort_unstable();
+        for g in over {
+            if let Some(h) = self.shortest_in_group(g, except) {
+                return Some(h);
+            }
+        }
+        // (2) the oldest group with more than one checkpoint (by its newest entry's age ascending): its shortest
+        let mut groups: Vec<(u64, u64)> = Vec::new(); // (oldest used in group, group)
+        for (h, e) in &self.map {
+            if *h == except { continue; }
+            match groups.iter_mut().find(|(_, g)| *g == e.group) {
+                Some(slot) => slot.0 = slot.0.min(e.used),
+                None => groups.push((e.used, e.group)),
+            }
+        }
+        groups.sort();
+        // a group "with more than one checkpoint" - count first
+        let mut counts: HashMap<u64, usize> = HashMap::new();
+        for e in self.map.values() { *counts.entry(e.group).or_default() += 1; }
+        for (_, g) in groups {
+            if counts.get(&g).copied().unwrap_or(0) > 1 {
+                if let Some(h) = self.shortest_in_group(g, except) {
+                    return Some(h);
+                }
+            }
+        }
+        // (3) globally oldest, newest excluded
+        self.map.iter().filter(|(h, _)| **h != except).min_by_key(|(_, e)| e.used).map(|(h, _)| *h)
+    }
+
+    fn shortest_in_group(&self, group: u64, except: u64) -> Option<u64> {
+        self.map
+            .iter()
+            .filter(|(h, e)| e.group == group && **h != except)
+            .min_by(|(_, a), (_, b)| a.tokens.cmp(&b.tokens).then_with(|| a.used.cmp(&b.used)))
+            .map(|(h, _)| *h)
     }
 
     /// A copy of the checkpoint (the stored one stays for the next prompt) and the number of tokens it covers.
@@ -152,9 +236,25 @@ impl<S: Clone> StateCheckpoints<S> {
         self.map.values().map(|e| &e.snapshot)
     }
 
+    /// Drops one checkpoint (slot erase). Returns whether one was held.
+    pub fn forget_one(&mut self, hash: u64) -> bool {
+        if let Some(entry) = self.map.remove(&hash) {
+            self.bytes -= entry.bytes;
+            *self.group_bytes.entry(entry.group).or_default() -= entry.bytes;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn tokens_of(&self, hash: u64) -> Option<usize> {
+        self.map.get(&hash).map(|e| e.tokens)
+    }
+
     pub fn clear(&mut self) -> usize {
         let n = self.map.len();
         self.map.clear();
+        self.group_bytes.clear();
         self.bytes = 0;
         n
     }
@@ -214,5 +314,38 @@ mod tests {
         assert_eq!(c.clear(), 1);
         assert_eq!((c.len(), c.bytes()), (0, 0));
         assert!(c.take_copy(9).is_none());
+    }
+
+    #[test]
+    fn eviction_keeps_the_spread_of_one_long_prompt() {
+        // one long prompt leaves a ladder (16, 128, 512, 2048, 8192 tokens); keeping only three must drop the short ones, not the
+        // near-tail ones, so a branch anywhere still resumes close to where it diverges
+        let mut c = StateCheckpoints::<u8>::new(300);
+        for (hash, tokens) in [(1u64, 16usize), (2, 128), (3, 512), (4, 2048), (5, 8192)] {
+            c.insert(hash, tokens, 100, hash as u8);
+        }
+        assert_eq!(c.len(), 3);
+        assert!(c.contains(5) && c.contains(4) && c.contains(3), "the longest checkpoints stay");
+        assert!(!c.contains(1) && !c.contains(2), "the short ones of the ladder go first");
+        // among checkpoints that cover the same, a hit still makes one the youngest
+        let mut c = StateCheckpoints::<u8>::new(200);
+        c.insert(1, 16, 100, 1);
+        c.insert(2, 16, 100, 2);
+        assert!(c.take_copy(1).is_some());
+        c.insert(3, 16, 100, 3);
+        assert!(c.contains(1) && c.contains(3) && !c.contains(2), "the checkpoint just used stays, the idle equal one goes");
+    }
+}
+#[cfg(test)]
+mod review_probe {
+    use super::*;
+    /// 1 GiB budget, states of 100 MiB (Qwen3.5-9B): five open chats, then one long document is read.
+    #[test]
+    fn review_one_long_prompt_does_not_throw_out_all_other_chats() {
+        let mut c = StateCheckpoints::<u8>::new(1 << 30);
+        for h in 1..=5u64 { c.insert(h, 6000, 100 << 20, 0); }
+        for (i, t) in [500usize, 1000, 2000, 3000, 4000, 5000, 6000, 7000, 7500, 8000].into_iter().enumerate() { c.insert(100 + i as u64, t, 100 << 20, 0); }
+        let left = (1..=5u64).filter(|h| c.contains(*h)).count();
+        assert!(left >= 3, "{left} of 5 other chats still have their state");
     }
 }

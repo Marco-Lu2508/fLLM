@@ -33,6 +33,7 @@ struct Settings {
     temperature: Option<f64>,
     tool_parser: Option<String>,
     jump_forward: bool,
+    slot_save_path: Option<std::path::PathBuf>,
     /// Metadata of a decision model, added to the facts of the tiny model.
     decision: Option<Value>,
 }
@@ -46,6 +47,7 @@ impl Default for Settings {
             temperature: None,
             tool_parser: Some("hermes".into()),
             jump_forward: true,
+            slot_save_path: None,
             decision: None,
         }
     }
@@ -132,7 +134,9 @@ fn start_with(gguf: PathBuf, settings: Settings) -> Harness {
             tool_parser: settings.tool_parser,
             reasoning_parser: None,
             jump_forward: settings.jump_forward,
+            slot_save_path: settings.slot_save_path.clone(),
         };
+        runtime.set_slot_dir(settings.slot_save_path.clone());
         let Built { state, router, worker_rx, metrics, jump_forward } = build(&runtime, tokenizer, config).unwrap();
         runtime.set_jump_forward(jump_forward);
         state.ready.store(true, Ordering::Relaxed);
@@ -1039,6 +1043,42 @@ async fn ollama_embed_truncates_unless_told_not_to() {
 // ---------------------------------------------------------------------------------------------------------------
 // SGLang, TGI, llama.cpp, vLLM
 
+
+#[tokio::test]
+async fn slot_save_restore_and_erase_answer_in_the_llama_cpp_shape() {
+    let dir = std::env::temp_dir().join(format!("fllm-http-slot-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut settings = Settings { max_seqs: 1, ..Settings::default() };
+    settings.slot_save_path = Some(dir.clone());
+    let h = start(settings);
+    // a completion fills slot 0 with a prompt
+    let done = h.post("/completion", json!({"prompt": "hello world this is a longer prompt for the slot test", "n_predict": 2, "temperature": 0})).await;
+    assert_eq!(done.status, StatusCode::OK, "{}", done.text());
+    let saved = h.post("/slots/0?action=save", json!({"filename": "s.bin"})).await;
+    assert_eq!(saved.status, StatusCode::OK, "{}", saved.text());
+    let body = saved.json();
+    assert_eq!(body["id_slot"], 0);
+    assert_eq!(body["filename"], "s.bin");
+    assert!(body["n_saved"].as_u64().unwrap() > 0);
+    assert!(body["n_written"].as_u64().unwrap() > 0);
+    assert!(body["timings"]["save_ms"].is_number());
+    let restored = h.post("/slots/0?action=restore", json!({"filename": "s.bin"})).await;
+    assert_eq!(restored.status, StatusCode::OK, "{}", restored.text());
+    assert_eq!(restored.json()["n_restored"], body["n_saved"]);
+    assert!(restored.json()["n_read"].as_u64().unwrap() > 0);
+    assert!(restored.json()["timings"]["restore_ms"].is_number());
+    let erased = h.post("/slots/0?action=erase", json!({})).await;
+    assert_eq!(erased.status, StatusCode::OK, "{}", erased.text());
+    assert!(erased.json()["n_erased"].as_u64().unwrap() > 0);
+    // a filename with a path separator is refused by name; a missing file is an error, not a made-up answer
+    let bad = h.post("/slots/0?action=save", json!({"filename": "../x.bin"})).await;
+    assert_eq!(bad.status, StatusCode::BAD_REQUEST, "{}", bad.text());
+    assert!(bad.json()["error"]["message"].as_str().unwrap().contains("plain file name"));
+    let missing = h.post("/slots/0?action=restore", json!({"filename": "nope.bin"})).await;
+    assert_eq!(missing.status, StatusCode::BAD_REQUEST);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[tokio::test]
 async fn sglang_tgi_and_llama_cpp_routes_answer() {
     let h = shared();
@@ -1066,10 +1106,11 @@ async fn sglang_tgi_and_llama_cpp_routes_answer() {
     assert!(props.json()["default_generation_settings"]["temperature"].is_number());
     assert_eq!(h.post("/props", json!({"anything": 1})).await.json()["success"], true);
     assert!(h.get("/slots").await.json().as_array().is_some());
+    // slot files are off without --slot-save-path (see the save/restore test for the configured directory)
     for action in ["save", "restore", "erase"] {
         let reply = h.post(&format!("/slots/0?action={action}"), json!({"filename": "x"})).await;
         assert_eq!(reply.status, StatusCode::NOT_IMPLEMENTED, "{action}");
-        assert!(reply.json()["error"]["message"].as_str().unwrap().contains(action));
+        assert!(reply.json()["error"]["message"].as_str().unwrap().contains("--slot-save-path"), "{action}");
     }
     assert_eq!(h.post("/slots/0?action=bogus", json!({})).await.status, StatusCode::BAD_REQUEST);
     assert_eq!(h.get("/lora-adapters").await.json(), json!([]));

@@ -71,21 +71,21 @@ pub(crate) struct Qwen4Mtp {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-struct PleState {
-    len: usize,
+pub(super) struct PleState {
+    pub(super) len: usize,
     /// The last `ngram - 1` token ids (the end-of-sequence id before the first token).
-    ids: Vec<i64>,
+    pub(super) ids: Vec<i64>,
     /// The last `(kernel - 1) * dilation` inputs of the convolution, oldest first.
-    hist: Vec<f32>,
+    pub(super) hist: Vec<f32>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
-struct IndexState {
-    len: usize,
+pub(super) struct IndexState {
+    pub(super) len: usize,
     /// Raw indexer key of every token.
-    raw: Vec<f32>,
+    pub(super) raw: Vec<f32>,
     /// Pooled, normalised and rotated key of every finished block.
-    blocks: Vec<f32>,
+    pub(super) blocks: Vec<f32>,
 }
 
 struct SeqState {
@@ -104,8 +104,8 @@ struct Store {
 /// attention layer), taken before draft tokens are verified and put back when some of them are rejected.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(super) struct Q4Snapshot {
-    ple: Vec<Option<PleState>>,
-    index: Vec<Option<IndexState>>,
+    pub(super) ple: Vec<Option<PleState>>,
+    pub(super) index: Vec<Option<IndexState>>,
 }
 
 impl Q4Snapshot {

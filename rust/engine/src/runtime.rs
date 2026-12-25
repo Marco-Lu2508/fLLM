@@ -2,6 +2,7 @@ use crate::mem::block_allocator::BlockManager;
 use crate::mem::prefix_cache::PrefixCache;
 use crate::scheduler::{Scheduler, SchedulerConfig, Sequence};
 use crate::GgufModel;
+use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -13,6 +14,10 @@ pub struct TokenEvent {
     pub finish_reason: Option<&'static str>,
     pub logprobs: Option<crate::sampling::TokenLogprobs>,
     pub cached_prompt_tokens: usize,
+    /// Slot this sequence ran on, assigned at admission (the request's `id_slot` hint when free, otherwise a free
+    /// slot); `None` for answers that never held a slot (beam hypotheses, output-cache replays). The number
+    /// `POST /slots/{id}` and completion answers use, so a client can address the slot of its request.
+    pub id_slot: Option<usize>,
     pub choice_index: usize,
     pub request_finished: bool,
 }
@@ -169,10 +174,27 @@ pub struct InferenceRuntime {
     kv_tier: std::sync::Arc<crate::mem::kv_tier::KvTier>,
     /// Copies of the recurrent state at block boundaries of prompts read before (`mem::state_cache`); empty for a model without such layers.
     state_ckpts: crate::mem::state_cache::StateCheckpoints<crate::rust_decoder::CachedSequenceSnapshot>,
+    /// Chain hashes whose checkpoint is also expected on the disk tier (unsalted requests): a RAM eviction drops the RAM copy and the
+    /// next prompt that starts there reads it back from disk (`load_state_checkpoint`).
+    state_on_disk: std::collections::HashSet<u64>,
+    /// Weights identity of this runtime (`set_cache_identity`), the fingerprint state files are written and read under.
+    cache_weights: String,
+    /// Directory of `POST /slots/{id}` save/restore/erase (`--slot-save-path`); `None`: the actions answer that they are off.
+    slot_dir: Option<std::path::PathBuf>,
+    /// Last finished prompt per slot (`POST /slots/{id}`): the prompt tokens and its salt, recorded as each sequence finishes
+    /// (see `finish_choice`). Keyed by the slot the sequence was admitted on, so the map holds at most `max_seqs`
+    /// entries and a new slot number can never grow it.
+    slot_saved: std::collections::HashMap<usize, (Vec<i64>, u64)>,
     /// Blocks the disk tier gave back to a waiting request after the prefix cache had dropped them (`reload_for_waiting`).
     kv_reloaded: u64,
-    /// Writes for the disk tier, off the step path: file I/O must never delay a token.
-    spill_tx: Option<std::sync::mpsc::SyncSender<SpillJob>>,
+    /// Writes for the disk tier, off the step path: file I/O must never delay a token. Bounded in bytes
+    /// (`SpillQueue`): a job that does not fit is dropped (and counted), never queued without limit.
+    spill_tx: Option<std::sync::Arc<SpillSender>>,
+    /// Hashes whose state files the spill thread deleted to make room, drained each step into the scheduler index.
+    state_evictions_rx: Option<std::sync::mpsc::Receiver<Vec<u64>>>,
+    /// State checkpoints queued for the disk tier whose write has not settled yet (hash -> covered tokens):
+    /// the disk index follows the file, corrected here when the write fails instead of when it is queued.
+    state_pending_on_disk: std::collections::HashMap<u64, usize>,
     /// Blocks handed to the spill thread since the tier was set; with `KvTier::spills` and the drops it says when all of them were written.
     spill_sent: u64,
     /// Pokes the prefetch thread (see `spawn_prefetcher`).
@@ -200,6 +222,13 @@ pub struct InferenceRuntime {
     next_sequence_id: i64,
     batch_stats: BatchStats,
     metrics: Option<std::sync::Arc<crate::metrics::Metrics>>,
+}
+
+/// Outcome of one `POST /slots/{id}` action: prompt tokens saved/restored/erased and file bytes written/read.
+#[derive(Debug, Clone, Copy)]
+pub struct SlotOutcome {
+    pub n_tokens: usize,
+    pub n_bytes: usize,
 }
 
 impl InferenceRuntime {
@@ -279,7 +308,7 @@ impl InferenceRuntime {
         let value_len = model.value_buffer_len()?;
         // the disk tier writes on its own thread: file I/O must never sit between two tokens
         let kv_tier = std::sync::Arc::new(crate::mem::kv_tier::KvTier::from_env());
-        let spill_tx = spawn_spill_writer(std::sync::Arc::clone(&kv_tier));
+        let (spill_tx, state_evictions_rx) = spawn_spill_writer_ev(std::sync::Arc::clone(&kv_tier), spill_queue_budget(state_mode.budget())).map(|(tx, rx)| (Some(tx), Some(rx))).unwrap_or((None, None));
         let prefetch_tx = spawn_prefetcher(std::sync::Arc::clone(&kv_tier));
         Ok(Self {
             model,
@@ -320,8 +349,14 @@ impl InferenceRuntime {
             decoder: None,
             kv_tier,
             state_ckpts: crate::mem::state_cache::StateCheckpoints::new(state_mode.budget()),
+            state_on_disk: std::collections::HashSet::new(),
+            cache_weights: String::new(),
+            slot_dir: None,
+            slot_saved: std::collections::HashMap::new(),
             kv_reloaded: 0,
             spill_tx,
+            state_evictions_rx,
+            state_pending_on_disk: std::collections::HashMap::new(),
             prefetch_tx,
             spill_sent: 0,
             reload_memory_only: false,
@@ -454,6 +489,11 @@ impl InferenceRuntime {
         }
         if self.scheduler.requests.contains_key(&request_id) {
             return Err(format!("request id already active: {request_id}"));
+        }
+        if let Some(hint) = sampling.slot_hint {
+            if hint >= self.scheduler.cfg.max_num_seqs {
+                return Err(format!("id_slot {hint} is out of range: this server has {} slots (0..{})", self.scheduler.cfg.max_num_seqs, self.scheduler.cfg.max_num_seqs));
+            }
         }
         if sampling.choices == 0 || sampling.choices > 16 {
             return Err("n must be between 1 and 16".into());
@@ -791,6 +831,7 @@ impl InferenceRuntime {
                     finish_reason: finished.then_some(hypothesis.finish_reason),
                     logprobs: None,
                     cached_prompt_tokens: run.cached,
+                    id_slot: None,
                     choice_index: choice,
                     request_finished: finished && choice == last_choice,
                 });
@@ -803,6 +844,7 @@ impl InferenceRuntime {
     }
 
     fn finish_choice(&mut self, request: &str, sid: i64) -> Result<(), String> {
+        self.record_slot(sid);
         self.scheduler.release(sid).map_err(|e| e.to_string())?;
         self.scheduler.sequences.remove(&sid);
         self.pending_logits.remove(&sid);
@@ -1038,45 +1080,214 @@ impl InferenceRuntime {
         let pieces = self.host_block_pieces(block)?;
         crate::kv_blocks::host_import(&mut self.key, &mut self.value, &pieces, data)
     }
-    /// Carry out the swap traffic of the scheduler: exports first (the freed blocks may be rewritten by this step's forward pass), then
-    /// imports into the newly allocated blocks.
+    /// Drops the scheduler's disk index entries whose files the spill thread deleted to make room (called every step),
+    /// and corrects the disk index for the writes that settle now: a queued checkpoint joins the index only once its
+    /// file is there, a failed write never does (and the settle counter keeps `state_writes_settled` from waiting).
+    fn drain_state_evictions(&mut self) {
+        if !self.state_pending_on_disk.is_empty() {
+            let pending: Vec<u64> = self.state_pending_on_disk.keys().copied().collect();
+            for hash in pending {
+                if self.kv_tier.has_state(hash) {
+                    if let Some(tokens) = self.state_pending_on_disk.remove(&hash) {
+                        self.state_on_disk.insert(hash);
+                        self.scheduler.note_checkpoint_on_disk(hash, tokens);
+                    }
+                } else if self.kv_tier.state_writes_settled() {
+                    // every queued write settled and this file is not there: the write failed, the index stays clean
+                    self.state_pending_on_disk.remove(&hash);
+                }
+            }
+        }
+        let Some(rx) = self.state_evictions_rx.as_ref() else { return };
+        let mut batches: Vec<Vec<u64>> = Vec::new();
+        while let Ok(batch) = rx.try_recv() {
+            batches.push(batch);
+        }
+        for batch in batches {
+            for hash in batch {
+                self.scheduler.forget_checkpoint_on_disk(hash);
+                self.state_on_disk.remove(&hash);
+            }
+        }
+    }
+
     /// A prompt that starts like an earlier one on a model with recurrent layers: its first block becomes a private copy of the cached one
     /// (the decoder keeps the recurrent state under the id of that block, and other sequences may share the cached block), and the state
     /// the earlier prompt had at that point goes back in. Runs right after the scheduler admitted the sequence, before any forward pass.
-    fn restore_state_checkpoints(&mut self) -> Result<(), String> {
+    fn restore_state_checkpoints(&mut self, step: &mut crate::scheduler::ScheduledStep) -> Result<(), String> {
+        self.drain_state_evictions();
         if !self.scheduler.cfg.state_checkpoints {
             return Ok(());
         }
         let pending: Vec<(i64, u64, i64, i64)> =
             self.scheduler.sequences.iter().filter_map(|(sid, seq)| seq.state_restore.map(|(hash, shared, own)| (*sid, hash, shared, own))).collect();
         for (sid, hash, shared, own) in pending {
-            let bytes = self.kv_export_block(shared as usize)?;
-            self.kv_import_block(own as usize, &bytes)?;
+            if !self.state_ckpts.contains(hash) {
+                self.load_state_checkpoint(hash);
+            }
+            // every way out of this loop settles the shared block in one place: success frees it below, the rest go
+            // through `reset_sequence_full_read` (which calls `abandon_state_restore`)
+            if !self.state_ckpts.contains(hash) {
+                // the file is gone or broken (deleted to make room, another server on the folder, a bad disk): this request
+                // reads the prompt in full instead of failing; the index entry goes with the file
+                tracing::warn!("state checkpoint {hash:016x} is not available any more; sequence {sid} reads its prompt in full");
+                self.scheduler.forget_checkpoint_on_disk(hash);
+                self.state_on_disk.remove(&hash);
+                self.scheduler.reset_sequence_full_read(sid).map_err(|e| e.to_string())?;
+                step.prefill.retain(|p| p.0 != sid);
+                step.decode.retain(|d| *d != sid);
+                step.verify.retain(|v| v.0 != sid);
+                continue;
+            }
+            let memory_only = self.reload_memory_only;
+            let bytes = if memory_only {
+                match self.kv_export_block(shared as usize) {
+                    Ok(bytes) => bytes,
+                    Err(error) => {
+                        tracing::warn!("cached first block of sequence {sid} unavailable ({error}); it reads its prompt in full");
+                        self.scheduler.reset_sequence_full_read(sid).map_err(|e| e.to_string())?;
+                        step.prefill.retain(|p| p.0 != sid);
+                        step.decode.retain(|d| *d != sid);
+                        step.verify.retain(|v| v.0 != sid);
+                        continue;
+                    }
+                }
+            } else {
+                match self.kv_export_block(shared as usize) {
+                    Ok(bytes) => bytes,
+                    Err(error) => {
+                        tracing::warn!("cached first block of sequence {sid} unavailable ({error}); it reads its prompt in full");
+                        self.scheduler.reset_sequence_full_read(sid).map_err(|e| e.to_string())?;
+                        step.prefill.retain(|p| p.0 != sid);
+                        step.decode.retain(|d| *d != sid);
+                        step.verify.retain(|v| v.0 != sid);
+                        continue;
+                    }
+                }
+            };
+            if let Err(error) = self.kv_import_block(own as usize, &bytes) {
+                tracing::warn!("copying the cached first block of sequence {sid} failed ({error}); it reads its prompt in full");
+                self.scheduler.reset_sequence_full_read(sid).map_err(|e| e.to_string())?;
+                step.prefill.retain(|p| p.0 != sid);
+                step.decode.retain(|d| *d != sid);
+                step.verify.retain(|v| v.0 != sid);
+                continue;
+            }
             self.scheduler.free_block(shared);
-            let (cached, _tokens) = self.state_ckpts.take_copy(hash).ok_or("a state checkpoint went missing")?;
+            let (cached, _tokens) = match self.state_ckpts.take_copy(hash) {
+                Some(cached) => cached,
+                None => {
+                    // the shared block was given back above; only the table still has to go (the pending restore is
+                    // already settled, so `reset_sequence_full_read` frees nothing twice)
+                    tracing::warn!("state checkpoint {hash:016x} vanished while restoring sequence {sid}; it reads its prompt in full");
+                    self.scheduler.reset_sequence_full_read(sid).map_err(|e| e.to_string())?;
+                    step.prefill.retain(|p| p.0 != sid);
+                    step.decode.retain(|d| *d != sid);
+                    step.verify.retain(|v| v.0 != sid);
+                    continue;
+                }
+            };
             let snapshot = cached.restore_exact();
-            Self::decoder(&self.decoder)?.restore_state(own, &snapshot)?;
+            if let Err(error) = Self::decoder(&self.decoder).and_then(|d| d.restore_state(own, &snapshot)) {
+                tracing::warn!("restoring the state of sequence {sid} failed ({error}); it reads its prompt in full");
+                if let Some(seq) = self.scheduler.sequences.get_mut(&sid) {
+                    seq.state_restore = None;
+                }
+                self.scheduler.reset_sequence_full_read(sid).map_err(|e| e.to_string())?;
+                step.prefill.retain(|p| p.0 != sid);
+                step.decode.retain(|d| *d != sid);
+                step.verify.retain(|v| v.0 != sid);
+                continue;
+            }
+            self.scheduler.note_state_restored(_tokens);
             if let Some(seq) = self.scheduler.sequences.get_mut(&sid) {
                 seq.state_restore = None;
             }
         }
         Ok(())
     }
-    /// A prompt chunk ended on the block boundary that was worth keeping: copy the recurrent state of that sequence out.
+    /// A prompt chunk ended on the block boundary that was worth keeping: copy the recurrent state of that sequence out. For a
+    /// request without a `cache_salt` the exact state also goes to the disk tier, through the spill thread (bounded queue): file
+    /// I/O must never delay a token, and encoding a large state must not sit on the step thread either, so only the snapshot copy
+    /// happens here and the bytes are built on the writer thread (the job carries the exact snapshot bytes).
     fn take_state_checkpoints(&mut self) -> Result<(), String> {
         let compress = crate::rust_decoder::state_tier_enabled();
         for (sid, hash, tokens) in self.scheduler.take_ckpt_wanted() {
             let Some(first) = self.scheduler.sequences.get(&sid).and_then(|seq| seq.blocks.first().copied()) else { continue };
+            let salted = self.scheduler.sequences.get(&sid).is_some_and(|seq| seq.prefix_salt != 0);
             let Some(snapshot) = Self::decoder(&self.decoder)?.snapshot_state(first as i64)? else { continue };
+            if !salted && self.kv_tier.dir().is_some() {
+                // exact bytes only (the file format); the spill thread encodes and writes them. The disk index is
+                // only corrected when the write settles (see `drain_state_evictions`): it is not updated here.
+                let exact = crate::rust_decoder::CachedSequenceSnapshot::encode_exact(&snapshot);
+                let job = SpillJob { hash, parent: 0, tokens: Vec::new(), bytes: Vec::new(), state_job: Some((self.state_fingerprint(), tokens, exact)) };
+                let queued = self.spill_tx.as_ref().is_some_and(|queue| queue.try_push(job));
+                if queued {
+                    self.kv_tier.note_state_queued();
+                    self.state_pending_on_disk.insert(hash, tokens);
+                } else {
+                    tracing::warn!("could not queue the recurrent-state checkpoint {hash:016x} for the disk tier (queue full or tier off); it stays in RAM only");
+                }
+            }
             let cached = crate::rust_decoder::CachedSequenceSnapshot::compress_resting(snapshot, compress);
             let bytes = cached.bytes();
-            for gone in self.state_ckpts.insert(hash, tokens, bytes, cached) {
+            let group = {
+                let seq = self.scheduler.sequences.get(&sid);
+                match seq {
+                    Some(seq) if !seq.tokens.is_empty() => {
+                        let h = crate::scheduler::prefix_seed() ^ seq.prefix_salt;
+                        let first_block: Vec<i64> = seq.tokens.iter().take(self.scheduler.cfg.block_size).copied().collect();
+                        crate::mem::prefix_cache::PrefixCache::hash_chain(h, &first_block)
+                    }
+                    _ => hash,
+                }
+            };
+            for gone in self.state_ckpts.insert_grouped(hash, group, tokens, bytes, cached) {
                 self.scheduler.forget_checkpoint(gone);
             }
             self.scheduler.note_checkpoint(hash, tokens);
         }
         Ok(())
     }
+
+    /// The identity a recurrent-state file is written under and read back with (weights plus KV geometry, see `mem::state_disk`).
+    pub fn state_fingerprint(&self) -> String {
+        let weights = if self.cache_weights.is_empty() { self.kv_fingerprint() } else { format!("{}|{}", self.cache_weights, self.kv_fingerprint()) };
+        crate::mem::state_disk::fingerprint(&weights)
+    }
+
+    /// Reads the checkpoint of `hash` back from the disk tier into RAM (exact), so the next prompt that starts there restores it
+    /// instead of reading the prompt again. A missing, foreign or broken file is logged and leaves the prompt to a full read.
+    fn load_state_checkpoint(&mut self, hash: u64) -> bool {
+        if self.state_ckpts.contains(hash) {
+            return true;
+        }
+        match crate::mem::state_disk::read(&self.kv_tier, &self.state_fingerprint(), hash) {
+            Ok(file) => match crate::rust_decoder::CachedSequenceSnapshot::decode_exact(&file.payload) {
+                Ok(snapshot) => {
+                    let bytes = snapshot.bytes();
+                    let cached = crate::rust_decoder::CachedSequenceSnapshot::Exact(snapshot);
+                    for gone in self.state_ckpts.insert(hash, file.tokens, bytes, cached) {
+                        self.scheduler.forget_checkpoint(gone);
+                    }
+                    self.scheduler.note_checkpoint(hash, file.tokens);
+                    true
+                }
+                Err(error) => {
+                    tracing::warn!("state checkpoint {hash:016x} from disk refused: {error}");
+                    false
+                }
+            },
+            Err(error) => {
+                if error != "no state file" {
+                    tracing::warn!("{error}");
+                }
+                false
+            }
+        }
+    }
+    /// Carry out the swap traffic of the scheduler: exports first (the freed blocks may be rewritten by this step's forward pass), then
+    /// imports into the newly allocated blocks.
     fn carry_out_swaps(&mut self) -> Result<(), String> {
         let work = self.scheduler.take_swaps();
         for (sid, blocks) in work.out {
@@ -1242,6 +1453,7 @@ impl InferenceRuntime {
     pub fn clear_prefix_cache(&mut self) -> Result<usize, String> {
         let dropped = self.scheduler.clear_prefix_cache().map_err(|e| e.to_string())?;
         self.state_ckpts.clear();
+        self.state_on_disk.clear();
         self.save_pins();
         Ok(dropped)
     }
@@ -1304,6 +1516,12 @@ impl InferenceRuntime {
         expired
     }
 
+    /// Request ids the scheduler still holds (for tests that cancel everything left at the end).
+    #[cfg(test)]
+    pub(crate) fn active_request_ids(&self) -> Vec<String> {
+        self.scheduler.requests.keys().cloned().collect()
+    }
+
     pub fn active_requests(&self) -> usize {
         // a finished beam search still has events to hand out
         self.scheduler.requests.len() + self.beam_outbox.len()
@@ -1361,6 +1579,7 @@ impl InferenceRuntime {
         if forced.is_empty() {
             return Ok(());
         }
+        let slot = self.slot_of(sid);
         let sequence = self.scheduler.sequences.get_mut(&sid).ok_or("missing jump sequence")?;
         let request_id = sequence.req_id.clone();
         let choice_index = sequence.choice_index;
@@ -1389,6 +1608,7 @@ impl InferenceRuntime {
                 },
                 logprobs: None,
                 cached_prompt_tokens,
+                id_slot: slot,
                 choice_index,
                 request_finished: false,
             });
@@ -1443,6 +1663,9 @@ impl InferenceRuntime {
             .get(request_id)
             .cloned()
             .unwrap_or_default();
+        for sid in &sequence_ids {
+            self.record_slot(*sid);
+        }
         self.scheduler
             .free_request(request_id)
             .map_err(|e| e.to_string())?;
@@ -2020,15 +2243,48 @@ impl InferenceRuntime {
     }
 
     /// What the disk tier holds, for `GET /admin/kv-tier`.
+    /// Spills of the disk tier that are queued or running (the tests wait for them after a save).
+    pub fn kv_tier_writes_pending(&self) -> u64 {
+        self.spill_sent.saturating_sub(self.kv_tier.writes_done()) + self.kv_tier.writes_in_flight()
+    }
+
+    /// Whether the disk tier holds a recurrent-state checkpoint of `hash` (tests and the admin report).
+    pub fn kv_tier_has_state(&self, hash: u64) -> bool {
+        self.kv_tier.has_state(hash)
+    }
+
+    /// The state files of the disk tier (hash, fingerprint, tokens): what a restart would find.
+    pub fn kv_tier_state_entries(&self) -> Vec<(u64, String, usize)> {
+        crate::mem::state_disk::entries(&self.kv_tier)
+    }
+
+    /// The directory of the disk tier (its model-identity folder), for tests that damage a state file.
+    pub fn kv_tier_dir(&self) -> Option<std::path::PathBuf> {
+        self.kv_tier.dir().map(|d| d.to_path_buf())
+    }
+
     pub fn kv_tier_stats(&self) -> serde_json::Value {
         let mut stats = self.kv_tier.stats();
         stats["reloaded_blocks"] = serde_json::json!(self.kv_reloaded);
+        if let Some(queue) = &self.spill_tx {
+            stats["spill_queue_bytes"] = serde_json::json!(queue.queued_bytes());
+            stats["spill_queue_dropped"] = serde_json::json!(queue.dropped());
+        }
         stats
     }
 
+    /// Whether every state write handed to the spill thread has settled (written or failed): the shutdown flush waits on it.
+    pub fn state_writes_settled(&self) -> bool {
+        self.kv_tier.state_writes_settled()
+    }
+
     /// Empties the disk tier; returns how many blocks were removed.
-    pub fn clear_kv_tier(&self) -> usize {
-        self.kv_tier.clear()
+    pub fn clear_kv_tier(&mut self) -> usize {
+        self.state_pending_on_disk.clear();
+        let removed = self.kv_tier.clear();
+        self.state_on_disk.clear();
+        self.scheduler.ckpt_disk.clear();
+        removed
     }
 
     /// Reads cached blocks back from the disk tier and registers them in the prefix cache, parents before children, so a
@@ -2036,6 +2292,14 @@ impl InferenceRuntime {
     pub fn warm_prefix_cache(&mut self, limit: usize) -> Result<usize, String> {
         if !self.kv_tier.enabled() {
             return Ok(0);
+        }
+        // recurrent-state checkpoints of this identity are usable once their KV blocks are back (admission checks the blocks);
+        // register them here too, for a tier that was set without `use_tier_for`
+        let mine = self.state_fingerprint();
+        let found: Vec<(u64, usize)> = crate::mem::state_disk::entries(&self.kv_tier).into_iter().filter(|(_, fp, _)| *fp == mine).map(|(h, _, tokens)| (h, tokens)).collect();
+        if !found.is_empty() {
+            self.state_on_disk.extend(found.iter().map(|(h, _)| *h));
+            self.scheduler.note_disk_checkpoints(&found);
         }
         let stored = self.kv_tier.entries();
         // every stored block by its hash, and which hashes are the parent of another block: the leaves are the ones that are not
@@ -2112,7 +2376,13 @@ impl InferenceRuntime {
     /// whatever changes them after loading, like adapters); the KV cache format and the block size are added here. Blocks on disk then
     /// go into a folder of that identity, so a server with another quantization on the same folder neither reads nor deletes them.
     /// Call it before the first step.
+    #[cfg(test)]
+    pub(crate) fn set_cache_identity_for_test(&mut self, weights: &str) {
+        self.cache_weights = weights.to_owned();
+    }
+
     pub fn set_cache_identity(&mut self, weights: &str) {
+        self.cache_weights = weights.to_owned();
         if !self.kv_tier.enabled() {
             return;
         }
@@ -2121,13 +2391,193 @@ impl InferenceRuntime {
     }
 
     /// Makes `tier` the KV tier of this runtime, for the identity of these weights and this runtime's KV cache format and block size.
-    fn use_tier_for(&mut self, tier: crate::mem::kv_tier::KvTier, weights: &str) {
+    pub(crate) fn use_tier_for(&mut self, tier: crate::mem::kv_tier::KvTier, weights: &str) {
+        self.cache_weights = weights.to_owned();
         let identity = format!("{weights}|{}", self.kv_fingerprint());
         let tier = std::sync::Arc::new(tier.with_identity(&identity));
-        self.spill_tx = spawn_spill_writer(std::sync::Arc::clone(&tier));
+        let mine = crate::mem::state_disk::fingerprint(&identity);
+        let found: Vec<(u64, usize)> = crate::mem::state_disk::entries(&tier).into_iter().filter(|(_, fp, _)| *fp == mine).map(|(h, _, tokens)| (h, tokens)).collect();
+        self.state_on_disk = found.iter().map(|(h, _)| *h).collect();
+        self.scheduler.note_disk_checkpoints(&found);
+        let (spill_tx, state_evictions_rx) = spawn_spill_writer_ev(std::sync::Arc::clone(&tier), spill_queue_budget(self.state_ckpts.budget())).map(|(tx, rx)| (Some(tx), Some(rx))).unwrap_or((None, None));
+        self.spill_tx = spill_tx;
+        self.state_evictions_rx = state_evictions_rx;
         self.prefetch_tx = spawn_prefetcher(std::sync::Arc::clone(&tier));
         self.spill_sent = 0;
         self.kv_tier = tier;
+    }
+
+
+    /// Sets the directory of `POST /slots/{id}` save/restore/erase (`--slot-save-path`); without it the actions are off.
+    pub fn set_slot_dir(&mut self, dir: Option<std::path::PathBuf>) {
+        self.slot_dir = dir;
+    }
+
+    /// Whether slot save/restore/erase is configured.
+    pub fn slot_dir_enabled(&self) -> bool {
+        self.slot_dir.is_some()
+    }
+
+
+    fn slot_path(&self, filename: &str) -> Result<std::path::PathBuf, String> {
+        let dir = self.slot_dir.as_ref().ok_or_else(|| "slot save/restore is not configured (start the server with --slot-save-path DIR)".to_string())?;
+        if filename.is_empty() || filename.contains('/') || filename.contains('\\') || filename == "." || filename == ".." || filename.contains('\0') {
+            return Err(format!("invalid slot filename '{filename}': a plain file name without path separators is required"));
+        }
+        Ok(dir.join(filename))
+    }
+
+    /// `POST /slots/{id}?action=save`: writes the prompt cache of slot `slot` (the prompt of the sequence that ran there, with its
+    /// KV blocks and, for a recurrent model, its state checkpoint at the last full block) to `filename` in the slot directory.
+    /// Returns `(prompt tokens saved, bytes written)`. The save goes through the prefix cache, so the prompt must have been
+    /// prefilled on this server; a salted prompt is refused by name.
+    pub fn slot_save(&mut self, slot: usize, filename: &str) -> Result<(usize, usize), String> {
+        let path = self.slot_path(filename)?;
+        let (tokens, salted) = self
+            .slot_prompt(slot)
+            .ok_or_else(|| format!("slot {slot} holds no finished prompt to save; run a prompt on it first"))?;
+        if salted {
+            return Err(format!("slot {slot}: its prompt was read under a cache_salt and cannot be saved (the file would name blocks nobody else may reuse)"));
+        }
+        let chain = self.kv_export_prompt(&tokens)?;
+        if chain.blocks.is_empty() {
+            return Err(format!("slot {slot}: none of its prompt blocks are in the cache any more; run the prompt again before saving"));
+        }
+        let (mut payload, mut checkpoint_tokens) = (Vec::new(), 0usize);
+        if self.scheduler.cfg.state_checkpoints {
+            let covered = chain.blocks.len() * self.scheduler.cfg.block_size;
+            let mut prev = crate::scheduler::prefix_seed();
+            let mut hash = 0u64;
+            for block in &chain.blocks {
+                hash = crate::mem::prefix_cache::PrefixCache::hash_chain(prev, &block.tokens);
+                prev = hash;
+            }
+            if let Some((cached, tokens_covered)) = self.state_ckpts.take_copy(hash) {
+                if tokens_covered == covered {
+                    let snapshot = cached.restore_exact();
+                    payload = crate::rust_decoder::CachedSequenceSnapshot::encode_exact(&snapshot);
+                    checkpoint_tokens = covered;
+                }
+            }
+            if payload.is_empty() {
+                return Err(format!("slot {slot}: the recurrent state checkpoint at {covered} tokens is not held any more; run the prompt again before saving"));
+            }
+        }
+        let n_saved = chain.blocks.len() * self.scheduler.cfg.block_size;
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("creating {}: {e}", parent.display()))?;
+        }
+        let bytes = crate::mem::slot_file::encode(&self.state_fingerprint(), self.scheduler.cfg.block_size, &tokens, &chain, &payload, checkpoint_tokens);
+        let written = bytes.len();
+        let temporary = path.with_extension("slot.part");
+        std::fs::File::create(&temporary)
+            .and_then(|mut file| {
+                use std::io::Write;
+                file.write_all(&bytes)?;
+                file.sync_data()
+            })
+            .map_err(|e| format!("writing {}: {e}", temporary.display()))?;
+        std::fs::rename(&temporary, &path).map_err(|e| format!("renaming {} to {}: {e}", temporary.display(), path.display()))?;
+        Ok((n_saved, written))
+    }
+
+    /// `POST /slots/{id}?action=restore`: reads `filename` from the slot directory, imports its KV blocks, and (for a recurrent
+    /// model) puts its state checkpoint into RAM and into the scheduler index, so the next prompt that starts like the saved one
+    /// resumes from it. Returns `(prompt tokens restored, bytes read)`.
+    pub fn slot_restore(&mut self, _slot: usize, filename: &str) -> Result<(usize, usize), String> {
+        let path = self.slot_path(filename)?;
+        let bytes = std::fs::read(&path).map_err(|e| format!("reading {}: {e}", path.display()))?;
+        let read_bytes = bytes.len();
+        let file = crate::mem::slot_file::decode(&bytes, &self.state_fingerprint(), self.scheduler.cfg.block_size)?;
+        if file.tokens.is_empty() {
+            return Err("slot file holds no prompt".into());
+        }
+        let (imported, _present) = self.kv_import_chain(&file.chain)?;
+        if imported == 0 && !file.chain.blocks.is_empty() {
+            // every block was already cached: the import still succeeded, the prompt is usable
+        }
+        let restored = file.chain.blocks.len() * file.block_size;
+        if !file.state_payload.is_empty() {
+            if !self.scheduler.cfg.state_checkpoints {
+                return Err("slot file holds a recurrent state, but this server keeps no state checkpoints (the model has no recurrent layers, FLLM_STATE_CACHE=off, or the prefix cache is off)".into());
+            }
+            let snapshot = crate::rust_decoder::CachedSequenceSnapshot::decode_exact(&file.state_payload)
+                .map_err(|e| format!("slot file state refused: {e}"))?;
+            let mut prev = crate::scheduler::prefix_seed();
+            let mut hash = 0u64;
+            for block in &file.chain.blocks {
+                hash = crate::mem::prefix_cache::PrefixCache::hash_chain(prev, &block.tokens);
+                prev = hash;
+            }
+            let covered = file.chain.blocks.len() * file.block_size;
+            if file.checkpoint_tokens != covered {
+                return Err(format!("slot file checkpoint covers {} tokens, its chain {} blocks", file.checkpoint_tokens, file.chain.blocks.len()));
+            }
+            let bytes_held = snapshot.bytes();
+            let cached = crate::rust_decoder::CachedSequenceSnapshot::Exact(snapshot);
+            for gone in self.state_ckpts.insert(hash, covered, bytes_held, cached) {
+                self.scheduler.forget_checkpoint(gone);
+            }
+            self.scheduler.note_checkpoint(hash, covered);
+        }
+        Ok((restored, read_bytes))
+    }
+
+    /// `POST /slots/{id}?action=erase`: drops the saved prompt of slot `slot` and its checkpoint from the caches. Returns how
+    /// many prompt tokens the slot held (0 when it held none).
+    pub fn slot_erase(&mut self, slot: usize) -> Result<usize, String> {
+        let Some((tokens, _salted)) = self.slot_prompt(slot) else { return Ok(0) };
+        let n_erased = tokens.len();
+        let mut prev = crate::scheduler::prefix_seed();
+        // a salted prompt's hashes are under its salt: recompute them the same way admission does; only the RAM checkpoint goes
+        let salt = self.slot_salt(slot);
+        prev ^= salt;
+        let mut n_full = tokens.len().saturating_sub(1) / self.scheduler.cfg.block_size;
+        if n_full == 0 {
+            n_full = tokens.len() / self.scheduler.cfg.block_size;
+        }
+        let mut hash = prev;
+        for b in 0..n_full {
+            hash = crate::mem::prefix_cache::PrefixCache::hash_chain(hash, &tokens[b * self.scheduler.cfg.block_size..(b + 1) * self.scheduler.cfg.block_size]);
+        }
+        self.state_ckpts.forget_one(hash);
+        self.scheduler.forget_checkpoint(hash);
+        Ok(n_erased)
+    }
+
+    /// Records the finished sequence as the last prompt of its slot (the slot it was admitted on, see `slot_of`).
+    fn record_slot(&mut self, sid: i64) {
+        let Some(seq) = self.scheduler.sequences.get(&sid) else { return };
+        // the prompt is the token list without the generated answer
+        let prompt_len = seq.tokens.len().saturating_sub(seq.output_len);
+        if prompt_len == 0 {
+            return;
+        }
+        let Some(slot) = seq.assigned_slot else { return };
+        let prompt = seq.tokens[..prompt_len].to_vec();
+        let salt = seq.prefix_salt;
+        self.slot_saved.insert(slot, (prompt, salt));
+    }
+
+    /// The slot a sequence runs on: assigned at admission (its `id_slot` hint when free, otherwise a free slot,
+    /// see `Scheduler::free_slot_for`). `None` while it waits or after it left, so beam hypotheses and output-cache
+    /// replays that never held a slot report none instead of slot 0.
+    fn slot_of(&self, sid: i64) -> Option<usize> {
+        self.scheduler.sequences.get(&sid).and_then(|s| s.assigned_slot)
+    }
+
+    /// The slots the scheduler currently runs on, for `GET /slots` (a slot is processing while a sequence holds it).
+    pub fn running_slots(&self) -> Vec<usize> {
+        self.scheduler.running.iter().filter_map(|sid| self.scheduler.sequences.get(sid).and_then(|s| s.assigned_slot)).collect()
+    }
+
+    /// The prompt and whether it was salted, of the last finished sequence on `slot`.
+    fn slot_prompt(&self, slot: usize) -> Option<(Vec<i64>, bool)> {
+        self.slot_saved.get(&slot).map(|(tokens, salt)| (tokens.clone(), *salt != 0))
+    }
+
+    fn slot_salt(&self, slot: usize) -> u64 {
+        self.slot_saved.get(&slot).map_or(0, |(_, salt)| *salt)
     }
 
     /// Geometry of this server's KV cache: a chain exported by another server is only taken when this matches.
@@ -2432,7 +2882,7 @@ impl InferenceRuntime {
                 }
             };
             // a full queue drops the block: losing a cache entry is better than delaying a token
-            if tx.try_send(SpillJob { hash, parent, tokens, bytes }).is_ok() {
+            if tx.try_push(SpillJob { hash, parent, tokens, bytes, state_job: None }) {
                 self.spill_sent += 1;
             }
         }
@@ -2812,12 +3262,14 @@ impl InferenceRuntime {
                 self.spec_delta.draft_ns += started.elapsed().as_nanos() as u64;
             }
         }
-        let scheduled = match replay {
+        let mut scheduled = match replay {
             Some(batch) => Some(batch),
             None => self.scheduler.schedule().map_err(|e| e.to_string())?,
         };
         self.carry_out_swaps()?;
-        self.restore_state_checkpoints()?;
+        if let Some(step) = scheduled.as_mut() {
+            self.restore_state_checkpoints(step)?;
+        }
         if let Some(metrics) = &self.metrics {
             let (running, waiting, free, total, hits) = self.metrics_snapshot();
             metrics.snapshot(running, waiting, free, total, hits);
@@ -3429,6 +3881,7 @@ impl InferenceRuntime {
                         .map_err(|e| format!("grammar token rejected: {e}"))?;
                 }
             }
+            let slot = self.slot_of(sid);
             let sequence = self
                 .scheduler
                 .sequences
@@ -3502,6 +3955,7 @@ impl InferenceRuntime {
                 finish_reason,
                 logprobs,
                 cached_prompt_tokens,
+                id_slot: slot,
                 choice_index,
                 request_finished: finished && !self.scheduler.requests.contains_key(&request_id),
             });
@@ -3655,6 +4109,7 @@ impl InferenceRuntime {
                     }
                 }
             }
+            let slot = self.slot_of(sid);
             let sequence = self
                 .scheduler
                 .sequences
@@ -3692,6 +4147,7 @@ impl InferenceRuntime {
                     },
                     logprobs,
                     cached_prompt_tokens: 0,
+                    id_slot: slot,
                     choice_index,
                     request_finished: false,
                 });
@@ -3871,6 +4327,7 @@ impl InferenceRuntime {
             event.cached_prompt_tokens =
                 cached_counts.get(&event.sequence_id).copied().unwrap_or(0);
         }
+        // (id_slot was filled when the events were built; sequences finished this round already left the scheduler)
         Ok(events)
     }
 
@@ -4113,16 +4570,105 @@ fn argmax(logits: &[f32]) -> usize {
     crate::sampling::argmax(logits)
 }
 
+/// The bounded spill queue: bytes on their way to the disk tier may not exceed a quarter of the state budget. Jobs carry
+/// whole states, so the bound is in bytes, not in jobs: 256 whole states of a 9B model would otherwise pile up to many GiB
+/// behind a slow disk. An empty queue takes a job of any size.
+const SPILL_QUEUE_SHARE: u64 = 4;
+/// Plain KV blocks use the queue as well, also without state checkpoints (budget 0), so there is a lower limit.
+const SPILL_QUEUE_MIN: u64 = 256 << 20;
+
+fn spill_queue_budget(state_budget: u64) -> u64 {
+    (state_budget / SPILL_QUEUE_SHARE).max(SPILL_QUEUE_MIN)
+}
+
+struct SpillQueue {
+    queue: std::sync::Mutex<std::collections::VecDeque<SpillJob>>,
+    cond: std::sync::Condvar,
+    budget: u64,
+    queued_bytes: std::sync::atomic::AtomicU64,
+    dropped: std::sync::atomic::AtomicU64,
+    closed: std::sync::atomic::AtomicBool,
+}
+
+/// The sending side of a `SpillQueue`. Dropping the last one ends the writer thread once the waiting jobs are written.
+struct SpillSender(std::sync::Arc<SpillQueue>);
+
+impl std::ops::Deref for SpillSender {
+    type Target = SpillQueue;
+    fn deref(&self) -> &SpillQueue {
+        &self.0
+    }
+}
+
+impl Drop for SpillSender {
+    fn drop(&mut self) {
+        let _waiting = self.0.queue.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.0.closed.store(true, Ordering::SeqCst);
+        self.0.cond.notify_all();
+    }
+}
+
+impl SpillQueue {
+    fn new(budget: u64) -> Self {
+        Self { queue: std::sync::Mutex::new(std::collections::VecDeque::new()), cond: std::sync::Condvar::new(), budget, queued_bytes: std::sync::atomic::AtomicU64::new(0), dropped: std::sync::atomic::AtomicU64::new(0), closed: std::sync::atomic::AtomicBool::new(false) }
+    }
+    fn job_bytes(job: &SpillJob) -> u64 {
+        let mut bytes = (job.bytes.len() + 8 * job.tokens.len()) as u64;
+        if let Some((_, _, exact)) = &job.state_job {
+            bytes += exact.len() as u64;
+        }
+        bytes.max(1)
+    }
+    /// Queues `job` when the waiting bytes stay within the budget (one job always fits, so a single state is
+    /// never refused for its size alone). `false` when the job has to wait: the caller drops the least useful
+    /// state (it keeps its RAM copy) instead of delaying a token.
+    fn try_push(&self, job: SpillJob) -> bool {
+        let bytes = Self::job_bytes(&job);
+        let mut queue = self.queue.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let waiting = queue.iter().map(Self::job_bytes).sum::<u64>();
+        if waiting > 0 && waiting.saturating_add(bytes) > self.budget {
+            self.dropped.fetch_add(1, Ordering::SeqCst);
+            return false;
+        }
+        queue.push_back(job);
+        self.queued_bytes.store(queue.iter().map(Self::job_bytes).sum(), Ordering::SeqCst);
+        self.cond.notify_one();
+        true
+    }
+    /// The next job; `None` when the sending side is gone and nothing waits.
+    fn pop(&self) -> Option<SpillJob> {
+        let mut queue = self.queue.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let job = loop {
+            if let Some(job) = queue.pop_front() {
+                break job;
+            }
+            if self.closed.load(Ordering::SeqCst) {
+                return None;
+            }
+            queue = self.cond.wait(queue).unwrap_or_else(|poisoned| poisoned.into_inner());
+        };
+        self.queued_bytes.store(queue.iter().map(Self::job_bytes).sum(), Ordering::SeqCst);
+        Some(job)
+    }
+    fn dropped(&self) -> u64 {
+        self.dropped.load(Ordering::SeqCst)
+    }
+    fn queued_bytes(&self) -> u64 {
+        self.queued_bytes.load(Ordering::SeqCst)
+    }
+}
+
 /// One block on its way to the disk tier.
 struct SpillJob {
     hash: u64,
     parent: u64,
     tokens: Vec<i64>,
     bytes: Vec<u8>,
+    /// Recurrent-state job for the same hash (empty for a plain KV block): the writer thread encodes the file from the exact
+    /// snapshot bytes, so neither encoding nor file I/O sits on the step thread.
+    state_job: Option<(String, usize, Vec<u8>)>,
 }
 
-/// Starts the writer thread and returns the sending half. The queue is small on purpose: a block that cannot be queued is
-/// dropped, because a cache entry is worth less than a token.
 /// The thread that moves blocks from the disk into memory ahead of the request that will want them (`KvTier::request_prefetch`). It sleeps
 /// until the worker pokes it and works through the queue, so the worker never waits for the disk while sequences run. Without a memory tier
 /// and a folder there is nothing to do and no thread.
@@ -4142,20 +4688,40 @@ fn spawn_prefetcher(tier: std::sync::Arc<crate::mem::kv_tier::KvTier>) -> Option
     Some(tx)
 }
 
-fn spawn_spill_writer(tier: std::sync::Arc<crate::mem::kv_tier::KvTier>) -> Option<std::sync::mpsc::SyncSender<SpillJob>> {
+/// Starts the writer thread and returns its queue. The queue is bounded in bytes (see `SpillQueue`): a job
+/// that does not fit is dropped by the caller, because a cache entry is worth less than a token.
+fn spawn_spill_writer_ev(
+    tier: std::sync::Arc<crate::mem::kv_tier::KvTier>,
+    budget: u64,
+) -> Option<(std::sync::Arc<SpillSender>, std::sync::mpsc::Receiver<Vec<u64>>)> {
     if !tier.enabled() {
         return None;
     }
-    let (tx, rx) = std::sync::mpsc::sync_channel::<SpillJob>(256);
+    let queue = std::sync::Arc::new(SpillQueue::new(budget));
+    let writer_queue = std::sync::Arc::clone(&queue);
+    let (ev_tx, ev_rx) = std::sync::mpsc::channel::<Vec<u64>>();
     std::thread::Builder::new()
         .name("fllm-kv-disk".into())
         .spawn(move || {
-            for job in rx {
+            while let Some(job) = writer_queue.pop() {
                 tier.spill(job.hash, job.parent, &job.tokens, &job.bytes);
+                if let Some((fingerprint, covered, exact)) = &job.state_job {
+                    let file_bytes = crate::mem::state_disk::encode_file(fingerprint, job.hash, *covered, false, exact);
+                    let evicted = tier.spill_state(job.hash, &file_bytes);
+                    if !evicted.is_empty() {
+                        let _ = ev_tx.send(evicted);
+                    }
+                }
             }
         })
         .ok()?;
-    Some(tx)
+    Some((std::sync::Arc::new(SpillSender(queue)), ev_rx))
+}
+
+/// Test-shaped writer queue over the same bounded queue (drops nothing the budget allows).
+#[cfg(test)]
+fn spawn_spill_writer(tier: std::sync::Arc<crate::mem::kv_tier::KvTier>) -> Option<std::sync::Arc<SpillSender>> {
+    spawn_spill_writer_ev(tier, 1 << 30).map(|(queue, _)| queue)
 }
 
 /// The file of the suffix cache on disk and what was written last.
@@ -4164,6 +4730,48 @@ struct SuffixFile {
     digest: String,
     saved_docs: usize,
     saved_at: Instant,
+}
+
+#[cfg(test)]
+mod spill_queue_tests {
+    use super::*;
+    fn job(hash: u64, bytes: usize) -> SpillJob {
+        SpillJob { hash, parent: 0, tokens: Vec::new(), bytes: vec![0; bytes], state_job: None }
+    }
+    #[test]
+    fn a_held_back_writer_drops_beyond_the_byte_budget_and_counts() {
+        // budget 1000 bytes: two 400-byte jobs wait, the third is dropped (and counted), one oversized job always fits
+        let queue = SpillQueue::new(1000);
+        assert!(queue.try_push(job(1, 400)));
+        assert!(queue.try_push(job(2, 400)));
+        assert!(!queue.try_push(job(3, 400)), "the waiting bytes would exceed the budget");
+        assert_eq!(queue.dropped(), 1);
+        assert!(queue.queued_bytes() <= 1000);
+        let big = SpillQueue::new(16);
+        assert!(big.try_push(job(9, 1_000_000)), "one whole state always fits");
+    }
+    #[test]
+    fn the_budget_is_a_share_of_the_state_budget() {
+        assert_eq!(spill_queue_budget(4 << 30), 1 << 30);
+        assert_eq!(spill_queue_budget(0), SPILL_QUEUE_MIN, "KV blocks go to the disk without state checkpoints too");
+    }
+    #[test]
+    fn the_writer_ends_after_the_last_job_when_the_runtime_is_gone() {
+        let dir = std::env::temp_dir().join(format!("fllm-spill-end-{}", std::process::id()));
+        let tier = std::sync::Arc::new(crate::mem::kv_tier::KvTier::at(dir.clone(), 1 << 20));
+        let sender = spawn_spill_writer(std::sync::Arc::clone(&tier)).unwrap();
+        for hash in 1..=20 {
+            assert!(sender.try_push(job(hash, 64)));
+        }
+        drop(sender);
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while std::sync::Arc::strong_count(&tier) > 1 && std::time::Instant::now() < end {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(std::sync::Arc::strong_count(&tier), 1, "the writer thread still holds the tier");
+        assert_eq!(tier.stats()["spills"], 20, "what waited is written first");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[cfg(test)]

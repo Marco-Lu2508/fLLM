@@ -247,6 +247,7 @@ pub(crate) fn replay(state: &AppState, body: &Value, prompt: &[i64]) -> Option<V
                 finish_reason: (index == last).then_some(reason),
                 logprobs: None,
                 cached_prompt_tokens: 0,
+                id_slot: None,
                 choice_index: 0,
                 request_finished: index == last,
             })
