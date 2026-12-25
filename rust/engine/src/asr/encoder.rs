@@ -230,15 +230,6 @@ pub struct Qwen3AsrEncoder {
     proj2: Linear,
     /// Stored sinusoidal table (mmproj) or `None` (computed per chunk).
     positions: Option<Vec<f32>>,
-    pool: rayon::ThreadPool,
-}
-
-fn cpu_threads(threads: usize, device: &str) -> usize {
-    if !crate::encoder::helper_model_uses_gpu(device) && threads <= 1 {
-        std::thread::available_parallelism().map_or(threads, usize::from).min(16)
-    } else {
-        threads
-    }
 }
 
 fn load_conv(mapping: &MappedGguf, base: &str, out_ch: usize, in_ch: usize) -> Result<(Vec<f32>, Vec<f32>), String> {
@@ -282,9 +273,8 @@ fn load_conv(mapping: &MappedGguf, base: &str, out_ch: usize, in_ch: usize) -> R
 }
 
 impl Qwen3AsrEncoder {
-    fn finish(cfg: Qwen3AsrConfig, convs: Convs, conv_out: Linear, layers: Vec<AsrLayer>, ln_post: LayerNorm, proj1: Linear, proj2: Linear, positions: Option<Vec<f32>>, threads: usize, device: &str) -> Result<Self, String> {
-        let pool = rayon::ThreadPoolBuilder::new().num_threads(cpu_threads(threads, device).clamp(1, 256)).build().map_err(|e| e.to_string())?;
-        let mut enc = Qwen3AsrEncoder { cfg, convs, conv_out, layers, ln_post, proj1, proj2, positions, pool };
+    fn finish(cfg: Qwen3AsrConfig, convs: Convs, conv_out: Linear, layers: Vec<AsrLayer>, ln_post: LayerNorm, proj1: Linear, proj2: Linear, positions: Option<Vec<f32>>, _threads: usize, device: &str) -> Result<Self, String> {
+        let mut enc = Qwen3AsrEncoder { cfg, convs, conv_out, layers, ln_post, proj1, proj2, positions };
         enc.set_device(device)?;
         Ok(enc)
     }

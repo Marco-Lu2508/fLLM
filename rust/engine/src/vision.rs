@@ -129,6 +129,24 @@ pub fn load_from_model(
     }
 }
 
+/// The Qwen3-ASR tower stored in a model GGUF by `fllm-rs convert`
+/// (`fllm.vision.family == "qwen3_asr"`), as the concrete type, or `None`
+/// when the file carries no audio tower. Serve uses this to keep an owned
+/// handle for transcription alongside the trait object.
+pub fn load_asr_from_model(mapping: &MappedGguf, threads: usize, device: &str) -> Result<Option<std::sync::Arc<crate::asr::Qwen3AsrEncoder>>, String> {
+    let meta = &mapping.index().metadata;
+    if meta.get("fllm.vision.family").and_then(Value::as_str) != Some("qwen3_asr") {
+        return Ok(None);
+    }
+    let config: Value = serde_json::from_str(
+        meta.get("fllm.vision.config")
+            .and_then(Value::as_str)
+            .ok_or("model has fllm.vision.family but no fllm.vision.config")?,
+    )
+    .map_err(|e| format!("invalid fllm.vision.config: {e}"))?;
+    Ok(Some(std::sync::Arc::new(crate::asr::Qwen3AsrEncoder::load(mapping, &config, threads, device)?)))
+}
+
 struct VisionLayer {
     q: Linear,
     k: Linear,

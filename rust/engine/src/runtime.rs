@@ -221,6 +221,9 @@ pub struct InferenceRuntime {
     /// Custom visible lengths for attention (bidirectional image attention, prefix-LM mask).
     visible_lengths: std::collections::HashMap<i64, Vec<usize>>,
     pub vision: Option<std::sync::Arc<dyn crate::vision::MultimodalEncoder>>,
+    /// The Qwen3-ASR tower behind `vision`, when the loaded model has one
+    /// (the concrete handle transcription and realtime speech-to-text need).
+    pub asr: Option<std::sync::Arc<crate::asr::Qwen3AsrEncoder>>,
     eos_ids: Vec<i64>,
     next_sequence_id: i64,
     batch_stats: BatchStats,
@@ -375,6 +378,7 @@ impl InferenceRuntime {
             deepstack: Default::default(),
             visible_lengths: Default::default(),
             vision: None,
+            asr: None,
             eos_ids,
             next_sequence_id: 1,
             batch_stats: BatchStats::default(),

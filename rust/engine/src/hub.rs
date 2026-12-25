@@ -861,6 +861,24 @@ fn resolve_mtp_sidecar_named(session: &RepoSession, name: &str, offline: bool) -
     Ok(target.is_file().then_some(target))
 }
 
+/// Whether the checkpoint at `snapshot` is a Qwen3-ASR model (its config
+/// carries `model_type: qwen3_asr` at the top or in the thinker). Reads only
+/// the config header already downloaded with the inventory; a missing or
+/// unreadable config is not a marker.
+fn has_asr_checkpoint_marker(snapshot: &std::path::Path) -> bool {
+    let Ok(bytes) = std::fs::read(snapshot.join("config.json")) else { return false };
+    let Ok(v) = serde_json::from_slice::<serde_json::Value>(&bytes) else { return false };
+    v.get("model_type").and_then(Value::as_str) == Some("qwen3_asr")
+        || v.get("thinker_config").and_then(|t| t.get("model_type")).and_then(Value::as_str) == Some("qwen3_asr")
+}
+
+/// The `clip.projector_type` metadata of an mmproj GGUF file, for the serve
+/// tower choice (`qwen3a` selects the Qwen3-ASR audio tower).
+pub fn mmproj_projector_type(path: &str) -> Option<String> {
+    let mapping = fllm_gguf_probe::MappedGguf::open(path).ok()?;
+    mapping.index().metadata.get("clip.projector_type").and_then(Value::as_str).map(str::to_owned)
+}
+
 pub(crate) fn resolve_with_session(
     session: &RepoSession,
     reference: &Reference,
@@ -877,7 +895,18 @@ pub(crate) fn resolve_with_session(
     let siblings = session.names();
     let snapshot = session.snapshot.clone();
     let has_gguf = siblings.iter().any(|s| s.to_ascii_lowercase().ends_with(".gguf"));
-    let selected = if reference.quant.is_some()
+    // A Qwen3-ASR checkpoint repository (the safetensors folder of
+    // Qwen/Qwen3-ASR-0.6B) must resolve to the checkpoint, not to a text-only
+    // community GGUF beside it: the tower lives only in the checkpoint (or in
+    // its mmproj). Detected from the repo name, which is how the user asks
+    // for the model (`serve --model Qwen/Qwen3-ASR-0.6B`).
+    let wants_asr_checkpoint = reference.file.is_none()
+        && reference.quant.is_none()
+        && siblings.contains(&"config.json")
+        && has_asr_checkpoint_marker(&session.snapshot);
+    let selected = if wants_asr_checkpoint {
+        None
+    } else if reference.quant.is_some()
         || reference.file.is_none()
             && (!siblings.contains(&"config.json") || prefer_gguf && has_gguf)
     {

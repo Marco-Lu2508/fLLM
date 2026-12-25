@@ -1885,22 +1885,54 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 return Err("the vision tower in the model file does not match its language model".into());
             }
             eprintln!("[fllm-rs] Own Rust {} vision encoder enabled (tower from the model file; --no-vision turns it off)", vision.family());
+            if vision.family() == "qwen3_asr" {
+                // Keep an owned concrete handle for transcription; the trait
+                // object serves the chat media path.
+                runtime.asr = fllm_engine::vision::load_asr_from_model(runtime.model.mapping(), threads.max(1) as usize, &device)
+                    .unwrap_or_else(|e| {
+                        eprintln!("[fllm-rs] Qwen3-ASR tower handle unavailable ({e}); transcription stays off");
+                        None
+                    });
+            }
             runtime.vision = Some(vision);
         }
     }
     if let Some(projector) = mmproj {
-        let vision =
-            fllm_engine::vision::VisionEncoder::load(&projector, threads.max(1) as usize, &device)?;
-        if vision.output_hidden != runtime.model.hidden_size()
-            || !runtime.model.chat_template().contains("<image>")
-        {
-            return Err("projector does not match this multimodal decoder/template".into());
+        // A Qwen3-ASR mmproj (`clip.projector_type == "qwen3a"`) loads the
+        // audio tower instead of the SigLIP vision tower.
+        let is_asr_mmproj = {
+            let probe = fllm_engine::hub::mmproj_projector_type(&projector);
+            probe.as_deref() == Some("qwen3a")
+        };
+        if is_asr_mmproj {
+            let tower = fllm_engine::asr::Qwen3AsrEncoder::load_mmproj(
+                &projector,
+                threads.max(1) as usize,
+                &device,
+                151676,
+                151669,
+                151670,
+            )?;
+            if tower.cfg.output_dim != runtime.model.hidden_size() {
+                return Err("the Qwen3-ASR mmproj does not match this language model".into());
+            }
+            eprintln!("[fllm-rs] Own Rust qwen3_asr audio encoder enabled (mmproj; --no-vision turns it off)");
+            runtime.asr = Some(std::sync::Arc::new(tower));
+            runtime.vision = Some(runtime.asr.clone().unwrap() as std::sync::Arc<dyn fllm_engine::vision::MultimodalEncoder>);
+        } else {
+            let vision =
+                fllm_engine::vision::VisionEncoder::load(&projector, threads.max(1) as usize, &device)?;
+            if vision.output_hidden != runtime.model.hidden_size()
+                || !runtime.model.chat_template().contains("<image>")
+            {
+                return Err("projector does not match this multimodal decoder/template".into());
+            }
+            tracing::info!(
+                "Own Rust SigLIP/Idefics3 vision encoder enabled: {} image tokens",
+                vision.tokens
+            );
+            runtime.vision = Some(std::sync::Arc::new(vision));
         }
-        tracing::info!(
-            "Own Rust SigLIP/Idefics3 vision encoder enabled: {} image tokens",
-            vision.tokens
-        );
-        runtime.vision = Some(std::sync::Arc::new(vision));
     }
     let context_note = if context != requested_context { format!("{context_origin}; lowered from {requested_context} to fit the device memory") } else { context_origin };
     tracing::info!(

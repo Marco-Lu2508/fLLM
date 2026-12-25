@@ -121,6 +121,9 @@ struct AppState {
     studio_config: std::sync::RwLock<api::studio::StudioRuntimeConfig>,
     agent: api::agent::AgentSession,
     vision: Option<Arc<dyn crate::vision::MultimodalEncoder>>,
+    /// The Qwen3-ASR tower behind `vision`, when the loaded model has one:
+    /// transcription reads the concrete type through this handle.
+    asr: Option<Arc<crate::asr::Qwen3AsrEncoder>>,
     vision_admission: Arc<tokio::sync::Semaphore>,
     /// Answers that were computed before, handed out again for identical deterministic requests.
     cache: Arc<crate::cache::response_cache::ResponseCache>,
@@ -613,6 +616,7 @@ fn build(runtime: &InferenceRuntime, tokenizer: TokenizerBundle, config: ServerC
             cpu_tier_cap: None,
         }),
         vision: runtime.vision.clone(),
+        asr: runtime.asr.clone(),
         vision_admission: Arc::new(tokio::sync::Semaphore::new(crate::vision::preprocess::MediaLimits::get().concurrency)),
         cache,
         cache_identity,
@@ -807,11 +811,11 @@ fn build(runtime: &InferenceRuntime, tokenizer: TokenizerBundle, config: ServerC
         )
         .route(
             "/v1/audio/transcriptions",
-            post(audio_transcriptions).layer(DefaultBodyLimit::max(25 * 1024 * 1024)),
+            post(api::audio::transcriptions).layer(DefaultBodyLimit::max(25 * 1024 * 1024)),
         )
         .route(
             "/v1/audio/translations",
-            post(audio_translations).layer(DefaultBodyLimit::max(25 * 1024 * 1024)),
+            post(api::audio::translations).layer(DefaultBodyLimit::max(25 * 1024 * 1024)),
         )
         .route("/api/embed", post(api::ollama_extra::embed))
         .route("/api/embeddings", post(embeddings))
@@ -2195,9 +2199,10 @@ async fn models(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Respo
     // capabilities let clients discover media input; they mirror what the loaded encoder accepts
     let vision = state.vision.as_ref().is_some_and(|v| v.marker(crate::vision::MediaKind::Image).is_some());
     let video = state.vision.as_ref().is_some_and(|v| v.marker(crate::vision::MediaKind::Video).is_some());
-    // WhisperEncoder::load returns an error until real weights are read (vision/audio.rs), so no
-    // encoder in this engine accepts audio: report false instead of a capability that cannot run.
-    let audio = false;
+    // Audio is true exactly when the loaded encoder is the Qwen3-ASR tower
+    // (it accepts audio markers); every other encoder, and the Whisper stub
+    // whose loader refuses to run, keep reporting false.
+    let audio = state.asr.is_some();
     let mut modalities = vec!["text"];
     modalities.extend(vision.then_some("image"));
     modalities.extend(video.then_some("video"));
@@ -5286,103 +5291,6 @@ mod openai_field_tests {
     }
 }
 
-async fn audio_transcriptions(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    body: bytes::Bytes,
-) -> Response {
-    handle_audio_request(state, headers, body).await
-}
-
-async fn audio_translations(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    body: bytes::Bytes,
-) -> Response {
-    handle_audio_request(state, headers, body).await
-}
-
-async fn handle_audio_request(
-    _state: Arc<AppState>,
-    headers: HeaderMap,
-    body: bytes::Bytes,
-) -> Response {
-    let content_type = headers
-        .get("content-type")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-
-    let audio_bytes = if content_type.contains("multipart/form-data") {
-        extract_file_from_multipart(&body, content_type).unwrap_or_else(|| body.to_vec())
-    } else if content_type.contains("application/json") {
-        if let Ok(v) = serde_json::from_slice::<Value>(&body) {
-            if let Some(s) = v.get("file").and_then(Value::as_str) {
-                if let Some(b64) = s.strip_prefix("data:audio/wav;base64,").or_else(|| s.strip_prefix("data:audio/x-wav;base64,")) {
-                    base64::Engine::decode(&base64::engine::general_purpose::STANDARD, b64).unwrap_or_default()
-                } else {
-                    base64::Engine::decode(&base64::engine::general_purpose::STANDARD, s).unwrap_or_default()
-                }
-            } else {
-                body.to_vec()
-            }
-        } else {
-            body.to_vec()
-        }
-    } else {
-        body.to_vec()
-    };
-
-    if audio_bytes.is_empty() {
-        return api_error(StatusCode::BAD_REQUEST, "audio file is required");
-    }
-
-    match crate::vision::audio::transcribe_audio(&audio_bytes, None) {
-        Ok(text) => Json(json!({"text": text})).into_response(),
-        Err(e) if e == crate::vision::audio::TRANSCRIPTION_UNAVAILABLE => api_error(StatusCode::NOT_IMPLEMENTED, &e),
-        Err(e) => api_error(StatusCode::BAD_REQUEST, &e),
-    }
-}
-
-fn extract_file_from_multipart(body: &[u8], content_type: &str) -> Option<Vec<u8>> {
-    let boundary = content_type
-        .split(';')
-        .find_map(|p| p.trim().strip_prefix("boundary="))?
-        .trim_matches('"');
-    let delim = format!("--{boundary}").into_bytes();
-
-    let mut start = 0;
-    while let Some(idx) = find_subsequence(&body[start..], &delim) {
-        let part_start = start + idx + delim.len();
-        if part_start + 2 <= body.len() && &body[part_start..part_start + 2] == b"--" {
-            break;
-        }
-        let header_start = if part_start + 2 <= body.len() && &body[part_start..part_start + 2] == b"\r\n" {
-            part_start + 2
-        } else {
-            part_start
-        };
-        if let Some(header_end) = find_subsequence(&body[header_start..], b"\r\n\r\n") {
-            let data_start = header_start + header_end + 4;
-            if let Some(next_b) = find_subsequence(&body[data_start..], &delim) {
-                let data_end = if next_b >= 2 && &body[data_start + next_b - 2..data_start + next_b] == b"\r\n" {
-                    data_start + next_b - 2
-                } else {
-                    data_start + next_b
-                };
-                let headers_text = String::from_utf8_lossy(&body[header_start..header_start + header_end]);
-                if headers_text.contains("name=\"file\"") || headers_text.contains("filename=") {
-                    return Some(body[data_start..data_end].to_vec());
-                }
-            }
-        }
-        start = part_start;
-    }
-    None
-}
-
-fn find_subsequence(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack.windows(needle.len()).position(|w| w == needle)
-}
 
 /// `fllm-rs sandbox-exec ...` (hidden): the launcher of the Windows command sandbox. It runs one command line under a
 /// restricted, low-integrity token inside a job object and returns the exit code of that command.

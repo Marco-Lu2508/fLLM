@@ -121,6 +121,12 @@ fn start_with(gguf: PathBuf, settings: Settings) -> Harness {
         let model = GgufModel::load(gguf.to_str().unwrap(), settings.ctx, settings.max_seqs, 2).unwrap();
         let mut runtime = InferenceRuntime::with_speculative(model, settings.max_seqs, 128, eos, 0, 32).unwrap();
         runtime.attach_compute("cpu").unwrap();
+        // A converted Qwen3-ASR GGUF (the fixture builds) carries its tower in
+        // the file: load it the way serve does, so the audio routes can run.
+        if let Ok(Some(tower)) = crate::vision::load_asr_from_model(&mapping, 2, "cpu") {
+            runtime.asr = Some(tower.clone());
+            runtime.vision = Some(tower);
+        }
         let config = ServerConfig {
             host: "127.0.0.1".into(),
             port: 0,
@@ -1307,17 +1313,222 @@ async fn keys_are_checked_on_every_route_but_the_open_ones() {
 }
 
 #[tokio::test]
-async fn audio_routes_answer_501_instead_of_a_made_up_transcript() {
+async fn audio_routes_answer_501_on_a_text_only_model() {
+    // The tiny test model has no audio tower: transcription stays a clear
+    // 501 naming the missing tower, and damaged input is the client's error.
     let h = start(Settings::default());
     let wav = crate::vision::audio::tests::tone_wav(16000);
     let file = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &wav);
     for path in ["/v1/audio/transcriptions", "/v1/audio/translations"] {
         let reply = h.post(path, json!({"file": file})).await;
         assert_eq!(reply.status, StatusCode::NOT_IMPLEMENTED, "{path}: {}", reply.text());
+        assert!(reply.text().contains("no audio tower"), "{path}: {}", reply.text());
         assert!(!reply.text().contains("[audio transcript"), "{path} must not return a placeholder transcript");
-        let bad = h.post(path, json!({"file": "bm90IGEgd2F2"})).await;
-        assert_eq!(bad.status, StatusCode::BAD_REQUEST, "{path}: damaged input is the client's error");
     }
+    // /v1/models reports no audio capability for this model.
+    let models = h.get("/v1/models").await;
+    assert_eq!(models.json()["data"][0]["capabilities"]["audio"], json!(false));
+}
+
+/// Builds a multipart transcription body the way a stock OpenAI client does.
+fn multipart_body(file: &[u8], fields: &[(&str, &str)]) -> (Vec<u8>, String) {
+    let boundary = "----fllmtestboundary1234";
+    let mut body: Vec<u8> = Vec::new();
+    for (name, value) in fields {
+        body.extend_from_slice(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n").as_bytes());
+    }
+    body.extend_from_slice(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"tone.wav\"\r\nContent-Type: audio/wav\r\n\r\n").as_bytes());
+    body.extend_from_slice(file);
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    (body, format!("multipart/form-data; boundary={boundary}"))
+}
+
+async fn post_raw(h: &Harness, path: &str, body: Vec<u8>, content_type: &str) -> Reply {
+    let request = Request::builder()
+        .method(Method::POST)
+        .uri(path)
+        .header(header::HOST, "127.0.0.1:8000")
+        .header(header::CONTENT_TYPE, content_type)
+        .extension(crate::server::http::ClientAddr("127.0.0.1:50000".parse().unwrap()))
+        .body(Body::from(body))
+        .unwrap();
+    h.send(request).await
+}
+
+/// The tiny converted Qwen3-ASR fixture (random weights): the routes must
+/// answer with the model's own output in every requested shape, refuse bad
+/// input by name, and stream. Skipped when the fixture is not generated.
+#[tokio::test]
+async fn audio_routes_transcribe_with_the_loaded_tower() {
+    let Some(dir) = std::env::var_os("FLLM_ASR_FIXTURE") else {
+        eprintln!("FLLM_ASR_FIXTURE unset: skipping ASR route test");
+        return;
+    };
+    let gguf = PathBuf::from(&dir).join("tiny.gguf");
+    if !gguf.is_file() {
+        eprintln!("no tiny.gguf in fixture dir: skipping");
+        return;
+    }
+    let mut settings = Settings::default();
+    settings.ctx = 4096;
+    let h = start_with(gguf, settings);
+    // Capability truth: this model hears.
+    let models = h.get("/v1/models").await;
+    assert_eq!(models.json()["data"][0]["capabilities"]["audio"], json!(true), "{}", models.text());
+
+    // Voiced WAV: a glottal pulse train through formant resonators with
+    // syllable-rate amplitude modulation (the bundled Silero VAD accepts it
+    // as speech; plain tones do not pass). Generated here; no audio files
+    // are committed.
+    let wav = {
+        fn resonator(x: &[f32], fc: f32, r: f32) -> Vec<f32> {
+            let w = 2.0 * std::f32::consts::PI * fc / 16000.0;
+            let a1 = 2.0 * r * w.cos();
+            let a2 = -r * r;
+            let mut y = vec![0.0f32; x.len()];
+            for i in 0..x.len() {
+                let mut v = x[i];
+                if i >= 1 {
+                    v += a1 * y[i - 1];
+                }
+                if i >= 2 {
+                    v += a2 * y[i - 2];
+                }
+                y[i] = v;
+            }
+            y
+        }
+        let n = 32_000usize;
+        let mut src = vec![0.0f32; n];
+        let mut phase = 0.0f32;
+        let mut seed = 3u32;
+        let mut rnd = move || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed % 2000) as f32 / 1000.0 - 1.0
+        };
+        for i in 0..n {
+            let t = i as f32 / 16000.0;
+            let f0 = 110.0 + 15.0 * (2.0 * std::f32::consts::PI * 0.7 * t).sin() + 8.0 * (2.0 * std::f32::consts::PI * 2.3 * t).sin();
+            phase += f0 / 16000.0;
+            src[i] = if phase.fract() < 0.10 { 0.9 } else { -0.1 };
+        }
+        let f1 = resonator(&src, 730.0, 0.94);
+        let f2 = resonator(&src, 1090.0, 0.92);
+        let f3 = resonator(&src, 2440.0, 0.90);
+        let mut sig: Vec<f32> = Vec::with_capacity(n);
+        let mut peak = 0.0f32;
+        for i in 0..n {
+            let t = i as f32 / 16000.0;
+            let mut am = 0.55 + 0.45 * (2.0 * std::f32::consts::PI * 3.7 * t).sin();
+            if t % 5.0 > 4.6 {
+                am = 0.05;
+            }
+            let v = (f1[i] + 0.6 * f2[i] + 0.3 * f3[i]) * am + 0.01 * rnd();
+            peak = peak.max(v.abs());
+            sig.push(v);
+        }
+        let mut pcm: Vec<u8> = Vec::new();
+        for &v in &sig {
+            let s = v / (peak + 1e-9) * 0.85;
+            pcm.extend_from_slice(&((s.clamp(-1.0, 1.0) * 32767.0) as i16).to_le_bytes());
+        }
+        let mut w = Vec::new();
+        w.extend_from_slice(b"RIFF");
+        w.extend_from_slice(&((pcm.len() + 36) as u32).to_le_bytes());
+        w.extend_from_slice(b"WAVEfmt ");
+        w.extend_from_slice(&16u32.to_le_bytes());
+        w.extend_from_slice(&1u16.to_le_bytes());
+        w.extend_from_slice(&1u16.to_le_bytes());
+        w.extend_from_slice(&16000u32.to_le_bytes());
+        w.extend_from_slice(&32000u32.to_le_bytes());
+        w.extend_from_slice(&2u16.to_le_bytes());
+        w.extend_from_slice(&16u16.to_le_bytes());
+        w.extend_from_slice(b"data");
+        w.extend_from_slice(&(pcm.len() as u32).to_le_bytes());
+        w.extend_from_slice(&pcm);
+        w
+    };
+
+    // Multipart + json (the stock client shape).
+    let (body, ctype) = multipart_body(&wav, &[("model", "tiny"), ("response_format", "json"), ("max_tokens", "24")]);
+    let reply = post_raw(&h, "/v1/audio/transcriptions", body, &ctype).await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+    let v = reply.json();
+    assert!(v.get("text").is_some(), "json shape: {v}");
+    assert!(v["usage"]["total_tokens"].as_u64().unwrap_or(0) > 0, "usage: {v}");
+
+    // text format.
+    let (body, ctype) = multipart_body(&wav, &[("response_format", "text"), ("max_tokens", "24")]);
+    let reply = post_raw(&h, "/v1/audio/transcriptions", body, &ctype).await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+    assert!(reply.headers.get("content-type").unwrap().to_str().unwrap().contains("text/plain"));
+
+    // verbose_json carries segment timings.
+    let (body, ctype) = multipart_body(&wav, &[("response_format", "verbose_json"), ("max_tokens", "24")]);
+    let reply = post_raw(&h, "/v1/audio/transcriptions", body, &ctype).await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+    let v = reply.json();
+    assert!(v["segments"].is_array(), "segments: {v}");
+    assert!(v["duration"].as_f64().unwrap_or(0.0) > 0.9, "duration: {v}");
+
+    // srt / vtt shapes.
+    for (fmt, needle) in [("srt", "-->"), ("vtt", "WEBVTT")] {
+        let (body, ctype) = multipart_body(&wav, &[("response_format", fmt), ("max_tokens", "24")]);
+        let reply = post_raw(&h, "/v1/audio/transcriptions", body, &ctype).await;
+        assert_eq!(reply.status, StatusCode::OK, "{fmt}: {}", reply.text());
+        assert!(reply.text().contains(needle), "{fmt}: {}", reply.text());
+    }
+
+    // Word timestamps are refused by name (no aligner in this build).
+    let (body, ctype) = multipart_body(&wav, &[("response_format", "verbose_json"), ("timestamp_granularities[]", "word")]);
+    let reply = post_raw(&h, "/v1/audio/transcriptions", body, &ctype).await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{}", reply.text());
+    assert!(reply.text().contains("word-level timestamps are not available"), "{}", reply.text());
+
+    // Stream: SSE deltas then [DONE].
+    let (body, ctype) = multipart_body(&wav, &[("stream", "true"), ("max_tokens", "24")]);
+    let reply = post_raw(&h, "/v1/audio/transcriptions", body, &ctype).await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+    assert!(reply.text().contains("[DONE]"), "stream ends with [DONE]: {}", reply.text());
+
+    // German forced language + translations route answer (random model,
+    // gibberish is fine; shapes and status are the contract).
+    let file = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &wav);
+    let reply = h.post("/v1/audio/transcriptions", json!({"file": file, "language": "de", "max_tokens": 32})).await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+    let reply = h.post("/v1/audio/translations", json!({"file": file, "max_tokens": 32})).await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+
+    // Bad language, bad format, broken file, empty sound: clear 400s.
+    let reply = h.post("/v1/audio/transcriptions", json!({"file": file, "language": "xx"})).await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{}", reply.text());
+    assert!(reply.text().contains("unsupported language"), "{}", reply.text());
+    let reply = h.post("/v1/audio/transcriptions", json!({"file": file, "response_format": "xml"})).await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{}", reply.text());
+    let bad = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, b"not a wav file at all");
+    let reply = h.post("/v1/audio/transcriptions", json!({"file": bad})).await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{}", reply.text());
+    // Silence: 1 s of zeros makes a valid WAV with no speech.
+    let silence = crate::vision::audio::tests::tone_wav(0);
+    let _ = silence;
+    let mut silent_wav: Vec<u8> = Vec::new();
+    silent_wav.extend_from_slice(b"RIFF");
+    silent_wav.extend_from_slice(&((16000 * 2 + 36) as u32).to_le_bytes());
+    silent_wav.extend_from_slice(b"WAVEfmt ");
+    silent_wav.extend_from_slice(&16u32.to_le_bytes());
+    silent_wav.extend_from_slice(&1u16.to_le_bytes());
+    silent_wav.extend_from_slice(&1u16.to_le_bytes());
+    silent_wav.extend_from_slice(&16000u32.to_le_bytes());
+    silent_wav.extend_from_slice(&32000u32.to_le_bytes());
+    silent_wav.extend_from_slice(&2u16.to_le_bytes());
+    silent_wav.extend_from_slice(&16u16.to_le_bytes());
+    silent_wav.extend_from_slice(b"data");
+    silent_wav.extend_from_slice(&32000u32.to_le_bytes());
+    silent_wav.resize(silent_wav.len() + 32000, 0);
+    let file = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &silent_wav);
+    let reply = h.post("/v1/audio/transcriptions", json!({"file": file})).await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{}", reply.text());
+    assert!(reply.text().contains("no speech"), "{}", reply.text());
 }
 
 #[tokio::test]

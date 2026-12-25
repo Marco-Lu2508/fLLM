@@ -7,6 +7,7 @@ use futures_util::StreamExt;
 use std::pin::Pin;
 
 pub(super) mod anthropic;
+pub(super) mod audio;
 pub(super) mod batches;
 pub(super) mod extract;
 pub(super) mod llamacpp;
