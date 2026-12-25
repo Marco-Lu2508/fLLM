@@ -173,6 +173,7 @@ fn router(context: Arc<http::HttpContext>) -> Router {
         .route("/api/studio/mcp/restart", post(api::mcp::restart))
         .route("/api/studio/mcp/tools", get(api::mcp::tools))
         .route("/api/studio/mcp/call", post(api::mcp::call))
+        .route("/tool-media/{file}", get(api::mcp::media_file))
         .route("/api/studio/providers", get(api::providers::list).post(api::providers::upsert).delete(api::providers::remove))
         .route("/api/studio/providers/test", post(api::providers::test_connection))
         .route("/api/studio/providers/models", get(api::providers::models))

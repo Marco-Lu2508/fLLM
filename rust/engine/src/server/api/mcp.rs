@@ -4,6 +4,7 @@
 //!
 //! The protocol layer (`Client`) talks to a `Transport`, so it is tested against an in-memory transport; `StdioTransport`
 //! is the real one (a child process with reader threads). Everything here is blocking; the routes run it on blocking threads.
+use super::super::tool_media;
 use super::*;
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
@@ -218,28 +219,76 @@ impl<T: Transport> Client<T> {
         Ok(if parts.is_empty() { "(the resource is empty)".to_owned() } else { parts.join("\n") })
     }
 
+    #[cfg(test)]
     pub fn call_tool(&mut self, name: &str, arguments: Value, timeout: Duration) -> Result<(String, bool), McpError> {
+        Ok(result_media(&self.request("tools/call", json!({"name": name, "arguments": arguments}), timeout)?, "anonymous").0)
+    }
+
+    /// Like [`Self::call_tool`], with the media of the answer parsed out (see `result_media`).
+    pub fn call_tool_full(&mut self, name: &str, arguments: Value, timeout: Duration, owner: &str) -> Result<CallAnswer, McpError> {
         let result = self.request("tools/call", json!({"name": name, "arguments": arguments}), timeout)?;
-        Ok(result_text(&result))
+        let ((text, is_error), media, cards) = result_media(&result, owner);
+        Ok(CallAnswer { text, is_error, media, cards })
     }
 }
 
+/// One parsed `tools/call` result: the text for the model, its media (cached), the cards' lines, and whether the call errored.
+pub(super) struct CallAnswer {
+    pub text: String,
+    pub is_error: bool,
+    pub media: Vec<Value>,
+    pub cards: Vec<String>,
+}
+
 /// The text of a `tools/call` result: text blocks joined by newlines, images and audio noted, resources by their text.
+#[cfg(test)]
 fn result_text(result: &Value) -> (String, bool) {
+    result_media(result, "anonymous").0
+}
+
+/// One parsed `tools/call` result: the text for the model, its media (cached, with the cards'
+/// lines), and whether the call errored.
+///
+/// Every binary block is stored in the media cache under `owner` (the caller id): a picture
+/// becomes a card line with its size, sound and other files a line with a download. A block
+/// that does not pass the cache checks is noted with the reason instead of `[image]`, and no
+/// block is ever fetched from an address a tool sent.
+pub(super) fn result_media(result: &Value, owner: &str) -> ((String, bool), Vec<Value>, Vec<String>) {
     let mut parts: Vec<String> = Vec::new();
+    let mut media: Vec<Value> = Vec::new();
+    let mut cards: Vec<String> = Vec::new();
+    let mut images = 0usize;
+    let keep = |parts: &mut Vec<String>, media: &mut Vec<Value>, cards: &mut Vec<String>, images: &mut usize, mime: &str, data: &str, kind: &str| {
+        if *images >= tool_media::MAX_IMAGES_PER_CALL {
+            parts.push("the picture was not kept (at most four per call)".to_owned());
+            return;
+        }
+        match tool_media::store(owner, mime, data) {
+            Ok((entry, _)) => {
+                *images += 1;
+                cards.push(entry.card_line());
+                parts.push(format!("[{} {}]", kind, entry.route()));
+                media.push(entry.to_json());
+            }
+            Err(e) => parts.push(format!("[{kind} not kept: {e}]")),
+        }
+    };
     for block in result.get("content").and_then(Value::as_array).into_iter().flatten() {
         match block.get("type").and_then(Value::as_str).unwrap_or_default() {
             "text" => parts.push(block.get("text").and_then(Value::as_str).unwrap_or_default().to_owned()),
-            "image" => parts.push("[image]".to_owned()),
-            "audio" => parts.push("[audio]".to_owned()),
+            "image" => keep(&mut parts, &mut media, &mut cards, &mut images, block.get("mimeType").and_then(Value::as_str).unwrap_or(""), block.get("data").and_then(Value::as_str).unwrap_or(""), "image"),
+            "audio" => keep(&mut parts, &mut media, &mut cards, &mut images, block.get("mimeType").and_then(Value::as_str).unwrap_or(""), block.get("data").and_then(Value::as_str).unwrap_or(""), "audio"),
             "resource" => {
                 let resource = block.get("resource");
                 match resource.and_then(|r| r.get("text")).and_then(Value::as_str) {
                     Some(text) => parts.push(text.to_owned()),
-                    None => parts.push(format!(
-                        "[resource {}]",
-                        resource.and_then(|r| r.get("uri")).and_then(Value::as_str).unwrap_or_default()
-                    )),
+                    None => match (resource.and_then(|r| r.get("blob")).and_then(Value::as_str), resource.and_then(|r| r.get("mimeType")).and_then(Value::as_str)) {
+                        (Some(data), Some(mime)) => keep(&mut parts, &mut media, &mut cards, &mut images, mime, data, "file"),
+                        _ => parts.push(format!(
+                            "[resource {}]",
+                            resource.and_then(|r| r.get("uri")).and_then(Value::as_str).unwrap_or_default()
+                        )),
+                    },
                 }
             }
             "resource_link" => parts.push(format!("[resource {}]", block.get("uri").and_then(Value::as_str).unwrap_or_default())),
@@ -251,7 +300,7 @@ fn result_text(result: &Value) -> (String, bool) {
             parts.push(structured.to_string());
         }
     }
-    (parts.join("\n"), result.get("isError").and_then(Value::as_bool).unwrap_or(false))
+    ((parts.join("\n"), result.get("isError").and_then(Value::as_bool).unwrap_or(false)), media, cards)
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -725,9 +774,10 @@ impl Entry {
         self.with_client(|client, timeout| client.read_resource(uri, timeout))
     }
 
-    fn call(&self, tool: &str, arguments: Value) -> Result<(String, bool), String> {
+    fn call(&self, tool: &str, arguments: Value, owner: &str) -> Result<CallAnswer, String> {
         let tool = tool.to_owned();
-        self.with_client(move |client, timeout| client.call_tool(&tool, arguments, timeout))
+        let owner = owner.to_owned();
+        self.with_client(move |client, timeout| client.call_tool_full(&tool, arguments, timeout, &owner))
     }
 
     fn describe(&self) -> Value {
@@ -1044,7 +1094,9 @@ pub(in crate::server) async fn tools() -> Response {
     }
 }
 
-/// `POST /api/studio/mcp/call` with `{server, name, arguments}`: `{content, is_error}`.
+/// `POST /api/studio/mcp/call` with `{server, name, arguments}`: `{content, is_error, media, cards}`.
+/// The media of the answer (pictures, sound, files) is in the cache under the caller's key id
+/// and served at `/tool-media/<sha>.<ext>` to that caller only.
 pub(in crate::server) async fn call(Json(body): Json<Value>) -> Response {
     let server = body.get("server").and_then(Value::as_str).unwrap_or_default().to_owned();
     let tool = body.get("name").and_then(Value::as_str).unwrap_or_default().to_owned();
@@ -1058,14 +1110,42 @@ pub(in crate::server) async fn call(Json(body): Json<Value>) -> Response {
     if tool.is_empty() {
         return api_error(StatusCode::BAD_REQUEST, "the tool name is missing");
     }
-    let work = move || -> Result<(String, bool), (StatusCode, String)> {
+    let owner = crate::server::security::current_caller()
+        .and_then(|c| c.limiter.map(|k| k.id.clone()))
+        .unwrap_or_else(|| "anonymous".to_owned());
+    let work = move || -> Result<CallAnswer, (StatusCode, String)> {
         let entry = entry_named(&server).map_err(|e| (StatusCode::NOT_FOUND, e))?;
-        entry.call(&tool, arguments).map_err(|e| (StatusCode::BAD_GATEWAY, e))
+        entry.call(&tool, arguments, &owner).map_err(|e| (StatusCode::BAD_GATEWAY, e))
     };
     match blocking(work).await {
-        Ok(Ok((content, is_error))) => Json(json!({"content": content, "is_error": is_error})).into_response(),
+        Ok(Ok(answer)) => Json(json!({"content": answer.text, "is_error": answer.is_error, "media": answer.media, "cards": answer.cards})).into_response(),
         Ok(Err((status, e))) => api_error(status, &e),
         Err(r) => r,
+    }
+}
+
+/// `GET /tool-media/<sha>.<ext>`: one cached media block, for the caller that stored it (the
+/// same API key rule as every other route). A name that is not a bare hash and extension, or a
+/// block of another caller, is a 404.
+pub(in crate::server) async fn media_file(axum::extract::Path(file): axum::extract::Path<String>) -> Response {
+    use axum::body::Body;
+    use axum::http::header;
+    let owner = crate::server::security::current_caller()
+        .and_then(|c| c.limiter.map(|k| k.id.clone()))
+        .unwrap_or_else(|| "anonymous".to_owned());
+    let Some(entry) = tool_media::lookup(&owner, &file) else {
+        return api_error(StatusCode::NOT_FOUND, "that media is not in the cache (or it belongs to another session)");
+    };
+    let path = tool_media::cache_dir().join(format!("{}.{}", entry.sha, entry.ext));
+    match std::fs::read(&path) {
+        Ok(bytes) => {
+            let mime = entry.mime.clone();
+            let mut response = Body::from(bytes).into_response();
+            response.headers_mut().insert(header::CONTENT_TYPE, axum::http::HeaderValue::from_str(&mime).unwrap_or(header::HeaderValue::from_static("application/octet-stream")));
+            response.headers_mut().insert(header::HeaderName::from_static("cache-control"), axum::http::HeaderValue::from_static("private, max-age=31536000, immutable"));
+            response
+        }
+        Err(_) => api_error(StatusCode::NOT_FOUND, "that media is not in the cache (or it belongs to another session)"),
     }
 }
 
@@ -1216,8 +1296,21 @@ mod tests {
         assert_eq!(tools[1]["input_schema"], json!({"type": "object"}));
     }
 
+    fn _dir_tag() -> u64 {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static N: AtomicU64 = AtomicU64::new(0);
+        N.fetch_add(1, Ordering::Relaxed)
+    }
+
     #[test]
     fn tool_call_joins_text_and_notes_images() {
+        // `AAAA` is three zero bytes: no PNG starts like that, so the block is noted with the
+        // reason instead of the old `[image]`, and nothing is stored.
+        let _guard = crate::server::tool_media::test_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let _dir = std::env::temp_dir().join(format!("fllm-mcp-media-{}-{}", std::process::id(), _dir_tag()));
+        let _ = std::fs::remove_dir_all(&_dir);
+        std::fs::create_dir_all(&_dir).unwrap();
+        std::env::set_var("FLLM_HOME", &_dir);
         let mut client = Client::new(Mock::new(|req| {
             assert_eq!(req["method"], "tools/call");
             assert_eq!(req["params"]["name"], "echo");
@@ -1233,8 +1326,37 @@ mod tests {
             )]
         }));
         let (text, is_error) = client.call_tool("echo", json!({"x": 1}), SHORT).unwrap();
-        assert_eq!(text, "one\n[image]\nbody\ntwo");
+        assert_eq!(text, "one\n[image not kept: the bytes are not image/png (their start does not match)]\nbody\ntwo");
         assert!(is_error);
+    }
+
+    #[test]
+    fn a_picture_block_is_cached_and_named_in_the_text() {
+        let _guard = crate::server::tool_media::test_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let _dir = std::env::temp_dir().join(format!("fllm-mcp-media-{}-{}", std::process::id(), _dir_tag()));
+        let _ = std::fs::remove_dir_all(&_dir);
+        std::fs::create_dir_all(&_dir).unwrap();
+        std::env::set_var("FLLM_HOME", &_dir);
+        use base64::Engine;
+        use image::ImageEncoder;
+        let mut png = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut png)
+            .write_image(image::RgbaImage::from_pixel(6, 3, image::Rgba([9, 8, 7, 255])).as_raw(), 6, 3, image::ExtendedColorType::Rgba8)
+            .unwrap();
+        let data = base64::engine::general_purpose::STANDARD.encode(&png);
+        let mut client = Client::new(Mock::new(move |req| {
+            vec![reply(&req, json!({"content": [
+                {"type": "text", "text": "here"},
+                {"type": "image", "data": data, "mimeType": "image/png"},
+            ]}))]
+        }));
+        let answer = client.call_tool_full("shot", json!({}), SHORT, "anonymous").unwrap();
+        assert!(!answer.is_error);
+        assert_eq!(answer.media.len(), 1);
+        assert_eq!(answer.media[0]["kind"], "image");
+        assert_eq!((answer.media[0]["width"].as_u64(), answer.media[0]["height"].as_u64()), (Some(6), Some(3)));
+        assert!(answer.text.contains("/tool-media/"), "the model is told where the picture is: {}", answer.text);
+        assert!(answer.cards[0].contains("6 x 3"), "the card line: {}", answer.cards[0]);
     }
 
     #[test]

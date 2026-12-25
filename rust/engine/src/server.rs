@@ -32,6 +32,7 @@ mod tests;
 pub use model_facts::ModelFacts;
 use options::HttpOptions;
 mod media;
+pub(crate) mod tool_media;
 
 use minijinja::Environment;
 use serde_json::{json, Map, Value};
@@ -691,6 +692,7 @@ fn build(runtime: &InferenceRuntime, tokenizer: TokenizerBundle, config: ServerC
         .route("/api/studio/mcp/restart", post(api::mcp::restart))
         .route("/api/studio/mcp/tools", get(api::mcp::tools))
         .route("/api/studio/mcp/call", post(api::mcp::call))
+        .route("/tool-media/{file}", get(api::mcp::media_file))
         .route("/api/studio/mcp/resources", post(api::mcp::resources))
         .route("/api/studio/mcp/resource", post(api::mcp::resource))
         .route("/api/studio/providers", get(api::providers::list).post(api::providers::upsert).delete(api::providers::remove))

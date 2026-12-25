@@ -250,6 +250,9 @@ fn is_agent_config_path(path: &str) -> bool {
 fn is_personal_path(path: &str) -> bool {
     path.starts_with("/api/studio/sessions/")
         || ["/api/studio/skills", "/api/studio/schedule", "/api/studio/learn"].iter().any(|p| path == *p || path.strip_prefix(p).is_some_and(|rest| rest.starts_with('/')))
+        // the pictures, sound and files of MCP tool results are one session's media: served only
+        // to their own caller (the key check in `media_file`), and never to another machine
+        || path.starts_with("/tool-media/")
 }
 
 /// The Studio routes that change something (settings, model downloads and deletions, API keys) are
