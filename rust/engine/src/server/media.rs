@@ -7,11 +7,13 @@ use crate::vision::{EncodedMedia, MediaKind, MultimodalEncoder};
 use serde_json::{json, Value};
 use std::sync::Arc;
 
-/// One image or clip of a request, before decoding.
+/// One image, clip or recording of a request, before decoding.
 enum MediaRequest {
     Image { url: String },
     /// Frames as URLs (data URLs or remote), or one URL of an animated image.
     Video { urls: Vec<String>, fps: f32 },
+    /// An audio file of an `input_audio` part (base64), decoded by the tower.
+    Audio { data: String },
 }
 
 impl MediaRequest {
@@ -19,13 +21,14 @@ impl MediaRequest {
         match self {
             Self::Image { .. } => MediaKind::Image,
             Self::Video { .. } => MediaKind::Video,
+            Self::Audio { .. } => MediaKind::Audio,
         }
     }
 }
 
 /// The content-part types that carry media.
 fn is_media_part(kind: &str) -> bool {
-    matches!(kind, "image_url" | "input_image" | "image" | "video_url" | "video")
+    matches!(kind, "image_url" | "input_image" | "image" | "video_url" | "video" | "input_audio" | "audio")
 }
 
 /// True when any message of the request holds an image or video part.
@@ -103,6 +106,18 @@ fn collect(messages: &[Value]) -> Result<(Vec<Value>, Vec<MediaRequest>), String
                             media.push(video_request(part)?);
                             parts.push(json!({"type":"video"}));
                         }
+                        Some("input_audio" | "audio") => {
+                            // OpenAI voice parts carry base64 audio (a data URL
+                            // is accepted too); the tower decodes the bytes.
+                            let audio = part.get("input_audio").or_else(|| part.get("audio")).unwrap_or(part);
+                            let data = audio
+                                .get("data")
+                                .and_then(Value::as_str)
+                                .or_else(|| audio.get("url").and_then(Value::as_str))
+                                .ok_or("audio part needs input_audio.data (base64 audio)")?;
+                            media.push(MediaRequest::Audio { data: data.to_owned() });
+                            parts.push(json!({"type":"audio"}));
+                        }
                         _ => return Err("unsupported content part for this model".into()),
                     }
                 }
@@ -116,7 +131,7 @@ fn collect(messages: &[Value]) -> Result<(Vec<Value>, Vec<MediaRequest>), String
     }
     let limit = MediaLimits::get().max_media_per_prompt;
     if media.len() > limit {
-        return Err(format!("at most {limit} images or videos per prompt (--limit-mm-per-prompt)"));
+        return Err(format!("at most {limit} images, videos or recordings per prompt (--limit-mm-per-prompt)"));
     }
     Ok((normalized, media))
 }
@@ -157,6 +172,8 @@ async fn resolve_remote(state: &AppState, requests: Vec<MediaRequest>) -> Result
         match request {
             MediaRequest::Image { url } => urls.push(url.clone()),
             MediaRequest::Video { urls: frames, .. } => urls.extend(frames.iter().cloned()),
+            // Audio parts carry their bytes inline; nothing to fetch.
+            MediaRequest::Audio { .. } => {}
         }
     }
     let mut resolved = super::remote_image::resolve_all(
@@ -175,6 +192,7 @@ async fn resolve_remote(state: &AppState, requests: Vec<MediaRequest>) -> Result
                 let urls = frames.iter().map(|_| next()).collect::<Result<Vec<_>, _>>()?;
                 Ok(MediaRequest::Video { urls, fps })
             }
+            MediaRequest::Audio { data } => Ok(MediaRequest::Audio { data }),
         })
         .collect()
 }
@@ -182,6 +200,25 @@ async fn resolve_remote(state: &AppState, requests: Vec<MediaRequest>) -> Result
 fn encode_one(encoder: &dyn MultimodalEncoder, request: &MediaRequest) -> Result<EncodedMedia, String> {
     match request {
         MediaRequest::Image { url } => encoder.encode_image(&preprocess::resolve_image(url, None)?),
+        MediaRequest::Audio { data } => {
+            // Chat audio parts carry raw base64 (or a data URL); the container
+            // is decoded to 16 kHz mono here, then the tower takes the mel.
+            let bytes = if let Some(rest) = data.strip_prefix("data:") {
+                let encoded = rest.split_once(',').ok_or("malformed audio data URL")?.1;
+                preprocess::decode_base64(encoded)?
+            } else {
+                preprocess::decode_base64(data)?
+            };
+            if bytes.len() > 25 * 1024 * 1024 {
+                return Err("audio part is larger than 25 MiB".into());
+            }
+            let audio = crate::asr::decode::decode_audio(&bytes)?;
+            let mel = fllm_audio::mel::qwen3_asr_features(&audio.samples).map_err(|e| e.0)?;
+            encoder
+                .as_qwen3_asr()
+                .ok_or_else(|| format!("{} models do not accept audio input", encoder.family()))?
+                .encode_audio_mel(&mel)
+        }
         MediaRequest::Video { urls, fps } => {
             let limits = MediaLimits::get();
             let (frames, fps) = if let [single] = urls.as_slice() {
@@ -246,24 +283,27 @@ mod tests {
             {"type":"text","text":"look"},
             {"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA"}},
             {"type":"video_url","video_url":{"url":"data:image/gif;base64,AAAA"},"fps":4},
-            {"type":"video","video":["data:image/png;base64,AAAA","data:image/png;base64,BBBB"]}
+            {"type":"video","video":["data:image/png;base64,AAAA","data:image/png;base64,BBBB"]},
+            {"type":"input_audio","input_audio":{"data":"UklGRg==","format":"wav"}}
         ]})];
         assert!(request_has_media(&messages));
         let (normalized, media) = collect(&messages).unwrap();
-        assert_eq!(media.len(), 3);
+        assert_eq!(media.len(), 4);
         assert!(matches!(&media[0], MediaRequest::Image { url } if url.starts_with("data:image/png")));
         assert!(matches!(&media[1], MediaRequest::Video { urls, fps } if urls.len() == 1 && *fps == 4.0));
         assert!(matches!(&media[2], MediaRequest::Video { urls, .. } if urls.len() == 2));
+        assert!(matches!(&media[3], MediaRequest::Audio { data } if data == "UklGRg=="));
         let types: Vec<_> = normalized[0]["content"].as_array().unwrap().iter().map(|p| p["type"].as_str().unwrap()).collect();
-        assert_eq!(types, vec!["text", "image", "video", "video"]);
+        assert_eq!(types, vec!["text", "image", "video", "video", "audio"]);
     }
 
     #[test]
     fn text_only_and_invalid_parts() {
-        let text = vec![json!({"role":"user","content":"hi"})];
+        let text = vec![json!({"role":"user","content":[{"type":"text","text":"hi"}]})];
         assert!(!request_has_media(&text));
-        let bad = vec![json!({"role":"user","content":[{"type":"input_audio","input_audio":{}}]})];
-        assert!(collect(&bad).is_err());
+        // An audio part with no data is the client's error, named as such.
+        let bad_audio = vec![json!({"role":"user","content":[{"type":"input_audio","input_audio":{}}]})];
+        assert!(collect(&bad_audio).is_err());
         let tool = vec![json!({"role":"tool","content":"x"})];
         assert!(collect(&tool).is_err());
         let fps = vec![json!({"role":"user","content":[{"type":"video_url","video_url":{"url":"u"},"fps":0}]})];

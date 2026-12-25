@@ -40,7 +40,7 @@ pub fn build_prompt(
     tokenize: &dyn Fn(&str) -> Result<Vec<i64>, String>,
     atomic: &dyn Fn(&str) -> Result<Option<i64>, String>,
 ) -> Result<MediaPrompt, String> {
-    let kinds = [MediaKind::Image, MediaKind::Video];
+    let kinds = [MediaKind::Image, MediaKind::Video, MediaKind::Audio];
     let mut found: Vec<(usize, MediaKind, usize)> = Vec::new();
     for kind in kinds {
         let wanted = media.iter().filter(|m| m.kind == kind).count();
@@ -63,16 +63,23 @@ pub fn build_prompt(
     }
     found.sort_unstable_by_key(|f| f.0);
     // item order of the prompt: the n-th marker of a kind takes the n-th item of that kind
-    let mut queues = [Vec::new(), Vec::new()];
-    for (i, m) in media.iter().enumerate() {
-        queues[usize::from(m.kind == MediaKind::Video)].push(i);
+    fn queue_of(kind: MediaKind) -> usize {
+        match kind {
+            MediaKind::Image => 0,
+            MediaKind::Video => 1,
+            MediaKind::Audio => 2,
+        }
     }
-    let mut cursor = [0usize; 2];
+    let mut queues = [Vec::new(), Vec::new(), Vec::new()];
+    for (i, m) in media.iter().enumerate() {
+        queues[queue_of(m.kind)].push(i);
+    }
+    let mut cursor = [0usize; 3];
     let mut order = Vec::with_capacity(found.len());
     let mut prompt = String::with_capacity(rendered.len());
     let mut last = 0;
     for (at, kind, len) in &found {
-        let q = usize::from(*kind == MediaKind::Video);
+        let q = queue_of(*kind);
         let item = queues[q][cursor[q]];
         cursor[q] += 1;
         prompt.push_str(&rendered[last..*at]);
@@ -101,10 +108,17 @@ pub fn place_media(
     media: Vec<EncodedMedia>,
     atomic: &dyn Fn(&str) -> Result<Option<i64>, String>,
 ) -> Result<MediaInputs, String> {
-    let kinds = [MediaKind::Image, MediaKind::Video];
-    let mut token_of = [None, None];
+    let kinds = [MediaKind::Image, MediaKind::Video, MediaKind::Audio];
+    fn queue_of(kind: MediaKind) -> usize {
+        match kind {
+            MediaKind::Image => 0,
+            MediaKind::Video => 1,
+            MediaKind::Audio => 2,
+        }
+    }
+    let mut token_of = [None, None, None];
     for kind in kinds {
-        let q = usize::from(kind == MediaKind::Video);
+        let q = queue_of(kind);
         if let Some(marker) = encoder.marker(kind) {
             token_of[q] = match encoder.token_id(kind) {
                 Some(id) => Some(id),
@@ -115,9 +129,9 @@ pub fn place_media(
     // locate the runs of placeholder tokens of every item
     let mut runs_of: Vec<Vec<(usize, usize)>> = vec![Vec::new(); media.len()];
     let mut used = vec![false; ids.len()];
-    let mut next_search = [0usize; 2];
+    let mut next_search = [0usize; 3];
     for (item, m) in media.iter().enumerate() {
-        let q = usize::from(m.kind == MediaKind::Video);
+        let q = queue_of(m.kind);
         let token = token_of[q].ok_or("the vision decoder has no atomic placeholder token")?;
         let count = m.embeddings.len();
         let lengths = if m.runs.is_empty() { vec![count] } else { m.runs.clone() };

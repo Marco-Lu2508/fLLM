@@ -1905,13 +1905,25 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             probe.as_deref() == Some("qwen3a")
         };
         if is_asr_mmproj {
+            // The audio token ids are those of the loaded model's vocabulary:
+            // resolve them from the tokenizer instead of hard-coding ids that
+            // belong to one checkpoint generation.
+            let audio_token = tokenizer
+                .special_token_id("<|audio_pad|>")
+                .ok_or("the model vocabulary has no <|audio_pad|> token; this mmproj cannot be paired with it")?;
+            let audio_start_token = tokenizer
+                .special_token_id("<|audio_start|>")
+                .ok_or("the model vocabulary has no <|audio_start|> token; this mmproj cannot be paired with it")?;
+            let audio_end_token = tokenizer
+                .special_token_id("<|audio_end|>")
+                .ok_or("the model vocabulary has no <|audio_end|> token; this mmproj cannot be paired with it")?;
             let tower = fllm_engine::asr::Qwen3AsrEncoder::load_mmproj(
                 &projector,
                 threads.max(1) as usize,
                 &device,
-                151676,
-                151669,
-                151670,
+                i64::from(audio_token),
+                i64::from(audio_start_token),
+                i64::from(audio_end_token),
             )?;
             if tower.cfg.output_dim != runtime.model.hidden_size() {
                 return Err("the Qwen3-ASR mmproj does not match this language model".into());
