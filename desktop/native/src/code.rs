@@ -2090,7 +2090,7 @@ impl CodeState {
                         wire.push(m);
                     }
                     for c in &calls {
-                        let output = if let Some(sent) = &c.sent {
+                        let mut output = if let Some(sent) = &c.sent {
                             // the automatic check's reply: what the model gets, with the
                             // problems between the two markers (`reply = …` of code.js)
                             sent.clone()
@@ -2099,6 +2099,12 @@ impl CodeState {
                             CallState::Done { ok: false, output } => format!("Error: {output}"),
                             _ => "The call did not finish.".to_string(),
                         } };
+                        // media of the answer: name each block's route, so a model without
+                        // vision is told where the picture is (a vision model gets the picture
+                        // itself below)
+                        for item in &c.media {
+                            output.push_str(&format!("\n[{} {}]", item.kind, item.url));
+                        }
                         let mut t = WireMessage::new("tool", output);
                         t.tool_call_id = Some(c.id.clone());
                         wire.push(t);
