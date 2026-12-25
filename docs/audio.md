@@ -142,9 +142,89 @@ at load 14 gave tower 72-123 ms, transformer 14-32 ms, upsample
 8-10 ms, final 1-5 ms, quantizer 1-2 ms, pre-conv 1 ms (noisy under
 load; the ordering is unchanged, the tower is still the gap).
 
+## The server route: `GET /v1/realtime`
+
+The engine serves the OpenAI Realtime protocol over one WebSocket per
+conversation (`rust/engine/src/server/api/realtime.rs`). The pure session
+machine above owns turns, barge-in, truncation and guess-early; the route
+owns the socket, authentication, session limits, ping/idle handling,
+backpressure (bounded queues, never blocking the actor), clean close at
+server shutdown, and latency metrics (`fllm_realtime_latency_token_seconds`,
+`_sound_`, `_e2e_` histograms plus session/turn/interruption counters on
+`/metrics`).
+
+The language model runs on the engine's own scheduler: each turn renders
+the session history with the model's chat template and submits to the same
+worker queue and admission semaphore as chat completions, under a
+per-session prefix salt. The second turn's prompt extends the first, so
+the prefix cache reuses all but the new tail (the route test
+`text_session_two_turns_and_prefix_reuse` proves the conversation
+continues; the scheduler's `cached_prompt_tokens` counter is the measure).
+Instructions, tools and tool results, `temperature` and
+`max_output_tokens` from the session config are honoured. A guess-early
+turn is submitted without a caller and without request counting, so a
+thrown-away guess never appears as a user request, and its salt keeps it
+out of every other session's cache.
+
+Sound works through two registration points, `register_asr` and
+`register_tts` in `rust/engine/src/server/api/realtime.rs`: each takes a
+factory that builds one worker per session plus the memory the
+implementation expects to load (`registered_memory_bytes()` counts all
+three stages before loading). `serve` accepts `--asr-model` and
+`--tts-model` beside `--model`, plus `--realtime-max-sessions` (default
+8) and `--realtime-idle-timeout` (default 300 s). Until an implementation
+is registered, a session that asks for sound gets a clear `error` event;
+text-only sessions (`output_modalities: ["text"]`) work completely with
+any text model.
+
+Authentication is the server's usual one, plus the browser form: browsers
+cannot set `Authorization` on a WebSocket, so the key may ride in the
+`Sec-WebSocket-Protocol` header as `openai-insecure-api-key.<key>` (the
+header form `Authorization: Bearer <key>` / `x-api-key` works as
+everywhere else). Cross-origin browser connects need the origin in
+`--cors-origins`, like every other route.
+
+### Example client (official `openai` package)
+
+```python
+import asyncio
+from openai import AsyncOpenAI
+
+async def main() -> None:
+    client = AsyncOpenAI(base_url="http://127.0.0.1:8000", api_key="fllm-test")
+    async with client.realtime.connect(model="tiny") as conn:
+        await conn.session.update(session={
+            "type": "realtime", "model": "tiny",
+            "output_modalities": ["text"], "max_output_tokens": 64,
+            "instructions": "Answer in at most five words.",
+        })
+        await conn.conversation.item.create(item={
+            "id": "u1", "type": "message", "role": "user",
+            "content": [{"type": "input_text", "text": "Say hello."}],
+        })
+        await conn.response.create()
+        async for event in conn:
+            if event.type == "response.output_text.delta":
+                print(event.delta, end="", flush=True)
+            if event.type == "response.done":
+                break
+
+asyncio.run(main())
+```
+
+`scripts/test_realtime_official_client.py` runs this shape end to end
+(text turns, tools accepted, cancel, two sessions at once, audio-error
+when no voice is registered) and validates every server event against
+the client's pydantic union. `scripts/verify_realtime_events.py` does
+the same for the crate's sample events.
+
 ## What does not exist yet
 
-- No WebSocket server route and no engine wiring: the trait implementations for the engine (real ASR/LLM/TTS behind `SpeechToText`/`LanguageModel`/`TextToSpeech`) are future work. The fakes in `realtime` tests must never be used by a server.
+- The recogniser and voice implementations themselves (Qwen3-ASR behind
+  `register_asr`, Qwen3-TTS behind `register_tts`) are separate work;
+  this route compiles and tests against scripted doubles that live only
+  in tests. Session memory for all three stages is counted by
+  `registered_memory_bytes()` before loading.
 - Encoder streaming is exact for chunk multiples of the 1920-sample frame; arbitrary chunk boundaries follow the reference Mimi padding-cache behavior (documented in `codec`).
 - Real-weights encode matches the reference codes exactly on the LibriSpeech clip (704/704).
 - No microphone/speaker code (that is the desktop app's layer, `cpal`), no jitter buffer, no residual-echo suppressor in the AEC (filter output only, by design).
