@@ -661,12 +661,15 @@ impl MultimodalEncoder for Qwen3AsrEncoder {
     }
     fn marker(&self, kind: MediaKind) -> Option<&str> {
         match kind {
-            MediaKind::Audio => Some("<|audio_start|>"),
+            // The shipped chat template renders one
+            // `<|audio_start|><|audio_pad|><|audio_end|>` triple per audio
+            // part; the whole triple is the marker the pipeline replaces.
+            MediaKind::Audio => Some("<|audio_start|><|audio_pad|><|audio_end|>"),
             _ => None,
         }
     }
     fn expand(&self, media: &EncodedMedia) -> String {
-        format!("<|audio_start|>{}<|audio_end|>", "<|audio_pad|>".repeat(media.embeddings.len()))
+        "<|audio_pad|>".repeat(media.embeddings.len())
     }
     fn token_id(&self, kind: MediaKind) -> Option<i64> {
         (kind == MediaKind::Audio).then_some(self.cfg.audio_token)

@@ -1499,6 +1499,23 @@ async fn audio_routes_transcribe_with_the_loaded_tower() {
     let reply = h.post("/v1/audio/translations", json!({"file": file, "max_tokens": 32})).await;
     assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
 
+    // Chat audio part: the same recording as an `input_audio` message part
+    // must reach the tower through the media pipeline and answer.
+    let reply = h.post(
+        "/v1/chat/completions",
+        json!({
+            "model": "tiny",
+            "max_tokens": 16,
+            "messages": [{"role": "user", "content": [
+                {"type": "text", "text": "Transkribiere diese Aufnahme."},
+                {"type": "input_audio", "input_audio": {"data": file, "format": "wav"}},
+            ]}],
+        }),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+    assert!(reply.json()["choices"][0]["message"]["content"].is_string(), "{}", reply.text());
+
     // Bad language, bad format, broken file, empty sound: clear 400s.
     let reply = h.post("/v1/audio/transcriptions", json!({"file": file, "language": "xx"})).await;
     assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{}", reply.text());
