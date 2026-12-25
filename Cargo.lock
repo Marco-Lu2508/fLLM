@@ -701,6 +701,7 @@ dependencies = [
  "bytemuck",
  "bytes",
  "chrono",
+ "fllm-audio",
  "fllm-checkpoint",
  "fllm-gguf-probe",
  "futures-util",
