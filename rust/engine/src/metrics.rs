@@ -475,7 +475,33 @@ fllm_spec_speedup_estimate {:.6}",
             );
         }
         crate::expert_cache::render_metrics(&mut out);
+        // The CPU placement of this process: the layout the workers run on, how many there are, and whether they
+        // are pinned to cores. Values are escaped for the label syntax; the layout name is short and contains no
+        // quotes after the escaping below. The worker count is the real thread count even when unpinned; the
+        // layout label is `policy` only for the automatic choice, `threads N` for `--threads N`, `none` before any
+        // choice was recorded.
+        let (layout, workers, cores, pooled) = cpu_layout_fields();
+        let escaped = layout.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n");
+        let _ = writeln!(out, "# HELP fllm_cpu_layout Worker layout chosen for this process (name in the label)\n# TYPE fllm_cpu_layout gauge\nfllm_cpu_layout{{layout=\"{escaped}\"}} 1\n# HELP fllm_cpu_workers Workers of the CPU pools\n# TYPE fllm_cpu_workers gauge\nfllm_cpu_workers {workers}\n# HELP fllm_cpu_pinned 1 when the workers are pinned to cores, 0 when the OS places them\n# TYPE fllm_cpu_pinned gauge\nfllm_cpu_pinned {pooled}\n# HELP fllm_cpu_cores Cores the workers are pinned to, as a core list (empty when unpinned)\n# TYPE fllm_cpu_cores gauge\nfllm_cpu_cores{{cores=\"{cores}\"}} 1");
         out
+    }
+}
+
+/// `(layout label, worker count, cores, pinned)` for the `fllm_cpu_*` gauges: the recorded placement with
+/// cores wins; otherwise the recorded choice names the layout (`threads N` for `--threads N`), or `none`.
+fn cpu_layout_fields() -> (String, usize, String, u8) {
+    let placement = crate::cpu_placement::current();
+    let choice = crate::cpu_threads::current();
+    let count = choice.as_ref().map_or(0, |c| c.threads);
+    let name = match &choice {
+        Some(c) if c.source == "flag" => format!("threads {count}"),
+        Some(c) if !c.layout_cores.is_empty() => placement.as_ref().map_or_else(|| "none".to_owned(), |p| p.layout.clone()),
+        Some(c) if !c.layout.is_empty() && c.layout != "none" => c.layout.clone(),
+        _ => placement.as_ref().map_or_else(|| "none".to_owned(), |p| p.layout.clone()),
+    };
+    match &placement {
+        Some(p) if !p.cores.is_empty() => (p.layout.clone(), p.cores.len(), crate::cpu_topology::format_core_list(&p.cores), 1u8),
+        _ => (name, count, "none".to_owned(), 0u8),
     }
 }
 
@@ -589,4 +615,18 @@ pub async fn observe(
         }
     };
     Response::from_parts(parts, Body::from_stream(stream))
+}
+
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn http_worker_count_follows_the_aux_set_only() {
+        // no aux set recorded: keep the tokio default (None = do not cap)
+        assert_eq!(crate::server::http_worker_threads(None), None);
+        // an aux set of two processors (the pinned --pool-cores case): at most two HTTP workers
+        assert_eq!(crate::server::http_worker_threads(Some(&[1, 3])), Some(2));
+        assert_eq!(crate::server::http_worker_threads(Some(&[0])), Some(1));
+        assert_eq!(crate::server::http_worker_threads(Some(&[])), Some(1));
+    }
 }

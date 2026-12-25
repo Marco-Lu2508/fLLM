@@ -30,6 +30,7 @@ Rust crate licences are checked by `cargo deny` (`deny.toml`, workflow `supply-c
 | CUTLASS (NVIDIA) | BSD-3-Clause | `CUTLASS-BSD-3-Clause.txt` | header-only dependency (not copied), adapted collective builders |
 | MLX (Apple) | MIT | `MLX-MIT.txt` | design reference with notice kept in three `.metal` files |
 | ExLlamaV3 (turboderp) | MIT | `ExLlamaV3-MIT.txt` | layout facts / codebook constants |
+| Strata engine (Niko1221 and contributors) | MIT | not copied | design reference: the CPU pool placement and quota rules behind `docs/cpu-placement.md` were read and re-implemented in Rust; no source text was taken |
 | rocWMMA (AMD) | MIT | `rocWMMA-MIT.txt` | header library from the ROCm install (not copied) |
 | OpenXLA PJRT / XLA | Apache-2.0 | `OpenXLA-Apache-2.0.txt` | layout facts / constants transcribed to Rust |
 | OpenVINO (Intel) | Apache-2.0 | `OpenVINO-Apache-2.0.txt` | C API signatures redeclared, library loaded at run time |

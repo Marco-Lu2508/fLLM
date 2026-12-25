@@ -62,7 +62,7 @@ fn usage(error: &str) -> ! {
     if !error.is_empty() {
         eprintln!("{error}");
     }
-    eprintln!("usage: fllm-rs [serve] --model MODEL [--quant TYPE] [--outtype preserve|f16|f32] [--device auto|cpu|cuda|hip|metal|vulkan|dx12|sycl|npu|tpu|BACKEND:N|DEV,DEV,...] [--gpu-memory-utilization 0.90] [--gpu-layers auto|N] [--strict-device] [--expert-cache-mb auto|SIZE|off] [--table-io auto|cached|direct|ram] [--expert-io auto|faults|direct|sequential] [--warm-start] [--kv-cache-type TYPE | --kv-cache-dtype TYPE] [--cache-type-k TYPE] [--cache-type-v TYPE] [--speculative off|ngram|draft|dspine|dflash|mtp|medusa|eagle|eagle3|suffix|N] [--speculative-lookup N] [--speculative-window W] [--pin-cores N] [--speculative-model PATH_OR_HF] [--num-speculative-tokens N] [--host 127.0.0.1] [--port 8000] [--ctx auto|N] [--max-seqs 16] [--max-batched-tokens 512] [--threads auto|N] [--tensor-parallel N|auto | --tensor-parallel-size N | -tp N] [--tensor-split 3,1] [--pipeline-parallel-size N | -pp N] [--expert-parallel] [--devices 0,1,..] [--distributed-backend nccl|p2p|local] [--nnodes N --node-rank R --master-addr HOST --master-port P] [--api-key KEY] [--model-name NAME[,ALIAS...]] [--tool-parser auto|ID] [--reasoning-parser auto|ID] [--no-repack] [--no-jump-forward] [--temp T] [--top-p P] [--top-k K]");
+    eprintln!("usage: fllm-rs [serve] --model MODEL [--quant TYPE] [--outtype preserve|f16|f32] [--device auto|cpu|cuda|hip|metal|vulkan|dx12|sycl|npu|tpu|BACKEND:N|DEV,DEV,...] [--gpu-memory-utilization 0.90] [--gpu-layers auto|N] [--strict-device] [--expert-cache-mb auto|SIZE|off] [--kv-cache-type TYPE | --kv-cache-dtype TYPE] [--cache-type-k TYPE] [--cache-type-v TYPE] [--speculative off|ngram|draft|dspine|dflash|mtp|medusa|eagle|eagle3|suffix|N] [--speculative-lookup N] [--speculative-window W] [--pin-cores N] [--pool-cores LIST] [--aux-cpus LIST] [--table-io auto|cached|direct|ram] [--expert-io auto|faults|direct|sequential] [--warm-start] [--speculative-model PATH_OR_HF] [--num-speculative-tokens N] [--host 127.0.0.1] [--port 8000] [--ctx auto|N] [--max-seqs 16] [--max-batched-tokens 512] [--threads auto|N] [--tensor-parallel N|auto | --tensor-parallel-size N | -tp N] [--tensor-split 3,1] [--pipeline-parallel-size N | -pp N] [--expert-parallel] [--devices 0,1,..] [--distributed-backend nccl|p2p|local] [--nnodes N --node-rank R --master-addr HOST --master-port P] [--api-key KEY] [--model-name NAME[,ALIAS...]] [--tool-parser auto|ID] [--reasoning-parser auto|ID] [--no-repack] [--no-jump-forward] [--temp T] [--top-p P] [--top-k K]");
     eprintln!("       --multi-step N (alias --num-scheduler-steps): up to N decode rounds per scheduler round while the batch does not change; off by default, CPU backend only until verified elsewhere");
     eprintln!("       --device A,B,C (two or more devices of any backends, the CPU too): the model is split over them by layers in proportion to their free memory and speed (`fllm-rs devices --split MODEL --device A,B,C` shows the plan); --tensor-parallel N|auto groups N same-backend devices per stage, --tensor-split 3,1 sets the shares");
     eprintln!("       --device: BACKEND:N counts the devices of that backend from 0 (vulkan:1 = second Vulkan device; `fllm-rs devices` prints the value to use); auto = best GPU (CUDA > ROCm > Metal > Vulkan > DX12 > SYCL), else CPU");
@@ -92,6 +92,20 @@ fn usage(error: &str) -> ! {
     eprintln!("       Rust encoder: --model BERT.gguf --embeddings [--pooling cls|mean|last]");
     eprintln!("       vision: --mmproj FILE | --no-vision | --max-image-pixels N | --limit-mm-per-prompt N | --vision-concurrency N");
     process::exit(if error.is_empty() { 0 } else { 2 })
+}
+
+/// The candidate worker layouts of this machine, one line each (used by `fllm-rs devices`).
+fn print_cpu_layouts(topology: &fllm_engine::cpu_topology::Topology) {
+    let quota = fllm_engine::cpu_topology::cgroup_cpu_quota();
+    println!(
+        "CPU layouts (one worker per core, fastest first): policy {} workers; planned workers (physical cores, quota aside) {}; quota {}",
+        topology.default_threads(),
+        fllm_engine::cpu_topology::planned_workers(topology, quota),
+        if quota > 0.0 { format!("{quota:.1} CPUs") } else { "none".to_owned() }
+    );
+    for (name, cores) in fllm_engine::cpu_topology::layouts(topology) {
+        println!("  {name}: {} workers on cores {}", cores.len(), fllm_engine::cpu_topology::format_core_list(&cores));
+    }
 }
 
 fn print_devices_help() {
@@ -212,7 +226,9 @@ fn print_devices(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             "compiled_backends": compiled_backends(),
             "devices": devices,
             "cpu_topology": fllm_engine::cpu_topology::detect().to_json(),
-            "threads": fllm_engine::cpu_topology::detect().default_threads(),
+            "threads": fllm_engine::cpu_topology::automatic_threads(fllm_engine::cpu_topology::detect(), fllm_engine::cpu_topology::cgroup_cpu_quota(), std::thread::available_parallelism().map_or(1, usize::from), None, 0),
+            "placement": fllm_engine::cpu_placement::to_json(),
+            "layouts": fllm_engine::cpu_topology::layouts(fllm_engine::cpu_topology::detect()).iter().map(|(n, c)| serde_json::json!({"name": n, "cores": fllm_engine::cpu_topology::format_core_list(c), "threads": c.len()})).collect::<Vec<_>>(),
             "unusable_npus": fllm_engine::backend::npu::status::notices().iter().map(|n| serde_json::json!({"name": n.name, "vendor": n.vendor, "status": n.status, "text": n.text})).collect::<Vec<_>>(),
             "unusable_amd_gpus": unusable_amd_gpus_json(),
             "auto_order": policy.order,
@@ -290,9 +306,12 @@ fn print_devices(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     {
         let topology = fllm_engine::cpu_topology::detect();
         println!(
-            "CPU threads (--threads auto starts from): {}; a short measurement at model load may adjust it (FLLM_NO_AUTOTUNE=1 skips it)",
+            "CPU threads (--threads auto starts from): {}; a short measurement at model load may adjust the layout (FLLM_NO_AUTOTUNE=1 skips it)",
             fllm_engine::cpu_threads::summary(topology.default_threads(), topology)
         );
+        println!("CPU placement: {}", fllm_engine::cpu_placement::summary());
+        println!("CPU topology: {}", serde_json::to_string(&topology.to_json()).unwrap_or_default());
+        print_cpu_layouts(topology);
     }
     // NPUs the operating system lists but that cannot be used (yet): shown so that the user knows why `--device npu` does not work
     let notices = fllm_engine::backend::npu::status::notices();
@@ -468,6 +487,22 @@ fn main() {
     }
 }
 
+
+/// One thread choice, built the same way for every caller: the prefill pool from
+/// [`fllm_engine::cpu_topology::prefill_for`] (at least the decode count, at most the automatic cap),
+/// the policy from [`fllm_engine::cpu_threads::active_threads`] callers pass in.
+fn thread_choice(topology: &fllm_engine::cpu_topology::Topology, threads: usize, source: &'static str, detail: String, layout_cores: Vec<usize>, layout: String, policy: usize) -> fllm_engine::cpu_threads::ThreadChoice {
+    fllm_engine::cpu_threads::ThreadChoice {
+        prefill: fllm_engine::cpu_topology::prefill_for(topology, fllm_engine::cpu_topology::cgroup_cpu_quota(), std::thread::available_parallelism().map_or(1, usize::from), threads),
+        threads,
+        policy,
+        source,
+        detail,
+        layout_cores,
+        layout,
+    }
+}
+
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     wait_for_replaced_pid();
     let args = env::args().skip(1).collect::<Vec<_>>();
@@ -559,7 +594,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut max_batched_tokens = 512usize;
     let mut batch_explicit = false;
     // --threads auto (the default): the processor's own default now, refined by a short measurement once the model is loaded
-    let mut threads = fllm_engine::cpu_topology::detect().default_threads() as i32;
+    let mut threads = fllm_engine::cpu_topology::automatic_threads(fllm_engine::cpu_topology::detect(), fllm_engine::cpu_topology::cgroup_cpu_quota(), std::thread::available_parallelism().map_or(1, usize::from), None, 0) as i32;
     let mut threads_auto = true;
     let mut http = fllm_engine::server::options::HttpOptions::default();
     let mut generation_source = fllm_engine::server::gencfg::Source::Auto;
@@ -593,6 +628,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut lora_paths = Vec::new();
     let mut sampling_options = serde_json::Map::new();
     let mut pin_cores = None;
+    let mut pool_cores: Option<Vec<usize>> = None;
+    let mut aux_cpus: Option<Vec<usize>> = None;
     let mut embeddings = false;
     let mut pooling = None;
     let mut mmproj = None;
@@ -1008,6 +1045,16 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 let flag = args[i].clone();
                 pin_cores = Some(value(&args, &mut i, &flag));
             }
+            "--pool-cores" => {
+                let flag = args[i].clone();
+                let given = value(&args, &mut i, &flag);
+                pool_cores = Some(fllm_engine::cpu_topology::parse_core_list(&given).unwrap_or_else(|e| usage(&format!("{flag}: {e}"))));
+            }
+            "--aux-cpus" => {
+                let flag = args[i].clone();
+                let given = value(&args, &mut i, &flag);
+                aux_cpus = Some(fllm_engine::cpu_topology::parse_core_list(&given).unwrap_or_else(|e| usage(&format!("{flag}: {e}"))));
+            }
             "--help" | "-h" => usage(""),
             other => match http.parse_flag(&args, &mut i) {
                 Ok(true) => {}
@@ -1253,6 +1300,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(ref cores) = pin_cores {
         pin_threads_to_cores(cores);
     }
+    // --pool-cores / --aux-cpus: validated now, so a bad core fails before the model load; the placement itself
+    // is recorded with the thread choice below (the pools are built with the runtime, after the tune).
+    if pool_cores.is_some() || aux_cpus.is_some() {
+        let topology = fllm_engine::cpu_topology::detect();
+        if let Err(e) = fllm_engine::cpu_placement::from_lists(topology, pool_cores.as_deref(), aux_cpus.as_deref()) {
+            return Err(e.into());
+        }
+    }
     // --ctx auto: the model's trained context, capped where it cannot be planned. A GPU run starts from the trained
     // context (at most 32768; the block tables grow with it) and the memory planner below lowers it to what fits; on the
     // CPU nothing plans the KV cache, so the cap is 8192.
@@ -1280,21 +1335,43 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     };
     {
         let topology = fllm_engine::cpu_topology::detect();
-        let choice = if !threads_auto {
+        // --pool-cores wins over every other choice of the thread count: the list is then exactly the workers,
+        // one per core, pinned. --threads N with --pool-cores M uses M (the list is the stronger statement).
+        let choice = if let Some(cores) = &pool_cores {
+            if pin_cores.is_some() {
+                tracing::warn!("--pin-cores and --pool-cores both given: --pool-cores places the workers, --pin-cores restricts the whole process");
+            }
+            thread_choice(topology, cores.len().max(1), "--pool-cores", format!("--pool-cores {}", fllm_engine::cpu_topology::format_core_list(cores)), cores.clone(), format!("pool-cores {}", fllm_engine::cpu_topology::format_core_list(cores)), topology.default_threads())
+        } else if !threads_auto {
             if selected_backend == "cpu" && pin_cores.is_none() {
                 fllm_engine::cpu_threads::place_explicit(threads as usize);
             }
-            fllm_engine::cpu_threads::ThreadChoice { threads: threads as usize, prefill: threads as usize, policy: topology.default_threads(), source: "flag", detail: "--threads".into() }
+            { let mut c = thread_choice(topology, threads as usize, "flag", "--threads".into(), Vec::new(), format!("threads {}", threads), topology.default_threads()); c.prefill = threads as usize; c }
         } else if selected_backend == "cpu" && pin_cores.is_none() {
             fllm_engine::cpu_threads::tune(model.mapping(), model.hidden_size())
         } else {
-            fllm_engine::cpu_threads::ThreadChoice { threads: threads as usize, prefill: threads as usize, policy: threads as usize, source: "policy", detail: "not running on the CPU, or --pin-cores given".into() }
+            { let mut c = thread_choice(topology, threads as usize, "policy", "not running on the CPU, or --pin-cores given".into(), Vec::new(), "none".to_owned(), threads as usize); c.prefill = threads as usize; c }
         };
+        // record the placement before the runtime is built (it builds the pools), including the aux set
+        if pool_cores.is_some() {
+            fllm_engine::cpu_placement::record(fllm_engine::cpu_placement::Placement {
+                layout: choice.layout.clone(),
+                cores: choice.layout_cores.clone(),
+                source: "--pool-cores",
+            });
+        }
+        if let Some(aux) = &aux_cpus {
+            fllm_engine::cpu_placement::record_aux(aux.clone());
+        } else if !choice.layout_cores.is_empty() {
+            // pinned workers and no list: keep the engine's own non-worker threads off the worker cores
+            // (SMT siblings and spare cores first; never a core a worker sits on)
+            fllm_engine::cpu_placement::record_aux(fllm_engine::cpu_placement::auto_aux_cores(topology, &choice.layout_cores));
+        }
         threads = choice.threads as i32;
         model.set_threads(threads);
         model.set_prefill_threads(choice.prefill as i32);
         let prompts = if choice.prefill > choice.threads { format!("; {} for prompts", choice.prefill) } else { String::new() };
-        tracing::info!("threads: {}{prompts} [{}: {}]", fllm_engine::cpu_threads::summary(choice.threads, topology), choice.source, choice.detail);
+        tracing::info!("threads: {}{prompts} [{}: {}]", fllm_engine::cpu_threads::summary_with_layout(&choice, topology), choice.source, choice.detail);
         fllm_engine::cpu_threads::record(choice);
     }
     if context_request.is_none() {
