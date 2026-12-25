@@ -1059,21 +1059,21 @@ fn run_worker_loop(
                 }
                 Err(std_mpsc::RecvTimeoutError::Disconnected) => {
                     runtime.save_suffix_cache(std::time::Duration::ZERO);
-                    // a normal stop (SIGTERM/Ctrl+C through the HTTP shutdown) must not lose the queued state writes
+                    // a normal stop (SIGTERM/Ctrl+C through the HTTP shutdown) must not lose what waits for the disk: the states and their KV blocks
                     {
                         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
                         let mut settled = false;
                         while std::time::Instant::now() < deadline {
-                            if runtime.state_writes_settled() {
+                            if runtime.disk_writes_settled() {
                                 settled = true;
                                 break;
                             }
                             std::thread::sleep(std::time::Duration::from_millis(50));
                         }
                         if settled {
-                            tracing::info!("state writes flushed on shutdown");
+                            tracing::info!("cache writes flushed on shutdown");
                         } else {
-                            tracing::warn!("state writes still queued after 30 s on shutdown; the rest is lost");
+                            tracing::warn!("cache writes still queued after 30 s on shutdown; the rest is lost");
                         }
                     }
                     break;

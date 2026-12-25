@@ -240,6 +240,45 @@ fn runtime_with_state_disk(gguf: &Path, dir: &Path) -> InferenceRuntime {
     rt
 }
 
+/// The KV blocks and the states are written by a thread behind `step`: wait until everything handed to it is on the disk.
+fn settle_the_disk(rt: &InferenceRuntime) {
+    for _ in 0..1200 {
+        if rt.disk_writes_settled() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    panic!("the disk tier did not settle: {}", rt.kv_tier_stats());
+}
+
+/// A state file belongs to the KV block with the same hash and must not touch it: the block on the disk keeps its tokens and its KV, also when the
+/// same prompt runs again and its checkpoint is written a second time while its blocks are not.
+#[test]
+fn a_state_write_leaves_the_kv_block_of_the_same_hash_alone() {
+    let gguf = tiny("ckpt-block", Arch::Qwen35);
+    let a = prompt(1, 70, 100);
+    let dir = std::env::temp_dir().join(format!("fllm-ckpt-block-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut rt = runtime_with_state_disk(&gguf, &dir);
+    for round in 0..2 {
+        serve_hinted_boundary(&mut rt, std::slice::from_ref(&a), 12, 56, 56);
+        settle_the_disk(&rt);
+        let blocks = rt.kv_tier_blocks();
+        assert!(blocks.len() >= 4, "round {round}: the 4 full blocks of the prompt are on the disk, not {}", blocks.len());
+        for (hash, tokens, bytes) in &blocks {
+            assert!(*tokens == 16 && *bytes > 0, "round {round}: block {hash:016x} holds {tokens} tokens and {bytes} bytes");
+        }
+        let stats = rt.kv_tier_stats();
+        if round == 0 {
+            // the second round computes the block of the answer again and may write it again
+            assert_eq!(stats["spills"].as_u64().unwrap(), blocks.len() as u64, "only KV blocks count as blocks: {stats}");
+        }
+        assert_eq!(rt.kv_tier_state_entries().len(), 2, "round {round}: the states at the boundary and at the end");
+    }
+    drop(rt);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// After a restart in a fresh runtime the checkpoint comes back from the disk tier: the same prompt skips the same tokens and
 /// gives the tokens of a full read. A foreign or broken state file is ignored with a log line and the prompt is read in full.
 #[test]
@@ -252,14 +291,7 @@ fn a_recurrent_conversation_survives_a_restart_through_the_disk_tier() {
     {
         let mut first = runtime_with_state_disk(&gguf, &dir);
         assert_eq!(serve_hinted_boundary(&mut first, std::slice::from_ref(&a), 12, 56, 56).remove(0), want);
-        // the KV spill and the state writes run on a thread behind `step`: wait for its blocks
-        for _ in 0..200 {
-            if first.kv_tier_stats()["spills"].as_u64().unwrap_or(0) >= 4 {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(25));
-            let _ = first.step();
-        }
+        settle_the_disk(&first);
         assert!(!first.kv_tier_state_entries().is_empty(), "a state file reached the disk");
         assert_eq!(states(&first).2, 2, "boundary and end checkpoints in RAM (short prompt: no spread, no near-tail)");
     }

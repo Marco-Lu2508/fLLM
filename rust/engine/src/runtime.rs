@@ -2316,6 +2316,18 @@ impl InferenceRuntime {
         self.kv_tier.state_writes_settled()
     }
 
+    /// Whether everything handed to the writer thread is on the disk: the states and the KV blocks they start from. A state without its blocks
+    /// is of no use after a restart, so a normal stop waits for both.
+    pub fn disk_writes_settled(&self) -> bool {
+        self.state_writes_settled() && self.spills_settled()
+    }
+
+    /// The KV blocks of the disk tier: hash, tokens and bytes of KV of each.
+    #[cfg(test)]
+    pub(crate) fn kv_tier_blocks(&self) -> Vec<(u64, usize, usize)> {
+        self.kv_tier.entries().into_iter().map(|b| (b.hash, b.tokens.len(), self.kv_tier.load(b.hash).map_or(0, |kv| kv.len()))).collect()
+    }
+
     /// Empties the disk tier; returns how many blocks were removed.
     pub fn clear_kv_tier(&mut self) -> usize {
         self.state_pending_on_disk.clear();
@@ -4748,13 +4760,15 @@ fn spawn_spill_writer_ev(
         .name("fllm-kv-disk".into())
         .spawn(move || {
             while let Some(job) = writer_queue.pop() {
-                tier.spill(job.hash, job.parent, &job.tokens, &job.bytes);
-                if let Some((fingerprint, covered, exact)) = &job.state_job {
-                    let file_bytes = crate::mem::state_disk::encode_file(fingerprint, job.hash, *covered, false, exact);
-                    let evicted = tier.spill_state(job.hash, &file_bytes);
-                    if !evicted.is_empty() {
-                        let _ = ev_tx.send(evicted);
-                    }
+                // a state has the hash of the KV block it ends at and carries no KV: written as a block it would put an empty one in its place
+                let Some((fingerprint, covered, exact)) = &job.state_job else {
+                    tier.spill(job.hash, job.parent, &job.tokens, &job.bytes);
+                    continue;
+                };
+                let file_bytes = crate::mem::state_disk::encode_file(fingerprint, job.hash, *covered, false, exact);
+                let evicted = tier.spill_state(job.hash, &file_bytes);
+                if !evicted.is_empty() {
+                    let _ = ev_tx.send(evicted);
                 }
             }
         })
