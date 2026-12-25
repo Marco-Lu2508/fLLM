@@ -289,7 +289,7 @@ pub fn serve_setup(host: &str, port: u16, problem: Option<String>) -> Result<(),
             open_browser(&format!("http://{}:{}/", if address.ip().is_unspecified() { "127.0.0.1".to_owned() } else { address.ip().to_string() }, address.port()));
         }
         let (_keep, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
-        http::serve(listener, app, context, ready.clone(), shutdown_signal(shutdown_rx)).await
+        http::serve(listener, app, context, ready.clone(), shutdown_signal(shutdown_rx, std::sync::Arc::new(tokio::sync::Notify::new()))).await
     })
 }
 

@@ -1143,6 +1143,15 @@ pub(in crate::server) async fn media_file(axum::extract::Path(file): axum::extra
             let mut response = Body::from(bytes).into_response();
             response.headers_mut().insert(header::CONTENT_TYPE, axum::http::HeaderValue::from_str(&mime).unwrap_or(header::HeaderValue::from_static("application/octet-stream")));
             response.headers_mut().insert(header::HeaderName::from_static("cache-control"), axum::http::HeaderValue::from_static("private, max-age=31536000, immutable"));
+            // never sniff: a block is served exactly as its checked type says, and anything
+            // that is not a picture downloads instead of rendering in the browser
+            response.headers_mut().insert(header::HeaderName::from_static("x-content-type-options"), axum::http::HeaderValue::from_static("nosniff"));
+            if entry.kind != "image" {
+                let name = format!("{}.{}", entry.sha, entry.ext);
+                if let Ok(value) = axum::http::HeaderValue::from_str(&format!("attachment; filename=\"{name}\"")) {
+                    response.headers_mut().insert(header::CONTENT_DISPOSITION, value);
+                }
+            }
             response
         }
         Err(_) => api_error(StatusCode::NOT_FOUND, "that media is not in the cache (or it belongs to another session)"),
