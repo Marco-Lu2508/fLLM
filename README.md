@@ -246,7 +246,7 @@ not a repeated benchmark or an AMD/multi-GPU result.
   A mixture-of-experts model larger than the machine's memory starts at once (the GGUF is mapped) and reads the experts it routes to
   from the file; `--expert-cache-mb auto|SIZE|off` sets the host memory for experts, the log reports the speed class, `/metrics` and the
   Studio footer show hit ratio and bytes read per token. Run with OLMoE-1B-7B (4.2 GB) under 1 to 6 GiB limits on Linux and with a 1 GiB
-  budget on Windows; the pinned hot set on the GPU is not done ([docs/moe-streaming.md](docs/moe-streaming.md)).
+  budget on Windows; the pinned hot set on the GPU is not done ([docs/moe-streaming.md](docs/moe-streaming.md)). Queued SSD reads for cold experts and lookup-table rows (`--table-io`, `--expert-io`, `--warm-start`; docs/direct-reads.md) are opt-in by default (tables choose automatically and keep the page cache when they fit), fall back to buffered reads where the file system refuses them.
 - **Scheduling.** Continuous batching, chunked prefill, prefix cache (hybrid and state-space models
   switch off prefix sharing), beam search (`use_beam_search`, CPU backend), `--multi-step N`
   (several decode rounds per scheduler round, off by default and CPU only until it is verified elsewhere) and

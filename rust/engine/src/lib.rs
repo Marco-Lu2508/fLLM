@@ -70,6 +70,8 @@ pub mod cpu_topology;
 pub mod draft;
 pub mod dspine;
 pub mod expert_cache;
+pub mod direct_read;
+pub mod table_read;
 pub mod load_progress;
 pub(crate) mod kv_blocks;
 pub mod kv_transfer;
