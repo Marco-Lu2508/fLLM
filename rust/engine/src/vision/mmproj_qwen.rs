@@ -120,7 +120,7 @@ impl MmprojQwenEncoder {
         // that `preprocess::qwen_patches` produces (channel-major, then temporal).
         let has = |name: &str| mapping.index().tensors.iter().any(|t| t.name == name);
         let patch_len = 3 * patch * patch;
-        let mut patch_data = Vec::with_capacity(patch_len * temporal * dim);
+        let mut patch_data = vec![0.0f32; patch_len * temporal * dim];
         let mut patch_bias: Option<Vec<f32>> = None;
         for t in 0..temporal {
             let name = if t == 0 {
@@ -138,20 +138,19 @@ impl MmprojQwenEncoder {
             // GGUF stores dims innermost-first: [patch, patch, 3, out]. The flattened rows
             // are (y, x, c) innermost; `qwen_patches` is (c, t, y, x). Reorder per output.
             // Data layout: index = ((out * 3 + c) * patch + y) * patch + x.
-            let mut slice = vec![0.0f32; patch_len * dim];
+            let full_len = patch_len * temporal;
             for o in 0..dim {
                 for c in 0..3 {
                     for y in 0..patch {
                         for x in 0..patch {
                             let src = ((o * 3 + c) * patch + y) * patch + x;
                             // patch row (channel-major, temporal after channel): c * temporal * patch^2
-                            let dst = o * patch_len + (c * temporal + t) * patch * patch + y * patch + x;
-                            slice[dst] = w.data[src];
+                            let dst = o * full_len + (c * temporal + t) * patch * patch + y * patch + x;
+                            patch_data[dst] = w.data[src];
                         }
                     }
                 }
             }
-            patch_data.extend_from_slice(&slice);
         }
         if has("v.patch_embd.bias") {
             patch_bias = Some(Tensor::load(mapping, "v.patch_embd.bias")?.data);
