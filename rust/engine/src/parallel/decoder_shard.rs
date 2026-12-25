@@ -304,6 +304,9 @@ pub(super) fn shard_head(par: &ParCtx, head: Linear, vocab: usize) -> Result<Lin
 }
 
 /// Vocabulary-parallel embedding: this rank keeps the rows `first..first+held`; the other rows read as zeros and the lookups are summed.
+/// The table reader keeps the same slice: its file offset moves by the dropped rows, a RAM copy is rebased to the
+/// shard (built from the whole table above), and its hot-row cache is emptied, because its ids now name shard-local
+/// rows. Without this, rank 1 would read rank 0's rows through the reader while the mapping slice is correct.
 pub(super) fn shard_embedding(par: &ParCtx, embedding: &mut Embedding) -> Result<(), String> {
     let tp = par.tp_size();
     if tp == 1 || !par.cfg.vocab_parallel_embedding {
@@ -315,6 +318,11 @@ pub(super) fn shard_embedding(par: &ParCtx, embedding: &mut Embedding) -> Result
     embedding.data = embedding.data.slice(first * embedding.row_bytes, held * embedding.row_bytes)?;
     embedding.first_row = first;
     embedding.held = held;
+    if embedding.table.is_some() {
+        // `table` is behind an Arc shared for the decoder; sharding happens once at load, before any read.
+        let table = embedding.table.as_mut().and_then(|t| Arc::get_mut(t)).ok_or("embedding table is shared before sharding (internal error)")?;
+        table.keep_rows(first, held)?;
+    }
     Ok(())
 }
 

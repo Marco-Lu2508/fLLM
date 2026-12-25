@@ -627,6 +627,10 @@ pub struct MappedGguf {
     mapping: Arc<Mmap>,
     index: GgufIndex,
     extra_mappings: HashMap<String, Arc<Mmap>>,
+    /// On-disk files behind the mappings (empty for anonymous in-memory maps): the first shard, then the rest.
+    paths: Vec<std::path::PathBuf>,
+    /// Address of each mapping in `paths`, in the same order (for `tensor_file`).
+    mapping_ptrs: Vec<usize>,
 }
 
 impl MappedGguf {
@@ -659,6 +663,8 @@ impl MappedGguf {
             mapping: Arc::clone(&self.mapping),
             index,
             extra_mappings,
+            paths: self.paths.clone(),
+            mapping_ptrs: self.mapping_ptrs.clone(),
         })
     }
     /// A tensor-name view with extra names for row ranges of two-dimensional tensors. Entries are
@@ -696,7 +702,7 @@ impl MappedGguf {
             index.tensors.push(info);
             extra_mappings.insert(alias.clone(), Arc::clone(self.extra_mappings.get(source).unwrap_or(&self.mapping)));
         }
-        Ok(Self { mapping: Arc::clone(&self.mapping), index, extra_mappings })
+        Ok(Self { mapping: Arc::clone(&self.mapping), index, extra_mappings, paths: self.paths.clone(), mapping_ptrs: self.mapping_ptrs.clone() })
     }
     /// A view in which tensors carry other names. Entries are `(existing_name, new_name)`; the old name is gone, so that it
     /// cannot be taken for a tensor of another role.
@@ -716,6 +722,8 @@ impl MappedGguf {
         index.metadata.entry(key.to_owned()).or_insert(value);
         Self {
             mapping: Arc::clone(&self.mapping),
+            paths: self.paths.clone(),
+            mapping_ptrs: self.mapping_ptrs.clone(),
             index,
             extra_mappings: self.extra_mappings.clone(),
         }
@@ -736,6 +744,8 @@ impl MappedGguf {
         index.metadata.insert("general.architecture".into(), Value::String(to.into()));
         Self {
             mapping: Arc::clone(&self.mapping),
+            paths: self.paths.clone(),
+            mapping_ptrs: self.mapping_ptrs.clone(),
             index,
             extra_mappings: self.extra_mappings.clone(),
         }
@@ -747,6 +757,8 @@ impl MappedGguf {
         index.metadata.insert(key.into(), value);
         Self {
             mapping: Arc::clone(&self.mapping),
+            paths: self.paths.clone(),
+            mapping_ptrs: self.mapping_ptrs.clone(),
             index,
             extra_mappings: self.extra_mappings.clone(),
         }
@@ -843,6 +855,8 @@ impl MappedGguf {
                     .insert(tensor.name.clone(), Arc::clone(&shard.mapping));
                 model.index.tensors.push(tensor);
             }
+            model.mapping_ptrs.push(model.extra_mappings.get(&model.index.tensors.last().unwrap().name).unwrap().as_ptr() as usize);
+            model.paths.push(shard_path);
         }
         if model.index.tensors.len() as u64 != total {
             return Err(invalid(
@@ -872,18 +886,24 @@ impl MappedGguf {
             mapping,
             index,
             extra_mappings,
+            paths: Vec::new(),
+            mapping_ptrs: Vec::new(),
         })
     }
 
     pub fn open_single(path: impl AsRef<Path>) -> io::Result<Self> {
-        let file = File::open(path)?;
+        let path = path.as_ref().to_path_buf();
+        let file = File::open(&path)?;
         // SAFETY: the mapping is read-only and owned for as long as tensor slices are returned.
         let mapping = unsafe { MmapOptions::new().map(&file)? };
         let index = parse(&mapping).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let mapping = Arc::new(mapping);
         Ok(Self {
-            mapping: Arc::new(mapping),
+            mapping_ptrs: vec![mapping.as_ptr() as usize],
+            mapping,
             index,
             extra_mappings: HashMap::new(),
+            paths: vec![path],
         })
     }
 
@@ -897,6 +917,28 @@ impl MappedGguf {
 
     pub fn mapping(&self) -> &Arc<Mmap> {
         &self.mapping
+    }
+
+    /// The files behind the mappings, in shard order (empty when the model is not file-backed).
+    pub fn paths(&self) -> &[std::path::PathBuf] {
+        &self.paths
+    }
+
+    /// The base address of each mapping in `paths`, in the same order: the mapped bytes' address (memmap2 `Mmap::as_ptr`),
+    /// NOT the `Arc<Mmap>` allocation's address. Tensor slices are `base + tensor offset`, so a base taken from the Arc
+    /// would make every file offset computed from a part pointer wrong by the Arc-to-mapping distance.
+    pub fn mapping_bases(&self) -> &[usize] {
+        &self.mapping_ptrs
+    }
+
+    /// The file a tensor lives in and its byte offset there (the tensor offset inside its shard).
+    /// `None` for an anonymous (in-memory) map.
+    pub fn tensor_file(&self, name: &str) -> Option<(&std::path::Path, u64)> {
+        let tensor = self.index.tensors.iter().find(|t| t.name == name)?;
+        let owner = self.extra_mappings.get(name).unwrap_or(&self.mapping);
+        let ptr = owner.as_ptr() as usize;
+        let at = self.mapping_ptrs.iter().position(|&p| p == ptr)?;
+        Some((self.paths.get(at)?, tensor.data_offset))
     }
 
     /// Return the on-disk bytes for a named tensor without copying them.
@@ -1087,6 +1129,8 @@ mod tests {
             mapping: Arc::new(anonymous.make_read_only().unwrap()),
             index: parsed,
             extra_mappings: HashMap::new(),
+            paths: Vec::new(),
+            mapping_ptrs: Vec::new(),
         };
         let owned = mapped.owned_tensor_bytes("weight").unwrap();
         assert_eq!(
@@ -1164,7 +1208,7 @@ mod tests {
         let parsed = parse(&bytes).unwrap();
         let mut anonymous = MmapOptions::new().len(bytes.len()).map_anon().unwrap();
         anonymous.copy_from_slice(&bytes);
-        let mapped = MappedGguf { mapping: Arc::new(anonymous.make_read_only().unwrap()), index: parsed, extra_mappings: HashMap::new() };
+        let mapped = MappedGguf { mapping: Arc::new(anonymous.make_read_only().unwrap()), index: parsed, extra_mappings: HashMap::new(), paths: Vec::new(), mapping_ptrs: Vec::new() };
         let view = mapped
             .with_row_slices(&[("a.weight".into(), "fused.weight".into(), 0, 2), ("b.weight".into(), "fused.weight".into(), 2, 3)])
             .unwrap();
@@ -1201,7 +1245,7 @@ mod tests {
         let parsed = parse(&bytes).unwrap();
         let mut anonymous = MmapOptions::new().len(bytes.len()).map_anon().unwrap();
         anonymous.copy_from_slice(&bytes);
-        let mapped = MappedGguf { mapping: Arc::new(anonymous.make_read_only().unwrap()), index: parsed, extra_mappings: HashMap::new() };
+        let mapped = MappedGguf { mapping: Arc::new(anonymous.make_read_only().unwrap()), index: parsed, extra_mappings: HashMap::new(), paths: Vec::new(), mapping_ptrs: Vec::new() };
         let view = mapped.with_architecture_alias("exaone", "llama");
         let meta = &view.index().metadata;
         assert_eq!(meta["general.architecture"], "llama");

@@ -38,7 +38,8 @@ const BULK_ROWS: usize = 24;
 const PIN_FRACTION: f64 = 0.8;
 /// Statistics are rebalanced (hot set recomputed, counts decayed) every this many forward passes.
 const REBALANCE_TICKS: u64 = 32;
-/// An expert counts as resident when at least this share of the sampled pages is in memory.
+/// An expert counts as resident when at least this share of its pages is in memory (the full bitmap, one `mincore`
+/// call per part; the share tolerates the neighbours a shared page belongs to).
 const RESIDENT_SHARE: f64 = 0.9;
 /// Smallest automatic budget.
 const MIN_AUTO_BUDGET: u64 = 128 << 20;
@@ -69,13 +70,98 @@ pub struct Options {
     /// Turn the operating system's own read-ahead off for expert weights when they do not fit in memory. Off by default: measured on an NVMe
     /// drive it halves the speed, because the faults of the compute threads then read 4 KiB at a time.
     pub random_access: bool,
+    /// Fill the page cache at start in the background, in large sequential pieces, up to the budget.
+    pub warm_start: bool,
+    /// How lookup-table rows are read (see `TableMode`).
+    pub table: TableMode,
+    /// How cold expert ranges are read (see `ExpertRead`); the one switch for experts. `FLLM_EXPERT_QUEUE=1` and
+    /// `FLLM_EXPERT_SEQUENTIAL=1` are the old spellings of `direct` and `sequential` here.
+    pub experts: ExpertRead,
     /// Run the background work on the calling thread (tests).
     pub inline: bool,
 }
 
+impl Options {
+    /// Cold experts go through the deep queue (`--expert-io direct`).
+    pub fn queue(&self) -> bool {
+        matches!(self.experts, ExpertRead::Direct)
+    }
+    /// Expert ranges get sequential read-ahead advice (`--expert-io sequential`).
+    pub fn sequential(&self) -> bool {
+        matches!(self.experts, ExpertRead::Sequential)
+    }
+}
+
 impl Default for Options {
     fn default() -> Self {
-        Self { budget: Budget::Auto, prefetch: false, demand: false, evict: true, random_access: false, inline: false }
+        Self { budget: Budget::Auto, prefetch: false, demand: false, evict: true, random_access: false, warm_start: false, table: TableMode::Auto, experts: ExpertRead::Auto, inline: false }
+    }
+}
+
+/// How the rows of a large lookup table (n-gram table, token embedding with its own head) are read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TableMode {
+    /// Choose by measured facts at load: keep the mapping when the table fits, direct reads (with a hot-row cache) when
+    /// it does not fit and the startup probe measured them fast enough, otherwise the page cache. Never a RAM copy.
+    Auto,
+    /// Rows faulted in through the page cache (the behaviour before this module).
+    Cached,
+    /// Rows read past the page cache, several in flight, frequent rows cached in RAM.
+    Direct,
+    /// The whole table copied into RAM at load (user choice only; auto never does this).
+    Ram,
+}
+
+impl TableMode {
+    pub fn parse(text: &str) -> Result<Self, String> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "auto" | "" => Ok(TableMode::Auto),
+            "cached" | "mmap" | "pagecache" => Ok(TableMode::Cached),
+            "direct" | "unbuffered" => Ok(TableMode::Direct),
+            "ram" | "resident" => Ok(TableMode::Ram),
+            other => Err(format!("invalid table io mode '{other}' (use auto, cached, direct, ram)")),
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            TableMode::Auto => "auto",
+            TableMode::Cached => "cached",
+            TableMode::Direct => "direct",
+            TableMode::Ram => "ram",
+        }
+    }
+}
+
+/// How cold expert ranges are read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExpertRead {
+    /// Direct queued reads for cold ranges when the layer is known; faults for everything else.
+    Auto,
+    /// Page faults only (the behaviour before this module).
+    Faults,
+    /// Direct queued reads for every cold range.
+    Direct,
+    /// Sequential read-ahead advice on mapped expert ranges, no direct reads.
+    Sequential,
+}
+
+impl ExpertRead {
+    pub fn parse(text: &str) -> Result<Self, String> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "auto" | "" => Ok(ExpertRead::Auto),
+            "faults" | "mmap" => Ok(ExpertRead::Faults),
+            "direct" | "queue" => Ok(ExpertRead::Direct),
+            "sequential" | "seq" => Ok(ExpertRead::Sequential),
+            other => Err(format!("invalid expert io mode '{other}' (use auto, faults, direct, sequential)")),
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            ExpertRead::Auto => "auto",
+            ExpertRead::Faults => "faults",
+            ExpertRead::Direct => "direct",
+            ExpertRead::Sequential => "sequential",
+        }
     }
 }
 
@@ -139,7 +225,50 @@ pub fn options() -> Options {
     o.demand = std::env::var("FLLM_EXPERT_DEMAND").is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true"));
     o.evict = !off("FLLM_EXPERT_EVICT");
     o.random_access = std::env::var("FLLM_EXPERT_RANDOM_ACCESS").is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true"));
+    let on = |name: &str| std::env::var(name).is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true"));
+    if on("FLLM_EXPERT_QUEUE") {
+        o.experts = ExpertRead::Direct;
+    }
+    if on("FLLM_EXPERT_SEQUENTIAL") {
+        o.experts = ExpertRead::Sequential;
+    }
+    o.warm_start = on("FLLM_EXPERT_WARM_START");
+    if let Ok(v) = std::env::var("FLLM_TABLE_IO") {
+        if let Ok(m) = TableMode::parse(&v) {
+            o.table = m;
+        }
+    }
+    if let Ok(v) = std::env::var("FLLM_EXPERT_IO") {
+        if let Ok(m) = ExpertRead::parse(&v) {
+            o.experts = m;
+        }
+    }
     o
+}
+
+/// When routing last ran (milliseconds since an arbitrary epoch from `Instant`). Background fills (the warm
+/// start) give way to requests: while routing ran within the last `REQUEST_QUIET_MS`, the fill pauses.
+static LAST_ROUTE_MS: AtomicU64 = AtomicU64::new(0);
+const REQUEST_QUIET_MS: u64 = 50;
+
+/// Whether a request was routed very recently (`on_route` stamps it). Background work polls this and pauses,
+/// so requests are read first.
+pub fn request_active() -> bool {
+    let last = LAST_ROUTE_MS.load(Relaxed);
+    if last == 0 {
+        return false;
+    }
+    let now = route_epoch().elapsed().as_millis() as u64;
+    now.saturating_sub(last) < REQUEST_QUIET_MS
+}
+
+fn route_epoch() -> std::time::Instant {
+    static EPOCH: OnceLock<std::time::Instant> = OnceLock::new();
+    *EPOCH.get_or_init(std::time::Instant::now)
+}
+
+fn stamp_route() {
+    LAST_ROUTE_MS.store(route_epoch().elapsed().as_millis() as u64, Relaxed);
 }
 
 /// `FLLM_EXPERT_TRACE=FILE`: one line `tick layer rows e1,e2,...` for every routing event (to replay policies offline).
@@ -155,6 +284,12 @@ fn trace(layer: usize, tick: u64, rows: usize, active: &[usize]) {
     }
 }
 
+/// Sequential read-ahead advice for a mapped range (`MADV_SEQUENTIAL`): the kernel reads ahead in large pieces instead of
+/// faulting one page at a time. Used by the startup fill and by the sequential expert mode.
+pub fn sequential_advice(ptr: usize, len: usize) -> bool {
+    len > 0 && os::sequential(ptr, len)
+}
+
 /// Ask the operating system to read a range of a mapped file ahead (the dense weights of a model that does not fit in memory).
 pub fn will_need(bytes: &[u8]) {
     if !bytes.is_empty() {
@@ -167,6 +302,37 @@ pub fn will_need(bytes: &[u8]) {
 /// tens of rows per token costs megabytes of storage reads and pushes the experts out of the page cache of a machine that is short of
 /// memory. A table that is smaller stays cached after a short time anyway.
 const RANDOM_ACCESS_TABLE_BYTES: usize = 64 << 20;
+
+/// One `mincore` call (Windows: one working-set query) over the whole range: one byte per page, 1 when resident.
+/// `None` means the answer is unknown; callers treat that as resident, so an unknown range is never re-read.
+/// The cost is one byte of output per page, counted by the caller when it matters.
+pub fn resident_bitmap(ptr: usize, len: usize) -> Option<Vec<u8>> {
+    if len == 0 {
+        return Some(Vec::new());
+    }
+    os::resident_bitmap(ptr, len)
+}
+
+/// The missing page runs of a range: `(byte offset inside the range's page-rounded span, byte length)`, merged over
+/// consecutive cold pages. The offset is relative to the page-rounded start (the span `resident_bitmap` rounded
+/// outward to), so `file_offset_of_part + ptr - rounded_start + run_offset` is the file offset; callers that only
+/// have the part offset must subtract the rounding (`ptr % page`). An unknown residency (`None`) or a fully resident
+/// range gives no runs, so nothing is read for them.
+pub fn missing_runs(ptr: usize, len: usize) -> Vec<(usize, usize)> {
+    let Some(bitmap) = resident_bitmap(ptr, len) else { return Vec::new() };
+    let page = os::page_size();
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    for (i, &b) in bitmap.iter().enumerate() {
+        if b == 0 {
+            let at = i * page;
+            match out.last_mut() {
+                Some(last) if last.0 + last.1 == at => last.1 += page,
+                _ => out.push((at, page)),
+            }
+        }
+    }
+    out
+}
 
 /// `MADV_RANDOM` for the rows of a large gather table (see `RANDOM_ACCESS_TABLE_BYTES`); nothing for a table that is not file data, and
 /// nothing where the platform has no such hint. `FLLM_TABLE_READAHEAD=1` keeps the default read-ahead (for comparisons).
@@ -236,6 +402,20 @@ struct Stats {
     prefetch_wasted: AtomicU64,
     /// Experts requested at routing time because they were not in memory (their reads overlap the computation of the first ones).
     demand_issued: AtomicU64,
+    /// Cold expert ranges read with the deep queue (direct reads), and their bytes.
+    queued_issued: AtomicU64,
+    queued_bytes: AtomicU64,
+    /// Queued reads that failed (counted; the first is reported once, then the compute faults as before).
+    queue_errors: AtomicU64,
+    /// Ranges skipped because they were already resident (no read issued).
+    queued_skipped: AtomicU64,
+    /// Startup fill: bytes and blocks brought in before the first request.
+    warm_bytes: AtomicU64,
+    warm_blocks: AtomicU64,
+    /// Startup fill progress so far (verified resident bytes), updated per piece so a busy server still shows how far it got.
+    warm_progress: AtomicU64,
+    /// Milliseconds the startup fill spent paused for requests.
+    warm_paused_ms: AtomicU64,
     evicted_experts: AtomicU64,
     evicted_bytes: AtomicU64,
 }
@@ -312,6 +492,8 @@ fn speed_class(streaming: bool, coverage: f64) -> &'static str {
 
 enum Job {
     Prefetch { table: Arc<LayerTable>, experts: Vec<u16>, tick: u64 },
+    /// Read every cold range of this layer's routed experts together with a deep queue, before they are used.
+    QueueLayer { table: Arc<LayerTable>, experts: Vec<u16>, tick: u64 },
     Evict,
     Rebalance,
     /// Answered when every job queued before it is done (tests).
@@ -331,6 +513,12 @@ struct Core {
     stats: Stats,
     /// `/proc/self/io` read counter when the cache was finalized.
     read_base: AtomicU64,
+    /// (mapping base address, file path, file length) of every shard, set once by the decoder at load.
+    files: Mutex<Vec<(usize, std::path::PathBuf, u64)>>,
+    direct: Mutex<Option<crate::direct_read::Mode>>,
+    /// Set when the cache is dropped (or a request is cancelled): background reads stop issuing new blocks.
+    cancel: Arc<AtomicBool>,
+    warm_handle: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
 /// Cheap handle kept by the decoder; dropping it ends the background thread.
@@ -358,6 +546,10 @@ impl ExpertCache {
             hot_bytes: AtomicU64::new(0),
             stats: Stats::default(),
             read_base: AtomicU64::new(0),
+            files: Mutex::new(Vec::new()),
+            direct: Mutex::new(None),
+            cancel: Arc::new(AtomicBool::new(false)),
+            warm_handle: Mutex::new(None),
         });
         let mut registry = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
         registry.retain(|w| w.strong_count() > 0);
@@ -376,6 +568,7 @@ impl ExpertCache {
             .map(|parts| Entry {
                 bytes: parts.iter().map(|p| p.len() as u64).sum(),
                 parts: parts.clone(),
+                files: Mutex::new(parts.iter().map(|_| None).collect()),
                 heat: AtomicU32::new(0),
                 last: AtomicU64::new(0),
                 resident: AtomicBool::new(false),
@@ -448,9 +641,152 @@ impl ExpertCache {
         if let (Some(first), Some(last)) = (tables.first(), tables.last()) {
             let _ = last.next.set(Arc::downgrade(first));
         }
+        if core.opts.sequential() {
+            for t in tables.iter() {
+                for e in &t.entries {
+                    for part in &e.parts {
+                        os::sequential(part.as_ptr() as usize, part.len());
+                    }
+                }
+            }
+        }
         core.read_base.store(os::disk_read_bytes().unwrap_or(0), Relaxed);
         let _ = core.plan.set(plan.clone());
+        if streaming && core.opts.warm_start {
+            self.start_warm_start(&tables);
+        }
         plan
+    }
+
+    /// Which files the mappings came from (set by the decoder at load, one small call): fills the per-expert file
+    /// locations the direct reader needs. Each entry is `(mapping base address, path, file length)`.
+    pub fn set_files(&self, files: Vec<(usize, std::path::PathBuf, u64)>) {
+        let mut slot = self.core.files.lock().unwrap_or_else(|e| e.into_inner());
+        *slot = files;
+        let files = slot.clone();
+        drop(slot);
+        // Fill entries from the registered parts: a part's file is the one whose mapping contains its address.
+        for table in self.core.layers.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(Weak::upgrade) {
+            for entry in &table.entries {
+                let mut locs = entry.files.lock().unwrap_or_else(|e| e.into_inner());
+                *locs = entry
+                    .parts
+                    .iter()
+                    .map(|part| {
+                        let ptr = part.as_ptr() as usize;
+                        files
+                            .iter()
+                            .filter(|(base, _, _)| ptr >= *base)
+                            .max_by_key(|(base, _, _)| *base)
+                            .map(|(base, path, _)| (path.clone(), (ptr - base) as u64))
+                    })
+                    .collect();
+            }
+        }
+    }
+
+    /// Background startup fill: read the expert ranges that fit the budget in large sequential pieces, without
+    /// delaying the first request. Each piece is read with the shared buffered reader and waited on, then counted
+    /// only for the pages `mincore` actually shows resident; the fill yields to requests (a request flag set by
+    /// `on_route` makes it pause) and stops at the budget or on cancel. The thread is a normal thread (never the
+    /// step thread); dropping the cache cancels it.
+    fn start_warm_start(&self, tables: &[Arc<LayerTable>]) {
+        let Some(plan) = self.core.plan.get() else { return };
+        let budget = plan.budget.min(plan.expert_bytes);
+        if budget == 0 {
+            return;
+        }
+        // File ranges with their mapped addresses in offset order (the collected ranges are used, not dropped).
+        let mut ranges: Vec<(std::path::PathBuf, u64, u64, usize)> = tables
+            .iter()
+            .flat_map(|t| t.entries.iter())
+            .flat_map(|e| {
+                let locs = e.files.lock().unwrap_or_else(|x| x.into_inner());
+                e.parts
+                    .iter()
+                    .zip(locs.iter())
+                    .filter_map(|(part, loc)| loc.as_ref().map(|(path, off)| (path.clone(), *off, part.len() as u64, part.as_ptr() as usize)))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        ranges.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+        if ranges.is_empty() {
+            return;
+        }
+        let cancel = Arc::clone(&self.core.cancel);
+        let core = Arc::downgrade(&self.core);
+        if let Ok(handle) = std::thread::Builder::new().name("fllm-expert-warm".into()).spawn(move || {
+            let mut verified = 0u64;
+            let mut blocks = 0u64;
+            eprintln!("[fllm-rs] warm start: filling up to {} bytes of the page cache in the background (progress in fllm_expert_cache_warm_progress_bytes; pauses for requests are counted in fllm_expert_cache_warm_paused_ms_total)", budget);
+            let mut current_file: Option<std::path::PathBuf> = None;
+            let mut reader: Option<Arc<crate::direct_read::DirectReader>> = None;
+            for (path, off, len, ptr) in &ranges {
+                if cancel.load(Relaxed) || verified >= budget {
+                    break;
+                }
+                if current_file.as_ref() != Some(path) {
+                    current_file = Some(path.clone());
+                    reader = crate::direct_read::DirectReader::shared(path);
+                }
+                let Some(reader) = &reader else { continue };
+                // Read the missing page runs of this part in pieces; each piece is waited on (read_ranges
+                // returns only when the reads are done) and then verified with mincore.
+                let mut at = *off;
+                let end = off + len;
+                while at < end && verified < budget && !cancel.load(Relaxed) {
+                    // Give way to requests, but bounded: under steady traffic `request_active` never clears, so the
+                    // fill waits at most 2 s per piece and then reads one piece anyway (requests still win every
+                    // other piece boundary). Paused milliseconds are counted and reported.
+                    let mut waited_ms = 0u64;
+                    while crate::expert_cache::request_active() && waited_ms < 2000 {
+                        if cancel.load(Relaxed) {
+                            break;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                        waited_ms += 10;
+                    }
+                    if waited_ms > 0 {
+                        if let Some(c) = core.upgrade() {
+                            c.stats.warm_paused_ms.fetch_add(waited_ms, Relaxed);
+                        }
+                    }
+                    if cancel.load(Relaxed) {
+                        break;
+                    }
+                    let take = ((end - at).min(16 << 20) as usize).min((budget - verified) as usize);
+                    if take == 0 {
+                        break;
+                    }
+                    let wanted: Vec<(u64, usize)> = vec![(at, take)];
+                    match reader.read_ranges(&wanted, &cancel) {
+                        Ok(_) => {
+                            blocks += 1;
+                            // Count only what mincore shows on the mapped view: the resident pages of this piece.
+                            let piece_ptr = ptr + (at - off) as usize;
+                            let resident = match resident_bitmap(piece_ptr, take) {
+                                Some(bitmap) => bitmap.iter().filter(|&&b| b != 0).count() as u64 * os::page_size() as u64,
+                                None => 0,
+                            };
+                            verified += resident.min(take as u64);
+                            if let Some(c) = core.upgrade() {
+                                c.stats.warm_progress.store(verified, Relaxed);
+                            }
+                            at += take as u64;
+                        }
+                        Err(_) => break,
+                    }
+                }
+            }
+            eprintln!("[fllm-rs] warm start done: {} verified resident bytes in {} pieces{}", verified, blocks, if cancel.load(Relaxed) { " (cancelled)" } else { "" });
+            if let Some(c) = core.upgrade() {
+                c.stats.warm_bytes.fetch_add(verified, Relaxed);
+                c.stats.warm_blocks.fetch_add(blocks, Relaxed);
+                c.stats.warm_progress.store(verified, Relaxed);
+            }
+        }) {
+            *self.core.warm_handle.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
+        }
     }
 
     pub fn plan(&self) -> Option<Plan> {
@@ -471,6 +807,8 @@ impl ExpertCache {
 
 struct Entry {
     parts: Vec<TensorBytes>,
+    /// (file path, byte offset) of each part, for direct reads; `None` where the part is not file-backed.
+    files: Mutex<Vec<Option<(std::path::PathBuf, u64)>>>,
     bytes: u64,
     /// Decayed activation count.
     heat: AtomicU32,
@@ -493,22 +831,25 @@ impl Entry {
             os::evict(p.as_ptr() as usize, p.len());
         }
     }
-    /// `(resident, sampled)` pages of a few places inside the expert.
+    /// `(resident, total)` pages of the expert: one `mincore` call per part over the complete part, not a sample.
+    /// `None` (unknown residency) counts as resident, so the caller never re-reads a range it cannot check.
     fn probe(&self) -> (usize, usize) {
-        const SAMPLES: usize = 4;
-        let page = os::page_size();
-        let mut addrs = Vec::with_capacity(self.parts.len() * SAMPLES);
+        let mut resident = 0usize;
+        let mut total = 0usize;
         for p in &self.parts {
-            let n = SAMPLES.min(os::pages_of(p.len()));
-            let base = p.as_ptr() as usize;
-            for k in 0..n {
-                addrs.push((base + p.len() * (2 * k + 1) / (2 * n)) & !(page - 1));
+            match os::resident_bitmap(p.as_ptr() as usize, p.len()) {
+                Some(bitmap) => {
+                    total += bitmap.len();
+                    resident += bitmap.iter().filter(|&&b| b != 0).count();
+                }
+                None => {
+                    let n = os::pages_of(p.len());
+                    total += n;
+                    resident += n;
+                }
             }
         }
-        match os::resident_pages(&addrs) {
-            Some(r) => (r, addrs.len()),
-            None => (addrs.len(), addrs.len()),
-        }
+        (resident, total)
     }
 }
 
@@ -538,6 +879,8 @@ impl LayerTable {
 
     /// The router of this layer chose `active` experts (the union over `rows` tokens). Called before the experts are computed.
     pub fn on_route(self: &Arc<Self>, active: &[usize], rows: usize) {
+        // A request is being computed: background fills give way (see `request_active`).
+        stamp_route();
         let core = &self.core;
         let Some(plan) = core.plan.get() else { return };
         let stats = &core.stats;
@@ -553,6 +896,7 @@ impl LayerTable {
         // fourth pass, unless the answer decides what is read ahead.
         let probe = (plan.streaming && (core.opts.demand || tick.is_multiple_of(4))) || tick <= 32 || tick.is_multiple_of(8);
         let mut bytes_in_use = 0u64;
+        let mut queued: Vec<u16> = Vec::new();
         for &e in active {
             let Some(entry) = self.entries.get(e) else { continue };
             bytes_in_use += entry.bytes;
@@ -567,7 +911,10 @@ impl LayerTable {
                     stats.probe_hits.fetch_add(1, Relaxed);
                 } else {
                     stats.missing_bytes.fetch_add(entry.bytes * (total - resident) as u64 / total.max(1) as u64, Relaxed);
-                    if core.opts.demand {
+                    if core.opts.queue() && plan.streaming {
+                        // cold range of this layer: read it together with the layer's other cold ranges, deep queue
+                        queued.push(e as u16);
+                    } else if core.opts.demand {
                         // all of its pages at once: the read overlaps the computation of the experts before it
                         entry.will_need();
                         stats.demand_issued.fetch_add(1, Relaxed);
@@ -579,6 +926,9 @@ impl LayerTable {
             }
             entry.last.store(tick, Relaxed);
             entry.heat.fetch_add(if bulk { 1 } else { 16 }, Relaxed);
+        }
+        if !queued.is_empty() && plan.streaming {
+            core.send(Job::QueueLayer { table: Arc::clone(self), experts: queued, tick });
         }
         stats.activations.fetch_add(active.len() as u64, Relaxed);
         stats.activated_bytes.fetch_add(bytes_in_use, Relaxed);
@@ -621,6 +971,12 @@ impl LayerTable {
             out.extend(by_heat.into_iter().take(self.used - out.len()).map(|(_, i)| i));
         }
         out
+    }
+}
+
+impl Drop for Core {
+    fn drop(&mut self) {
+        self.cancel.store(true, Relaxed);
     }
 }
 
@@ -674,6 +1030,60 @@ impl Core {
                     }
                     self.stats.prefetch_issued.fetch_add(1, Relaxed);
                     self.stats.prefetch_bytes.fetch_add(entry.bytes * (total - resident) as u64 / total.max(1) as u64, Relaxed);
+                }
+            }
+            Job::QueueLayer { table, experts, tick } => {
+                if self.tick.load(Relaxed) > tick + 1 {
+                    return; // stale: the pass moved on, reading now would compete with the experts it needs
+                }
+                if self.cancel.load(Relaxed) {
+                    return;
+                }
+                // Group the cold parts by file and read them in one deep queue. Only the missing page runs of a
+                // part are read (one `mincore` over the whole part), resident parts are skipped and counted: the
+                // warm case must not get slower, and re-reading cached pages would only waste the drive. The
+                // reader is the shared buffered one, so the pages stay in the page cache the compute threads
+                // fault from (an unbuffered read would be thrown away and faulted a second time).
+                let mut by_file: std::collections::HashMap<std::path::PathBuf, Vec<(u64, usize)>> = Default::default();
+                let mut experts_in_file: std::collections::HashMap<std::path::PathBuf, std::collections::HashSet<u16>> = Default::default();
+                for &eid in &experts {
+                    let Some(entry) = table.entries.get(eid as usize) else { continue };
+                    for (part, loc) in entry.parts.iter().zip(entry.files.lock().unwrap_or_else(|e| e.into_inner()).iter()) {
+                        let Some((path, off)) = loc else { continue };
+                        let ptr = part.as_ptr() as usize;
+                        let page = os::page_size();
+                        let rounding = ptr % page;
+                        let missing = missing_runs(ptr, part.len());
+                        if missing.is_empty() {
+                            self.stats.queued_skipped.fetch_add(1, Relaxed);
+                            continue;
+                        }
+                        for (at, len) in missing {
+                            // `at` is relative to the page-rounded span; the part starts `rounding` bytes into it.
+                            let file_at = off + (at as i64 - rounding as i64) as u64;
+                            by_file.entry(path.clone()).or_default().push((file_at, len));
+                            experts_in_file.entry(path.clone()).or_default().insert(eid);
+                        }
+                    }
+                }
+                for (path, ranges) in &by_file {
+                    if self.cancel.load(Relaxed) {
+                        return;
+                    }
+                    let Some(reader) = crate::direct_read::DirectReader::shared(path) else { continue };
+                    let total: usize = ranges.iter().map(|r| r.1).sum();
+                    // An error is counted and reported once; the compute then faults the pages as before.
+                    if let Err(e) = reader.read_ranges(ranges, &self.cancel) {
+                        self.stats.queue_errors.fetch_add(1, Relaxed);
+                        if self.stats.queue_errors.load(Relaxed) == 1 {
+                            eprintln!("[fllm-rs] queued expert read failed for {} ({e}); the experts are faulted in as before (docs/direct-reads.md)", path.display());
+                        }
+                        continue;
+                    }
+                    // Count each expert once for this file (an expert in two files is two reads, not one per file).
+                    self.stats.queued_issued.fetch_add(experts_in_file.get(path).map_or(0, |set| set.len()) as u64, Relaxed);
+                    self.stats.queued_bytes.fetch_add(total as u64, Relaxed);
+                    *self.direct.lock().unwrap_or_else(|e| e.into_inner()) = Some(reader.mode());
                 }
             }
             Job::Evict => self.evict(),
@@ -775,6 +1185,14 @@ pub struct Snapshot {
     /// Estimated bytes read from storage per processed row (token), from the sampled residency of routed experts.
     pub read_bytes_per_token: f64,
     pub missing_bytes: u64,
+    pub queued_issued: u64,
+    pub queued_bytes: u64,
+    pub queued_skipped: u64,
+    pub queue_errors: u64,
+    pub warm_bytes: u64,
+    pub warm_blocks: u64,
+    pub warm_progress_bytes: u64,
+    pub warm_paused_ms: u64,
     pub demand_issued: u64,
     pub prefetch_issued: u64,
     pub prefetch_bytes: u64,
@@ -815,6 +1233,14 @@ fn snapshot_of(core: &Core) -> Snapshot {
         hit_ratio: if probed == 0 { 1.0 } else { hits as f64 / probed as f64 },
         read_bytes_per_token: if rows == 0 { 0.0 } else { miss_ratio * s.activated_bytes.load(Relaxed) as f64 / rows as f64 },
         missing_bytes: missing,
+        queued_issued: s.queued_issued.load(Relaxed),
+        queued_bytes: s.queued_bytes.load(Relaxed),
+        queued_skipped: s.queued_skipped.load(Relaxed),
+        queue_errors: s.queue_errors.load(Relaxed),
+        warm_bytes: s.warm_bytes.load(Relaxed),
+        warm_blocks: s.warm_blocks.load(Relaxed),
+        warm_progress_bytes: s.warm_progress.load(Relaxed),
+        warm_paused_ms: s.warm_paused_ms.load(Relaxed),
         demand_issued: s.demand_issued.load(Relaxed),
         prefetch_issued: s.prefetch_issued.load(Relaxed),
         prefetch_bytes: s.prefetch_bytes.load(Relaxed),
@@ -855,6 +1281,13 @@ pub fn render_metrics(out: &mut String) {
     line("fllm_expert_cache_prefetch_useful_total", "counter", "Experts requested ahead of time that the layer then used", s.prefetch_useful.to_string());
     line("fllm_expert_cache_prefetch_wasted_total", "counter", "Experts requested ahead of time that the layer did not use", s.prefetch_wasted.to_string());
     line("fllm_expert_cache_evicted_bytes_total", "counter", "Expert bytes dropped from memory to keep within the budget", s.evicted_bytes.to_string());
+    line("fllm_expert_cache_queued_experts_total", "counter", "Cold experts read with the deep direct queue", s.queued_issued.to_string());
+    line("fllm_expert_cache_queued_bytes_total", "counter", "Bytes read with the deep direct queue", s.queued_bytes.to_string());
+    line("fllm_expert_cache_queued_skipped_total", "counter", "Expert ranges skipped because they were already resident", s.queued_skipped.to_string());
+    line("fllm_expert_cache_queue_errors_total", "counter", "Queued expert reads that failed (the experts were then faulted in as before)", s.queue_errors.to_string());
+    line("fllm_expert_cache_warm_bytes_total", "counter", "Bytes brought into the page cache by the startup fill", s.warm_bytes.to_string());
+    line("fllm_expert_cache_warm_progress_bytes", "gauge", "Startup fill progress so far (verified resident bytes)", s.warm_progress_bytes.to_string());
+    line("fllm_expert_cache_warm_paused_ms_total", "counter", "Milliseconds the startup fill paused for requests", s.warm_paused_ms.to_string());
     if let Some(n) = s.process_read_bytes {
         line("fllm_expert_cache_process_read_bytes_total", "counter", "Bytes this process read from storage since the model was loaded (Linux)", n.to_string());
     }
