@@ -155,6 +155,9 @@ enum WorkerCommand {
         max_tokens: usize,
         /// `cache_salt` of the request: 0 when it does not ask for isolation.
         prefix_salt: u64,
+        /// Content hash of the pictures of the request (0 for text-only): only prompts with
+        /// the same pictures may share prefix blocks and state checkpoints.
+        media_hash: u64,
         sampling: Box<crate::sampling::SamplingParams>,
         constraint: Option<Box<llguidance::Matcher>>,
         images: Box<ImageOverrides>,
@@ -1332,6 +1335,7 @@ fn accept_command(
             prompt,
             max_tokens,
             prefix_salt,
+            media_hash,
             sampling,
             constraint,
             images,
@@ -1347,6 +1351,7 @@ fn accept_command(
                 };
                 // the salt has to be on the sequence before the first admission computes its prefix chain
                 runtime.set_request_prefix_salt(&request_id, prefix_salt);
+                runtime.set_request_media_hash(&request_id, media_hash);
                 let attached = runtime
                     .attach_media(sequence_id, *images)
                     .and_then(|()| match constraint {
@@ -4787,6 +4792,7 @@ fn submit_request(
             prompt,
             max_tokens,
             prefix_salt,
+            media_hash: images.media_hash,
             sampling: Box::new(sampling),
             constraint: constraint.map(Box::new),
             images: Box::new(images),

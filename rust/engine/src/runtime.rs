@@ -460,6 +460,20 @@ impl InferenceRuntime {
         }
     }
 
+    /// Sets the content hash of the pictures of a request (`vision::media_hash::media_hash`):
+    /// its prefix blocks and state checkpoints are shared only with prompts that carry the
+    /// same pictures. Must be set before the first admission computes the chain.
+    pub fn set_request_media_hash(&mut self, request_id: &str, hash: u64) {
+        if hash == 0 {
+            return;
+        }
+        for sequence in self.scheduler.sequences.values_mut() {
+            if sequence.req_id == request_id {
+                sequence.media_hash = hash;
+            }
+        }
+    }
+
     pub fn submit(
         &mut self,
         request_id: String,
@@ -1219,8 +1233,9 @@ impl InferenceRuntime {
         for (sid, hash, tokens) in self.scheduler.take_ckpt_wanted() {
             let Some(first) = self.scheduler.sequences.get(&sid).and_then(|seq| seq.blocks.first().copied()) else { continue };
             let salted = self.scheduler.sequences.get(&sid).is_some_and(|seq| seq.prefix_salt != 0);
+            let has_media = self.scheduler.sequences.get(&sid).is_some_and(|seq| seq.media_hash != 0);
             let Some(snapshot) = Self::decoder(&self.decoder)?.snapshot_state(first as i64)? else { continue };
-            if !salted && self.kv_tier.dir().is_some() {
+            if !salted && !has_media && self.kv_tier.dir().is_some() {
                 // exact bytes only (the file format); the spill thread encodes and writes them. The disk index is
                 // only corrected when the write settles (see `drain_state_evictions`): it is not updated here.
                 let exact = crate::rust_decoder::CachedSequenceSnapshot::encode_exact(&snapshot);
@@ -1239,7 +1254,7 @@ impl InferenceRuntime {
                 let seq = self.scheduler.sequences.get(&sid);
                 match seq {
                     Some(seq) if !seq.tokens.is_empty() => {
-                        let h = crate::scheduler::prefix_seed() ^ seq.prefix_salt;
+                        let h = crate::scheduler::media_chain_root(crate::scheduler::prefix_seed(), seq.prefix_salt, seq.media_hash);
                         let first_block: Vec<i64> = seq.tokens.iter().take(self.scheduler.cfg.block_size).copied().collect();
                         crate::mem::prefix_cache::PrefixCache::hash_chain(h, &first_block)
                     }
@@ -2731,7 +2746,7 @@ impl InferenceRuntime {
         let mut hashes = Vec::new();
         for sid in waiting {
             let Some(sequence) = self.scheduler.sequences.get(&sid) else { continue };
-            if sequence.prefix_salt != 0 || sequence.has_media {
+            if sequence.prefix_salt != 0 || sequence.media_hash != 0 {
                 continue;
             }
             let tokens = sequence.tokens.clone();
@@ -2790,8 +2805,9 @@ impl InferenceRuntime {
     fn reload_prompt(&mut self, sid: i64, budget: usize) -> usize {
         let size = self.scheduler.cfg.block_size;
         let Some(sequence) = self.scheduler.sequences.get(&sid) else { return 0 };
-        // a request that is not on the tier at all (a `cache_salt`, media) has nothing to read back
-        if sequence.prefix_salt != 0 || sequence.has_media {
+        // a request that is not on the tier at all (a `cache_salt`, media) has nothing to read back: media blocks stay in
+        // RAM only, because their placeholder tokens do not name the picture on disk
+        if sequence.prefix_salt != 0 || sequence.media_hash != 0 {
             return 0;
         }
         let tokens = sequence.tokens.clone();

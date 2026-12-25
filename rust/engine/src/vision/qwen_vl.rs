@@ -98,10 +98,13 @@ impl QwenVlConfig {
         let (v25, v3) = match family {
             "qwen2_vl" => (false, false),
             "qwen2_5_vl" => (true, false),
-            "qwen3_vl" | "qwen4_vl" => (false, true),
+            "qwen3_vl" | "qwen4_vl" | "qwen35_vl" => (false, true),
             other => return Err(format!("not a Qwen-VL family: {other}")),
         };
         let vision = config.get("vision").ok_or("fllm.vision.config has no vision section")?;
+        // `qwen35_vl` (Qwen3.5/3.6, Flash-Next) is the Qwen3-VL tower without DeepStack; a
+        // non-empty `deepstack_visual_indexes` in such a checkpoint must not be silently
+        // dropped by the (false, true) branch above, so it is checked where it is read below.
         let pre = config.get("preprocessor").unwrap_or(&Value::Null);
         let tokens = config.get("tokens").unwrap_or(&Value::Null);
         let uint = |key: &str| vision.get(key).and_then(Value::as_u64).map(|n| n as usize);
@@ -150,6 +153,9 @@ impl QwenVlConfig {
             .unwrap_or_default();
         if deepstack.iter().any(|&i| i >= depth) {
             return Err("deepstack_visual_indexes beyond the depth of the tower".into());
+        }
+        if family == "qwen35_vl" && !deepstack.is_empty() {
+            return Err("qwen35_vl checkpoints carry no DeepStack indexes".into());
         }
         let pixel_bound = |source: &Value, flat: &str, nested: &str, default: usize| {
             source
@@ -375,7 +381,9 @@ impl QwenVlEncoder {
             .num_threads(cpu_threads.clamp(1, 256))
             .build()
             .map_err(|e| e.to_string())?;
-        let family = if cfg.v3 {
+        let family = if family == "qwen35_vl" {
+            "qwen35_vl"
+        } else if cfg.v3 {
             "qwen3_vl"
         } else if cfg.v25 {
             "qwen2_5_vl"

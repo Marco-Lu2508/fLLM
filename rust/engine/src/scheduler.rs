@@ -55,6 +55,11 @@ pub struct Sequence {
     pub last_inserted_full_blocks: usize,
     /// Per-request salt (`cache_salt`): its blocks never match another salt's, even for the same prompt.
     pub prefix_salt: u64,
+    /// Content hash of the media items of this prompt (`vision::media_hash`); 0 for text-only
+    /// prompts. Placeholder tokens are identical for different pictures of the same size, so
+    /// the chain root mixes this hash in (`media_chain_root`): blocks and state checkpoints
+    /// are shared only between prompts that carry the same pictures.
+    pub media_hash: u64,
     /// Draft length controller of this sequence (see `SchedulerConfig::speculative_adaptive`).
     pub adaptive: crate::speculative::AdaptiveDraft,
     /// Order of arrival in the scheduler (ties of equal priority are served first come, first served).
@@ -128,6 +133,7 @@ impl Sequence {
             block_hashes: vec![],
             last_inserted_full_blocks: 0,
             prefix_salt: 0,
+            media_hash: 0,
             adaptive: crate::speculative::AdaptiveDraft::new(1, 16),
             arrival: 0,
             assigned_slot: None,
@@ -561,8 +567,9 @@ impl Scheduler {
         let n_full = prompt.len().saturating_sub(1) / self.cfg.block_size;
         let mut hashes = vec![];
         let mut toks = vec![];
-        // the seed separates deployments, the sequence's salt separates requests: same seed *and* same salt, shared blocks
-        let mut prev = prefix_seed() ^ self.sequences[&sid].prefix_salt;
+        // the seed separates deployments, the sequence's salt separates requests: same seed *and* same salt, shared blocks;
+        // for a prompt with media the content hash of its pictures is mixed in, so different pictures never share
+        let mut prev = media_chain_root(prefix_seed(), self.sequences[&sid].prefix_salt, self.sequences[&sid].media_hash);
         for b in 0..n_full {
             let seg = prompt[b * self.cfg.block_size..(b + 1) * self.cfg.block_size].to_vec();
             prev = PrefixCache::hash_chain(prev, &seg);
@@ -571,8 +578,7 @@ impl Scheduler {
         }
         let mut reused = 0;
         let mut restore = None;
-        let has_media = self.sequences[&sid].has_media;
-        if self.cfg.prefix_cache && self.pc.is_some() && !has_media {
+        if self.cfg.prefix_cache && self.pc.is_some() {
             // A model with recurrent layers can skip a prompt start only where it has a checkpoint of its state: the longest block boundary
             // whose chain hash is in the index. Its KV blocks (the attention layers of a hybrid model) must all still be in the prefix cache.
             let limit = if self.cfg.state_checkpoints {
@@ -639,7 +645,7 @@ impl Scheduler {
         // keep the state at well placed boundaries of this prompt, for the next prompt that starts the same way: the shared start and the
         // boundary before the last user message (a chat whose last message was edited resumes there), spread ones in a very long prompt,
         // one near the end of the prompt (a branch that diverges just before the end keeps almost everything), and the end of the prompt
-        if self.cfg.state_checkpoints && self.cfg.prefix_cache && !has_media && n_full > 0 {
+        if self.cfg.state_checkpoints && self.cfg.prefix_cache && n_full > 0 {
             let shared_blocks = (seq.sampling.share_prefix_tokens / self.cfg.block_size).min(n_full);
             let boundary_blocks = (seq.sampling.boundary_prefix_tokens / self.cfg.block_size).min(n_full);
             let mut wanted: Vec<usize> = vec![shared_blocks, boundary_blocks, n_full];
@@ -1224,7 +1230,7 @@ impl Scheduler {
         Ok(())
     }
     pub fn insert_full_blocks(&mut self, sid: i64) -> Result<(), SchedulerError> {
-        if self.pc.is_none() || !self.cfg.prefix_cache || self.sequences[&sid].has_media {
+        if self.pc.is_none() || !self.cfg.prefix_cache {
             return Ok(());
         }
         let table_len = self.bm.get_table(sid)?.blocks.len();
@@ -1241,8 +1247,12 @@ impl Scheduler {
             return Ok(());
         }
         let tokens = self.sequences[&sid].tokens.clone();
-        // the chain starts where the lookup in `try_admit` starts: at the deployment seed xor the salt of the request
-        let (root, salt) = (prefix_seed() ^ self.sequences[&sid].prefix_salt, self.sequences[&sid].prefix_salt);
+        // the chain starts where the lookup in `try_admit` starts: at the sequence's media-aware root
+        let (root, salt, media_hash) = (
+            media_chain_root(prefix_seed(), self.sequences[&sid].prefix_salt, self.sequences[&sid].media_hash),
+            self.sequences[&sid].prefix_salt,
+            self.sequences[&sid].media_hash,
+        );
         let table = self.bm.get_table(sid)?;
         let mut entries = Vec::with_capacity(full);
         {
@@ -1287,8 +1297,10 @@ impl Scheduler {
                 .unwrap()
                 .insert_path_from(root, &entries, &mut claim, &mut release)?;
             // (own hash, parent hash, block, tokens) — the parent is what makes a chain rebuildable later. Only the blocks of requests
-            // without a `cache_salt` go to the disk tier: the salt of a request is not known when the server starts again.
-            if salt == 0 {
+            // without a `cache_salt` go to the disk tier: the salt of a request is not known when the server starts again. Blocks of a
+            // media prompt do not go there either: their placeholder tokens alone do not say which picture they hold, so a restored
+            // chain could hand another picture's KV to a same-sized placeholder.
+            if salt == 0 && media_hash == 0 {
                 let mut parent = if start > 0 {
                     entries[start - 1].chain_hash
                 } else {
@@ -1425,6 +1437,25 @@ impl Scheduler {
             }
         }
         s.ngram_upto = tokens.len();
+    }
+}
+
+/// Chain root of one sequence: the deployment seed, the request salt and (for a prompt with
+/// media) the content hash of its pictures, mixed so that no combination collides with a
+/// text-only chain. Two prompts with different pictures therefore share no block and no state
+/// checkpoint, while the same picture sent again reuses both.
+pub fn media_chain_root(seed: u64, salt: u64, media_hash: u64) -> u64 {
+    if media_hash == 0 {
+        seed ^ salt
+    } else {
+        // FNV-1a over the media hash and a marker, then mixed with seed and salt. The marker
+        // keeps the media root away from every text-only root of the same seed and salt.
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for byte in b"media-v1".iter().chain(media_hash.to_le_bytes().iter()) {
+            hash ^= *byte as u64;
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        seed ^ salt ^ hash
     }
 }
 

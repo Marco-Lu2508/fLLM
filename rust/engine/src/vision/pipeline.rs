@@ -8,6 +8,10 @@ use super::{EncodedMedia, MediaKind, MultimodalEncoder};
 pub struct MediaInputs {
     /// Embedding that replaces the token embedding at a prompt index.
     pub overrides: Vec<(usize, Vec<f32>)>,
+    /// Content hash of the pictures of this prompt (`vision::media_hash::media_hash`); 0 for
+    /// text-only prompts. The scheduler mixes it into the prefix chain root, so blocks and
+    /// state checkpoints are shared only between prompts that carry the same pictures.
+    pub media_hash: u64,
     /// Three-axis position ids for families with multimodal rotary embeddings.
     pub mrope: Option<MropePositions>,
     /// DeepStack features per decoder layer: (prompt index, row to add to the hidden state).
@@ -178,7 +182,7 @@ pub fn place_media(
         overrides.extend(at.into_iter().zip(m.embeddings));
     }
     overrides.sort_by_key(|o| o.0);
-    Ok(MediaInputs { overrides, mrope, deepstack, visible_lengths })
+    Ok(MediaInputs { overrides, media_hash: 0, mrope, deepstack, visible_lengths })
 }
 
 #[cfg(test)]

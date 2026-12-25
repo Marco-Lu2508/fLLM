@@ -49,8 +49,17 @@ const FAMILIES: &[Family] = &[
         interleaved_mrope: true,
         prefixes: &["model.visual.", "visual."],
     },
+    // Qwen3.5 / Qwen3.6 (`qwen3_5`, `qwen3_5_moe`) and Qwen3.8-Flash-Next (`qwen4_exp`):
+    // the tower is the Qwen3-VL tower without DeepStack (empty `deepstack_visual_indexes`),
+    // tensors under `model.visual.*` with `mlp.linear_fc1/2`, `merger.*` and `pos_embed.weight`.
     Family {
-        model_types: &["qwen4", "qwen4_moe", "qwen4_exp"],
+        model_types: &["qwen3_5", "qwen3_5_moe", "qwen4_exp"],
+        name: "qwen35_vl",
+        interleaved_mrope: true,
+        prefixes: &["model.visual.", "visual."],
+    },
+    Family {
+        model_types: &["qwen4", "qwen4_moe"],
         name: "qwen4_vl",
         interleaved_mrope: true,
         prefixes: &["model.visual.", "visual."],
