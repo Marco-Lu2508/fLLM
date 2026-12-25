@@ -183,5 +183,22 @@ sustained FP32 ceilings (118 GFLOP/s at 1 thread, 166 at 4, 243 at 8) the tower 
 0.5 s of causal attention at 4 threads, and 50 output tokens floor at roughly one weight pass
 per token (about 1.1 GB at F32, far less quantized). The tower weights are 186 M parameters
 (746 MB at F32), read once per recording, not per token, so the tower stays compute-bound while
-decoding is read-bound. Measured wall times come from the real-model run recorded with the
-package; until then the measured column is intentionally absent rather than estimated.
+decoding is read-bound.
+
+Measured on this machine (release build, 8 threads, the converted F32 file,
+35 English clips from LibriSpeech test-clean totalling 242 s of audio and
+35 German slices totalling 251 s): the server took 703 s for the English set
+(RTF 2.90) and 801 s for the German set (RTF 3.19), against transformers
+(bf16, 8 torch threads, same clips) at 429 s (RTF 1.77) and 409 s (RTF 1.63).
+So the measured RTF sits about 5.4x above the 4-thread tower floor (0.54):
+the tower's convolutions and attention are scalar loops in release (the
+convs dominate the count), the per-layer projections deliberately keep the
+plain F32 path instead of the quantized-activation fast path the vision
+towers use (exactness first; the fast path is the named speed lever), and
+the machine was shared with other builders during the run (load 14 to 23).
+Text agreement with the reference on the same clips: English word agreement
+0.996 (34 of 35 transcripts identical), German 0.967 (18 of 35 identical,
+the rest differing in single words); WER against the dataset references is
+0.028 English and 0.114 German for this server, 0.029 and 0.113 for the
+reference (the German references are machine transcripts, so both numbers
+measure agreement with that transcript as much as recognition).

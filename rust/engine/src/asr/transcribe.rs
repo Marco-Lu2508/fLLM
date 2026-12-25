@@ -172,6 +172,18 @@ pub fn parse_output(raw: &str, forced: Option<&str>) -> (String, String) {
     (lang, text.to_owned())
 }
 
+/// Decodes generated ids keeping the `<asr_text>` marker visible, so
+/// [`parse_output`] can split the language prefix off. Decoding with special
+/// tokens skipped would drop the marker and leak `language X` into the
+/// transcript.
+pub fn decode_output(tokenizer: &TokenizerBundle, ids: &[i64]) -> Result<String, String> {
+    let u32_ids: Vec<u32> = ids.iter().map(|&i| i as u32).collect();
+    match tokenizer.special_token_id("<asr_text>") {
+        Some(id) => tokenizer.decode_keeping(&u32_ids, &[(id, "<asr_text>".to_owned())]),
+        None => tokenizer.decode(&u32_ids, true),
+    }
+}
+
 /// Joins piece texts the upstream way (plain concatenation, no separator:
 /// chunks are cut in silences and each piece's text is trimmed).
 pub fn join_pieces(pieces: &[Piece]) -> String {
@@ -282,7 +294,7 @@ pub fn transcribe_decoded(tower: &Qwen3AsrEncoder, tokenizer: &TokenizerBundle, 
         let sampling = sampling_for(options);
         let ids = gen.generate(&prompt, media, this_budget, sampling, cancel)?;
         completion_tokens += ids.len();
-        let raw = tokenizer.decode(&ids.iter().map(|&i| i as u32).collect::<Vec<_>>(), true).map_err(|e| format!("decoding the transcript: {e}"))?;
+        let raw = decode_output(tokenizer, &ids).map_err(|e| format!("decoding the transcript: {e}"))?;
         let (lang, text) = parse_output(&raw, forced.as_deref());
         pieces.push(Piece { text, language: if forced.is_some() { forced.clone().unwrap() } else { lang }, start_seconds: start_s, end_seconds: end_s, has_speech: true });
         if options.max_tokens != 0 {
@@ -364,7 +376,7 @@ pub fn transcribe_utterance(tower: &Qwen3AsrEncoder, tokenizer: &TokenizerBundle
     let (prompt, media) = build_prompt(tokenizer, tower, &embeddings, &options.context, forced.as_deref())?;
     let budget = if options.max_tokens == 0 { usize::MAX } else { options.max_tokens };
     let ids = gen.generate(&prompt, media, budget, sampling_for(options), cancel)?;
-    let raw = tokenizer.decode(&ids.iter().map(|&i| i as u32).collect::<Vec<_>>(), true).map_err(|e| format!("decoding the transcript: {e}"))?;
+    let raw = decode_output(tokenizer, &ids).map_err(|e| format!("decoding the transcript: {e}"))?;
     let (lang, text) = parse_output(&raw, forced.as_deref());
     let language = if let Some(l) = &forced { l.clone() } else { lang };
     let piece = Piece {

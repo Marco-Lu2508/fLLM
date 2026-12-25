@@ -12,7 +12,7 @@
 //! test double.
 
 use crate::asr::encoder::Qwen3AsrEncoder;
-use crate::asr::transcribe::{build_prompt, parse_output, sampling_for, Generator, TranscribeOptions};
+use crate::asr::transcribe::{build_prompt, decode_output, parse_output, sampling_for, Generator, TranscribeOptions};
 use crate::tokenizer::TokenizerBundle;
 use fllm_audio::realtime::{CancelToken, JobId, SpeechToText};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -91,7 +91,7 @@ impl SpeechToText for RealtimeStt {
                         if flag.load(Ordering::Relaxed) {
                             return;
                         }
-                        if let Ok(raw) = tokenizer.decode(&ids.iter().map(|&i| i as u32).collect::<Vec<_>>(), true) {
+                        if let Ok(raw) = decode_output(&tokenizer, &ids) {
                             let (_, text) = parse_output(&raw, forced.as_deref());
                             if let Some(delta) = text.strip_prefix(emitted.as_str()).map(str::to_owned) {
                                 if !delta.is_empty() {
@@ -111,7 +111,7 @@ impl SpeechToText for RealtimeStt {
                     if flag.load(Ordering::Relaxed) {
                         return Err("cancelled".into());
                     }
-                    let raw = tokenizer.decode(&ids.iter().map(|&i| i as u32).collect::<Vec<_>>(), true).map_err(|e| format!("decoding the transcript: {e}"))?;
+                    let raw = decode_output(&tokenizer, &ids).map_err(|e| format!("decoding the transcript: {e}"))?;
                     let (_, text) = parse_output(&raw, forced.as_deref());
                     let tail = text.strip_prefix(emitted.as_str()).unwrap_or(text.as_str());
                     deliver(job, tail, true, None);

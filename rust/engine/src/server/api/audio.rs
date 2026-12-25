@@ -10,7 +10,7 @@
 //! A model without an audio tower keeps the clear not-implemented error.
 use super::super::{api_error, api_error_with, generation_error, submit_request, AppState, GenerationRx};
 use crate::asr::decode::{decode_audio, has_speech, segment, SegmentConfig};
-use crate::asr::transcribe::{build_prompt, language_name, parse_output, Generator, TranscribeOptions, TranscriptResult};
+use crate::asr::transcribe::{build_prompt, decode_output, language_name, parse_output, Generator, TranscribeOptions, TranscriptResult};
 use crate::asr::Qwen3AsrEncoder;
 use crate::sampling::SamplingParams;
 use crate::vision::pipeline::MediaInputs;
@@ -507,13 +507,13 @@ async fn stream_response(state: Arc<AppState>, tower: Arc<Qwen3AsrEncoder>, audi
                     return;
                 }
             };
-            let mut ids: Vec<u32> = Vec::new();
+            let mut ids: Vec<i64> = Vec::new();
             let mut emitted = String::new();
             while let Some(message) = rx.recv().await {
                 match message {
                     Ok(event) => {
-                        ids.push(event.token_id as u32);
-                        if let Ok(raw) = gen_state.tokenizer.decode(&ids, true) {
+                        ids.push(event.token_id);
+                        if let Ok(raw) = decode_output(&gen_state.tokenizer, &ids) {
                             let (_, text) = parse_output(&raw, forced.as_deref());
                             if let Some(delta) = text.strip_prefix(emitted.as_str()).map(str::to_owned) {
                                 if !delta.is_empty() {
