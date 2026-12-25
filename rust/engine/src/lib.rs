@@ -97,6 +97,7 @@ pub mod template_json;
 pub mod tool_grammar;
 pub mod tool_parsers;
 pub mod tools;
+pub mod asr;
 pub mod vision;
 
 pub mod runtime;

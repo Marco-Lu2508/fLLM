@@ -31,6 +31,8 @@ allow = [
     "Zlib",
     "MIT-0",
     "CDLA-Permissive-2.0",
+    # Symphonia (audio container decoders for the transcription routes): MPL-2.0 file-level copyleft.
+    "MPL-2.0",
 ]
 confidence-threshold = 0.9
 

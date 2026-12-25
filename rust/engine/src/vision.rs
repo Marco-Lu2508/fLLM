@@ -14,10 +14,14 @@ pub mod siglip;
 
 use mrope::MropePositions;
 
+/// One media span of a prompt (placeholder run start and token grid).
+pub use mrope::MediaSpan;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MediaKind {
     Image,
     Video,
+    Audio,
 }
 
 /// The embeddings of one image or clip and the token grid they occupy.
@@ -38,11 +42,13 @@ pub struct EncodedMedia {
     pub runs: Vec<usize>,
     /// Seconds announced before each run of a clip (Qwen3-VL).
     pub timestamps: Vec<f32>,
+    /// Mel frames the embeddings came from (audio towers); 0 for images and clips.
+    pub audio_frames: usize,
 }
 
 impl EncodedMedia {
     pub fn new(embeddings: Vec<Vec<f32>>, grid: [usize; 3], kind: MediaKind) -> Self {
-        Self { embeddings, grid, kind, fps: None, deepstack: Vec::new(), runs: Vec::new(), timestamps: Vec::new() }
+        Self { embeddings, grid, kind, fps: None, deepstack: Vec::new(), runs: Vec::new(), timestamps: Vec::new(), audio_frames: 0 }
     }
 }
 
@@ -61,6 +67,12 @@ pub trait MultimodalEncoder: Send + Sync {
     /// Vocabulary id whose positions receive the embeddings.
     fn token_id(&self, kind: MediaKind) -> Option<i64>;
     fn encode_image(&self, bytes: &[u8]) -> Result<EncodedMedia, String>;
+    /// An audio file (container bytes) encoded by an audio tower; image towers
+    /// refuse it. Audio towers that work on decoded samples override this with
+    /// a decode step or refuse and let the caller decode (see `asr::decode`).
+    fn encode_audio(&self, _bytes: &[u8]) -> Result<EncodedMedia, String> {
+        Err(format!("{} models do not accept audio", self.family()))
+    }
     /// A clip given as encoded frames (PNG/JPEG/GIF) at `fps`.
     fn encode_video(&self, _frames: &[Vec<u8>], _fps: f32) -> Result<EncodedMedia, String> {
         Err(format!("{} models do not accept video", self.family()))
@@ -105,6 +117,7 @@ pub fn load_from_model(
         "paligemma" | "gemma3" | "mllama" | "llava" => Ok(Some(std::sync::Arc::new(siglip::SiglipEncoder::load(
             mapping, family, &config, threads, device,
         )?))),
+        "qwen3_asr" => Ok(Some(std::sync::Arc::new(crate::asr::Qwen3AsrEncoder::load(mapping, &config, threads, device)?))),
         // No whisper arm: vision/audio.rs has no weight loader, and the converter stores no
         // whisper tower any more, so a model file can never carry this family. If one is
         // handed in by hand, the "unsupported vision family" error below is the honest answer.

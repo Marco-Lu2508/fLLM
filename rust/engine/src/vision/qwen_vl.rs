@@ -597,6 +597,7 @@ impl QwenVlEncoder {
         let (min, max) = match kind {
             MediaKind::Image => (self.cfg.min_pixels, self.cfg.max_pixels),
             MediaKind::Video => (self.cfg.video_min_pixels, self.cfg.video_max_pixels),
+            MediaKind::Audio => (0, 0),
         };
         let max = max.min(limit).max(factor * factor);
         (min.min(max), max)
@@ -735,6 +736,7 @@ impl MultimodalEncoder for QwenVlEncoder {
         match kind {
             MediaKind::Image => Some("<|image_pad|>"),
             MediaKind::Video => self.cfg.video_token_id.map(|_| "<|video_pad|>"),
+            MediaKind::Audio => None,
         }
     }
 
@@ -752,6 +754,7 @@ impl MultimodalEncoder for QwenVlEncoder {
                     .collect()
             }
             MediaKind::Video => "<|video_pad|>".repeat(media.embeddings.len()),
+            MediaKind::Audio => String::new(),
         }
     }
 
@@ -759,6 +762,7 @@ impl MultimodalEncoder for QwenVlEncoder {
         match kind {
             MediaKind::Image => Some(self.cfg.image_token_id),
             MediaKind::Video => self.cfg.video_token_id,
+            MediaKind::Audio => None,
         }
     }
 
