@@ -23,6 +23,9 @@ fn split_delta_net(mapping: MappedGguf, arch: &str) -> Result<MappedGguf, String
         } else {
             continue;
         };
+        if dims(&mapping, &format!("{prefix}.{}.weight", parts[0])).is_some() {
+            continue; // the view of Qwen4 / Qwen3.8 has read it as its parts already
+        }
         let rows = *tensor.dimensions.get(1).ok_or_else(|| format!("{} is not a matrix", tensor.name))? as usize;
         let second = if parts[0] == "attn_qkv" {
             number(&mapping, &format!("{arch}.ssm.inner_size")).ok_or_else(|| format!("missing {arch}.ssm.inner_size"))?
@@ -127,6 +130,16 @@ mod tests {
         assert_eq!(first_value(&view, "blk.0.attn_gate.weight"), 1000.0);
         assert_eq!(first_value(&view, "blk.0.ssm_beta.weight"), 0.0);
         assert_eq!(first_value(&view, "blk.0.ssm_alpha.weight"), 300.0, "beta comes first");
+    }
+
+    #[test]
+    fn projections_that_another_view_has_split_are_left_alone() {
+        let meta = [("general.architecture", Meta::Str("qwen35moe".into())), ("qwen35moe.ssm.inner_size", Meta::U32(4))];
+        let file = open("split", &meta, &[tensor("blk.0.attn_qkv_gate.weight", 8, 14), tensor("blk.0.ssm_beta_alpha.weight", 8, 6)]);
+        let once = view(file).unwrap();
+        let twice = view(once).unwrap();
+        assert_eq!(dims(&twice, "blk.0.attn_gate.weight"), Some(&[8, 4][..]));
+        assert_eq!(first_value(&twice, "blk.0.ssm_alpha.weight"), 300.0);
     }
 
     #[test]

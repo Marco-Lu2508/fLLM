@@ -11,6 +11,7 @@ behaviour between versions).
 
 ### Fixed
 - **`fllm-rs run MODEL` chooses the best quantization that fits.** The order was read the wrong way round, so a catalog name got the smallest quality that fits (Q2 instead of Q8_0 with enough memory), and for vision models the projector `mmproj-F32.gguf`, which does not load. A split file now counts with all of its parts. Projectors, imatrix data, draft models and prediction heads beside a model are no candidates, and `:Q2_K` no longer collides with `Q2_K_L`.
+- **Qwen4 and Qwen3.8-Flash-Next files with fused projections load again** (`duplicate GGUF tensor alias blk.0.ssm_beta.weight`).
 - **Files written by the newest llama.cpp load.** It stores four dimensions for every tensor (`[256, 3446, 1, 1]`); the loader stopped with
   `embedding width ... does not match metadata`.
 - **Newer llama.cpp files of Qwen3.5 load.** They fuse `attn_qkv` with `attn_gate` and `ssm_beta` with `ssm_alpha`; the loader stopped with `missing tensor blk.0.attn_qkv.weight`.
