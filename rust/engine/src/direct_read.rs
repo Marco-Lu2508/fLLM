@@ -806,11 +806,6 @@ mod imp {
         (a > 0 && a.is_power_of_two()).then_some(a as usize)
     }
 
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
-    fn statx_dioalign(_path: &Path) -> Option<usize> {
-        None
-    }
-
     pub struct UnixFile {
         file: std::fs::File,
     }
@@ -821,14 +816,11 @@ mod imp {
         fn open(path: &Path, mode: Mode) -> io::Result<Self> {
             let mut opts = std::fs::OpenOptions::new();
             opts.read(true);
-            #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
-            {
+            // macOS has no O_DIRECT; F_NOCACHE is set with fcntl after open.
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            if mode == Mode::Direct {
                 use std::os::unix::fs::OpenOptionsExt;
-                if mode == Mode::Direct {
-                    #[cfg(any(target_os = "linux", target_os = "android"))]
-                    opts.custom_flags(O_DIRECT);
-                    // macOS has no O_DIRECT; F_NOCACHE is set with fcntl after open.
-                }
+                opts.custom_flags(O_DIRECT);
             }
             let file = opts.open(path)?;
             #[cfg(target_os = "macos")]
