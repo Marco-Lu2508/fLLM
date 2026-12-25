@@ -64,11 +64,17 @@ fn need(v: &Value, key: &str) -> Result<usize, String> {
 /// remainder chunk the extra position would be a padding row that the valid
 /// mask drops.
 pub fn output_len(len: usize) -> usize {
-    let mut t = len % CHUNK_FRAMES;
+    // Three conv stages over the whole length: each stage maps
+    // `x -> (x - 1) / 2 + 1` (zero stays zero), which is `ceil(x / 2)` for
+    // `x > 0`. For the chunk lengths the encoder passes (`take <= 100`) this
+    // is the remainder rule; for longer inputs it follows the convs, which
+    // is also what the padded-batch path emits (a full block followed by a
+    // tail leaves no extra padding row: `101 -> 13`).
+    let mut t = len;
     for _ in 0..3 {
         t = if t == 0 { 0 } else { (t - 1) / 2 + 1 };
     }
-    t + (len / CHUNK_FRAMES) * 13
+    t
 }
 
 /// Sinusoidal positions, upstream `SinusoidsPositionEmbedding`: row `t` is
@@ -732,9 +738,9 @@ mod tests {
 
     #[test]
     fn output_len_matches_upstream_formula() {
-        // (len, expected): three (x-1)//2+1 stages on the remainder plus 13
-        // per full block, the current transformers `_post_cnn_length` rule.
-        for (len, want) in [(1usize, 1usize), (2, 1), (3, 1), (4, 1), (5, 1), (8, 1), (9, 2), (16, 2), (17, 3), (32, 4), (33, 5), (99, 13), (100, 13), (101, 13), (108, 14), (199, 25), (200, 26), (300, 39)] {
+        // (len, expected): three (x-1)//2+1 stages over the whole length,
+        // the conv rule current transformers `_post_cnn_length` follows.
+        for (len, want) in [(1usize, 1usize), (2, 1), (3, 1), (4, 1), (5, 1), (8, 1), (9, 2), (16, 2), (17, 3), (32, 4), (33, 5), (99, 13), (100, 13), (101, 13), (108, 14), (199, 25), (200, 25), (300, 38)] {
             assert_eq!(output_len(len), want, "len {len}");
         }
     }
