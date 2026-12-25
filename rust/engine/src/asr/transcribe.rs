@@ -114,7 +114,7 @@ pub struct TranscriptResult {
 }
 
 /// What the caller asks for.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct TranscribeOptions {
     /// Forced language name (canonical), or `None` for detection.
     pub language: Option<String>,
@@ -127,12 +127,6 @@ pub struct TranscribeOptions {
     /// Set when the output should be translated to English: the system
     /// context is kept and the language is forced to English output.
     pub translate: bool,
-}
-
-impl Default for TranscribeOptions {
-    fn default() -> Self {
-        TranscribeOptions { language: None, context: String::new(), temperature: None, max_tokens: 0, translate: false }
-    }
 }
 
 /// Parses one piece's raw model output, the upstream rule: with a forced
@@ -328,8 +322,7 @@ pub fn transcribe_decoded(tower: &Qwen3AsrEncoder, tokenizer: &TokenizerBundle, 
 }
 
 pub(crate) fn sampling_for(options: &TranscribeOptions) -> SamplingParams {
-    let mut s = SamplingParams::default();
-    s.speculative = false;
+    let mut s = SamplingParams { speculative: false, ..Default::default() };
     if let Some(t) = options.temperature {
         s.temperature = t;
         if t > 0.0 {

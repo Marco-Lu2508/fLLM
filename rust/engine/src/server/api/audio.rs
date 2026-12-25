@@ -30,17 +30,21 @@ const MAX_MAX_TOKENS: usize = 32_768;
 const NOT_AN_ASR_MODEL: &str = "this model cannot transcribe audio: it has no audio tower loaded (a Qwen3-ASR checkpoint converted with fllm-rs, or its llama.cpp mmproj with --mmproj, is required); text models keep answering 501 here";
 
 fn asr_tower(state: &AppState) -> Option<Arc<Qwen3AsrEncoder>> {
-    state.vision.as_ref().and_then(|v| v.as_qwen3_asr()).map(|_| {
-        // The trait object holds the concrete tower; recover an Arc by
-        // matching on the family stored at build time (see AppState.asr).
+    // Both handles are set together at serve time (see `runtime.asr`); the
+    // trait object is checked too so a mismatched pair cannot transcribe.
+    if state.vision.as_ref().is_some_and(|v| v.as_qwen3_asr().is_some()) {
         state.asr.clone()
-    }).flatten()
+    } else {
+        None
+    }
 }
+
+type Multipart = (Vec<(String, String)>, Vec<u8>);
 
 /// Parses one multipart body into (fields, file bytes). Fields are the text
 /// parts by name; the file part is the one named `file` (or the first part
 /// carrying a filename when no `file` part exists).
-pub fn parse_multipart(body: &[u8], content_type: &str) -> Option<(Vec<(String, String)>, Vec<u8>)> {
+pub fn parse_multipart(body: &[u8], content_type: &str) -> Option<Multipart> {
     let boundary = content_type.split(';').find_map(|p| p.trim().strip_prefix("boundary="))?.trim_matches('"');
     let delim = format!("--{boundary}").into_bytes();
     let mut fields: Vec<(String, String)> = Vec::new();
@@ -125,7 +129,7 @@ struct Request {
 /// Reads the transcription request from multipart fields or a JSON body.
 /// The JSON form keeps the route's historic shapes: `{"file": "<base64 or
 /// data url>"}` plus the usual fields, or raw audio bytes as the whole body.
-fn read_request(headers: &HeaderMap, body: &[u8]) -> Result<Request, Response> {
+fn read_request(headers: &HeaderMap, body: &[u8]) -> Result<Request, Box<Response>> {
     let content_type = headers.get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("");
     let mut req = Request {
         audio: Vec::new(),
@@ -139,7 +143,7 @@ fn read_request(headers: &HeaderMap, body: &[u8]) -> Result<Request, Response> {
     };
     if content_type.contains("multipart/form-data") {
         let Some((fields, file)) = parse_multipart(body, content_type) else {
-            return Err(api_error(StatusCode::BAD_REQUEST, "multipart body has no file part"));
+            return Err(Box::new(api_error(StatusCode::BAD_REQUEST, "multipart body has no file part")));
         };
         req.audio = file;
         req.language = field(&fields, "language").map(str::to_owned);
@@ -177,10 +181,10 @@ fn read_request(headers: &HeaderMap, body: &[u8]) -> Result<Request, Response> {
             let b64 = s.strip_prefix("data:").and_then(|d| d.split_once(',').map(|(_, b)| b)).unwrap_or(s);
             req.audio = base64::engine::general_purpose::STANDARD.decode(b64).map_err(|_| api_error(StatusCode::BAD_REQUEST, "the file field is not valid base64"))?;
         } else if v.get("file").is_some() {
-            return Err(api_error(StatusCode::BAD_REQUEST, "the file field must be a base64 string"));
+            return Err(Box::new(api_error(StatusCode::BAD_REQUEST, "the file field must be a base64 string")));
         } else {
             // A JSON object without a file is an empty request, not audio.
-            return Err(api_error(StatusCode::BAD_REQUEST, "audio file is required (multipart file part, or a JSON \"file\" base64 string)"));
+            return Err(Box::new(api_error(StatusCode::BAD_REQUEST, "audio file is required (multipart file part, or a JSON \"file\" base64 string)")));
         }
         req.language = json_field(&v, "language").map(str::to_owned);
         req.prompt = json_field(&v, "prompt").map(str::to_owned);
@@ -203,41 +207,41 @@ fn read_request(headers: &HeaderMap, body: &[u8]) -> Result<Request, Response> {
     Ok(req)
 }
 
-fn validate(req: &Request, translate: bool) -> Result<TranscribeOptions, Response> {
+fn validate(req: &Request, translate: bool) -> Result<TranscribeOptions, Box<Response>> {
     if req.audio.is_empty() {
-        return Err(api_error(StatusCode::BAD_REQUEST, "audio file is required"));
+        return Err(Box::new(api_error(StatusCode::BAD_REQUEST, "audio file is required")));
     }
     if req.audio.len() > MAX_AUDIO_BYTES {
-        return Err(api_error_with(StatusCode::BAD_REQUEST, &format!("the audio file is {} bytes; the limit is {} MiB", req.audio.len(), MAX_AUDIO_BYTES / (1024 * 1024)), None, Some("file")));
+        return Err(Box::new(api_error_with(StatusCode::BAD_REQUEST, &format!("the audio file is {} bytes; the limit is {} MiB", req.audio.len(), MAX_AUDIO_BYTES / (1024 * 1024)), None, Some("file"))));
     }
     if let Some(t) = req.temperature {
         if !t.is_finite() || t < 0.0 || t > 2.0 {
-            return Err(api_error_with(StatusCode::BAD_REQUEST, "temperature must be a finite number between 0 and 2", None, Some("temperature")));
+            return Err(Box::new(api_error_with(StatusCode::BAD_REQUEST, "temperature must be a finite number between 0 and 2", None, Some("temperature"))));
         }
     }
     if req.max_tokens == 0 || req.max_tokens > MAX_MAX_TOKENS {
-        return Err(api_error_with(StatusCode::BAD_REQUEST, &format!("max_tokens must be between 1 and {MAX_MAX_TOKENS}"), None, Some("max_tokens")));
+        return Err(Box::new(api_error_with(StatusCode::BAD_REQUEST, &format!("max_tokens must be between 1 and {MAX_MAX_TOKENS}"), None, Some("max_tokens"))));
     }
     if !matches!(req.response_format.as_str(), "json" | "text" | "srt" | "vtt" | "verbose_json") {
-        return Err(api_error_with(StatusCode::BAD_REQUEST, &format!("unsupported response_format {:?} (supported: json, text, srt, vtt, verbose_json)", req.response_format), None, Some("response_format")));
+        return Err(Box::new(api_error_with(StatusCode::BAD_REQUEST, &format!("unsupported response_format {:?} (supported: json, text, srt, vtt, verbose_json)", req.response_format), None, Some("response_format"))));
     }
     if let Some(gs) = &req.timestamp_granularities {
         for g in gs {
             if g == "word" {
-                return Err(api_error_with(
+                return Err(Box::new(api_error_with(
                     StatusCode::BAD_REQUEST,
                     "word-level timestamps are not available: this model emits no timestamps and no aligner is loaded; request segment granularities or omit timestamp_granularities",
                     None,
                     Some("timestamp_granularities"),
-                ));
+                )));
             }
             if g != "segment" {
-                return Err(api_error_with(StatusCode::BAD_REQUEST, &format!("unknown timestamp granularity {g:?} (supported: segment)"), None, Some("timestamp_granularities")));
+                return Err(Box::new(api_error_with(StatusCode::BAD_REQUEST, &format!("unknown timestamp granularity {g:?} (supported: segment)"), None, Some("timestamp_granularities"))));
             }
         }
     }
     let language = match &req.language {
-        Some(l) if !l.trim().is_empty() => Some(language_name(l).map_err(|e| api_error_with(StatusCode::BAD_REQUEST, &e, None, Some("language")))?),
+        Some(l) if !l.trim().is_empty() => Some(language_name(l).map_err(|e| Box::new(api_error_with(StatusCode::BAD_REQUEST, &e, None, Some("language"))))?),
         _ => None,
     };
     Ok(TranscribeOptions {
@@ -259,25 +263,25 @@ struct WorkerGenerator {
 }
 
 impl WorkerGenerator {
-    fn submit(&self, prompt: &[i64], media: MediaInputs, max_tokens: usize, sampling: SamplingParams) -> Result<GenerationRx, Response> {
+    fn submit(&self, prompt: &[i64], media: MediaInputs, max_tokens: usize, sampling: SamplingParams) -> Result<GenerationRx, Box<Response>> {
         if prompt.is_empty() {
-            return Err(api_error(StatusCode::BAD_REQUEST, "the transcription prompt is empty"));
+            return Err(Box::new(api_error(StatusCode::BAD_REQUEST, "the transcription prompt is empty")));
         }
         // The generation budget is clamped to what the context still holds
         // (an audio prompt plus a generous budget must not be refused
         // outright); the clamp is the remaining context, never below one.
         let max_tokens = max_tokens.min(self.state.max_context.saturating_sub(prompt.len()).max(1));
         if prompt.len() >= self.state.max_context {
-            return Err(api_error_with(
+            return Err(Box::new(api_error_with(
                 StatusCode::BAD_REQUEST,
                 &format!("the audio prompt ({} tokens) does not fit the model context ({})", prompt.len(), self.state.max_context),
                 Some("context_length_exceeded"),
                 Some("file"),
-            ));
+            )));
         }
         let n = self.counter.fetch_add(1, Ordering::Relaxed);
         let request_id = format!("{}-{n}", self.request_prefix);
-        submit_request(&self.state, &request_id, prompt.to_vec(), max_tokens, sampling, None, media, 0, None)
+        submit_request(&self.state, &request_id, prompt.to_vec(), max_tokens, sampling, None, media, 0, None).map_err(Box::new)
     }
 }
 
@@ -403,11 +407,11 @@ async fn run(state: Arc<AppState>, headers: HeaderMap, body: bytes::Bytes, trans
     }
     let req = match read_request(&headers, &body) {
         Ok(r) => r,
-        Err(e) => return e,
+        Err(e) => return *e,
     };
     let options = match validate(&req, translate) {
         Ok(o) => o,
-        Err(e) => return e,
+        Err(e) => return *e,
     };
     let Some(tower) = asr_tower(&state) else {
         return api_error(StatusCode::NOT_IMPLEMENTED, NOT_AN_ASR_MODEL);

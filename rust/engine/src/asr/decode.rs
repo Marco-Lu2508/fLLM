@@ -38,9 +38,7 @@ pub fn sniff_format(bytes: &[u8]) -> &'static str {
         "wav"
     } else if bytes.len() >= 4 && &bytes[0..4] == b"fLaC" {
         "flac"
-    } else if bytes.len() >= 3 && &bytes[0..3] == b"ID3" {
-        "mp3"
-    } else if bytes.len() >= 2 && bytes[0] == 0xFF && (bytes[1] & 0xE0) == 0xE0 {
+    } else if (bytes.len() >= 3 && &bytes[0..3] == b"ID3") || (bytes.len() >= 2 && bytes[0] == 0xFF && (bytes[1] & 0xE0) == 0xE0) {
         "mp3"
     } else if bytes.len() >= 4 && &bytes[0..4] == b"OggS" {
         "ogg"
@@ -78,7 +76,7 @@ pub fn decode_audio(bytes: &[u8]) -> Result<DecodedAudio, String> {
         _ => {
             // Raw 16-bit mono PCM at 16 kHz, as the old transcription routes
             // accepted. Anything else is refused by name.
-            if bytes.len() % 2 == 0 && bytes.len() >= 2 {
+            if bytes.len().is_multiple_of(2) && bytes.len() >= 2 {
                 let buf = decode_wav(bytes).map_err(|e| e.0)?;
                 return Ok(DecodedAudio { samples: buf.samples, format: "raw pcm16".into() });
             }
@@ -115,11 +113,7 @@ fn decode_with_symphonia(bytes: &[u8]) -> Option<(Vec<f32>, u32)> {
     let mut decoder = symphonia::default::get_codecs().make(&track.codec_params, &DecoderOptions::default()).ok()?;
     let track_id = track.id;
     let mut out: Vec<f32> = Vec::new();
-    loop {
-        let packet = match format.next_packet() {
-            Ok(p) => p,
-            Err(_) => break,
-        };
+    while let Ok(packet) = format.next_packet() {
         if packet.track_id() != track_id {
             continue;
         }
@@ -129,7 +123,7 @@ fn decode_with_symphonia(bytes: &[u8]) -> Option<(Vec<f32>, u32)> {
         };
         let spec = decoded.spec();
         let channels = spec.channels.count().max(1);
-        let mut buf = symphonia::core::audio::AudioBuffer::<f32>::new(decoded.capacity() as u64, spec.clone());
+        let mut buf = symphonia::core::audio::AudioBuffer::<f32>::new(decoded.capacity() as u64, *spec);
         decoded.convert(&mut buf);
         for frame in 0..buf.frames() {
             let mut sum = 0.0f32;
@@ -207,7 +201,7 @@ pub fn segment_with_probs(total_samples: usize, probs: &[f32], cfg: &SegmentConf
         return Ok(vec![Segment { start: 0, end: total_samples }]);
     }
     let min_len = max_len / 2;
-    let min_silence_frames = ((cfg.min_silence_ms.max(1) as usize) + 31) / 32;
+    let min_silence_frames = (cfg.min_silence_ms.max(1) as usize).div_ceil(32);
     let mut out = Vec::new();
     let mut start = 0usize;
     while total_samples - start > max_len {
@@ -217,8 +211,8 @@ pub fn segment_with_probs(total_samples: usize, probs: &[f32], cfg: &SegmentConf
         let mut run_start: Option<usize> = None;
         let first_frame = (start + min_len) / VAD_FRAME_SAMPLES;
         let last_frame = (hard_end / VAD_FRAME_SAMPLES).min(probs.len());
-        for f in first_frame..last_frame {
-            if probs[f] < cfg.threshold {
+        for (f, &prob) in probs.iter().enumerate().take(last_frame).skip(first_frame) {
+            if prob < cfg.threshold {
                 let run = run_start.get_or_insert(f);
                 if f + 1 - *run >= min_silence_frames {
                     let mid_frame = *run + (f + 1 - *run) / 2;

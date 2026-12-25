@@ -21,13 +21,21 @@ use std::sync::Arc;
 /// Delivers session pieces: `(job, delta_text, finished, error)`.
 pub type Deliver = Arc<dyn Fn(JobId, &str, bool, Option<String>) + Send + Sync>;
 
+/// Generates token ids for a prompt, streaming each id through `on_token`.
+pub type GenerateStream = Arc<
+    dyn Fn(&[i64], crate::vision::pipeline::MediaInputs, usize, crate::sampling::SamplingParams, &AtomicBool, &mut dyn FnMut(i64))
+        -> Result<(), String>
+    + Send
+    + Sync,
+>;
+
 /// Streaming speech-to-text over Qwen3-ASR for the realtime session.
 pub struct RealtimeStt {
     tower: Arc<Qwen3AsrEncoder>,
     tokenizer: Arc<TokenizerBundle>,
     /// Generates token ids for a prompt, streaming each id through `on_token`
     /// so partial text can be reported while sound is still arriving.
-    generate_stream: Arc<dyn Fn(&[i64], crate::vision::pipeline::MediaInputs, usize, crate::sampling::SamplingParams, &AtomicBool, &mut dyn FnMut(i64)) -> Result<(), String> + Send + Sync>,
+    generate_stream: GenerateStream,
     deliver: Deliver,
     options: TranscribeOptions,
 }
@@ -36,7 +44,7 @@ impl RealtimeStt {
     pub fn new(
         tower: Arc<Qwen3AsrEncoder>,
         tokenizer: Arc<TokenizerBundle>,
-        generate_stream: Arc<dyn Fn(&[i64], crate::vision::pipeline::MediaInputs, usize, crate::sampling::SamplingParams, &AtomicBool, &mut dyn FnMut(i64)) -> Result<(), String> + Send + Sync>,
+        generate_stream: GenerateStream,
         deliver: Deliver,
         options: TranscribeOptions,
     ) -> Self {
@@ -48,7 +56,7 @@ impl RealtimeStt {
     /// the whole transcript in one piece; cancellation is checked before and
     /// after generation.
     pub fn from_generator(tower: Arc<Qwen3AsrEncoder>, tokenizer: Arc<TokenizerBundle>, gen: Arc<dyn Generator>, deliver: Deliver, options: TranscribeOptions) -> Self {
-        let generate_stream: Arc<dyn Fn(&[i64], crate::vision::pipeline::MediaInputs, usize, crate::sampling::SamplingParams, &AtomicBool, &mut dyn FnMut(i64)) -> Result<(), String> + Send + Sync> =
+        let generate_stream: GenerateStream =
             Arc::new(move |prompt, media, max_tokens, sampling, cancel, on_token| {
                 let ids = gen.generate(prompt, media, max_tokens, sampling, cancel)?;
                 for id in ids {

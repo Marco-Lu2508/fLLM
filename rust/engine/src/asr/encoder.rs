@@ -75,7 +75,7 @@ pub fn output_len(len: usize) -> usize {
 /// `[sin(t*w_0)..sin(t*w_{h-1}), cos(t*w_0)..cos(t*w_{h-1})]` with
 /// `w_i = exp(-ln(10000) * i / (h - 1))`, `h = channels / 2`.
 pub fn sinusoidal_positions(length: usize, channels: usize) -> Vec<f32> {
-    if channels % 2 != 0 {
+    if !channels.is_multiple_of(2) {
         return Vec::new();
     }
     let half = channels / 2;
@@ -148,15 +148,15 @@ impl Qwen3AsrConfig {
 
     pub fn check(&self) -> Result<(), String> {
         if self.d_model == 0
-            || self.d_model % 2 != 0
+            || !self.d_model.is_multiple_of(2)
             || self.heads == 0
-            || self.d_model % self.heads != 0
+            || !self.d_model.is_multiple_of(self.heads)
             || self.layers > 128
             || self.n_mels == 0
             || self.downsample_hidden == 0
             || self.n_window == 0
             || self.n_window_infer == 0
-            || self.n_window_infer % (2 * self.n_window) != 0
+            || !self.n_window_infer.is_multiple_of(2 * self.n_window)
             || self.chunk_frames() != CHUNK_FRAMES
         {
             return Err("unsupported qwen3_asr audio tower dimensions".into());
@@ -272,9 +272,28 @@ fn load_conv(mapping: &MappedGguf, base: &str, out_ch: usize, in_ch: usize) -> R
     Ok((flat, b.data))
 }
 
+struct TowerParts {
+    convs: Convs,
+    conv_out: Linear,
+    layers: Vec<AsrLayer>,
+    ln_post: LayerNorm,
+    proj1: Linear,
+    proj2: Linear,
+    positions: Option<Vec<f32>>,
+}
+
 impl Qwen3AsrEncoder {
-    fn finish(cfg: Qwen3AsrConfig, convs: Convs, conv_out: Linear, layers: Vec<AsrLayer>, ln_post: LayerNorm, proj1: Linear, proj2: Linear, positions: Option<Vec<f32>>, _threads: usize, device: &str) -> Result<Self, String> {
-        let mut enc = Qwen3AsrEncoder { cfg, convs, conv_out, layers, ln_post, proj1, proj2, positions };
+    fn finish(cfg: Qwen3AsrConfig, parts: TowerParts, device: &str) -> Result<Self, String> {
+        let mut enc = Qwen3AsrEncoder {
+            cfg,
+            convs: parts.convs,
+            conv_out: parts.conv_out,
+            layers: parts.layers,
+            ln_post: parts.ln_post,
+            proj1: parts.proj1,
+            proj2: parts.proj2,
+            positions: parts.positions,
+        };
         enc.set_device(device)?;
         Ok(enc)
     }
@@ -306,7 +325,7 @@ impl Qwen3AsrEncoder {
 
     /// Builds the tower from the `v.hf.*` tensors of an fLLM GGUF; `config` is
     /// the parsed `fllm.vision.config`.
-    pub fn load(mapping: &MappedGguf, config: &Value, threads: usize, device: &str) -> Result<Self, String> {
+    pub fn load(mapping: &MappedGguf, config: &Value, _threads: usize, device: &str) -> Result<Self, String> {
         let cfg = Qwen3AsrConfig::from_stored(config)?;
         let n = |name: &str| format!("{HF_PREFIX}{name}");
         let d = cfg.d_model;
@@ -342,7 +361,7 @@ impl Qwen3AsrEncoder {
                 load_linear(mapping, &n("projector.linear_2"), cfg.output_dim, d)?,
             ),
         };
-        Self::finish(cfg, Convs { w1, b1, w2, b2, w3, b3 }, conv_out, layers, ln_post, proj1, proj2, None, threads, device)
+        Self::finish(cfg, TowerParts { convs: Convs { w1, b1, w2, b2, w3, b3 }, conv_out, layers, ln_post, proj1, proj2, positions: None }, device)
     }
 
     /// Builds the tower from a llama.cpp mmproj GGUF for this model
@@ -350,7 +369,7 @@ impl Qwen3AsrEncoder {
     /// Tensor names follow the clip audio layout; the dimensions come from the
     /// `clip.audio.*` metadata. The token ids are those of the text model file
     /// (they are not stored in the mmproj).
-    pub fn load_mmproj(path: &str, threads: usize, device: &str, audio_token: i64, audio_start_token: i64, audio_end_token: i64) -> Result<Self, String> {
+    pub fn load_mmproj(path: &str, _threads: usize, device: &str, audio_token: i64, audio_start_token: i64, audio_end_token: i64) -> Result<Self, String> {
         let mapping = MappedGguf::open(path).map_err(|e| e.to_string())?;
         let mapping = &mapping;
         let meta = &mapping.index().metadata;
@@ -405,7 +424,7 @@ impl Qwen3AsrEncoder {
             return Err(format!("invalid mmproj position table shape {:?}", table.shape));
         }
         // GGUF [d, T] row-major in memory order: entry (channel, t) at t*d + channel.
-        Self::finish(cfg, Convs { w1, b1, w2, b2, w3, b3 }, conv_out, layers, ln_post, proj1, proj2, Some(table.data), threads, device)
+        Self::finish(cfg, TowerParts { convs: Convs { w1, b1, w2, b2, w3, b3 }, conv_out, layers, ln_post, proj1, proj2, positions: Some(table.data) }, device)
     }
 }
 

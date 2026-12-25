@@ -1369,8 +1369,7 @@ async fn audio_routes_transcribe_with_the_loaded_tower() {
         eprintln!("no tiny.gguf in fixture dir: skipping");
         return;
     }
-    let mut settings = Settings::default();
-    settings.ctx = 4096;
+    let settings = Settings { ctx: 4096, ..Settings::default() };
     let h = start_with(gguf, settings);
     // Capability truth: this model hears.
     let models = h.get("/v1/models").await;
@@ -1406,11 +1405,11 @@ async fn audio_routes_transcribe_with_the_loaded_tower() {
             seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
             (seed % 2000) as f32 / 1000.0 - 1.0
         };
-        for i in 0..n {
+        for (i, slot) in src.iter_mut().enumerate().take(n) {
             let t = i as f32 / 16000.0;
             let f0 = 110.0 + 15.0 * (2.0 * std::f32::consts::PI * 0.7 * t).sin() + 8.0 * (2.0 * std::f32::consts::PI * 2.3 * t).sin();
             phase += f0 / 16000.0;
-            src[i] = if phase.fract() < 0.10 { 0.9 } else { -0.1 };
+            *slot = if phase.fract() < 0.10 { 0.9 } else { -0.1 };
         }
         let f1 = resonator(&src, 730.0, 0.94);
         let f2 = resonator(&src, 1090.0, 0.92);
