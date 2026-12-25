@@ -66,6 +66,10 @@ pub trait MultimodalEncoder: Send + Sync {
     fn expand(&self, media: &EncodedMedia) -> String;
     /// Vocabulary id whose positions receive the embeddings.
     fn token_id(&self, kind: MediaKind) -> Option<i64>;
+    /// The Qwen3-ASR tower behind this trait object, when it is one.
+    fn as_qwen3_asr(&self) -> Option<&crate::asr::Qwen3AsrEncoder> {
+        None
+    }
     fn encode_image(&self, bytes: &[u8]) -> Result<EncodedMedia, String>;
     /// An audio file (container bytes) encoded by an audio tower; image towers
     /// refuse it. Audio towers that work on decoded samples override this with

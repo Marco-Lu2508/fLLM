@@ -53,22 +53,20 @@ fn need(v: &Value, key: &str) -> Result<usize, String> {
     uint(v, key).filter(|&n| n > 0).ok_or_else(|| format!("qwen3_asr audio_config.{key} missing"))
 }
 
-/// Output length of the conv stack for a chunk of `len` mel frames, the
-/// upstream `_get_feat_extract_output_lengths` formula: the remainder
-/// `len % 100` goes through three `ceil((x-1)/2)+1`... written here as the
-/// three stride-2 stages, plus 13 per full 100-frame block.
+/// Output length of the conv stack for a chunk of `len` mel frames: three
+/// stride-2 stages, each `ceil((ceil(x/2))/2)`... per stage `x -> (x-1)//2 + 1`
+/// (zero stays zero). The QwenLM reference's
+/// `_get_feat_extract_output_lengths` writes the same three stages for the
+/// remainder but adds one extra position whenever a full 100-frame block is
+/// followed by a tail (`101 -> 14` where the convs produce 13); current
+/// transformers (`_post_cnn_length`) follows the convs. This implementation
+/// follows the convs, which is also what the padded-batch path emits: for a
+/// remainder chunk the extra position would be a padding row that the valid
+/// mask drops.
 pub fn output_len(len: usize) -> usize {
-    fn stage(x: usize) -> usize {
-        // one stride-2 conv with kernel 3, padding 1: ceil(x / 2), and 0 -> 0
-        x.div_ceil(2)
-    }
-    let leave = len % CHUNK_FRAMES;
-    let mut t = leave;
+    let mut t = len % CHUNK_FRAMES;
     for _ in 0..3 {
-        t = stage(t);
-    }
-    if leave == 0 {
-        t = 0;
+        t = if t == 0 { 0 } else { (t - 1) / 2 + 1 };
     }
     t + (len / CHUNK_FRAMES) * 13
 }
@@ -245,22 +243,37 @@ fn cpu_threads(threads: usize, device: &str) -> usize {
 
 fn load_conv(mapping: &MappedGguf, base: &str, out_ch: usize, in_ch: usize) -> Result<(Vec<f32>, Vec<f32>), String> {
     let w = Tensor::load(mapping, &format!("{base}.weight"))?;
-    // GGUF dims are reversed vs the checkpoint: [3, 3, in, out] from slicing.
-    if w.shape != [3, 3, in_ch, out_ch] {
-        return Err(format!("invalid conv shape for {base}: {:?}, expected [3, 3, {in_ch}, {out_ch}]", w.shape));
+    // The converter flattens rank>=3 tensors to [rest, out] (GGUF order:
+    // dims reversed, storage row-major over the flattened checkpoint layout
+    // [out][in][kh][kw] read backwards). A raw mmproj keeps [3, 3, in, out].
+    // Both describe the same flat order; normalize by element count.
+    let want = out_ch * in_ch * 9;
+    if w.data.len() != want {
+        return Err(format!("invalid conv size for {base}: {} elements, expected {want}", w.data.len()));
     }
-    // Flat data is GGUF order (kh, kw fastest); expand to [out][in][kh][kw].
-    let mut flat = vec![0.0f32; out_ch * in_ch * 9];
-    for oc in 0..out_ch {
-        for ic in 0..in_ch {
-            for kh in 0..3 {
-                for kw in 0..3 {
-                    let gguf_idx = (((kh * 3 + kw) * in_ch + ic) * out_ch + oc);
-                    flat[((oc * in_ch + ic) * 3 + kh) * 3 + kw] = w.data[gguf_idx];
+    let flat = if w.shape == [3, 3, in_ch, out_ch] {
+        // GGUF flat index: ((kh*3 + kw)*in_ch + ic)*out_ch + oc.
+        let mut f = vec![0.0f32; want];
+        for oc in 0..out_ch {
+            for ic in 0..in_ch {
+                for kh in 0..3 {
+                    for kw in 0..3 {
+                        let gguf_idx = ((kh * 3 + kw) * in_ch + ic) * out_ch + oc;
+                        f[((oc * in_ch + ic) * 3 + kh) * 3 + kw] = w.data[gguf_idx];
+                    }
                 }
             }
         }
-    }
+        f
+    } else if w.shape == [in_ch * 9, out_ch] {
+        // Converter layout `[rest, out]` with the checkpoint payload copied
+        // verbatim: flat index `(oc * in_ch + ic) * 9 + kh * 3 + kw` over
+        // `[out][in][kh][kw]`, which is already the order `conv2d_gelu`
+        // reads, so the data passes through unchanged.
+        w.data.clone()
+    } else {
+        return Err(format!("invalid conv shape for {base}: {:?}, expected [3, 3, {in_ch}, {out_ch}] or [{}, {out_ch}]", w.shape, in_ch * 9));
+    };
     let b = Tensor::load(mapping, &format!("{base}.bias"))?;
     if b.shape != [out_ch] {
         return Err(format!("invalid conv bias shape for {base}"));
@@ -327,8 +340,18 @@ impl Qwen3AsrEncoder {
             });
         }
         let ln_post = load_norm(mapping, &n("ln_post"), d)?;
-        let proj1 = load_linear(mapping, &n("proj1"), d, d)?;
-        let proj2 = load_linear(mapping, &n("proj2"), cfg.output_dim, d)?;
+        // The projector is `proj1`/`proj2` in the QwenLM checkpoint and
+        // `multi_modal_projector.linear_1/2` in current transformers.
+        let (proj1, proj2) = match (
+            load_linear(mapping, &n("proj1"), d, d),
+            load_linear(mapping, &n("proj2"), cfg.output_dim, d),
+        ) {
+            (Ok(a), Ok(b)) => (a, b),
+            _ => (
+                load_linear(mapping, &n("projector.linear_1"), d, d)?,
+                load_linear(mapping, &n("projector.linear_2"), cfg.output_dim, d)?,
+            ),
+        };
         Self::finish(cfg, Convs { w1, b1, w2, b2, w3, b3 }, conv_out, layers, ln_post, proj1, proj2, None, threads, device)
     }
 
@@ -397,9 +420,10 @@ impl Qwen3AsrEncoder {
 }
 
 fn load_linear(mapping: &MappedGguf, base: &str, rows: usize, cols: usize) -> Result<Linear, String> {
-    let mut lin = Linear::load(mapping, base, rows, cols)?;
-    lin.enable_fast_cpu();
-    Ok(lin)
+    // No fast-CPU fast path: it quantizes activations (Q8), which is the
+    // vision towers' speed/accuracy trade. The audio tower keeps the plain
+    // F32 reference path so its outputs track the upstream model to rounding.
+    Linear::load(mapping, base, rows, cols)
 }
 
 fn load_norm(mapping: &MappedGguf, base: &str, hidden: usize) -> Result<LayerNorm, String> {
@@ -470,12 +494,12 @@ impl Qwen3AsrEncoder {
         let mut t0 = 0usize;
         while t0 < frames {
             let take = chunk.min(frames - t0);
-            // Chunk tensor [1][freq][take], zero-padded by the conv padding
-            // only; the upstream pads the chunk to the full length before the
-            // convs, which is the same thing for the valid output positions
-            // (the padded tail produces the extra full-chunk positions that
-            // upstream keeps in the padded batch but then drops through
-            // `padded_mask_after_cnn`; here they are never emitted).
+            // The convs run on the zero-padded full chunk, exactly like the
+            // upstream padded batch: the last valid position of a remainder
+            // chunk depends on it (its receptive field extends past the true
+            // end, where padding zeros sit instead of the conv's own edge).
+            // The extra positions the padding creates are dropped below by
+            // `output_len(take)`.
             let mut input = vec![0.0f32; freq * chunk];
             for m in 0..freq {
                 input[m * chunk..m * chunk + take].copy_from_slice(&mel[m][t0..t0 + take]);
@@ -494,13 +518,18 @@ impl Qwen3AsrEncoder {
             if valid > t3 {
                 return Err("qwen3_asr conv output shorter than the length formula".into());
             }
-            // Flatten [down][f3][t3] -> rows [t][down*f3].
+            // Flatten [down][f3][t3] -> rows [t][down*f3]: one row per time
+            // step, entries ordered channel-major then frequency (the
+            // upstream `permute(0,3,1,2).view(t, c*f)` order).
             let cols = down * f3;
             let mut rows = vec![0.0f32; t3 * cols];
             for ty in 0..t3 {
                 for ic in 0..down {
                     let dst = ty * cols + ic * f3;
-                    rows[dst..dst + f3].copy_from_slice(&c3[(ic * f3) * t3 + ty..(ic * f3) * t3 + ty + f3]);
+                    let chan_base = ic * f3 * t3;
+                    for fy in 0..f3 {
+                        rows[dst + fy] = c3[chan_base + fy * t3 + ty];
+                    }
                 }
             }
             let projected = self.conv_out.forward(&rows)?;
@@ -550,16 +579,18 @@ impl Qwen3AsrEncoder {
         let d = self.cfg.d_model;
         let heads = self.cfg.heads;
         let window = self.cfg.window_positions();
+        // Upstream windows (`get_audio_cu_seqlens`): the sample's whole
+        // post-CNN length is cut every `window` positions, where `window`
+        // is the padded chunk length times `n_window_infer / chunk_frames`
+        // (104 for the shipped config). Chunk boundaries do not restart
+        // windows; a remainder below one window is its own last window.
         let mut spans: Vec<(usize, usize)> = Vec::new();
         let mut start = 0usize;
-        for &len in chunk_lens {
-            let mut off = 0usize;
-            while off < len {
-                let take = window.min(len - off);
-                spans.push((start + off, take));
-                off += take;
-            }
-            start += len;
+        let total: usize = chunk_lens.iter().sum();
+        while start < total {
+            let take = window.min(total - start);
+            spans.push((start, take));
+            start += take;
         }
         let mut x = stream;
         for layer in &self.layers {
@@ -650,6 +681,9 @@ impl MultimodalEncoder for Qwen3AsrEncoder {
     fn token_id(&self, kind: MediaKind) -> Option<i64> {
         (kind == MediaKind::Audio).then_some(self.cfg.audio_token)
     }
+    fn as_qwen3_asr(&self) -> Option<&Qwen3AsrEncoder> {
+        Some(self)
+    }
     fn encode_image(&self, _bytes: &[u8]) -> Result<EncodedMedia, String> {
         Err("qwen3_asr is an audio model; images are not accepted".into())
     }
@@ -686,9 +720,9 @@ mod tests {
 
     #[test]
     fn output_len_matches_upstream_formula() {
-        // (len, expected) from _get_feat_extract_output_lengths computed by hand
-        // for the three stride-2 stages plus 13 per full block.
-        for (len, want) in [(1usize, 1usize), (2, 1), (3, 1), (4, 1), (5, 2), (8, 2), (9, 3), (16, 4), (17, 5), (32, 8), (33, 9), (99, 13), (100, 13), (101, 14), (199, 25), (200, 26), (300, 39)] {
+        // (len, expected): three (x-1)//2+1 stages on the remainder plus 13
+        // per full block, the current transformers `_post_cnn_length` rule.
+        for (len, want) in [(1usize, 1usize), (2, 1), (3, 1), (4, 1), (5, 1), (8, 1), (9, 2), (16, 2), (17, 3), (32, 4), (33, 5), (99, 13), (100, 13), (101, 13), (108, 14), (199, 25), (200, 26), (300, 39)] {
             assert_eq!(output_len(len), want, "len {len}");
         }
     }

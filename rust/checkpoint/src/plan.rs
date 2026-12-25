@@ -2830,7 +2830,12 @@ impl Plan {
             };
             renamed.as_str()
         } else if let Some(rest) = n.strip_prefix("thinker.") {
-            renamed = if rest.starts_with("model.") || rest.starts_with("lm_head.") || rest.starts_with("visual.") || rest.starts_with("audio_tower.") {
+            renamed = if rest.starts_with("model.")
+                || rest.starts_with("lm_head.")
+                || rest.starts_with("visual.")
+                || rest.starts_with("audio_tower.")
+                || rest.starts_with("multi_modal_projector.")
+            {
                 rest.to_owned()
             } else {
                 format!("model.{rest}")

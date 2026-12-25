@@ -95,6 +95,16 @@ const FAMILIES: &[Family] = &[
             "vision_tower.",
         ],
     },
+    // Qwen3-ASR: the audio tower hangs off the thinker (`thinker.audio_tower.*`
+    // in the checkpoint, `audio_tower.*` in a bare thinker file). The towers
+    // land under `v.hf.` like every other tower; the language model converts
+    // as ordinary Qwen3 (its config lives in `thinker_config.text_config`).
+    Family {
+        model_types: &["qwen3_asr"],
+        name: "qwen3_asr",
+        interleaved_mrope: true,
+        prefixes: &["thinker.audio_tower.", "audio_tower.", "model.audio_tower."],
+    },
 ];
 
 // Whisper has no entry on purpose: the engine has no Whisper weight loader (its encoder load
@@ -121,10 +131,20 @@ impl VisionPlan {
         if std::env::var("FLLM_CONVERT_VISION").is_ok_and(|v| matches!(v.as_str(), "0" | "off" | "false")) {
             return Ok(None);
         }
+        let thinker = cfg.get("thinker_config").filter(|v| v.is_object());
         let vision = cfg
             .get("vision_config")
-            .filter(|v| v.is_object())
-            .ok_or_else(|| format!("{model_type} config.json has no vision_config"))?;
+            .filter(|v| v.is_object());
+        let audio = thinker
+            .and_then(|t| t.get("audio_config"))
+            .or_else(|| cfg.get("audio_config"))
+            .cloned()
+            .unwrap_or(Value::Null);
+        let is_asr = family.name == "qwen3_asr";
+        if !is_asr && vision.is_none() {
+            return Err(format!("{model_type} config.json has no vision_config"));
+        }
+        let vision = vision.cloned().unwrap_or(Value::Null);
         let preprocessor = match std::fs::read(root.join("preprocessor_config.json")) {
             Ok(bytes) => serde_json::from_slice::<Value>(&bytes)
                 .map_err(|e| format!("invalid preprocessor_config.json: {e}"))?,
@@ -141,12 +161,23 @@ impl VisionPlan {
             "video_token_id",
             "vision_start_token_id",
             "vision_end_token_id",
+            "audio_start_token_id",
+            "audio_end_token_id",
+            "audio_token_id",
         ] {
-            if let Some(v) = cfg.get(key).filter(|v| v.is_u64()) {
+            let v = cfg
+                .get(key)
+                .filter(|v| v.is_u64())
+                .or_else(|| thinker.and_then(|t| t.get(key)).filter(|v| v.is_u64()));
+            if let Some(v) = v {
                 tokens.insert(key.to_owned(), v.clone());
             }
         }
-        let config = json!({"vision": vision, "preprocessor": preprocessor, "video_preprocessor": video, "tokens": tokens});
+        let mut config = json!({"vision": vision, "preprocessor": preprocessor, "video_preprocessor": video, "tokens": tokens});
+        if is_asr {
+            config["audio"] = audio;
+        }
+        let config = config;
         let mut meta = vec![
             ("fllm.vision.family".to_owned(), Meta::Str(family.name.to_owned())),
             ("fllm.vision.config".to_owned(), Meta::Str(config.to_string())),
@@ -166,6 +197,7 @@ impl VisionPlan {
         for proj_prefix in [
             "model.multi_modal_projector.",
             "multi_modal_projector.",
+            "thinker.multi_modal_projector.",
             "model.mm_projector.",
             "mm_projector.",
         ] {
@@ -185,7 +217,8 @@ impl VisionPlan {
 /// (older files), in the top level or in `text_config`. The second value is Qwen3-VL's
 /// `mrope_interleaved`.
 pub fn mrope_sections(cfg: &Value) -> Option<(Vec<u32>, bool)> {
-    let scopes = [Some(cfg), cfg.get("text_config")];
+    let thinker_text = cfg.get("thinker_config").and_then(|t| t.get("text_config"));
+    let scopes = [Some(cfg), cfg.get("text_config"), thinker_text];
     for scope in scopes.into_iter().flatten() {
         for key in ["rope_parameters", "rope_scaling"] {
             let Some(p) = scope.get(key).filter(|v| v.is_object()) else {
@@ -265,5 +298,40 @@ mod tests {
         let old = json!({"rope_scaling": {"type": "mrope", "mrope_section": [16, 24, 24]}});
         assert_eq!(mrope_sections(&old), Some((vec![16, 24, 24], false)));
         assert_eq!(mrope_sections(&json!({"rope_theta": 1.0})), None);
+    }
+
+    #[test]
+    fn maps_qwen3_asr_tower_and_tokens() {
+        // The real 0.6B config shape: thinker_config with audio_config and
+        // text_config carrying the mrope sections; token ids on the thinker.
+        let cfg = json!({
+            "model_type": "qwen3_asr",
+            "thinker_config": {
+                "audio_start_token_id": 151669, "audio_end_token_id": 151670, "audio_token_id": 151676,
+                "audio_config": {"d_model": 896, "encoder_layers": 18, "encoder_attention_heads": 14,
+                    "encoder_ffn_dim": 3584, "num_mel_bins": 128, "downsample_hidden_size": 480, "output_dim": 1024},
+                "text_config": {"model_type": "qwen3", "hidden_size": 1024,
+                    "rope_scaling": {"mrope_section": [24, 20, 20], "mrope_interleaved": true, "interleaved": true}}
+            }
+        });
+        let plan = VisionPlan::from_config(&cfg, Path::new("/nonexistent")).unwrap().unwrap();
+        assert_eq!(
+            plan.tensor_name("thinker.audio_tower.conv2d1.weight").as_deref(),
+            Some("v.hf.conv2d1.weight")
+        );
+        assert_eq!(
+            plan.tensor_name("thinker.audio_tower.layers.0.fc1.weight").as_deref(),
+            Some("v.hf.layers.0.fc1.weight")
+        );
+        assert_eq!(plan.tensor_name("thinker.model.layers.0.mlp.up_proj.weight"), None);
+        let text = plan.meta.iter().find_map(|(k, v)| match v {
+            Meta::Str(s) if k == "fllm.vision.config" => Some(s.clone()),
+            _ => None,
+        });
+        let parsed: Value = serde_json::from_str(&text.unwrap()).unwrap();
+        assert_eq!(parsed["tokens"]["audio_token_id"], 151676);
+        assert_eq!(parsed["audio"]["d_model"], 896);
+        assert_eq!(parsed["audio"]["output_dim"], 1024);
+        assert!(plan.meta.iter().any(|(k, _)| k == "fllm.rope.mrope_sections"));
     }
 }
