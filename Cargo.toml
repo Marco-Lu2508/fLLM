@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["rust/engine", "rust/gguf-probe", "rust/checkpoint"]
+members = ["rust/engine", "rust/gguf-probe", "rust/checkpoint", "rust/audio"]
 default-members = ["rust/engine"]
 exclude = ["desktop"]
 

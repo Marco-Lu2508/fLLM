@@ -95,16 +95,13 @@ const FAMILIES: &[Family] = &[
             "vision_tower.",
         ],
     },
-    Family {
-        model_types: &["whisper"],
-        name: "whisper",
-        interleaved_mrope: false,
-        prefixes: &[
-            "model.encoder.",
-            "encoder.",
-        ],
-    },
 ];
+
+// Whisper has no entry on purpose: the engine has no Whisper weight loader (its encoder load
+// returns an error), so converting a whisper checkpoint would only embed tensors nothing can
+// run. The plan returns None for model_type "whisper" and the text model converts without a
+// tower, as for every unsupported family. Re-add a family (prefixes "model.encoder.",
+// "encoder.") together with a real loader in the engine.
 
 pub struct VisionPlan {
     family: &'static Family,
@@ -124,16 +121,10 @@ impl VisionPlan {
         if std::env::var("FLLM_CONVERT_VISION").is_ok_and(|v| matches!(v.as_str(), "0" | "off" | "false")) {
             return Ok(None);
         }
-        let vision = if family.name == "whisper" {
-            cfg.get("encoder_config")
-                .or_else(|| cfg.get("vision_config"))
-                .filter(|v| v.is_object())
-                .unwrap_or(cfg)
-        } else {
-            cfg.get("vision_config")
-                .filter(|v| v.is_object())
-                .ok_or_else(|| format!("{model_type} config.json has no vision_config"))?
-        };
+        let vision = cfg
+            .get("vision_config")
+            .filter(|v| v.is_object())
+            .ok_or_else(|| format!("{model_type} config.json has no vision_config"))?;
         let preprocessor = match std::fs::read(root.join("preprocessor_config.json")) {
             Ok(bytes) => serde_json::from_slice::<Value>(&bytes)
                 .map_err(|e| format!("invalid preprocessor_config.json: {e}"))?,

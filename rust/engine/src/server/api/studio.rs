@@ -33,7 +33,8 @@ pub(in crate::server) fn build_status_json(state: &AppState) -> Value {
         .vision
         .as_ref()
         .is_some_and(|v| v.marker(crate::vision::MediaKind::Video).is_some());
-    let audio = state.vision.as_ref().is_some_and(|v| v.family() == "whisper");
+    // See server::models: the Whisper encoder has no weight loader, so audio is never reported.
+    let audio = false;
     let rate_limit = state.http.security.rate_limit_spec();
     let counters = &state.http.counters;
     let m = &state.metrics;

@@ -7,6 +7,9 @@ behaviour between versions).
 ## [Unreleased]
 
 ### Added
+- **Realtime session:** current GA protocol types (unique event ids, nested session/audio format objects, output_audio/output_text/content_part/output_item events, function_call items), job-based streaming over cancellable STT/LLM/TTS traits with barge-in through the turn controller, and held-back speculative turns. See [docs/audio.md](docs/audio.md).
+- **Codec speed:** decoder weights packed once into 16-channel panels; convolutions run as packed GEMM over shifted rows with AVX2+FMA/NEON kernels and a portable path; vectorized sin for SnakeBeta. See the budget table in [docs/audio.md](docs/audio.md).
+- **Audio foundation crate `fllm-audio` (`rust/audio/`):** separate workspace member that does not depend on the engine. WAV/raw PCM in and out (8/16/24-bit, float), Kaiser-sinc streaming resampler (8/16/24/48 kHz), G.711 mu/A-law byte-identical to FFmpeg, log-mel front ends matching transformers Whisper and Qwen3-ASR (max diff 2.5e-5), the Qwen3-TTS 12 Hz speech codec in FP32 (decode matches the reference to 1e-3 relative on real weights; streaming joins one-shot), a native Silero VAD matching onnxruntime to under 1e-3 plus a turn controller, a partitioned-block FDAF echo canceller (29.0 dB ERLE on synthetic echo), and the OpenAI Realtime protocol as types with a pure session state machine over streaming ASR/LLM/TTS traits including held-back speculative turns. See [docs/audio.md](docs/audio.md). Not wired into the server yet.
 - **First start in the terminal: `fllm-rs plan`, `fllm-rs launch`, and `connect` for pi, Hermes Agent, OpenClaw and oh-my-pi.** `plan MODEL` reads only the
   headers of a local or remote model and says how much memory it needs, what runs on the card, in RAM and from the SSD, what is still to be downloaded and
   which quantization fits best (text or `--json`). `launch` lists the models for this computer (installed first, then the best recent ones that fit and
@@ -26,6 +29,7 @@ behaviour between versions).
 - **A seed gives the same text again with speculative decoding.** Since the draft policy, the measured time of a pass decided how many tokens were
   drafted and with it how many random numbers a sampled request consumed, so a seeded answer could change with the load of the machine. Seeded
   requests now use fixed window prices. The policy also forgets finished requests; it kept a small record of each one for the life of the server.
+- **Whisper is no longer reported as working audio.** The Whisper encoder loader filled its weights with constants and ignored the model file, while `/v1/models` reported audio capability. `WhisperMultimodalEncoder::load` now returns a clear error until real weights are read, the converter stores no whisper tower, `/v1/models` and the Web Studio status report `"audio": false`, and `docs/vision-audio.md` says exactly what exists. The transcription routes keep answering 501 with the not-implemented message.
 - **A repository name without a file chooses the best quantization that fits** (`fllm-rs run unsloth/Qwen3.5-35B-A3B-GGUF`) instead of stopping with a list of
   all files; repositories with several models still ask. Errors are printed as plain text.
 - **Converted Qwen3.5 checkpoints accept MTP drafts.** The norms of the prediction block missed the offset of the other norms, so no draft was

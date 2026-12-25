@@ -41,6 +41,12 @@ Rust crate licences are checked by `cargo deny` (`deny.toml`, workflow `supply-c
 | NVIDIA CUDA toolkit | NVIDIA CUDA EULA | none | build tool; the release binary links the static CUDA runtime, the driver is the user's |
 | Hugging Face `diffusers` (`ZImagePipeline`, `ZImageTransformer2DModel`, `FlowMatchEulerDiscreteScheduler`, `AutoencoderKL`) | Apache-2.0 | `vLLM-Apache-2.0.txt` (standard Apache-2.0 text) | adapted into pure Rust (`rust/engine/src/image_gen/{z_image,scheduler,vae}.rs`), Apache-2.0 header kept |
 | Hugging Face `diffusers` (`WanPipeline`, `WanTransformer3DModel`, `UniPCMultistepScheduler`, `AutoencoderKLWan`) | Apache-2.0 | `vLLM-Apache-2.0.txt` (standard Apache-2.0 text) | adapted into pure Rust (`rust/engine/src/video_gen/{wan_transformer,scheduler,wan_vae}.rs`), Apache-2.0 header kept |
+| QwenLM/Qwen3-TTS (`Qwen3TTSTokenizerV2Model` codec decoder/encoder) | Apache-2.0 | `vLLM-Apache-2.0.txt` (standard Apache-2.0 text) | adapted into pure Rust FP32 (`rust/audio/src/codec/`); weights of `Qwen/Qwen3-TTS-Tokenizer-12Hz` are Apache-2.0 and are loaded at run time, not shipped |
+| snakers4/silero-vad (16 kHz VAD ONNX model) | MIT | `licenses/Silero-MIT.txt` | weights converted to safetensors and **included** in this repository (`rust/audio/tests/fixtures/silero_vad_16k.safetensors`, embedded at run time via `SileroVad::bundled()`); graph reimplemented in pure Rust (`rust/audio/src/vad.rs`), no ONNX runtime at run time |
+| ITU-T G.711 (format definition) | - | - | implemented from the G.711 segment/mantissa definition in `rust/audio/src/g711.rs`; encoder output verified byte-identical to FFmpeg `pcm_mulaw`/`pcm_alaw` (output comparison only, no FFmpeg code used) |
+| transformers (`WhisperFeatureExtractor`, `Qwen3ASRFeatureExtractor`, `audio_utils`) | Apache-2.0 | `vLLM-Apache-2.0.txt` (standard Apache-2.0 text) | design reference: Slaney mel frontend reimplemented (`rust/audio/src/mel.rs`), verified against both extractors |
+| OpenAI Realtime API (event names/fields) | documentation terms | - | layout facts: event type names and field names restated in `rust/audio/src/realtime.rs` |
+| RubyBit `aec3` crate / WebRTC AEC3 | MIT OR BSD-3-Clause (crate) over WebRTC-derived code (BSD-style) | - | evaluated only (not depended on): example build needs system ALSA here; the in-tree FDAF is the default (see `docs/audio.md`) |
 
 ### ggml / llama.cpp: GGUF layouts, dequantization and codebooks
 

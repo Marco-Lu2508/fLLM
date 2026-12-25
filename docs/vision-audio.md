@@ -5,7 +5,10 @@ written by `fllm-rs convert` / `fllm-rs serve` from a Hugging Face checkpoint co
 (tensors `v.hf.*`, metadata `fllm.vision.*`); `serve` finds it and enables image input, no second
 file and no `--mmproj` needed.
 
-Audio input (Whisper, audio language models) is not implemented, see "Not done" below.
+Audio input is not implemented in the engine: the Whisper encoder has no weight loader (it
+returns an error), the converter stores no whisper tower, and `/v1/models` never reports audio.
+What does exist is a WAV/log-mel frontend and the 501 transcription routes; see "Audio" below
+and [`docs/audio.md`](audio.md) for the separate `fllm-audio` crate.
 
 ## Supported models
 
@@ -111,16 +114,31 @@ message.
 | Gemma 3 Vision | `gemma3`, `gemma3_vision` | image | Fully supported (SigLIP + 2D spatial pooling projector, bidirectional image attention) |
 | Llama 4 / MLLaMA | `mllama`, `llama4` | image | AnyRes / pixel-shuffle downsampling supported |
 | LLaVA / LLaVA-NeXT | `llava`, `llava_next` | image | AnyRes / tile slicing supported |
-| Whisper | `whisper` | audio (WAV, PCM) | Log-mel frontend, Whisper encoder, `/v1/audio/transcriptions` & `/translations` |
+| Whisper | `whisper` | audio (WAV, PCM) | Not supported: no weight loader, no converter tower; frontend only (see below) |
 
-## Audio Support
+## Audio
 
-fLLM now includes a native Rust audio stack:
-- Pure Rust WAV/PCM reader (`vision::audio::decode_wav`): supports 16-bit integer PCM and 32-bit float, mono downmixing and 16 kHz resampling.
-- Log-mel filterbank frontend (`vision::audio::log_mel_spectrogram`): Hann window, STFT, 80 and 128 Slaney mel filterbank bins, log10 scaling and Whisper dynamic range normalization.
-- Whisper encoder architecture (`vision::audio::WhisperEncoder`): Conv1D downsampling (stride 2), sinusoidal positional encoding, transformer encoder layers, and LayerNorm.
-- Server endpoints: `POST /v1/audio/transcriptions` and `POST /v1/audio/translations` accepting multipart form data, raw WAV bytes, or base64 data URLs.
-- Capabilities: `/v1/models` reports `"audio": true` in `capabilities` and `"audio"` in `modalities` when an audio encoder is present.
+Speech recognition is not implemented in the engine, and nothing below must be read as a
+working feature:
+
+- The WAV/PCM reader (`rust/engine/src/vision/audio.rs`, `decode_wav`) and the 16 kHz log-mel
+  frontend (`log_mel_spectrogram`, 80 or 128 Slaney bins, log10 scaling, Whisper dynamic range
+  normalization) are real arithmetic and stay in use by the transcription routes below.
+- The Whisper encoder arithmetic (`WhisperEncoder::encode`: Conv1D downsampling, sinusoidal
+  positions, transformer layers) exists and is unit-tested with explicit weights, but
+  `WhisperMultimodalEncoder::load` returns an error: no code reads encoder weights from a model
+  file. The converter (`rust/checkpoint/src/vision_plan.rs`) therefore has no whisper family and
+  stores no whisper tower. A file made by hand with that family fails to load with the error.
+- `POST /v1/audio/transcriptions` and `POST /v1/audio/translations` exist and decode the input
+  (multipart form data, raw WAV bytes, or base64 data URLs, 25 MiB limit), then answer 501 with
+  the "not implemented" message: there is no text decoder behind the frontend, and the routes
+  never invent a transcript. Damaged input is a 400, readable input is the 501.
+- `/v1/models` and the Web Studio status always report `"audio": false` and no `"audio"`
+  modality, because no loaded encoder accepts audio.
+
+The separate `fllm-audio` crate (`rust/audio/`, see [`docs/audio.md`](audio.md)) holds the
+reusable audio front end, the Qwen3-TTS speech codec, VAD/turn control, echo handling and the
+Realtime protocol state machine. It is not wired into the engine yet.
 
 ## Known limits
 

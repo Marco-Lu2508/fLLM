@@ -2195,7 +2195,9 @@ async fn models(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Respo
     // capabilities let clients discover media input; they mirror what the loaded encoder accepts
     let vision = state.vision.as_ref().is_some_and(|v| v.marker(crate::vision::MediaKind::Image).is_some());
     let video = state.vision.as_ref().is_some_and(|v| v.marker(crate::vision::MediaKind::Video).is_some());
-    let audio = state.vision.as_ref().is_some_and(|v| v.family() == "whisper");
+    // WhisperEncoder::load returns an error until real weights are read (vision/audio.rs), so no
+    // encoder in this engine accepts audio: report false instead of a capability that cannot run.
+    let audio = false;
     let mut modalities = vec!["text"];
     modalities.extend(vision.then_some("image"));
     modalities.extend(video.then_some("video"));

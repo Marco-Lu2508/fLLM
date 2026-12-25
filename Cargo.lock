@@ -664,6 +664,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "fllm-audio"
+version = "0.2.5"
+dependencies = [
+ "base64 0.22.1",
+ "rayon",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "fllm-checkpoint"
 version = "0.2.5"
 dependencies = [

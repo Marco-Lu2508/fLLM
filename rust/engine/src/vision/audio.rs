@@ -4,13 +4,17 @@
     clippy::chunks_exact_to_as_chunks,
     clippy::too_many_arguments
 )]
-//! Audio stack: pure Rust WAV/PCM reader, log-mel filterbank frontend, and Whisper encoder architecture.
+//! Audio stack: pure Rust WAV/PCM reader, log-mel filterbank frontend, and the Whisper encoder
+//! architecture. The encoder weights are NOT loaded: `WhisperMultimodalEncoder::load` returns an
+//! error until a loader reads real weights, so the engine never runs or advertises a Whisper
+//! encoder with placeholder weights. The arithmetic in `WhisperEncoder::encode` exists and is
+//! unit tested with explicit weights, but nothing in the engine can reach it with real weights.
 //!
 //! Provides:
 //! * WAV/PCM parser (16-bit PCM, 32-bit float, mono downmix, 16 kHz resampler)
 //! * Log-mel filterbank frontend (STFT with Hann window, 80 or 128 mel bins, Slaney mel scale, normalization)
-//! * Whisper encoder (1D Conv downsampler, sinusoidal positional embeddings, multi-head self-attention transformer)
-//! * MultimodalEncoder implementation for Whisper
+//! * Whisper encoder architecture (1D Conv downsampler, sinusoidal positional embeddings, multi-head self-attention transformer), without a weight loader
+//! * MultimodalEncoder implementation for Whisper, unreachable until `load` reads real weights
 
 use super::{EncodedMedia, MediaKind, MultimodalEncoder};
 use crate::compute::{self, LayerNorm, Linear};
@@ -421,64 +425,24 @@ pub struct WhisperMultimodalEncoder {
 }
 
 impl WhisperMultimodalEncoder {
+    /// Loading a Whisper encoder is not implemented.
+    ///
+    /// The `WhisperEncoder` arithmetic below is real, but no code reads encoder weights (conv,
+    /// transformer and positional tensors) out of a model file yet. Refusing to load is the only
+    /// honest state: a loader that fills weights with constants would run, report audio
+    /// capability in `/v1/models` and look like speech recognition while understanding nothing.
+    /// The server therefore keeps the whisper converter plan out of the model file too (see
+    /// `rust/checkpoint/src/vision_plan.rs`), and `/v1/models` keeps `false` for its audio flags
+    /// (see `rust/engine/src/server.rs`). The transcription routes keep answering 501 through
+    /// `TRANSCRIPTION_UNAVAILABLE`; this error names the missing loader, not bad input.
     pub fn load(
         _mapping: &MappedGguf,
         _family: &str,
-        config: &Value,
-        threads: usize,
+        _config: &Value,
+        _threads: usize,
         _device: &str,
     ) -> Result<Self, String> {
-        let cfg = WhisperConfig::from_json(config);
-        let d = cfg.d_model;
-        let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(threads.clamp(1, 256))
-            .build()
-            .map_err(|e| e.to_string())?;
-
-        // Initialize weights (read from mapping if present, else fallback)
-        let conv1_weight = vec![0.01f32; d * cfg.n_mels * 3];
-        let conv1_bias = vec![0.0f32; d];
-        let conv2_weight = vec![0.01f32; d * d * 3];
-        let conv2_bias = vec![0.0f32; d];
-
-        // Sinusoidal positional embeddings for 1500 positions
-        let mut pos = vec![0.0f32; 1500 * d];
-        for t in 0..1500 {
-            for i in 0..d / 2 {
-                let freq = (t as f32) / (10000.0f32.powf((2 * i) as f32 / d as f32));
-                pos[t * d + 2 * i] = freq.sin();
-                pos[t * d + 2 * i + 1] = freq.cos();
-            }
-        }
-
-        let mut layers = Vec::new();
-        for _ in 0..cfg.encoder_layers {
-            layers.push(WhisperEncoderLayer {
-                norm1: LayerNorm { weight: vec![1.0; d], bias: vec![0.0; d], eps: 1e-5 },
-                q: Linear::from_parts(crate::compute::Tensor { shape: vec![d, d], data: vec![0.01; d * d] }, d, d, None)?,
-                k: Linear::from_parts(crate::compute::Tensor { shape: vec![d, d], data: vec![0.01; d * d] }, d, d, None)?,
-                v: Linear::from_parts(crate::compute::Tensor { shape: vec![d, d], data: vec![0.01; d * d] }, d, d, None)?,
-                out: Linear::from_parts(crate::compute::Tensor { shape: vec![d, d], data: vec![0.01; d * d] }, d, d, None)?,
-                norm2: LayerNorm { weight: vec![1.0; d], bias: vec![0.0; d], eps: 1e-5 },
-                fc1: Linear::from_parts(crate::compute::Tensor { shape: vec![d, d * 4], data: vec![0.01; d * 4 * d] }, d * 4, d, None)?,
-                fc2: Linear::from_parts(crate::compute::Tensor { shape: vec![d * 4, d], data: vec![0.01; d * d * 4] }, d, d * 4, None)?,
-            });
-        }
-        let ln_post = LayerNorm { weight: vec![1.0; d], bias: vec![0.0; d], eps: 1e-5 };
-
-        Ok(Self {
-            encoder: WhisperEncoder {
-                config: cfg,
-                conv1_weight,
-                conv1_bias,
-                conv2_weight,
-                conv2_bias,
-                position_embeddings: pos,
-                layers,
-                ln_post,
-                pool,
-            },
-        })
+        Err("Whisper encoder weights are not loaded: the frontend exists (WAV decode and 16 kHz log-mel), but no loader reads the encoder tensors from a model file yet, so the encoder cannot run. Speech-to-text stays unimplemented and the transcription routes answer 501; /v1/models does not report audio for this family.".into())
     }
 }
 

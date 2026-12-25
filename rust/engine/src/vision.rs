@@ -105,9 +105,9 @@ pub fn load_from_model(
         "paligemma" | "gemma3" | "mllama" | "llava" => Ok(Some(std::sync::Arc::new(siglip::SiglipEncoder::load(
             mapping, family, &config, threads, device,
         )?))),
-        "whisper" => Ok(Some(std::sync::Arc::new(audio::WhisperMultimodalEncoder::load(
-            mapping, family, &config, threads, device,
-        )?))),
+        // No whisper arm: vision/audio.rs has no weight loader, and the converter stores no
+        // whisper tower any more, so a model file can never carry this family. If one is
+        // handed in by hand, the "unsupported vision family" error below is the honest answer.
         other => Err(format!("unsupported vision family {other:?} in the model file")),
     }
 }
