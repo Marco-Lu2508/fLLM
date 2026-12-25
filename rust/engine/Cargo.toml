@@ -17,7 +17,8 @@ reqwest = { version = "0.12", default-features = false, features = ["blocking", 
 ahash = "0.8.12"
 fllm-gguf-probe = { path = "../gguf-probe" }
 tokenizers = { version = "=0.23.2", default-features = false, features = ["onig"] }
-axum = "0.8"
+axum = { version = "0.8", features = ["ws"] }
+fllm-audio = { path = "../audio" }
 async-stream = "0.3"
 futures-util = "0.3"
 bytes = "1"

@@ -135,6 +135,7 @@ fn start_with(gguf: PathBuf, settings: Settings) -> Harness {
             reasoning_parser: None,
             jump_forward: settings.jump_forward,
             slot_save_path: settings.slot_save_path.clone(),
+            realtime: super::RealtimeOptions::default(),
         };
         runtime.set_slot_dir(settings.slot_save_path.clone());
         let Built { state, router, worker_rx, metrics, jump_forward } = build(&runtime, tokenizer, config).unwrap();

@@ -1176,6 +1176,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 reasoning_parser: None,
                 jump_forward: false,
                 slot_save_path: slot_save_path.clone(),
+                realtime: fllm_engine::server::RealtimeOptions {
+                    asr_model: http.asr_model.clone(),
+                    tts_model: http.tts_model.clone(),
+                    max_sessions: http.realtime_max_sessions,
+                    idle_timeout: http.realtime_idle_timeout,
+                },
             },
         )
         .map_err(Into::into);
@@ -1942,6 +1948,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             reasoning_parser,
             jump_forward,
             slot_save_path: slot_save_path.clone(),
+            realtime: fllm_engine::server::RealtimeOptions {
+                asr_model: http.asr_model.clone(),
+                tts_model: http.tts_model.clone(),
+                max_sessions: http.realtime_max_sessions,
+                idle_timeout: http.realtime_idle_timeout,
+            },
         },
     )?;
     Ok(())

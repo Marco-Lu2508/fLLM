@@ -30,6 +30,7 @@ pub(super) mod schedule_deliver;
 pub(super) mod sessions_index;
 pub(super) mod skills;
 pub(super) mod responses;
+pub(super) mod realtime;
 pub(super) mod agent;
 mod agent_diag;
 mod agent_edit;

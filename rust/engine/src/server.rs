@@ -143,6 +143,10 @@ struct AppState {
     /// The model has recurrent layers: only then are the share/boundary checkpoint hints computed (they are useless otherwise,
     /// and computing them re-renders and re-tokenizes the whole history per chat request).
     stateful: bool,
+    /// Realtime voice settings (`--asr-model`, `--tts-model`, session limits).
+    realtime: RealtimeOptions,
+    /// Live realtime sessions and their latency/interruption counters; see `api::realtime`.
+    pub(in crate::server) realtime_state: Arc<api::realtime::RealtimeState>,
 }
 
 /// One row per requested position of every prompt, and the number of tokens the prompts shared.
@@ -469,6 +473,18 @@ pub struct ServerConfig {
     pub jump_forward: bool,
     /// Directory of `POST /slots/{id}` save/restore/erase (`--slot-save-path`); `None`: the actions answer that they are off.
     pub slot_save_path: Option<std::path::PathBuf>,
+    /// Realtime voice settings (recogniser/voice models, session limits); see `HttpOptions`.
+    pub realtime: RealtimeOptions,
+}
+
+/// Settings of the `/v1/realtime` route. The recogniser and voice names come from `--asr-model` /
+/// `--tts-model`; their implementations plug in at [`api::realtime::register_asr`] / `register_tts`.
+#[derive(Clone, Debug, Default)]
+pub struct RealtimeOptions {
+    pub asr_model: Option<String>,
+    pub tts_model: Option<String>,
+    pub max_sessions: usize,
+    pub idle_timeout: std::time::Duration,
 }
 
 /// Temperature of an OpenAI-style request that sets none and whose model ships no `generation_config.json` sampling
@@ -628,6 +644,8 @@ fn build(runtime: &InferenceRuntime, tokenizer: TokenizerBundle, config: ServerC
         video_job: Arc::new(api::media::VideoJobTracker::default()),
         slot_save_path: config.slot_save_path.clone(),
         stateful: runtime.model.is_stateful(),
+        realtime: config.realtime.clone(),
+        realtime_state: Arc::new(api::realtime::RealtimeState::new(config.realtime.max_sessions)),
     });
     let upload_limit = api::batches::max_upload_bytes();
     // the provider list follows the model FastFlowLM runs on an AMD NPU
@@ -767,6 +785,7 @@ fn build(runtime: &InferenceRuntime, tokenizer: TokenizerBundle, config: ServerC
         .route("/v1/messages", post(api::anthropic::messages))
         .route("/v1/messages/count_tokens", post(api::anthropic::count_tokens))
         .route("/v1/responses", post(api::responses::create))
+        .route("/v1/realtime", get(api::realtime::connect))
         .route("/v1/responses/{id}", get(api::responses::get_one).delete(api::responses::delete_one))
         .route("/v1/completions", post(completions))
         .route("/v1/chat/completions", post(chat_completions))
@@ -982,6 +1001,7 @@ async fn shutdown_signal(mut shutdown: tokio::sync::oneshot::Receiver<()>) {
         _ = tokio::signal::ctrl_c() => {},
     }
     api::mcp::shutdown();
+    api::realtime::shutdown();
     api::agent_browser::shutdown().await;
     crate::backend::npu::flm::shutdown();
     tracing::info!("shutdown requested; finishing requests in flight (press Ctrl-C again to stop immediately)");
@@ -2125,6 +2145,7 @@ async fn metrics(State(state): State<Arc<AppState>>) -> Response {
     ));
         body.push_str(&format!("# TYPE fllm_draft_proposed_tokens_total counter\nfllm_draft_proposed_tokens_total {}\n# TYPE fllm_draft_accepted_tokens_total counter\nfllm_draft_accepted_tokens_total {}\n",state.metrics.draft_proposed.load(Ordering::Relaxed),state.metrics.draft_accepted.load(Ordering::Relaxed)));
         body.push_str(&state.metrics.observability.render());
+        body.push_str(&state.realtime_state.prometheus());
         body.push_str(&server_health_metrics(&state));
     }
     if style != MetricsStyle::Fllm {
@@ -4803,6 +4824,86 @@ fn submit_request(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "model scheduler is unavailable",
             )
+        })?;
+    Ok(GenerationRx {
+        observation,
+        inner: rx,
+        error,
+        _permit: permit,
+        caller,
+    })
+}
+
+/// Like [`submit_request`] with an explicit caller and request counting.
+/// Realtime turns pass their session caller so prompt/completion tokens are
+/// charged; a speculative (guess-early) turn passes `None` and
+/// `count_request = false`, so a thrown-away guess never shows up as a user
+/// request in metrics.
+#[allow(clippy::too_many_arguments)]
+fn submit_request_scoped(
+    state: &AppState,
+    request_id: &str,
+    prompt: Vec<i64>,
+    max_tokens: usize,
+    sampling: crate::sampling::SamplingParams,
+    constraint: Option<llguidance::Matcher>,
+    images: ImageOverrides,
+    prefix_salt: u64,
+    caller: Option<security::Caller>,
+    count_request: bool,
+) -> Result<GenerationRx, String> {
+    if prompt.is_empty() {
+        return Err("prompt must encode to at least one token".into());
+    }
+    if prompt.len().saturating_add(max_tokens) > state.max_context {
+        return Err(format!(
+            "prompt of {} tokens plus {} output tokens exceeds the context of {}",
+            prompt.len(),
+            max_tokens,
+            state.max_context
+        ));
+    }
+    if prompt.iter().any(|id| *id < 0 || (*id as usize) >= state.tokenizer.vocab_size()) {
+        return Err("prompt token IDs are outside the model vocabulary".into());
+    }
+    let permit = state
+        .admission
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| "the request queue is full (--max-queue); retry later".to_string())?;
+    if let Some(caller) = &caller {
+        caller.stats.prompt_tokens.fetch_add(prompt.len() as u64, Ordering::Relaxed);
+        if let Some(limiter) = &caller.limiter {
+            limiter.charge_tokens(prompt.len());
+        }
+    }
+    if count_request {
+        state.metrics.observability.prompt_tokens(prompt.len());
+    }
+    let (tx, rx) = tokio_mpsc::channel(256);
+    let observation = state.metrics.observability.generation();
+    let error = Arc::new(std::sync::Mutex::new(None));
+    state.metrics.observability.queue();
+    state
+        .worker
+        .send(WorkerCommand::Submit {
+            request_id: request_id.into(),
+            prompt,
+            max_tokens,
+            prefix_salt,
+            sampling: Box::new(sampling),
+            constraint: constraint.map(Box::new),
+            images: Box::new(images),
+            beam: None,
+            output: GenerationTx {
+                inner: tx,
+                error: error.clone(),
+                submitted: Instant::now(),
+            },
+        })
+        .map_err(|_| {
+            state.metrics.observability.dequeue();
+            "model scheduler is unavailable".to_string()
         })?;
     Ok(GenerationRx {
         observation,

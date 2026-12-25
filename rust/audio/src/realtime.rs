@@ -233,6 +233,10 @@ pub struct SessionConfig {
     pub speculative_turns: bool,
     /// Extension: pause (ms) at which speculation may start.
     pub speculative_pause_ms: u32,
+    /// Sampling temperature for this session's responses (`0` = greedy). The engine adapter applies it.
+    pub temperature: Option<f64>,
+    /// Maximum output tokens per response (`None` = the server default).
+    pub max_output_tokens: Option<usize>,
 }
 
 impl Default for SessionConfig {
@@ -250,6 +254,8 @@ impl Default for SessionConfig {
             tool_choice: None,
             speculative_turns: true,
             speculative_pause_ms: 200,
+            temperature: None,
+            max_output_tokens: None,
         }
     }
 }
@@ -335,6 +341,12 @@ impl SessionConfig {
         if let Some(tc) = obj.get("tool_choice") {
             self.tool_choice = Some(tc.clone());
         }
+        if let Some(t) = obj.get("temperature") {
+            self.temperature = t.as_f64().filter(|v| v.is_finite() && *v >= 0.0);
+        }
+        if let Some(t) = obj.get("max_output_tokens") {
+            self.max_output_tokens = t.as_u64().and_then(|n| usize::try_from(n).ok()).filter(|n| *n > 0);
+        }
         Ok(())
     }
 
@@ -371,6 +383,12 @@ impl SessionConfig {
         }
         if let Some(tc) = &self.tool_choice {
             m.insert("tool_choice".into(), tc.clone());
+        }
+        if let Some(t) = self.temperature {
+            m.insert("temperature".into(), serde_json::json!(t));
+        }
+        if let Some(n) = self.max_output_tokens {
+            m.insert("max_output_tokens".into(), serde_json::json!(n));
         }
         serde_json::Value::Object(m)
     }
@@ -934,6 +952,12 @@ pub struct RealtimeSession<S: SpeechToText, L: LanguageModel, T: TextToSpeech> {
     piece_started: Vec<bool>,
     /// Text of each speakable piece, by index (transcript source).
     piece_texts: Vec<String>,
+    /// Full text of the running answer (text-only deltas and streamed
+    /// chunks alike), so a text answer reaches history even when no audio
+    /// item is playing.
+    answer_text: String,
+    /// Whether the running text answer has opened its output item yet.
+    text_item_open: bool,
     /// Function calls received while the gate was closed (speculation).
     held_function_calls: Vec<(String, String, String)>,
     /// Pieces whose audio has been emitted to the client.
@@ -987,6 +1011,8 @@ impl<S: SpeechToText, L: LanguageModel, T: TextToSpeech> RealtimeSession<S, L, T
             piece_emitted: Vec::new(),
             piece_started: Vec::new(),
             piece_texts: Vec::new(),
+            answer_text: String::new(),
+            text_item_open: false,
             held_function_calls: Vec::new(),
             emitted_pieces: 0,
             tts_in_flight: None,
@@ -1087,6 +1113,8 @@ impl<S: SpeechToText, L: LanguageModel, T: TextToSpeech> RealtimeSession<S, L, T
         self.piece_emitted.clear();
         self.piece_started.clear();
         self.piece_texts.clear();
+        self.answer_text.clear();
+        self.text_item_open = false;
         self.held_function_calls.clear();
         self.emitted_pieces = 0;
         self.tts_in_flight = None;
@@ -1673,6 +1701,16 @@ impl<S: SpeechToText, L: LanguageModel, T: TextToSpeech> RealtimeSession<S, L, T
             return out;
         }
         self.finish_playing_item(false);
+        if !self.wants_audio() && !self.answer_text.trim().is_empty() {
+            let item_id = format!("msg_text_{}", self.response_id);
+            let mut done = ConversationItem::message(
+                &item_id,
+                "assistant",
+                vec![ItemContent::OutputText { text: self.answer_text.clone() }],
+            );
+            done.status = Some((if status == "completed" { "completed" } else { "incomplete" }).to_string());
+            self.history.push(done);
+        }
         out.push(self.mk(
             "response.done",
             vec![("response", serde_json::json!({"id": self.response_id, "object": "realtime.response", "status": status, "output": []}))],
@@ -1711,6 +1749,31 @@ impl<S: SpeechToText, L: LanguageModel, T: TextToSpeech> RealtimeSession<S, L, T
         out
     }
 
+    /// Cancels every running job (speculative and live) and finishes the
+    /// running response as cancelled. Used when the connection goes away
+    /// or the server shuts down; no events are sent, the caller is gone.
+    pub fn cancel_all_jobs(&mut self) {
+        let ids: Vec<JobId> = self.jobs.keys().copied().collect();
+        for id in ids {
+            self.cancel_job(id);
+        }
+        self.cancel_speculation();
+        if self.phase == Phase::Responding {
+            let _ = self.cancel_response_jobs();
+            let _ = self.finish_response("cancelled");
+        }
+    }
+
+    /// Whether a speculative job is currently running (guess-early).
+    pub fn is_speculating_job(&self) -> bool {
+        self.jobs.values().any(|j| j.spec)
+    }
+
+    /// Whether `job` is a speculative (guess) job.
+    pub fn job_is_speculative(&self, job: JobId) -> bool {
+        self.jobs.get(&job).is_some_and(|j| j.spec)
+    }
+
     // ---------- worker deliveries ----------
 
     pub fn deliver_stt_delta(&mut self, job: JobId, delta: &str) -> Vec<ServerEvent> {
@@ -1730,10 +1793,38 @@ impl<S: SpeechToText, L: LanguageModel, T: TextToSpeech> RealtimeSession<S, L, T
         let mut out = Vec::new();
         match chunk {
             LlmChunk::Text(t) => {
+                self.answer_text.push_str(&t);
                 if self.gate_open && !self.wants_audio() {
                     // Text-only answer: text goes out as text, nothing spoken.
                     let oi = self.output_index;
                     let item_id = format!("msg_text_{}", self.response_id);
+                    if !self.text_item_open {
+                        self.text_item_open = true;
+                        let mut open = ConversationItem::message(
+                            &item_id,
+                            "assistant",
+                            vec![ItemContent::OutputText { text: String::new() }],
+                        );
+                        open.status = Some("in_progress".into());
+                        out.push(self.mk(
+                            "response.output_item.added",
+                            vec![
+                                ("response_id", s(&self.response_id)),
+                                ("output_index", serde_json::json!(oi)),
+                                ("item", open.to_wire()),
+                            ],
+                        ));
+                        out.push(self.mk(
+                            "response.content_part.added",
+                            vec![
+                                ("response_id", s(&self.response_id)),
+                                ("output_index", serde_json::json!(oi)),
+                                ("item_id", s(&item_id)),
+                                ("content_index", serde_json::json!(0)),
+                                ("part", serde_json::json!({"type": "text", "text": ""})),
+                            ],
+                        ));
+                    }
                     out.push(self.mk(
                         "response.output_text.delta",
                         vec![
@@ -1747,6 +1838,12 @@ impl<S: SpeechToText, L: LanguageModel, T: TextToSpeech> RealtimeSession<S, L, T
                     if let Some(p) = &mut self.playing {
                         p.text.push_str(&t);
                     }
+                    return out;
+                }
+                if !self.gate_open && !self.wants_audio() {
+                    // Speculative text-only guess: hold it like every other
+                    // guess output. The splitter path below would drop the
+                    // pieces in text-only mode and lose the text on release.
                     return out;
                 }
                 let pieces = self.splitter.feed(&t);
@@ -2120,7 +2217,57 @@ impl<S: SpeechToText, L: LanguageModel, T: TextToSpeech> RealtimeSession<S, L, T
             }
         }
         if !self.wants_audio() {
-            // Text-only answer with no playing item: still finish cleanly.
+            // Text-only answer: close the text item so clients that track
+            // output items see it complete, and keep it in history (the
+            // next turn reads only what is new). A guess released with its
+            // text already complete goes through here too.
+            if self.gate_open && self.response_created {
+                let rid = self.response_id.clone();
+                let item_id = format!("msg_text_{rid}");
+                let text = if self.answer_text.is_empty() {
+                    self.piece_texts.join("")
+                } else {
+                    self.answer_text.clone()
+                };
+                out.push(self.mk(
+                    "response.output_text.done",
+                    vec![
+                        ("response_id", s(&rid)),
+                        ("output_index", serde_json::json!(self.output_index)),
+                        ("item_id", s(&item_id)),
+                        ("content_index", serde_json::json!(0)),
+                        ("text", s(&text)),
+                    ],
+                ));
+                out.push(self.mk(
+                    "response.content_part.done",
+                    vec![
+                        ("response_id", s(&rid)),
+                        ("output_index", serde_json::json!(self.output_index)),
+                        ("item_id", s(&item_id)),
+                        ("content_index", serde_json::json!(0)),
+                        ("part", serde_json::json!({"type": "text", "text": text})),
+                    ],
+                ));
+                let mut done = ConversationItem::message(
+                    &item_id,
+                    "assistant",
+                    vec![ItemContent::OutputText { text: text.clone() }],
+                );
+                done.status = Some("completed".into());
+                out.push(self.mk(
+                    "response.output_item.done",
+                    vec![
+                        ("response_id", s(&rid)),
+                        ("output_index", serde_json::json!(self.output_index)),
+                        ("item", done.to_wire()),
+                    ],
+                ));
+                self.output_index += 1;
+                if !text.trim().is_empty() {
+                    self.history.push(done);
+                }
+            }
             out.extend(self.finish_response_keep_playing());
             return out;
         }
@@ -2217,6 +2364,51 @@ impl<S: SpeechToText, L: LanguageModel, T: TextToSpeech> RealtimeSession<S, L, T
             for (c, n, a) in held {
                 out.extend(self.emit_function_call(c, n, a));
             }
+        }
+        if !self.wants_audio() && !self.answer_text.is_empty() {
+            // A text-only guess already produced its text behind the gate:
+            // open its item and replay the text as deltas (the splitter
+            // path never ran for it), so the client sees the standard
+            // item lifecycle.
+            let item_id = format!("msg_text_{}", self.response_id);
+            if !self.text_item_open {
+                self.text_item_open = true;
+                let mut open = ConversationItem::message(
+                    &item_id,
+                    "assistant",
+                    vec![ItemContent::OutputText { text: String::new() }],
+                );
+                open.status = Some("in_progress".into());
+                out.push(self.mk(
+                    "response.output_item.added",
+                    vec![
+                        ("response_id", s(&self.response_id)),
+                        ("output_index", serde_json::json!(self.output_index)),
+                        ("item", open.to_wire()),
+                    ],
+                ));
+                out.push(self.mk(
+                    "response.content_part.added",
+                    vec![
+                        ("response_id", s(&self.response_id)),
+                        ("output_index", serde_json::json!(self.output_index)),
+                        ("item_id", s(&item_id)),
+                        ("content_index", serde_json::json!(0)),
+                        ("part", serde_json::json!({"type": "text", "text": ""})),
+                    ],
+                ));
+            }
+            let oi = self.output_index;
+            out.push(self.mk(
+                "response.output_text.delta",
+                vec![
+                    ("response_id", s(&self.response_id)),
+                    ("output_index", serde_json::json!(oi)),
+                    ("item_id", s(&item_id)),
+                    ("content_index", serde_json::json!(0)),
+                    ("delta", s(&self.answer_text.clone())),
+                ],
+            ));
         }
         out.extend(self.emit_ready_pieces());
         out.extend(self.pump_tts());
