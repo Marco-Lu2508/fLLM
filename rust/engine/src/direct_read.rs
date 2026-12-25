@@ -132,8 +132,11 @@ pub struct Stats {
     pub started: AtomicU64,
     /// Block reads skipped because a worker's last-block cache hit.
     pub cached_blocks: AtomicU64,
-    /// Millisecond timestamps of the last in-flight reads (the depth trace for tests).
-    pub in_flight_trace: Mutex<Vec<(u64, i64)>>,
+    /// Block reads in flight right now.
+    in_flight: AtomicU64,
+    /// Tests hold every read this long, so that the queue depth does not depend on the speed of the drive.
+    #[cfg(test)]
+    pub(crate) hold_ms: AtomicU64,
 }
 
 impl Stats {
@@ -359,8 +362,8 @@ impl DirectReader {
     }
 
     /// The rounded blocks one range needs: `(file offset, bytes)` pairs. Every block is `block` bytes except the
-    /// last one of the aligned span, which is shorter when the span ends mid-block; a block at the file's last
-    /// bytes comes back short from `pread` and the caller gets `UnexpectedEof` for what is missing.
+    /// last one of the aligned span, which is shorter when the span ends mid-block. The block that holds the end of the
+    /// file comes back shorter; that is an error only when the requested bytes themselves lie past the end.
     fn blocks_of(&self, offset: u64, len: usize) -> Vec<(u64, usize)> {
         if len == 0 {
             return Vec::new();
@@ -392,7 +395,10 @@ impl DirectReader {
         let blocks = self.blocks_of(offset, len);
         let got = self.inner.pool.read_blocks(&blocks, cancel, warm)?;
         let mut out = vec![0u8; len];
-        assemble(offset, len, &blocks, &got, &mut out)?;
+        let filled = assemble(offset, len, &blocks, &got, &mut out);
+        if filled < len {
+            return Err(ReadError::UnexpectedEof { offset, wanted: len, got: filled });
+        }
         Ok(out)
     }
 
@@ -451,28 +457,7 @@ impl DirectReader {
     pub fn read_rows(&self, table_offset: u64, row_bytes: usize, rows: &[u64], cancel: &Arc<AtomicBool>) -> ReadResult<Vec<Vec<u8>>> {
         let ranges: Vec<(u64, usize)> = rows.iter().map(|&r| (table_offset.saturating_add(r.saturating_mul(row_bytes as u64)), row_bytes)).collect();
         // rows on the same aligned block share one block read inside read_ranges
-        let aligned: Vec<(u64, usize)> = ranges
-            .iter()
-            .map(|&(off, len)| {
-                let align = self.inner.alignment as u64;
-                let start = off / align * align;
-                let end = (off + len as u64).div_ceil(align) * align;
-                let span = (end - start) as usize;
-                (start, span.max(len))
-            })
-            .collect();
-        let blocks = self.read_ranges(&aligned, cancel)?;
-        let mut out = Vec::with_capacity(rows.len());
-        for (i, &(off, _)) in ranges.iter().enumerate() {
-            let (start, _) = aligned[i];
-            let skip = (off - start) as usize;
-            let piece = &blocks[i];
-            if skip + row_bytes > piece.len() {
-                return Err(ReadError::UnexpectedEof { offset: off, wanted: row_bytes, got: piece.len().saturating_sub(skip) });
-            }
-            out.push(piece[skip..skip + row_bytes].to_vec());
-        }
-        Ok(out)
+        self.read_ranges(&ranges, cancel)
     }
 
     /// Fill the page cache with `[offset, offset + len)` in large sequential pieces on the pool (the startup fill). Stops when
@@ -521,10 +506,12 @@ pub fn coalesce(ranges: &[(u64, usize)]) -> Vec<(u64, usize)> {
     out
 }
 
-/// Copy the requested slice out of the aligned blocks `got` (assembled in block order).
-fn assemble(offset: u64, len: usize, blocks: &[(u64, usize)], got: &[Block], out: &mut [u8]) -> ReadResult<()> {
+/// Copy the requested slice out of the aligned blocks `got` (assembled in block order). Returns the bytes copied: fewer than `len` when
+/// the file ends inside the range.
+fn assemble(offset: u64, len: usize, blocks: &[(u64, usize)], got: &[Block], out: &mut [u8]) -> usize {
     debug_assert_eq!(out.len(), len);
     debug_assert_eq!(blocks.len(), got.len());
+    let mut filled = 0;
     for block in got {
         if block.data.is_empty() {
             continue;
@@ -543,8 +530,9 @@ fn assemble(offset: u64, len: usize, blocks: &[(u64, usize)], got: &[Block], out
         let dst = (copy_file_start - want_start) as usize;
         let n = ((copy_file_end - copy_file_start) as usize).min(block.data.len() - src).min(out.len() - dst);
         out[dst..dst + n].copy_from_slice(&block.data[src..src + n]);
+        filled += n;
     }
-    Ok(())
+    filled
 }
 
 pub const DEFAULT_BLOCK: usize = 1 << 20;
@@ -669,35 +657,21 @@ impl Pool {
 
 fn read_one(file: &FileBox, offset: u64, len: usize, cancel: &Arc<AtomicBool>, stats: &Stats, cache: &mut Option<Block>) -> ReadResult<Block> {
     // Count the read in flight around the syscall (the queue depth a measurement reached).
-    static IN_FLIGHT: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
-    let now = IN_FLIGHT.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+    let now = stats.in_flight.fetch_add(1, Relaxed) + 1;
     stats.started.fetch_add(1, Relaxed);
-    stats.max_in_flight.fetch_max(now as u64, Relaxed);
-    if let Ok(mut trace) = stats.in_flight_trace.try_lock() {
-        if trace.len() < 4096 {
-            trace.push((now as u64, 1));
-        }
-    }
+    stats.max_in_flight.fetch_max(now, Relaxed);
+    #[cfg(test)]
+    std::thread::sleep(std::time::Duration::from_millis(stats.hold_ms.load(Relaxed)));
     // O_DIRECT also wants the buffer itself sector-aligned; a plain Vec<u8> is not.
     // Read into a 4096-aligned scratch buffer and copy the block out.
     let mut scratch = imp::AlignedBuf::new(len);
-    let result = file.read_exact_at(&mut scratch[..], offset, cancel);
-    IN_FLIGHT.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
-    if let Ok(mut trace) = stats.in_flight_trace.try_lock() {
-        if trace.len() < 4096 {
-            trace.push((now as u64, -1));
-        }
-    }
-    match result {
-        Ok(()) => {
-            let buf: Vec<u8> = scratch[..len].to_vec();
-            *cache = Some(Block { offset, data: buf.clone() });
-            Ok(Block { offset, data: buf })
-        }
-        Err(e) => Err(e),
-    }
+    let result = file.read_at_most(&mut scratch[..], offset, cancel);
+    stats.in_flight.fetch_sub(1, Relaxed);
+    // the block that holds the end of the file comes back shorter: the caller compares with what it asked for
+    let buf: Vec<u8> = scratch[..result?].to_vec();
+    *cache = Some(Block { offset, data: buf.clone() });
+    Ok(Block { offset, data: buf })
 }
-
 
 impl Drop for Pool {
     fn drop(&mut self) {
@@ -706,11 +680,12 @@ impl Drop for Pool {
     }
 }
 
-/// One open file for `pread`-style reads. Implementations must fill the buffer completely or return an error or the bytes that
-/// exist at the end of the file (short reads are continued here, never reported as success with holes).
+/// One open file for `pread`-style reads.
 trait OpenFile: Sized {
     fn open(path: &Path, mode: Mode) -> io::Result<Self>;
-    fn read_exact_at(&self, buf: &mut [u8], offset: u64, cancel: &Arc<AtomicBool>) -> ReadResult<()>;
+    /// Fills `buf` from `offset` and returns the bytes read: fewer than `buf.len()` only when the file ends inside the buffer
+    /// (short reads before that are continued here).
+    fn read_at_most(&self, buf: &mut [u8], offset: u64, cancel: &Arc<AtomicBool>) -> ReadResult<usize>;
 }
 
 #[cfg(unix)]
@@ -725,10 +700,17 @@ mod imp {
         fn fcntl(fd: i32, cmd: i32, ...) -> i32;
     }
 
+    /// The value depends on the processor family: 0o40000 is `O_DIRECTORY` on ARM and PowerPC.
     #[cfg(any(target_os = "linux", target_os = "android"))]
-    const O_DIRECT: i32 = 0o40000;
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
-    const O_DIRECT: i32 = 0o10000;
+    const O_DIRECT: i32 = if cfg!(any(target_arch = "aarch64", target_arch = "arm")) {
+        0o200000
+    } else if cfg!(any(target_arch = "powerpc", target_arch = "powerpc64")) {
+        0o400000
+    } else if cfg!(any(target_arch = "mips", target_arch = "mips64")) {
+        0o100000
+    } else {
+        0o40000
+    };
     #[cfg(target_os = "macos")]
     const F_NOCACHE: i32 = 2;
 
@@ -786,8 +768,7 @@ mod imp {
             fn statx(dirfd: i32, path: *const u8, flags: i32, mask: u32, buf: *mut Statx) -> i32;
         }
         const AT_FDCWD: i32 = -100;
-        const AT_SYMLINK_NOFOLLOW: i32 = 0x100;
-        const STATX_BASIC_STATS: u32 = 0x0000_07ff;
+        const STATX_DIOALIGN: u32 = 0x2000;
         let cpath = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).ok()?;
         let mut st = Statx {
             mask: 0,
@@ -815,9 +796,10 @@ mod imp {
             dio_offset_align: 0,
             spare3: [0; 12],
         };
+        // Links are followed: the model cache of Hugging Face consists of them.
         // SAFETY: `st` is a valid statx buffer; the path is NUL terminated.
-        let r = unsafe { statx(AT_FDCWD, cpath.as_ptr().cast(), AT_SYMLINK_NOFOLLOW, STATX_BASIC_STATS | 0x800, &mut st) };
-        if r != 0 {
+        let r = unsafe { statx(AT_FDCWD, cpath.as_ptr().cast(), 0, STATX_DIOALIGN, &mut st) };
+        if r != 0 || st.mask & STATX_DIOALIGN == 0 {
             return None;
         }
         let a = (st.dio_mem_align).max(st.dio_offset_align);
@@ -860,7 +842,7 @@ mod imp {
             Ok(Self { file })
         }
 
-        fn read_exact_at(&self, buf: &mut [u8], offset: u64, cancel: &Arc<AtomicBool>) -> ReadResult<()> {
+        fn read_at_most(&self, buf: &mut [u8], offset: u64, cancel: &Arc<AtomicBool>) -> ReadResult<usize> {
             let mut done = 0usize;
             while done < buf.len() {
                 if cancel.load(Relaxed) {
@@ -870,12 +852,12 @@ mod imp {
                     .file
                     .read_at(&mut buf[done..], offset + done as u64)
                     .map_err(ReadError::Io)?;
-                if n == 0 {
-                    return Err(ReadError::UnexpectedEof { offset, wanted: buf.len(), got: done });
-                }
                 done += n;
+                if n == 0 || (done < buf.len() && self.file.metadata().is_ok_and(|m| offset + done as u64 >= m.len())) {
+                    break; // the end of the file; an unbuffered read must not go on from there, because the offset is off the sector grid
+                }
             }
-            Ok(())
+            Ok(done)
         }
     }
 
@@ -949,6 +931,8 @@ mod imp {
     const FILE_FLAG_NO_BUFFERING: u32 = 0x2000_0000;
     const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
     const ERROR_IO_PENDING: i32 = 997;
+    /// A read that starts at or past the end of the file.
+    const ERROR_HANDLE_EOF: i32 = 38;
 
     #[repr(C)]
     struct Overlapped {
@@ -995,7 +979,7 @@ mod imp {
             Ok(Self { handle, mode, _file: file })
         }
 
-        fn read_exact_at(&self, buf: &mut [u8], offset: u64, cancel: &Arc<AtomicBool>) -> ReadResult<()> {
+        fn read_at_most(&self, buf: &mut [u8], offset: u64, cancel: &Arc<AtomicBool>) -> ReadResult<usize> {
             let mut done = 0usize;
             while done < buf.len() {
                 if cancel.load(Relaxed) {
@@ -1012,19 +996,26 @@ mod imp {
                         // ERROR_IO_PENDING means the read is in flight: wait for it. Any other error is real.
                         // SAFETY: `ov` describes the in-flight read above.
                         let err = unsafe { GetLastError() } as i32;
+                        if err == ERROR_HANDLE_EOF {
+                            break;
+                        }
                         if err != ERROR_IO_PENDING {
                             return Err(ReadError::Io(io::Error::from_raw_os_error(err)));
                         }
                         // SAFETY: wait for the overlapped read to finish.
                         let ok = unsafe { GetOverlappedResult(self.handle, &mut ov, &mut transferred, 1) };
                         if ok == 0 {
-                            return Err(ReadError::Io(io::Error::last_os_error()));
+                            let e = io::Error::last_os_error();
+                            if e.raw_os_error() == Some(ERROR_HANDLE_EOF) {
+                                break;
+                            }
+                            return Err(ReadError::Io(e));
                         }
                     }
-                    if transferred == 0 {
-                        return Err(ReadError::UnexpectedEof { offset, wanted: buf.len(), got: done });
-                    }
                     done += transferred as usize;
+                    if transferred == 0 || (done < buf.len() && self._file.metadata().is_ok_and(|m| offset + done as u64 >= m.len())) {
+                        break; // the end of the file; an unbuffered read must not go on from there, because the offset is off the sector grid
+                    }
                 } else {
                     // Buffered fallback on Windows: seek this worker's own handle, then read. Each worker owns its
                     // handle, so the seek does not race another worker.
@@ -1032,13 +1023,13 @@ mod imp {
                     let mut f = &self._file;
                     f.seek(SeekFrom::Start(offset + done as u64)).map_err(ReadError::Io)?;
                     match f.read(&mut buf[done..]) {
-                        Ok(0) => return Err(ReadError::UnexpectedEof { offset, wanted: buf.len(), got: done }),
+                        Ok(0) => break,
                         Ok(n) => done += n,
                         Err(e) => return Err(ReadError::Io(e)),
                     }
                 }
             }
-            Ok(())
+            Ok(done)
         }
     }
 
@@ -1083,7 +1074,7 @@ mod imp {
         // Probe at offset 0 with a full aligned block (the same rule as Unix: the last partial block would be
         // refused for its short length, not for the file system).
         let mut aligned = AlignedBuf::new(alignment);
-        file.read_exact_at(&mut aligned[..], 0, &Arc::new(AtomicBool::new(false))).map_err(|e| match e {
+        file.read_at_most(&mut aligned[..], 0, &Arc::new(AtomicBool::new(false))).map_err(|e| match e {
             ReadError::Io(io) => io,
             ReadError::Cancelled => io::Error::new(io::ErrorKind::Interrupted, "probe cancelled"),
             ReadError::UnexpectedEof { offset, wanted, got } => io::Error::new(io::ErrorKind::UnexpectedEof, format!("probe at {offset}: wanted {wanted}, got {got}")),
@@ -1111,7 +1102,7 @@ mod imp {
         fn open(path: &Path, _mode: Mode) -> io::Result<Self> {
             Ok(Self(std::fs::File::open(path)?))
         }
-        fn read_exact_at(&self, _buf: &mut [u8], _offset: u64, _cancel: &Arc<AtomicBool>) -> ReadResult<()> {
+        fn read_at_most(&self, _buf: &mut [u8], _offset: u64, _cancel: &Arc<AtomicBool>) -> ReadResult<usize> {
             Err(ReadError::Io(io::Error::new(io::ErrorKind::Unsupported, "direct reads are not available on this platform")))
         }
     }
@@ -1123,12 +1114,12 @@ mod imp {
 use imp::PlatformFile;
 
 trait OpenFileDyn: Send + Sync {
-    fn read_exact_at_dyn(&self, buf: &mut [u8], offset: u64, cancel: &Arc<AtomicBool>) -> ReadResult<()>;
+    fn read_at_most_dyn(&self, buf: &mut [u8], offset: u64, cancel: &Arc<AtomicBool>) -> ReadResult<usize>;
 }
 
 impl<T: OpenFile + Send + Sync> OpenFileDyn for T {
-    fn read_exact_at_dyn(&self, buf: &mut [u8], offset: u64, cancel: &Arc<AtomicBool>) -> ReadResult<()> {
-        self.read_exact_at(buf, offset, cancel)
+    fn read_at_most_dyn(&self, buf: &mut [u8], offset: u64, cancel: &Arc<AtomicBool>) -> ReadResult<usize> {
+        self.read_at_most(buf, offset, cancel)
     }
 }
 
@@ -1139,9 +1130,9 @@ impl FileBox {
         let f: Box<dyn OpenFileDyn> = Box::new(PlatformFile::open(path, mode)?);
         Ok(Self(Some(f)))
     }
-    fn read_exact_at(&self, buf: &mut [u8], offset: u64, cancel: &Arc<AtomicBool>) -> ReadResult<()> {
+    fn read_at_most(&self, buf: &mut [u8], offset: u64, cancel: &Arc<AtomicBool>) -> ReadResult<usize> {
         match &self.0 {
-            Some(f) => f.read_exact_at_dyn(buf, offset, cancel),
+            Some(f) => f.read_at_most_dyn(buf, offset, cancel),
             None => Err(ReadError::Io(io::Error::new(io::ErrorKind::BrokenPipe, "file not open"))),
         }
     }

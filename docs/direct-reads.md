@@ -116,27 +116,24 @@ blocks, bytes from storage, cancelled, errors, largest in-flight depth) are in i
 
 ## Platforms
 
-| | direct read | refused fallback | run here |
+| | direct read | refused fallback | checked |
 |---|---|---|---|
-| Linux | `O_DIRECT` + thread pool, `STATX_DIOALIGN` | buffered `pread`, printed once | yes |
-| macOS | `F_NOCACHE` + `pread` | buffered `pread` | compiled only (shared Unix code), not run |
-| Windows | `FILE_FLAG_NO_BUFFERING` overlapped | buffered reads on the worker's handle | compiled only, not run |
+| Linux | `O_DIRECT` + thread pool, `STATX_DIOALIGN` | buffered `pread`, printed once | reader tests in CI (x86-64, ARM64), measurements on x86-64 |
+| macOS | `F_NOCACHE` + `pread` | buffered `pread` | reader tests in CI, speed not measured |
+| Windows | `FILE_FLAG_NO_BUFFERING` overlapped | buffered reads on the worker's handle | reader tests in CI, speed not measured |
 
 What runs by default (no switch) on each platform: nothing new. The expert queue and the startup fill stay off by
 default on every platform (`--expert-io faults` is the default); the table choice is automatic and keeps the page
 cache for a fitting table, going unbuffered only when the table does not fit and the probe measures it fast. On
 Windows and macOS the same defaults apply: the buffered queued reads and the probed unbuffered table reads run only
 behind `--expert-io direct`, `--warm-start`, or a measured `--table-io direct`/`auto` choice, exactly as on Linux.
-The reader tests run on Linux CI; the Windows and macOS modules are compile-checked (see below) and their tests are
-portable (temporary files, no Linux-only calls outside `#[cfg(target_os = "linux")]` benches).
 
-The reader tests (`direct_read::tests`) run on the build machines: unaligned ranges, end of file, a truncated file while the
+The reader tests (`direct_read::tests`) run on Linux, macOS and Windows: unaligned ranges, the last partial block of a file
+(model files rarely end on a 4 KiB boundary), reads past the end, a truncated file while the
 reader is open, cancellation, refused direct mode (tmpfs paths refuse `O_DIRECT` and fall back buffered, with the refusal
 printed), rows together, a randomised comparison against plain reads (200 ranges over a 4 MiB pattern file), the configured
 queue depth at 1/4/8 workers, coalescing of neighbouring ranges, and a residency check (cold ranges queued through the
-shared reader are resident afterwards). The Windows and macOS modules plus `expert_cache/os.rs` are checked without a full
-cross build by compiling standalone copies with `rustc --emit metadata` for the linux, windows-gnu and apple-darwin targets
-(the `xcheck` script in the work log).
+shared reader are resident afterwards, Linux only).
 
 ## Measurements
 
@@ -209,5 +206,5 @@ afterwards against 32 MiB buffered, measured above), skips resident ranges, prod
 errors, and reads no more bytes from the drive than the faults.
 
 Not run: a Qwen3.8-Flash-Next-class 28.8 GB n-gram table (no such file here; the table path is covered by the reader tests,
-the hot-row cache tests, the 8 GiB row measurement above, and the `Ram`/`Cached` choices on OLMoE's 58 MB embedding), macOS
-and Windows runs (compiled only), and SATA or network drives.
+the hot-row cache tests, the 8 GiB row measurement above, and the `Ram`/`Cached` choices on OLMoE's 58 MB embedding), speed
+on macOS, Windows and ARM, and SATA or network drives.
