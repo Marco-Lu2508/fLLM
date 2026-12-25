@@ -951,6 +951,8 @@ pub enum Message {
     PasteKey,
     /// *Restart to update*: the unpacked version is put in place and the app starts again.
     UpdateInstall,
+    /// *Roll back*: the previous version is put back and the app starts again.
+    UpdateRollback,
     /// Ctrl+V in the chat box: the text of the clipboard is read first.
     ChatPaste,
     ChatPasted(Option<String>),
@@ -3218,6 +3220,29 @@ impl App {
                 let Some(install) = exe.parent().map(std::path::Path::to_path_buf) else { return Task::none() };
                 let name = crate::selfupdate::exe_name(&exe);
                 self.install_update(&stage, &install, &name, true)
+            }
+            Message::UpdateRollback => {
+                let Ok(exe) = std::env::current_exe() else { return Task::none() };
+                let Some(install) = exe.parent().map(std::path::Path::to_path_buf) else { return Task::none() };
+                let Some(p) = crate::selfupdate::pending(&install) else { return Task::none() };
+                let name = crate::selfupdate::exe_name(&exe);
+                match crate::selfupdate::rollback(&install, &p) {
+                    Ok(()) => {
+                        self.dk.pending = None;
+                        self.sidecar = None;
+                        match std::process::Command::new(install.join(&name)).env("FLLM_ROLLBACK", "1").spawn() {
+                            Ok(_) => iced::exit(),
+                            Err(e) => {
+                                self.dk.update = crate::updates::State::Failed(format!("The previous version is back, but the app could not be started again: {e}. Start it by hand."));
+                                Task::none()
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        self.dk.update = crate::updates::State::Failed(e);
+                        Task::none()
+                    }
+                }
             }
             Message::PasteKey => {
                 // only the chat box takes pictures
@@ -11355,7 +11380,8 @@ impl App {
     /// Puts the unpacked new version over the installation and starts it (`relaunch`). The engine is
     /// stopped only when the files are in place, so a failure leaves everything as it was.
     pub fn install_update(&mut self, stage: &std::path::Path, install: &std::path::Path, exe_name: &str, relaunch: bool) -> Task<Message> {
-        match crate::selfupdate::apply(stage, install, exe_name) {
+        let to_version = self.dk.release.as_ref().map_or("", |r| r.tag.trim_start_matches('v'));
+        match crate::selfupdate::apply_with(stage, install, exe_name, env!("CARGO_PKG_VERSION"), to_version) {
             Ok(_) => {
                 // dropping the engine this app started stops it, before the new one is started
                 self.sidecar = None;
@@ -12937,10 +12963,18 @@ pub fn run() -> iced::Result {
             }
         }
     }
-    // the files an earlier update moved aside and the downloads that are not newer are deleted
+    // an interrupted update is repaired first (a version that starts, always), then a
+    // pending update this healthy start commits, with its previous files
     if let (Ok(exe), Some(data)) = (std::env::current_exe(), store::data_file().parent().map(std::path::Path::to_path_buf)) {
         if let Some(install) = exe.parent() {
-            crate::selfupdate::clean_up(install, &data.join("update"), env!("CARGO_PKG_VERSION"));
+            let name = crate::selfupdate::exe_name(&exe);
+            match crate::selfupdate::recover(install, &name) {
+                Ok(pending) => {
+                    crate::selfupdate::clean_up(install, &data.join("update"), env!("CARGO_PKG_VERSION"));
+                    let _ = pending;
+                }
+                Err(e) => eprintln!("fLLM: the last update could not be repaired ({e}); starting with what is there."),
+            }
         }
     }
     let (size, position) = crate::desktop::Desktop::load(&store::data_file().with_file_name("desktop.json"))
