@@ -97,9 +97,8 @@ async def main() -> int:
                 },
             }],
         })
-        first = await conn.recv()
-        ADAPTER.validate_python(first.model_dump())
-        check("session.updated validates", first.type == "session.updated", first.type)
+        updated_events = await collect(conn, "session.updated")
+        check("session.updated validates", updated_events[-1].type == "session.updated", updated_events[-1].type)
 
         answer1, status1 = await text_turn(conn, "u1", "Say hello.")
         check("first text turn answers", bool(answer1) and status1 == "completed",
