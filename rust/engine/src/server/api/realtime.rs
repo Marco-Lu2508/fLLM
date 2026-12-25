@@ -678,6 +678,7 @@ enum Inbound {
     TtsAudio(JobId, Vec<f32>),
     TtsFinished(JobId),
     TtsFailed(JobId, String),
+    #[allow(dead_code)]
     Shutdown,
 }
 
