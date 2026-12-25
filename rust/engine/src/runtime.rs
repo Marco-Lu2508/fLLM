@@ -158,6 +158,9 @@ pub struct InferenceRuntime {
     /// Per-round arbitration between prompt lookup, the model draft source and plain decoding (`speculative::DraftPolicy`);
     /// present when a combinable source (suffix, draft model or MTP) is attached and `FLLM_SPEC_POLICY` is not `off`.
     spec_policy: Option<crate::speculative::DraftPolicy>,
+    /// The policy of seeded, sampled requests. A draft decides how many random numbers a round consumes, so its choices must not
+    /// depend on how long a pass took: this one has fixed prices and learns only from the tokens of the sequence itself.
+    spec_policy_seeded: Option<crate::speculative::DraftPolicy>,
     /// Most lookup drafts offered to the policy per round (`--lookup-max-t`).
     spec_lookup_max: usize,
     /// Most tokens the MTP block chains per round (its depth; `--num-speculative-tokens` for `--speculative mtp`).
@@ -340,6 +343,7 @@ impl InferenceRuntime {
             },
             spec_tokens: speculative_lookup,
             spec_policy: None,
+            spec_policy_seeded: None,
             spec_lookup_max: 12,
             spec_mtp_depth: 4,
             spec_min_p: 0.5,
@@ -1848,7 +1852,23 @@ impl InferenceRuntime {
         if let Some(table) = spec_fixed_costs() {
             policy.set_fixed_costs(&table);
         }
+        let mut seeded = policy.clone();
+        if !seeded.fixed() {
+            // no table: the relative prices of `speculative::prior_shape`
+            seeded.set_fixed_costs(&[]);
+        }
+        self.spec_policy_seeded = Some(seeded);
         self.spec_policy = Some(policy);
+    }
+
+    /// Whether the text of a request depends on the number of random numbers its rounds consume and must be the same on every run.
+    fn needs_repeatable_drafts(sampling: &crate::sampling::SamplingParams) -> bool {
+        sampling.seed.is_some() && !sampling.is_greedy() && !sampling.argmax_only()
+    }
+
+    /// The draft policy that decides for a sequence: the one with fixed prices when `repeatable`.
+    fn spec_policy_for(&mut self, repeatable: bool) -> Option<&mut crate::speculative::DraftPolicy> {
+        if repeatable { self.spec_policy_seeded.as_mut() } else { self.spec_policy.as_mut() }
     }
 
     /// The policy knobs of `bin/serve.rs`: the lookup window cap, the MTP chain depth and its confidence floor.
@@ -1861,6 +1881,24 @@ impl InferenceRuntime {
     /// Whether the draft policy currently arbitrates between sources.
     pub fn spec_policy_active(&self) -> bool {
         self.spec_policy.is_some()
+    }
+
+    /// Pretend every window size had been measured at `ms` (windows 1, 2, ... rows), as on a machine of that speed.
+    #[cfg(test)]
+    pub(crate) fn pretend_measured_costs(&mut self, ms: &[f64]) {
+        self.ensure_spec_policy();
+        if let Some(policy) = &mut self.spec_policy {
+            policy.pretend_measured(ms);
+        }
+    }
+
+    /// Fix the window prices of the draft policy (what `FLLM_SPEC_FIXED_COSTS` does), so a test does not depend on the speed of the machine.
+    #[cfg(test)]
+    pub(crate) fn fix_spec_costs(&mut self, ms: &[f64]) {
+        self.ensure_spec_policy();
+        if let Some(policy) = &mut self.spec_policy {
+            policy.set_fixed_costs(ms);
+        }
     }
 
     fn policy_conflict(&self) -> bool {
@@ -3009,6 +3047,9 @@ impl InferenceRuntime {
             // its index never goes stale while the model source carries the text.
             let started = Instant::now();
             let active = self.scheduler.sequences.keys().copied().collect::<std::collections::HashSet<_>>();
+            for policy in [&mut self.spec_policy, &mut self.spec_policy_seeded].into_iter().flatten() {
+                policy.retain(&active);
+            }
             if let Some(draft) = &mut self.draft {
                 draft.retain(&active)?;
             }
@@ -3053,7 +3094,8 @@ impl InferenceRuntime {
                     } else {
                         0
                     };
-                    let pick = match &mut self.spec_policy {
+                    let repeatable = Self::needs_repeatable_drafts(&sampling);
+                    let pick = match self.spec_policy_for(repeatable) {
                         Some(policy) => policy.choose(sid, lookup_tokens.len(), match_len, model_cap),
                         None => continue,
                     };
@@ -3083,7 +3125,7 @@ impl InferenceRuntime {
                                     );
                                 }
                             } else if let Some(mtp) = &mut self.mtp {
-                                let mut draft_policy = self.spec_policy.clone();
+                                let draft_policy = if repeatable { &self.spec_policy_seeded } else { &self.spec_policy };
                                 let mut chain_state = crate::speculative::MtpChainState::default();
                                 let (mut tokens, mut probs) = mtp.propose_chain(
                                     sid,
@@ -3091,7 +3133,7 @@ impl InferenceRuntime {
                                     remaining,
                                     pick.drafts,
                                     self.spec_min_p,
-                                    &mut |idx, p, cap_rows| match &mut draft_policy {
+                                    &mut |idx, p, cap_rows| match draft_policy {
                                         Some(pol) => pol.keep_draft(sid, &mut chain_state, idx, p, cap_rows),
                                         None => true,
                                     },
@@ -3929,7 +3971,8 @@ impl InferenceRuntime {
                 // A plain round: its measured time prices the baseline every draft source must beat.
                 let total_rows = rows.len().max(1) as f64;
                 let ms = forward_started.elapsed().as_secs_f64() * 1000.0 / total_rows;
-                if let Some(policy) = &mut self.spec_policy {
+                let policy = if Self::needs_repeatable_drafts(&sampling) { &mut self.spec_policy_seeded } else { &mut self.spec_policy };
+                if let Some(policy) = policy {
                     policy.observe_plain(sid, ms);
                 }
             }
@@ -4091,7 +4134,8 @@ impl InferenceRuntime {
             }
             self.spec_delta.record(cand.draft.len(), accepted);
             if let Some(pending) = self.spec_pending.remove(&sid) {
-                if let Some(policy) = &mut self.spec_policy {
+                let policy = if Self::needs_repeatable_drafts(&sampling) { &mut self.spec_policy_seeded } else { &mut self.spec_policy };
+                if let Some(policy) = policy {
                     // The forward pass is shared by the batch: charge this sequence its rows' share of its time,
                     // plus the measured time of generating its proposal.
                     let total_rows = rows.len().max(1) as f64;

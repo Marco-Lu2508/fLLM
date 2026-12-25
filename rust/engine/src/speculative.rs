@@ -747,6 +747,17 @@ impl DraftPolicy {
         self.last_seen[t] = self.rounds;
     }
 
+    #[cfg(test)]
+    pub(crate) fn pretend_measured(&mut self, ms: &[f64]) {
+        for (i, &v) in ms.iter().enumerate() {
+            for _ in 0..1000 {
+                self.observe_cost(i + 1, v);
+            }
+        }
+        self.plain_ema = 1.0 / ms[0];
+        self.plain_n = 1000;
+    }
+
     fn observe_rate(seq: &mut SeqPolicy, source: DraftSource, accepted: usize, value_ms: f64) {
         if value_ms <= 0.0 {
             return;

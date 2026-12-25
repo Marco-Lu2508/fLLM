@@ -10,6 +10,11 @@ use crate::GgufModel;
 use fllm_checkpoint::OutputDType;
 use std::path::PathBuf;
 
+/// Window prices at which drafts pay, for tests about what drafts do: the speed of the machine must not decide whether they run.
+fn cheap_windows() -> Vec<f64> {
+    (0..32).map(|i| 1.0 + 0.1 * f64::from(i)).collect()
+}
+
 const PROMPT: [i64; 12] = [1, 5, 9, 3, 17, 40, 5, 9, 3, 17, 40, 5];
 
 fn fixture() -> PathBuf {
@@ -73,6 +78,7 @@ fn every_speculation_source_reproduces_greedy_decoding() {
     // suffix matching
     let mut rt = runtime(0);
     rt.enable_suffix(5, SuffixConfig::default()).unwrap();
+    rt.fix_spec_costs(&cheap_windows());
     let (tokens, lps) = generate(&mut rt, "suffix", 40, greedy_logprobs());
     assert_eq!(tokens, plain, "suffix speculation changed the output");
     assert_close_logprobs(&lps, &plain_lp, "suffix");
@@ -81,6 +87,7 @@ fn every_speculation_source_reproduces_greedy_decoding() {
     // a draft model: the target itself, so everything must be accepted
     let mut rt = runtime(0);
     rt.enable_draft(load(), 4).unwrap();
+    rt.fix_spec_costs(&cheap_windows());
     rt.attach_compute("cpu").unwrap();
     let (tokens, lps) = generate(&mut rt, "draft", 40, greedy_logprobs());
     assert_eq!(tokens, plain, "draft-model speculation changed the output");
@@ -101,6 +108,7 @@ fn the_suffix_cache_survives_a_restart_and_keeps_the_output() {
 
     let mut first = runtime(0);
     first.enable_suffix(5, SuffixConfig::default()).unwrap();
+    first.fix_spec_costs(&cheap_windows());
     assert_eq!(first.persist_suffix_cache(&dir, "digest1"), 0, "nothing to restore on the first run");
     let (tokens, _) = generate(&mut first, "first", 40, SamplingParams::default());
     assert_eq!(tokens, plain);
@@ -113,6 +121,7 @@ fn the_suffix_cache_survives_a_restart_and_keeps_the_output() {
 
     let mut second = runtime(0);
     second.enable_suffix(5, SuffixConfig::default()).unwrap();
+    second.fix_spec_costs(&cheap_windows());
     assert_eq!(second.persist_suffix_cache(&dir, "digest1"), 1, "the earlier generation comes back");
     let (tokens, _) = generate(&mut second, "second", 40, SamplingParams::default());
     assert_eq!(tokens, plain, "restored drafts changed the output");
@@ -123,6 +132,7 @@ fn the_suffix_cache_survives_a_restart_and_keeps_the_output() {
     // under the right name is covered in `mem::suffix_tier`)
     let mut other = runtime(0);
     other.enable_suffix(5, SuffixConfig::default()).unwrap();
+    other.fix_spec_costs(&cheap_windows());
     assert_eq!(other.persist_suffix_cache(&dir, "digest2"), 0);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -140,6 +150,7 @@ fn stochastic_requests_speculate_stay_reproducible_and_accept_a_matching_draft()
     let params = SamplingParams { temperature: 0.9, top_k: 20, top_p: 0.95, seed: Some(1234), ..Default::default() };
     let mut rt = runtime(0);
     rt.enable_draft(load(), 4).unwrap();
+    rt.fix_spec_costs(&cheap_windows());
     rt.attach_compute("cpu").unwrap();
     let (a, _) = generate(&mut rt, "a", 40, params.clone());
     let stats = rt.speculative_status().2;
@@ -150,6 +161,7 @@ fn stochastic_requests_speculate_stay_reproducible_and_accept_a_matching_draft()
     // same seed, same output (new runtime, new sequence ids)
     let mut rt2 = runtime(0);
     rt2.enable_draft(load(), 4).unwrap();
+    rt2.fix_spec_costs(&cheap_windows());
     rt2.attach_compute("cpu").unwrap();
     let (b, _) = generate(&mut rt2, "b", 40, params.clone());
     assert_eq!(a, b, "seeded speculative sampling must be reproducible");
@@ -233,6 +245,7 @@ fn mtp_runtime(depth: usize, min_p: f32) -> InferenceRuntime {
     let mut rt = InferenceRuntime::with_speculative(mtp_load(), 4, 64, Vec::new(), 0, 0).unwrap();
     rt.set_spec_policy_knobs(12, depth, min_p);
     rt.enable_mtp(depth).unwrap();
+    rt.fix_spec_costs(&cheap_windows());
     rt.attach_compute("cpu").unwrap();
     rt
 }
@@ -292,6 +305,36 @@ fn chained_mtp_matches_plain_greedy_at_every_depth() {
     assert!(rt.speculative_status().2.steps > 0);
 }
 
+/// The same seed gives the same text on a slow and on a fast machine: how long a pass took must not decide how many random numbers a
+/// seeded request consumes. One runtime believes that long windows are nearly free, the other that they are very dear.
+#[test]
+fn a_seeded_request_does_not_depend_on_the_measured_time() {
+    let params = SamplingParams { temperature: 0.9, top_k: 20, top_p: 0.95, seed: Some(1234), ..Default::default() };
+    let cheap: Vec<f64> = (0..32).map(|i| 10.0 + 0.01 * f64::from(i)).collect();
+    let dear: Vec<f64> = (0..32).map(|i| 10.0 + 200.0 * f64::from(i)).collect();
+    let draft = |costs: &[f64]| {
+        let mut rt = runtime(0);
+        rt.enable_draft(load(), 4).unwrap();
+        rt.attach_compute("cpu").unwrap();
+        rt.pretend_measured_costs(costs);
+        rt
+    };
+    let mtp = |costs: &[f64]| {
+        let mut rt = InferenceRuntime::with_speculative(mtp_load(), 4, 64, Vec::new(), 0, 0).unwrap();
+        rt.set_spec_policy_knobs(12, 4, 0.0);
+        rt.enable_mtp(4).unwrap();
+        rt.attach_compute("cpu").unwrap();
+        rt.pretend_measured_costs(costs);
+        rt
+    };
+    for (what, mut fast, mut slow) in [("draft model", draft(&cheap), draft(&dear)), ("mtp", mtp(&cheap), mtp(&dear))] {
+        let (a, _) = generate(&mut fast, "a", 40, params.clone());
+        let (b, _) = generate(&mut slow, "b", 40, params.clone());
+        assert_eq!(a, b, "{what}: the measured time changed a seeded answer");
+        assert!(fast.speculative_status().2.steps > 0 && slow.speculative_status().2.steps > 0, "{what}: nothing was drafted");
+    }
+}
+
 /// Suffix lookup and a draft model attached together: the policy arbitrates per round, the greedy output is plain
 /// decoding's, and over a repeating text a source wins rounds.
 #[test]
@@ -301,6 +344,7 @@ fn suffix_and_draft_model_together_keep_the_greedy_output() {
     rt.set_spec_policy_knobs(12, 4, 0.5);
     rt.enable_suffix(6, SuffixConfig::default()).unwrap();
     rt.enable_draft(load(), 4).unwrap();
+    rt.fix_spec_costs(&cheap_windows());
     rt.attach_compute("cpu").unwrap();
     let (tokens, _) = generate(&mut rt, "both", 40, greedy_logprobs());
     assert_eq!(tokens, plain);
@@ -524,6 +568,7 @@ fn processed_log_probabilities_are_reported_on_the_plain_and_the_speculative_pat
     let sampled = SamplingParams { temperature: 0.9, top_k: 4, logprobs: Some(8), logprobs_processed: true, seed: Some(3), ..Default::default() };
     let mut speculative = runtime(0);
     speculative.enable_draft(load(), 3).unwrap();
+    speculative.fix_spec_costs(&cheap_windows());
     speculative.attach_compute("cpu").unwrap();
     for rt in [&mut runtime(0), &mut speculative] {
         let (tokens, lps) = generate(rt, "s", 20, sampled.clone());
@@ -583,6 +628,7 @@ fn grammar_constrained_requests_speculate_and_stay_inside_the_grammar() {
     assert!(ngram.speculative_status().2.steps > 0);
     let mut drafted = make(0);
     drafted.enable_draft(load(), 3).unwrap();
+    drafted.fix_spec_costs(&cheap_windows());
     drafted.attach_compute("cpu").unwrap();
     assert_eq!(constrained(&mut drafted, "draft", 30), plain);
     assert!(drafted.speculative_status().2.steps > 0);
@@ -635,6 +681,7 @@ fn jump_forward_keeps_the_tokens_and_steps_aside_for_draft_models() {
     // a draft model keeps per-token state of its own: the engine does not jump, and the tokens are still the same
     let mut drafted = make(0);
     drafted.enable_draft(load(), 3).unwrap();
+    drafted.fix_spec_costs(&cheap_windows());
     drafted.attach_compute("cpu").unwrap();
     let (with_draft, draft_stats) = constrained_jump(&mut drafted, "draft", grammar, true);
     assert_eq!(with_draft, plain);
@@ -672,6 +719,7 @@ fn qwen4_hc_mtp_matches_plain_greedy() {
     .unwrap();
     rt.set_spec_policy_knobs(12, 4, 0.0);
     rt.enable_mtp(4).unwrap();
+    rt.fix_spec_costs(&cheap_windows());
     rt.attach_compute("cpu").unwrap();
     let (tokens, _) = generate(&mut rt, "hc-mtp", 200, greedy_logprobs());
     assert_eq!(tokens, plain, "hyper-connection MTP changed the greedy output");
@@ -704,6 +752,7 @@ fn suffix_and_mtp_together_keep_the_greedy_output() {
     rt.set_spec_policy_knobs(12, 4, 0.0);
     rt.enable_suffix(6, SuffixConfig::default()).unwrap();
     rt.enable_mtp(4).unwrap();
+    rt.fix_spec_costs(&cheap_windows());
     rt.attach_compute("cpu").unwrap();
     let (tokens, _) = generate(&mut rt, "both", 40, greedy_logprobs());
     assert_eq!(tokens, plain);
@@ -725,6 +774,7 @@ fn sequential_requests_on_one_runtime_keep_the_greedy_output() {
     rt.set_spec_policy_knobs(12, 4, 0.5);
     rt.enable_suffix(6, SuffixConfig::default()).unwrap();
     rt.enable_mtp(4).unwrap();
+    rt.fix_spec_costs(&cheap_windows());
     rt.attach_compute("cpu").unwrap();
     for i in 0..3 {
         let (tokens, _) = generate(&mut rt, &format!("req{i}"), 30, greedy_logprobs());

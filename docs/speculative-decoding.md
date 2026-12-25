@@ -27,7 +27,7 @@ does not fit). `FLLM_SPEC_ADAPTIVE=0` switches the adaptive draft length off (de
 its draft length between 1 and the configured maximum from its recent acceptance rate; under the draft policy it makes the
 winning source draft its full available window instead). `FLLM_SPEC_POLICY=off` switches the draft
 policy below off and restores the single-source behaviour; `FLLM_SPEC_FIXED_COSTS=ms,ms,...` fixes the policy's window prices
-(round milliseconds of windows 1, 2, ... rows) so choices repeat exactly.
+(round milliseconds of windows 1, 2, ... rows) so choices repeat exactly. Sampled requests with a seed always use fixed prices.
 
 ## Choosing the source per round (the draft policy)
 
@@ -45,7 +45,9 @@ rests only when its measured rate falls below 0.9 times plain decoding; the mode
 in which it was available without being chosen, so no source can switch itself off for the life of the process and
 speculative decoding is never slower than plain for long on text where drafts do not pay. The MTP chain depth follows the
 same prices (confidence-bucketed acceptance against measured window costs, on top of the `--spec-min-p` stop). The policy
-only chooses which drafts are verified; the output is unchanged. Adapted from Strata's draft policy (MIT, see
+only chooses which drafts are verified; the greedy output is unchanged. A draft also decides how many random numbers a sampled round
+consumes, so requests with a seed do not use the measured times: they are priced with fixed relative window costs and learn only from
+their own tokens, and the same seed gives the same text whatever the load of the machine. Adapted from Strata's draft policy (MIT, see
 THIRD_PARTY.md); the advanced parts of that policy (cost learning stretches, lookup chained after an MTP window) are not
 ported.
 
