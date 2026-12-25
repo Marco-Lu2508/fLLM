@@ -95,7 +95,7 @@ fn call(app: &App, id: &str) -> Call {
     for item in &app.code().items {
         if let Item::Call(c) = item {
             if c.id == id {
-                return c.clone();
+                return (**c).clone();
             }
         }
     }

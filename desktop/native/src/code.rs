@@ -251,7 +251,7 @@ pub enum Item {
         sent: Option<String>,
     },
     Assistant { text: String, md: Box<markdown::Content> },
-    Call(Call),
+    Call(Box<Call>),
     Note(String),
     /// The self-review's message to the model (`selfReview` pushes it into `ctx.messages` and
     /// never shows it): the view skips it, the wire sends it.
@@ -1920,7 +1920,7 @@ impl CodeState {
                     md.push_str(&text);
                     Item::Assistant { text, md: Box::new(md) }
                 }
-                call @ Saved::Call { .. } => Item::Call(restored_call(call)),
+                call @ Saved::Call { .. } => Item::Call(Box::new(restored_call(call))),
                 Saved::Note { text } => Item::Note(text),
                 Saved::ReviewFeedback { text } => Item::ReviewFeedback(text),
                 Saved::StopHook { text } => Item::StopHook(text),
@@ -1935,13 +1935,13 @@ impl CodeState {
     /// The calls of the last round: those after the last assistant item.
     fn last_round(&self) -> impl Iterator<Item = &Call> {
         let start = self.items.iter().rposition(|i| matches!(i, Item::Assistant { .. })).map_or(0, |i| i + 1);
-        self.items[start..].iter().filter_map(|i| if let Item::Call(c) = i { Some(c) } else { None })
+        self.items[start..].iter().filter_map(|i| if let Item::Call(c) = i { Some(&**c) } else { None })
     }
 
     /// The question of the agent that waits for your answer.
     pub fn pending_ask(&self) -> Option<&Call> {
         self.items.iter().rev().find_map(|i| match i {
-            Item::Call(c) if c.kind == ToolKind::Ask && c.state == CallState::Pending => Some(c),
+            Item::Call(c) if c.kind == ToolKind::Ask && c.state == CallState::Pending => Some(&**c),
             _ => None,
         })
     }
@@ -2081,7 +2081,7 @@ impl CodeState {
                 Item::Note(_) => {}
                 Item::Assistant { text, .. } => {
                     // the calls that follow this answer belong to it
-                    let calls: Vec<&Call> = items[i + 1..].iter().take_while(|n| matches!(n, Item::Call(_))).filter_map(|n| if let Item::Call(c) = n { Some(c) } else { None }).collect();
+                    let calls: Vec<&Call> = items[i + 1..].iter().take_while(|n| matches!(n, Item::Call(_))).filter_map(|n| if let Item::Call(c) = n { Some(&**c) } else { None }).collect();
                     let mut m = WireMessage::new("assistant", text.clone());
                     if !calls.is_empty() {
                         m.tool_calls = Some(Value::Array(calls.iter().map(|c| json!({"id": c.id, "type": "function", "function": {"name": c.name, "arguments": c.args}})).collect()));
@@ -2272,7 +2272,7 @@ impl CodeState {
             check: None,
             sent: None,
         };
-        self.items.push(Item::Call(call));
+        self.items.push(Item::Call(Box::new(call)));
         let base = env.base.to_string();
         Task::perform(
             async move {
@@ -2291,7 +2291,7 @@ impl CodeState {
         let tool = self.tool(&name).cloned();
         let permission = tool.as_ref().map_or(Permission::Other, |t| t.permission);
         let kind = tool.as_ref().map_or(ToolKind::Server, |t| t.kind.clone());
-        self.items.push(Item::Call(Call {
+        self.items.push(Item::Call(Box::new(Call {
             id: id.clone(),
             name: name.clone(),
             args: args.to_string(),
@@ -2308,7 +2308,7 @@ impl CodeState {
             media_large: false,
             open: None,
             expanded: false,
-        }));
+        })));
         let base = env.base.to_string();
         Task::perform(
             async move {
@@ -2913,7 +2913,7 @@ impl CodeState {
             let waiting = state == CallState::Pending;
             let tool_name = p.name.clone();
             let activity = (permission == Permission::Computer && matches!(state, CallState::Pending | CallState::Running)).then_some(waiting);
-            self.items.push(Item::Call(Call { id: id.clone(), name: p.name, args: p.args, permission, kind, state, auto_note, check: None, sent, kid: None, cu, media: Vec::new(), media_bytes: Vec::new(), media_large: false, open: None, expanded: false }));
+            self.items.push(Item::Call(Box::new(Call { id: id.clone(), name: p.name, args: p.args, permission, kind, state, auto_note, check: None, sent, kid: None, cu, media: Vec::new(), media_bytes: Vec::new(), media_large: false, open: None, expanded: false })));
             if let Some(waiting) = activity {
                 self.computer_activity(&id, waiting);
             }

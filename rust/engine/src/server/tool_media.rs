@@ -393,7 +393,7 @@ pub fn lookup(owner: &str, file_name: &str) -> Option<MediaEntry> {
     let mut idx = lock(index());
     load_index_locked(&mut idx);
     let entry = idx.entries.get(sha)?.clone();
-    if entry.owner != owner || entry.ext != ext || !path_for(&sha, ext).is_file() {
+    if entry.owner != owner || entry.ext != ext || !path_for(sha, ext).is_file() {
         return None;
     }
     let mut e = entry;
@@ -431,7 +431,7 @@ pub fn vision_data_url(reference: &str) -> Result<String, String> {
         Some(e) if e.ext == ext && e.kind == "image" => e.clone(),
         _ => return Err("that picture is not in the media cache".to_owned()),
     };
-    if !path_for(&sha, ext).is_file() {
+    if !path_for(sha, ext).is_file() {
         return Err("that picture is not in the media cache".to_owned());
     }
     entry.data_url()
@@ -500,8 +500,8 @@ mod tests {
         assert!(e.route().starts_with("/tool-media/") && e.route().ends_with(".png"));
         let (again, fresh2) = store("anonymous", "image/png", &b64(&png)).unwrap();
         assert!(!fresh2 && again.sha == e.sha, "the same bytes, stored once");
-        assert_eq!(lookup("anonymous", &e.route().rsplit('/').next().unwrap()).unwrap().sha, e.sha);
-        assert!(lookup("someone-else", &e.route().rsplit('/').next().unwrap()).is_none(), "another session does not see it");
+        assert_eq!(lookup("anonymous", e.route().rsplit('/').next().unwrap()).unwrap().sha, e.sha);
+        assert!(lookup("someone-else", e.route().rsplit('/').next().unwrap()).is_none(), "another session does not see it");
         assert!(e.data_url().unwrap().starts_with("data:image/png;base64,"));
         assert!(vision_data_url(&e.route()).is_ok());
         assert!(vision_data_url("tool-media:") .is_err());
