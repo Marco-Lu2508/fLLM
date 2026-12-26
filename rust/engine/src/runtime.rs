@@ -184,10 +184,12 @@ pub struct InferenceRuntime {
     cache_weights: String,
     /// Directory of `POST /slots/{id}` save/restore/erase (`--slot-save-path`); `None`: the actions answer that they are off.
     slot_dir: Option<std::path::PathBuf>,
-    /// Last finished prompt per slot (`POST /slots/{id}`): the prompt tokens and its salt, recorded as each sequence finishes
-    /// (see `finish_choice`). Keyed by the slot the sequence was admitted on, so the map holds at most `max_seqs`
-    /// entries and a new slot number can never grow it.
-    slot_saved: std::collections::HashMap<usize, (Vec<i64>, u64)>,
+    /// Last finished prompt per slot (`POST /slots/{id}`): the prompt tokens, its salt and
+    /// whether it carried media (the slot file names cache blocks by hash alone, so a prompt
+    /// with media -- whose placeholder tokens do not name the picture -- cannot be saved
+    /// faithfully; see `slot_save`). Keyed by the slot the sequence was admitted on, so the
+    /// map holds at most `max_seqs` entries and a new slot number can never grow it.
+    slot_saved: std::collections::HashMap<usize, (Vec<i64>, u64, bool)>,
     /// Blocks the disk tier gave back to a waiting request after the prefix cache had dropped them (`reload_for_waiting`).
     kv_reloaded: u64,
     /// Writes for the disk tier, off the step path: file I/O must never delay a token. Bounded in bytes
@@ -460,16 +462,17 @@ impl InferenceRuntime {
         }
     }
 
-    /// Sets the content hash of the pictures of a request (`vision::media_hash::media_hash`):
-    /// its prefix blocks and state checkpoints are shared only with prompts that carry the
-    /// same pictures. Must be set before the first admission computes the chain.
-    pub fn set_request_media_hash(&mut self, request_id: &str, hash: u64) {
-        if hash == 0 {
-            return;
-        }
+    /// Sets the content hash of the pictures of a request and where each item starts
+    /// (`vision::media_hash`, `MediaInputs`): its prefix blocks and state checkpoints are
+    /// shared only with prompts that carry the same pictures. Must be set before the first
+    /// admission computes the chain.
+    pub fn set_request_media_hash(&mut self, request_id: &str, hash: Option<u64>, items: &[(usize, u64)]) {
         for sequence in self.scheduler.sequences.values_mut() {
             if sequence.req_id == request_id {
                 sequence.media_hash = hash;
+                if !items.is_empty() {
+                    sequence.media_item_hashes = items.to_vec();
+                }
             }
         }
     }
@@ -1233,7 +1236,11 @@ impl InferenceRuntime {
         for (sid, hash, tokens) in self.scheduler.take_ckpt_wanted() {
             let Some(first) = self.scheduler.sequences.get(&sid).and_then(|seq| seq.blocks.first().copied()) else { continue };
             let salted = self.scheduler.sequences.get(&sid).is_some_and(|seq| seq.prefix_salt != 0);
-            let has_media = self.scheduler.sequences.get(&sid).is_some_and(|seq| seq.media_hash != 0);
+            // a checkpoint at or after the first placeholder token names a picture: such a
+            // state only belongs to this same picture (its chain hash mixes the item hash in),
+            // so it stays in RAM; a checkpoint before it is plain text and may go to disk
+            let first_media = self.scheduler.sequences.get(&sid).map_or(usize::MAX, |seq| seq.first_media_pos());
+            let has_media = tokens > first_media;
             let Some(snapshot) = Self::decoder(&self.decoder)?.snapshot_state(first as i64)? else { continue };
             if !salted && !has_media && self.kv_tier.dir().is_some() {
                 // exact bytes only (the file format); the spill thread encodes and writes them. The disk index is
@@ -1254,9 +1261,10 @@ impl InferenceRuntime {
                 let seq = self.scheduler.sequences.get(&sid);
                 match seq {
                     Some(seq) if !seq.tokens.is_empty() => {
-                        let h = crate::scheduler::media_chain_root(crate::scheduler::prefix_seed(), seq.prefix_salt, seq.media_hash);
+                        let root = crate::scheduler::prefix_seed() ^ seq.prefix_salt;
                         let first_block: Vec<i64> = seq.tokens.iter().take(self.scheduler.cfg.block_size).copied().collect();
-                        crate::mem::prefix_cache::PrefixCache::hash_chain(h, &first_block)
+                        let items: Vec<(usize, u64)> = seq.media_item_hashes.iter().copied().filter(|(pos, _)| *pos < self.scheduler.cfg.block_size).collect();
+                        crate::scheduler::chain_hashes(&seq.tokens, 1, self.scheduler.cfg.block_size, root, &items).first().copied().unwrap_or_else(|| crate::mem::prefix_cache::PrefixCache::hash_chain(root, &first_block))
                     }
                     _ => hash,
                 }
@@ -2245,6 +2253,19 @@ impl InferenceRuntime {
         }
         seq.has_media = true;
         seq.constrained = true;
+        // embeddings attached by hand carry no picture hash: derive one from the overrides
+        // themselves, so this sequence can never share blocks with another picture. The
+        // server path (attach_media) overwrites it with the per-item hashes of place_media.
+        if seq.media_hash.is_none() {
+            seq.media_hash = Some(crate::vision::media_hash::hash_overrides(&embeddings));
+            let mut first: std::collections::HashMap<u64, usize> = std::collections::HashMap::new();
+            for (position, row) in &embeddings {
+                let key = row.iter().map(|v| u64::from(v.to_bits())).fold(0u64, |a, b| a.wrapping_mul(0x100000001b3) ^ b);
+                first.entry(key).and_modify(|p| *p = (*p).min(*position)).or_insert(*position);
+            }
+            seq.media_item_hashes = first.values().copied().map(|pos| (pos, seq.media_hash.unwrap())).collect();
+            seq.media_item_hashes.sort_unstable();
+        }
         self.image_embeddings
             .insert(sid, embeddings.into_iter().collect());
         Ok(())
@@ -2272,6 +2293,19 @@ impl InferenceRuntime {
                 || inputs.deepstack.iter().flatten().any(|(_, v)| v.len() != hidden || v.iter().any(|x| !x.is_finite()))
             {
                 return Err("invalid DeepStack features".into());
+            }
+        }
+        // the hash of the pictures rides with the inputs (place_media computed it from the
+        // embeddings): set it on the sequence before anything can be admitted, so a caller
+        // cannot attach media and forget it
+        if inputs.media_hash.is_some() {
+            if let Some(seq) = self.scheduler.sequences.get_mut(&sid) {
+                seq.media_hash = inputs.media_hash;
+            }
+        }
+        if !inputs.media_item_hashes.is_empty() {
+            if let Some(seq) = self.scheduler.sequences.get_mut(&sid) {
+                seq.media_item_hashes = inputs.media_item_hashes.clone();
             }
         }
         self.attach_image_embeddings(sid, inputs.overrides)?;
@@ -2498,11 +2532,17 @@ impl InferenceRuntime {
     /// prefilled on this server; a salted prompt is refused by name.
     pub fn slot_save(&mut self, slot: usize, filename: &str) -> Result<(usize, usize), String> {
         let path = self.slot_path(filename)?;
-        let (tokens, salted) = self
+        let (tokens, salted, has_media) = self
             .slot_prompt(slot)
             .ok_or_else(|| format!("slot {slot} holds no finished prompt to save; run a prompt on it first"))?;
         if salted {
             return Err(format!("slot {slot}: its prompt was read under a cache_salt and cannot be saved (the file would name blocks nobody else may reuse)"));
+        }
+        // a prompt with media cannot be saved faithfully: the file names blocks by the hash
+        // of their tokens alone, and placeholder tokens do not say which picture they hold,
+        // so a restore could hand another picture's KV to a same-sized placeholder
+        if has_media {
+            return Err(format!("slot {slot}: its prompt carries media and cannot be saved (placeholder tokens do not name the picture, so a restored block could belong to another picture)"));
         }
         let chain = self.kv_export_prompt(&tokens)?;
         if chain.blocks.is_empty() {
@@ -2591,11 +2631,16 @@ impl InferenceRuntime {
     /// `POST /slots/{id}?action=erase`: drops the saved prompt of slot `slot` and its checkpoint from the caches. Returns how
     /// many prompt tokens the slot held (0 when it held none).
     pub fn slot_erase(&mut self, slot: usize) -> Result<usize, String> {
-        let Some((tokens, _salted)) = self.slot_prompt(slot) else { return Ok(0) };
+        let Some((tokens, salt, has_media)) = self.slot_saved.get(&slot).map(|(t, s, m)| (t.clone(), *s, *m)) else { return Ok(0) };
         let n_erased = tokens.len();
+        // a prompt with media: its blocks were keyed with the picture hashes, which a slot
+        // file does not store, so its checkpoint hash cannot be recomputed here; the RAM
+        // checkpoint of a media prompt is dropped when its group is evicted instead
+        if has_media {
+            return Ok(n_erased);
+        }
         let mut prev = crate::scheduler::prefix_seed();
         // a salted prompt's hashes are under its salt: recompute them the same way admission does; only the RAM checkpoint goes
-        let salt = self.slot_salt(slot);
         prev ^= salt;
         let mut n_full = tokens.len().saturating_sub(1) / self.scheduler.cfg.block_size;
         if n_full == 0 {
@@ -2621,7 +2666,8 @@ impl InferenceRuntime {
         let Some(slot) = seq.assigned_slot else { return };
         let prompt = seq.tokens[..prompt_len].to_vec();
         let salt = seq.prefix_salt;
-        self.slot_saved.insert(slot, (prompt, salt));
+        let has_media = seq.has_media;
+        self.slot_saved.insert(slot, (prompt, salt, has_media));
     }
 
     /// The slot a sequence runs on: assigned at admission (its `id_slot` hint when free, otherwise a free slot,
@@ -2636,13 +2682,10 @@ impl InferenceRuntime {
         self.scheduler.running.iter().filter_map(|sid| self.scheduler.sequences.get(sid).and_then(|s| s.assigned_slot)).collect()
     }
 
-    /// The prompt and whether it was salted, of the last finished sequence on `slot`.
-    fn slot_prompt(&self, slot: usize) -> Option<(Vec<i64>, bool)> {
-        self.slot_saved.get(&slot).map(|(tokens, salt)| (tokens.clone(), *salt != 0))
-    }
-
-    fn slot_salt(&self, slot: usize) -> u64 {
-        self.slot_saved.get(&slot).map_or(0, |(_, salt)| *salt)
+    /// The prompt, whether it was salted and whether it carried media, of the last finished
+    /// sequence on `slot`.
+    fn slot_prompt(&self, slot: usize) -> Option<(Vec<i64>, bool, bool)> {
+        self.slot_saved.get(&slot).map(|(tokens, salt, media)| (tokens.clone(), *salt != 0, *media))
     }
 
     /// Geometry of this server's KV cache: a chain exported by another server is only taken when this matches.
@@ -2746,11 +2789,14 @@ impl InferenceRuntime {
         let mut hashes = Vec::new();
         for sid in waiting {
             let Some(sequence) = self.scheduler.sequences.get(&sid) else { continue };
-            if sequence.prefix_salt != 0 || sequence.media_hash != 0 {
+            // only the plain text chain is on disk: a salted prompt and media without a hash
+            // have nothing there; for a prompt with media the chain stops before its first
+            // picture (its blocks before it are on the tier and keep the plain chain)
+            if sequence.prefix_salt != 0 || !sequence.cacheable() {
                 continue;
             }
             let tokens = sequence.tokens.clone();
-            let full = tokens.len().saturating_sub(1) / self.scheduler.cfg.block_size;
+            let full = (tokens.len().saturating_sub(1) / self.scheduler.cfg.block_size).min(sequence.first_media_pos() / self.scheduler.cfg.block_size.max(1));
             let chain = self.chain_of(&tokens, full);
             // what the cache holds is not needed; the rest of the chain is, from the first block it lacks
             if let Some(first) = chain.iter().position(|(_, _, block)| block.is_none()) {
@@ -2805,13 +2851,15 @@ impl InferenceRuntime {
     fn reload_prompt(&mut self, sid: i64, budget: usize) -> usize {
         let size = self.scheduler.cfg.block_size;
         let Some(sequence) = self.scheduler.sequences.get(&sid) else { return 0 };
-        // a request that is not on the tier at all (a `cache_salt`, media) has nothing to read back: media blocks stay in
-        // RAM only, because their placeholder tokens do not name the picture on disk
-        if sequence.prefix_salt != 0 || sequence.media_hash != 0 {
+        // a request that is not on the tier at all (a `cache_salt`, media without a hash) has
+        // nothing to read back. For a prompt with media only the blocks before its first
+        // picture are on disk: their tokens name them, a picture block's tokens do not.
+        if sequence.prefix_salt != 0 || !sequence.cacheable() {
             return 0;
         }
+        let full = (sequence.tokens.len().saturating_sub(1) / size).min(sequence.first_media_pos() / size.max(1));
         let tokens = sequence.tokens.clone();
-        self.reload_tokens(&tokens, tokens.len().saturating_sub(1) / size, budget)
+        self.reload_tokens(&tokens, full, budget)
     }
 
     /// Reads the blocks of the first `full` blocks of `tokens` that the prefix cache dropped back from the tiers. Returns how many.

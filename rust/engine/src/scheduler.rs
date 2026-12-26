@@ -55,11 +55,17 @@ pub struct Sequence {
     pub last_inserted_full_blocks: usize,
     /// Per-request salt (`cache_salt`): its blocks never match another salt's, even for the same prompt.
     pub prefix_salt: u64,
-    /// Content hash of the media items of this prompt (`vision::media_hash`); 0 for text-only
-    /// prompts. Placeholder tokens are identical for different pictures of the same size, so
-    /// the chain root mixes this hash in (`media_chain_root`): blocks and state checkpoints
-    /// are shared only between prompts that carry the same pictures.
-    pub media_hash: u64,
+    /// Content hash of the media items of this prompt in prompt order
+    /// (`vision::media_hash::hash_media`/`hash_overrides`); `None` for text-only prompts.
+    /// A sequence with media but without a hash (`has_media` and `media_hash` is `None`)
+    /// never touches the prefix cache, the checkpoints or the disk tier: no block of it may
+    /// be shared, because its placeholder tokens do not name the picture. With a hash, each
+    /// item hash is mixed into the first block that holds one of its placeholders
+    /// (`chain_hashes`); blocks before it keep the plain text chain.
+    pub media_hash: Option<u64>,
+    /// Hash of each media item in prompt order with the prompt index of its first
+    /// placeholder token (`MediaInputs::media_item_hashes`); empty without media.
+    pub media_item_hashes: Vec<(usize, u64)>,
     /// Draft length controller of this sequence (see `SchedulerConfig::speculative_adaptive`).
     pub adaptive: crate::speculative::AdaptiveDraft,
     /// Order of arrival in the scheduler (ties of equal priority are served first come, first served).
@@ -133,7 +139,8 @@ impl Sequence {
             block_hashes: vec![],
             last_inserted_full_blocks: 0,
             prefix_salt: 0,
-            media_hash: 0,
+            media_hash: None,
+            media_item_hashes: Vec::new(),
             adaptive: crate::speculative::AdaptiveDraft::new(1, 16),
             arrival: 0,
             assigned_slot: None,
@@ -155,6 +162,17 @@ impl Sequence {
     /// Smaller values are scheduled first (vLLM's convention).
     pub fn priority(&self) -> i32 {
         self.sampling.priority
+    }
+    /// Whether the prefix cache may be used at all: a sequence with media but no media hash
+    /// (a caller attached embeddings without going through `place_media`/`attach_media`)
+    /// shares nothing, as media prompts did before media hashing existed.
+    pub fn cacheable(&self) -> bool {
+        !self.has_media || self.media_hash.is_some()
+    }
+    /// The prompt index of the first placeholder token of any media item (`usize::MAX`
+    /// without media): blocks before it may go to the disk tier, their tokens name them.
+    pub fn first_media_pos(&self) -> usize {
+        self.media_item_hashes.iter().map(|(pos, _)| *pos).min().unwrap_or(usize::MAX)
     }
     pub fn num_tokens(&self) -> usize {
         self.tokens.len()
@@ -566,20 +584,19 @@ impl Scheduler {
             self.bm.new_table(sid)?
         }
         let n_full = prompt.len().saturating_sub(1) / self.cfg.block_size;
-        let mut hashes = vec![];
-        let mut toks = vec![];
-        // the seed separates deployments, the sequence's salt separates requests: same seed *and* same salt, shared blocks;
-        // for a prompt with media the content hash of its pictures is mixed in, so different pictures never share
-        let mut prev = media_chain_root(prefix_seed(), self.sequences[&sid].prefix_salt, self.sequences[&sid].media_hash);
-        for b in 0..n_full {
-            let seg = prompt[b * self.cfg.block_size..(b + 1) * self.cfg.block_size].to_vec();
-            prev = PrefixCache::hash_chain(prev, &seg);
-            hashes.push(prev);
-            toks.push(seg);
-        }
+        // the chain of this prompt: the seed and salt at the root; the hash of a picture is
+        // mixed into the first block that holds one of its placeholders, so everything before
+        // it (system prompt, text, an earlier picture) keeps the plain text chain
+        let (salt, items) = {
+            let seq = &self.sequences[&sid];
+            (seq.prefix_salt, seq.media_item_hashes.clone())
+        };
+        let hashes = chain_hashes(&prompt, n_full, self.cfg.block_size, prefix_seed() ^ salt, &items);
+        let toks: Vec<Vec<i64>> = (0..n_full).map(|b| prompt[b * self.cfg.block_size..(b + 1) * self.cfg.block_size].to_vec()).collect();
+        let cacheable = self.sequences[&sid].cacheable();
         let mut reused = 0;
         let mut restore = None;
-        if self.cfg.prefix_cache && self.pc.is_some() {
+        if self.cfg.prefix_cache && self.pc.is_some() && cacheable {
             // A model with recurrent layers can skip a prompt start only where it has a checkpoint of its state: the longest block boundary
             // whose chain hash is in the index. Its KV blocks (the attention layers of a hybrid model) must all still be in the prefix cache.
             let limit = if self.cfg.state_checkpoints {
@@ -646,7 +663,7 @@ impl Scheduler {
         // keep the state at well placed boundaries of this prompt, for the next prompt that starts the same way: the shared start and the
         // boundary before the last user message (a chat whose last message was edited resumes there), spread ones in a very long prompt,
         // one near the end of the prompt (a branch that diverges just before the end keeps almost everything), and the end of the prompt
-        if self.cfg.state_checkpoints && self.cfg.prefix_cache && n_full > 0 {
+        if self.cfg.state_checkpoints && self.cfg.prefix_cache && cacheable && n_full > 0 {
             let shared_blocks = (seq.sampling.share_prefix_tokens / self.cfg.block_size).min(n_full);
             let boundary_blocks = (seq.sampling.boundary_prefix_tokens / self.cfg.block_size).min(n_full);
             let mut wanted: Vec<usize> = vec![shared_blocks, boundary_blocks, n_full];
@@ -1070,7 +1087,9 @@ impl Scheduler {
         let seq = self.sequences.get_mut(&sid).unwrap();
         seq.preempted = true;
         self.preemptions += 1;
-        if self.cfg.preemption == "swap" && seq.num_computed > 0 && !seq.has_media {
+        // swap preemption keeps KV in host memory for this sequence alone: safe for media too
+        // (the blocks are never shared); recompute preemption drops them and re-admits below
+        if self.cfg.preemption == "swap" && seq.num_computed > 0 {
             let blocks = self.bm.get_table(sid)?.blocks.clone();
             if !blocks.is_empty() && self.swap_used + blocks.len() <= self.cfg.swap_blocks {
                 // keep the progress: the data leaves with the owner's export, the blocks are freed for others
@@ -1231,13 +1250,13 @@ impl Scheduler {
         Ok(())
     }
     pub fn insert_full_blocks(&mut self, sid: i64) -> Result<(), SchedulerError> {
-        if self.pc.is_none() || !self.cfg.prefix_cache {
+        if self.pc.is_none() || !self.cfg.prefix_cache || !self.sequences[&sid].cacheable() {
             return Ok(());
         }
         let table_len = self.bm.get_table(sid)?.blocks.len();
         let (full, start) = {
             let s = &self.sequences[&sid];
-            let full = (s.num_computed / self.cfg.block_size).min(table_len);
+            let full = (s.num_computed / self.cfg.block_size).min(table_len).min(s.tokens.len().saturating_sub(1) / self.cfg.block_size);
             let mut start = s.last_inserted_full_blocks.min(full);
             while start > 0 && s.block_hashes.get(start - 1).copied().flatten().is_none() {
                 start -= 1;
@@ -1248,12 +1267,14 @@ impl Scheduler {
             return Ok(());
         }
         let tokens = self.sequences[&sid].tokens.clone();
-        // the chain starts where the lookup in `try_admit` starts: at the sequence's media-aware root
-        let (root, salt, media_hash) = (
-            media_chain_root(prefix_seed(), self.sequences[&sid].prefix_salt, self.sequences[&sid].media_hash),
-            self.sequences[&sid].prefix_salt,
-            self.sequences[&sid].media_hash,
-        );
+        // the chain starts where the lookup in `try_admit` starts: the seed and the salt at
+        // the root, one item hash mixed into the first block that holds its placeholders
+        let (root, salt, first_media) = {
+            let seq = &self.sequences[&sid];
+            (prefix_seed() ^ seq.prefix_salt, seq.prefix_salt, seq.first_media_pos())
+        };
+        let items = self.sequences[&sid].media_item_hashes.clone();
+        let expected = chain_hashes(&tokens, full, self.cfg.block_size, root, &items);
         let table = self.bm.get_table(sid)?;
         let mut entries = Vec::with_capacity(full);
         {
@@ -1263,13 +1284,7 @@ impl Scheduler {
             }
             for b in 0..full {
                 let seg = tokens[b * self.cfg.block_size..(b + 1) * self.cfg.block_size].to_vec();
-                let prev = if b > 0 {
-                    seq.block_hashes[b - 1]
-                } else {
-                    Some(root)
-                };
-                let Some(prev) = prev else { break };
-                let h = seq.block_hashes[b].unwrap_or_else(|| PrefixCache::hash_chain(prev, &seg));
+                let h = expected[b];
                 seq.block_hashes[b] = Some(h);
                 entries.push(PrefixEntry {
                     chain_hash: h,
@@ -1294,22 +1309,53 @@ impl Scheduler {
                     .dec_ref(bid)
                     .map_err(PrefixCacheError::from)
             };
-            pc.as_mut()
-                .unwrap()
-                .insert_path_from(root, &entries, &mut claim, &mut release)?;
+            // Register in runs: a run that holds a picture starts at its mixed parent
+            // (chain_hashes mixes the item hash into that parent), but its nodes sit under
+            // the previous block like every other block, so the walk starts at that node
+            // (insert_path_at) while the hash recomputation starts at the mixed value.
+            let mut run_start = 0usize;
+            let mut run_parent = root;
+            let mut run_node: Option<u64> = None;
+            for b in 0..inserted {
+                let mixed_here: Vec<u64> = items
+                    .iter()
+                    .filter(|(pos, _)| *pos >= b * self.cfg.block_size && *pos < (b + 1) * self.cfg.block_size)
+                    .map(|(_, hash)| *hash)
+                    .collect();
+                if !mixed_here.is_empty() && b > run_start {
+                    pc.as_mut().unwrap().insert_path_at(run_node, run_parent, &entries[run_start..b], &mut claim, &mut release)?;
+                    run_start = b;
+                    let mut mixed = entries[b - 1].chain_hash;
+                    for hash in &mixed_here {
+                        mixed = mix_media(mixed, *hash);
+                    }
+                    run_parent = mixed;
+                    run_node = Some(entries[b - 1].chain_hash);
+                } else if !mixed_here.is_empty() {
+                    let mut mixed = run_parent;
+                    for hash in &mixed_here {
+                        mixed = mix_media(mixed, *hash);
+                    }
+                    run_parent = mixed;
+                }
+            }
+            pc.as_mut().unwrap().insert_path_at(run_node, run_parent, &entries[run_start..], &mut claim, &mut release)?;
             // (own hash, parent hash, block, tokens) — the parent is what makes a chain rebuildable later. Only the blocks of requests
-            // without a `cache_salt` go to the disk tier: the salt of a request is not known when the server starts again. Blocks of a
-            // media prompt do not go there either: their placeholder tokens alone do not say which picture they hold, so a restored
-            // chain could hand another picture's KV to a same-sized placeholder.
-            if salt == 0 && media_hash == 0 {
-                let mut parent = if start > 0 {
-                    entries[start - 1].chain_hash
-                } else {
-                    prefix_seed()
-                };
-                for entry in &entries[start..] {
-                    self.pending_spills.push((entry.chain_hash, parent, entry.block_id, entry.tokens.clone()));
-                    parent = entry.chain_hash;
+            // without a `cache_salt` go to the disk tier: the salt of a request is not known when the server starts again. A block that
+            // holds a placeholder token does not go there either: its tokens alone do not say which picture it holds, so the disk chain
+            // stops before the first picture. Blocks before it are plain text and may go.
+            if salt == 0 {
+                let disk_blocks = (first_media / self.cfg.block_size.max(1)).min(inserted);
+                if disk_blocks > start {
+                    let mut parent = if start > 0 {
+                        entries[start - 1].chain_hash
+                    } else {
+                        prefix_seed()
+                    };
+                    for entry in &entries[start..disk_blocks] {
+                        self.pending_spills.push((entry.chain_hash, parent, entry.block_id, entry.tokens.clone()));
+                        parent = entry.chain_hash;
+                    }
                 }
             }
             self.sequences.get_mut(&sid).unwrap().last_inserted_full_blocks = inserted;
@@ -1441,23 +1487,45 @@ impl Scheduler {
     }
 }
 
-/// Chain root of one sequence: the deployment seed, the request salt and (for a prompt with
-/// media) the content hash of its pictures, mixed so that no combination collides with a
-/// text-only chain. Two prompts with different pictures therefore share no block and no state
-/// checkpoint, while the same picture sent again reuses both.
-pub fn media_chain_root(seed: u64, salt: u64, media_hash: u64) -> u64 {
-    if media_hash == 0 {
-        seed ^ salt
-    } else {
-        // FNV-1a over the media hash and a marker, then mixed with seed and salt. The marker
-        // keeps the media root away from every text-only root of the same seed and salt.
-        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-        for byte in b"media-v1".iter().chain(media_hash.to_le_bytes().iter()) {
-            hash ^= *byte as u64;
-            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-        }
-        seed ^ salt ^ hash
+/// Mixes one media item hash into a chain value, away from every plain text chain value.
+fn mix_media(prev: u64, item_hash: u64) -> u64 {
+    // FNV-1a over a marker and the item hash, then one hash_chain step over a marker
+    // token: the result is `hash_chain(mixed, [0])` for the mixed parent, so a block that
+    // holds a placeholder can be registered with the plain radix walk from `mixed`, and
+    // the chain hashes of `chain_hashes` are exactly what `insert_path_from` recomputes
+    // when the mixed value is threaded through as the parent.
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in b"media-v1".iter().chain(item_hash.to_le_bytes().iter()) {
+        hash ^= *byte as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
+    // One hash_chain step over a marker token from the mixed value: the block hash that
+    // holds the picture is then `hash_chain(chain_hashes(parent), tokens)` exactly, which
+    // is what the radix insert recomputes from the parent hash.
+    PrefixCache::hash_chain(prev ^ hash, &[i64::MIN])
+}
+
+/// The chain hashes of the first `full` blocks of `tokens`, from `root` (the seed and the
+/// request salt). The hash of each media item is mixed into the parent of the first block
+/// that holds one of its placeholder tokens (`items`: prompt index of the first placeholder
+/// token, item hash; sorted by index): blocks before it keep the plain text chain, so a chat
+/// that adds a second picture reuses everything before it, a text start is shared with text
+/// prompts, and two different pictures of the same size share only what stands before the
+/// first of them.
+pub fn chain_hashes(tokens: &[i64], full: usize, block_size: usize, root: u64, items: &[(usize, u64)]) -> Vec<u64> {
+    let size = block_size.max(1);
+    let mut hashes = Vec::with_capacity(full);
+    let mut prev = root;
+    let mut at = 0usize;
+    for b in 0..full {
+        while at < items.len() && items[at].0 < (b + 1) * size {
+            prev = mix_media(prev, items[at].1);
+            at += 1;
+        }
+        prev = PrefixCache::hash_chain(prev, &tokens[b * size..(b + 1) * size]);
+        hashes.push(prev);
+    }
+    hashes
 }
 
 /// The seed every prefix chain starts from. `FLLM_PREFIX_SALT` separates the block identities of two deployments, so a
@@ -1705,8 +1773,9 @@ mod prefix_reuse_tests {
         assert_eq!(s.sequences[&3].cached_prompt_tokens, 0);
     }
 
-    /// Two prompts with the same placeholder tokens but different pictures (different media
-    /// hashes) must never share blocks; the same picture again must hit.
+    /// Two prompts with the same placeholder tokens but different pictures (different item
+    /// hashes at the same position) must never share the blocks from the picture on; the same
+    /// picture again must hit; text before the picture is shared with every prompt.
     #[test]
     fn different_pictures_never_share_cache_blocks() {
         let cfg = SchedulerConfig {
@@ -1719,42 +1788,105 @@ mod prefix_reuse_tests {
         };
         let pc = PrefixCache::new(64, true, true).unwrap();
         let mut s = Scheduler::new(cfg, BlockManager::new(64, 4).unwrap(), Some(pc), 256);
-        let prompt: Vec<i64> = (0..11).collect();
-        let mut seq1 = Sequence::new(1, "r1".into(), prompt.clone(), 8, 0.0);
-        seq1.has_media = true;
-        seq1.media_hash = 111;
-        s.add_request("r1".into(), vec![seq1]);
+        // 16 tokens, placeholders at 4..8 (one picture of 4 tokens), text before and after
+        let prompt: Vec<i64> = (0..16).collect();
+        let media = |id: i64, hash: u64| {
+            let mut seq = Sequence::new(id, format!("r{id}"), prompt.clone(), 8, 0.0);
+            seq.has_media = true;
+            seq.media_hash = Some(9000 + hash);
+            seq.media_item_hashes = vec![(4, hash)];
+            seq
+        };
+        s.add_request("r1".into(), vec![media(1, 111)]);
         s.schedule().unwrap().unwrap();
-        s.commit_chunk(1, 11).unwrap();
-        // same token ids, different picture: no reuse
-        let mut seq2 = Sequence::new(2, "r2".into(), prompt.clone(), 8, 0.0);
-        seq2.has_media = true;
-        seq2.media_hash = 222;
-        s.add_request("r2".into(), vec![seq2]);
+        s.commit_chunk(1, 16).unwrap();
+        // same token ids, different picture: only the text block before it is reused
+        s.add_request("r2".into(), vec![media(2, 222)]);
         s.schedule().unwrap().unwrap();
-        assert_eq!(s.sequences[&2].cached_prompt_tokens, 0, "a different picture must not reuse blocks");
-        s.commit_chunk(2, 11).unwrap();
-        // same picture again: reuse
-        let mut seq3 = Sequence::new(3, "r3".into(), prompt.clone(), 8, 0.0);
-        seq3.has_media = true;
-        seq3.media_hash = 111;
-        s.add_request("r3".into(), vec![seq3]);
+        assert_eq!(s.sequences[&2].cached_prompt_tokens, 4, "a different picture reuses only the text before it");
+        s.commit_chunk(2, 12).unwrap();
+        // same picture again: every full block is reused
+        s.add_request("r3".into(), vec![media(3, 111)]);
         s.schedule().unwrap().unwrap();
-        assert_eq!(s.sequences[&3].cached_prompt_tokens, 8, "the same picture reuses blocks");
-        // and a text-only prompt with the same ids never matches a media chain
-        let seq4 = Sequence::new(4, "r4".into(), prompt, 8, 0.0);
+        assert_eq!(s.sequences[&3].cached_prompt_tokens, 12, "the same picture reuses its blocks");
+        s.commit_chunk(3, 4).unwrap();
+        // a text-only prompt with the same ids shares the text before the picture, never the rest
+        let seq4 = Sequence::new(4, "r4".into(), prompt.clone(), 8, 0.0);
         s.add_request("r4".into(), vec![seq4]);
         s.schedule().unwrap().unwrap();
-        assert_eq!(s.sequences[&4].cached_prompt_tokens, 0);
+        assert_eq!(s.sequences[&4].cached_prompt_tokens, 4, "a text prompt shares only the text before the picture");
+        s.commit_chunk(4, 12).unwrap();
+        s.free_request("r3").unwrap();
+        s.free_request("r4").unwrap();
+        // a second picture in a later turn: everything before it (text, first picture, the
+        // answer and the question) is reused, the new picture is read
+        let mut turn = (0..20).collect::<Vec<i64>>();
+        turn[4..8].copy_from_slice(&prompt[4..8]);
+        let mut seq5 = Sequence::new(5, "r5".into(), turn.clone(), 8, 0.0);
+        seq5.has_media = true;
+        seq5.media_hash = Some(9200);
+        seq5.media_item_hashes = vec![(4, 111), (16, 333)];
+        s.add_request("r5".into(), vec![seq5]);
+        s.schedule().unwrap().unwrap();
+        assert_eq!(s.sequences[&5].cached_prompt_tokens, 12, "a second picture reuses everything the first turn inserted before it");
+    }
+
+    /// Media without a hash (a caller attached embeddings by hand) touches no cache at all:
+    /// no lookup, no insert, no checkpoint, and no disk spill.
+    #[test]
+    fn media_without_a_hash_shares_nothing() {
+        let cfg = SchedulerConfig {
+            block_size: 4,
+            max_num_seqs: 4,
+            max_num_batched_tokens: 64,
+            prefix_cache: true,
+            state_checkpoints: true,
+            preemption: "recompute".into(),
+            ..SchedulerConfig::default()
+        };
+        let pc = PrefixCache::new(64, true, true).unwrap();
+        let mut s = Scheduler::new(cfg, BlockManager::new(64, 4).unwrap(), Some(pc), 256);
+        let prompt: Vec<i64> = (0..16).collect();
+        let mut seq1 = Sequence::new(1, "r1".into(), prompt.clone(), 8, 0.0);
+        seq1.has_media = true;
+        s.add_request("r1".into(), vec![seq1]);
+        s.schedule().unwrap().unwrap();
+        s.commit_chunk(1, 16).unwrap();
+        assert!(s.take_pending_spills().is_empty(), "an unhashed picture spills nothing");
+        assert!(s.take_ckpt_wanted().is_empty(), "an unhashed picture keeps no checkpoint");
+        // the identical prompt with a hash finds nothing either: nothing was inserted
+        let mut seq2 = Sequence::new(2, "r2".into(), prompt.clone(), 8, 0.0);
+        seq2.has_media = true;
+        seq2.media_hash = Some(111);
+        seq2.media_item_hashes = vec![(4, 111)];
+        s.add_request("r2".into(), vec![seq2]);
+        s.schedule().unwrap().unwrap();
+        assert_eq!(s.sequences[&2].cached_prompt_tokens, 0);
+        // and an unhashed prompt after a hashed one reuses nothing, not even the text start
+        let mut seq3 = Sequence::new(3, "r3".into(), prompt.clone(), 8, 0.0);
+        seq3.has_media = true;
+        s.add_request("r3".into(), vec![seq3]);
+        s.schedule().unwrap().unwrap();
+        assert_eq!(s.sequences[&3].cached_prompt_tokens, 0);
     }
 
     #[test]
-    fn media_chain_roots_separate_pictures_and_text() {
-        assert_eq!(media_chain_root(7, 3, 0), 7 ^ 3);
-        assert_ne!(media_chain_root(7, 3, 111), media_chain_root(7, 3, 222));
-        assert_ne!(media_chain_root(7, 3, 111), media_chain_root(7, 3, 0));
-        assert_eq!(media_chain_root(7, 3, 111), media_chain_root(7, 3, 111));
-        assert_ne!(media_chain_root(7, 3, 111), media_chain_root(7, 4, 111));
+    fn chain_hashes_mix_each_picture_into_its_first_block() {
+        let tokens: Vec<i64> = (0..16).collect();
+        let plain = chain_hashes(&tokens, 4, 4, 7, &[]);
+        let one = chain_hashes(&tokens, 4, 4, 7, &[(4, 111)]);
+        assert_eq!(one[0], plain[0], "the text before the picture keeps the plain chain");
+        assert_ne!(one[1], plain[1]);
+        let other = chain_hashes(&tokens, 4, 4, 7, &[(4, 222)]);
+        assert_eq!(other[0], plain[0]);
+        assert_ne!(other[1], one[1], "the same tokens with another picture never match");
+        let second = chain_hashes(&tokens, 4, 4, 7, &[(4, 111), (12, 333)]);
+        assert_eq!(&second[..3], &one[..3], "a second picture keeps everything before it");
+        assert_ne!(second[3], one[3]);
+        // a picture that starts inside a block mixes into that block
+        let inside = chain_hashes(&tokens, 4, 4, 7, &[(6, 111)]);
+        assert_eq!(inside[0], plain[0]);
+        assert_ne!(inside[1], plain[1]);
     }
 
     #[test]
