@@ -658,8 +658,14 @@ async fn stream_response(state: Arc<AppState>, tower: Arc<Qwen3AsrEncoder>, audi
                 if let Some(lp) = &event.logprobs {
                     piece_logprobs.push(lp.logprob);
                 }
-                // Decode the ids so far and emit the new suffix.
+                // Decode the ids so far and emit the new suffix. Without a
+                // forced language the raw text starts with the language
+                // prefix; parse_output splits it off once <asr_text> lands.
                 if let Ok(raw) = decode_output(&state.tokenizer, &ids) {
+                    let prefix_done = forced.is_some() || raw.contains("<asr_text>");
+                    if !prefix_done {
+                        continue;
+                    }
                     let (_, text) = parse_output(&raw, forced.as_deref());
                     let visible = if event.finished || event.request_finished { text.as_str() } else { hold_incomplete_utf8(&text, false) };
                     if visible.len() > emitted_len {
