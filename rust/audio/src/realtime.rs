@@ -1042,17 +1042,62 @@ fn resp_fields(response_id: &str, output_index: usize, item_id: &str, content_in
 #[derive(Clone, Debug)]
 pub struct CancelToken {
     flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Woken on cancel (async waiters; the audio crate itself stays
+    /// synchronous, the cell is only ever notified, never awaited here).
+    notify: std::sync::Arc<NotifyCell>,
+}
+
+/// Waiters woken by `cancel`: callbacks the caller registers (the
+/// engine registers one that notifies its async task). The audio crate
+/// stays synchronous and free of async dependencies.
+pub struct NotifyCell {
+    state: std::sync::Mutex<Vec<std::sync::Arc<dyn Fn() + Send + Sync>>>,
+}
+
+impl std::fmt::Debug for NotifyCell {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NotifyCell").finish_non_exhaustive()
+    }
+}
+
+impl NotifyCell {
+    fn new() -> Self {
+        NotifyCell { state: std::sync::Mutex::new(Vec::new()) }
+    }
+    fn notify_all(&self) {
+        let callbacks = {
+            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.clone()
+        };
+        for callback in &callbacks {
+            callback();
+        }
+    }
+    fn register(&self, callback: std::sync::Arc<dyn Fn() + Send + Sync>) {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).push(callback);
+    }
 }
 
 impl CancelToken {
     pub fn new() -> Self {
-        CancelToken { flag: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)) }
+        CancelToken {
+            flag: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            notify: std::sync::Arc::new(NotifyCell::new()),
+        }
     }
     pub fn cancel(&self) {
         self.flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.notify.notify_all();
     }
     pub fn is_cancelled(&self) -> bool {
         self.flag.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    /// Registers a callback woken by `cancel` (engine side).
+    pub fn register_waiter(&self, callback: std::sync::Arc<dyn Fn() + Send + Sync>) {
+        self.notify.register(callback.clone());
+        if self.is_cancelled() {
+            callback();
+        }
     }
 }
 

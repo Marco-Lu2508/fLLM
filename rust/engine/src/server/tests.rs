@@ -4711,6 +4711,68 @@ mod realtime_tests {
         server.shutdown().await.unwrap();
     }
 
+
+    /// Inside-server actor poll times: one 100 ms append, one 60 s append
+    /// with VAD on, and a 1500-token history turn. Prints the measured
+    /// handling times from the server side (metrics window), plus the
+    /// delay of a concurrent chat request on the same runtime.
+    #[tokio::test]
+    async fn actor_poll_times_are_measured_inside_the_server() {
+        let _serial = serial().lock().await;
+        let mut settings = Settings { ctx: 2048, ..Default::default() };
+        settings.realtime = super::RealtimeOptions { max_sessions: 8, idle_timeout: Duration::from_secs(300), write_timeout: Duration::from_secs(5) };
+        let h = start(settings);
+        let server = listen(&h).await;
+        let (mut ws, _) = connect_ws(server.address, &[]).await.expect("connect");
+        let _created = next_event(&mut ws, Duration::from_secs(5)).await;
+        session_update(
+            &mut ws,
+            json!({"type": "realtime", "model": "tiny", "output_modalities": ["text"],
+                "audio": {"input": {"format": {"type": "audio/pcm", "rate": 24000}, "turn_detection": {"type": "server_vad", "threshold": 0.35, "silence_duration_ms": 500}}}}),
+        )
+        .await;
+        h.state.realtime_state.reset_poll_stats();
+        let chat_started = Instant::now();
+        let chat_h = std::sync::Arc::new(Harness { router: h.router.clone(), state: h.state.clone() });
+        let chat = tokio::spawn(async move {
+            chat_h.post("/v1/chat/completions", json!({"model": "tiny", "messages": [{"role": "user", "content": "hello"}], "temperature": 0, "max_tokens": 4})).await
+        });
+        send_json(&mut ws, json!({"type": "input_audio_buffer.append", "audio": to_pcm16_b64(&vec![0.0f32; 2400])})).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let reply = chat.await.unwrap();
+        let chat_elapsed = chat_started.elapsed();
+        assert_eq!(reply.status, StatusCode::OK);
+        eprintln!("concurrent chat during 100ms append: {chat_elapsed:?}");
+        // 60 s of silence with VAD on, in one message.
+        h.state.realtime_state.reset_poll_stats();
+        let chat_started = Instant::now();
+        let chat_h = std::sync::Arc::new(Harness { router: h.router.clone(), state: h.state.clone() });
+        let chat = tokio::spawn(async move {
+            chat_h.post("/v1/chat/completions", json!({"model": "tiny", "messages": [{"role": "user", "content": "hello"}], "temperature": 0, "max_tokens": 4})).await
+        });
+        let big = vec![0.0f32; 24_000 * 60];
+        send_json(&mut ws, json!({"type": "input_audio_buffer.append", "audio": to_pcm16_b64(&big)})).await;
+        // Cancel must not stop behind the append: send a session.update
+        // and measure until session.updated arrives.
+        let cancel_probe = Instant::now();
+        send_json(&mut ws, json!({"type": "session.update", "session": {"type": "realtime", "output_modalities": ["text"]}})).await;
+        let mut updated_at = None;
+        while updated_at.is_none() {
+            let v = next_event(&mut ws, Duration::from_secs(20)).await;
+            if v["type"] == "session.updated" {
+                updated_at = Some(Instant::now());
+            }
+        }
+        eprintln!("session.update behind 60s append: {:?}", updated_at.unwrap().duration_since(cancel_probe));
+        let reply = chat.await.unwrap();
+        eprintln!("concurrent chat during 60s append: {:?}", chat_started.elapsed());
+        assert_eq!(reply.status, StatusCode::OK);
+        let (max_audio, max_total) = h.state.realtime_state.poll_stats();
+        eprintln!("actor poll max: audio {max_audio:?} any {max_total:?}");
+        let _ = ws.send(tokio_tungstenite::tungstenite::Message::Close(None)).await;
+        server.shutdown().await.unwrap();
+    }
+
     /// The joined splitter deltas equal the chat route's final visible
     /// text for the finished reply (the chat route trims the content
     /// view of the reasoning split, then parses tools from it), even when

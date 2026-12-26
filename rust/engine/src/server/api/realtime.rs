@@ -102,6 +102,9 @@ pub struct RealtimeState {
     shutting_down: AtomicBool,
     spec_started: AtomicU64,
     spec_released: AtomicU64,
+    /// Max actor poll durations (microseconds), for the latency tests.
+    poll_max_audio_us: AtomicU64,
+    poll_max_us: AtomicU64,
 }
 
 pub struct SpecStats {
@@ -124,6 +127,8 @@ impl RealtimeState {
             shutting_down: AtomicBool::new(false),
             spec_started: AtomicU64::new(0),
             spec_released: AtomicU64::new(0),
+            poll_max_audio_us: AtomicU64::new(0),
+            poll_max_us: AtomicU64::new(0),
         }
     }
 
@@ -166,6 +171,28 @@ impl RealtimeState {
 
     pub fn is_shutting_down(&self) -> bool {
         self.shutting_down.load(Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
+    pub fn reset_poll_stats(&self) {
+        self.poll_max_audio_us.store(0, Ordering::SeqCst);
+        self.poll_max_us.store(0, Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    pub fn poll_stats(&self) -> (Duration, Duration) {
+        (
+            Duration::from_micros(self.poll_max_audio_us.load(Ordering::SeqCst)),
+            Duration::from_micros(self.poll_max_us.load(Ordering::SeqCst)),
+        )
+    }
+
+    pub(crate) fn observe_poll(&self, audio: bool, dur: Duration) {
+        let us = dur.as_micros() as u64;
+        self.poll_max_us.fetch_max(us, Ordering::SeqCst);
+        if audio {
+            self.poll_max_audio_us.fetch_max(us, Ordering::SeqCst);
+        }
     }
 
     #[cfg(test)]
@@ -834,14 +861,15 @@ impl EngineLlm {
             let mut ended = false;
             let mut finish_reason = "stop".to_string();
             loop {
+                let cancel_notify = std::sync::Arc::new(tokio::sync::Notify::new());
+                {
+                    let notify = cancel_notify.clone();
+                    cancel_token.register_waiter(std::sync::Arc::new(move || notify.notify_one()));
+                }
                 let next = tokio::select! {
                     biased;
                     msg = rx.recv() => msg,
-                    _ = async {
-                        while !cancel_token.is_cancelled() {
-                            tokio::time::sleep(Duration::from_millis(5)).await;
-                        }
-                    } => None,
+                    _ = cancel_notify.notified() => None,
                 };
                 let Some(message) = next else { break };
                 match message {
@@ -1138,7 +1166,7 @@ impl TurnClock {
 }
 
 struct Actor {
-    session: Session,
+    session: Option<Session>,
     out: Arc<OutboundQueue>,
     state: Arc<RealtimeState>,
     app: Arc<AppState>,
@@ -1151,9 +1179,58 @@ struct Actor {
     last_spec_released: u64,
     done: bool,
     closed: bool,
+    /// Remaining decoded samples of a long append, pushed to the session
+    /// in slices on a blocking thread (see run_append_slice).
+    append_rest: Option<Vec<f32>>,
 }
 
 impl Actor {
+    fn session_ref(&self) -> &Session {
+        self.session.as_ref().expect("session present outside its blocking slice")
+    }
+
+    fn session_mut(&mut self) -> &mut Session {
+        self.session.as_mut().expect("session present outside its blocking slice")
+    }
+
+    /// Pushes at most one slice (100 ms at the input rate) of a pending
+    /// append through the session on a blocking thread.
+    async fn run_append_slice(&mut self) -> bool {
+        let Some(rest) = self.append_rest.take() else { return false };
+        if rest.is_empty() {
+            return true;
+        }
+        let rate = self.session_ref().config().input_audio_format.unwrap_or(fllm_audio::realtime::AudioFormat::Pcm).sample_rate() as usize;
+        let take = (rate / 10).max(1).min(rest.len());
+        let slice: Vec<f32> = rest[..take].to_vec();
+        if take < rest.len() {
+            self.append_rest = Some(rest[take..].to_vec());
+        }
+        let slice_started = Instant::now();
+        let Some(mut session) = self.session.take() else { return false };
+        let joined = tokio::task::spawn_blocking(move || {
+            let events = session.push_client_audio(&slice);
+            let thrown = session.thrown_guess_job.take();
+            (session, events, thrown)
+        })
+        .await;
+        match joined {
+            Ok((returned, events, thrown)) => {
+                self.session = Some(returned);
+                self.state.observe_poll(true, slice_started.elapsed());
+                if let Some(thrown) = thrown {
+                    self.shared.forget(thrown);
+                }
+                self.emit_observed(events).await;
+            }
+            Err(_) => {
+                // The blocking task panicked; the session is lost with it.
+                self.closed = true;
+            }
+        }
+        true
+    }
+
     async fn emit_observed(&mut self, events: Vec<ServerEvent>) {
         for event in events {
             self.observe(&event);
@@ -1166,7 +1243,7 @@ impl Actor {
                 if let Some(rid) = value.get("response_id").and_then(|v| v.as_str()) {
                     let dropped = self.out.purge_audio(rid);
                     if dropped > 0 {
-                        self.session.note_audio_purged(rid, dropped);
+                        self.session_mut().note_audio_purged(rid, dropped);
                     }
                 }
             }
@@ -1186,7 +1263,7 @@ impl Actor {
     }
 
     fn sync_stats(&mut self) {
-        let stats = self.session.stats();
+        let stats = self.session_ref().stats();
         if stats.interruptions > self.last_interrupts {
             self.state
                 .interruptions_total
@@ -1256,7 +1333,7 @@ impl Actor {
     }
 
     fn refresh_llm_config(&self) {
-        *security::lock(&self.llm_config) = self.session.config().clone();
+        *security::lock(&self.llm_config) = self.session_ref().config().clone();
     }
 
     fn error_event(&self, code: &str, message: &str) -> ServerEvent {
@@ -1271,6 +1348,13 @@ impl Actor {
     }
 
     async fn handle(&mut self, msg: Inbound) {
+        let poll_started = Instant::now();
+        let is_audio = matches!(msg, Inbound::AudioAppend(_));
+        self.handle_inner(msg).await;
+        self.state.observe_poll(is_audio, poll_started.elapsed());
+    }
+
+    async fn handle_inner(&mut self, msg: Inbound) {
         match msg {
             Inbound::Client(value) => {
                 let text = value.to_string();
@@ -1283,10 +1367,10 @@ impl Actor {
                             self.emit_observed(vec![ev]).await;
                             return;
                         }
-                        let events = self.session.handle_client_event(event);
+                        let events = self.session_mut().handle_client_event(event);
                         if is_update {
                             self.refresh_llm_config();
-                            let _ = self.session.config().clone();
+                            let _ = self.session_ref().config().clone();
                         }
                         self.emit_observed(events).await;
                     }
@@ -1301,9 +1385,12 @@ impl Actor {
                 self.emit_observed(vec![ev]).await;
             }
             Inbound::AudioAppend(audio) => {
-                // Base64 decode on a blocking thread; the session machine
-                // (resample + VAD) then runs on the actor for this append.
-                let session_cfg = self.session.config().clone();
+                // Base64 decode on a blocking thread; the decoded samples
+                // are pushed to the session in slices by the loop (each
+                // slice on a blocking thread), so resampling and voice
+                // detection never block the actor for a whole append and
+                // a cancel is never stuck behind one.
+                let session_cfg = self.session_ref().config().clone();
                 let decoded = tokio::task::spawn_blocking(move || {
                     let fmt = session_cfg.input_audio_format.unwrap_or(fllm_audio::realtime::AudioFormat::Pcm);
                     fmt.decode_b64(&audio).map_err(|e| e.0)
@@ -1311,11 +1398,10 @@ impl Actor {
                 .await;
                 match decoded {
                     Ok(Ok(samples)) => {
-                        let events = self.session.push_client_audio(&samples);
-                        if let Some(thrown) = self.session.thrown_guess_job.take() {
-                            self.shared.forget(thrown);
+                        match &mut self.append_rest {
+                            Some(rest) => rest.extend(samples),
+                            None => self.append_rest = Some(samples),
                         }
-                        self.emit_observed(events).await;
                     }
                     Ok(Err(message)) => {
                         let ev = self.error_event("invalid_audio", &message);
@@ -1326,56 +1412,56 @@ impl Actor {
             }
             Inbound::Llm(job, piece) => match piece {
                 LlmPiece::Text(text) => {
-                    let events = self.session.deliver_llm_chunk(job, LlmChunk::Text(text));
+                    let events = self.session_mut().deliver_llm_chunk(job, LlmChunk::Text(text));
                     self.emit_observed(events).await;
                 }
                 LlmPiece::FunctionCall { call_id, name, arguments } => {
-                    let events = self.session.deliver_llm_chunk(job, LlmChunk::FunctionCall { call_id, name, arguments });
+                    let events = self.session_mut().deliver_llm_chunk(job, LlmChunk::FunctionCall { call_id, name, arguments });
                     self.emit_observed(events).await;
                 }
                 LlmPiece::Usage { input, cached, output, kept_from } => {
-                    self.session.set_usage(job, input, cached, output);
+                    self.session_mut().set_usage(job, input, cached, output);
                     if kept_from > 0 {
-                        self.session.note_truncation(kept_from);
+                        self.session_mut().note_truncation(kept_from);
                     }
                 }
                 LlmPiece::Finished(reason) => {
-                    let events = self.session.deliver_finished_len(job, &reason);
+                    let events = self.session_mut().deliver_finished_len(job, &reason);
                     self.emit_observed(events).await;
                 }
                 LlmPiece::Failed(message) => {
-                    let events = self.session.deliver_failed(job, &message);
+                    let events = self.session_mut().deliver_failed(job, &message);
                     self.emit_observed(events).await;
                 }
             },
             Inbound::SttDelta(job, text) => {
-                let events = self.session.deliver_stt_delta(job, &text);
+                let events = self.session_mut().deliver_stt_delta(job, &text);
                 self.emit_observed(events).await;
             }
             Inbound::SttFailed(job, message) => {
-                if let Some(thrown) = self.session.thrown_guess_job.take() {
+                if let Some(thrown) = self.session_mut().thrown_guess_job.take() {
                     self.shared.forget(thrown);
                 }
-                let events = self.session.deliver_failed(job, &message);
+                let events = self.session_mut().deliver_failed(job, &message);
                 self.emit_observed(events).await;
             }
             Inbound::SttFinished(job) => {
                 self.refresh_llm_config();
-                let before = self.session.stats().speculative_released;
-                if let Some(thrown) = self.session.thrown_guess_job.take() {
+                let before = self.session_ref().stats().speculative_released;
+                if let Some(thrown) = self.session_mut().thrown_guess_job.take() {
                     self.shared.forget(thrown);
                 }
-                let events = self.session.deliver_finished(job);
-                if let Some(thrown) = self.session.thrown_guess_job.take() {
+                let events = self.session_mut().deliver_finished(job);
+                if let Some(thrown) = self.session_mut().thrown_guess_job.take() {
                     self.shared.forget(thrown);
                 }
-                if self.session.stats().speculative_released > before {
-                    if let Some(released) = self.session.released_job {
+                if self.session_ref().stats().speculative_released > before {
+                    if let Some(released) = self.session_ref().released_job {
                         if let Err(message) = self.shared.charge_release(&self.app, released) {
                             // Refusal at the release: stop the answer with an
                             // error event; the session goes on.
                             let ev = self.error_event("rate_limit_exceeded", &message);
-                            let failed = self.session.deliver_failed(released, &message);
+                            let failed = self.session_mut().deliver_failed(released, &message);
                             self.emit_observed(vec![ev]).await;
                             self.emit_observed(failed).await;
                             return;
@@ -1385,15 +1471,15 @@ impl Actor {
                 self.emit_observed(events).await;
             }
             Inbound::TtsAudio(job, samples) => {
-                let events = self.session.deliver_tts_audio(job, &samples);
+                let events = self.session_mut().deliver_tts_audio(job, &samples);
                 self.emit_observed(events).await;
             }
             Inbound::TtsFinished(job) => {
-                let events = self.session.deliver_finished(job);
+                let events = self.session_mut().deliver_finished(job);
                 self.emit_observed(events).await;
             }
             Inbound::TtsFailed(job, message) => {
-                let events = self.session.deliver_failed(job, &message);
+                let events = self.session_mut().deliver_failed(job, &message);
                 self.emit_observed(events).await;
             }
         }
@@ -1807,7 +1893,7 @@ async fn run_session(
     let tts = RegistryTts::new(state.as_ref(), cfg_handle.clone(), sink_dyn);
     let session = RealtimeSession::new(stt, llm, tts, config0);
     let mut actor = Actor {
-        session,
+        session: Some(session),
         out: outbound.clone(),
         state: state.realtime_state.clone(),
         app: state.clone(),
@@ -1820,11 +1906,12 @@ async fn run_session(
         last_spec_released: 0,
         done: false,
         closed: false,
+        append_rest: None,
     };
     actor.refresh_llm_config();
-    let created = actor.session.session_created();
+    let created = actor.session_mut().session_created();
     actor.emit_observed(created).await;
-    *security::lock(&actor.llm_config) = actor.session.config().clone();
+    *security::lock(&actor.llm_config) = actor.session_ref().config().clone();
 
     let mut last_activity = Instant::now();
     let mut end_reason: Option<(u16, String)> = None;
@@ -1845,6 +1932,10 @@ async fn run_session(
         if !idle_timeout.is_zero() && last_activity.elapsed() > idle_timeout {
             end_reason = Some((1001, "idle timeout".to_string()));
             break;
+        }
+        if actor.append_rest.as_ref().is_some_and(|r| !r.is_empty()) && client_rx.is_empty() {
+            actor.run_append_slice().await;
+            continue;
         }
         tokio::select! {
             biased;
@@ -1881,7 +1972,7 @@ async fn run_session(
             _ = tokio::time::sleep(Duration::from_millis(200)) => {}
         }
     }
-    actor.session.cancel_all_jobs();
+    actor.session_mut().cancel_all_jobs();
     if shared_writer.dead.load(Ordering::SeqCst) && end_reason.is_none() {
         end_reason = Some((1013, "client too slow".to_string()));
     }
