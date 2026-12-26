@@ -118,32 +118,54 @@ fn ranges_together_match_plain_reads_and_stats_count() {
     assert!(s.bytes_os.load(Relaxed) > 0, "bytes_os {}", s.bytes_os.load(Relaxed));
 }
 
-/// The queue must actually be deep: with four workers and many blocks, several reads are in flight at once.
-/// (The old pool took one job with all blocks and one worker read them one after the other: depth one.)
-/// On a fast cached file a worker can finish its block before the next worker starts, so the depth is read
-/// over several repetitions of the same request (and at least the configured depth minus the race): the old
-/// depth-one pool could never exceed 1 on any repetition.
+/// Model files rarely end on a 4 KiB boundary: the bytes of the last, partial block must be readable, and what lies past the end is an error.
+#[test]
+fn the_last_partial_block_of_a_file_is_readable() {
+    let cancel = Arc::new(AtomicBool::new(false));
+    for size in [(1usize << 20) + 1234, (1 << 20) + 512, 100] {
+        let data = pattern(size);
+        let path = scratch_file(&format!("tail{size}"), &data);
+        for reader in [DirectReader::open(&path, 4096, 2).unwrap(), DirectReader::open_buffered(&path, 1 << 20, 2).unwrap()] {
+            let mode = reader.mode();
+            let from = size.saturating_sub(5000);
+            assert_eq!(reader.read_range(from as u64, size - from, &cancel).unwrap(), data[from..], "{mode:?} range, size {size}");
+            let got = reader.read_ranges(&[(0, 50), (size as u64 - 50, 50)], &cancel).unwrap();
+            assert_eq!((&got[0][..], &got[1][..]), (&data[..50], &data[size - 50..]), "{mode:?} ranges, size {size}");
+            let last = (size / 10 - 1) as u64;
+            let rows = reader.read_rows(0, 10, &[0, last], &cancel).unwrap();
+            assert_eq!(rows[1], data[last as usize * 10..][..10], "{mode:?} rows, size {size}");
+            let err = reader.read_range(size as u64 - 10, 11, &cancel).unwrap_err();
+            assert!(matches!(err, ReadError::UnexpectedEof { .. }), "{mode:?} size {size}: {err}");
+            let err = reader.read_ranges(&[(size as u64 - 10, 11)], &cancel).unwrap_err();
+            assert!(matches!(err, ReadError::UnexpectedEof { .. }), "{mode:?} size {size}: {err}");
+        }
+    }
+}
+
+/// The queue must be as deep as configured: every worker has a read in flight at the same time, and never more reads than workers.
+/// Each read is held for a few milliseconds, so the result does not depend on how fast the drive or the page cache answers.
 #[test]
 fn queue_reaches_the_configured_depth() {
     let data = pattern(16 << 20);
     let path = scratch_file("depth", &data);
+    let ranges: Vec<(u64, usize)> = (0..64).map(|i| (i * 262144, 4096)).collect();
     for workers in [1u64, 4, 8] {
         let reader = DirectReader::open(&path, 4096, workers as usize).unwrap();
-        let ranges: Vec<(u64, usize)> = (0..64).map(|i| ((i * 262144) as u64, 4096)).collect();
-        let mut best = 0u64;
-        for _ in 0..8 {
-            reader.read_ranges(&ranges, &Arc::new(AtomicBool::new(false))).unwrap();
-            best = best.max(reader.stats().max_in_flight.load(Relaxed));
-            if best >= workers {
-                break;
-            }
-        }
-        assert!(best >= workers.saturating_sub(1) && best > 1 || workers == 1, "workers {workers} reached depth {best} over 8 repetitions");
-        assert!(reader.stats().started.load(Relaxed) >= 64, "started {}", reader.stats().started.load(Relaxed));
-        if workers > 1 {
-            assert!(best >= 2, "depth must exceed one (the old pool): workers {workers} reached {best}");
-        }
+        reader.stats().hold_ms.store(10, Relaxed);
+        reader.read_ranges(&ranges, &Arc::new(AtomicBool::new(false))).unwrap();
+        assert_eq!(reader.stats().max_in_flight.load(Relaxed), workers, "reads in flight at once");
+        assert_eq!(reader.stats().started.load(Relaxed), 64);
     }
+}
+
+/// ext4, xfs and btrfs take unbuffered reads. A wrong flag value (it differs between x86 and ARM) looks like a refusal of the file system.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_refusal_of_unbuffered_reads_comes_from_the_file_system() {
+    let path = scratch_file("flag", &pattern(8192));
+    let reader = DirectReader::open(&path, 4096, 1).unwrap();
+    let why = reader.refused().unwrap_or("");
+    assert!(!why.contains("os error 20"), "the flag means O_DIRECTORY here: {why}");
 }
 
 /// Neighbouring blocks of one layer are read as one larger read, not one job each.
