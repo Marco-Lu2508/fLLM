@@ -2,7 +2,9 @@
 //!
 //! * SentencePiece `tokenizer.model` / `spiece.model` / `sentencepiece.bpe.model` (protobuf, parsed by hand),
 //! * tiktoken rank files (`tiktoken.model`, `qwen.tiktoken`, GLM's `tokenizer.model`, any `*.tiktoken`),
-//! * Mistral `tekken.json` (mistral-common v3 and later).
+//! * Mistral `tekken.json` (mistral-common v3 and later),
+//! * a GPT-2 style `vocab.json` + `merges.txt` pair (what the Qwen3-ASR
+//!   checkpoint ships instead of a `tokenizer.json`).
 //!
 //! The result is the same JSON a `tokenizers` conversion would write, so the converter stores it as
 //! `tokenizer.huggingface.json` and the engine loads it with the `tokenizers` crate. Every conversion is checked
@@ -30,7 +32,7 @@ pub fn tokenizer_json_from_dir(dir: &Path) -> Result<String, String> {
     let read = |name: &str| -> Value { fs::read(dir.join(name)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(Value::Null) };
     let config = read("config.json");
     let tc = read("tokenizer_config.json");
-    load(dir, &config, &tc)?.map(|i| i.json).ok_or_else(|| "no tekken.json, tiktoken or SentencePiece tokenizer file found".to_owned())
+    load(dir, &config, &tc)?.map(|i| i.json).ok_or_else(|| "no tekken.json, vocab.json/merges.txt, tiktoken or SentencePiece tokenizer file found".to_owned())
 }
 
 /// Looks for `tekken.json`, a tiktoken rank file and a SentencePiece model in `dir`, in that order.
@@ -39,6 +41,9 @@ pub(crate) fn load(dir: &Path, model_config: &Value, tc: &Value) -> Result<Optio
     if tekken.is_file() {
         let text = fs::read_to_string(&tekken).map_err(|e| format!("read tekken.json: {e}"))?;
         return tekken_to_hf(&text).map(Some);
+    }
+    if dir.join("vocab.json").is_file() && dir.join("merges.txt").is_file() {
+        return vocab_merges_to_hf(dir, tc).map(Some);
     }
     let mut candidates: Vec<String> = ["tiktoken.model", "qwen.tiktoken", "tokenizer.model", "spiece.model", "sentencepiece.bpe.model", "sentencepiece.model"]
         .iter()
@@ -563,6 +568,8 @@ fn byte_bpe_to_json(spec: &ByteBpe) -> Result<String, String> {
 pub(crate) const PATTERN_CL100K: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 pub(crate) const PATTERN_O200K: &str = r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 /// Qwen (first generation) splits digits one by one.
+/// Qwen2 (Qwen2.5, Qwen3): digits in runs of one, same contractions as Qwen1.
+pub(crate) const PATTERN_QWEN2: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 pub(crate) const PATTERN_QWEN1: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 /// Kimi K2: Han runs are separate pieces and the cased-letter classes exclude Han.
 pub(crate) const PATTERN_KIMI: &str = concat!(
@@ -799,6 +806,111 @@ fn tiktoken_to_hf(dir: &Path, bytes: &[u8], config: &Value, tc: &Value, file: &s
     })
 }
 
+/// A GPT-2 style `vocab.json` (token text -> id) plus `merges.txt`
+/// (one `A B` pair per line): tokens are the vocab strings mapped back
+/// through the byte-level alphabet, merges are taken from the file
+/// (rank order), and the split pattern is the Qwen2 pattern the vocab
+/// was trained with. Special tokens come from `tokenizer_config.json`'s
+/// `added_tokens_decoder`, like the tiktoken path.
+fn vocab_merges_to_hf(dir: &Path, tc: &Value) -> Result<Imported, String> {
+    let vocab_text = fs::read_to_string(dir.join("vocab.json")).map_err(|e| format!("read vocab.json: {e}"))?;
+    let vocab: Value = serde_json::from_str(&vocab_text).map_err(|e| format!("vocab.json: {e}"))?;
+    let obj = vocab.as_object().ok_or("vocab.json is not an object")?;
+    let table = byte_to_char();
+    let mut char_to_byte: HashMap<char, u8> = HashMap::with_capacity(256);
+    for (b, c) in table.iter().enumerate() {
+        char_to_byte.insert(*c, b as u8);
+    }
+    let mut by_id: Vec<(u32, Vec<u8>)> = Vec::with_capacity(obj.len());
+    for (text, id) in obj {
+        let id = id.as_u64().ok_or("vocab.json id is not a number")? as u32;
+        let mut bytes = Vec::with_capacity(text.len());
+        for ch in text.chars() {
+            bytes.push(*char_to_byte.get(&ch).ok_or_else(|| format!("vocab.json token {text:?} holds char {ch:?} outside the byte-level alphabet"))?);
+        }
+        by_id.push((id, bytes));
+    }
+    by_id.sort_by_key(|(id, _)| *id);
+    let base = by_id.len();
+    let tokens: Vec<Vec<u8>> = by_id
+        .into_iter()
+        .enumerate()
+        .map(|(i, (id, bytes))| if id as usize == i { Ok(bytes) } else { Err(format!("vocab.json ids are not contiguous from 0 (id {id} at position {i})")) })
+        .collect::<Result<_, _>>()?;
+    let merges_text = fs::read_to_string(dir.join("merges.txt")).map_err(|e| format!("read merges.txt: {e}"))?;
+    let merges: Vec<Value> = merges_text
+        .lines()
+        .filter(|l| !l.trim().is_empty() && !l.starts_with('#'))
+        .map(|l| {
+            let (a, b) = l.split_once(' ').ok_or_else(|| format!("merges.txt line {l:?} is not 'A B'"))?;
+            Ok(json!([a, b]))
+        })
+        .collect::<Result<_, String>>()?;
+    let mut specials: Vec<(u32, String)> = Vec::new();
+    if let Some(decoder) = tc.get("added_tokens_decoder").and_then(Value::as_object) {
+        for (id, entry) in decoder {
+            if let (Ok(id), Some(content)) = (id.parse::<u32>(), entry.get("content").and_then(Value::as_str)) {
+                specials.push((id, content.to_owned()));
+            }
+        }
+    }
+    specials.sort();
+    specials.dedup();
+    // Build the document directly (not via ByteBpe): the merges come from
+    // the file, in rank order, and `ignore_merges` stays false.
+    let mut vocab_map = Map::new();
+    for (i, tok) in tokens.iter().enumerate() {
+        vocab_map.insert(bytes_to_text(tok, &table), json!(i as u32));
+    }
+    let regular_end = base as u32;
+    let mut taken: HashMap<u32, String> = HashMap::new();
+    for (id, name) in &specials {
+        if *id < regular_end {
+            return Err(format!("special token {name:?} id {id} collides with a regular token"));
+        }
+        if vocab_map.contains_key(name) {
+            return Err(format!("special token {name:?} has the same text as a regular token"));
+        }
+        if taken.insert(*id, name.clone()).is_some() {
+            return Err(format!("two special tokens share id {id}"));
+        }
+    }
+    let end = taken.keys().max().map_or(regular_end, |m| (*m + 1).max(regular_end));
+    for id in regular_end..end {
+        taken.entry(id).or_insert_with(|| format!("<|fllm_unused_{id}|>"));
+    }
+    let mut added = Vec::new();
+    let mut ordered: Vec<(&u32, &String)> = taken.iter().collect();
+    ordered.sort();
+    for (id, name) in ordered {
+        vocab_map.insert(name.clone(), json!(id));
+        added.push(added_token(*id as usize, name, true));
+    }
+    let pattern = tc.get("pre_tokenizer").and_then(|p| p.get("pattern")).and_then(Value::as_str).unwrap_or(PATTERN_QWEN2);
+    let doc = json!({
+        "version": "1.0", "truncation": null, "padding": null, "added_tokens": added, "normalizer": null,
+        "pre_tokenizer": {"type": "Sequence", "pretokenizers": [
+            {"type": "Split", "pattern": {"Regex": pattern}, "behavior": "Removed", "invert": true},
+            {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": false}]},
+        "post_processor": null,
+        "decoder": {"type": "ByteLevel", "add_prefix_space": true, "trim_offsets": true, "use_regex": true},
+        "model": {"type": "BPE", "dropout": null, "unk_token": null, "continuing_subword_prefix": "", "end_of_word_suffix": "",
+            "fuse_unk": false, "byte_fallback": false, "ignore_merges": false, "vocab": vocab_map, "merges": merges},
+    });
+    let mut defaults = Map::new();
+    if tc.get("eos_token").is_none() {
+        if let Some((_, name)) = specials.iter().find(|(_, n)| matches!(n.as_str(), "<|endoftext|>")) {
+            defaults.insert("eos_token".into(), json!(name));
+        }
+    }
+    Ok(Imported {
+        json: doc.to_string(),
+        defaults,
+        ggml_model: "gpt2",
+        source: format!("vocab.json/merges.txt ({base} tokens)"),
+    })
+}
+
 // ---------------------------------------------------------------- tekken
 
 /// Special tokens of mistral-common tokenizers before v7 (and the base of every later list), in rank order.
@@ -915,6 +1027,31 @@ mod tests {
         let qwen = "PAT_STR = r\"\"\"(?i:'s|'t)|\\p{N}\"\"\"\nENDOFTEXT = 1\n";
         assert_eq!(pattern_from_code(qwen).unwrap(), "(?i:'s|'t)|\\p{N}");
         assert!(pattern_from_code("x = 1").is_none());
+    }
+
+    #[test]
+    fn vocab_merges_pair_builds_a_byte_bpe() {
+        // GPT-2 style pair: vocab ids 0..4 ("a","b","ab","Ġc") plus a
+        // special token; merges in file order. The built tokenizer.json
+        // must carry the vocab, the merges and the special at its id,
+        // with `ignore_merges` false (the file's merges are authoritative).
+        let dir = tempfile::tempdir().unwrap();
+        let table = byte_to_char();
+        let text = |b: &[u8]| bytes_to_text(b, &table);
+        let vocab = serde_json::json!({
+            text(b"a"): 0, text(b"b"): 1, text(b"ab"): 2, text(b" c"): 3,
+        });
+        fs::write(dir.path().join("vocab.json"), vocab.to_string()).unwrap();
+        fs::write(dir.path().join("merges.txt"), format!("{} {}\n", text(b"a"), text(b"b"))).unwrap();
+        let tc = serde_json::json!({"added_tokens_decoder": {"151643": {"content": "<|im_end|>", "special": true}}});
+        let imp = vocab_merges_to_hf(dir.path(), &tc).unwrap();
+        let doc: Value = serde_json::from_str(&imp.json).unwrap();
+        assert_eq!(doc["model"]["vocab"]["ab"], json!(2));
+        assert_eq!(doc["model"]["merges"], json!([["a", "b"]]));
+        assert_eq!(doc["model"]["ignore_merges"], json!(false));
+        assert_eq!(doc["model"]["vocab"]["<|im_end|>"], json!(151643));
+        assert!(doc["added_tokens"].as_array().unwrap().iter().any(|a| a["content"] == "<|im_end|>"));
+        assert_eq!(imp.ggml_model, "gpt2");
     }
 
     #[test]

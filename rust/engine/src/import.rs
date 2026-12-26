@@ -349,6 +349,7 @@ pub(crate) fn has_tokenizer_source(names: &[&str]) -> bool {
         matches!(
             *n,
             "tokenizer.json" | "tekken.json" | "tiktoken.model" | "qwen.tiktoken" | "tokenizer.model" | "spiece.model" | "sentencepiece.bpe.model"
+                | "vocab.json"
         ) || n.ends_with(".tiktoken")
     })
 }
@@ -666,6 +667,10 @@ fn direct_mode(opts: &ImportOptions, unsupported: Option<String>, what: &str) ->
 /// directory): downloads and converts a checkpoint when there is no GGUF.
 pub fn prepare(reference: &str, opts: &ImportOptions) -> Result<PathBuf, String> {
     opts.validate()?;
+    // Catalog aliases (`qwen3-asr:0.6b`, `llama3.1:8b`, ...) expand to their
+    // repository before anything treats the name as a local path.
+    let expanded = crate::catalog::expand_reference(reference, None)?;
+    let reference = expanded.as_deref().unwrap_or(reference);
     let normalized = hub::normalize_reference(reference);
     if normalized.starts_with("hf://") {
         let parsed = hub::parse_reference(&normalized)?;
@@ -839,7 +844,7 @@ fn local_fingerprint(root: &Path) -> Result<(Vec<String>, u64), String> {
     for path in names {
         let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
         let weight = is_weight_name(&name);
-        let relevant = weight || matches!(name.as_str(), "config.json" | "hf_quant_config.json" | "tokenizer.json" | "tokenizer_config.json" | "generation_config.json" | "chat_template.jinja" | "chat_template.json" | "params.json" | "tekken.json" | "tokenizer.model" | "tiktoken.model" | "qwen.tiktoken" | "spiece.model" | "sentencepiece.bpe.model")
+        let relevant = weight || matches!(name.as_str(), "config.json" | "hf_quant_config.json" | "tokenizer.json" | "tokenizer_config.json" | "generation_config.json" | "chat_template.jinja" | "chat_template.json" | "params.json" | "tekken.json" | "tokenizer.model" | "tiktoken.model" | "qwen.tiktoken" | "spiece.model" | "sentencepiece.bpe.model" | "vocab.json" | "merges.txt")
             || name.ends_with(".tiktoken")
             || name.ends_with(".index.json");
         if !relevant {
