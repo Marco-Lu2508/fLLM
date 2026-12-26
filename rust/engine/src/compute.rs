@@ -1377,6 +1377,12 @@ impl Linear {
         self.fast_cpu = true;
     }
 
+    /// Full-precision activations again, as the CPU stand-in for a device computes.
+    #[cfg(test)]
+    pub(crate) fn disable_fast_cpu(&mut self) {
+        self.fast_cpu = false;
+    }
+
     /// Dequantizes a single output row `[cols]` to `f32` (for sparse vocabulary lookups).
     pub fn row_f32(&self, row: usize) -> Result<Vec<f32>, String> {
         if row >= self.rows {

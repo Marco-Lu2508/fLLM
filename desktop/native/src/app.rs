@@ -397,6 +397,9 @@ pub struct App {
     /// Settings > Logs: what the `<pre id="preLogs">` holds — `Loading ...` until the server
     /// answered, the lines after that, and the sentence of `refreshLogs` when it could not.
     pub logs_text: String,
+    /// Settings > Logs: the diagnostics bundle preview (`Save diagnostics` builds it, the dialog
+    /// shows it, *Save* writes it). `None`: no preview open.
+    pub diag_preview: Option<String>,
     /// Settings > Server and API: the keys of the server and the limits it accepts
     /// (`state.keysData` of `panels.js`).
     pub key_list: crate::localapi::KeyList,
@@ -1393,6 +1396,12 @@ pub enum Message {
     /// Settings > Logs: read the last lines of the server (`btnRefreshLogs`).
     LogsRefresh,
     LogsLoaded(Result<crate::localapi::Logs, String>),
+    /// Settings > Logs > Save diagnostics: build the bundle and preview it.
+    SaveDiagnostics,
+    DiagnosticsBuilt(Result<String, String>),
+    /// The preview's Save button: write the bundle to the downloads folder.
+    DiagnosticsSave,
+    DiagnosticsCancel,
     /// *Remove* was pressed; the window asks first.
     ProvRemove(String),
     ProvRemoveOk,
@@ -1655,6 +1664,7 @@ impl App {
             prov_remove: None,
             prov_loaded: false,
             logs_text: "Loading ...".into(),
+            diag_preview: None,
             key_list: crate::localapi::KeyList::default(),
             keys_loaded: false,
             rate_rpm: String::new(),
@@ -6263,6 +6273,36 @@ impl App {
                 self.logs_text = "The logs could not be read.".into();
                 Task::none()
             }
+            Message::SaveDiagnostics => {
+                // The one builder: the server's finished bundle (GET /admin/diagnostics), or
+                // `fllm-rs doctor --bundle --print` from the engine beside the app. The text
+                // is shown in the preview below exactly as built, and saved exactly as shown.
+                Task::perform(crate::localapi::build_diagnostics(self.base.clone()), Message::DiagnosticsBuilt)
+            }
+            Message::DiagnosticsBuilt(Ok(bundle)) => {
+                self.diag_preview = Some(bundle);
+                Task::none()
+            }
+            Message::DiagnosticsBuilt(Err(e)) => {
+                self.toast = Some(format!("The diagnostics bundle could not be built: {e}"));
+                Task::none()
+            }
+            Message::DiagnosticsSave => {
+                if let Some(bundle) = &self.diag_preview {
+                    match crate::localapi::save_bundle_to_downloads(bundle) {
+                        Ok(path) => {
+                            self.diag_preview = None;
+                            self.toast = Some(format!("Diagnostics saved to {}", path.display()));
+                        }
+                        Err(e) => self.toast = Some(e),
+                    }
+                }
+                Task::none()
+            }
+            Message::DiagnosticsCancel => {
+                self.diag_preview = None;
+                Task::none()
+            }
             Message::ProvLoad => Task::perform(crate::providers::fetch_providers(self.base.clone()), Message::ProvLoaded),
             Message::ProvLoaded(Ok(list)) => {
                 self.prov_file_info = format!("Saved in {}", list.config_file);
@@ -8452,6 +8492,11 @@ impl App {
                 .push(backdrop(Message::NpuRemoveCancel))
                 .push(self.npu_remove_window(t));
         }
+        if self.diag_preview.is_some() {
+            layers = layers
+                .push(backdrop(Message::DiagnosticsCancel))
+                .push(self.diag_preview_window(t));
+        }
         if self.tour.is_some() {
             // the backdrop of `.modal-backdrop`: a click beside the window closes the tour
             layers = layers
@@ -9879,6 +9924,35 @@ impl App {
         )
         .padding(16)
         .width(420)
+        .style(theme::card(t, theme::R_LG, false));
+        container(iced::widget::opaque(window)).center_x(Length::Fill).center_y(Length::Fill).width(Length::Fill).height(Length::Fill).padding(24).into()
+    }
+
+    /// The diagnostics preview (`Save diagnostics`): the bundle exactly as it would be written,
+    /// so the user reads it before it lands in the downloads folder.
+    fn diag_preview_window(&self, t: Tokens) -> Element<'_, Message> {
+        let bundle = self.diag_preview.as_deref().unwrap_or("");
+        let window = container(
+            column![
+                text("Diagnostics bundle").size(16).font(bold()),
+                text("Keys, tokens, passwords and home paths are removed. Read it, then save it to the downloads folder or attach it to a bug report.").size(13).color(t.fg_soft),
+                scrollable(
+                    container(text(bundle.to_string()).size(11).font(Font::MONOSPACE).color(t.fg_soft))
+                        .width(Length::Fill)
+                        .padding(10)
+                        .style(theme::inset(t)),
+                )
+                .height(Length::Fixed(360.0)),
+                row![
+                    Space::new().width(Length::Fill),
+                    button(text("Cancel").size(13)).on_press(Message::DiagnosticsCancel).padding([6, 12]).style(theme::ghost_button(t)),
+                    button(text("Save").size(13)).on_press(Message::DiagnosticsSave).padding([6, 12]).style(theme::secondary_button(t)),
+                ],
+            ]
+            .spacing(10),
+        )
+        .padding(16)
+        .width(720)
         .style(theme::card(t, theme::R_LG, false));
         container(iced::widget::opaque(window)).center_x(Length::Fill).center_y(Length::Fill).width(Length::Fill).height(Length::Fill).padding(24).into()
     }

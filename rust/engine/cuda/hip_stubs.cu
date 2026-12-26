@@ -110,6 +110,9 @@ int fllm_moe_route2_launch(cudaStream_t, const float *, const float *, int32_t *
 int fllm_moe_align_launch(cudaStream_t, const int32_t *, int32_t *, int32_t *, int32_t *, int, int, int, int) {
     return fllm_set_error("device MoE sorting needs an NVIDIA GPU");
 }
+int fllm_moe_align_masked_launch(cudaStream_t, const int32_t *, const signed char *, int32_t *, int32_t *, int32_t *, int, int, int) {
+    return fllm_set_error("device MoE sorting needs an NVIDIA GPU");
+}
 int fllm_moe_grouped_supported(uint32_t, int, int) { return 0; }
 int fllm_moe_grouped_launch(cudaStream_t, uint32_t, int, const void *const *, const void *const *, const void *const *, const void *const *,
                             const float *, const float *, const float *, float *, const int32_t *, const int32_t *, const int32_t *, int, int, int, int,

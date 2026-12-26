@@ -1,0 +1,34 @@
+name: Community benchmark
+description: A measured result on your machine, with the setup needed to reproduce it
+labels: [benchmark]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What was measured?
+      description: The command line (fllm-rs bench / bench-serve / bench-agent), the model (Hugging Face link or GGUF name and quantization) and the output. Attach the diagnostics bundle from `fllm-rs doctor --bundle` if you have one.
+      render: shell
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: Release tag, or commit if built from source. Also say how you installed it (install script, Docker image, cargo).
+    validations:
+      required: true
+  - type: input
+    id: hardware
+    attributes:
+      label: Hardware and driver
+      placeholder: "e.g. RTX 4090, driver 570; 64 GB RAM; Core i7-14700K"
+    validations:
+      required: false
+  - type: textarea
+    id: settings
+    attributes:
+      label: Settings that differ from the defaults
+      description: Context size, threads, device, speculative decoding, cache settings. Say "defaults" when nothing was changed.
+      render: text
+    validations:
+      required: false

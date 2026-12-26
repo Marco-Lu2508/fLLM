@@ -110,7 +110,10 @@ const END_OF_GENERATION_TOKENS: [&str; 9] = [
 
 impl TokenizerBundle {
     pub fn from_gguf(mapping: &MappedGguf) -> Result<Self, String> {
-        let metadata = &mapping.index().metadata;
+        Self::from_metadata(&mapping.index().metadata)
+    }
+
+    fn from_metadata(metadata: &serde_json::Map<String, Value>) -> Result<Self, String> {
         let tokens = metadata
             .get("tokenizer.ggml.tokens")
             .and_then(Value::as_array)
@@ -153,18 +156,11 @@ impl TokenizerBundle {
             let json = json
                 .as_str()
                 .ok_or_else(|| "tokenizer.huggingface.json must be a string".to_owned())?;
-            (
-                tokenizer_from_hf_json(
-                    json.as_bytes(),
-                    &tokens,
-                    metadata
-                        .get("tokenizer.ggml.token_type")
-                        .and_then(Value::as_array)
-                        .map(Vec::as_slice),
-                )?,
-                None,
-                false,
-            )
+            let types = metadata.get("tokenizer.ggml.token_type").and_then(Value::as_array);
+            let tokenizer = tokenizer_from_hf_json(json.as_bytes(), &tokens, types.map(Vec::as_slice))?;
+            // A SentencePiece checkpoint (Llama 2, Mistral, Gemma): its decoder turns `<0x0A>` into the byte.
+            let bytes = serde_json::to_string(&tokenizer.get_decoder()).is_ok_and(|d| d.contains("\"ByteFallback\""));
+            (tokenizer, None, bytes)
         } else {
             let model_name = metadata
                 .get("tokenizer.ggml.model")
@@ -1407,6 +1403,48 @@ mod tests {
             "tokenizer.ggml.remove_extra_whitespaces": false,
         }))
         .unwrap()
+    }
+
+    /// A model that `convert` made from safetensors carries the tokenizer.json of the checkpoint. The bytes of its tokens, which grammars and
+    /// logprobs use, are the bytes of the decoded text, also for `<0x0A>`.
+    #[test]
+    fn token_bytes_of_a_converted_sentencepiece_model_are_the_decoded_text() {
+        let mut checked = 0;
+        for name in ["spm_bpe_llama", "spm_bpe_plain", "spm_unigram_bytefb"] {
+            let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/tokenizers").join(name);
+            let text = fllm_checkpoint::tokenizer_json_from_dir(&dir).unwrap();
+            let hf = Tokenizer::from_bytes(text.as_bytes()).unwrap();
+            let count = hf.get_vocab_size(true) as u32;
+            let tokens: Vec<String> = (0..count).map(|id| hf.id_to_token(id).unwrap()).collect();
+            let Some(newline) = tokens.iter().position(|t| t == "<0x0A>") else { continue };
+            let types: Vec<i32> = tokens.iter().map(|t| if ["<unk>", "<s>", "</s>"].contains(&t.as_str()) { 3 } else { 1 }).collect();
+            let eos = tokens.iter().position(|t| t == "</s>").unwrap();
+            let metadata = serde_json::from_value(json!({
+                "tokenizer.huggingface.json": text,
+                "tokenizer.ggml.model": "gpt2",
+                "tokenizer.ggml.tokens": tokens,
+                "tokenizer.ggml.token_type": types,
+                "tokenizer.ggml.eos_token_id": eos,
+            }))
+            .unwrap();
+            let tokenizer = TokenizerBundle::from_metadata(&metadata).unwrap();
+            assert_eq!(tokenizer.grammar_bytes[newline], b"\n", "{name}");
+            for text in ["one\ntwo\n\nthree", "gr\u{fc}n \u{1f600} x"] {
+                let ids = tokenizer.encode_with_bos(text, false).unwrap();
+                let bytes: Vec<u8> = ids.iter().flat_map(|&id| tokenizer.grammar_bytes[id as usize].clone()).collect();
+                let bytes = String::from_utf8(bytes).unwrap();
+                assert_eq!(bytes.trim_start(), tokenizer.decode(&ids, true).unwrap().trim_start(), "{name}");
+            }
+            // a JSON string must not contain a raw line break
+            let factory = tokenizer.grammar_factory().unwrap();
+            let grammar = llguidance::api::TopLevelGrammar::from_json_schema(json!({"type": "string"}));
+            let mut matcher = llguidance::Matcher::new(factory.create_parser(grammar));
+            let quote = tokenizer.grammar_bytes.iter().position(|b| b == b"\"").unwrap() as u32;
+            matcher.consume_token(quote).unwrap();
+            assert!(!matcher.compute_mask().unwrap().is_allowed(newline as u32), "{name}: a raw line break inside a JSON string");
+            checked += 1;
+        }
+        assert!(checked > 0);
     }
 
     #[test]

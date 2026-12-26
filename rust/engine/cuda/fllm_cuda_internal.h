@@ -140,6 +140,8 @@ int fllm_moe_route2_launch(cudaStream_t s, const float *logits, const float *bia
                            int sigmoid, int normalize, float scale, float eps, int groups, int groups_used, int top2);
 int fllm_moe_align_launch(cudaStream_t s, const int32_t *ids, int32_t *sorted, int32_t *block_expert, int32_t *num_post, int pairs,
                           int expert_offset, int num_local, int block);
+int fllm_moe_align_masked_launch(cudaStream_t s, const int32_t *ids, const signed char *mask, int32_t *sorted,
+                                   int32_t *block_expert, int32_t *num_post, int pairs, int num_local, int block);
 int fllm_moe_grouped_supported(uint32_t kind, int cols, int block);
 int fllm_moe_grouped_launch(cudaStream_t s, uint32_t kind, int glu, const void *const *wtab, const void *const *wtab2, const void *const *btab,
                             const void *const *btab2, const float *w_scales, const float *X, const float *pw, float *Y, const int32_t *sorted,
@@ -173,6 +175,7 @@ int fllm_glu_launch(cudaStream_t s, const float *gate, const float *up, float *o
 // the same for FP16 gate and up (count even)
 int fllm_glu_launch_f16(cudaStream_t s, const void *gate16, const void *up16, float *out, size_t count, int mode);
 int fllm_argmax_launch(cudaStream_t s, const float *logits, int rows, int vocab, int *out);
+int fllm_argmax_prob_launch(cudaStream_t s, const float *logits, int rows, int vocab, int *out_ids, float *out_probs);
 int fllm_dspark_prep_launch(cudaStream_t s, const float *state, const void *w1, int w1_kind, int w1_rows, float w1_scale,
                             const int32_t *tok_dev, const float *tail_row, const float *f_rnn, float *jp_in,
                             int rank, int hidden);

@@ -72,6 +72,8 @@ pub struct HttpOptions {
     pub server_overrides: BTreeMap<String, String>,
     /// Where the keys made on the Studio page are kept (hashed), so they survive a restart; `None`: they live in memory only.
     pub key_store: Option<PathBuf>,
+    /// Keys that may only read `GET /v1/telemetry` (`--telemetry-key`); kept apart from the full keys.
+    pub telemetry_keys: Vec<String>,
 }
 
 impl Default for HttpOptions {
@@ -103,13 +105,14 @@ impl Default for HttpOptions {
             config_path: None,
             server_overrides: BTreeMap::new(),
             key_store: None,
+            telemetry_keys: Vec::new(),
         }
     }
 }
 
 /// The flags handled here, for the usage text.
 pub const USAGE: &str = "\
-       http: [--config FILE] [--api-key KEY]... [--api-key-file FILE]... [--public-routes PATHS] [--metrics-no-auth]
+       http: [--config FILE] [--api-key KEY]... [--api-key-file FILE]... [--telemetry-key KEY]... [--public-routes PATHS] [--metrics-no-auth]
              [--rate-limit RPM[,TPM]] [--cors-origins '*'|ORIGIN,...] [--request-timeout S] [--header-read-timeout S]
              [--keep-alive-timeout S] [--stream-idle-timeout S] [--max-connections N] [--max-body-size BYTES|NK|NM]
              [--route-body-limit PATH=SIZE]... [--shutdown-grace S] [--tls-cert FILE --tls-key FILE]
@@ -353,7 +356,14 @@ impl HttpOptions {
             }
             let norm_key = key.trim().to_ascii_lowercase().replace('-', "_");
             match norm_key.as_str() {
-                "api_key" | "api_keys" => {
+                "telemetry_key" | "telemetry_keys" => {
+                        let keys = parse_toml_list(&val);
+                        if keys.iter().any(|k| k.is_empty()) {
+                            return Err("telemetry_key must not be empty".into());
+                        }
+                        self.telemetry_keys.extend(keys);
+                    }
+                    "api_key" | "api_keys" => {
                     let keys = parse_toml_list(raw_val);
                     if keys.is_empty() {
                         return Err("api_key must not be empty".into());
@@ -474,6 +484,14 @@ impl HttpOptions {
                 }
                 self.api_keys.push(key);
             }
+            "--telemetry-key" => {
+                let key = value(index)?;
+                if key.is_empty() {
+                    // an empty telemetry key would be open access to telemetry; refuse it like an empty API key
+                    return Err("--telemetry-key must not be empty".into());
+                }
+                self.telemetry_keys.push(key);
+            }
             "--api-key-file" => {
                 let keys = read_key_file(&value(index)?)?;
                 if keys.is_empty() {
@@ -573,6 +591,11 @@ impl HttpOptions {
                 if !path.is_empty() && Path::new(path).is_file() {
                     let _ = self.load_config_file(Path::new(path));
                 }
+            }
+        }
+        if self.telemetry_keys.is_empty() {
+            if let Ok(list) = std::env::var("FLLM_TELEMETRY_KEY") {
+                self.telemetry_keys = list.split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned).collect();
             }
         }
         if self.api_keys.is_empty() {

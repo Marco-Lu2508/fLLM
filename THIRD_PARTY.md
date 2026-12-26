@@ -23,7 +23,7 @@ Rust crate licences are checked by `cargo deny` (`deny.toml`, workflow `supply-c
 | --- | --- | --- | --- |
 | ggml / llama.cpp (ggml authors) | MIT | `ggml-MIT.txt` | layout facts / constants, tables adapted into Rust and generated for CUDA |
 | Strata engine (Niko1221 and contributors) | MIT | `strata-MIT.txt` | design reference (direct-reader ticket shape, residency probe threshold) for `rust/engine/src/direct_read.rs` and `table_read.rs`; no source text copied |
-| Strata (Niko1221 and contributors) | MIT | `strata-MIT.txt` | adapted (`rust/engine/src/speculative.rs`: the draft policy's choice rule, match-length buckets, probability buckets and probe/stale rules re-implemented in Rust from `draft_policy.hpp/.cpp`; no source text copied) |
+| Strata (Niko1221 and contributors) | MIT | `strata-MIT.txt` | adapted (`rust/engine/src/speculative.rs`: the draft policy's choice rule, match-length buckets, probability buckets and probe/stale rules re-implemented in Rust from `draft_policy.hpp/.cpp`; design reference with adapted rules in `rust/engine/src/kv_resident.rs`: CLOCK residency, lazy pinning steps); no source text copied |
 | vLLM | Apache-2.0 | `vLLM-Apache-2.0.txt` | copied (Marlin), adapted (HIP skinny GEMM, NVFP4 configuration), design reference |
 | Marlin (IST-DASLab, Elias Frantar; Neural Magic changes inside vLLM) | Apache-2.0 | `MARLIN-Apache-2.0.txt` | adapted (Q4_K kernel), copied through vLLM |
 | FlashInfer | Apache-2.0 | `FlashInfer-Apache-2.0.txt` | header-only dependency (not copied), adapted configuration and call sequence |

@@ -104,6 +104,19 @@ fn to_completion_body(
     if let Some(model) = body.get("model").filter(|model| !model.is_null()) {
         chat["model"] = model.clone();
     }
+    // TGI spellings the diffusion admission refuses instead of ignoring: `details` asks for the
+    // finish details (and, with logprobs enabled serverside, per-token logprobs) and top-logprobs
+    // parameters ask for them directly. Forwarded as `logprobs` so one refusal covers the route.
+    let wants_logprobs = parameter(body, "top_logprobs").is_some()
+        || parameter(body, "logprobs").and_then(Value::as_bool).unwrap_or(false)
+        || parameter(body, "return_logprob").and_then(Value::as_bool).unwrap_or(false)
+        || parameter(body, "return_logprobs").and_then(Value::as_bool).unwrap_or(false);
+    if wants_logprobs {
+        chat["logprobs"] = json!(1);
+    }
+    if let Some(timeout) = parameter(body, "timeout") {
+        chat["timeout"] = timeout.clone();
+    }
     chat
 }
 

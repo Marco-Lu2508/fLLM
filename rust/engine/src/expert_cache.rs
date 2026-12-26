@@ -356,29 +356,98 @@ pub fn effective_available_bytes() -> u64 {
 #[cfg(target_os = "linux")]
 fn cgroup_headroom() -> Option<u64> {
     let own = std::fs::read_to_string("/proc/self/cgroup").ok()?;
-    let path = own.lines().find_map(|l| l.strip_prefix("0::"))?.trim().to_owned();
-    let mut dir = std::path::PathBuf::from("/sys/fs/cgroup");
-    dir.push(path.trim_start_matches('/'));
-    let mut best: Option<u64> = None;
-    let mut level = Some(dir.as_path());
-    while let Some(d) = level {
-        if !d.starts_with("/sys/fs/cgroup") {
-            break;
+    cgroup_memory_limit_and_headroom(&own, std::path::Path::new("/sys/fs/cgroup")).and_then(|(_, headroom)| headroom)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn cgroup_headroom() -> Option<u64> {
+    None
+}
+
+/// The cgroup path entries of this process, from `/proc/self/cgroup`: v2 has one `0::/path`
+/// line, v1 one `N:memory:/path` line per controller. Returns (v2 path, v1 memory path).
+#[cfg(target_os = "linux")]
+pub fn cgroup_paths(proc_cgroup: &str) -> (Option<String>, Option<String>) {
+    let mut v2 = None;
+    let mut v1 = None;
+    for line in proc_cgroup.lines() {
+        if let Some(p) = line.strip_prefix("0::") {
+            v2 = Some(p.trim().trim_start_matches('/').to_owned());
+        } else if let Some(rest) = line.splitn(3, ':').nth(2) {
+            // `N:memory:/path`: the controllers of entry N include memory (also in combined lines).
+            let controllers = line.split(':').nth(1).unwrap_or("");
+            if controllers.split(',').any(|c| c == "memory") {
+                v1 = Some(rest.trim().trim_start_matches('/').to_owned());
+            }
         }
-        if let Some(limit) = std::fs::read_to_string(d.join("memory.max")).ok().and_then(|t| t.trim().parse::<u64>().ok()) {
-            let stat = std::fs::read_to_string(d.join("memory.stat")).unwrap_or_default();
-            let get = |key: &str| stat.lines().find_map(|l| l.strip_prefix(key).and_then(|r| r.trim().parse::<u64>().ok())).unwrap_or(0);
-            let pinned = get("anon ") + get("kernel_stack ") + get("slab ") + get("pagetables ") + get("sock ");
-            let room = limit.saturating_sub(pinned);
-            best = Some(best.map_or(room, |b| b.min(room)));
+    }
+    (v2, v1)
+}
+
+/// Memory limit and headroom of this process's cgroup, read by walking from the process's
+/// own directory up to the cgroup root. v2: `memory.max` (`max` = unlimited) minus the
+/// pinned accounting of `memory.stat`; v1: `memory.limit_in_bytes` (sentinel near 2^63 =
+/// unlimited) beside `memory.stat`. `None` when unlimited or unreadable.
+#[cfg(target_os = "linux")]
+pub fn cgroup_memory_limit_and_headroom(proc_cgroup: &str, cgroup_root: &std::path::Path) -> Option<(u64, Option<u64>)> {
+    let (v2, v1) = cgroup_paths(proc_cgroup);
+    // The accounting shared with the telemetry sampler: anon + kernel stack + slab + page
+    // tables + sockets are the bytes the kernel will not reclaim for us.
+    let pinned = |stat: &str| -> u64 {
+        let get = |key: &str| stat.lines().find_map(|l| l.strip_prefix(key).and_then(|r| r.trim().parse::<u64>().ok())).unwrap_or(0);
+        get("anon ") + get("kernel_stack ") + get("slab ") + get("pagetables ") + get("sock ")
+    };
+    let mut best: Option<(u64, Option<u64>)> = None;
+    let consider = |limit: u64, headroom: Option<u64>, best: &mut Option<(u64, Option<u64>)>| {
+        if limit == 0 {
+            return;
         }
-        level = d.parent();
+        let better = match best {
+            None => true,
+            Some((l, _)) => limit < *l,
+        };
+        if better {
+            *best = Some((limit, headroom));
+        }
+    };
+    if let Some(path) = &v2 {
+        let mut dir = Some(cgroup_root.join(path));
+        while let Some(d) = dir {
+            if !d.starts_with(cgroup_root) {
+                break;
+            }
+            if let Some(v) = std::fs::read_to_string(d.join("memory.max")).ok().and_then(|t| t.trim().parse::<u64>().ok()) {
+                let stat = std::fs::read_to_string(d.join("memory.stat")).unwrap_or_default();
+                consider(v, Some(v.saturating_sub(pinned(&stat))), &mut best);
+            }
+            dir = d.parent().map(|p| p.to_path_buf());
+        }
+    }
+    if let Some(path) = &v1 {
+        let mut dir = Some(cgroup_root.join(path));
+        while let Some(d) = dir {
+            if !d.starts_with(cgroup_root) {
+                break;
+            }
+            if let Some(v) = std::fs::read_to_string(d.join("memory.limit_in_bytes")).ok().and_then(|t| t.trim().parse::<u64>().ok()) {
+                if v < (1u64 << 62) {
+                    let stat = std::fs::read_to_string(d.join("memory.stat")).unwrap_or_default();
+                    consider(v, Some(v.saturating_sub(pinned(&stat))), &mut best);
+                }
+            }
+            dir = d.parent().map(|p| p.to_path_buf());
+        }
     }
     best
 }
 
 #[cfg(not(target_os = "linux"))]
-fn cgroup_headroom() -> Option<u64> {
+pub fn cgroup_paths(_proc_cgroup: &str) -> (Option<String>, Option<String>) {
+    (None, None)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn cgroup_memory_limit_and_headroom(_proc_cgroup: &str, _cgroup_root: &std::path::Path) -> Option<(u64, Option<u64>)> {
     None
 }
 

@@ -974,6 +974,7 @@ fn attention_case(fx: &mut dyn Sink, c: AttnCase) {
         alibi_slopes: c
             .alibi
             .then(|| Arc::new((0..c.heads).map(|h| 0.02 + 0.03 * h as f32).collect())),
+        prefix_unresident: false,
     };
     let qb = cpu.f32buf(&q);
     let mut ob = cpu.zeros(rows * c.heads * c.dv * 4);

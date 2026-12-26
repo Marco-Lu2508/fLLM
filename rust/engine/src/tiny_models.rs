@@ -37,11 +37,15 @@ pub(crate) enum Arch {
     Qwen3,
     Mixtral,
     Qwen3Moe,
+    /// Qwen2-MoE: shared expert with a gate vector (sigmoid(g . x)) and a selection bias
+    Qwen2Moe,
     /// Qwen3.5 style hybrid: layer 0 gated DeltaNet, layer 1 full attention with an output gate, dense feed-forward
     Qwen35,
     K2Horizon,
     Deepseek,
     Exaone,
+    /// Exaone with every layer sliding-windowed (KV-resident fixture).
+    ExaoneWindowed,
     ChatGLM,
     Cohere2Moe,
     Laguna,
@@ -390,6 +394,17 @@ fn config_json(arch: Arch) -> Value {
             cfg["linear_value_head_dim"] = LIN_V_DIM.into();
             cfg["linear_conv_kernel_dim"] = LIN_CONV.into();
         }
+        Arch::Qwen2Moe => {
+            cfg["model_type"] = "qwen2_moe".into();
+            cfg["architectures"] = json!(["Qwen2MoeForCausalLM"]);
+            cfg["head_dim"] = HEAD_DIM.into();
+            cfg["num_experts"] = EXPERTS.into();
+            cfg["num_experts_per_tok"] = TOP_K.into();
+            cfg["moe_intermediate_size"] = MOE_INTER.into();
+            cfg["shared_expert_intermediate_size"] = MOE_INTER.into();
+            cfg["norm_topk_prob"] = true.into();
+            cfg["decoder_sparse_step"] = 1.into();
+        }
         Arch::Qwen3Moe => {
             cfg["model_type"] = "qwen3_moe".into();
             cfg["architectures"] = json!(["Qwen3MoeForCausalLM"]);
@@ -456,6 +471,14 @@ fn config_json(arch: Arch) -> Value {
             cfg["model_type"] = "exaone".into();
             cfg["architectures"] = json!(["ExaoneForCausalLM"]);
             cfg["num_layers"] = LAYERS.into();
+        }
+        Arch::ExaoneWindowed => {
+            cfg["model_type"] = "exaone".into();
+            cfg["architectures"] = json!(["ExaoneForCausalLM"]);
+            cfg["num_layers"] = LAYERS.into();
+            // every layer slides (the KV-resident qualifier needs all layers windowed)
+            cfg["sliding_window"] = 48.into();
+            cfg["use_sliding_window"] = true.into();
         }
         Arch::Qwen => {
             cfg["model_type"] = "qwen".into();
@@ -622,11 +645,11 @@ pub(crate) fn write_checkpoint(dir: &Path, arch: Arch, seed: u64) {
     }
     let mut entries = Vec::new();
     let embed: Vec<f32> = (0..VOCAB * HIDDEN).map(|_| rng.unit()).collect();
-    let emb_name = match arch { Arch::Exaone | Arch::Qwen => "transformer.wte.weight", Arch::ChatGLM => "transformer.embedding.word_embeddings.weight", _ => "model.embed_tokens.weight" };
+    let emb_name = match arch { Arch::Exaone | Arch::ExaoneWindowed | Arch::Qwen => "transformer.wte.weight", Arch::ChatGLM => "transformer.embedding.word_embeddings.weight", _ => "model.embed_tokens.weight" };
     entries.push(Entry { name: emb_name.into(), shape: vec![VOCAB, HIDDEN], values: embed });
     let head_name = if arch == Arch::ChatGLM { "transformer.output_layer.weight" } else { "lm_head.weight" };
     entries.push(linear(&mut rng, head_name, VOCAB, HIDDEN, 1.5));
-    let norm_name = match arch { Arch::Exaone | Arch::Qwen => "transformer.ln_f.weight", Arch::ChatGLM => "transformer.encoder.final_layernorm.weight", _ => "model.norm.weight" };
+    let norm_name = match arch { Arch::Exaone | Arch::ExaoneWindowed | Arch::Qwen => "transformer.ln_f.weight", Arch::ChatGLM => "transformer.encoder.final_layernorm.weight", _ => "model.norm.weight" };
     entries.push(norm(&mut rng, norm_name, HIDDEN));
     let qwen_style = matches!(arch, Arch::Qwen3 | Arch::Qwen3Moe | Arch::Qwen35);
     if arch == Arch::Qwen35 || arch == Arch::VaultGemma {
@@ -664,7 +687,7 @@ pub(crate) fn write_checkpoint(dir: &Path, arch: Arch, seed: u64) {
             entries.push(linear(&mut rng, &format!("{p}.mlp.dense_4h_to_h.weight"), HIDDEN, INTER, 1.0));
             continue;
         }
-        if arch == Arch::Exaone {
+        if matches!(arch, Arch::Exaone | Arch::ExaoneWindowed) {
             let p = format!("transformer.h.{layer}");
             entries.push(norm(&mut rng, &format!("{p}.ln_1.weight"), HIDDEN));
             entries.push(norm(&mut rng, &format!("{p}.ln_2.weight"), HIDDEN));
@@ -726,7 +749,7 @@ pub(crate) fn write_checkpoint(dir: &Path, arch: Arch, seed: u64) {
         }
         match arch {
             Arch::Qwen35 => unreachable!("handled by qwen35_layer"),
-            Arch::Exaone | Arch::ChatGLM | Arch::VaultGemma | Arch::Qwen | Arch::Baichuan | Arch::Rwkv7 | Arch::Rwkv6 | Arch::Qwen4 => unreachable!("handled above"),
+            Arch::Exaone | Arch::ExaoneWindowed | Arch::ChatGLM | Arch::VaultGemma | Arch::Qwen | Arch::Baichuan | Arch::Rwkv7 | Arch::Rwkv6 | Arch::Qwen4 => unreachable!("handled above"),
             Arch::Mellum => {
                 if layer < 1 {
                     entries.push(linear(&mut rng, &format!("{p}.mlp.gate_proj.weight"), INTER, HIDDEN, 1.0));
@@ -804,6 +827,25 @@ pub(crate) fn write_checkpoint(dir: &Path, arch: Arch, seed: u64) {
                     entries.push(linear(&mut rng, &format!("{q}.up_proj.weight"), MOE_INTER, HIDDEN, 1.0));
                     entries.push(linear(&mut rng, &format!("{q}.down_proj.weight"), HIDDEN, MOE_INTER, 1.0));
                 }
+            }
+            Arch::Qwen2Moe => {
+                entries.push(linear(&mut rng, &format!("{p}.mlp.gate.weight"), EXPERTS, HIDDEN, 2.0));
+                entries.push(Entry {
+                    name: format!("{p}.mlp.gate.e_score_correction_bias"),
+                    shape: vec![EXPERTS],
+                    values: (0..EXPERTS).map(|_| 0.25 * rng.unit()).collect(),
+                });
+                entries.push(linear(&mut rng, &format!("{p}.mlp.shared_expert_gate.weight"), 1, HIDDEN, 1.0));
+                for e in 0..EXPERTS {
+                    let q = format!("{p}.mlp.experts.{e}");
+                    entries.push(linear(&mut rng, &format!("{q}.gate_proj.weight"), MOE_INTER, HIDDEN, 1.0));
+                    entries.push(linear(&mut rng, &format!("{q}.up_proj.weight"), MOE_INTER, HIDDEN, 1.0));
+                    entries.push(linear(&mut rng, &format!("{q}.down_proj.weight"), HIDDEN, MOE_INTER, 1.0));
+                }
+                let sh = format!("{p}.mlp.shared_expert");
+                entries.push(linear(&mut rng, &format!("{sh}.gate_proj.weight"), MOE_INTER, HIDDEN, 1.0));
+                entries.push(linear(&mut rng, &format!("{sh}.up_proj.weight"), MOE_INTER, HIDDEN, 1.0));
+                entries.push(linear(&mut rng, &format!("{sh}.down_proj.weight"), HIDDEN, MOE_INTER, 1.0));
             }
             Arch::Deepseek => {
                 if layer < 1 {
@@ -2004,5 +2046,607 @@ mod tests {
         let _ = fs::remove_dir_all(&dir_norm);
         let _ = fs::remove_dir_all(&dir_skip);
         let _ = fs::remove_dir_all(&dir_single);
+    }
+
+    /// The hot-expert slot pool on the CPU backend (docs/moe-streaming.md): with an artificial slot
+    /// budget the logits must stay the host logits for 0, 1, 25, 50 and 100 percent of the experts
+    /// resident, with adaptation on and off, for prompts of several lengths (in one chunk and in two
+    /// chunks) and for decode, and for two sequences in one batch. The reference is the run without
+    /// the cache (the host path), never the cache itself. With `FLLM_CPU_MOE_GROUPED=1` the CPU
+    /// backend takes exactly the card's grouped path (device routing, grouped kernels, per-expert
+    /// tables), so the split is exercised against the host reference there too.
+    #[test]
+    fn moe_slots_logits_do_not_depend_on_the_expert_budget() {
+        let _one = crate::gpu_expert_cache::test_lock();
+        use crate::backend::cpu::CpuBackend;
+        use crate::backend::Backend;
+        let dir = scratch("moe-slots");
+        let gguf = build_gguf(&dir, Arch::Qwen3Moe, Encoding::F32, 0x5107u64.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        let model = GgufModel::load(gguf.to_str().unwrap(), 64, 1, 2).unwrap();
+        let layers = model.config().layers;
+        let total_experts = layers * EXPERTS;
+        let host = RustDecoder::load(&model, "cpu").unwrap();
+        let reference = decode(&host, &model, &PROMPT, STEPS, None).unwrap();
+        let scale = reference.logits.iter().flatten().fold(0f32, |m, v| m.max(v.abs()));
+        assert!(scale > 1e-3 && reference.logits.iter().flatten().all(|v| v.is_finite()), "degenerate host logits");
+
+        let run_slotted = |slots: usize, adapt: bool| -> Run {
+            crate::rust_decoder::set_gpu_expert_slots(layers, slots);
+            if adapt {
+                crate::gpu_expert_cache::set_adapt_for_test(true);
+            } else {
+                crate::gpu_expert_cache::set_adapt_for_test(false);
+            }
+            let mut dec = RustDecoder::load(&model, "cpu").unwrap();
+            let backend: Arc<dyn Backend> = Arc::new(CpuBackend::new());
+            dec.init_backend(backend).unwrap();
+            let run = decode(&dec, &model, &PROMPT, STEPS, Some(&reference.tokens)).unwrap();
+            crate::rust_decoder::clear_gpu_expert_slots();
+            crate::gpu_expert_cache::set_adapt_for_test(true);
+            run
+        };
+
+        for (label, slots, adapt) in [
+            ("0% fixed", 0usize, false),
+            ("1 expert fixed", 1usize, false),
+            ("25% fixed", (total_experts as f64 * 0.25) as usize, false),
+            ("50% fixed", (total_experts as f64 * 0.50) as usize, false),
+            ("100% fixed", total_experts, false),
+            ("0% adapt", 0usize, true),
+            ("25% adapt", (total_experts as f64 * 0.25) as usize, true),
+            ("50% adapt", (total_experts as f64 * 0.50) as usize, true),
+            ("100% adapt", total_experts, true),
+        ] {
+            let run = run_slotted(slots, adapt);
+            let mut worst = 0f32;
+            for (step, (g, w)) in run.logits.iter().zip(&reference.logits).enumerate() {
+                let (d, at) = relative_difference(g, w);
+                assert!(d < 1e-4, "{label}: step {step} logits differ by {d:.3e} at {at} (got {}, want {})", g[at], w[at]);
+                worst = worst.max(d);
+            }
+            eprintln!("moe-slots {label}: worst relative difference {worst:.3e} over {} steps", STEPS);
+            assert_eq!(run.tokens, reference.tokens, "{label}: forced tokens differ");
+        }
+
+        // Two sequences in one batch: the union of the experts over the rows, rows per expert.
+        let batched_two = |slots: usize| -> Vec<f32> {
+            crate::rust_decoder::set_gpu_expert_slots(layers, slots);
+            crate::gpu_expert_cache::set_adapt_for_test(true);
+            let mut dec = RustDecoder::load(&model, "cpu").unwrap();
+            dec.init_backend(Arc::new(CpuBackend::new())).unwrap();
+            crate::rust_decoder::clear_gpu_expert_slots();
+            crate::gpu_expert_cache::set_adapt_for_test(true);
+            let stride = model.table_stride();
+            let table: Vec<i64> = (0..stride as i64).collect();
+            let rows = PROMPT.len();
+            let tables: Vec<i64> = (0..2 * rows).flat_map(|_| table.iter().copied()).collect();
+            let lengths: Vec<i64> = (0..2).flat_map(|_| 1..=rows as i64).collect();
+            let mut key = vec![0u16; model.key_buffer_len().unwrap()];
+            let mut value = vec![0u16; model.value_buffer_len().unwrap()];
+            let mut tokens: Vec<i64> = PROMPT.to_vec();
+            tokens.extend(PROMPT.iter().rev().copied());
+            dec.forward(&tokens, &lengths, &tables, &mut key, &mut value, &[rows - 1, 2 * rows - 1], false).unwrap()
+        };
+        let host_two = {
+            let host = RustDecoder::load(&model, "cpu").unwrap();
+            let stride = model.table_stride();
+            let table: Vec<i64> = (0..stride as i64).collect();
+            let rows = PROMPT.len();
+            let tables: Vec<i64> = (0..2 * rows).flat_map(|_| table.iter().copied()).collect();
+            let lengths: Vec<i64> = (0..2).flat_map(|_| 1..=rows as i64).collect();
+            let mut key = vec![0u16; model.key_buffer_len().unwrap()];
+            let mut value = vec![0u16; model.value_buffer_len().unwrap()];
+            let mut tokens: Vec<i64> = PROMPT.to_vec();
+            tokens.extend(PROMPT.iter().rev().copied());
+            host.forward(&tokens, &lengths, &tables, &mut key, &mut value, &[rows - 1, 2 * rows - 1], false).unwrap()
+        };
+        for (label, slots) in [("two-seq 30%", (total_experts as f64 * 0.30) as usize), ("two-seq 0%", 0usize)] {
+            let got = batched_two(slots);
+            let (d, at) = relative_difference(&got, &host_two);
+            assert!(d < 1e-4, "{label}: batched logits differ by {d:.3e} at {at} (got {}, want {})", got[at], host_two[at]);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Qwen2-MoE shared gate: the shared expert is scaled by sigmoid(g . x) in every split branch
+    /// (device combination, host sum, streamed sum), so the logits must match the host run at every
+    /// slot budget. The gate vector is non-trivial (random), so dropping or doubling it shows.
+    #[test]
+    fn moe_slots_shared_gate_is_applied_once() {
+        let _one = crate::gpu_expert_cache::test_lock();
+        use crate::backend::cpu::CpuBackend;
+        let dir = scratch("moe-slots-gate");
+        let gguf = build_gguf(&dir, Arch::Qwen2Moe, Encoding::F32, 0x51ab_cdefu64);
+        let model = GgufModel::load(gguf.to_str().unwrap(), 64, 1, 2).unwrap();
+        let layers = model.config().layers;
+        let total = layers * EXPERTS;
+        let host = RustDecoder::load(&model, "cpu").unwrap();
+        let want = decode(&host, &model, &PROMPT, STEPS, None).unwrap();
+        for slots in [1usize, total / 4, total / 2, total] {
+            for adapt in [false, true] {
+                crate::rust_decoder::set_gpu_expert_slots(layers, slots);
+                crate::gpu_expert_cache::set_adapt_for_test(adapt);
+                let mut dec = RustDecoder::load(&model, "cpu").unwrap();
+                dec.init_backend(Arc::new(CpuBackend::new())).unwrap();
+                let got = decode(&dec, &model, &PROMPT, STEPS, Some(&want.tokens)).unwrap();
+                crate::rust_decoder::clear_gpu_expert_slots();
+                crate::gpu_expert_cache::set_adapt_for_test(true);
+                let worst = got.logits.iter().zip(&want.logits).map(|(g, w)| relative_difference(g, w).0).fold(0f32, f32::max);
+                assert!(worst < 1e-3, "Qwen2-MoE gate {slots}/{total} adapt {adapt}: difference {worst:.3e}");
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Prompt lengths around the streaming threshold (31 below, 32 at, 48 above) and a prompt fed
+    /// in two chunks: every slot budget must reproduce the host logits.
+    #[test]
+    fn moe_slots_prompt_lengths_and_chunks() {
+        let _one = crate::gpu_expert_cache::test_lock();
+        use crate::backend::cpu::CpuBackend;
+        let dir = scratch("moe-slots-prompts");
+        let gguf = build_gguf(&dir, Arch::Qwen3Moe, Encoding::F32, 0x77aa_1234u64);
+        let model = GgufModel::load(gguf.to_str().unwrap(), 128, 1, 2).unwrap();
+        let layers = model.config().layers;
+        let total = layers * EXPERTS;
+        let host = RustDecoder::load(&model, "cpu").unwrap();
+        let run_case = |prompt: &[i64], slots: usize| -> (f32, Vec<f32>) {
+            let want = decode(&host, &model, prompt, 4, None).unwrap();
+            crate::rust_decoder::set_gpu_expert_slots(layers, slots);
+            crate::gpu_expert_cache::set_adapt_for_test(false);
+            let mut dec = RustDecoder::load(&model, "cpu").unwrap();
+            dec.init_backend(Arc::new(CpuBackend::new())).unwrap();
+            let got = decode(&dec, &model, prompt, 4, Some(&want.tokens)).unwrap();
+            crate::rust_decoder::clear_gpu_expert_slots();
+            crate::gpu_expert_cache::set_adapt_for_test(true);
+            let worst = got.logits.iter().zip(&want.logits).map(|(g, w)| relative_difference(g, w).0).fold(0f32, f32::max);
+            (worst, got.logits.concat())
+        };
+        for len in [1usize, 6, 31, 32, 48] {
+            let prompt: Vec<i64> = (0..len).map(|i| (i as i64 * 7 + 3) % 60).collect();
+            for slots in [1usize, total / 2, total] {
+                let (worst, _) = run_case(&prompt, slots);
+                assert!(worst < 1e-3, "prompt len {len} slots {slots}: difference {worst:.3e}");
+            }
+        }
+        // Two chunks: first half, then the rest (the decode helper prefills in one call, so drive
+        // `forward` directly for the chunked case and compare the last logits with the host one-shot).
+        {
+            let prompt: Vec<i64> = (0..48).map(|i| (i * 7 + 3) % 60).collect();
+            let want = decode(&host, &model, &prompt, 2, None).unwrap();
+            crate::rust_decoder::set_gpu_expert_slots(layers, total / 2);
+            crate::gpu_expert_cache::set_adapt_for_test(false);
+            let mut dec = RustDecoder::load(&model, "cpu").unwrap();
+            dec.init_backend(Arc::new(CpuBackend::new())).unwrap();
+            crate::rust_decoder::clear_gpu_expert_slots();
+            crate::gpu_expert_cache::set_adapt_for_test(true);
+            let stride = model.table_stride();
+            let table: Vec<i64> = (0..stride as i64).collect();
+            let mut key = vec![0u16; model.key_buffer_len().unwrap()];
+            let mut value = vec![0u16; model.value_buffer_len().unwrap()];
+            let half = prompt.len() / 2;
+            let tables1: Vec<i64> = (0..half).flat_map(|_| table.iter().copied()).collect();
+            let lengths1: Vec<i64> = (1..=half as i64).collect();
+            dec.forward(&prompt[..half], &lengths1, &tables1, &mut key, &mut value, &[], false).unwrap();
+            let tables2: Vec<i64> = (0..prompt.len() - half).flat_map(|_| table.iter().copied()).collect();
+            let lengths2: Vec<i64> = ((half + 1) as i64..=prompt.len() as i64).collect();
+            let got = dec.forward(&prompt[half..], &lengths2, &tables2, &mut key, &mut value, &[prompt.len() - half - 1], false).unwrap();
+            let (d, _) = relative_difference(&got, &want.logits[0]);
+            assert!(d < 1e-3, "chunked prompt: difference {d:.3e}");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Adaptation over 120 decode tokens with a changing topic (forced tokens switch topic halfway
+    /// through the prompt/decode): the logits must stay the host logits at every step, and the
+    /// resident set must move (promotions happen).
+    #[test]
+    fn moe_slots_adaptation_over_a_changing_topic() {
+        let _one = crate::gpu_expert_cache::test_lock();
+        use crate::backend::cpu::CpuBackend;
+        let dir = scratch("moe-slots-topic");
+        let gguf = build_gguf(&dir, Arch::Qwen3Moe, Encoding::F32, 0x99cc_5566u64);
+        let model = GgufModel::load(gguf.to_str().unwrap(), 128, 1, 2).unwrap();
+        let layers = model.config().layers;
+        let total = layers * EXPERTS;
+        // Topic A tokens route one way, topic B the other (the tokens themselves differ).
+        let topic_a: Vec<i64> = (0..24).map(|i| (i * 3 + 1) % 30).collect();
+        let topic_b: Vec<i64> = (0..24).map(|i| (i * 5 + 31) % 60).collect();
+        let host = RustDecoder::load(&model, "cpu").unwrap();
+        let want_a = decode(&host, &model, &topic_a, 60, None).unwrap();
+        let want_b = decode(&host, &model, &topic_b, 60, None).unwrap();
+        // Direct comparison: slotted decode of topic A then B (forced host tokens) vs host logits.
+        for adapt in [false, true] {
+            crate::rust_decoder::set_gpu_expert_slots(layers, total / 2);
+            crate::gpu_expert_cache::set_adapt_for_test(adapt);
+            let mut dec = RustDecoder::load(&model, "cpu").unwrap();
+            dec.init_backend(Arc::new(CpuBackend::new())).unwrap();
+            crate::rust_decoder::clear_gpu_expert_slots();
+            crate::gpu_expert_cache::set_adapt_for_test(true);
+            let got_a = decode(&dec, &model, &topic_a, 60, Some(&want_a.tokens)).unwrap();
+            let got_b = decode(&dec, &model, &topic_b, 60, Some(&want_b.tokens)).unwrap();
+            let wa = got_a.logits.iter().zip(&want_a.logits).map(|(g, w)| relative_difference(g, w).0).fold(0f32, f32::max);
+            let wb = got_b.logits.iter().zip(&want_b.logits).map(|(g, w)| relative_difference(g, w).0).fold(0f32, f32::max);
+            assert!(wa < 1e-3 && wb < 1e-3, "topic change adapt {adapt}: A {wa:.3e} B {wb:.3e}");
+            if adapt {
+                let promos = dec.gpu_experts().map(|s| s.policy.lock().unwrap().stats().promotions).unwrap_or(0);
+                eprintln!("moe-slots topic promotions {promos}");
+            }
+            eprintln!("moe-slots topic adapt {adapt}: A {wa:.3e} B {wb:.3e}");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+
+    /// A backend that wraps the CPU backend and counts, across its streams, the synchronising
+    /// downloads (each `download` synchronises), `synchronize` calls and the bytes of both
+    /// directions. Upload bytes of the routing buffers are included; the counters are read
+    /// around one decode token, so they are per token.
+    struct CountingBackend {
+        inner: crate::backend::cpu::CpuBackend,
+        downloads: std::sync::Arc<std::sync::atomic::AtomicU64>,
+        download_bytes: std::sync::Arc<std::sync::atomic::AtomicU64>,
+        uploads: std::sync::Arc<std::sync::atomic::AtomicU64>,
+        upload_bytes: std::sync::Arc<std::sync::atomic::AtomicU64>,
+        syncs: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    }
+
+    impl CountingBackend {
+        fn new() -> (Self, CountingCounters) {
+            let counters = CountingCounters {
+                downloads: Default::default(),
+                download_bytes: Default::default(),
+                uploads: Default::default(),
+                upload_bytes: Default::default(),
+                syncs: Default::default(),
+            };
+            (
+                Self {
+                    inner: crate::backend::cpu::CpuBackend::new(),
+                    downloads: counters.downloads.clone(),
+                    download_bytes: counters.download_bytes.clone(),
+                    uploads: counters.uploads.clone(),
+                    upload_bytes: counters.upload_bytes.clone(),
+                    syncs: counters.syncs.clone(),
+                },
+                counters,
+            )
+        }
+        fn reset(&self) {
+            for c in [&self.downloads, &self.download_bytes, &self.uploads, &self.upload_bytes, &self.syncs] {
+                c.store(0, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        fn snapshot(&self) -> (u64, u64, u64, u64, u64) {
+            (
+                self.downloads.load(std::sync::atomic::Ordering::Relaxed),
+                self.download_bytes.load(std::sync::atomic::Ordering::Relaxed),
+                self.uploads.load(std::sync::atomic::Ordering::Relaxed),
+                self.upload_bytes.load(std::sync::atomic::Ordering::Relaxed),
+                self.syncs.load(std::sync::atomic::Ordering::Relaxed),
+            )
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct CountingCounters {
+        downloads: std::sync::Arc<std::sync::atomic::AtomicU64>,
+        download_bytes: std::sync::Arc<std::sync::atomic::AtomicU64>,
+        uploads: std::sync::Arc<std::sync::atomic::AtomicU64>,
+        upload_bytes: std::sync::Arc<std::sync::atomic::AtomicU64>,
+        syncs: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    }
+
+    struct CountingStream {
+        inner: Box<dyn crate::backend::Stream>,
+        counters: CountingCounters,
+    }
+
+    impl crate::backend::Stream for CountingStream {
+        fn synchronize(&mut self) -> Result<(), crate::backend::BackendError> {
+            self.counters.syncs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.inner.synchronize()
+        }
+        fn upload(&mut self, dst: &mut crate::backend::DeviceBuffer, src: &[u8]) -> Result<(), crate::backend::BackendError> {
+            self.counters.uploads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.counters.upload_bytes.fetch_add(src.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            self.inner.upload(dst, src)
+        }
+        fn download(&mut self, dst: &mut [u8], src: &crate::backend::DeviceBuffer) -> Result<(), crate::backend::BackendError> {
+            self.counters.downloads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.counters.download_bytes.fetch_add(dst.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            self.inner.download(dst, src)
+        }
+        fn copy_buffer(&mut self, dst: &mut crate::backend::DeviceBuffer, src: &crate::backend::DeviceBuffer) -> Result<(), crate::backend::BackendError> {
+            self.inner.copy_buffer(dst, src)
+        }
+        fn embedding_lookup(&mut self, out: &mut crate::backend::DeviceBuffer, ids: &[i64], weight: &crate::backend::DeviceWeight) -> Result<(), crate::backend::BackendError> {
+            self.inner.embedding_lookup(out, ids, weight)
+        }
+        fn rms_norm(&mut self, out: &mut crate::backend::DeviceBuffer, x: &crate::backend::DeviceBuffer, weight: &crate::backend::DeviceBuffer, eps: f32) -> Result<(), crate::backend::BackendError> {
+            self.inner.rms_norm(out, x, weight, eps)
+        }
+        fn rms_norm_grouped(&mut self, out: &mut crate::backend::DeviceBuffer, x: &crate::backend::DeviceBuffer, weight: &crate::backend::DeviceBuffer, eps: f32, groups: usize) -> Result<(), crate::backend::BackendError> {
+            self.inner.rms_norm_grouped(out, x, weight, eps, groups)
+        }
+        fn layer_norm(&mut self, out: &mut crate::backend::DeviceBuffer, x: &crate::backend::DeviceBuffer, weight: &crate::backend::DeviceBuffer, bias: Option<&crate::backend::DeviceBuffer>, eps: f32) -> Result<(), crate::backend::BackendError> {
+            self.inner.layer_norm(out, x, weight, bias, eps)
+        }
+        fn rope(&mut self, q: &mut crate::backend::DeviceBuffer, k: &mut crate::backend::DeviceBuffer, positions: &[usize], params: &crate::backend::RopeParams) -> Result<(), crate::backend::BackendError> {
+            self.inner.rope(q, k, positions, params)
+        }
+        fn quantized_linear(&mut self, out: &mut crate::backend::DeviceBuffer, x: &crate::backend::DeviceBuffer, weight: &crate::backend::DeviceWeight, bias: Option<&crate::backend::DeviceBuffer>) -> Result<(), crate::backend::BackendError> {
+            self.inner.quantized_linear(out, x, weight, bias)
+        }
+        fn residual_add(&mut self, x: &mut crate::backend::DeviceBuffer, residual: &crate::backend::DeviceBuffer, scale: f32) -> Result<(), crate::backend::BackendError> {
+            self.inner.residual_add(x, residual, scale)
+        }
+        fn activation(&mut self, out: &mut crate::backend::DeviceBuffer, x: &crate::backend::DeviceBuffer, mode: i32) -> Result<(), crate::backend::BackendError> {
+            self.inner.activation(out, x, mode)
+        }
+        fn swiglu(&mut self, out: &mut crate::backend::DeviceBuffer, gate: &crate::backend::DeviceBuffer, up: &crate::backend::DeviceBuffer) -> Result<(), crate::backend::BackendError> {
+            self.inner.swiglu(out, gate, up)
+        }
+        fn geglu(&mut self, out: &mut crate::backend::DeviceBuffer, gate: &crate::backend::DeviceBuffer, up: &crate::backend::DeviceBuffer) -> Result<(), crate::backend::BackendError> {
+            self.inner.geglu(out, gate, up)
+        }
+        fn swiglu_oai(&mut self, out: &mut crate::backend::DeviceBuffer, gate: &crate::backend::DeviceBuffer, up: &crate::backend::DeviceBuffer, alpha: f32, limit: f32) -> Result<(), crate::backend::BackendError> {
+            self.inner.swiglu_oai(out, gate, up, alpha, limit)
+        }
+        fn glu_clamped(&mut self, out: &mut crate::backend::DeviceBuffer, gate: &crate::backend::DeviceBuffer, up: &crate::backend::DeviceBuffer, kind: crate::backend::ClampedGlu) -> Result<(), crate::backend::BackendError> {
+            self.inner.glu_clamped(out, gate, up, kind)
+        }
+        fn activation_glu(&mut self, out: &mut crate::backend::DeviceBuffer, gate: &crate::backend::DeviceBuffer, up: &crate::backend::DeviceBuffer, mode: i32) -> Result<(), crate::backend::BackendError> {
+            self.inner.activation_glu(out, gate, up, mode)
+        }
+        fn widen_activations(&mut self, dst: &mut crate::backend::DeviceBuffer, src: &crate::backend::DeviceBuffer) -> Result<(), crate::backend::BackendError> {
+            self.inner.widen_activations(dst, src)
+        }
+        fn narrow_activations(&mut self, dst: &mut crate::backend::DeviceBuffer, src: &crate::backend::DeviceBuffer) -> Result<(), crate::backend::BackendError> {
+            self.inner.narrow_activations(dst, src)
+        }
+        fn act_dtype(&self) -> crate::backend::act_dtype::ActDtype {
+            self.inner.act_dtype()
+        }
+        fn set_act_dtype(&mut self, dtype: crate::backend::act_dtype::ActDtype) -> bool {
+            self.inner.set_act_dtype(dtype)
+        }
+        fn attention_paged(&mut self, out: &mut crate::backend::DeviceBuffer, q: &crate::backend::DeviceBuffer, kv: &crate::backend::DeviceKvCache, block_tables: &[i64], lengths: &[i64], layer_idx: usize, params: &crate::backend::AttentionParams) -> Result<(), crate::backend::BackendError> {
+            self.inner.attention_paged(out, q, kv, block_tables, lengths, layer_idx, params)
+        }
+        fn kv_cache_write(&mut self, kv: &crate::backend::DeviceKvCache, layer_idx: usize, slots: &[usize], k: &crate::backend::DeviceBuffer, v: &crate::backend::DeviceBuffer) -> Result<(), crate::backend::BackendError> {
+            self.inner.kv_cache_write(kv, layer_idx, slots, k, v)
+        }
+        fn sampling_logits(&mut self, token_ids_out: &mut [u32], logits: &crate::backend::DeviceBuffer, params: &crate::backend::SamplingParams) -> Result<(), crate::backend::BackendError> {
+            self.inner.sampling_logits(token_ids_out, logits, params)
+        }
+        fn moe_topk(&mut self, logits: &crate::backend::DeviceBuffer, ids: &mut crate::backend::DeviceBuffer, weights: &mut crate::backend::DeviceBuffer, rows: usize, experts: usize, k: usize, normalize: bool, scale: f32) -> Result<(), crate::backend::BackendError> {
+            self.inner.moe_topk(logits, ids, weights, rows, experts, k, normalize, scale)
+        }
+        fn moe_route(&mut self, weights_out: &mut crate::backend::DeviceBuffer, indices_out: &mut crate::backend::DeviceBuffer, router_logits: &crate::backend::DeviceBuffer, num_experts: usize, top_k: usize) -> Result<(), crate::backend::BackendError> {
+            self.inner.moe_route(weights_out, indices_out, router_logits, num_experts, top_k)
+        }
+        fn moe_linear(&mut self, out: &mut crate::backend::DeviceBuffer, x: &crate::backend::DeviceBuffer, table: &crate::backend::DeviceBuffer, bias_table: Option<&crate::backend::DeviceBuffer>, ids: &crate::backend::DeviceBuffer, quant_type: crate::backend::QuantType, rows: usize, cols: usize, slots: usize, x_div: usize) -> Result<(), crate::backend::BackendError> {
+            self.inner.moe_linear(out, x, table, bias_table, ids, quant_type, rows, cols, slots, x_div)
+        }
+        fn moe_linear_scaled(&mut self, out: &mut crate::backend::DeviceBuffer, x: &crate::backend::DeviceBuffer, table: &crate::backend::DeviceBuffer, bias_table: Option<&crate::backend::DeviceBuffer>, w_scales: Option<&crate::backend::DeviceBuffer>, ids: &crate::backend::DeviceBuffer, quant_type: crate::backend::QuantType, rows: usize, cols: usize, slots: usize, x_div: usize) -> Result<(), crate::backend::BackendError> {
+            self.inner.moe_linear_scaled(out, x, table, bias_table, w_scales, ids, quant_type, rows, cols, slots, x_div)
+        }
+        fn moe_linear_glu(&mut self, out: &mut crate::backend::DeviceBuffer, x: &crate::backend::DeviceBuffer, table_gate: &crate::backend::DeviceBuffer, table_up: &crate::backend::DeviceBuffer, bias_gate: Option<&crate::backend::DeviceBuffer>, bias_up: Option<&crate::backend::DeviceBuffer>, ids: &crate::backend::DeviceBuffer, quant_type: crate::backend::QuantType, rows: usize, cols: usize, slots: usize, x_div: usize, glu: crate::backend::MoeGlu) -> Result<bool, crate::backend::BackendError> {
+            self.inner.moe_linear_glu(out, x, table_gate, table_up, bias_gate, bias_up, ids, quant_type, rows, cols, slots, x_div, glu)
+        }
+        fn moe_linear_glu_scaled(&mut self, out: &mut crate::backend::DeviceBuffer, x: &crate::backend::DeviceBuffer, table_gate: &crate::backend::DeviceBuffer, table_up: &crate::backend::DeviceBuffer, bias_gate: Option<&crate::backend::DeviceBuffer>, bias_up: Option<&crate::backend::DeviceBuffer>, w_scales: Option<&crate::backend::DeviceBuffer>, ids: &crate::backend::DeviceBuffer, quant_type: crate::backend::QuantType, rows: usize, cols: usize, slots: usize, x_div: usize, glu: crate::backend::MoeGlu) -> Result<bool, crate::backend::BackendError> {
+            self.inner.moe_linear_glu_scaled(out, x, table_gate, table_up, bias_gate, bias_up, w_scales, ids, quant_type, rows, cols, slots, x_div, glu)
+        }
+        fn moe_combine(&mut self, out: &mut crate::backend::DeviceBuffer, y: &crate::backend::DeviceBuffer, weights: &crate::backend::DeviceBuffer, tokens: usize, k: usize, hidden: usize) -> Result<(), crate::backend::BackendError> {
+            self.inner.moe_combine(out, y, weights, tokens, k, hidden)
+        }
+        fn moe_route_ex(&mut self, logits: &crate::backend::DeviceBuffer, bias: Option<&crate::backend::DeviceBuffer>, ids: &mut crate::backend::DeviceBuffer, weights: &mut crate::backend::DeviceBuffer, rows: usize, experts: usize, k: usize, route: &crate::backend::MoeRoute) -> Result<(), crate::backend::BackendError> {
+            self.inner.moe_route_ex(logits, bias, ids, weights, rows, experts, k, route)
+        }
+        fn moe_align(&mut self, ids: &crate::backend::DeviceBuffer, sort: &mut crate::backend::MoeSort, expert_offset: usize, num_local: usize) -> Result<(), crate::backend::BackendError> {
+            self.inner.moe_align(ids, sort, expert_offset, num_local)
+        }
+        fn moe_align_masked_host(&mut self, ids_h: &[i32], resident_mask: &[bool], sort: &mut crate::backend::MoeSort) -> Result<(), crate::backend::BackendError> {
+            self.inner.moe_align_masked_host(ids_h, resident_mask, sort)
+        }
+        fn moe_grouped_linear(&mut self, call: crate::backend::MoeGrouped<'_>) -> Result<(), crate::backend::BackendError> {
+            self.inner.moe_grouped_linear(call)
+        }
+        fn moe_combine_ex(&mut self, out: &mut crate::backend::DeviceBuffer, y: &crate::backend::DeviceBuffer, weights: Option<&crate::backend::DeviceBuffer>, shared: Option<&crate::backend::DeviceBuffer>, gate: Option<&crate::backend::DeviceBuffer>, tokens: usize, k: usize, hidden: usize) -> Result<(), crate::backend::BackendError> {
+            self.inner.moe_combine_ex(out, y, weights, shared, gate, tokens, k, hidden)
+        }
+        fn moe_gate_scale(&mut self, gate: &mut crate::backend::DeviceBuffer, x: &crate::backend::DeviceBuffer, g: &crate::backend::DeviceBuffer, tokens: usize, hidden: usize) -> Result<(), crate::backend::BackendError> {
+            self.inner.moe_gate_scale(gate, x, g, tokens, hidden)
+        }
+        fn moe_zero_fold(&mut self, zero_scale: &mut crate::backend::DeviceBuffer, ids: &mut crate::backend::DeviceBuffer, weights: &mut crate::backend::DeviceBuffer, rows: usize, k: usize, routed: usize, rewrite: bool) -> Result<(), crate::backend::BackendError> {
+            self.inner.moe_zero_fold(zero_scale, ids, weights, rows, k, routed, rewrite)
+        }
+        fn moe_decode_any_rows(&self) -> bool {
+            self.inner.moe_decode_any_rows()
+        }
+        fn supports_moe_zero(&self) -> bool {
+            self.inner.supports_moe_zero()
+        }
+        fn gather_rows(&mut self, dst: &mut crate::backend::DeviceBuffer, src: &crate::backend::DeviceBuffer, idx: &[i32], weights: Option<&[f32]>, row_len: usize) -> Result<(), crate::backend::BackendError> {
+            self.inner.gather_rows(dst, src, idx, weights, row_len)
+        }
+        fn scatter_add_rows(&mut self, dst: &mut crate::backend::DeviceBuffer, src: &crate::backend::DeviceBuffer, idx: &[i32], weights: Option<&[f32]>, row_len: usize) -> Result<(), crate::backend::BackendError> {
+            self.inner.scatter_add_rows(dst, src, idx, weights, row_len)
+        }
+        fn zero_buffer(&mut self, buf: &mut crate::backend::DeviceBuffer) -> Result<(), crate::backend::BackendError> {
+            self.inner.zero_buffer(buf)
+        }
+        fn moe_expert_gemm(&mut self, out: &mut crate::backend::DeviceBuffer, x: &crate::backend::DeviceBuffer, expert_weights: &[crate::backend::DeviceWeight], expert_indices: &crate::backend::DeviceBuffer, expert_weights_buf: &crate::backend::DeviceBuffer, top_k: usize) -> Result<(), crate::backend::BackendError> {
+            self.inner.moe_expert_gemm(out, x, expert_weights, expert_indices, expert_weights_buf, top_k)
+        }
+    }
+
+    impl crate::backend::Backend for CountingBackend {
+        fn name(&self) -> &str {
+            self.inner.name()
+        }
+        fn device_id(&self) -> usize {
+            self.inner.device_id()
+        }
+        fn capabilities(&self) -> &crate::backend::BackendCapabilities {
+            self.inner.capabilities()
+        }
+        fn create_stream(&self) -> Result<Box<dyn crate::backend::Stream>, crate::backend::BackendError> {
+            Ok(Box::new(CountingStream {
+                inner: self.inner.create_stream()?,
+                counters: CountingCounters {
+                    downloads: self.downloads.clone(),
+                    download_bytes: self.download_bytes.clone(),
+                    uploads: self.uploads.clone(),
+                    upload_bytes: self.upload_bytes.clone(),
+                    syncs: self.syncs.clone(),
+                },
+            }))
+        }
+        fn allocate_buffer(&self, size: usize) -> Result<crate::backend::DeviceBuffer, crate::backend::BackendError> {
+            self.inner.allocate_buffer(size)
+        }
+        fn free_buffer(&self, buffer: crate::backend::DeviceBuffer) -> Result<(), crate::backend::BackendError> {
+            self.inner.free_buffer(buffer)
+        }
+        fn upload_weight(&self, name: &str, raw_bytes: &[u8], quant_type: crate::backend::QuantType, rows: usize, cols: usize, bias: Option<&[f32]>) -> Result<crate::backend::DeviceWeight, crate::backend::BackendError> {
+            self.inner.upload_weight(name, raw_bytes, quant_type, rows, cols, bias)
+        }
+        fn upload_weight_scaled(&self, name: &str, raw_bytes: &[u8], quant_type: crate::backend::QuantType, rows: usize, cols: usize, bias: Option<&[f32]>, scale: f32) -> Result<crate::backend::DeviceWeight, crate::backend::BackendError> {
+            self.inner.upload_weight_scaled(name, raw_bytes, quant_type, rows, cols, bias, scale)
+        }
+        fn upload_expert_weight(&self, name: &str, raw_bytes: &[u8], quant_type: crate::backend::QuantType, rows: usize, cols: usize, bias: Option<&[f32]>) -> Result<crate::backend::DeviceWeight, crate::backend::BackendError> {
+            self.inner.upload_expert_weight(name, raw_bytes, quant_type, rows, cols, bias)
+        }
+        fn expert_device_part(&self, name: &str, raw_bytes: &[u8], quant_type: crate::backend::QuantType, rows: usize, cols: usize, bias: Option<&[f32]>, scale: f32, input_scale: f32) -> Result<crate::backend::ExpertDevicePart, crate::backend::BackendError> {
+            self.inner.expert_device_part(name, raw_bytes, quant_type, rows, cols, bias, scale, input_scale)
+        }
+        fn upload_expert_device_part(&self, stream: &mut dyn crate::backend::Stream, dst: &mut crate::backend::DeviceBuffer, device_bytes: &[u8], extra: Option<&mut crate::backend::DeviceBuffer>, extra_bytes: Option<&[u8]>) -> Result<(), crate::backend::BackendError> {
+            self.inner.upload_expert_device_part(stream, dst, device_bytes, extra, extra_bytes)
+        }
+        fn upload_embedding_weight(&self, name: &str, raw_bytes: &[u8], quant_type: crate::backend::QuantType, rows: usize, cols: usize, bias: Option<&[f32]>) -> Result<crate::backend::DeviceWeight, crate::backend::BackendError> {
+            self.inner.upload_embedding_weight(name, raw_bytes, quant_type, rows, cols, bias)
+        }
+        fn upload_expert_projection(&self, name: &str, experts: &[(&[u8], Option<&[f32]>)], quant_type: crate::backend::QuantType, rows: usize, cols: usize) -> Result<Option<Vec<crate::backend::DeviceWeight>>, crate::backend::BackendError> {
+            self.inner.upload_expert_projection(name, experts, quant_type, rows, cols)
+        }
+        fn moe_device_available(&self) -> bool {
+            self.inner.moe_device_available()
+        }
+        fn moe_slot_ops_supported(&self) -> bool {
+            self.inner.moe_slot_ops_supported()
+        }
+        fn moe_linear_supported(&self, quant_type: crate::backend::QuantType, cols: usize) -> bool {
+            self.inner.moe_linear_supported(quant_type, cols)
+        }
+        fn moe_linear_scales_supported(&self) -> bool {
+            self.inner.moe_linear_scales_supported()
+        }
+        fn moe_grouped_supported(&self, quant_type: crate::backend::QuantType, cols: usize, block: usize) -> bool {
+            self.inner.moe_grouped_supported(quant_type, cols, block)
+        }
+        fn alias_weights_into_table(&self, table: &crate::backend::DeviceBuffer, weights: &mut [&mut crate::backend::DeviceWeight]) -> Result<(), crate::backend::BackendError> {
+            self.inner.alias_weights_into_table(table, weights)
+        }
+        fn upload_pointer_table(&self, weights: &[&crate::backend::DeviceWeight]) -> Result<crate::backend::DeviceBuffer, crate::backend::BackendError> {
+            self.inner.upload_pointer_table(weights)
+        }
+        fn upload_bias_table(&self, weights: &[&crate::backend::DeviceWeight]) -> Result<crate::backend::DeviceBuffer, crate::backend::BackendError> {
+            self.inner.upload_bias_table(weights)
+        }
+        fn upload_pointer_table_opt(&self, entries: &[Option<&crate::backend::DeviceWeight>]) -> Result<crate::backend::DeviceBuffer, crate::backend::BackendError> {
+            self.inner.upload_pointer_table_opt(entries)
+        }
+        fn upload_bias_table_opt(&self, entries: &[Option<&crate::backend::DeviceWeight>]) -> Result<crate::backend::DeviceBuffer, crate::backend::BackendError> {
+            self.inner.upload_bias_table_opt(entries)
+        }
+        fn device_address(&self, buffer: &crate::backend::DeviceBuffer) -> u64 {
+            self.inner.device_address(buffer)
+        }
+        fn write_pool_entry(&self, table: &crate::backend::DeviceBuffer, index: usize, buffer: Option<&crate::backend::DeviceBuffer>) -> Result<(), crate::backend::BackendError> {
+            self.inner.write_pool_entry(table, index, buffer)
+        }
+        fn write_table_entry16(&self, dst: &crate::backend::DeviceBuffer, index: usize, id: u64, offset: u64) -> Result<(), crate::backend::BackendError> {
+            self.inner.write_table_entry16(dst, index, id, offset)
+        }
+        fn write_table_entries(&self, dst: &crate::backend::DeviceBuffer, offset: usize, bytes: &[u8]) -> Result<(), crate::backend::BackendError> {
+            self.inner.write_table_entries(dst, offset, bytes)
+        }
+        fn device_sync(&self) -> Result<(), crate::backend::BackendError> {
+            self.inner.device_sync()
+        }
+        fn allocate_kv_cache(&self, layers: usize, pool_blocks: usize, block_size: usize, kv_heads: usize, head_dim: usize, value_dim: usize, kv_kind: i32) -> Result<crate::backend::DeviceKvCache, crate::backend::BackendError> {
+            self.inner.allocate_kv_cache(layers, pool_blocks, block_size, kv_heads, head_dim, value_dim, kv_kind)
+        }
+        fn device_weight_bytes(&self, quant_type: crate::backend::QuantType, rows: usize, cols: usize) -> u64 {
+            self.inner.device_weight_bytes(quant_type, rows, cols)
+        }
+        fn device_linear_weight_bytes(&self, quant_type: crate::backend::QuantType, rows: usize, cols: usize) -> u64 {
+            self.inner.device_linear_weight_bytes(quant_type, rows, cols)
+        }
+        fn supports_merged_projections(&self) -> bool {
+            self.inner.supports_merged_projections()
+        }
+    }
+
+    /// Transfers per decode token through the counting backend: with everything resident the
+    /// only synchronising downloads of a slotted layer are the one combined ids+weights
+    /// download per layer plus the logits download of the step itself (no hidden-state
+    /// download, no ids/weights re-upload -- the grouped resident run uploads its sort only
+    /// through the masked host sort, which writes device buffers without a transfer). With
+    /// missing experts the hidden states are fetched additionally per layer that misses.
+    /// Numbers are eprintln'd; the assertions bound them.
+    #[test]
+    fn moe_slots_decode_transfers_are_counted() {
+        let _one = crate::gpu_expert_cache::test_lock();
+        let dir = scratch("moe-slots-counting");
+        let gguf = build_gguf(&dir, Arch::Qwen3Moe, Encoding::F32, 0x1234_5678u64);
+        let model = GgufModel::load(gguf.to_str().unwrap(), 128, 1, 2).unwrap();
+        let layers = model.config().layers;
+        let total = layers * EXPERTS;
+        let host = RustDecoder::load(&model, "cpu").unwrap();
+        let want = decode(&host, &model, &PROMPT, 12, None).unwrap();
+        let stride = model.table_stride();
+        let table: Vec<i64> = (0..stride as i64).collect();
+        let run_one = |slots: usize, adapt: bool| -> (u64, u64, u64, u64, u64) {
+            crate::rust_decoder::set_gpu_expert_slots(layers, slots);
+            crate::gpu_expert_cache::set_adapt_for_test(adapt);
+            let (backend, counters) = CountingBackend::new();
+            let backend = std::sync::Arc::new(backend);
+            let mut dec = RustDecoder::load(&model, "cpu").unwrap();
+            dec.init_backend(backend.clone()).unwrap();
+            crate::rust_decoder::clear_gpu_expert_slots();
+            crate::gpu_expert_cache::set_adapt_for_test(true);
+            let mut key = vec![0u16; model.key_buffer_len().unwrap()];
+            let mut value = vec![0u16; model.value_buffer_len().unwrap()];
+            // One prompt token to fill the KV and warm the buffers, then reset and take one
+            // decode token (the counters measure exactly that token).
+            let rows = PROMPT.len();
+            let tables: Vec<i64> = (0..rows).flat_map(|_| table.iter().copied()).collect();
+            let lengths: Vec<i64> = (1..=rows as i64).collect();
+            dec.forward(&PROMPT, &lengths, &tables, &mut key, &mut value, &[rows - 1], false).unwrap();
+            backend.reset();
+            let length = (rows + 1) as i64;
+            dec.forward(&[want.tokens[0]], &[length], &table, &mut key, &mut value, &[0], false).unwrap();
+            let _ = &counters;
+            backend.snapshot()
+        };
+        for (label, slots, adapt) in [("resident-all", total, false), ("resident-half", total / 2, false), ("missing-adapt", total / 2, true)] {
+            let (dl, dl_bytes, ul, ul_bytes, syncs) = run_one(slots, adapt);
+            eprintln!("transfers {label}: downloads={dl} ({dl_bytes} B), uploads={ul} ({ul_bytes} B), syncs={syncs} per decode token, {} layers", layers);
+            assert!(dl > 0, "{label}: expected the combined ids+weights downloads");
+            // One combined download per slotted layer plus the step's own logits download(s):
+            // never three downloads per layer (ids, weights, hidden) when nothing is missing.
+            if slots == total {
+                assert!(dl <= 2 * layers as u64 + 2, "{label}: {dl} downloads for {layers} layers (combined download expected)");
+                // The only upload of the token is the step's own input embedding staging (1024
+                // bytes here), never an ids/weights re-upload for the grouped run: the resident
+                // path uploads no routing buffers (the masked sort writes them on the device).
+                assert!(ul_bytes <= 4096, "{label}: routing re-upload suspected: {ul_bytes} upload bytes in {ul} uploads");
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 }

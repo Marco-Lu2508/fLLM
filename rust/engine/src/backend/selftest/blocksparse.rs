@@ -219,6 +219,7 @@ impl Tester<'_> {
             chunk: None,
             sinks: None,
             alibi_slopes: None,
+        prefix_unresident: false,
         };
         stream.block_attention(&mut out, &qb, &cache, tables, lengths, 0, &selb, p, &params)?;
         stream.synchronize()?;
