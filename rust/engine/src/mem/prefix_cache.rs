@@ -470,6 +470,81 @@ impl PrefixCache {
         self.enforce_limit(release_ref)
     }
 
+    /// `insert_path_from` for a run that continues a chain already in the tree: the walk
+    /// starts at the node of `start` (the previous block hash; node 0 when `None`), and
+    /// the first entry is recomputed from `first_parent` instead of from that hash. A
+    /// media block is registered this way: its hash chains from the mixed parent
+    /// (`scheduler::mix_media`), so the validation parent differs from the tree parent,
+    /// while the node sits under the previous block like every other block.
+    pub fn insert_path_at(
+        &mut self,
+        start: Option<u64>,
+        first_parent: u64,
+        entries: &[PrefixEntry],
+        claim_ref: &mut dyn FnMut(i64) -> Result<(), PrefixCacheError>,
+        release_ref: &mut dyn FnMut(i64) -> Result<(), PrefixCacheError>,
+    ) -> Result<(), PrefixCacheError> {
+        let mut previous_hash = first_parent;
+        for entry in entries {
+            let expected = Self::hash_chain(previous_hash, &entry.tokens);
+            if entry.chain_hash != expected {
+                return Err(PrefixCacheError::Value(
+                    "prefix hash does not match its radix path".to_owned(),
+                ));
+            }
+            previous_hash = entry.chain_hash;
+        }
+        let mut node_index = match start {
+            None => 0,
+            Some(hash) => self.by_hash.get(&hash).copied().unwrap_or(0),
+        };
+        for entry in entries {
+            let existing = self.find_child(node_index, &entry.tokens, entry.chain_hash);
+            let child_index = if let Some(index) = existing {
+                index
+            } else {
+                let child = self.allocate_node(Node::page(
+                    entry.tokens.clone(),
+                    entry.block_id,
+                    entry.chain_hash,
+                    node_index,
+                ));
+                self.nodes[node_index]
+                    .as_mut()
+                    .expect("parent node")
+                    .children
+                    .push((entry.tokens.clone(), child));
+                self.by_hash.insert(entry.chain_hash, child);
+                self.no_longer_a_leaf(node_index);
+                if self.claim_refs {
+                    claim_ref(entry.block_id)?;
+                }
+                self.put_block(entry.clone());
+                child
+            };
+            let child = self.nodes[child_index].as_ref().expect("child node");
+            if existing.is_some() && child.chain_hash != Some(entry.chain_hash) {
+                return Err(PrefixCacheError::Runtime(
+                    "radix path hash mismatch".to_owned(),
+                ));
+            }
+            if existing.is_some() && child.block_id.is_none() {
+                let child = self.nodes[child_index].as_mut().expect("child node");
+                child.block_id = Some(entry.block_id);
+                child.chain_hash = Some(entry.chain_hash);
+                self.by_hash.insert(entry.chain_hash, child_index);
+                if self.claim_refs {
+                    claim_ref(entry.block_id)?;
+                }
+                self.put_block(entry.clone());
+            } else if existing.is_some() && self.blocks.contains_key(&entry.chain_hash) {
+                self.touch(entry.chain_hash);
+            }
+            node_index = child_index;
+        }
+        self.enforce_limit(release_ref)
+    }
+
     pub fn insert(
         &mut self,
         chain_hash: u64,

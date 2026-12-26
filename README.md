@@ -134,9 +134,8 @@ models shown on artificialanalysis.ai (2026-10-13 snapshot, statuses updated 202
 supported) is in the same file; the checklist against vLLM and SGLang
 architecture names is in [docs/model-coverage-vllm.md](docs/model-coverage-vllm.md).
 
-Image and video input: Qwen2-VL, Qwen2.5-VL and Qwen3-VL run their vision tower in Rust (checked against `transformers` on tiny
-random checkpoints, see [docs/vision-audio.md](docs/vision-audio.md)), and `--mmproj` loads a SigLIP/Idefics3 projector (SmolVLM). Other vision families, audio and
-speech are not supported; for multimodal checkpoints only the text model is converted.
+Image and video input: Qwen2-VL, Qwen2.5-VL, Qwen3-VL, Qwen3.5/3.6 and Qwen3.8-Flash-Next run their vision tower in Rust (checked against `transformers` on tiny
+random checkpoints, see [docs/vision-audio.md](docs/vision-audio.md)), and `--mmproj` loads a SigLIP/Idefics3 projector (SmolVLM) or a `qwen3vl_merger` tower for Qwen3.5/3.6 and Flash-Next. Other vision families and audio are not supported.
 
 ### Run and serve
 

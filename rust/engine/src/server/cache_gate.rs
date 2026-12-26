@@ -154,6 +154,7 @@ pub(crate) fn fingerprint(state: &AppState, body: &Value, is_chat: bool) -> Opti
         loras: Vec::new(),
         sampling,
         grammar,
+        media: String::new(),
     };
     if fingerprint.cacheable().is_err() {
         return None;

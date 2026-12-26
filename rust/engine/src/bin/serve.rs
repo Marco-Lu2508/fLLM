@@ -2174,7 +2174,26 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     tracing::info!("Rust decoder forward pass enabled (packed quantized weights, paged {kv_description} KV)");
     fllm_engine::vision::preprocess::MediaLimits::set(media_limits);
+    // The vision tower comes from one place only: an explicit --mmproj, else the tower the
+    // model file carries itself, else a matching mmproj beside the model. The last two are
+    // never both loaded, and a problem with an automatically found file is one warning line:
+    // the model starts without pictures. Only an explicit --mmproj may end the start.
+    // A Hub model (`--model owner/repo` or `hf://...`) downloads its text file only:
+    // fetch the matching mmproj of its repository too (F16/BF16 first, then Q8_0), like
+    // llama.cpp does, and name it with its size. --no-vision leaves it out; offline mode
+    // uses the cached copy; a missing or unsupported one is no error. An explicit
+    // --mmproj always wins.
     if mmproj.is_none() && !no_vision {
+        match fllm_engine::hub::resolve_mmproj_from_repo(&model_path, hub_revision.as_deref(), hub_offline) {
+            Ok(Some((found, size))) => {
+                eprintln!("[fllm-rs] vision projector {} ({})", found.display(), fllm_engine::hub::human_bytes_pub(size));
+                mmproj = Some(found.to_string_lossy().into_owned());
+            }
+            Ok(None) => {}
+            Err(error) => tracing::warn!("the vision projector of the model repository could not be fetched: {error}"),
+        }
+    }
+    let tower_in_model = mmproj.is_none() && !no_vision && {
         // a GGUF written by `fllm-rs convert` carries the vision tower of a multimodal checkpoint
         // the tower runs on the CPU unless a wgpu build can take its projections (CUDA builds keep it on the host)
         let tower = match fllm_engine::vision::load_from_model(runtime.model.mapping(), threads.max(1) as usize, &device) {
@@ -2190,21 +2209,50 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
             eprintln!("[fllm-rs] Own Rust {} vision encoder enabled (tower from the model file; --no-vision turns it off)", vision.family());
             runtime.vision = Some(vision);
+            true
+        } else {
+            false
         }
-    }
-    if let Some(projector) = mmproj {
-        let vision =
-            fllm_engine::vision::VisionEncoder::load(&projector, threads.max(1) as usize, &device)?;
-        if vision.output_hidden != runtime.model.hidden_size()
-            || !runtime.model.chat_template().contains("<image>")
-        {
-            return Err("projector does not match this multimodal decoder/template".into());
+    };
+    let projector_choice: Option<(String, bool)> = if let Some(named) = mmproj.as_deref() {
+        Some((named.to_owned(), true))
+    } else if no_vision || tower_in_model {
+        None
+    } else {
+        // no explicit --mmproj and no tower in the model: a supported mmproj beside the text
+        // model (same folder) whose projection width matches is picked up; anything else
+        // was reported by find_mmproj_beside and the model starts without pictures
+        fllm_engine::vision::find_mmproj_beside(&std::path::PathBuf::from(&path), runtime.model.hidden_size())
+            .map(|p| (p.to_string_lossy().into_owned(), false))
+    };
+    if let Some((projector, explicit)) = projector_choice {
+        // placeholder ids of the language model (`<|image_pad|>`, `<|video_pad|>`)
+        let placeholder = |text: &str| -> Option<i64> {
+            tokenizer.encode_without_bos(text).ok().and_then(|ids| if ids.len() == 1 { Some(i64::from(ids[0])) } else { None })
+        };
+        let load = (|| -> Result<std::sync::Arc<dyn fllm_engine::vision::MultimodalEncoder>, Box<dyn std::error::Error>> {
+            let (image_id, video_id) = match (placeholder("<|image_pad|>"), placeholder("<|video_pad|>")) {
+                (Some(i), v) => (i, v),
+                _ => return Err(format!("the tokenizer has no single-token `<|image_pad|>` placeholder, so a {projector} projector cannot be placed").into()),
+            };
+            let vision = fllm_engine::vision::load_mmproj(&projector, image_id, video_id, threads.max(1) as usize, &device)?;
+            if vision.output_hidden() != runtime.model.hidden_size() {
+                return Err("projector does not match this multimodal decoder".into());
+            }
+            // the SigLIP/Idefics3 path marks pictures with `<image>` in the chat template
+            if vision.family() == "idefics3" && !runtime.model.chat_template().contains("<image>") {
+                return Err("projector does not match this multimodal decoder/template".into());
+            }
+            Ok(vision)
+        })();
+        match load {
+            Ok(vision) => {
+                eprintln!("[fllm-rs] Own Rust {} vision encoder enabled (mmproj {projector})", vision.family());
+                runtime.vision = Some(vision);
+            }
+            Err(error) if explicit => return Err(error),
+            Err(error) => eprintln!("[fllm-rs] warning: ignoring mmproj {projector}: {error}; the model starts without pictures"),
         }
-        tracing::info!(
-            "Own Rust SigLIP/Idefics3 vision encoder enabled: {} image tokens",
-            vision.tokens
-        );
-        runtime.vision = Some(std::sync::Arc::new(vision));
     }
     let context_note = if context != requested_context { format!("{context_origin}; lowered from {requested_context} to fit the device memory") } else { context_origin };
     // A block pass may not end inside a block: refuse a batch budget below one joined block at

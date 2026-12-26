@@ -824,6 +824,78 @@ pub fn resolve_mtp_sidecar_from_repo(reference: &str, revision: Option<&str>, of
     resolve_mtp_sidecar_named(&session, &name, offline)
 }
 
+/// Resolution of the mmproj (vision projector) file of a Hub repository, the companion of
+/// `resolve_mtp_sidecar_from_repo`: `fllm-rs run unsloth/Qwen3.5-...-GGUF` downloads the
+/// text file only, so pictures need the `mmproj-*.gguf` this repository publishes beside it.
+/// The matching file is chosen by name (prefer F16/BF16, then Q8_0, then the rest by name):
+/// the width and projector check happens when the file is loaded, and a missing or
+/// unsupported one is no error. Returns `(local path, advertised size)`.
+pub fn resolve_mmproj_from_repo(reference: &str, revision: Option<&str>, offline: bool) -> Result<Option<(PathBuf, u64)>, String> {
+    let Some((owner, repo, _file)) = parse_file_reference(reference)? else {
+        return Ok(None);
+    };
+    let parsed = Reference { owner: owner.clone(), repo: repo.clone(), file: None, quant: None };
+    let session = RepoSession::open(&parsed, revision.unwrap_or("main"), offline)?;
+    let mut candidates: Vec<String> = session
+        .names()
+        .iter()
+        .filter(|name| mmproj_name(name))
+        .map(|name| (*name).to_owned())
+        .collect();
+    if candidates.is_empty() {
+        return Ok(None);
+    }
+    candidates.sort_by(|a, b| mmproj_rank(a).cmp(&mmproj_rank(b)).then_with(|| a.cmp(b)));
+    let Some(name) = candidates.into_iter().next() else {
+        return Ok(None);
+    };
+    let target = session.snapshot.join(&name);
+    if !target.is_file() && offline {
+        return Ok(None);
+    }
+    let size = session.size_of(&name).unwrap_or(0);
+    if !target.is_file() {
+        if size > 0 {
+            crate::import::check_free_space(&session.snapshot, size + (256 << 20))?;
+        }
+        tracing::info!("mmproj: fetching the vision projector {name} of the model repository");
+        eprintln!("[fllm-rs] fetching the vision projector {name} ({}) for pictures", human_bytes_pub(size));
+        session.download(&name)?;
+        let _ = session.record_revision();
+    }
+    Ok(target.is_file().then_some((target, size)))
+}
+
+/// Public views of the mmproj helpers for the planner.
+pub fn mmproj_name_pub(name: &str) -> bool {
+    mmproj_name(name)
+}
+
+pub fn mmproj_rank_pub(name: &str) -> u8 {
+    mmproj_rank(name)
+}
+
+/// Whether a repository file name is an mmproj candidate: the file name contains `mmproj`
+/// and ends in `.gguf` (at the root or in a folder; Hub repositories publish it at the root).
+pub(crate) fn mmproj_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    let tail = lower.rsplit('/').next().unwrap_or(&lower);
+    tail.contains("mmproj") && tail.ends_with(".gguf")
+}
+
+/// Rank of an mmproj candidate: F16/BF16 first (the unquantised tower), then Q8_0, then the
+/// rest; the caller breaks ties by name.
+pub(crate) fn mmproj_rank(name: &str) -> u8 {
+    let lower = name.to_ascii_lowercase();
+    if lower.contains("f16") || lower.contains("bf16") {
+        0
+    } else if lower.contains("q8_0") || lower.contains("q8") {
+        1
+    } else {
+        2
+    }
+}
+
 /// Whether a repository file name is a NextN sidecar candidate: `mtp-*.gguf` at the repository root
 /// or under an `MTP/` (or `mtp/`) folder - the layouts Hub repositories publish.
 pub(crate) fn mtp_sidecar_name(name: &str) -> bool {

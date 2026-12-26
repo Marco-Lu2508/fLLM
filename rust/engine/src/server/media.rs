@@ -8,7 +8,8 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 
 /// One image or clip of a request, before decoding.
-enum MediaRequest {
+/// Request with its resolved URLs. Kept visible to the `server` module for the hash test.
+pub(super) enum MediaRequest {
     Image { url: String },
     /// Frames as URLs (data URLs or remote), or one URL of an animated image.
     Video { urls: Vec<String>, fps: f32 },
@@ -122,7 +123,9 @@ fn collect(messages: &[Value]) -> Result<(Vec<Value>, Vec<MediaRequest>), String
 }
 
 /// Decodes and encodes the requested media on blocking threads. At most `vision_admission`
-/// requests run at the same time; others wait.
+/// requests run at the same time; others wait. The hash of the pictures is computed from the
+/// embeddings themselves in `place_media` (`vision::media_hash`), never from the URLs: a
+/// remote URL whose content changes hashes by what it now holds.
 async fn encode(state: &AppState, requests: Vec<MediaRequest>) -> Result<Vec<EncodedMedia>, String> {
     if requests.is_empty() {
         return Ok(Vec::new());
@@ -141,12 +144,13 @@ async fn encode(state: &AppState, requests: Vec<MediaRequest>) -> Result<Vec<Enc
         .acquire_owned()
         .await
         .map_err(|_| "image encoder is shutting down")?;
-    tokio::task::spawn_blocking(move || {
+    let encoded = tokio::task::spawn_blocking(move || {
         let _permit = permit;
         requests.iter().map(|r| encode_one(&*encoder, r)).collect::<Result<Vec<_>, _>>()
     })
     .await
-    .map_err(|_| "image encoder worker failed")?
+    .map_err(|_| "image encoder worker failed")??;
+    Ok(encoded)
 }
 
 /// Replaces every URL of the requests by a data URL (`remote_image::resolve_all` refuses private addresses and, unless

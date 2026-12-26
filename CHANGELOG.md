@@ -7,7 +7,29 @@ behaviour between versions).
 ## [Unreleased]
 
 ### Added
-- **Realtime WebSocket route (`GET /v1/realtime`):** the OpenAI Realtime protocol served by the engine over one WebSocket per conversation, on top of the `fllm-audio` session machine: header and browser-subprotocol authentication (subprotocol form accepted only for the realtime upgrade; the answer protocol is `realtime`), atomic session slots taken before the upgrade, same-origin browser pages without `--cors-origins`, ping/idle handling, a writer task with a per-send timeout (`--realtime-write-timeout`) so a client that stops reading frees its slot, no dropped events (backpressure to the producers), clean close at shutdown, and own-scheduler language-model turns (streaming, promptly cancellable, shared prefix cache unless the client sets `cache_salt`, `response.create` overrides honoured or refused with an error, `response.done` with output items and usage, cancelled/length answers incomplete with their reason, long conversations drop their oldest items). Every answer passes the key rate limiter and is charged once; a released guess is charged at release (prompt plus generated tokens), a thrown-away guess is not charged and never counted. Text-only sessions work with any text model today; sound does not work on this route yet and answers with a clear error until a recogniser/voice registers. Latency histograms (`fllm_realtime_latency_*_seconds`) and session/turn/interruption counters are on `/metrics`. See [docs/audio.md](docs/audio.md).
+- **Realtime WebSocket route (`GET /v1/realtime`):** the OpenAI Realtime protocol, one WebSocket per conversation. Text
+  sessions work with any text model: streamed answers that `response.cancel` stops at once, tools, overrides per
+  `response.create`, usage with cached tokens, and long conversations that lose their oldest turns instead of failing.
+  Keys and rate limits apply as on every other route (browsers may send the key as WebSocket subprotocol), sessions are
+  limited (`--realtime-max-sessions`, `--realtime-idle-timeout`, `--realtime-write-timeout`), and latency histograms are on
+  `/metrics`. Sound needs a recogniser and a voice, which the server does not have yet: such a request gets a clear
+  error. See [docs/audio.md](docs/audio.md).
+- **Qwen3.5 / Qwen3.6 and Qwen3.8-Flash-Next see pictures and video.** Their vision tower (the
+  Qwen3-VL tower without DeepStack) loads from an HF folder through `fllm-rs convert`, from the
+  converted file, and from a llama.cpp `mmproj` file (`--mmproj`, or found beside the text model);
+  an mmproj file is never taken for the text model. Chat completions, Responses, Messages and
+  Ollama routes accept the pictures, several per prompt and in later turns, and `/v1/models`
+  reports `vision` and `video`. Picture prompts join the prefix cache keyed by the picture
+  content, so a second question about the same picture reuses its blocks and its recurrent state
+  and a different picture never does; speculation stays on. Checked against transformers (tiny
+  checkpoint logits to 5e-6 relative; the real Qwen3.5-0.8B tower embeddings to an rms of 5e-4 of
+  the embedding scale through the F16 mmproj, the patch stage exact to 5e-6; Flash-Next tower
+  embeddings to 4e-5 of the scale against `Qwen4ExpVisionModel` with a strict load, the full
+  model does not fit here). Greedy answers on 24 picture prompts plus video, two pictures, an
+  earlier-turn picture, a very wide and a very small picture were compared under teacher
+  forcing: every remaining difference sits at a token whose reference margin is below 0.1.
+  Speed on four CPU threads is on par with llama.cpp at 256x256 and 9 to 18 % behind it for larger pictures.
+  See [docs/vision-audio.md](docs/vision-audio.md).
 - **MCP tool results with pictures, sound and files:** a binary block of a tool answer is kept in the media cache
   (`/tool-media/<sha256>.<ext>`, only for the caller that stored it) instead of the text `[image]`. The chat draws
   the picture (scaled, click for full size, *Save*), shows sound and other files by name and size with a download,

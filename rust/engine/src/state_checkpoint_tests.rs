@@ -702,3 +702,91 @@ mod review_probe4 {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+#[cfg(test)]
+mod media_runtime_tests {
+    use super::*;
+
+    fn serve_media(rt: &mut InferenceRuntime, prompt: &[i64], overrides: Vec<(usize, Vec<f32>)>, tokens: usize) -> (Vec<i64>, usize) {
+        let params = SamplingParams { ignore_eos: true, temperature: 0.0, ..Default::default() };
+        let sid = rt.submit_with_sampling("m".into(), prompt.to_vec(), tokens, params).unwrap();
+        let inputs = crate::vision::pipeline::MediaInputs { overrides, ..Default::default() };
+        rt.attach_media(sid, inputs).unwrap();
+        let mut out = Vec::new();
+        let mut cached = 0usize;
+        for _ in 0..5000 {
+            for e in rt.step().unwrap() {
+                cached = e.cached_prompt_tokens;
+                if out.len() < tokens {
+                    out.push(e.token_id);
+                }
+            }
+            if out.len() >= tokens {
+                break;
+            }
+        }
+        (out, cached)
+    }
+
+    /// Two pictures of the same size through the runtime: the second picture reads its
+    /// blocks in full (nothing is shared with the first), while the same picture again
+    /// reuses them; the text before the picture is shared throughout.
+    #[test]
+    fn two_pictures_through_the_runtime_never_share() {
+        let gguf = tiny("media-runtime", Arch::Qwen35);
+        let mut rt = runtime(&gguf);
+        let hidden = rt.model.hidden_size();
+        // prompt: 16 text tokens, 4 placeholders at 16..20, 12 text tokens (32 total, 2 full blocks of 16 before the picture end matters via cached count)
+        let mut prompt: Vec<i64> = (0..32).map(|i| 3 + (i * 7) % 90).collect();
+        for slot in prompt.iter_mut().take(20).skip(16) {
+            *slot = 100;
+        }
+        let picture = |tag: f32| -> Vec<(usize, Vec<f32>)> { (16..20).map(|p| (p, vec![tag; hidden])).collect() };
+        let (first, cached_first) = serve_media(&mut rt, &prompt, picture(0.5), 6);
+        assert_eq!(cached_first, 0, "the first picture reads everything");
+        let (second, cached_second) = serve_media(&mut rt, &prompt, picture(-0.5), 6);
+        assert_eq!(cached_second, 16, "another picture reuses only the text block before it, got {cached_second}");
+        let _ = second;
+        let (again, cached_again) = serve_media(&mut rt, &prompt, picture(0.5), 6);
+        assert_eq!(again, first, "the same picture again gives the same answer");
+        assert!(cached_again >= 16, "the same picture again reuses blocks, got {cached_again}");
+    }
+
+    /// Greedy output with ngram drafts equals plain decoding for a prompt with a picture,
+    /// token for token; the same holds with the MTP block where the model has one.
+    #[test]
+    fn greedy_with_and_without_drafts_is_the_same_with_a_picture() {
+        let gguf = tiny("media-spec", Arch::Qwen35);
+        let hidden = 256usize;
+        let mut prompt: Vec<i64> = (0..40).map(|i| 3 + (i * 11) % 90).collect();
+        for slot in prompt.iter_mut().take(12).skip(8) {
+            *slot = 100;
+        }
+        let picture = || -> Vec<(usize, Vec<f32>)> { (8..12).map(|p| (p, vec![0.25f32; hidden])).collect() };
+        let plain = |lookup: usize| {
+            let model = GgufModel::load(gguf.to_str().unwrap(), 128, 4, 2).unwrap();
+            let mut rt = InferenceRuntime::with_speculative(model, 4, 64, Vec::new(), lookup, 32).unwrap();
+            rt.attach_compute("cpu").unwrap();
+            serve_media(&mut rt, &prompt, picture(), 16).0
+        };
+        let off = plain(0);
+        let ngram = plain(5);
+        assert_eq!(off, ngram, "ngram drafts do not change greedy output with a picture");
+        // MTP where the model has it: the tiny Qwen3.5+MTP fixture
+        let mtp_gguf = crate::tiny_models::build_gguf_qwen35_mtp(&scratch("media-mtp"), 7);
+        let run_mtp = |use_mtp: bool| {
+            let model = GgufModel::load(mtp_gguf.to_str().unwrap(), 128, 4, 2).unwrap();
+            let mut rt = InferenceRuntime::with_speculative(model, 4, 64, Vec::new(), 0, 0).unwrap();
+            if use_mtp {
+                let source = crate::runtime::MtpSource::Discovered(vec![mtp_gguf.to_string_lossy().into_owned()]);
+                rt.enable_mtp_source(4, source).unwrap();
+            }
+            rt.attach_compute("cpu").unwrap();
+            // the MTP fixture shares the tiny dims; its hidden size may differ, read it back
+            let h = rt.model.hidden_size();
+            let pic = (8..12).map(|p| (p, vec![0.25f32; h])).collect();
+            serve_media(&mut rt, &prompt, pic, 16).0
+        };
+        assert_eq!(run_mtp(false), run_mtp(true), "MTP drafts do not change greedy output with a picture");
+    }
+}

@@ -1,4 +1,5 @@
 //! Own SIMD exponential and parallel SwiGLU; no native math ABI calls.
+use rayon::prelude::*;
 
 pub fn swiglu(gate: &mut [f32], up: &[f32]) {
     assert_eq!(gate.len(), up.len());
@@ -63,6 +64,28 @@ pub(crate) fn sigmoid(values: &mut [f32]) {
     for v in values {
         *v = 1.0 / (1.0 + (-*v).exp());
     }
+}
+
+/// Tanh-form GELU over a whole buffer: the argument `0.7978846 * (x + 0.044715 x^3)` goes
+/// through the vector exponential (`exp_shifted` at 0, clamped at -80 like its scalar
+/// tail) as `tanh(z) = 1 - 2 / (1 + exp(2z))` for z >= 0 and the odd mirror below, so the
+/// values match the scalar form up to the vector exponential's own rounding (below 1e-6
+/// relative; see the tests of `exp_shifted`). Used by the vision tower (`Act::GeluTanh`)
+/// where the scalar `tanh()` per element dominates large grids.
+pub(crate) fn gelu_tanh(values: &mut [f32]) {
+    values.par_chunks_mut(8192).for_each(|chunk| {
+        let mut exps: Vec<f32> = chunk.iter().map(|&x| {
+            let z = 0.797_884_6 * (x + 0.044_715 * x * x * x);
+            (2.0f32 * z.abs()).clamp(0.0, 80.0)
+        }).collect();
+        crate::cpu_elementwise::exp_shifted(&mut exps, 0.0);
+        for (i, v) in chunk.iter_mut().enumerate() {
+            let x = *v;
+            let z = 0.797_884_6 * (x + 0.044_715 * x * x * x);
+            let t: f32 = 1.0 - 2.0 / (1.0 + exps[i]);
+            *v = 0.5 * x * (1.0 + t.copysign(z));
+        }
+    });
 }
 
 pub(crate) fn exp_shifted(scores: &mut [f32], maximum: f32) -> f32 {
