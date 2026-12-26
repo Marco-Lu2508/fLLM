@@ -1222,7 +1222,6 @@ enum WriterMsg {
 struct WriterShared {
     dead: AtomicBool,
     reader_done: AtomicBool,
-    drop_response: std::sync::Mutex<Option<String>>,
 }
 
 async fn run_session(
@@ -1239,7 +1238,7 @@ async fn run_session(
     let (out_tx, mut out_rx) = tokio_mpsc::channel::<WriterMsg>(OUTBOUND_CAPACITY);
     let (in_tx, mut in_rx) = tokio_mpsc::channel::<Inbound>(INBOUND_CAPACITY);
     let (sink_tx, mut sink_rx) = tokio_mpsc::unbounded_channel::<Inbound>();
-    let shared_writer = Arc::new(WriterShared { dead: AtomicBool::new(false), reader_done: AtomicBool::new(false), drop_response: std::sync::Mutex::new(None) });
+    let shared_writer = Arc::new(WriterShared { dead: AtomicBool::new(false), reader_done: AtomicBool::new(false) });
     let writer_shared = shared_writer.clone();
     let sink_forward_tx = in_tx.clone();
     let forwarder_shared = shared_writer.clone();
@@ -1267,21 +1266,6 @@ async fn run_session(
     let write_limit = if write_timeout.is_zero() { Duration::from_secs(10) } else { write_timeout };
     let writer = tokio::spawn(async move {
         while let Some(msg) = out_rx.recv().await {
-            let drop_hit = match &msg {
-                WriterMsg::Event(v) => {
-                    v.get("type").and_then(|t| t.as_str()) == Some("response.output_audio.delta")
-                        && writer_shared
-                            .drop_response
-                            .lock()
-                            .unwrap()
-                            .as_deref()
-                            .is_some_and(|rid| v.get("response_id").and_then(|r| r.as_str()) == Some(rid))
-                }
-                WriterMsg::Pong(_) => false,
-            };
-            if drop_hit {
-                continue;
-            }
             let frame = match msg {
                 WriterMsg::Event(v) => Message::Text(v.to_string().into()),
                 WriterMsg::Pong(payload) => Message::Pong(payload.into()),
