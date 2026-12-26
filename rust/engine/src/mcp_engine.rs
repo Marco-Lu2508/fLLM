@@ -368,16 +368,26 @@ impl Engine {
                 let output = std::process::Command::new(&exe)
                     .args([
                         "bench",
-                        &format!("--url={}", self.base),
-                        "--scenarios=prefill,decode-single",
-                        "--prompt-lens=128",
-                        "--gen-len=64",
-                        "--warmup=0",
-                        "--repeats=1",
-                        "--timeout=300",
+                        "--url",
+                        &self.base,
+                        "--endpoint",
+                        "completions",
+                        "--scenarios",
+                        "prefill,decode-single",
+                        "--prompt-lens",
+                        "128",
+                        "--gen-len",
+                        "64",
+                        "--warmup",
+                        "0",
+                        "--repeats",
+                        "1",
+                        "--timeout",
+                        "300",
                     ])
-                    .arg(format!("--json={}", scratch.display()))
+                    .args(["--json", &scratch.to_string_lossy()])
                     .stdin(std::process::Stdio::null())
+                    .env("FLLM_API_KEY", self.http.api_key().unwrap_or_default())
                     .output()
                     .map_err(|e| format!("the benchmark could not be started: {e}"))?;
                 let _ = std::io::stdout().flush();
@@ -390,9 +400,9 @@ impl Engine {
                 let Ok(report) = serde_json::from_str::<Value>(&text) else { return Ok(text) };
                 let mut lines = Vec::new();
                 for case in report.get("results").and_then(Value::as_array).into_iter().flatten() {
-                    let label = case.get("case").and_then(Value::as_str).unwrap_or("?");
+                    let label = case.get("id").and_then(Value::as_str).unwrap_or("?");
                     let metrics = &case["metrics"];
-                    let rate = |key: &str| metrics.get(key).and_then(Value::as_f64).map(|r| format!("{r:.1} tok/s")).unwrap_or_else(|| "-".to_owned());
+                    let rate = |key: &str| metrics.get(key).and_then(|m| m.get("median")).and_then(Value::as_f64).or_else(|| metrics.get(key).and_then(Value::as_f64)).map(|r| format!("{r:.1} tok/s")).unwrap_or_else(|| "-".to_owned());
                     lines.push(format!("- {label}: prefill {}, decode {}", rate("prefill_tokens_per_second"), rate("decode_tokens_per_second")));
                 }
                 Ok(if lines.is_empty() { "The benchmark produced no cases.".to_owned() } else { format!("Benchmark of the loaded model (short runs):\n{}", lines.join("\n")) })

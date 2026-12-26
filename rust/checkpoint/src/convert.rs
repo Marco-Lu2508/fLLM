@@ -2801,6 +2801,24 @@ fn flatten_text_config(cfg: Value) -> Value {
         .filter(|v| v.is_object())
         .cloned()
     else {
+        // Qwen2-VL / 2.5-VL carry no text_config: the text shape sits at the top level under
+        // the VL model_type. The vision plan is already taken from the original config in
+        // `convert`, so the text plan sees the `<family>_text` alias it knows.
+        let mut cfg = cfg;
+        if let Some(mt) = cfg.get("model_type").and_then(Value::as_str).map(str::to_owned) {
+            let alias = match mt.as_str() {
+                "qwen2_vl" => Some("qwen2_vl_text"),
+                "qwen2_5_vl" => Some("qwen2_5_vl_text"),
+                "qwen3_vl" => Some("qwen3_vl_text"),
+                "qwen3_vl_moe" => Some("qwen3_vl_moe_text"),
+                _ => None,
+            };
+            if let Some(alias) = alias {
+                if let Some(obj) = cfg.as_object_mut() {
+                    obj.insert("model_type".into(), Value::String(alias.into()));
+                }
+            }
+        }
         return cfg;
     };
     for key in [
@@ -2814,6 +2832,22 @@ fn flatten_text_config(cfg: Value) -> Value {
         if text.get(key).is_none() {
             if let Some(v) = thinker.and_then(|t| t.get(key)).or_else(|| cfg.get(key)) {
                 text[key] = v.clone();
+            }
+        }
+    }
+    // a text_config that inherits the VL model_type gets the text alias (`Plan::from_config`
+    // knows the alias, not the VL name; the vision plan was taken from the original config)
+    if let Some(mt) = text.get("model_type").and_then(Value::as_str).map(str::to_owned) {
+        let alias = match mt.as_str() {
+            "qwen2_vl" => Some("qwen2_vl_text"),
+            "qwen2_5_vl" => Some("qwen2_5_vl_text"),
+            "qwen3_vl" => Some("qwen3_vl_text"),
+            "qwen3_vl_moe" => Some("qwen3_vl_moe_text"),
+            _ => None,
+        };
+        if let Some(alias) = alias {
+            if let Some(obj) = text.as_object_mut() {
+                obj.insert("model_type".into(), Value::String(alias.into()));
             }
         }
     }
@@ -2961,10 +2995,11 @@ pub(crate) fn tokenizer(
     };
     let raw_text =
         String::from_utf8(raw.clone()).map_err(|e| format!("tokenizer.json is not UTF-8: {e}"))?;
-    let t: Value =
+    let mut t: Value =
         serde_json::from_slice(&raw).map_err(|e| format!("invalid tokenizer.json: {e}"))?;
     let model = t.get("model").ok_or("tokenizer.json missing model")?;
-    let model_type = model.get("type").and_then(Value::as_str).unwrap_or("BPE");
+    let model_type_owned = model.get("type").and_then(Value::as_str).unwrap_or("BPE").to_owned();
+    let model_type = model_type_owned.as_str();
     if !matches!(model_type, "BPE" | "Unigram") {
         return Err(format!("unsupported tokenizer model type {model_type:?}"));
     }
@@ -3108,6 +3143,63 @@ pub(crate) fn tokenizer(
             ids.insert(content.into(), id as u32);
         }
     }
+    // tokenizer_config.json's added_tokens_decoder: the VL placeholder tokens
+    // (<|image_pad|>, <|video_pad|>, <|vision_start|>, ...) live here, not in
+    // tokenizer.json, so without this merge they never become tokens the encoder can
+    // find in a prompt. Same insertion rule as added_tokens above. The stored
+    // tokenizer.huggingface.json gets them too, or its vocabulary disagrees with the
+    // GGUF tokens at load time.
+    let mut decoder_merged = false;
+    let mut decoder_added: Vec<Value> = Vec::new();
+    if let Some(decoder) = tc.get("added_tokens_decoder").and_then(Value::as_object) {
+        for (id_text, entry) in decoder {
+            let Ok(id) = id_text.parse::<usize>() else { continue };
+            if id > 10_000_000 {
+                return Err("tokenizer vocabulary exceeds safety limit".into());
+            }
+            let Some(content) = entry.get("content").and_then(Value::as_str) else { continue };
+            if id >= pieces.len() {
+                pieces.resize(id + 1, String::new());
+                occupied.resize(id + 1, false);
+                types.resize(id + 1, 1);
+                if model_type == "Unigram" {
+                    scores.resize(id + 1, 0.0);
+                }
+            }
+            if occupied[id] && pieces[id] != content {
+                return Err("added_tokens_decoder entry conflicts with model vocabulary".into());
+            }
+            pieces[id] = content.into();
+            occupied[id] = true;
+            types[id] = if entry.get("special").and_then(Value::as_bool) == Some(true) { 3 } else { 4 };
+            ids.insert(content.into(), id as u32);
+            decoder_merged = true;
+            {
+                let mut entry_map = serde_json::Map::new();
+                entry_map.insert("id".into(), Value::from(id as u64));
+                entry_map.insert("content".into(), Value::String(content.to_owned()));
+                entry_map.insert("special".into(), entry.get("special").cloned().unwrap_or(Value::Bool(true)));
+                entry_map.insert("single_word".into(), Value::Bool(false));
+                entry_map.insert("lstrip".into(), Value::Bool(false));
+                entry_map.insert("rstrip".into(), Value::Bool(false));
+                entry_map.insert("normalized".into(), Value::Bool(false));
+                decoder_added.push(Value::Object(entry_map));
+            }
+        }
+    }
+    let raw_text = if decoder_merged {
+        if let Some(added) = t.get_mut("added_tokens").and_then(Value::as_array_mut) {
+            for entry in decoder_added {
+                let id = entry.get("id").and_then(Value::as_u64);
+                if !added.iter().any(|a| a.get("id").and_then(Value::as_u64) == id) {
+                    added.push(entry);
+                }
+            }
+        }
+        t.to_string()
+    } else {
+        raw_text
+    };
     if occupied.iter().any(|present| !present) {
         return Err(
             "tokenizer vocabulary contains missing ids inside the declared tokenizer vocabulary"
@@ -3806,7 +3898,8 @@ fn is_all_zero_bias(t: &Tensor) -> bool {
 
 #[cfg(test)]
 mod zero_bias_tests {
-    use super::{is_all_zero_bias, safetensors::Payload, Tensor};
+    use super::{flatten_text_config, is_all_zero_bias, safetensors::Payload, Tensor};
+    use serde_json::json;
     use std::sync::Arc;
 
     fn make_tensor(name: &str, dtype: &str, bytes: Vec<u8>) -> Tensor {
@@ -3817,6 +3910,23 @@ mod zero_bias_tests {
             shape: vec![(len / if dtype == "F32" { 4 } else { 2 }) as u64],
             payload: Payload::Owned(Arc::new(bytes), 0..len),
         }
+    }
+
+    #[test]
+    fn a_vl_config_without_text_config_flattens_to_its_text_alias() {
+        // Qwen2-VL shape: no text_config, the text fields at the top level
+        let cfg = json!({"model_type": "qwen2_vl", "vocab_size": 151936, "hidden_size": 1536, "vision_config": {"depth": 2}});
+        let flat = flatten_text_config(cfg);
+        assert_eq!(flat["model_type"], "qwen2_vl_text");
+        assert_eq!(flat["hidden_size"], 1536);
+        // an ordinary config passes through untouched
+        let plain = json!({"model_type": "qwen2", "hidden_size": 896});
+        assert_eq!(flatten_text_config(plain.clone()), plain);
+        // and a nested text_config inheriting the VL type is aliased too
+        let nested = json!({"model_type": "qwen2_5_vl", "text_config": {"hidden_size": 2048}});
+        let flat = flatten_text_config(nested);
+        assert_eq!(flat["model_type"], "qwen2_5_vl_text");
+        assert_eq!(flat["hidden_size"], 2048);
     }
 
     #[test]

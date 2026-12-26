@@ -904,6 +904,12 @@ pub(crate) struct HttpBackend {
 }
 
 impl HttpBackend {
+    /// The API key of this connection, for a child process that talks to the same server
+    /// (the benchmark tool); never written anywhere else.
+    pub(crate) fn api_key(&self) -> Option<&str> {
+        self.key.as_deref()
+    }
+
     pub(crate) fn new(url: &str, key: Option<String>) -> Result<Self, String> {
         let base = url.trim_end_matches('/').trim_end_matches("/v1").to_owned();
         if !(base.starts_with("http://") || base.starts_with("https://")) {
