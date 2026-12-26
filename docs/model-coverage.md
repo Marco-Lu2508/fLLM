@@ -112,7 +112,7 @@ sentence-transformers). Encoders run on the CPU; the GPU is used only through th
 | Vision towers: Qwen2-VL, Qwen2.5-VL, Qwen3-VL | implemented in Rust, T against transformers ([vision-audio.md](vision-audio.md)) |
 | SmolVLM / Idefics3 through a llama.cpp `mmproj` file | implemented, unit tests only |
 | Gemma 3/4, Llama 4, Mistral 3, GLM-4V, InternVL, Pixtral, Step-3.7 and other vision towers | not imported: the text model converts, image input is not available (the tower tensors are skipped) |
-| Audio input, ASR (Whisper, Parakeet, Qwen3-ASR), TTS, audio language models | not implemented in the engine |
+| Speech recognition | Qwen3-ASR (see [vision-audio.md](vision-audio.md)); Whisper, Parakeet, speech output and audio language models are not implemented in the engine |
 | MTP / NextN heads | read for a few families (`nextn.*`), dropped for MiMo and Step-3.5 |
 
 ## Quantization and checkpoint formats

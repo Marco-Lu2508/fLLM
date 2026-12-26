@@ -1205,6 +1205,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     diffusion_mode: None,
                     diffusion_max_passes: None,
                     diffusion_threshold: None,
+                    realtime: fllm_engine::server::RealtimeOptions::default(),
                 },
             )
             .map_err(Into::into);
@@ -1334,7 +1335,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 host,
                 port,
                 model_name: model_name.unwrap_or(inferred_name),
-                http,
+                http: http.clone(),
                 facts,
                 default_temperature,
                 default_top_p,
@@ -1347,6 +1348,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 diffusion_max_passes: None,
                 diffusion_threshold: None,
                 slot_save_path: slot_save_path.clone(),
+                realtime: fllm_engine::server::RealtimeOptions {
+                    max_sessions: http.realtime_max_sessions,
+                    idle_timeout: http.realtime_idle_timeout,
+                    write_timeout: http.realtime_write_timeout,
+                },
             },
         )
         .map_err(Into::into);
@@ -2168,90 +2174,105 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     tracing::info!("Rust decoder forward pass enabled (packed quantized weights, paged {kv_description} KV)");
     fllm_engine::vision::preprocess::MediaLimits::set(media_limits);
+    // The vision tower comes from one place only: an explicit --mmproj, else the tower the
+    // model file carries itself, else a matching mmproj beside the model. The last two are
+    // never both loaded, and a problem with an automatically found file is one warning line:
+    // the model starts without pictures. Only an explicit --mmproj may end the start.
+    // A Hub model (`--model owner/repo` or `hf://...`) downloads its text file only:
+    // fetch the matching mmproj of its repository too (F16/BF16 first, then Q8_0), like
+    // llama.cpp does, and name it with its size. --no-vision leaves it out; offline mode
+    // uses the cached copy; a missing or unsupported one is no error. An explicit
+    // --mmproj always wins.
     if mmproj.is_none() && !no_vision {
-        // a GGUF written by `fllm-rs convert` carries the vision tower of a multimodal checkpoint
-        // the tower runs on the CPU unless a wgpu build can take its projections (CUDA builds keep it on the host)
-        // A converted Qwen3-ASR file loads its tower once behind both handles.
-        let paired_asr = fllm_engine::vision::load_asr_and_vision(runtime.model.mapping(), threads.max(1) as usize, &device).ok().flatten();
-        let tower = match paired_asr {
-            Some((vision, asr)) => {
-                if asr.cfg.output_dim != runtime.model.hidden_size() {
-                    return Err("the vision tower in the model file does not match its language model".into());
-                }
-                eprintln!("[fllm-rs] Own Rust {} vision encoder enabled (tower from the model file; --no-vision turns it off)", vision.family());
-                runtime.asr = Some(asr);
-                runtime.vision = Some(vision);
-                None
+        match fllm_engine::hub::resolve_mmproj_from_repo(&model_path, hub_revision.as_deref(), hub_offline) {
+            Ok(Some((found, size))) => {
+                eprintln!("[fllm-rs] vision projector {} ({})", found.display(), fllm_engine::hub::human_bytes_pub(size));
+                mmproj = Some(found.to_string_lossy().into_owned());
             }
-            None => match fllm_engine::vision::load_from_model(runtime.model.mapping(), threads.max(1) as usize, &device) {
-            Err(error) if !matches!(device.as_str(), "cpu" | "auto") => {
-                eprintln!("[fllm-rs] vision tower on {device} unavailable ({error}); running it on the CPU");
-                fllm_engine::vision::load_from_model(runtime.model.mapping(), threads.max(1) as usize, "cpu")?
-            }
-            other => other?,
-        }
-        };
-        if let Some(vision) = tower {
-            if vision.output_hidden() != runtime.model.hidden_size() {
-                return Err("the vision tower in the model file does not match its language model".into());
-            }
-            eprintln!("[fllm-rs] Own Rust {} vision encoder enabled (tower from the model file; --no-vision turns it off)", vision.family());
-            if vision.family() == "qwen3_asr" {
-                // One tower, two handles: the trait object serves the chat
-                // media path and this concrete handle transcription. The
-                // weights are read once, not twice (see `vision::load_from_model`,
-                // which hands back this same Arc for the ASR family).
-            }
-            runtime.vision = Some(vision);
+            Ok(None) => {}
+            Err(error) => tracing::warn!("the vision projector of the model repository could not be fetched: {error}"),
         }
     }
-    if let Some(projector) = mmproj {
-        // A Qwen3-ASR mmproj (`clip.projector_type == "qwen3a"`) loads the
-        // audio tower instead of the SigLIP vision tower.
-        let is_asr_mmproj = {
-            let probe = fllm_engine::hub::mmproj_projector_type(&projector);
-            probe.as_deref() == Some("qwen3a")
-        };
-        if is_asr_mmproj {
-            // The audio token ids are those of the loaded model's vocabulary:
-            // resolve them from the tokenizer instead of hard-coding ids that
-            // belong to one checkpoint generation.
-            let audio_token = tokenizer
-                .special_token_id("<|audio_pad|>")
-                .ok_or("the model vocabulary has no <|audio_pad|> token; this mmproj cannot be paired with it")?;
-            let audio_start_token = tokenizer
-                .special_token_id("<|audio_start|>")
-                .ok_or("the model vocabulary has no <|audio_start|> token; this mmproj cannot be paired with it")?;
-            let audio_end_token = tokenizer
-                .special_token_id("<|audio_end|>")
-                .ok_or("the model vocabulary has no <|audio_end|> token; this mmproj cannot be paired with it")?;
-            let tower = fllm_engine::asr::Qwen3AsrEncoder::load_mmproj(
-                &projector,
-                threads.max(1) as usize,
-                &device,
-                i64::from(audio_token),
-                i64::from(audio_start_token),
-                i64::from(audio_end_token),
-            )?;
-            if tower.cfg.output_dim != runtime.model.hidden_size() {
-                return Err("the Qwen3-ASR mmproj does not match this language model".into());
+    let tower_in_model = mmproj.is_none() && !no_vision && {
+        // a GGUF written by `fllm-rs convert` carries the vision tower of a multimodal checkpoint
+        // the tower runs on the CPU unless a wgpu build can take its projections (CUDA builds keep it on the host)
+        let load = |device: &str| fllm_engine::vision::load_towers(runtime.model.mapping(), threads.max(1) as usize, device);
+        let towers = match load(&device) {
+            Err(error) if !matches!(device.as_str(), "cpu" | "auto") => {
+                eprintln!("[fllm-rs] vision tower on {device} unavailable ({error}); running it on the CPU");
+                load("cpu")?
             }
-            eprintln!("[fllm-rs] Own Rust qwen3_asr audio encoder enabled (mmproj; --no-vision turns it off)");
-            runtime.asr = Some(std::sync::Arc::new(tower));
-            runtime.vision = Some(runtime.asr.clone().unwrap() as std::sync::Arc<dyn fllm_engine::vision::MultimodalEncoder>);
+            other => other?,
+        };
+        if let Some((vision, asr)) = towers {
+            if vision.output_hidden() != runtime.model.hidden_size() {
+                return Err("the tower in the model file does not match its language model".into());
+            }
+            let kind = if asr.is_some() { "audio" } else { "vision" };
+            eprintln!("[fllm-rs] Own Rust {} {kind} encoder enabled (tower from the model file; --no-vision turns it off)", vision.family());
+            runtime.asr = asr;
+            runtime.vision = Some(vision);
+            true
         } else {
-            let vision =
-                fllm_engine::vision::VisionEncoder::load(&projector, threads.max(1) as usize, &device)?;
-            if vision.output_hidden != runtime.model.hidden_size()
-                || !runtime.model.chat_template().contains("<image>")
-            {
+            false
+        }
+    };
+    let projector_choice: Option<(String, bool)> = if let Some(named) = mmproj.as_deref() {
+        Some((named.to_owned(), true))
+    } else if no_vision || tower_in_model {
+        None
+    } else {
+        // no explicit --mmproj and no tower in the model: a supported mmproj beside the text
+        // model (same folder) whose projection width matches is picked up; anything else
+        // was reported by find_mmproj_beside and the model starts without pictures
+        fllm_engine::vision::find_mmproj_beside(&std::path::PathBuf::from(&path), runtime.model.hidden_size())
+            .map(|p| (p.to_string_lossy().into_owned(), false))
+    };
+    if let Some((projector, explicit)) = projector_choice {
+        // placeholder ids of the language model (`<|image_pad|>`, `<|video_pad|>`)
+        let placeholder = |text: &str| -> Option<i64> {
+            tokenizer.encode_without_bos(text).ok().and_then(|ids| if ids.len() == 1 { Some(i64::from(ids[0])) } else { None })
+        };
+        let load = (|| -> Result<fllm_engine::vision::Towers, Box<dyn std::error::Error>> {
+            if fllm_engine::hub::mmproj_projector_type(&projector).as_deref() == Some("qwen3a") {
+                // the ids belong to the vocabulary of the loaded model, not to one generation of checkpoints
+                let id = |text: &str| placeholder(text).ok_or_else(|| format!("the model vocabulary has no {text} token; this mmproj cannot be paired with it"));
+                let tower = std::sync::Arc::new(fllm_engine::asr::Qwen3AsrEncoder::load_mmproj(
+                    &projector,
+                    threads.max(1) as usize,
+                    &device,
+                    id("<|audio_pad|>")?,
+                    id("<|audio_start|>")?,
+                    id("<|audio_end|>")?,
+                )?);
+                if tower.cfg.output_dim != runtime.model.hidden_size() {
+                    return Err("the Qwen3-ASR mmproj does not match this language model".into());
+                }
+                return Ok((tower.clone(), Some(tower)));
+            }
+            let (image_id, video_id) = match (placeholder("<|image_pad|>"), placeholder("<|video_pad|>")) {
+                (Some(i), v) => (i, v),
+                _ => return Err(format!("the tokenizer has no single-token `<|image_pad|>` placeholder, so a {projector} projector cannot be placed").into()),
+            };
+            let vision = fllm_engine::vision::load_mmproj(&projector, image_id, video_id, threads.max(1) as usize, &device)?;
+            if vision.output_hidden() != runtime.model.hidden_size() {
+                return Err("projector does not match this multimodal decoder".into());
+            }
+            // the SigLIP/Idefics3 path marks pictures with `<image>` in the chat template
+            if vision.family() == "idefics3" && !runtime.model.chat_template().contains("<image>") {
                 return Err("projector does not match this multimodal decoder/template".into());
             }
-            tracing::info!(
-                "Own Rust SigLIP/Idefics3 vision encoder enabled: {} image tokens",
-                vision.tokens
-            );
-            runtime.vision = Some(std::sync::Arc::new(vision));
+            Ok((vision, None))
+        })();
+        match load {
+            Ok((vision, asr)) => {
+                let kind = if asr.is_some() { "audio" } else { "vision" };
+                eprintln!("[fllm-rs] Own Rust {} {kind} encoder enabled (mmproj {projector})", vision.family());
+                runtime.asr = asr;
+                runtime.vision = Some(vision);
+            }
+            Err(error) if explicit => return Err(error),
+            Err(error) => eprintln!("[fllm-rs] warning: ignoring mmproj {projector}: {error}; the model starts without pictures"),
         }
     }
     let context_note = if context != requested_context { format!("{context_origin}; lowered from {requested_context} to fit the device memory") } else { context_origin };
@@ -2289,7 +2310,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             host,
             port,
             model_name: model_name.unwrap_or(inferred_name),
-            http,
+            http: http.clone(),
             facts,
             default_temperature,
             default_top_p,
@@ -2302,6 +2323,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             diffusion_max_passes,
             diffusion_threshold,
             slot_save_path: slot_save_path.clone(),
+            realtime: fllm_engine::server::RealtimeOptions {
+                max_sessions: http.realtime_max_sessions,
+                idle_timeout: http.realtime_idle_timeout,
+                write_timeout: http.realtime_write_timeout,
+            },
         },
     )?;
     Ok(())

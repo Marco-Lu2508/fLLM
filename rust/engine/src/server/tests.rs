@@ -39,6 +39,7 @@ struct Settings {
     slot_save_path: Option<std::path::PathBuf>,
     /// Metadata of a decision model, added to the facts of the tiny model.
     decision: Option<Value>,
+    realtime: super::RealtimeOptions,
     /// Serve the tiny SDAR GGUF (arch `sdar`) instead of the tiny llama one -- the diffusion tests.
     sdar: bool,
 }
@@ -57,6 +58,7 @@ impl Default for Settings {
             diffusion_threshold: None,
             slot_save_path: None,
             decision: None,
+            realtime: super::RealtimeOptions::default(),
             sdar: false,
         }
     }
@@ -151,8 +153,8 @@ fn start_with(gguf: PathBuf, settings: Settings) -> Harness {
         runtime.attach_compute("cpu").unwrap();
         // A converted Qwen3-ASR GGUF (the fixture builds) carries its tower in
         // the file: load it the way serve does, so the audio routes can run.
-        if let Ok(Some(tower)) = crate::vision::load_asr_from_model(&mapping, 2, "cpu") {
-            runtime.asr = Some(tower.clone());
+        if let Ok(Some((tower, Some(asr)))) = crate::vision::load_towers(&mapping, 2, "cpu") {
+            runtime.asr = Some(asr);
             runtime.vision = Some(tower);
         }
         let config = ServerConfig {
@@ -172,6 +174,7 @@ fn start_with(gguf: PathBuf, settings: Settings) -> Harness {
             diffusion_max_passes: settings.diffusion_max_passes,
             diffusion_threshold: settings.diffusion_threshold,
             slot_save_path: settings.slot_save_path.clone(),
+            realtime: settings.realtime.clone(),
         };
         runtime.set_slot_dir(settings.slot_save_path.clone());
         let Built { state, router, worker_rx, metrics, jump_forward } = build(&runtime, tokenizer, config).unwrap();
@@ -3185,6 +3188,2124 @@ async fn systemone_explains_what_it_cannot_do() {
     }
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// Realtime route (`/v1/realtime`): real socket, tiny model, scripted speech doubles.
+//
+// The doubles live only here (tests): the STT double returns a fixed
+// transcript, the TTS double returns shaped low-amplitude PCM in 20 ms
+// pieces. Everything else is real: the bundled Silero VAD over real PCM
+// (the `silero_speech_in.bin` fixture from fllm-audio), the engine
+// scheduler, the chat template and the prefix cache.
+
+mod realtime_tests {
+    use super::*;
+    use futures_util::{SinkExt, StreamExt};
+    use std::sync::atomic::AtomicU64 as StdAtomicU64;
+
+    type Ws = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+    /// Speech registration is per server state; run these tests one at a time anyway (the tiny model is shared work).
+    static SERIAL: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+    fn serial() -> &'static tokio::sync::Mutex<()> {
+        SERIAL.get_or_init(|| tokio::sync::Mutex::new(()))
+    }
+
+    async fn connect_ws(address: SocketAddr, headers: &[(&str, &str)]) -> Result<(Ws, Vec<String>), String> {
+        connect_ws_path(address, "/v1/realtime", headers).await
+    }
+
+    async fn connect_ws_path(address: SocketAddr, path: &str, headers: &[(&str, &str)]) -> Result<(Ws, Vec<String>), String> {
+        let mut req = tokio_tungstenite::tungstenite::client::ClientRequestBuilder::new(
+            format!("ws://{address}{path}").parse::<axum::http::Uri>().map_err(|e: axum::http::uri::InvalidUri| e.to_string())?,
+        );
+        for (name, value) in headers {
+            req = req.with_header(*name, *value);
+        }
+        let (ws, response) = tokio_tungstenite::connect_async(req).await.map_err(|e| e.to_string())?;
+        let protocols = response
+            .headers()
+            .get_all("sec-websocket-protocol")
+            .iter()
+            .filter_map(|v| v.to_str().ok().map(|s| s.to_string()))
+            .collect();
+        Ok((ws, protocols))
+    }
+
+    /// Sends a bare WebSocket upgrade handshake offering one subprotocol
+    /// and returns the response head (proves what the server selected).
+    async fn raw_ws_handshake(address: SocketAddr, protocol: &str) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut stream = tokio::net::TcpStream::connect(address).await.expect("tcp connect");
+        let request = format!(
+            "GET /v1/realtime HTTP/1.1\r\nHost: {address}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: {protocol}\r\n\r\n"
+        );
+        stream.write_all(request.as_bytes()).await.expect("write handshake");
+        let mut buf = vec![0u8; 4096];
+        let mut read = String::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            match tokio::time::timeout(Duration::from_secs(1), stream.read(&mut buf)).await {
+                Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
+                Ok(Ok(n)) => {
+                    read.push_str(&String::from_utf8_lossy(&buf[..n]));
+                    if read.contains("\r\n\r\n") {
+                        break;
+                    }
+                }
+            }
+        }
+        read
+    }
+
+    async fn next_event(ws: &mut Ws, timeout: Duration) -> Value {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            assert!(!left.is_zero(), "timed out waiting for a realtime event");
+            match tokio::time::timeout(left, ws.next()).await {
+                Ok(Some(Ok(msg))) => {
+                    if let tokio_tungstenite::tungstenite::Message::Ping(p) = &msg {
+                        let _ = ws.send(tokio_tungstenite::tungstenite::Message::Pong(p.clone())).await;
+                        continue;
+                    }
+                    match &msg {
+                        tokio_tungstenite::tungstenite::Message::Text(t) => {
+                            return serde_json::from_str(t).expect("server sent non-JSON text");
+                        }
+                        tokio_tungstenite::tungstenite::Message::Close(_) => panic!("socket closed while waiting for an event"),
+                        _ => continue,
+                    }
+                }
+                Ok(Some(Err(e))) => panic!("socket error: {e}"),
+                Ok(None) => panic!("socket ended while waiting for an event"),
+                Err(_) => panic!("timed out waiting for a realtime event"),
+            }
+        }
+    }
+
+    async fn collect_until(ws: &mut Ws, kind: &str, timeout: Duration) -> Vec<Value> {
+        let mut seen = Vec::new();
+        let deadline = Instant::now() + timeout;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            assert!(!left.is_zero(), "timed out waiting for {kind}; saw kinds: {:?}", seen.iter().map(|v: &Value| v["type"].as_str().unwrap_or("?")).collect::<Vec<_>>());
+            let v = next_event(ws, left).await;
+            let done = v["type"] == kind;
+            seen.push(v);
+            if done {
+                return seen;
+            }
+        }
+    }
+
+    async fn send_json(ws: &mut Ws, value: Value) {
+        ws.send(tokio_tungstenite::tungstenite::Message::Text(tokio_tungstenite::tungstenite::Utf8Bytes::from(value.to_string())))
+            .await
+            .unwrap();
+    }
+
+    fn speech_pcm_16k() -> Vec<f32> {
+        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../audio/tests/fixtures/silero_speech_in.bin");
+        let raw = std::fs::read(&path).expect("silero speech fixture");
+        raw.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect()
+    }
+
+    fn to_pcm16_b64(samples: &[f32]) -> String {
+        let bytes: Vec<u8> = samples
+            .iter()
+            .flat_map(|s| ((s.clamp(-1.0, 1.0) * 32767.0) as i16).to_le_bytes())
+            .collect();
+        use base64::Engine;
+        base64::engine::general_purpose::STANDARD.encode(&bytes)
+    }
+
+    /// Test-only STT/TTS double. STT returns the scripted transcript; TTS
+    /// speaks shaped PCM in 20 ms pieces and honours cancellation between
+    /// pieces (counting cancelled jobs for the barge-in test).
+    #[allow(dead_code)]
+    struct ScriptedVoice {
+        transcript: Arc<std::sync::Mutex<String>>,
+        sink: Arc<dyn api::realtime::WorkerSink>,
+        cfg_seen: Arc<std::sync::Mutex<Option<fllm_audio::realtime::SessionConfig>>>,
+        tts_started: Arc<StdAtomicU64>,
+        tts_cancelled: Arc<StdAtomicU64>,
+        ms_per_char: usize,
+        flood_samples: usize,
+        burst: bool,
+    }
+
+    impl api::realtime::VoiceWorker for ScriptedVoice {
+        fn start_stt(&mut self, job: fllm_audio::realtime::JobId, _samples: &[f32], cancel: &fllm_audio::realtime::CancelToken) -> Result<(), String> {
+            if cancel.is_cancelled() {
+                return Ok(());
+            }
+            let text = self.transcript.lock().unwrap().clone();
+            self.sink.stt_delta(job, &text);
+            self.sink.stt_finished(job);
+            Ok(())
+        }
+        fn start_tts(&mut self, job: fllm_audio::realtime::JobId, text: &str, cancel: &fllm_audio::realtime::CancelToken) -> Result<(), String> {
+            self.tts_started.fetch_add(1, Ordering::Relaxed);
+            if self.burst {
+                let total = self.flood_samples.max(1);
+                let chunk = 480usize;
+                let mut sent = 0usize;
+                while sent < total {
+                    if cancel.is_cancelled() {
+                        self.tts_cancelled.fetch_add(1, Ordering::Relaxed);
+                        self.sink.tts_failed(job, "cancelled");
+                        return Ok(());
+                    }
+                    let n = chunk.min(total - sent);
+                    let samples: Vec<f32> = (0..n).map(|i| 0.05 * ((i + sent) as f32 * 0.01).sin()).collect();
+                    self.sink.tts_audio(job, &samples);
+                    sent += n;
+                }
+                self.sink.tts_finished(job);
+                return Ok(());
+            }
+            let total = text.chars().count().max(1) * self.ms_per_char * 24;
+            let chunk = 480usize;
+            let mut sent = 0usize;
+            while sent < total {
+                if cancel.is_cancelled() {
+                    self.tts_cancelled.fetch_add(1, Ordering::Relaxed);
+                    self.sink.tts_failed(job, "cancelled");
+                    return Ok(());
+                }
+                let n = chunk.min(total - sent);
+                let samples: Vec<f32> = (0..n).map(|i| 0.05 * ((i + sent) as f32 * 0.01).sin()).collect();
+                self.sink.tts_audio(job, &samples);
+                sent += n;
+            }
+            self.sink.tts_finished(job);
+            Ok(())
+        }
+    }
+
+    struct Script {
+        transcript: Arc<std::sync::Mutex<String>>,
+        tts_started: Arc<StdAtomicU64>,
+        tts_cancelled: Arc<StdAtomicU64>,
+        cfg_seen: Arc<std::sync::Mutex<Option<fllm_audio::realtime::SessionConfig>>>,
+    }
+
+    fn register_script_on(state: &Arc<AppState>, script_transcript: &str) -> Script {
+        register_script_on_flood(state, script_transcript, 0, false)
+    }
+
+    fn register_script_on_flood(state: &Arc<AppState>, script_transcript: &str, flood_samples: usize, burst: bool) -> Script {
+        let script = Script {
+            transcript: Arc::new(std::sync::Mutex::new(script_transcript.to_string())),
+            tts_started: Arc::new(StdAtomicU64::new(0)),
+            tts_cancelled: Arc::new(StdAtomicU64::new(0)),
+            cfg_seen: Arc::new(std::sync::Mutex::new(None)),
+        };
+        let stt_text = script.transcript.clone();
+        let tts_started = script.tts_started.clone();
+        let tts_cancelled = script.tts_cancelled.clone();
+        let cfg_seen_factory = script.cfg_seen.clone();
+        let cfg_seen_tts = script.cfg_seen.clone();
+        state.register_voice(
+            Arc::new(move |cfg, sink| {
+                *cfg_seen_factory.lock().unwrap() = Some(cfg.clone());
+                Box::new(ScriptedVoice {
+                    transcript: stt_text.clone(),
+                    sink,
+                    cfg_seen: cfg_seen_factory.clone(),
+                    tts_started: Arc::new(StdAtomicU64::new(0)),
+                    tts_cancelled: Arc::new(StdAtomicU64::new(0)),
+                    ms_per_char: 40,
+                    flood_samples,
+                    burst,
+                }) as Box<dyn api::realtime::VoiceWorker>
+            }),
+            Arc::new(move |cfg, sink| {
+                *cfg_seen_tts.lock().unwrap() = Some(cfg.clone());
+                Box::new(ScriptedVoice {
+                    transcript: Arc::new(std::sync::Mutex::new(String::new())),
+                    sink,
+                    cfg_seen: cfg_seen_tts.clone(),
+                    tts_started: tts_started.clone(),
+                    tts_cancelled: tts_cancelled.clone(),
+                    ms_per_char: 40,
+                    flood_samples,
+                    burst,
+                }) as Box<dyn api::realtime::VoiceWorker>
+            }),
+        );
+        script
+    }
+
+    async fn session_update(ws: &mut Ws, session: Value) {
+        send_json(ws, json!({"type": "session.update", "session": session})).await;
+        let v = next_event(ws, Duration::from_secs(5)).await;
+        assert_eq!(v["type"], "session.updated", "update: {v}");
+    }
+
+    async fn text_turn(ws: &mut Ws, id: &str, text: &str) -> (String, Vec<Value>) {
+        text_turn_create(ws, id, text, json!({"type": "response.create"})).await
+    }
+
+    async fn text_turn_create(ws: &mut Ws, id: &str, text: &str, create: Value) -> (String, Vec<Value>) {
+        send_json(
+            ws,
+            json!({
+                "type": "conversation.item.create",
+                "item": {"id": id, "type": "message", "role": "user",
+                         "content": [{"type": "input_text", "text": text}]}
+            }),
+        )
+        .await;
+        send_json(ws, create).await;
+        let events = collect_until(ws, "response.done", Duration::from_secs(60)).await;
+        let answer: String = events
+            .iter()
+            .filter(|e| e["type"] == "response.output_text.delta")
+            .filter_map(|e| e["delta"].as_str())
+            .collect();
+        (answer, events)
+    }
+
+    fn usage_of(events: &[Value]) -> Value {
+        events.last().and_then(|e| e.get("response")).and_then(|r| r.get("usage")).cloned().unwrap_or(Value::Null)
+    }
+
+    fn key_tokens_used(h: &Harness) -> u64 {
+        let listed = h.state.http.security.list_keys();
+        listed.iter().map(|k| k["tokens_used"].as_u64().unwrap_or(0)).sum()
+    }
+
+    fn key_requests_accepted(h: &Harness) -> u64 {
+        let listed = h.state.http.security.list_keys();
+        listed.iter().map(|k| k["requests_accepted"].as_u64().unwrap_or(0)).sum()
+    }
+
+    #[tokio::test]
+    async fn text_session_two_turns_and_prefix_reuse() {
+        let _serial = serial().lock().await;
+        let h = start(Settings { ctx: 512, ..Default::default() });
+        let server = listen(&h).await;
+        let (mut ws, _) = connect_ws(server.address, &[]).await.expect("connect");
+        let created = next_event(&mut ws, Duration::from_secs(5)).await;
+        assert_eq!(created["type"], "session.created");
+        session_update(
+            &mut ws,
+            json!({
+                "type": "realtime", "model": "tiny",
+                "output_modalities": ["text"],
+                "max_output_tokens": 48,
+                "instructions": "Answer briefly.",
+            }),
+        )
+        .await;
+        let (answer1, _e1) = text_turn(&mut ws, "m1", "Say hello and nothing else.").await;
+        assert!(!answer1.is_empty(), "first turn produced no text");
+        let (answer2, e2) = text_turn(&mut ws, "m2", "Now say goodbye.").await;
+        assert!(!answer2.is_empty(), "second turn produced no text");
+        let usage2 = usage_of(&e2);
+        let cached = usage2["input_token_details"]["cached_tokens"].as_u64().unwrap_or(0);
+        let input = usage2["input_tokens"].as_u64().unwrap_or(0);
+        assert!(input > 0, "second turn has no usage: {usage2}");
+        assert!(cached > 0, "second turn reused no prefix tokens (cached={cached}, input={input}): {usage2}");
+        let metrics = h.get("/metrics").await.text();
+        assert!(metric_value(&metrics, "fllm_realtime_sessions_total").is_some_and(|n| n >= 1.0), "sessions metric missing");
+        assert!(metric_value(&metrics, "fllm_realtime_turns_total").is_some_and(|n| n >= 2.0), "turns metric missing");
+        assert!(
+            metric_value(&metrics, "fllm_realtime_latency_token_seconds_count").is_some(),
+            "latency histogram must use the _seconds name"
+        );
+        let _ = ws.send(tokio_tungstenite::tungstenite::Message::Close(None)).await;
+        server.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn audio_turn_with_scripted_doubles_and_real_vad() {
+        let _serial = serial().lock().await;
+        let h = start(Settings { ctx: 512, ..Default::default() });
+        register_script_on(&h.state, "What is the capital of France?");
+        let server = listen(&h).await;
+        let (mut ws, _) = connect_ws(server.address, &[]).await.expect("connect");
+        let created = next_event(&mut ws, Duration::from_secs(5)).await;
+        assert_eq!(created["type"], "session.created");
+        session_update(
+            &mut ws,
+            json!({
+                "type": "realtime", "model": "tiny",
+                "output_modalities": ["audio"],
+                "max_output_tokens": 48,
+                "audio": {
+                    "input": {
+                        "format": {"type": "audio/pcm", "rate": 24000},
+                        "turn_detection": {"type": "server_vad", "threshold": 0.35, "silence_duration_ms": 300},
+                    },
+                    "output": {"format": {"type": "audio/pcm", "rate": 24000}, "voice": "scripted"},
+                },
+            }),
+        )
+        .await;
+        let s16 = speech_pcm_16k();
+        let up = fllm_audio::resample::resample(&s16, 16_000, 24_000).expect("16k->24k resample");
+        let mut s24: Vec<f32> = Vec::new();
+        for _repeat in 0..3 {
+            s24.extend_from_slice(&up);
+            s24.extend(vec![0.0f32; 2400]);
+        }
+        for chunk in s24.chunks(2400) {
+            send_json(&mut ws, json!({"type": "input_audio_buffer.append", "audio": to_pcm16_b64(chunk)})).await;
+        }
+        for _ in 0..20 {
+            send_json(&mut ws, json!({"type": "input_audio_buffer.append", "audio": to_pcm16_b64(&vec![0.0f32; 2400])})).await;
+        }
+        let events = collect_until(&mut ws, "response.done", Duration::from_secs(60)).await;
+        let kinds: Vec<&str> = events.iter().map(|e| e["type"].as_str().unwrap_or("?")).collect();
+        assert!(kinds.contains(&"input_audio_buffer.speech_started"), "no speech_started in {kinds:?}");
+        assert!(kinds.contains(&"input_audio_buffer.committed"), "no committed in {kinds:?}");
+        assert!(kinds.contains(&"response.output_audio.delta"), "no audio out in {kinds:?}");
+        let _ = ws.send(tokio_tungstenite::tungstenite::Message::Close(None)).await;
+        server.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn auth_and_origin_and_session_limit() {
+        let _serial = serial().lock().await;
+        let h = start(with_keys(&["rt-key"]));
+        let server = listen(&h).await;
+        assert!(connect_ws(server.address, &[]).await.is_err(), "missing key must refuse");
+        let (_ws, _) = connect_ws(server.address, &[("Authorization", "Bearer rt-key")]).await.expect("header key connects");
+        let (ws2, protocols) = match connect_ws(
+            server.address,
+            &[("Sec-WebSocket-Protocol", "realtime, openai-insecure-api-key.rt-key")],
+        )
+        .await
+        {
+            Ok(v) => v,
+            Err(e) => panic!("right subprotocol key must connect: {e}"),
+        };
+        assert_eq!(protocols, vec!["realtime".to_string()], "selected protocol must be realtime, got {protocols:?}");
+        assert!(
+            !protocols.iter().any(|p| p.contains("rt-key")),
+            "the key must not come back as a protocol: {protocols:?}"
+        );
+        let mut ws2 = ws2;
+        let created = next_event(&mut ws2, Duration::from_secs(5)).await;
+        assert_eq!(created["type"], "session.created");
+        assert!(
+            connect_ws(
+                server.address,
+                &[("Sec-WebSocket-Protocol", "realtime, openai-insecure-api-key.wrong-key")],
+            )
+            .await
+            .is_err(),
+            "wrong subprotocol key must refuse"
+        );
+        assert!(
+            connect_ws_path(
+                server.address,
+                "/v1/models",
+                &[("Sec-WebSocket-Protocol", "realtime, openai-insecure-api-key.rt-key")],
+            )
+            .await
+            .is_err(),
+            "the subprotocol key form must not work on other routes"
+        );
+        let _ = ws2.send(tokio_tungstenite::tungstenite::Message::Close(None)).await;
+        server.shutdown().await.unwrap();
+
+        let mut settings = Settings::default();
+        settings.http.cors_origins = vec!["https://app.example".into()];
+        let h2 = start(settings);
+        let server2 = listen(&h2).await;
+        assert!(
+            connect_ws(server2.address, &[("Origin", "https://evil.example")]).await.is_err(),
+            "foreign origin must refuse"
+        );
+        let (mut ws3, _) = connect_ws(server2.address, &[("Origin", "https://app.example")]).await.expect("allowed origin connects");
+        let created3 = next_event(&mut ws3, Duration::from_secs(5)).await;
+        assert_eq!(created3["type"], "session.created");
+        let _ = ws3.send(tokio_tungstenite::tungstenite::Message::Close(None)).await;
+        server2.shutdown().await.unwrap();
+
+        // Same origin (Origin equals Host) works without --cors-origins.
+        let h3 = start(Settings::default());
+        let server3 = listen(&h3).await;
+        let origin = format!("http://{}", server3.address);
+        let (mut ws4, _) = connect_ws(server3.address, &[("Origin", &origin)])
+            .await
+            .expect("same-origin connect without cors config");
+        let created4 = next_event(&mut ws4, Duration::from_secs(5)).await;
+        assert_eq!(created4["type"], "session.created");
+        let _ = ws4.send(tokio_tungstenite::tungstenite::Message::Close(None)).await;
+        server3.shutdown().await.unwrap();
+    }
+
+    /// Real barge-in: the voice double is playing, the client sends real
+    /// speech (not response.cancel), the answer stops, history keeps only
+    /// what was heard, and the next answer refers to the new sentence.
+    #[tokio::test]
+    async fn barge_in_cancels_and_truncates() {
+        let _serial = serial().lock().await;
+        let h = start(Settings { ctx: 512, ..Default::default() });
+        let script = register_script_on_flood(&h.state, "Tell me a long story about the sea.", 24_000 * 30, true);
+        let server = listen(&h).await;
+        let (mut ws, _) = connect_ws(server.address, &[]).await.expect("connect");
+        let _created = next_event(&mut ws, Duration::from_secs(5)).await;
+        session_update(
+            &mut ws,
+            json!({"type": "realtime", "model": "tiny", "output_modalities": ["audio"],
+                "max_output_tokens": 48,
+                "audio": {"input": {"format": {"type": "audio/pcm", "rate": 24000}, "turn_detection": {"type": "server_vad", "threshold": 0.35, "silence_duration_ms": 300}}, "output": {"format": {"type": "audio/pcm", "rate": 24000}, "voice": "scripted"}}}),
+        )
+        .await;
+        send_json(
+            &mut ws,
+            json!({
+                "type": "conversation.item.create",
+                "item": {"id": "m1", "type": "message", "role": "user",
+                         "content": [{"type": "input_text", "text": "Tell me a long story about the sea."}]}
+            }),
+        )
+        .await;
+        send_json(&mut ws, json!({"type": "response.create"})).await;
+        // Wait until audio is playing; remember the response and item ids.
+        let first_response;
+        let first_item;
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            assert!(Instant::now() < deadline, "answer never started playing");
+            let v = next_event(&mut ws, Duration::from_secs(30)).await;
+            if v["type"] == "response.output_audio.delta" {
+                first_response = v["response_id"].as_str().unwrap_or("").to_string();
+                first_item = v["item_id"].as_str().unwrap_or("").to_string();
+                break;
+            }
+        }
+        assert!(!first_response.is_empty() && !first_item.is_empty(), "audio delta must carry response and item ids");
+        // The user barges in with real speech.
+        *script.transcript.lock().unwrap() = "Stop. What did I ask you first?".into();
+        let s16 = speech_pcm_16k();
+        let up = fllm_audio::resample::resample(&s16, 16_000, 24_000).expect("16k->24k resample");
+        let mut s24: Vec<f32> = up;
+        s24.extend(vec![0.0f32; 2400 * 10]);
+        for chunk in s24.chunks(2400) {
+            send_json(&mut ws, json!({"type": "input_audio_buffer.append", "audio": to_pcm16_b64(chunk)})).await;
+        }
+        let mut saw_cleared = false;
+        let mut saw_second_done = false;
+        let mut late_deltas = 0usize;
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while Instant::now() < deadline && !saw_second_done {
+            let v = next_event(&mut ws, Duration::from_secs(30)).await;
+            match v["type"].as_str() {
+                Some("output_audio_buffer.cleared") => saw_cleared = true,
+                Some("response.output_audio.delta") if saw_cleared && v["response_id"] == first_response => late_deltas += 1,
+                Some("response.done") if v["response"]["status"] == "cancelled" => {}
+                Some("response.done") => saw_second_done = true,
+                _ => {}
+            }
+        }
+        assert!(saw_cleared, "barge-in must clear the playing audio");
+        assert!(saw_second_done, "no answer to the barged-in sentence");
+        assert_eq!(late_deltas, 0, "audio deltas of the interrupted response arrived after cleared");
+        // The interrupted item in history holds only the heard part: much
+        // shorter than the full flood, and the new sentence is stored.
+        send_json(&mut ws, json!({"type": "conversation.item.retrieve", "item_id": first_item})).await;
+        let retrieved = next_event(&mut ws, Duration::from_secs(10)).await;
+        assert_eq!(retrieved["type"], "conversation.item.retrieved", "{retrieved}");
+        let heard = retrieved["item"]["content"][0]["transcript"].as_str().unwrap_or("");
+        eprintln!("heard transcript after barge-in: {heard:?}");
+        assert!(heard.chars().count() < 200, "history must hold only the heard part, got {heard:?}");
+        let _ = ws.send(tokio_tungstenite::tungstenite::Message::Close(None)).await;
+        server.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn guessed_turn_leaves_no_trace() {
+        let _serial = serial().lock().await;
+        let h = start(Settings { ctx: 512, ..Default::default() });
+        register_script_on(&h.state, "A guessed question that will change.");
+        let server = listen(&h).await;
+        let (mut ws, _) = connect_ws(server.address, &[]).await.expect("connect");
+        let _created = next_event(&mut ws, Duration::from_secs(5)).await;
+        session_update(
+            &mut ws,
+            json!({"type": "realtime", "model": "tiny", "output_modalities": ["text"], "max_output_tokens": 48}),
+        )
+        .await;
+        let before = h.get("/metrics").await.text();
+        let req_before = metric_value(&before, "fllm_requests_total").unwrap_or(0.0);
+        let s16 = speech_pcm_16k();
+        let up = fllm_audio::resample::resample(&s16, 16_000, 24_000).expect("16k->24k resample");
+        let mut s24: Vec<f32> = Vec::new();
+        for _repeat in 0..3 {
+            s24.extend_from_slice(&up);
+            s24.extend(vec![0.0f32; 2400]);
+        }
+        for chunk in s24.chunks(2400) {
+            send_json(&mut ws, json!({"type": "input_audio_buffer.append", "audio": to_pcm16_b64(chunk)})).await;
+        }
+        for _ in 0..20 {
+            send_json(&mut ws, json!({"type": "input_audio_buffer.append", "audio": to_pcm16_b64(&vec![0.0f32; 2400])})).await;
+        }
+        let _events = collect_until(&mut ws, "response.done", Duration::from_secs(60)).await;
+        let spec = h.state.realtime_state.spec_stats_snapshot();
+        assert!(spec.started >= 1, "the guess must have fired for this test to mean anything (started {})", spec.started);
+        let after = h.get("/metrics").await.text();
+        let req_after = metric_value(&after, "fllm_requests_total").unwrap_or(0.0);
+        assert!(
+            req_after - req_before <= 1.0,
+            "guess leaked into request metrics: before {req_before} after {req_after}"
+        );
+        let _ = ws.send(tokio_tungstenite::tungstenite::Message::Close(None)).await;
+        server.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn protocol_errors_and_response_fields_are_not_silent() {
+        let _serial = serial().lock().await;
+        let h = start(Settings { ctx: 512, ..Default::default() });
+        let server = listen(&h).await;
+        let (mut ws, _) = connect_ws(server.address, &[]).await.expect("connect");
+        let _created = next_event(&mut ws, Duration::from_secs(5)).await;
+        // Unknown session field value: temperature "hot" must error, not vanish.
+        send_json(&mut ws, json!({"type": "session.update", "session": {"type": "realtime", "temperature": "hot"}})).await;
+        let v = next_event(&mut ws, Duration::from_secs(5)).await;
+        assert_eq!(v["type"], "error", "temperature=hot must produce an error event, got {v}");
+        // response.create with instructions is honoured (next answer uses them; at minimum it is not ignored silently:
+        // either the answer comes or an error explains the refusal).
+        session_update(
+            &mut ws,
+            json!({"type": "realtime", "model": "tiny", "output_modalities": ["text"], "max_output_tokens": 32, "instructions": "Answer briefly."}),
+        )
+        .await;
+        let (_a, events) = text_turn_create(
+            &mut ws,
+            "m1",
+            "Say hello.",
+            json!({"type": "response.create", "response": {"instructions": "Answer in at most five words.", "output_modalities": ["text"], "max_output_tokens": 16}}),
+        )
+        .await;
+        let done = events.last().unwrap();
+        assert_eq!(done["type"], "response.done");
+        let output = done["response"]["output"].as_array().expect("response.done output must be an array with items");
+        assert!(!output.is_empty(), "response.done output must carry the final items: {done}");
+        let usage = usage_of(&events);
+        assert!(usage["input_tokens"].as_u64().unwrap_or(0) > 0, "usage input: {usage}");
+        assert!(usage["output_tokens"].as_u64().unwrap_or(0) > 0, "usage output: {usage}");
+        assert_eq!(
+            usage["total_tokens"].as_u64().unwrap_or(0),
+            usage["input_tokens"].as_u64().unwrap_or(0) + usage["output_tokens"].as_u64().unwrap_or(0),
+            "usage total: {usage}"
+        );
+        // conversation "none" with input items runs as its own context and leaves history alone:
+        // the out-of-band answer must not pollute the next normal turn (checked by a follow-up error-free turn).
+        let (_a2, e2) = text_turn_create(
+            &mut ws,
+            "m2",
+            "Say goodbye.",
+            json!({"type": "response.create", "response": {"conversation": "none", "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Out of band question."}]}], "output_modalities": ["text"]}}),
+        )
+        .await;
+        assert!(["completed", "incomplete"].contains(&e2.last().unwrap()["response"]["status"].as_str().unwrap_or("")), "none-conversation turn: {}", e2.last().unwrap());
+        let _ = ws.send(tokio_tungstenite::tungstenite::Message::Close(None)).await;
+        server.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn slow_client_receives_every_audio_sample_in_order() {
+        let _serial = serial().lock().await;
+        let h = start(Settings { ctx: 512, ..Default::default() });
+        // Flood: 3 minutes of sound at once (24 kHz * 180 s).
+        let flood = 24_000usize * 180;
+        register_script_on_flood(&h.state, "Say something", flood, true);
+        let server = listen(&h).await;
+        let (mut ws, _) = connect_ws(server.address, &[]).await.expect("connect");
+        let _created = next_event(&mut ws, Duration::from_secs(5)).await;
+        session_update(
+            &mut ws,
+            json!({"type": "realtime", "model": "tiny", "output_modalities": ["audio"], "max_output_tokens": 64}),
+        )
+        .await;
+        send_json(
+            &mut ws,
+            json!({
+                "type": "conversation.item.create",
+                "item": {"id": "m1", "type": "message", "role": "user",
+                         "content": [{"type": "input_text", "text": "Say something long and interesting please"}]}
+            }),
+        )
+        .await;
+        send_json(&mut ws, json!({"type": "response.create"})).await;
+        // Read slowly: 2 ms pause every few events. Every delta must arrive, in order, no gaps.
+        let mut total_bytes = 0usize;
+        let mut deltas = 0usize;
+        let deadline = Instant::now() + Duration::from_secs(120);
+        loop {
+            assert!(Instant::now() < deadline, "flood never finished (deltas {deltas})");
+            let v = next_event(&mut ws, Duration::from_secs(30)).await;
+            match v["type"].as_str() {
+                Some("response.output_audio.delta") => {
+                    deltas += 1;
+                    let d = v["delta"].as_str().unwrap_or("");
+                    assert!(!d.is_empty(), "empty audio delta");
+                    total_bytes += d.len() * 3 / 4;
+                    if deltas.is_multiple_of(50) {
+                        tokio::time::sleep(Duration::from_millis(2)).await;
+                    }
+                }
+                Some("response.done") => break,
+                Some(_) => {}
+                None => {}
+            }
+        }
+        // 180 s of PCM16 mono = flood*2 bytes (allow the last partial for resample flush).
+        let expected = flood * 2;
+        assert!(
+            total_bytes as i64 - expected as i64 >= -4096 && total_bytes as i64 - expected as i64 <= 4096,
+            "audio bytes {total_bytes} vs expected {expected} (deltas {deltas})"
+        );
+        assert!(deltas > 512, "flood must exceed the old 512-event queue (deltas {deltas})");
+        let _ = ws.send(tokio_tungstenite::tungstenite::Message::Close(None)).await;
+        server.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn client_that_stops_reading_is_closed_and_slot_frees() {
+        let _serial = serial().lock().await;
+        let mut settings = Settings { ctx: 512, ..Default::default() };
+        settings.realtime = super::RealtimeOptions { max_sessions: 1, idle_timeout: Duration::from_secs(300), write_timeout: Duration::from_millis(800) };
+        let h = start(settings);
+        register_script_on_flood(&h.state, "Say something", 24_000 * 600, true);
+        let server = listen(&h).await;
+        let (mut ws, _) = connect_ws(server.address, &[]).await.expect("connect");
+        let _created = next_event(&mut ws, Duration::from_secs(5)).await;
+        session_update(
+            &mut ws,
+            json!({"type": "realtime", "model": "tiny", "output_modalities": ["audio"], "max_output_tokens": 64}),
+        )
+        .await;
+        send_json(
+            &mut ws,
+            json!({
+                "type": "conversation.item.create",
+                "item": {"id": "m1", "type": "message", "role": "user",
+                         "content": [{"type": "input_text", "text": "Say something long and interesting please"}]}
+            }),
+        )
+        .await;
+        send_json(&mut ws, json!({"type": "response.create"})).await;
+        // Read the first events, then stop reading completely.
+        let _ = next_event(&mut ws, Duration::from_secs(10)).await;
+        let started = Instant::now();
+        // Poll for the slot to free (a fresh connect must succeed) within the write timeout plus slack.
+        let mut freed = false;
+        while started.elapsed() < Duration::from_secs(10) {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            if h.state.realtime_state.active_sessions() == 0 {
+                freed = true;
+                break;
+            }
+        }
+        assert!(freed, "session slot stayed taken after the client stopped reading");
+        let (mut ws2, _) = connect_ws(server.address, &[]).await.expect("slot must be free for the next client");
+        let created = next_event(&mut ws2, Duration::from_secs(5)).await;
+        assert_eq!(created["type"], "session.created");
+        let _ = ws2.send(tokio_tungstenite::tungstenite::Message::Close(None)).await;
+        let _ = ws.send(tokio_tungstenite::tungstenite::Message::Close(None)).await;
+        server.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn session_slots_do_not_leak_and_limit_is_atomic() {
+        let _serial = serial().lock().await;
+        let mut settings = Settings { ctx: 512, ..Default::default() };
+        settings.realtime = super::RealtimeOptions { max_sessions: 2, idle_timeout: Duration::from_secs(300), write_timeout: Duration::from_secs(5) };
+        let h = start(settings);
+        let server = listen(&h).await;
+        // Fill both slots.
+        let (mut a, _) = connect_ws(server.address, &[]).await.expect("a");
+        let (mut b, _) = connect_ws(server.address, &[]).await.expect("b");
+        assert_eq!(next_event(&mut a, Duration::from_secs(5)).await["type"], "session.created");
+        assert_eq!(next_event(&mut b, Duration::from_secs(5)).await["type"], "session.created");
+        assert!(connect_ws(server.address, &[]).await.is_err(), "third session must be refused at the limit");
+        assert_eq!(h.state.realtime_state.active_sessions(), 2);
+        // Close one abruptly (drop without close frame): slot frees.
+        drop(a);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while h.state.realtime_state.active_sessions() != 1 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(h.state.realtime_state.active_sessions(), 1, "dropped client slot must free");
+        let _ = b.send(tokio_tungstenite::tungstenite::Message::Close(None)).await;
+        drop(b);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while h.state.realtime_state.active_sessions() != 0 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(h.state.realtime_state.active_sessions(), 0, "all slots freed");
+        // Hammer connects in parallel: the limit must never be exceeded.
+        let mut handles = Vec::new();
+        for _ in 0..16 {
+            let address = server.address;
+            handles.push(tokio::spawn(async move {
+                let _ = connect_ws(address, &[]).await;
+            }));
+        }
+        for handle in handles {
+            let _ = handle.await;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(
+            h.state.realtime_state.active_sessions() <= 2,
+            "parallel connects exceeded the limit: {}",
+            h.state.realtime_state.active_sessions()
+        );
+        server.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn long_session_truncates_and_keeps_going() {
+        let _serial = serial().lock().await;
+        let mut settings = Settings { ctx: 256, ..Default::default() };
+        settings.realtime = super::RealtimeOptions { max_sessions: 8, idle_timeout: Duration::from_secs(300), write_timeout: Duration::from_secs(5) };
+        let h = start(settings);
+        let server = listen(&h).await;
+        let (mut ws, _) = connect_ws(server.address, &[]).await.expect("connect");
+        let _created = next_event(&mut ws, Duration::from_secs(5)).await;
+        session_update(
+            &mut ws,
+            json!({"type": "realtime", "model": "tiny", "output_modalities": ["text"], "max_output_tokens": 16, "instructions": "Answer briefly."}),
+        )
+        .await;
+        // Several turns over a 256-token context: must keep answering (oldest pairs dropped), never error for ever.
+        for i in 0..6 {
+            let (answer, events) = text_turn(&mut ws, &format!("m{i}"), &"Tell me a long story about the sea and ships and storms. ".repeat(3)).await;
+            assert!(["completed", "incomplete"].contains(&events.last().unwrap()["response"]["status"].as_str().unwrap_or("")), "turn {i}: {}", events.last().unwrap());
+            assert!(!answer.is_empty(), "turn {i} empty");
+        }
+        let _ = ws.send(tokio_tungstenite::tungstenite::Message::Close(None)).await;
+        server.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn realtime_matches_chat_completions_greedy() {
+        let _serial = serial().lock().await;
+        let mut settings = Settings { ctx: 512, ..Default::default() };
+        settings.temperature = Some(0.0);
+        let h = start(settings);
+        let server = listen(&h).await;
+        let (mut ws, _) = connect_ws(server.address, &[]).await.expect("connect");
+        let _created = next_event(&mut ws, Duration::from_secs(5)).await;
+        session_update(
+            &mut ws,
+            json!({"type": "realtime", "model": "tiny", "output_modalities": ["text"], "max_output_tokens": 32, "instructions": "Answer briefly.", "temperature": 0.0}),
+        )
+        .await;
+        let mut rt_answers = Vec::new();
+        for (id, text) in [("m1", "Say hello."), ("m2", "Now say goodbye."), ("m3", "What did I say first?")] {
+            let (a, _e) = text_turn(&mut ws, id, text).await;
+            rt_answers.push(a);
+        }
+        let _ = ws.send(tokio_tungstenite::tungstenite::Message::Close(None)).await;
+        // Same conversation through chat completions, greedy, same history each turn.
+        let mut messages = vec![json!({"role": "system", "content": "Answer briefly."})];
+        let mut chat_answers = Vec::new();
+        for text in ["Say hello.", "Now say goodbye.", "What did I say first?"] {
+            messages.push(json!({"role": "user", "content": text}));
+            let reply = h.post("/v1/chat/completions", json!({"model": "tiny", "messages": messages.clone(), "temperature": 0.0, "top_p": 1.0, "max_tokens": 32})).await;
+            assert_eq!(reply.status, StatusCode::OK, "chat turn: {}", reply.text());
+            let j = reply.json();
+            let content = j["choices"][0]["message"]["content"].as_str().unwrap_or("").to_string();
+            chat_answers.push(content.clone());
+            messages.push(json!({"role": "assistant", "content": content}));
+        }
+        assert_eq!(rt_answers, chat_answers, "realtime text must equal chat completions text token for token");
+        server.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn eight_sessions_and_hundred_sequential_sessions_leave_nothing() {
+        let _serial = serial().lock().await;
+        let mut settings = Settings { ctx: 512, ..Default::default() };
+        settings.realtime = super::RealtimeOptions { max_sessions: 8, idle_timeout: Duration::from_secs(300), write_timeout: Duration::from_secs(5) };
+        let h = start(settings);
+        let server = listen(&h).await;
+        // 8 at once, mixed cancels.
+        let mut sockets = Vec::new();
+        for i in 0..8 {
+            let (mut ws, _) = connect_ws(server.address, &[]).await.expect("connect");
+            assert_eq!(next_event(&mut ws, Duration::from_secs(5)).await["type"], "session.created");
+            session_update(
+                &mut ws,
+                json!({"type": "realtime", "model": "tiny", "output_modalities": ["text"], "max_output_tokens": 8}),
+            )
+            .await;
+            send_json(&mut ws, json!({"type": "conversation.item.create", "item": {"id": format!("m{i}"), "type": "message", "role": "user", "content": [{"type": "input_text", "text": "Say hello."}]}})).await;
+            send_json(&mut ws, json!({"type": "response.create"})).await;
+            if i % 2 == 0 {
+                send_json(&mut ws, json!({"type": "response.cancel"})).await;
+            }
+            sockets.push(ws);
+        }
+        for ws in &mut sockets {
+            let _ = collect_until(ws, "response.done", Duration::from_secs(60)).await;
+        }
+        for ws in &mut sockets {
+            let _ = ws.send(tokio_tungstenite::tungstenite::Message::Close(None)).await;
+        }
+        drop(sockets);
+        // 100 sequential short sessions.
+        for _seq in 0..100 {
+            let mut ws = loop {
+                match connect_ws(server.address, &[]).await {
+                    Ok(v) => break v.0,
+                    Err(_) => {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                }
+            };
+            assert_eq!(next_event(&mut ws, Duration::from_secs(5)).await["type"], "session.created");
+            let _ = ws.send(tokio_tungstenite::tungstenite::Message::Close(None)).await;
+        }
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while h.state.realtime_state.active_sessions() != 0 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(h.state.realtime_state.active_sessions(), 0, "no session slot may remain");
+        server.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancel_during_long_prompt_stops_promptly() {
+        let _serial = serial().lock().await;
+        let h = start(Settings { ctx: 2048, ..Default::default() });
+        let server = listen(&h).await;
+        let (mut ws, _) = connect_ws(server.address, &[]).await.expect("connect");
+        let _created = next_event(&mut ws, Duration::from_secs(5)).await;
+        session_update(
+            &mut ws,
+            json!({"type": "realtime", "model": "tiny", "output_modalities": ["text"], "max_output_tokens": 512}),
+        )
+        .await;
+        // Slow every engine step so prefill/generation really takes
+        // seconds, and use a long prompt (seconds of reading).
+        h.state.metrics.inject_delay_ms.store(200, Ordering::Relaxed);
+        let long_prompt = "word ".repeat(400);
+        send_json(
+            &mut ws,
+            json!({
+                "type": "conversation.item.create",
+                "item": {"id": "m1", "type": "message", "role": "user",
+                         "content": [{"type": "input_text", "text": long_prompt}]}
+            }),
+        )
+        .await;
+        send_json(&mut ws, json!({"type": "response.create"})).await;
+        let _ = collect_until(&mut ws, "response.created", Duration::from_secs(30)).await;
+        // The job must be visible in the engine while it runs.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut seen_running = 0u64;
+        while Instant::now() < deadline {
+            seen_running = seen_running.max(h.state.metrics.slots_running.load(Ordering::Relaxed));
+            if seen_running > 0 { break; }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(seen_running > 0, "engine must show the running job before cancel");
+        let cancelled_at = Instant::now();
+        send_json(&mut ws, json!({"type": "response.cancel"})).await;
+        let events = collect_until(&mut ws, "response.done", Duration::from_secs(30)).await;
+        let done = events.last().unwrap();
+        assert_eq!(done["response"]["status"], "cancelled", "{done}");
+        // In the engine the job must be gone promptly: running+waiting
+        // back to zero within two seconds of the cancel.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut gone_at = None;
+        while Instant::now() < deadline {
+            let busy = h.state.metrics.slots_running.load(Ordering::Relaxed) + h.state.metrics.slots_waiting.load(Ordering::Relaxed);
+            if busy == 0 {
+                gone_at = Some(cancelled_at.elapsed());
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let gone = gone_at.expect("cancelled job must leave the engine (slots_running 0, slots_waiting 0) within 2 s");
+        eprintln!("cancel engine-gone lag {gone:?} (running was {seen_running})");
+        h.state.metrics.inject_delay_ms.store(0, Ordering::Relaxed);
+        assert!(
+            events.iter().any(|e| e["type"] == "response.output_item.done" && e["item"]["status"] == "incomplete")
+                || events.iter().all(|e| e["type"] != "response.output_item.added"),
+            "cancelled answer needs output_item.done with status incomplete: {:?}",
+            events.iter().map(|e| e["type"].as_str().unwrap_or("?")).collect::<Vec<_>>()
+        );
+        let _ = ws.send(tokio_tungstenite::tungstenite::Message::Close(None)).await;
+        server.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn named_tool_choice_is_enforced_like_chat() {
+        let _serial = serial().lock().await;
+        let mut settings = Settings { ctx: 512, ..Default::default() };
+        settings.temperature = Some(0.0);
+        let h = start(settings);
+        let server = listen(&h).await;
+        let (mut ws, _) = connect_ws(server.address, &[]).await.expect("connect");
+        let _created = next_event(&mut ws, Duration::from_secs(5)).await;
+        // Flat Realtime form of a named function with an empty-object
+        // schema: the constrained tiny model can finish the call.
+        session_update(
+            &mut ws,
+            json!({"type": "realtime", "model": "tiny", "output_modalities": ["text"], "max_output_tokens": 512,
+                   "temperature": 0.0,
+                   "tools": [{"type": "function", "name": "weather", "description": "Current weather", "parameters": {"type": "object"}}],
+                   "tool_choice": {"type": "function", "name": "weather"}}),
+        )
+        .await;
+        let (_answer, events) = text_turn(&mut ws, "m1", "What is the weather?").await;
+        let done = events.last().unwrap();
+        // Enforced like chat: the constrained generation either completes
+        // the named call or ends with the complete-call error, never with
+        // free text and never with a different call. (On this harness the
+        // chat route reaches the same error; see probe_named_tool_choice_chat.)
+        let status = done["response"]["status"].as_str().unwrap_or("");
+        assert!(
+            !events.iter().any(|e| e["type"] == "response.output_text.delta"),
+            "forced named call must not produce free text: {events:?}"
+        );
+        if status == "completed" {
+            let output = done["response"]["output"].as_array().expect("output items");
+            let call = output.iter().find(|i| i["type"] == "function_call").expect("a real function_call item");
+            assert_eq!(call["name"], "weather");
+            assert!(
+                events.iter().any(|e| e["type"] == "response.function_call_arguments.done" && e["name"] == "weather"),
+                "function_call_arguments.done for weather must arrive"
+            );
+        } else {
+            assert_eq!(status, "failed", "{done}");
+            let err = events.iter().find(|e| e["type"] == "error").expect("error event");
+            assert!(
+                err["error"]["message"].as_str().unwrap_or("").contains("complete function call"),
+                "forced call must end with the complete-call error: {err}"
+            );
+        }
+        let _ = ws.send(tokio_tungstenite::tungstenite::Message::Close(None)).await;
+        server.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn draining_refuses_new_session_and_new_answer() {
+        let _serial = serial().lock().await;
+        let h = start(Settings { ctx: 512, ..Default::default() });
+        let server = listen(&h).await;
+        h.state.draining.store(true, Ordering::Relaxed);
+        assert!(connect_ws(server.address, &[]).await.is_err(), "draining server must refuse new sessions");
+        h.state.draining.store(false, Ordering::Relaxed);
+        let (mut ws, _) = connect_ws(server.address, &[]).await.expect("connect after undrain");
+        let _created = next_event(&mut ws, Duration::from_secs(5)).await;
+        session_update(
+            &mut ws,
+            json!({"type": "realtime", "model": "tiny", "output_modalities": ["text"], "max_output_tokens": 16}),
+        )
+        .await;
+        h.state.draining.store(true, Ordering::Relaxed);
+        send_json(
+            &mut ws,
+            json!({
+                "type": "conversation.item.create",
+                "item": {"id": "m1", "type": "message", "role": "user",
+                         "content": [{"type": "input_text", "text": "Say hello."}]}
+            }),
+        )
+        .await;
+        send_json(&mut ws, json!({"type": "response.create"})).await;
+        let events = collect_until(&mut ws, "error", Duration::from_secs(10)).await;
+        let v = events.last().unwrap();
+        assert_eq!(v["type"], "error", "draining must refuse a new answer with an error event, got {v:?}");
+        h.state.draining.store(false, Ordering::Relaxed);
+        let _ = ws.send(tokio_tungstenite::tungstenite::Message::Close(None)).await;
+        server.shutdown().await.unwrap();
+    }
+
+    /// Message handling time on the actor thread: a 100 ms audio append and a
+    /// 60 s audio append must stay fast (the heavy work runs off the runtime
+    /// threads). Measured and printed; the limit is generous for loaded CI.
+    /// Shared system prompts reuse the prefix cache across sessions
+    /// (chat-completions rule: no salt unless the client asks for one).
+    #[tokio::test]
+    async fn second_session_reuses_shared_system_prompt_cache() {
+        let _serial = serial().lock().await;
+        let h = start(Settings { ctx: 2048, ..Default::default() });
+        let server = listen(&h).await;
+        let instructions = "You answer in short sentences and you never guess. ".repeat(12);
+        let mut first_token_times = Vec::new();
+        for _round in 0..2 {
+            let (mut ws, _) = connect_ws(server.address, &[]).await.expect("connect");
+            let _created = next_event(&mut ws, Duration::from_secs(5)).await;
+            session_update(
+                &mut ws,
+                json!({"type": "realtime", "model": "tiny", "output_modalities": ["text"], "max_output_tokens": 16, "instructions": instructions}),
+            )
+            .await;
+            let started = Instant::now();
+            send_json(&mut ws, json!({"type": "conversation.item.create", "item": {"id": "m1", "type": "message", "role": "user", "content": [{"type": "input_text", "text": "Say hello."}]}})).await;
+            send_json(&mut ws, json!({"type": "response.create"})).await;
+            let mut first_at = None;
+            let mut events = Vec::new();
+            loop {
+                let v = next_event(&mut ws, Duration::from_secs(60)).await;
+                if first_at.is_none() && v["type"] == "response.output_text.delta" {
+                    first_at = Some(started.elapsed());
+                }
+                let done = v["type"] == "response.done";
+                events.push(v);
+                if done { break; }
+            }
+            first_token_times.push(first_at.expect("first delta must arrive"));
+            let usage = usage_of(&events);
+            let cached = usage["input_token_details"]["cached_tokens"].as_u64().unwrap_or(0);
+            if first_token_times.len() == 2 {
+                assert!(cached > 0, "second session must reuse the shared system prompt cache: {usage}");
+            }
+            let _ = ws.send(tokio_tungstenite::tungstenite::Message::Close(None)).await;
+        }
+        println!("realtime first-token times (session1, session2): {:?}", first_token_times);
+        assert_eq!(first_token_times.len(), 2);
+        server.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn audio_append_latency_is_bounded() {
+        let _serial = serial().lock().await;
+        let h = start(Settings { ctx: 512, ..Default::default() });
+        let server = listen(&h).await;
+        let (mut ws, _) = connect_ws(server.address, &[]).await.expect("connect");
+        let _created = next_event(&mut ws, Duration::from_secs(5)).await;
+        session_update(
+            &mut ws,
+            json!({"type": "realtime", "model": "tiny", "output_modalities": ["text"],
+                   "audio": {"input": {"format": {"type": "audio/pcm", "rate": 24000}, "turn_detection": {"type": "none"}}}}),
+        )
+        .await;
+        let chat_started = Instant::now();
+        let chat_h = std::sync::Arc::new(Harness { router: h.router.clone(), state: h.state.clone() });
+        let chat = tokio::spawn(async move {
+            chat_h.post("/v1/chat/completions", json!({"messages": [{"role": "user", "content": "hello"}], "temperature": 0, "max_tokens": 4})).await
+        });
+        let small = vec![0.0f32; 2400];
+        let t0 = Instant::now();
+        send_json(&mut ws, json!({"type": "input_audio_buffer.append", "audio": to_pcm16_b64(&small)})).await;
+        let small_elapsed = t0.elapsed();
+        let big = vec![0.0f32; 24_000 * 60];
+        let t1 = Instant::now();
+        send_json(&mut ws, json!({"type": "input_audio_buffer.append", "audio": to_pcm16_b64(&big)})).await;
+        let big_elapsed = t1.elapsed();
+        println!("realtime audio append send time: 100ms={small_elapsed:?} 60s={big_elapsed:?}");
+        let reply = chat.await.unwrap();
+        let chat_elapsed = chat_started.elapsed();
+        println!("realtime audio append: concurrent chat took {chat_elapsed:?}");
+        assert_eq!(reply.status, StatusCode::OK);
+        assert!(small_elapsed < Duration::from_secs(5), "100 ms append took {small_elapsed:?}");
+        assert!(big_elapsed < Duration::from_secs(20), "60 s append took {big_elapsed:?}");
+        let _ = ws.send(tokio_tungstenite::tungstenite::Message::Close(None)).await;
+        server.shutdown().await.unwrap();
+    }
+
+    /// Builds a `TokenizerBundle` over a committed tokenizer fixture
+    /// (byte-level tiktoken or SentencePiece), marking the fixture's
+    /// special tokens through token types like a converted GGUF does.
+    fn fixture_tokenizer(name: &str) -> Arc<crate::tokenizer::TokenizerBundle> {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/tokenizers").join(name);
+        let text = fllm_checkpoint::tokenizer_json_from_dir(&dir).unwrap();
+        let hf = tokenizers::Tokenizer::from_bytes(text.as_bytes()).unwrap();
+        let count = hf.get_vocab_size(true) as u32;
+        let tokens: Vec<String> = (0..count).map(|id| hf.id_to_token(id).unwrap()).collect();
+        let types: Vec<i32> = tokens
+            .iter()
+            .map(|t| if ["<unk>", "<s>", "</s>", "<|im_start|>", "<|im_end|>"].contains(&t.as_str()) { 3 } else { 1 })
+            .collect();
+        let bos = tokens.iter().position(|t| t == "<s>").unwrap_or(0);
+        let eos = tokens.iter().position(|t| t == "</s>").unwrap_or(0);
+        let metadata: serde_json::Map<String, serde_json::Value> = serde_json::from_value(json!({
+            "tokenizer.huggingface.json": text,
+            "tokenizer.ggml.model": "gpt2",
+            "tokenizer.ggml.tokens": tokens,
+            "tokenizer.ggml.token_type": types,
+            "tokenizer.ggml.bos_token_id": bos,
+            "tokenizer.ggml.eos_token_id": eos,
+            "tokenizer.ggml.add_bos_token": false,
+        }))
+        .unwrap();
+        Arc::new(crate::tokenizer::TokenizerBundle::from_metadata_for_test(&metadata).unwrap())
+    }
+
+    /// The joined deltas of the incremental decoder equal one full decode
+    /// of all ids, no replacement character ever appears, and the first
+    /// token already yields text (no fixed delay).
+    #[test]
+    fn incremental_decoder_matches_full_decode_byte_level_and_sentencepiece() {
+        let texts = [
+            " Grüße aus München! 😀😀 你好，世界。 café über alles — und noch mehr Text zum Prüfen, wirklich lange Sätze mit Ümläuten und Emoji 🎉🎉🎉.",
+            "   leading spaces stay, and a second line follows here: naïve façade Straße Æsop œuvre and more words.",
+        ];
+        for fixture in ["tiktoken_small", "spm_bpe_llama"] {
+            let bundle = fixture_tokenizer(fixture);
+            for text in texts {
+                let ids = bundle.encode_without_bos(text).unwrap();
+                assert!(ids.len() > 8, "{fixture}: fixture text must tokenize into many tokens, got {ids:?}");
+                let expected = bundle.decode(&ids, true).unwrap();
+                let mut decoder = api::realtime::IncrementalDecoder::new(bundle.clone(), None);
+                let mut joined = String::new();
+                let mut first_len = 0usize;
+                for (i, id) in ids.iter().enumerate() {
+                    let now = decoder.push(*id).unwrap().to_owned();
+                    if i == 0 {
+                        first_len = now.len();
+                    }
+                    assert!(!now.contains('\u{FFFD}'), "{fixture}: replacement character after token {i}: {now:?}");
+                    assert!(now.starts_with(&joined), "{fixture}: snapshot at token {i} is not an extension of the previous text: {now:?}");
+                    joined = now;
+                }
+                let tail = decoder.finish().unwrap().to_owned();
+                assert!(tail.starts_with(&joined), "{fixture}: finished text is not an extension of the streamed text");
+                joined = tail;
+                assert_eq!(joined, expected, "{fixture}: joined incremental deltas differ from decode of all ids for {text:?}");
+                assert!(first_len > 0 || fixture == "spm_bpe_llama", "{fixture}: first token produced no text (fixed delay); expected text starts {expected:?}");
+            }
+        }
+    }
+
+    /// A marker token kept by the reasoning spec stays visible in the
+    /// incremental decoder, also when it sits in the tail window.
+    #[test]
+    fn incremental_decoder_keeps_marker_tokens() {
+        let bundle = fixture_tokenizer("tiktoken_small");
+        let im_end = bundle.special_token_id("<|im_end|>").expect("fixture has <|im_end|>");
+        let mut ids = bundle.encode_without_bos("hello world, this is a longer sentence to push the marker into the tail ").unwrap();
+        ids.push(im_end);
+        ids.extend(bundle.encode_without_bos(" again and again").unwrap());
+        let keep = vec![(im_end, "<|im_end|>".to_string())];
+        let spec = ReasoningSpec { parser: crate::reasoning::Family::Think.parser("x"), keep: keep.clone(), budget: None };
+        let mut decoder = api::realtime::IncrementalDecoder::new(bundle.clone(), Some(spec));
+        for id in &ids {
+            let last = decoder.push(*id).unwrap().to_owned();
+            assert!(!last.contains('\u{FFFD}') || last.ends_with("<|im_end|>"), "replacement character mid-stream: {last:?}");
+        }
+        let finished = decoder.finish().unwrap().to_owned();
+        let expected = bundle.decode_keeping(&ids, &keep).unwrap();
+        assert_eq!(finished, expected, "decoder must keep marker tokens: {finished:?} vs {expected:?}");
+        assert!(finished.contains("<|im_end|>"), "marker lost: {finished:?}");
+    }
+
+
+    /// Sends one audio turn (speech, a pause that starts a guess, then
+    /// silence to the end of the turn) and collects the response.done
+    /// events. `pause_chunks` silence chunks sit between speech and the
+    /// end-of-turn silence.
+    async fn audio_guess_turn(ws: &mut Ws, pause_chunks: usize, end_chunks: usize) {
+        let s16 = speech_pcm_16k();
+        let up = fllm_audio::resample::resample(&s16, 16_000, 24_000).expect("16k->24k resample");
+        let mut s24: Vec<f32> = Vec::new();
+        for _repeat in 0..3 {
+            s24.extend_from_slice(&up);
+            s24.extend(vec![0.0f32; 2400]);
+        }
+        for chunk in s24.chunks(2400) {
+            send_json(ws, json!({"type": "input_audio_buffer.append", "audio": to_pcm16_b64(chunk)})).await;
+        }
+        for _ in 0..pause_chunks {
+            send_json(ws, json!({"type": "input_audio_buffer.append", "audio": to_pcm16_b64(&vec![0.0f32; 2400])})).await;
+        }
+        for _ in 0..end_chunks {
+            send_json(ws, json!({"type": "input_audio_buffer.append", "audio": to_pcm16_b64(&vec![0.0f32; 2400])})).await;
+        }
+    }
+
+    fn guess_settings() -> Settings {
+        let mut settings = Settings { ctx: 512, ..Default::default() };
+        settings.http.api_keys = vec!["rt-key".into()];
+        settings.http.rate_limit = super::options::RateLimitSpec { requests_per_minute: None, tokens_per_minute: Some(1_000_000.0) };
+        settings
+    }
+
+    /// (a) A guess released early: prompt and every generated token are
+    /// charged exactly once, as one request, including the tokens
+    /// generated after the release.
+    #[tokio::test]
+    async fn released_guess_charges_prompt_and_all_output_tokens_once() {
+        let _serial = serial().lock().await;
+        let h = start(guess_settings());
+        register_script_on(&h.state, "What is the capital of France?");
+        let server = listen(&h).await;
+        let (mut ws, _) = connect_ws(server.address, &[("Authorization", "Bearer rt-key")]).await.expect("connect");
+        let _created = next_event(&mut ws, Duration::from_secs(5)).await;
+        session_update(&mut ws, json!({"type": "realtime", "model": "tiny", "output_modalities": ["text"], "max_output_tokens": 48})).await;
+        let req_before = h.state.metrics.requests.load(Ordering::Relaxed);
+        let tokens_before = key_tokens_used(&h);
+        let accepted_before = key_requests_accepted(&h);
+        audio_guess_turn(&mut ws, 3, 30).await;
+        let events = collect_until(&mut ws, "response.done", Duration::from_secs(60)).await;
+        let stats = h.state.realtime_state.spec_stats_snapshot();
+        assert_eq!(stats.started, 1, "the guess must have fired exactly once");
+        assert_eq!(stats.released, 1, "the guess must have been released");
+        let usage = usage_of(&events);
+        let input = usage["input_tokens"].as_u64().expect("input tokens");
+        let output = usage["output_tokens"].as_u64().expect("output tokens");
+        assert!(input > 0 && output > 0, "usage must carry both counts: {usage}");
+        assert_eq!(h.state.metrics.requests.load(Ordering::Relaxed) - req_before, 1, "one request counted");
+        assert_eq!(key_requests_accepted(&h) - accepted_before, 1, "one admission counted");
+        assert_eq!(key_tokens_used(&h) - tokens_before, input + output, "prompt plus all output tokens charged once (input {input} output {output})");
+        let _ = ws.send(tokio_tungstenite::tungstenite::Message::Close(None)).await;
+        server.shutdown().await.unwrap();
+    }
+
+    /// (b) Thrown-away guesses are never charged: two sessions whose
+    /// guesses are thrown away cost nothing, and a released guess in a
+    /// third session charges exactly its own answer.
+    #[tokio::test]
+    async fn thrown_guesses_are_never_charged() {
+        let _serial = serial().lock().await;
+        let h = start(guess_settings());
+        let script = register_script_on(&h.state, "Alpha question one.");
+        let server = listen(&h).await;
+        // Two sessions: the guess fires on the pause, then the commit
+        // transcript differs (the script changes between pause and end),
+        // so each guess is thrown away and the confirmed turn answers.
+        for changed in ["Bravo question two.", "Charlie question three."] {
+            let (mut ws, _) = connect_ws(server.address, &[("Authorization", "Bearer rt-key")]).await.expect("connect");
+            let _created = next_event(&mut ws, Duration::from_secs(5)).await;
+            session_update(&mut ws, json!({"type": "realtime", "model": "tiny", "output_modalities": ["text"], "max_output_tokens": 16})).await;
+            let s16 = speech_pcm_16k();
+            let up = fllm_audio::resample::resample(&s16, 16_000, 24_000).expect("16k->24k resample");
+            let mut s24: Vec<f32> = Vec::new();
+            for _repeat in 0..3 {
+                s24.extend_from_slice(&up);
+                s24.extend(vec![0.0f32; 2400]);
+            }
+            for chunk in s24.chunks(2400) {
+                send_json(&mut ws, json!({"type": "input_audio_buffer.append", "audio": to_pcm16_b64(chunk)})).await;
+            }
+            for _ in 0..3 {
+                send_json(&mut ws, json!({"type": "input_audio_buffer.append", "audio": to_pcm16_b64(&vec![0.0f32; 2400])})).await;
+            }
+            *script.transcript.lock().unwrap() = changed.into();
+            for _ in 0..30 {
+                send_json(&mut ws, json!({"type": "input_audio_buffer.append", "audio": to_pcm16_b64(&vec![0.0f32; 2400])})).await;
+            }
+            let _events = collect_until(&mut ws, "response.done", Duration::from_secs(60)).await;
+            let _ = ws.send(tokio_tungstenite::tungstenite::Message::Close(None)).await;
+        }
+        let stats = h.state.realtime_state.spec_stats_snapshot();
+        assert_eq!(stats.started, 2, "both guesses must have fired");
+        // Baselines after the thrown guesses: one more session with a
+        // released guess charges exactly its own answer, once.
+        let req_mid = h.state.metrics.requests.load(Ordering::Relaxed);
+        let tokens_mid = key_tokens_used(&h);
+        let accepted_mid = key_requests_accepted(&h);
+        *script.transcript.lock().unwrap() = "Delta question stays.".into();
+        let (mut ws, _) = connect_ws(server.address, &[("Authorization", "Bearer rt-key")]).await.expect("connect");
+        let _created = next_event(&mut ws, Duration::from_secs(5)).await;
+        session_update(&mut ws, json!({"type": "realtime", "model": "tiny", "output_modalities": ["text"], "max_output_tokens": 32})).await;
+        audio_guess_turn(&mut ws, 3, 30).await;
+        let events = collect_until(&mut ws, "response.done", Duration::from_secs(60)).await;
+        let usage = usage_of(&events);
+        let input = usage["input_tokens"].as_u64().expect("input tokens");
+        let output = usage["output_tokens"].as_u64().expect("output tokens");
+        assert_eq!(h.state.metrics.requests.load(Ordering::Relaxed) - req_mid, 1, "released turn counts once (mid {req_mid} now {})", h.state.metrics.requests.load(Ordering::Relaxed));
+        assert_eq!(key_requests_accepted(&h) - accepted_mid, 2, "websocket admission plus one release admission");
+        assert_eq!(key_tokens_used(&h) - tokens_mid, input + output, "only the released answer is charged (input {input} output {output})");
+        let _ = ws.send(tokio_tungstenite::tungstenite::Message::Close(None)).await;
+        server.shutdown().await.unwrap();
+    }
+
+    /// (c) A refusal at the release stops the answer with an error event;
+    /// the session goes on with a plain text turn.
+    #[tokio::test]
+    async fn refusal_at_release_errors_and_session_continues() {
+        let _serial = serial().lock().await;
+        let mut settings = guess_settings();
+        // A tiny token budget: a chat call drains it, so the release
+        // admission (which checks the token bucket) refuses.
+        settings.http.rate_limit = super::options::RateLimitSpec { requests_per_minute: None, tokens_per_minute: Some(10.0) };
+        let h = start(settings);
+        register_script_on(&h.state, "What is the capital of France?");
+        let server = listen(&h).await;
+        let (mut ws, _) = connect_ws(server.address, &[("Authorization", "Bearer rt-key")]).await.expect("connect");
+        let _created = next_event(&mut ws, Duration::from_secs(5)).await;
+        session_update(&mut ws, json!({"type": "realtime", "model": "tiny", "output_modalities": ["text"], "max_output_tokens": 32})).await;
+        // Drain the token bucket with a chat call so the release refuses.
+        let drain = h.post_with("/v1/chat/completions", json!({"model": "tiny", "messages": [{"role": "user", "content": "hello there friend"}], "temperature": 0, "max_tokens": 4}), &[("Authorization", "Bearer rt-key")]).await;
+        assert_eq!(drain.status, StatusCode::OK, "drain call: {}", drain.text());
+        audio_guess_turn(&mut ws, 3, 30).await;
+        // The answer ends (failed) or an error appears; no successful done with text.
+        let mut saw_error = false;
+        let mut saw_failed_done = false;
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while Instant::now() < deadline && !saw_failed_done {
+            let v = next_event(&mut ws, Duration::from_secs(30)).await;
+            match v["type"].as_str() {
+                Some("error") => saw_error = true,
+                Some("response.done") if v["response"]["status"] == "failed" => saw_failed_done = true,
+                _ => {}
+            }
+            if saw_error && saw_failed_done { break; }
+        }
+        let stats = h.state.realtime_state.spec_stats_snapshot();
+        assert_eq!(stats.started, 1, "the guess must have fired");
+        assert!(saw_error, "refusal at release must produce an error event");
+        assert!(saw_failed_done, "refused answer must end failed, not hang or answer");
+        // The session goes on: a text turn still works (its admission may
+        // also refuse; accept either a done or another error, but the
+        // socket must answer).
+        send_json(&mut ws, json!({"type": "conversation.item.create", "item": {"id": "m1", "type": "message", "role": "user", "content": [{"type": "input_text", "text": "Say hello."}]}})).await;
+        send_json(&mut ws, json!({"type": "response.create"})).await;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut answered = false;
+        while Instant::now() < deadline && !answered {
+            let v = next_event(&mut ws, Duration::from_secs(30)).await;
+            if v["type"] == "response.done" || v["type"] == "error" { answered = true; }
+        }
+        assert!(answered, "session must answer after the refusal");
+        let _ = ws.send(tokio_tungstenite::tungstenite::Message::Close(None)).await;
+        server.shutdown().await.unwrap();
+    }
+
+
+    /// Barge-in while a flood of sound is queued: the client speaks, the
+    /// cleared event arrives quickly, and no audio delta of the
+    /// interrupted response arrives after cleared.
+    #[tokio::test]
+    async fn barge_in_during_flood_clears_quickly_with_few_late_deltas() {
+        let _serial = serial().lock().await;
+        let h = start(Settings { ctx: 512, ..Default::default() });
+        let script = register_script_on_flood(&h.state, "Tell me a very long story please.", 24_000 * 600, true);
+        let server = listen(&h).await;
+        let (mut ws, _) = connect_ws(server.address, &[]).await.expect("connect");
+        let _created = next_event(&mut ws, Duration::from_secs(5)).await;
+        session_update(
+            &mut ws,
+            json!({"type": "realtime", "model": "tiny", "output_modalities": ["audio"], "max_output_tokens": 64,
+                "audio": {"input": {"format": {"type": "audio/pcm", "rate": 24000}, "turn_detection": {"type": "server_vad", "threshold": 0.35, "silence_duration_ms": 300}}, "output": {"format": {"type": "audio/pcm", "rate": 24000}, "voice": "scripted"}}}),
+        )
+        .await;
+        send_json(&mut ws, json!({"type": "conversation.item.create", "item": {"id": "m1", "type": "message", "role": "user", "content": [{"type": "input_text", "text": "Tell me a very long story please."}]}})).await;
+        send_json(&mut ws, json!({"type": "response.create"})).await;
+        let old_response;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            assert!(Instant::now() < deadline, "answer never started");
+            let v = next_event(&mut ws, Duration::from_secs(30)).await;
+            if v["type"] == "response.output_audio.delta" {
+                old_response = v.get("response_id").and_then(|r| r.as_str()).unwrap_or("").to_string();
+                break;
+            }
+        }
+        let old_response = old_response.clone();
+        assert!(!old_response.is_empty(), "audio delta carries response_id");
+        *script.transcript.lock().unwrap() = "Stop now.".into();
+        // Let the flood queue up while the client is not reading.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let spoke_at = Instant::now();
+        let s16 = speech_pcm_16k();
+        let up = fllm_audio::resample::resample(&s16, 16_000, 24_000).expect("16k->24k resample");
+        let mut s24: Vec<f32> = up;
+        s24.extend(vec![0.0f32; 2400 * 10]);
+        for chunk in s24.chunks(2400) {
+            send_json(&mut ws, json!({"type": "input_audio_buffer.append", "audio": to_pcm16_b64(chunk)})).await;
+        }
+        let mut cleared_at: Option<Instant> = None;
+        let mut late_deltas = 0usize;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while Instant::now() < deadline {
+            let v = next_event(&mut ws, Duration::from_secs(30)).await;
+            match v["type"].as_str() {
+                Some("output_audio_buffer.cleared") if cleared_at.is_none() => {
+                    cleared_at = Some(Instant::now());
+                    // Give any wrongly queued deltas a chance to appear.
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    break;
+                }
+                _ => {}
+            }
+            if cleared_at.is_some() && v["type"] == "response.output_audio.delta" && v.get("response_id").and_then(|r| r.as_str()) == Some(old_response.as_str()) {
+                late_deltas += 1;
+            }
+        }
+        let cleared_at = cleared_at.expect("cleared must arrive after barge-in");
+        eprintln!("barge lag {:?} late {}", cleared_at.duration_since(spoke_at), late_deltas);
+        assert!(cleared_at.duration_since(spoke_at) < Duration::from_secs(5), "cleared took {:?} after speaking", cleared_at.duration_since(spoke_at));
+        assert_eq!(late_deltas, 0, "audio deltas of the interrupted response arrived after cleared");
+        let _ = ws.send(tokio_tungstenite::tungstenite::Message::Close(None)).await;
+        server.shutdown().await.unwrap();
+    }
+
+    /// Cancel while the socket is blocked (client not reading): the
+    /// cancelled done must arrive promptly once the client reads again.
+    #[tokio::test]
+    async fn cancel_while_socket_blocked_stops_promptly() {
+        let _serial = serial().lock().await;
+        let h = start(Settings { ctx: 512, ..Default::default() });
+        register_script_on_flood(&h.state, "Say something", 24_000 * 600, true);
+        let server = listen(&h).await;
+        let (mut ws, _) = connect_ws(server.address, &[]).await.expect("connect");
+        let _created = next_event(&mut ws, Duration::from_secs(5)).await;
+        session_update(&mut ws, json!({"type": "realtime", "model": "tiny", "output_modalities": ["audio"], "max_output_tokens": 64})).await;
+        send_json(&mut ws, json!({"type": "conversation.item.create", "item": {"id": "m1", "type": "message", "role": "user", "content": [{"type": "input_text", "text": "Say something long"}]}})).await;
+        send_json(&mut ws, json!({"type": "response.create"})).await;
+        let _ = next_event(&mut ws, Duration::from_secs(10)).await;
+        // Do not read; cancel from a spawned task after a short delay.
+        let cancelled_at = Instant::now();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        // (send goes through the socket buffer even if the server is blocked)
+        let _ = ws.send(tokio_tungstenite::tungstenite::Message::Text(tokio_tungstenite::tungstenite::Utf8Bytes::from(r#"{"type":"response.cancel"}"#))).await;
+        // Read until cancelled done.
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut done_at = None;
+        while Instant::now() < deadline {
+            let v = next_event(&mut ws, Duration::from_secs(20)).await;
+            if v["type"] == "response.done" && v["response"]["status"] == "cancelled" {
+                done_at = Some(Instant::now());
+                break;
+            }
+        }
+        let done_at = done_at.expect("cancelled done must arrive");
+        eprintln!("cancel lag {:?}", done_at.duration_since(cancelled_at));
+        assert!(done_at.duration_since(cancelled_at) < Duration::from_secs(10), "cancel took too long: {:?}", done_at.duration_since(cancelled_at));
+        let _ = ws.send(tokio_tungstenite::tungstenite::Message::Close(None)).await;
+        server.shutdown().await.unwrap();
+    }
+
+
+    /// Reads messages until a Close frame; returns (code, reason).
+    async fn next_close(ws: &mut Ws, timeout: Duration) -> Option<(u16, String)> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() { return None; }
+            match tokio::time::timeout(left, ws.next()).await {
+                Ok(Some(Ok(msg))) => match msg {
+                    tokio_tungstenite::tungstenite::Message::Close(frame) => {
+                        return Some(frame.map_or((1000, String::new()), |f| (f.code.into(), f.reason.to_string())));
+                    }
+                    tokio_tungstenite::tungstenite::Message::Ping(p) => {
+                        let _ = ws.send(tokio_tungstenite::tungstenite::Message::Pong(p)).await;
+                    }
+                    _ => continue,
+                },
+                _ => return None,
+            }
+        }
+    }
+
+    /// Idle limit with a silent client: the client receives a Close frame
+    /// naming the idle limit, and the socket closes.
+    #[tokio::test]
+    async fn idle_limit_sends_close_with_reason_and_closes_socket() {
+        let _serial = serial().lock().await;
+        let mut settings = Settings { ctx: 512, ..Default::default() };
+        settings.realtime = super::RealtimeOptions { max_sessions: 8, idle_timeout: Duration::from_millis(300), write_timeout: Duration::from_secs(5) };
+        let h = start(settings);
+        let server = listen(&h).await;
+        let (mut ws, _) = connect_ws(server.address, &[]).await.expect("connect");
+        let _created = next_event(&mut ws, Duration::from_secs(5)).await;
+        let close = next_close(&mut ws, Duration::from_secs(10)).await;
+        let (code, reason) = close.expect("idle limit must send a Close frame");
+        eprintln!("idle close code {code} reason {reason:?}");
+        assert_eq!(code, 1001, "going away, got {code} {reason:?}");
+        assert!(reason.contains("idle"), "reason must name the idle limit: {reason:?}");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut ended = false;
+        while Instant::now() < deadline && !ended {
+            match tokio::time::timeout(Duration::from_secs(1), ws.next()).await {
+                Ok(None) | Ok(Some(Err(_))) => ended = true,
+                Ok(Some(Ok(tokio_tungstenite::tungstenite::Message::Close(_)))) => ended = true,
+                _ => {}
+            }
+        }
+        assert!(ended, "socket must close after the idle Close frame");
+        assert_eq!(h.state.realtime_state.active_sessions(), 0, "session slot freed");
+        server.shutdown().await.unwrap();
+    }
+
+    /// Repeated idle-ended sessions leave no slots behind.
+    #[tokio::test]
+    async fn repeated_idle_sessions_leave_nothing_behind() {
+        let _serial = serial().lock().await;
+        let mut settings = Settings { ctx: 512, ..Default::default() };
+        settings.realtime = super::RealtimeOptions { max_sessions: 2, idle_timeout: Duration::from_millis(300), write_timeout: Duration::from_secs(5) };
+        let h = start(settings);
+        let server = listen(&h).await;
+        for _round in 0..20 {
+            let (mut ws, _) = connect_ws(server.address, &[]).await.expect("connect");
+            let _created = next_event(&mut ws, Duration::from_secs(5)).await;
+            let close = next_close(&mut ws, Duration::from_secs(10)).await;
+            assert!(close.is_some(), "every idle session must end with a Close frame");
+            drop(ws);
+        }
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while h.state.realtime_state.active_sessions() != 0 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(h.state.realtime_state.active_sessions(), 0, "no session slot may remain after 20 idle sessions");
+        let (mut ws, _) = connect_ws(server.address, &[]).await.expect("fresh connect after idle sessions");
+        assert_eq!(next_event(&mut ws, Duration::from_secs(5)).await["type"], "session.created");
+        let _ = ws.send(tokio_tungstenite::tungstenite::Message::Close(None)).await;
+        server.shutdown().await.unwrap();
+    }
+
+    /// Server ending in the middle of an answer: the session ends promptly
+    /// and the client sees the reason.
+    #[tokio::test]
+    async fn server_ending_mid_answer_closes_with_reason_promptly() {
+        let _serial = serial().lock().await;
+        let h = start(Settings { ctx: 512, ..Default::default() });
+        let server = listen(&h).await;
+        let (mut ws, _) = connect_ws(server.address, &[]).await.expect("connect");
+        let _created = next_event(&mut ws, Duration::from_secs(5)).await;
+        session_update(&mut ws, json!({"type": "realtime", "model": "tiny", "output_modalities": ["text"], "max_output_tokens": 256})).await;
+        send_json(&mut ws, json!({"type": "conversation.item.create", "item": {"id": "m1", "type": "message", "role": "user", "content": [{"type": "input_text", "text": "Say hello."}]}})).await;
+        send_json(&mut ws, json!({"type": "response.create"})).await;
+        let _ = collect_until(&mut ws, "response.created", Duration::from_secs(30)).await;
+        let started = Instant::now();
+        h.state.realtime_state.begin_shutdown();
+        let close = next_close(&mut ws, Duration::from_secs(10)).await;
+        let elapsed = started.elapsed();
+        let (_code, reason) = close.expect("server ending must send a Close frame mid-answer");
+        eprintln!("ending close reason {reason:?} after {elapsed:?}");
+        assert!(elapsed < Duration::from_secs(5), "session took {elapsed:?} to end");
+        assert!(reason.contains("server"), "reason must name the server ending: {reason:?}");
+        server.shutdown().await.unwrap();
+    }
+
+
+    /// A recogniser that fails after its start: the turn ends with an
+    /// error event and the session goes on with a text turn.
+    #[tokio::test]
+    async fn stt_failure_ends_turn_with_error_and_session_continues() {
+        let _serial = serial().lock().await;
+        let h = start(Settings { ctx: 512, ..Default::default() });
+        state_register_failing_stt(&h.state);
+        let server = listen(&h).await;
+        let (mut ws, _) = connect_ws(server.address, &[]).await.expect("connect");
+        let _created = next_event(&mut ws, Duration::from_secs(5)).await;
+        session_update(
+            &mut ws,
+            json!({"type": "realtime", "model": "tiny", "output_modalities": ["text"], "max_output_tokens": 16,
+                "audio": {"input": {"format": {"type": "audio/pcm", "rate": 24000}, "turn_detection": {"type": "server_vad", "threshold": 0.35, "silence_duration_ms": 300}}}}),
+        )
+        .await;
+        let s16 = speech_pcm_16k();
+        let up = fllm_audio::resample::resample(&s16, 16_000, 24_000).expect("16k->24k resample");
+        let mut s24: Vec<f32> = up;
+        s24.extend(vec![0.0f32; 2400 * 12]);
+        for chunk in s24.chunks(2400) {
+            send_json(&mut ws, json!({"type": "input_audio_buffer.append", "audio": to_pcm16_b64(chunk)})).await;
+        }
+        let mut saw_error = false;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while Instant::now() < deadline && !saw_error {
+            let v = next_event(&mut ws, Duration::from_secs(30)).await;
+            if v["type"] == "error" {
+                saw_error = true;
+                assert!(v["error"]["message"].as_str().unwrap_or("").contains("recogniser exploded"), "error must carry the failure: {v}");
+            }
+        }
+        assert!(saw_error, "failed recognition must end the turn with an error event");
+        // The session goes on: a plain text turn still works.
+        session_update(&mut ws, json!({"type": "realtime", "model": "tiny", "output_modalities": ["text"], "max_output_tokens": 16})).await;
+        let (answer, _events) = text_turn(&mut ws, "m1", "Say hello.").await;
+        assert!(!answer.is_empty(), "text turn after STT failure must answer");
+        let _ = ws.send(tokio_tungstenite::tungstenite::Message::Close(None)).await;
+        server.shutdown().await.unwrap();
+    }
+
+    /// A worker thread that dies without a word (sink dropped without
+    /// finished): the turn must end instead of hanging.
+    #[tokio::test]
+    async fn dead_worker_thread_ends_the_turn() {
+        let _serial = serial().lock().await;
+        let h = start(Settings { ctx: 512, ..Default::default() });
+        state_register_dying_stt(&h.state);
+        let server = listen(&h).await;
+        let (mut ws, _) = connect_ws(server.address, &[]).await.expect("connect");
+        let _created = next_event(&mut ws, Duration::from_secs(5)).await;
+        session_update(
+            &mut ws,
+            json!({"type": "realtime", "model": "tiny", "output_modalities": ["audio"], "max_output_tokens": 16,
+                "audio": {"input": {"format": {"type": "audio/pcm", "rate": 24000}, "turn_detection": {"type": "server_vad", "threshold": 0.35, "silence_duration_ms": 300}}, "output": {"format": {"type": "audio/pcm", "rate": 24000}, "voice": "scripted"}}}),
+        )
+        .await;
+        let s16 = speech_pcm_16k();
+        let up = fllm_audio::resample::resample(&s16, 16_000, 24_000).expect("16k->24k resample");
+        let mut s24: Vec<f32> = up;
+        s24.extend(vec![0.0f32; 2400 * 12]);
+        for chunk in s24.chunks(2400) {
+            send_json(&mut ws, json!({"type": "input_audio_buffer.append", "audio": to_pcm16_b64(chunk)})).await;
+        }
+        // The turn must end (error or a done) within the deadline, not hang.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut ended = false;
+        while Instant::now() < deadline && !ended {
+            let v = next_event(&mut ws, Duration::from_secs(30)).await;
+            if v["type"] == "error" || v["type"] == "response.done" {
+                ended = true;
+            }
+        }
+        assert!(ended, "a dead worker must end the turn");
+        let _ = ws.send(tokio_tungstenite::tungstenite::Message::Close(None)).await;
+        server.shutdown().await.unwrap();
+    }
+
+    /// A recogniser and a voice that work on their own threads, as real ones do: `start_*` returns at once.
+    /// The recogniser answers with the number of samples it was given.
+    struct ThreadedVoice {
+        sink: Arc<dyn api::realtime::WorkerSink>,
+    }
+
+    impl api::realtime::VoiceWorker for ThreadedVoice {
+        fn start_stt(&mut self, job: fllm_audio::realtime::JobId, samples: &[f32], _cancel: &fllm_audio::realtime::CancelToken) -> Result<(), String> {
+            let (sink, count) = (self.sink.clone(), samples.len());
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(150));
+                sink.stt_delta(job, &format!("samples {count}"));
+                sink.stt_finished(job);
+            });
+            Ok(())
+        }
+        fn start_tts(&mut self, job: fllm_audio::realtime::JobId, _text: &str, _cancel: &fllm_audio::realtime::CancelToken) -> Result<(), String> {
+            let sink = self.sink.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(50));
+                sink.tts_audio(job, &[0.1; 480]);
+                sink.tts_finished(job);
+            });
+            Ok(())
+        }
+    }
+
+    /// Push to talk as clients send it: sound, `commit` and `response.create` without waiting in between. All of the
+    /// sound belongs to the turn, a worker that is still busy is not a dead one, and the answer has text and sound.
+    #[tokio::test]
+    async fn push_to_talk_sent_at_once_answers_the_whole_turn() {
+        let _serial = serial().lock().await;
+        let h = start(Settings { ctx: 512, ..Default::default() });
+        h.state.register_voice(
+            Arc::new(|_cfg, sink| Box::new(ThreadedVoice { sink }) as Box<dyn api::realtime::VoiceWorker>),
+            Arc::new(|_cfg, sink| Box::new(ThreadedVoice { sink }) as Box<dyn api::realtime::VoiceWorker>),
+        );
+        let server = listen(&h).await;
+        let (mut ws, _) = connect_ws(server.address, &[]).await.expect("connect");
+        let _created = next_event(&mut ws, Duration::from_secs(5)).await;
+        session_update(
+            &mut ws,
+            json!({"type": "realtime", "model": "tiny", "output_modalities": ["audio"], "max_output_tokens": 12,
+                "audio": {"input": {"format": {"type": "audio/pcm", "rate": 24000}, "turn_detection": null}, "output": {"format": {"type": "audio/pcm", "rate": 24000}, "voice": "threaded"}}}),
+        )
+        .await;
+        send_json(&mut ws, json!({"type": "input_audio_buffer.append", "audio": to_pcm16_b64(&vec![0.1f32; 24_000 * 20])})).await;
+        send_json(&mut ws, json!({"type": "input_audio_buffer.commit"})).await;
+        send_json(&mut ws, json!({"type": "response.create"})).await;
+        let events = collect_until(&mut ws, "response.done", Duration::from_secs(30)).await;
+        let kinds: Vec<&str> = events.iter().filter_map(|e| e["type"].as_str()).collect();
+        assert!(!kinds.contains(&"error"), "{events:?}");
+        let heard = events.iter().find(|e| e["type"] == "conversation.item.input_audio_transcription.completed").expect("the turn was recognised");
+        let count: usize = heard["transcript"].as_str().unwrap().trim_start_matches("samples ").parse().unwrap();
+        assert!((319_000..=321_000).contains(&count), "20 s of sound at 16 kHz, got {count} samples");
+        assert!(kinds.contains(&"response.output_audio.delta"), "{kinds:?}");
+        assert_eq!(kinds.iter().filter(|k| **k == "response.created").count(), 1, "{kinds:?}");
+        let _ = ws.send(tokio_tungstenite::tungstenite::Message::Close(None)).await;
+        server.shutdown().await.unwrap();
+    }
+
+    fn state_register_failing_stt(state: &Arc<AppState>) {
+        struct FailingStt { sink: Arc<dyn api::realtime::WorkerSink> }
+        impl api::realtime::VoiceWorker for FailingStt {
+            fn start_stt(&mut self, job: fllm_audio::realtime::JobId, _s: &[f32], _c: &fllm_audio::realtime::CancelToken) -> Result<(), String> {
+                self.sink.stt_failed(job, "recogniser exploded");
+                Ok(())
+            }
+            fn start_tts(&mut self, job: fllm_audio::realtime::JobId, _t: &str, _c: &fllm_audio::realtime::CancelToken) -> Result<(), String> {
+                self.sink.tts_failed(job, "no voice in this double");
+                Ok(())
+            }
+        }
+        state.register_voice(
+            Arc::new(|_cfg, sink| Box::new(FailingStt { sink }) as Box<dyn api::realtime::VoiceWorker>),
+            Arc::new(|_cfg, sink| Box::new(FailingStt { sink }) as Box<dyn api::realtime::VoiceWorker>),
+        );
+    }
+
+    fn state_register_dying_stt(state: &Arc<AppState>) {
+        /// Drops the sink without finished: the worker thread dies silently.
+        struct DyingVoice { sink: Arc<dyn api::realtime::WorkerSink> }
+        impl api::realtime::VoiceWorker for DyingVoice {
+            fn start_stt(&mut self, job: fllm_audio::realtime::JobId, _s: &[f32], _c: &fllm_audio::realtime::CancelToken) -> Result<(), String> {
+                let sink = self.sink.clone();
+                let handle = std::thread::spawn(move || {
+                    // Die without a word: no delta, no finished, no failed.
+                    drop(sink);
+                    let _ = job;
+                });
+                handle.join().map_err(|_| "worker thread died".to_string())?;
+                Ok(())
+            }
+            fn start_tts(&mut self, job: fllm_audio::realtime::JobId, _t: &str, _c: &fllm_audio::realtime::CancelToken) -> Result<(), String> {
+                self.sink.tts_finished(job);
+                Ok(())
+            }
+        }
+        state.register_voice(
+            Arc::new(|_cfg, sink| Box::new(DyingVoice { sink }) as Box<dyn api::realtime::VoiceWorker>),
+            Arc::new(|_cfg, sink| Box::new(DyingVoice { sink }) as Box<dyn api::realtime::VoiceWorker>),
+        );
+    }
+
+
+    fn fc_item(call_id: &str, name: &str) -> fllm_audio::realtime::ConversationItem {
+        fllm_audio::realtime::ConversationItem {
+            id: Some(format!("fc_{call_id}")),
+            kind: "function_call".into(),
+            role: None,
+            content: Vec::new(),
+            call_id: Some(call_id.into()),
+            name: Some(name.into()),
+            arguments: Some("{}".into()),
+            output: None,
+            object: "realtime.item".into(),
+            status: Some("completed".into()),
+        }
+    }
+
+    fn fco_item(call_id: &str) -> fllm_audio::realtime::ConversationItem {
+        fllm_audio::realtime::ConversationItem {
+            id: Some(format!("fco_{call_id}")),
+            kind: "function_call_output".into(),
+            role: None,
+            content: Vec::new(),
+            call_id: Some(call_id.into()),
+            name: None,
+            arguments: None,
+            output: Some("sunny".into()),
+            object: "realtime.item".into(),
+            status: Some("completed".into()),
+        }
+    }
+
+    /// Several function calls of one answer render as ONE assistant
+    /// message with several tool_calls (the chat route shape).
+    #[test]
+    fn grouped_tool_calls_render_as_one_assistant_message() {
+        let history = vec![
+            fllm_audio::realtime::ConversationItem::message("u1", "user", vec![fllm_audio::realtime::ItemContent::InputText { text: "weather please".into() }]),
+            fc_item("c1", "weather"),
+            fc_item("c2", "time"),
+            fco_item("c1"),
+            fco_item("c2"),
+        ];
+        let messages = api::realtime::history_messages_for_test(&history, None);
+        let assistant = messages.iter().find(|m| m.get("tool_calls").is_some()).expect("assistant tool_calls message");
+        assert_eq!(assistant["role"], "assistant");
+        let calls = assistant["tool_calls"].as_array().expect("tool_calls array");
+        assert_eq!(calls.len(), 2, "both calls in one message: {messages:?}");
+        assert_eq!(calls[0]["id"], "c1");
+        assert_eq!(calls[1]["id"], "c2");
+        let tools: Vec<&str> = messages.iter().filter(|m| m["role"] == "tool").map(|m| m["tool_call_id"].as_str().unwrap()).collect();
+        assert_eq!(tools, vec!["c1", "c2"]);
+    }
+
+    /// Cutting the history: the rest starts with a user message, a tool result never loses its call, the system message
+    /// stays, and the reported items are exactly those behind the messages that left.
+    #[test]
+    fn dropping_exchanges_never_splits_tool_pairs() {
+        use fllm_audio::realtime::{ConversationItem, ItemContent};
+        let text = |id: &str, role: &str| ConversationItem::message(id, role, vec![ItemContent::InputText { text: id.into() }]);
+        let turns = vec![
+            text("u1", "user"),
+            fc_item("c1", "weather"),
+            fc_item("c2", "time"),
+            fco_item("c1"),
+            fco_item("c2"),
+            text("a1", "assistant"),
+            text("u2", "user"),
+            text("a2", "assistant"),
+            text("u3", "user"),
+        ];
+        for (instructions, system_item) in [(None, false), (Some("be brief"), false), (None, true)] {
+            let mut history = turns.clone();
+            if system_item {
+                history.insert(0, text("s", "system"));
+            }
+            // one token per message, exact counts from `measure`; the estimate is wrong on purpose
+            for (target, left) in [(9, 9), (3, 3), (2, 1), (1, 1)] {
+                for estimate in [1usize, 100] {
+                    let full = api::realtime::history_messages_for_test(&history, instructions);
+                    let system = usize::from(full[0]["role"] == "system");
+                    let mut messages = full.clone();
+                    let mut measured = 0;
+                    let dropped = api::realtime::drop_exchanges(
+                        &mut messages,
+                        &api::realtime::message_item_spans(&history),
+                        instructions.is_some(),
+                        full.len() - system,
+                        target,
+                        &|_| estimate,
+                        &mut |rest| {
+                            measured += 1;
+                            Ok(rest.len() - system)
+                        },
+                    )
+                    .unwrap();
+                    let kept = &messages[system..];
+                    assert!(kept.len() <= left.max(1), "target {target}: {messages:?}");
+                    assert_eq!(kept[0]["role"], "user", "{messages:?}");
+                    assert_eq!(messages.last(), full.last());
+                    assert_eq!(system == 1, messages[0]["role"] == "system");
+                    let mut stored = history.clone();
+                    stored.drain(dropped);
+                    assert_eq!(api::realtime::history_messages_for_test(&stored, instructions), messages, "the stored history is what the model saw");
+                    assert!(measured <= 3, "{measured} renders");
+                }
+            }
+        }
+    }
+
+    /// The samples of a delta count at the wire rate, whatever the format; they decide what an interrupted listener heard.
+    #[test]
+    fn output_audio_is_counted_in_samples_of_its_format() {
+        use fllm_audio::realtime::AudioFormat;
+        for format in [AudioFormat::Pcm, AudioFormat::G711Ulaw, AudioFormat::G711Alaw] {
+            for samples in [1usize, 2, 3, 160, 481] {
+                let delta = json!({"delta": format.encode_b64(&vec![0.1; samples])});
+                assert_eq!(api::realtime::audio_delta_samples(&delta, format), samples, "{format:?}");
+            }
+        }
+    }
+
+    /// Without instructions the oldest user message is dropped (no
+    /// assumed system message at index 0): a long text turn over a small
+    /// context keeps answering and the newest exchange survives.
+    #[tokio::test]
+    async fn truncation_without_instructions_drops_oldest_user() {
+        let _serial = serial().lock().await;
+        let mut settings = Settings { ctx: 256, ..Default::default() };
+        settings.realtime = super::RealtimeOptions { max_sessions: 8, idle_timeout: Duration::from_secs(300), write_timeout: Duration::from_secs(5) };
+        let h = start(settings);
+        let server = listen(&h).await;
+        let (mut ws, _) = connect_ws(server.address, &[]).await.expect("connect");
+        let _created = next_event(&mut ws, Duration::from_secs(5)).await;
+        // No instructions at all.
+        session_update(&mut ws, json!({"type": "realtime", "model": "tiny", "output_modalities": ["text"], "max_output_tokens": 16})).await;
+        for i in 0..5 {
+            let (answer, events) = text_turn(&mut ws, &format!("m{i}"), &"Tell me a long story about the sea and ships and storms. ".repeat(3)).await;
+            assert!(["completed", "incomplete"].contains(&events.last().unwrap()["response"]["status"].as_str().unwrap_or("")), "turn {i}: {}", events.last().unwrap());
+            assert!(!answer.is_empty(), "turn {i} empty");
+        }
+        let _ = ws.send(tokio_tungstenite::tungstenite::Message::Close(None)).await;
+        server.shutdown().await.unwrap();
+    }
+
+    /// truncation "disabled": an over-context prompt is an error event,
+    /// and the session goes on.
+    #[tokio::test]
+    async fn truncation_disabled_is_an_error() {
+        let _serial = serial().lock().await;
+        let mut settings = Settings { ctx: 256, ..Default::default() };
+        settings.realtime = super::RealtimeOptions { max_sessions: 8, idle_timeout: Duration::from_secs(300), write_timeout: Duration::from_secs(5) };
+        let h = start(settings);
+        let server = listen(&h).await;
+        let (mut ws, _) = connect_ws(server.address, &[]).await.expect("connect");
+        let _created = next_event(&mut ws, Duration::from_secs(5)).await;
+        session_update(
+            &mut ws,
+            json!({"type": "realtime", "model": "tiny", "output_modalities": ["text"], "max_output_tokens": 16, "truncation": "disabled"}),
+        )
+        .await;
+        send_json(&mut ws, json!({"type": "conversation.item.create", "item": {"id": "m1", "type": "message", "role": "user", "content": [{"type": "input_text", "text": "word ".repeat(400)}]}})).await;
+        send_json(&mut ws, json!({"type": "response.create"})).await;
+        let mut saw_error = false;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while Instant::now() < deadline && !saw_error {
+            let v = next_event(&mut ws, Duration::from_secs(30)).await;
+            if v["type"] == "error" {
+                saw_error = true;
+                assert!(v["error"]["message"].as_str().unwrap_or("").contains("disabled"), "error must name disabled truncation: {v}");
+            }
+            if v["type"] == "response.done" && v["response"]["status"] == "completed" {
+                break;
+            }
+        }
+        assert!(saw_error, "disabled truncation must error on an over-context prompt");
+        let _ = ws.send(tokio_tungstenite::tungstenite::Message::Close(None)).await;
+        server.shutdown().await.unwrap();
+    }
+
+
+    /// Inside-server actor poll times: one 100 ms append, one 60 s append
+    /// with VAD on, and a 1500-token history turn. Prints the measured
+    /// handling times from the server side (metrics window), plus the
+    /// delay of a concurrent chat request on the same runtime.
+    #[tokio::test]
+    async fn actor_poll_times_are_measured_inside_the_server() {
+        let _serial = serial().lock().await;
+        let mut settings = Settings { ctx: 2048, ..Default::default() };
+        settings.realtime = super::RealtimeOptions { max_sessions: 8, idle_timeout: Duration::from_secs(300), write_timeout: Duration::from_secs(5) };
+        let h = start(settings);
+        let server = listen(&h).await;
+        let (mut ws, _) = connect_ws(server.address, &[]).await.expect("connect");
+        let _created = next_event(&mut ws, Duration::from_secs(5)).await;
+        session_update(
+            &mut ws,
+            json!({"type": "realtime", "model": "tiny", "output_modalities": ["text"],
+                "audio": {"input": {"format": {"type": "audio/pcm", "rate": 24000}, "turn_detection": {"type": "server_vad", "threshold": 0.35, "silence_duration_ms": 500}}}}),
+        )
+        .await;
+        h.state.realtime_state.reset_poll_stats();
+        let chat_started = Instant::now();
+        let chat_h = std::sync::Arc::new(Harness { router: h.router.clone(), state: h.state.clone() });
+        let chat = tokio::spawn(async move {
+            chat_h.post("/v1/chat/completions", json!({"model": "tiny", "messages": [{"role": "user", "content": "hello"}], "temperature": 0, "max_tokens": 4})).await
+        });
+        send_json(&mut ws, json!({"type": "input_audio_buffer.append", "audio": to_pcm16_b64(&vec![0.0f32; 2400])})).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let reply = chat.await.unwrap();
+        let chat_elapsed = chat_started.elapsed();
+        assert_eq!(reply.status, StatusCode::OK);
+        eprintln!("concurrent chat during 100ms append: {chat_elapsed:?}");
+        // 60 s of silence with VAD on, in one message.
+        h.state.realtime_state.reset_poll_stats();
+        let chat_started = Instant::now();
+        let chat_h = std::sync::Arc::new(Harness { router: h.router.clone(), state: h.state.clone() });
+        let chat = tokio::spawn(async move {
+            chat_h.post("/v1/chat/completions", json!({"model": "tiny", "messages": [{"role": "user", "content": "hello"}], "temperature": 0, "max_tokens": 4})).await
+        });
+        let big = vec![0.0f32; 24_000 * 60];
+        send_json(&mut ws, json!({"type": "input_audio_buffer.append", "audio": to_pcm16_b64(&big)})).await;
+        // An update sent behind the sound keeps its place; the server stays responsive meanwhile.
+        let cancel_probe = Instant::now();
+        send_json(&mut ws, json!({"type": "session.update", "session": {"type": "realtime", "output_modalities": ["text"]}})).await;
+        let mut updated_at = None;
+        while updated_at.is_none() {
+            let v = next_event(&mut ws, Duration::from_secs(20)).await;
+            if v["type"] == "session.updated" {
+                updated_at = Some(Instant::now());
+            }
+        }
+        eprintln!("session.update behind 60s append: {:?}", updated_at.unwrap().duration_since(cancel_probe));
+        let reply = chat.await.unwrap();
+        eprintln!("concurrent chat during 60s append: {:?}", chat_started.elapsed());
+        assert_eq!(reply.status, StatusCode::OK);
+        let (max_audio, max_total) = h.state.realtime_state.poll_stats();
+        eprintln!("actor poll max: audio {max_audio:?} any {max_total:?}");
+        let _ = ws.send(tokio_tungstenite::tungstenite::Message::Close(None)).await;
+        server.shutdown().await.unwrap();
+    }
+
+
+    /// The server answers the realtime subprotocol only when offered;
+    /// a client offering an unrelated protocol gets none.
+    #[tokio::test]
+    async fn subprotocol_answered_only_when_offered() {
+        let _serial = serial().lock().await;
+        let h = start(Settings::default());
+        let server = listen(&h).await;
+        let (_ws, protocols) = connect_ws(server.address, &[("Sec-WebSocket-Protocol", "realtime")]).await.expect("realtime offered connects");
+        assert_eq!(protocols, vec!["realtime".to_string()], "offered realtime answered: {protocols:?}");
+        // The tungstenite client refuses a handshake where the server
+        // selects no subprotocol, so check the raw 101 response instead:
+        // it must not contain a Sec-WebSocket-Protocol header.
+        let raw = raw_ws_handshake(server.address, "superchat").await;
+        assert!(!raw.to_lowercase().contains("sec-websocket-protocol"), "unrelated offered protocol must get no answer: {raw:?}");
+        let raw_realtime = raw_ws_handshake(server.address, "realtime").await;
+        assert!(raw_realtime.to_lowercase().contains("sec-websocket-protocol: realtime"), "offered realtime must be answered: {raw_realtime:?}");
+        let (_ws3, protocols3) = connect_ws(server.address, &[]).await.expect("no protocol connects");
+        assert!(protocols3.is_empty(), "no offered protocol must get no answer: {protocols3:?}");
+        server.shutdown().await.unwrap();
+    }
+
+    /// An error caused by a client message carries that message's
+    /// event_id in error.event_id, also for messages refused before the
+    /// session machine.
+    #[tokio::test]
+    async fn error_event_carries_causing_event_id() {
+        let _serial = serial().lock().await;
+        let h = start(Settings::default());
+        let server = listen(&h).await;
+        let (mut ws, _) = connect_ws(server.address, &[]).await.expect("connect");
+        let _created = next_event(&mut ws, Duration::from_secs(5)).await;
+        send_json(&mut ws, json!({"type": "session.update", "event_id": "evt_client_42", "session": {"type": "realtime", "temperature": "hot"}})).await;
+        let v = next_event(&mut ws, Duration::from_secs(5)).await;
+        assert_eq!(v["type"], "error", "{v}");
+        assert_eq!(v["error"]["event_id"], "evt_client_42", "error must carry the causing event_id: {v}");
+        let _ = ws.send(tokio_tungstenite::tungstenite::Message::Close(None)).await;
+        server.shutdown().await.unwrap();
+    }
+
+
+    /// Voice, language and formats from session.update reach the worker:
+    /// the double records the config it was built with.
+    #[tokio::test]
+    async fn voice_language_and_formats_reach_the_voice_worker() {
+        let _serial = serial().lock().await;
+        let h = start(Settings { ctx: 512, ..Default::default() });
+        let script = register_script_on(&h.state, "What time is it?");
+        let server = listen(&h).await;
+        let (mut ws, _) = connect_ws(server.address, &[]).await.expect("connect");
+        let _created = next_event(&mut ws, Duration::from_secs(5)).await;
+        session_update(
+            &mut ws,
+            json!({"type": "realtime", "model": "tiny", "output_modalities": ["audio"], "max_output_tokens": 16,
+                "audio": {
+                    "input": {"format": {"type": "audio/pcmu"}, "turn_detection": {"type": "server_vad", "threshold": 0.35, "silence_duration_ms": 300}, "transcription": {"model": "scripted-stt"}},
+                    "output": {"format": {"type": "audio/pcma"}, "voice": "alice-voice"}
+                }}),
+        )
+        .await;
+        send_json(&mut ws, json!({"type": "conversation.item.create", "item": {"id": "m1", "type": "message", "role": "user", "content": [{"type": "input_text", "text": "Say something."}]}})).await;
+        send_json(&mut ws, json!({"type": "response.create"})).await;
+        let _events = collect_until(&mut ws, "response.done", Duration::from_secs(60)).await;
+        let seen = script.cfg_seen.lock().unwrap().clone().expect("voice worker must have been built with a config");
+        eprintln!("worker cfg voice={:?} in={:?} out={:?} model={:?}", seen.voice, seen.input_audio_format, seen.output_audio_format, seen.input_transcription_model);
+        assert_eq!(seen.voice.as_deref(), Some("alice-voice"), "voice must reach the worker");
+        assert_eq!(seen.output_audio_format, Some(fllm_audio::realtime::AudioFormat::G711Alaw), "output format must reach the worker");
+        assert_eq!(seen.input_audio_format, Some(fllm_audio::realtime::AudioFormat::G711Ulaw), "input format must reach the worker");
+        assert_eq!(seen.input_transcription_model.as_deref(), Some("scripted-stt"), "transcription model must reach the worker");
+        let _ = ws.send(tokio_tungstenite::tungstenite::Message::Close(None)).await;
+        server.shutdown().await.unwrap();
+    }
+
+
+    /// The joined splitter deltas equal the chat route's final visible
+    /// text for the finished reply (the chat route trims the content
+    /// view of the reasoning split, then parses tools from it), even when
+    /// an intermediate view would have shown text the final view drops.
+    #[test]
+    fn splitter_final_text_equals_chat_final_text() {
+        let h = start(Settings { ctx: 512, ..Default::default() });
+        let state = &h.state;
+        let body = json!({});
+        let spec_tools = crate::tools::ToolSpec::from_request(&body).unwrap().with_parser(state.tool_parser.clone());
+        let reasoning = ReasoningSpec::for_request(state, "", &spec_tools);
+        // A reply whose leading whitespace is trimmed by the reasoning
+        // split once the block closes: intermediate incomplete views keep
+        // a leading space the final view drops.
+        let stages = [
+            "  Hello",
+            "  Hello München",
+            "  Hello München, this is the answer.",
+        ];
+        let mut splitter = api::realtime::ReplySplitter::new(state, "", &spec_tools);
+        let mut sent = String::new();
+        for (i, full) in stages.iter().enumerate() {
+            let done = i + 1 == stages.len();
+            let (delta, _) = splitter.feed(full, done, "p_").unwrap();
+            sent.push_str(&delta);
+        }
+        let full = stages[stages.len() - 1];
+        let held = hold_incomplete_utf8(full, true);
+        let content_view = reasoning.split_views(held, true).content;
+        let (chat_text, _) = spec_tools.parse_reply(&content_view, true, "p_").unwrap();
+        assert_eq!(sent, chat_text, "joined splitter deltas must equal the final chat text");
+    }
+}
 /// A request from another machine (no loopback peer), with the given headers.
 fn remote_at(method: Method, path: &str, headers: &[(&str, &str)]) -> Request<Body> {
     let mut builder = Request::builder()

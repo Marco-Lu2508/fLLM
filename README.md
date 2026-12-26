@@ -134,9 +134,8 @@ models shown on artificialanalysis.ai (2026-10-13 snapshot, statuses updated 202
 supported) is in the same file; the checklist against vLLM and SGLang
 architecture names is in [docs/model-coverage-vllm.md](docs/model-coverage-vllm.md).
 
-Image and video input: Qwen2-VL, Qwen2.5-VL and Qwen3-VL run their vision tower in Rust (checked against `transformers` on tiny
-random checkpoints, see [docs/vision-audio.md](docs/vision-audio.md)), and `--mmproj` loads a SigLIP/Idefics3 projector (SmolVLM). Other vision families, audio and
-speech are not supported; for multimodal checkpoints only the text model is converted.
+Image and video input: Qwen2-VL, Qwen2.5-VL, Qwen3-VL, Qwen3.5/3.6 and Qwen3.8-Flash-Next run their vision tower in Rust (checked against `transformers` on tiny
+random checkpoints, see [docs/vision-audio.md](docs/vision-audio.md)), and `--mmproj` loads a SigLIP/Idefics3 projector (SmolVLM) or a `qwen3vl_merger` tower for Qwen3.5/3.6 and Flash-Next. Other vision families and audio are not supported.
 
 ### Run and serve
 
@@ -193,7 +192,7 @@ Image generation: `/v1/images/generations` runs real **`Tongyi-MAI/Z-Image-Turbo
 
 Video generation: `/v1/videos/generations` runs **Wan2.1** T2V (1.3B, 14B), **Wan2.2** TI2V 5B (text or a start picture) and A14B in pure Rust, from a diffusers directory or a single `.safetensors` / `.gguf` transformer, with LoRA, step cache, progress and cancel; see [docs/server-api.md](docs/server-api.md#post-v1videosgenerations). Which of them ran as real models on a GPU is in [docs/colab-t4-2026-12.md](docs/colab-t4-2026-12.md#6-video-generation).
 
-Not provided: realtime in the server yet (the `fllm-audio` crate has the protocol state machine and the engine's `RealtimeStt` adapter over Qwen3-ASR, see [docs/audio.md](docs/audio.md)), moderation, Assistants, fine-tuning and runtime LoRA switching. Speech-to-text runs on Qwen3-ASR checkpoints (`Qwen/Qwen3-ASR-0.6B` or the 1.7B size, from the Hub checkpoint or with the llama.cpp mmproj): `/v1/audio/transcriptions` decodes WAV, FLAC, MP3, OGG (Vorbis/Opus), MP4/M4A and WebM/Matroska (Opus), cuts long recordings at VAD pauses and answers with real text; `/v1/audio/translations` answers 501 (the model is not trained to translate); models without an audio tower keep the clear 501.
+Not provided: voice output in the server yet (see `/v1/realtime` in [docs/audio.md](docs/audio.md)), moderation, Assistants, fine-tuning and runtime LoRA switching. Speech-to-text runs on Qwen3-ASR checkpoints (`Qwen/Qwen3-ASR-0.6B` or the 1.7B size, from the Hub checkpoint or with the llama.cpp mmproj): `/v1/audio/transcriptions` decodes WAV, FLAC, MP3, OGG (Vorbis/Opus), MP4/M4A and WebM/Matroska (Opus), cuts long recordings at VAD pauses and answers with real text; `/v1/audio/translations` answers 501 (the model is not trained to translate); models without an audio tower keep the clear 501.
 
 ### Quantization and conversion
 

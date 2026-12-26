@@ -1,6 +1,6 @@
 # Audio: the `fllm-audio` crate (front end, codec, VAD, echo, Realtime protocol)
 
-`rust/audio` (package `fllm-audio`, Apache-2.0) is a separate workspace member so audio work builds and tests without the engine crate. It does **not** depend on `fllm-engine`, and the engine depends on it: Qwen3-ASR transcription (`rust/engine/src/asr/`, the `/v1/audio/transcriptions` and `/v1/audio/translations` routes and the `RealtimeStt` adapter) uses this crate's WAV reader, Kaiser resampler, Qwen3-ASR mel frontend and native Silero VAD. There is still no WebSocket route in the server; the realtime section below is the protocol state machine those routes will consume. What the engine does with audio is stated plainly in [`docs/vision-audio.md`](vision-audio.md).
+`rust/audio` (package `fllm-audio`, Apache-2.0) is a separate workspace member so audio work builds and tests without the engine crate. It does **not** depend on `fllm-engine`; the engine depends on it: Qwen3-ASR transcription (`rust/engine/src/asr/`) uses its WAV reader, resampler, mel front end and Silero VAD, and the WebSocket route described below uses its session machine. There is no microphone or speaker code. What the engine does with audio files is in [`docs/vision-audio.md`](vision-audio.md).
 
 ## What exists
 
@@ -142,9 +142,151 @@ at load 14 gave tower 72-123 ms, transformer 14-32 ms, upsample
 8-10 ms, final 1-5 ms, quantizer 1-2 ms, pre-conv 1 ms (noisy under
 load; the ordering is unchanged, the tower is still the gap).
 
+## The server route: `GET /v1/realtime`
+
+The engine serves the OpenAI Realtime protocol over one WebSocket per
+conversation (`rust/engine/src/server/api/realtime.rs`). The pure session
+machine above owns turns, barge-in, truncation and guess-early; the route
+owns the socket, authentication, session limits, ping/idle handling,
+backpressure, clean close at server shutdown, and latency metrics
+(`fllm_realtime_latency_token_seconds`, `_sound_seconds`, `_e2e_seconds`
+histograms plus session/turn/interruption counters on `/metrics`).
+
+No event is dropped silently. Queues apply backpressure to the producers;
+the actor never waits for the socket, client messages are handled ahead
+of worker output, and on interruption queued-but-unsent audio of the
+interrupted response is removed before `output_audio_buffer.cleared`.
+A client that stops reading is closed once one send blocks longer than
+`--realtime-write-timeout` (default 10 s) and its session slot frees.
+Sessions end with a Close frame naming the reason (idle timeout, server
+ending, client too slow, message too large).
+
+The language model runs on the engine's own scheduler: each turn renders
+the session history with the model's chat template and submits to the same
+worker queue and admission semaphore as chat completions. Sessions share
+the prefix cache like chat completions; a client `cache_salt` (session
+field, same rule as chat completions) isolates one session's blocks. The
+second turn's prompt extends the first, so the prefix cache reuses all but
+the new tail (the route test `text_session_two_turns_and_prefix_reuse`
+asserts the cached tokens of the second turn).
+Instructions, tools and tool results, `temperature` and
+`max_output_tokens` from the session config are honoured.
+
+Charging: every answer (including a released guess) passes the key's
+rate limiter at admission (`--rate-limit` requests per minute) and is
+charged its prompt and generated tokens to the key and counted once. A
+guess that is thrown away never appears as a user request and is not
+charged; it still costs computing time. A released guess is charged once
+at release, including the tokens generated so far; later tokens charge as
+they are generated.
+
+A long conversation keeps working: when the rendered prompt would exceed
+the context, the oldest items are dropped (tool call and result together;
+`truncation: "disabled"` makes an over-context prompt an error,
+`{"retention_ratio": r}` keeps the newest r of the budget). The stored
+history is trimmed to the items the model actually saw. `response.done` carries the final output
+items and token usage (with cached tokens). A cancelled answer ends
+`cancelled` (reason `client_cancelled` or `turn_detected`) and a length
+cut ends `incomplete` (reason `max_output_tokens`); both close their
+output items as `incomplete`.
+
+Sound does not work on this route yet. No recogniser or voice is
+registered in the server binary, so a session that asks for sound gets a
+clear `error` event; text-only sessions (`output_modalities: ["text"]`)
+work completely with any text model. The plug-in surface
+(`AppState::register_voice` with `VoiceWorker` factories, in
+`rust/engine/src/server/api/realtime.rs`) is exercised by test doubles
+only. A worker returns from `start_*` at once and works on a thread of
+its own; a job whose thread ends without a result ends with an error.
+Client messages keep their order: a `commit` or `session.update` sent
+behind a long append applies after all of its sound, and only
+`response.cancel` and `output_audio_buffer.clear` overtake it.
+`response.create` sent together with a `commit` (push to talk) starts
+the answer when the text of that turn is there. There are no `--asr-model` / `--tts-model` flags.
+`serve` accepts `--realtime-max-sessions` (default 8),
+`--realtime-idle-timeout` (default 300 s) and `--realtime-write-timeout`
+(default 10 s).
+
+Authentication is the server's usual one, plus the browser form: browsers
+cannot set `Authorization` on a WebSocket, so on `GET /v1/realtime` with
+an upgrade header the key may ride in the `Sec-WebSocket-Protocol` header
+as `openai-insecure-api-key.<key>` (the header form
+`Authorization: Bearer <key>` / `x-api-key` works as everywhere else).
+The server answers with the protocol `realtime` only when the client
+offered it, never with the key form.
+Cross-origin browser connects need the origin in `--cors-origins`, like
+every other route; a page this server itself serves (Origin equal to
+Host, addressed by localhost or an IP) always works.
+
+### Supported events and fields
+
+Client events: `session.update`, `input_audio_buffer.append`,
+`input_audio_buffer.commit`, `input_audio_buffer.clear`,
+`output_audio_buffer.clear`, `response.create` (with `response`:
+`instructions`, `output_modalities`, `max_output_tokens`, `tools`,
+`tool_choice` including the flat named-function form, `input`,
+`conversation: "none"`, `audio.output` voice/format fields are parsed and
+the output format follows the session), `response.cancel`,
+`conversation.item.create`, `conversation.item.delete`,
+`conversation.item.truncate`, `conversation.item.retrieve`.
+Refused with an `error` event: `response.truncate` (not in the API) and
+any unknown event type. Error events carry the causing client message's
+id in `error.event_id`.
+
+Session fields: `type`, `model`, `output_modalities`, `instructions`,
+`voice`, `audio` (input/output format, turn detection, transcription
+model), `input_audio_format` / `output_audio_format` (old form),
+`input_audio_transcription_model` (old form), `turn_detection` (old
+form), `tools`, `tool_choice`, `temperature`, `max_output_tokens`,
+`truncation`. Extensions: `cache_salt`, `speculative_turns`,
+`speculative_pause_ms`. Refused with an `error` event (never silently
+ignored): unknown fields, wrong-typed values, unsupported modalities,
+formats, tool types, MCP tools, `prompt`, `reasoning`, `tracing`,
+`include`, `parallel_tool_calls`, `audio.input.noise_reduction`,
+`turn_detection.idle_timeout_ms` / `eagerness`, and
+`truncation.token_limits.post_instructions`.
+
+### Example client (official `openai` package)
+
+```python
+import asyncio
+from openai import AsyncOpenAI
+
+async def main() -> None:
+    client = AsyncOpenAI(base_url="http://127.0.0.1:8000/v1", api_key="fllm-test")
+    async with client.realtime.connect(model="tiny") as conn:
+        await conn.session.update(session={
+            "type": "realtime", "model": "tiny",
+            "output_modalities": ["text"], "max_output_tokens": 64,
+            "instructions": "Answer in at most five words.",
+        })
+        await conn.conversation.item.create(item={
+            "id": "u1", "type": "message", "role": "user",
+            "content": [{"type": "input_text", "text": "Say hello."}],
+        })
+        await conn.response.create()
+        async for event in conn:
+            if event.type == "response.output_text.delta":
+                print(event.delta, end="", flush=True)
+            if event.type == "response.done":
+                break
+
+asyncio.run(main())
+```
+
+`scripts/test_realtime_official_client.py` runs this shape end to end
+(text turns, tools accepted, cancel, two sessions at once, browser
+subprotocol key, audio-error when no voice is registered) and validates
+every server event against the client's pydantic union.
+`scripts/verify_realtime_events.py` does the same for the crate's sample
+events.
+
 ## What does not exist yet
 
-- No WebSocket server route yet: `RealtimeStt` in the engine implements `SpeechToText` over the Qwen3-ASR tower, but nothing serves `/v1/realtime` until the realtime route lands. The fakes in `realtime` tests must never be used by a server.
+- Sound on `/v1/realtime`: no recogniser or voice implementation is
+  registered in the server binary yet (separate work). The route
+  compiles and tests against scripted doubles that live only in tests,
+  and answers sessions that ask for sound with a clear `error` event.
 - Encoder streaming is exact for chunk multiples of the 1920-sample frame; arbitrary chunk boundaries follow the reference Mimi padding-cache behavior (documented in `codec`).
 - Real-weights encode matches the reference codes exactly on the LibriSpeech clip (704/704).
 - No microphone/speaker code (that is the desktop app's layer, `cpal`), no jitter buffer, no residual-echo suppressor in the AEC (filter output only, by design).

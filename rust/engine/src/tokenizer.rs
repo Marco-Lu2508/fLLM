@@ -113,9 +113,7 @@ impl TokenizerBundle {
         Self::from_metadata(&mapping.index().metadata)
     }
 
-    /// Test-only constructor from GGUF-style metadata with no file, so
-    /// ASR tests can build a byte-fallback bundle that carries every
-    /// byte (the committed tiny fixture cannot encode Chinese).
+    /// Builds a bundle from raw GGUF-style tokenizer metadata (tests).
     #[cfg(test)]
     pub(crate) fn from_metadata_for_test(metadata: &serde_json::Map<String, Value>) -> Result<Self, String> {
         Self::from_metadata(metadata)

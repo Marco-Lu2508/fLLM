@@ -269,19 +269,52 @@ pub struct Security {
     store: Option<std::path::PathBuf>,
 }
 
-fn presented_key(headers: &HeaderMap) -> Option<&str> {
+fn presented_key(headers: &HeaderMap) -> Option<String> {
     if let Some(value) = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()) {
         let value = value.trim();
         if value.len() > 7 && value[..7].eq_ignore_ascii_case("bearer ") {
-            return Some(value[7..].trim());
+            return Some(value[7..].trim().to_string());
         }
     }
     for name in ["x-api-key", "api-key"] {
         if let Some(value) = headers.get(name).and_then(|v| v.to_str().ok()) {
-            return Some(value.trim());
+            let trimmed = value.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
         }
     }
     None
+}
+
+/// Key from the browser subprotocol form (`openai-insecure-api-key.<key>`).
+/// Only a WebSocket upgrade to the realtime route may use it.
+pub fn realtime_subprotocol_key(method: &Method, path: &str, headers: &HeaderMap) -> Option<String> {
+    if *method != Method::GET || path != "/v1/realtime" {
+        return None;
+    }
+    let upgrade = headers.get(header::UPGRADE).and_then(|v| v.to_str().ok()).unwrap_or("");
+    if !upgrade.split(',').any(|p| p.trim().eq_ignore_ascii_case("websocket")) {
+        return None;
+    }
+    let header = headers.get("sec-websocket-protocol").and_then(|v| v.to_str().ok())?;
+    for part in header.split(',') {
+        let part = part.trim();
+        for prefix in ["openai-insecure-api-key.", "fllm-api-key."] {
+            if let Some(key) = part.strip_prefix(prefix) {
+                let key = key.trim();
+                // A protocol token has no spaces; anything else is not a key form.
+                if !key.is_empty() && !key.contains(char::is_whitespace) {
+                    return Some(key.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn presented_key_for(method: &Method, path: &str, headers: &HeaderMap) -> Option<String> {
+    presented_key(headers).or_else(|| realtime_subprotocol_key(method, path, headers))
 }
 
 impl Security {
@@ -376,7 +409,7 @@ impl Security {
     /// Whether the request presents a key that has the admin right.
     pub fn is_admin_request(&self, headers: &HeaderMap) -> bool {
         let Some(raw) = presented_key(headers) else { return false };
-        let d = digest(raw);
+        let d = digest(&raw);
         lock(&self.keys).iter().any(|(known, state)| ct_eq(known, &d) && state.admin)
     }
 
@@ -506,7 +539,7 @@ impl Security {
         // still reaches the public routes below.)
         if !(path == "/v1/telemetry" && matches!(*method, Method::GET | Method::HEAD)) {
             if let Some(raw) = presented_key(headers) {
-                let d = digest(raw);
+                let d = digest(&raw);
                 if lock(&self.keys).iter().any(|(known, state)| ct_eq(known, &d) && state.telemetry) {
                     return Verdict::TelemetryOnly;
                 }
@@ -524,10 +557,10 @@ impl Security {
             drop(guard);
             lock(&self.open).clone()
         } else {
-            let Some(key) = presented_key(headers) else {
+            let Some(key) = presented_key_for(method, path, headers) else {
                 return Verdict::Missing;
             };
-            let presented = digest(key);
+            let presented = digest(&key);
             let mut found = None;
             for (known, state) in guard.iter() {
                 // no early exit: every configured key is visited

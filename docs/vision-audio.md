@@ -19,16 +19,31 @@ and [`docs/audio.md`](audio.md) for the separate `fllm-audio` crate.
 | Qwen2-VL | `qwen2_vl` | image, video | logits of every position, relative error 6e-7, same arg-max; served chat |
 | Qwen2.5-VL | `qwen2_5_vl` | image, video | as above (window attention, SwiGLU tower, RMSNorm) |
 | Qwen3-VL | `qwen3_vl`, `qwen3_vl_moe` (tower) | image, video (per-frame, time stamps) | as above (learned position embeddings, DeepStack, interleaved M-RoPE); the MoE text decoder is not part of this check |
+| Qwen3.5 / Qwen3.6 | `qwen3_5`, `qwen3_5_moe` (tower) | image, video (per-frame, time stamps) | tiny random checkpoint, logits relative error 5e-6; real Qwen3.5-0.8B tower embeddings against transformers: rms 5e-4 of the embedding scale through the F16 mmproj (stage by stage: patch stage exact to 5e-6, blocks 0-4 within 5e-3, late blocks grow with their activation scale); greedy answers on 24 picture prompts plus video, two pictures, an earlier-turn picture, a very wide and a very small picture against the FP32 reference, every remaining difference at a token whose reference margin is below 0.1 |
+| Qwen3.8-Flash-Next | `qwen4_exp` | image, video (per-frame, time stamps) | real tower weights only (the full model does not fit here): embeddings through the mmproj loader match the transformers tower (`Qwen4ExpVisionModel`, strict load) at rms 4e-5 of the embedding scale; no full-model logit check |
 | SmolVLM / Idefics3 | llama.cpp `mmproj` file (`--mmproj`) | image | migrated to the same interface; only unit tests and the type checker ran in this change (no test model offline) |
 
 What "verified" means: `scripts/verify_multimodal.py` builds a tiny random checkpoint with
 `transformers`, converts it with `fllm-rs convert`, and compares the logits of a prompt with a PNG
 (and a four-frame clip) between transformers and the engine: relative error `max|a-b| / (max b -
-min b)` below 2e-3 (measured 5e-7) and equal arg-max everywhere. Negative controls in the same script
+min b)` below 2e-3 (measured 5e-7 for the older families, 5e-6 for Qwen3.5) and equal arg-max
+everywhere. Negative controls in the same script
 make sure the result depends on the image, on the M-RoPE positions and, for Qwen3-VL, on the
 DeepStack features. `--generate` also compares a greedy chat continuation served by the real server.
-No real checkpoint was downloaded; real Qwen checkpoints are expected to behave the same but have not
-been run here.
+For Qwen3.5 a real checkpoint was downloaded: the tower embeddings of Qwen3.5-0.8B match
+transformers to an rms of 5e-4 of the embedding scale through the F16 mmproj file. The
+difference is not the F16 storage (BF16 weights in the normal range are stored in FP16
+without a change) and not the patch stage, which is exact to 5e-6: blocks 0 to 4 stay
+within 5e-3 and the late blocks grow with their activation scale (values up to about
+2400), which is panel rounding accumulating, not a wrong stage. A position-table
+transpose with the wrong stride hid behind the same symptom and is fixed. The converted
+Q8_0 model answers picture questions sensibly on all routes below. Greedy text against
+the FP32 reference was compared token by token under teacher forcing: each first differing
+token has a reference margin below 0.1. The ten most likely first tokens of ten picture
+prompts are within 0.05 to 0.30 of the FP32 reference in log-probability; transformers
+in BF16 is 0.10 to 0.48 away from its own FP32 on the same prompts. Qwen3.8-Flash-Next is far too large for this
+machine: only its tower weights were compared, through the mmproj loader, at rms 4e-5
+of the embedding scale against `Qwen4ExpVisionModel` with a strict load.
 
 ## Using it
 
@@ -36,6 +51,18 @@ been run here.
 fllm-rs convert Qwen2.5-VL-3B-Instruct/ qwen25vl.gguf --outtype f16   # tower included
 fllm-rs serve --model qwen25vl.gguf --device cpu
 ```
+
+Qwen3.5/3.6 and Qwen3.8-Flash-Next work the same way, with the tower in the file or beside it:
+
+```
+fllm-rs convert Qwen/Qwen3.5-0.8B/ qwen35.gguf --outtype q8_0        # or keep the mmproj beside the text GGUF
+fllm-rs serve --model qwen35.gguf --device cpu
+fllm-rs serve --model Qwen3.5-0.8B-Q8_0.gguf --mmproj mmproj-F16.gguf --device cpu
+```
+
+With a llama.cpp `mmproj-*.gguf` of a `qwen3vl_merger` projector (Qwen3.5/3.6, Flash-Next) next to
+the text model, `serve` finds it on its own when no `--mmproj` is given and the projection width
+matches the language model. An mmproj file is never loaded as the text model.
 
 Chat completions with an image (data URL; remote URLs only when a fetcher is installed, see below):
 
@@ -82,9 +109,17 @@ animated GIF/APNG or the frames.
    rotate only the lanes of that axis, so no new kernel is needed.
 4. DeepStack (Qwen3-VL): features of three tower layers are added to the hidden state after decoder
    layers 0, 1, 2 at the image token positions (`RustDecoder::set_row_deepstack`).
+5. The llama.cpp mmproj tower (`clip.projector_type = qwen3vl_merger`, tensors `v.blk.*`,
+   `v.patch_embd.weight[.1]`, `v.position_embd.weight`, `mm.0`/`mm.2`) is read by
+   `vision::mmproj_qwen` into the same tower arithmetic, so an HF folder, a converted file and an
+   mmproj file give the same embeddings up to the stored precision.
 
-Sequences with media do not use the prefix cache (identical placeholder tokens would otherwise hit
-the cache of another image), and CUDA graphs are skipped for steps that carry multimodal positions.
+Prompts with media take part in the prefix cache keyed by the pictures themselves: the chain root
+mixes a hash of the media items (`scheduler::media_chain_root`), so the same picture reuses its
+blocks and its recurrent-state checkpoint, a different picture never does, and a text prompt never
+matches a media chain. Speculation stays on for media prompts (the verification pass recomputes
+the same embeddings and positions). Media blocks stay out of the disk tier, whose files name
+tokens, not pictures. CUDA graphs are skipped for steps that carry multimodal positions.
 
 ## Limits and switches
 
@@ -95,7 +130,28 @@ the cache of another image), and CUDA graphs are skipped for steps that carry mu
 | `--limit-mm-per-prompt N`, `FLLM_MAX_MEDIA_PER_PROMPT` | 4 | images and clips per prompt |
 | `--vision-concurrency N`, `FLLM_VISION_CONCURRENCY` | 2 | images preprocessed and encoded at the same time (was 1); further requests wait |
 | `FLLM_CONVERT_VISION=0` | unset | converter: do not copy the vision tower |
-| `--mmproj FILE` | none | llama.cpp projector file (SmolVLM/Idefics3), as before |
+| `--mmproj FILE` | none | llama.cpp projector file (SigLIP/Idefics3, or `qwen3vl_merger` for Qwen3.5/3.6 and Flash-Next); without it, a matching `mmproj-*.gguf` beside the text model is used |
+
+### Picture size, time and memory
+
+Qwen3.5-0.8B Q8_0 with the F16 mmproj on four threads of an EPYC 9255, one token of answer, both servers with the same
+pixel limit, median of three alternating runs:
+
+| Picture | Picture and text tokens | llama.cpp wall / CPU | fLLM wall / CPU |
+|---|---|---|---|
+| 256x256 | 82 | 0.42 s / 1.6 s | 0.42 s / 1.8 s |
+| 512x512 | 274 | 1.44 s / 5.7 s | 1.70 s / 6.3 s |
+| 1024x1024 | 1042 | 7.45 s / 28.7 s | 8.61 s / 32.7 s |
+| 1920x1080 | 2058 | 19.61 s / 75.6 s | 21.37 s / 79.5 s |
+
+About a third of the difference at 1024x1024 is the text model reading the prompt, the rest is the tower. The
+server peaks at 1.8 GB for a 1920x1080 picture and at 2.7 GB for 2560x1440 (limit of 4 million pixels, 0.46 GB of it before the
+first picture).
+
+`--max-image-pixels` decides how small text may be. With the default of 1 million pixels a 1920x1080 screenshot is
+read correctly at 12 and 14 pixel text, but not at 10 pixels; a 2560x1440 screenshot needs 2 million pixels for
+12 pixel text and 4 million for 10 pixel text. The time grows faster than the pixel count, because every patch
+attends to every other one.
 
 Fixed limits: 9 MiB per image, 8192 x 8192 decoded pixels, 32 frames per clip, GIF/APNG up to
 4096 frames read. Decoding formats: PNG, JPEG, GIF, WebP (still).
@@ -112,6 +168,8 @@ message.
 | Qwen2-VL | `qwen2_vl` | image, video | Fully supported |
 | Qwen2.5-VL | `qwen2_5_vl` | image, video | Fully supported |
 | Qwen3-VL | `qwen3_vl`, `qwen3_vl_moe` | image, video | Fully supported (DeepStack, learned pos) |
+| Qwen3.5 / Qwen3.6 | `qwen3_5`, `qwen3_5_moe` | image, video | Fully supported (Qwen3-VL tower without DeepStack; HF folder, converted file or mmproj) |
+| Qwen3.8-Flash-Next | `qwen4_exp` | image, video | Tower supported (HF folder or mmproj); the full model is too large for the test machine, so no end-to-end logit check yet |
 | PaliGemma / PaliGemma 2 | `paligemma`, `paligemma2` | image | Fully supported (SigLIP + linear projector, prefix-LM mask) |
 | Gemma 3 Vision | `gemma3`, `gemma3_vision` | image | Fully supported (SigLIP + 2D spatial pooling projector, bidirectional image attention) |
 | Llama 4 / MLLaMA | `mllama`, `llama4` | image | AnyRes / pixel-shuffle downsampling supported |
@@ -171,10 +229,7 @@ Speech recognition runs on Qwen3-ASR (`Qwen/Qwen3-ASR-0.6B`, and the 1.7B size w
 - `/v1/models` reports `audio: true` (and the `audio` modality) exactly when the loaded model
   carries the Qwen3-ASR tower; chat `input_audio` parts reach the same tower through the media
   pipeline, so the flag and the behaviour agree.
-- `RealtimeStt` (`rust/engine/src/asr/realtime_stt.rs`) implements
-  `fllm_audio::realtime::SpeechToText` over the tower for the realtime session: each job
-  transcribes its buffered utterance and reports incremental deltas as tokens arrive, stopping
-  on the session cancel token.
+- Realtime sessions (`/v1/realtime`) do not use the recogniser yet; they serve text.
 - The Whisper encoder arithmetic (`vision/audio.rs`, `WhisperEncoder::encode`) is unchanged and
   still has no weight loader: `WhisperMultimodalEncoder::load` returns an error and the
   converter stores no whisper tower. Nothing above calls it.
@@ -182,7 +237,7 @@ Speech recognition runs on Qwen3-ASR (`Qwen/Qwen3-ASR-0.6B`, and the 1.7B size w
 The separate `fllm-audio` crate (`rust/audio/`, see [`docs/audio.md`](audio.md)) holds the
 reusable audio front end, the Qwen3-TTS speech codec, VAD/turn control, echo handling and the
 Realtime protocol state machine. The engine's transcription above uses its WAV, mel, resampler
-and VAD; the realtime WebSocket route itself is not in the server yet.
+and VAD.
 
 ## Known limits
 
@@ -206,43 +261,23 @@ quantized). The tower weights are 186 M parameters (746 MB at F32), read once pe
 recording, not per token, so the tower stays compute-bound while decoding is
 read-bound.
 
-Stage times (release `bench-asr`, mmproj Q8_0 tower, scripted decoder, best of
-three runs; milliseconds per clip). The full HTTP path adds the decoder
-prefill and token generation, which the alternating measurement below
-covers end to end.
+Transcription over HTTP beside llama.cpp (`llama-server`), measured on 2026-12-26 on an AMD EPYC 9255 with 4 threads, the
+same Q8_0 model and `mmproj` files, both servers in turn, second of two rounds. Both gave the same number of tokens for
+every clip:
 
-| threads | clip | wall (s) | RTF | vad | mel | conv1 | conv2 | conv3 | conv_out | attention | mlp |
-|---|---|---|---|---|---|---|---|---|---|---|---|
-| 1 | 3 s | 2.13 | 0.71 | 121 | 69 | 47 | 123 | 37 | 8 | 138 | 172 |
-| 1 | 10 s | 4.15 | 0.42 | 497 | 382 | 180 | 393 | 95 | 18 | 299 | 360 |
-| 1 | 25 s | 5.89 | 0.24 | 1106 | 594 | 330 | 711 | 250 | 46 | 635 | 843 |
-| 4 | 3 s | 1.73 | 0.58 | 121 | 69 | 39 | 116 | 19 | 4 | 62 | 82 |
-| 4 | 10 s | 2.46 | 0.25 | 392 | 220 | 79 | 262 | 60 | 10 | 137 | 173 |
-| 4 | 25 s | 3.91 | 0.16 | 961 | 560 | 180 | 481 | 103 | 18 | 253 | 307 |
-| 8 | 3 s | 1.37 | 0.46 | 114 | 64 | 27 | 48 | 10 | 2 | 19 | 31 |
-| 8 | 10 s | 2.11 | 0.21 | 382 | 216 | 67 | 170 | 36 | 5 | 67 | 100 |
-| 8 | 25 s | 3.65 | 0.15 | 979 | 540 | 155 | 400 | 94 | 16 | 165 | 249 |
+| Clip | fLLM wall / CPU | llama.cpp wall / CPU |
+| --- | --- | --- |
+| English, 3.5 s | 0.54 s / 2.05 s | 0.40 s / 1.60 s |
+| English, 14.2 s | 2.03 s / 7.67 s | 1.37 s / 5.44 s |
+| English, 5.0 s | 0.53 s / 1.85 s | 0.49 s / 1.91 s |
+| German, 7.8 s | 1.46 s / 5.48 s | 0.92 s / 3.65 s |
+| German, 9.3 s | 1.47 s / 5.51 s | 0.96 s / 3.82 s |
+| German, 4.6 s | 0.51 s / 1.94 s | 0.34 s / 1.34 s |
 
-The tower work (convs, attention, mlp, conv_out, projector) is about
-0.65 s of the 10 s clip at 8 threads; VAD (0.38 s) and mel (0.22 s) run
-single-threaded in the frontend and dominate the short-clip numbers.
-End to end over HTTP (same machine, same clips, 8 threads, alternating
-runs on 2026-12-26, Q8_0.gguf + Q8_0 mmproj against transformers bf16):
-English 3.5 s clip fLLM 5.79 s (RTF 1.65) vs transformers 6.16 s
-(RTF 1.76); English 14.2 s clip 20.99 s (1.48) vs 19.54 s (1.38);
-English 5.0 s clip 6.56 s (1.31) vs 7.54 s (1.50); German 7.8 s clip
-16.42 s (2.11) vs 12.04 s (1.54); German 9.3 s clip 16.21 s (1.74) vs
-14.02 s (1.51); German 4.6 s clip 4.72 s (1.03) vs 5.48 s (1.19).
-The server profile of the 14.2 s English clip shows where the rest
-goes: prefill 0.33 s and tokens 1.36 s of decoder time on top of the
-tower stages. Quantization of the decoder is not the gap: the same
-clip through a Q4_K_M conversion took 20.61 s against Q8_0's 20.99 s.
-An earlier measurement of the full server on the converted F32 file
-(35 English clips from LibriSpeech test-clean totalling 242 s and 35
-German slices totalling 251 s, 8 threads) took 703 s (RTF 2.90) and
-801 s (RTF 3.19) against transformers (bf16, 8 torch threads) at 429 s
-(RTF 1.77) and 409 s (RTF 1.63) on another day; those values are
-superseded by the same-run measurement above.
+So fLLM needs 0.11 to 0.19 s per second of speech here and is 1.1 to 1.6 times slower than llama.cpp. Of the 2.03 s of
+the 14.2 s clip the text decoder takes 1.40 s, the tower 0.48 s and the speech detection 0.11 s. `FLLM_ASR_PROFILE=1`
+prints these times for each request.
+
 Text agreement with the reference on the same clips: English word agreement
 0.996 (34 of 35 transcripts identical), German 0.967 (18 of 35 identical,
 the rest differing in single words); WER against the dataset references is

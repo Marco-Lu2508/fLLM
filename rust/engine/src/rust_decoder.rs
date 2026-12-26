@@ -11751,7 +11751,7 @@ impl RustDecoder {
             k_dim: dc.k_dim,
             v_dim: dc.v_dim,
             conv_kernel: dc.conv_kernel,
-            tiled_heads: self.cfg.arch.starts_with("qwen35"),
+            tiled_heads: dc.tiled_heads,
             sigmoid_gate: dc.sigmoid_gate,
             beta_scale: dc.beta_scale,
             eps: dc.norm_eps.unwrap_or(self.cfg.eps),
@@ -12040,9 +12040,10 @@ impl RustDecoder {
             conv_kernel: ksz,
             beta_scale: dc.beta_scale,
             eps: dc.norm_eps.unwrap_or(cfg.eps),
-            // HF checkpoints (and fLLM's converter) group the value heads by key head; llama.cpp's
-            // Qwen3.5 files store them tiled (value head j belongs to key head j % key heads)
-            tiled_heads: cfg.arch.starts_with("qwen35"),
+            // HF checkpoints (and fLLM's converter) group the value heads consecutively;
+            // llama.cpp's Qwen3.5 files store them tiled (value head j belongs to key head
+            // j % key heads). `DeltaConfig::tiled_heads` carries the file's grouping.
+            tiled_heads: dc.tiled_heads,
             sigmoid_gate: dc.sigmoid_gate,
             conv: &d.conv,
             dt_bias: &d.dt_bias,
@@ -14444,7 +14445,7 @@ impl RustDecoder {
         GREEDY_IDS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take()
     }
 
-    pub(crate) fn set_layer_tap(&self, layers: &[usize]) {
+    pub fn set_layer_tap(&self, layers: &[usize]) {
         *self.layer_tap.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
             Some((layers.to_vec(), Vec::new()));
     }
@@ -14453,7 +14454,7 @@ impl RustDecoder {
         *self.layer_tap.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     }
 
-    pub(crate) fn take_layer_tap(&self) -> Vec<f32> {
+    pub fn take_layer_tap(&self) -> Vec<f32> {
         let mut guard = self.layer_tap.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.as_mut().map_or_else(Vec::new, |(_, buf)| std::mem::take(buf))
     }

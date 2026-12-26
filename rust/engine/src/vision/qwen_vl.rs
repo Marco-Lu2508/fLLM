@@ -4,7 +4,9 @@
 //! patches to one language-model embedding.
 //!
 //! The weights are read from the `v.hf.*` tensors the converter copies out of the checkpoint (see
-//! `fllm_checkpoint::vision_plan`) in their Hugging Face layout.
+//! `fllm_checkpoint::vision_plan`) in their Hugging Face layout, or from a llama.cpp mmproj file
+//! in clip layout (`v.blk.N.*`, `mm.0`/`mm.2`): `from_clip` maps the clip tensors to the fields
+//! of this encoder, so both sources run through the one arithmetic here.
 use super::mrope::{qwen_positions, MediaSpan, MropePositions};
 use super::preprocess::{self, MediaLimits};
 use super::{EncodedMedia, MediaKind, MultimodalEncoder};
@@ -16,7 +18,7 @@ use serde_json::Value;
 const PREFIX: &str = "v.hf.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Act {
+pub enum Act {
     QuickGelu,
     Gelu,
     GeluTanh,
@@ -35,7 +37,7 @@ impl Act {
             other => return Err(format!("unsupported vision activation {other:?}")),
         })
     }
-    fn apply(self, x: f32) -> f32 {
+    pub fn apply(self, x: f32) -> f32 {
         match self {
             Self::QuickGelu => x / (1.0 + (-1.702 * x).exp()),
             Self::Gelu => compute::gelu(x),
@@ -44,6 +46,15 @@ impl Act {
             }
             Self::Silu => x / (1.0 + (-x).exp()),
             Self::Relu => x.max(0.0),
+        }
+    }
+    /// The same activation over a whole buffer, with the vector GELUs where the activation
+    /// is one of them; every other activation keeps the scalar form above.
+    pub fn apply_in_place(self, values: &mut [f32]) {
+        match self {
+            Self::Gelu => crate::compute::gelu_exact_in_place(values),
+            Self::GeluTanh => crate::compute::gelu_tanh_in_place(values),
+            _ => values.par_iter_mut().for_each(|v| *v = self.apply(*v)),
         }
     }
 }
@@ -70,7 +81,7 @@ pub struct QwenVlConfig {
     pub window_size: usize,
     pub fullatt: Vec<usize>,
     pub theta: f32,
-    act: Act,
+    pub act: Act,
     pub mean: [f32; 3],
     pub std: [f32; 3],
     pub min_pixels: usize,
@@ -98,10 +109,13 @@ impl QwenVlConfig {
         let (v25, v3) = match family {
             "qwen2_vl" => (false, false),
             "qwen2_5_vl" => (true, false),
-            "qwen3_vl" | "qwen4_vl" => (false, true),
+            "qwen3_vl" | "qwen4_vl" | "qwen35_vl" => (false, true),
             other => return Err(format!("not a Qwen-VL family: {other}")),
         };
         let vision = config.get("vision").ok_or("fllm.vision.config has no vision section")?;
+        // `qwen35_vl` (Qwen3.5/3.6, Flash-Next) is the Qwen3-VL tower without DeepStack; a
+        // non-empty `deepstack_visual_indexes` in such a checkpoint must not be silently
+        // dropped by the (false, true) branch above, so it is checked where it is read below.
         let pre = config.get("preprocessor").unwrap_or(&Value::Null);
         let tokens = config.get("tokens").unwrap_or(&Value::Null);
         let uint = |key: &str| vision.get(key).and_then(Value::as_u64).map(|n| n as usize);
@@ -151,6 +165,9 @@ impl QwenVlConfig {
         if deepstack.iter().any(|&i| i >= depth) {
             return Err("deepstack_visual_indexes beyond the depth of the tower".into());
         }
+        if family == "qwen35_vl" && !deepstack.is_empty() {
+            return Err("qwen35_vl checkpoints carry no DeepStack indexes".into());
+        }
         let pixel_bound = |source: &Value, flat: &str, nested: &str, default: usize| {
             source
                 .get(flat)
@@ -159,9 +176,20 @@ impl QwenVlConfig {
                 .map_or(default, |n| n as usize)
         };
         let video_pre = config.get("video_preprocessor").unwrap_or(&Value::Null);
+        // Bounds from the preprocessor config when present; the defaults are those of
+        // each generation's processor (Qwen2-VL 3136/1003520, Qwen2.5-VL 3136/12845056,
+        // Qwen3-VL and Qwen3.5 65536/16777216; video: 4096/25165824 for Qwen3-VL,
+        // else the image bounds).
+        let (default_min, default_max, default_video_min, default_video_max) = if v3 {
+            (65536, 16_777_216, 4096, 25_165_824)
+        } else if v25 {
+            (3136, 12_845_056, 3136, 12_845_056)
+        } else {
+            (3136, 1_003_520, 3136, 1_003_520)
+        };
         let (min_pixels, max_pixels) = (
-            pixel_bound(pre, "min_pixels", "shortest_edge", 56 * 56),
-            pixel_bound(pre, "max_pixels", "longest_edge", 28 * 28 * 1280),
+            pixel_bound(pre, "min_pixels", "shortest_edge", default_min),
+            pixel_bound(pre, "max_pixels", "longest_edge", default_max),
         );
         Ok(Self {
             dim,
@@ -188,8 +216,8 @@ impl QwenVlConfig {
             std: triple(pre.get("image_std"), [0.268_629_54, 0.261_302_6, 0.275_777_1])?,
             min_pixels,
             max_pixels,
-            video_min_pixels: pixel_bound(video_pre, "min_pixels", "shortest_edge", min_pixels),
-            video_max_pixels: pixel_bound(video_pre, "max_pixels", "longest_edge", max_pixels),
+            video_min_pixels: pixel_bound(video_pre, "min_pixels", "shortest_edge", default_video_min),
+            video_max_pixels: pixel_bound(video_pre, "max_pixels", "longest_edge", default_video_max),
             image_token_id: tokens
                 .get("image_token_id")
                 .and_then(Value::as_i64)
@@ -204,13 +232,13 @@ impl QwenVlConfig {
     }
 }
 
-enum VisionNorm {
+pub(crate) enum VisionNorm {
     Layer(LayerNorm),
     Rms { weight: Vec<f32>, eps: f32 },
 }
 
 impl VisionNorm {
-    fn load(mapping: &MappedGguf, base: &str, dim: usize, rms: bool) -> Result<Self, String> {
+    pub(crate) fn load(mapping: &MappedGguf, base: &str, dim: usize, rms: bool) -> Result<Self, String> {
         if rms {
             let weight = Tensor::load(mapping, &format!("{base}.weight"))?;
             if weight.shape != [dim] {
@@ -237,25 +265,25 @@ impl VisionNorm {
     }
 }
 
-enum Mlp {
+pub(crate) enum Mlp {
     Plain { fc1: Linear, fc2: Linear },
     Gated { gate: Linear, up: Linear, down: Linear },
 }
 
-struct Block {
-    norm1: VisionNorm,
-    norm2: VisionNorm,
-    qkv: Linear,
-    proj: Linear,
-    mlp: Mlp,
+pub(crate) struct Block {
+    pub(crate) norm1: VisionNorm,
+    pub(crate) norm2: VisionNorm,
+    pub(crate) qkv: Linear,
+    pub(crate) proj: Linear,
+    pub(crate) mlp: Mlp,
 }
 
 /// Patch merger: a norm over each token (or over each merged group when the weight is `merge^2`
 /// times wider), then `merge x merge` consecutive rows are read as one row of the two-layer MLP.
-struct Merger {
-    norm: VisionNorm,
-    fc1: Linear,
-    fc2: Linear,
+pub(crate) struct Merger {
+    pub(crate) norm: VisionNorm,
+    pub(crate) fc1: Linear,
+    pub(crate) fc2: Linear,
 }
 
 impl Merger {
@@ -272,10 +300,13 @@ impl Merger {
     }
 
     fn forward(&self, rows: &[f32]) -> Result<Vec<f32>, String> {
+        // the vector form of the exact GELU (`compute::gelu`): same values, lane by lane
         let mut x = rows.to_vec();
         self.norm.apply(&mut x);
+        // clip layout (post_shuffle): norm per token above, then the MLP reads the flat
+        // stream grouped by merge unit, which is exactly the row view fc1 sees here
         let mut y = self.fc1.forward(&x)?;
-        y.par_iter_mut().for_each(|v| *v = compute::gelu(*v));
+        crate::compute::gelu_exact_in_place(&mut y);
         self.fc2.forward(&y)
     }
 }
@@ -297,6 +328,9 @@ pub struct QwenVlEncoder {
     deepstack: Vec<(usize, Merger)>,
     pool: rayon::ThreadPool,
     family: &'static str,
+    /// Stage taps set by `set_stage_tap` (diagnostics only): the hidden state after the
+    /// patch embedding and after each block, in order.
+    stage_tap: std::sync::Mutex<Option<Vec<Vec<f32>>>>,
 }
 
 impl QwenVlEncoder {
@@ -375,20 +409,60 @@ impl QwenVlEncoder {
             .num_threads(cpu_threads.clamp(1, 256))
             .build()
             .map_err(|e| e.to_string())?;
-        let family = if cfg.v3 {
+        let family = if family == "qwen35_vl" {
+            "qwen35_vl"
+        } else if cfg.v3 {
             "qwen3_vl"
         } else if cfg.v25 {
             "qwen2_5_vl"
         } else {
             "qwen2_vl"
         };
-        let mut encoder = Self { cfg, patch_embed, pos_embed, blocks, merger, deepstack, pool, family };
+        let mut encoder = Self { cfg, patch_embed, pos_embed, blocks, merger, deepstack, pool, family, stage_tap: std::sync::Mutex::new(None) };
         encoder.set_device(device)?;
         Ok(encoder)
     }
 
     pub fn config(&self) -> &QwenVlConfig {
         &self.cfg
+    }
+
+    /// Starts collecting the stage taps of the next tower run (diagnostics: which stage
+    /// first differs from a reference run).
+    pub fn set_stage_tap(&self) {
+        *self.stage_tap.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Vec::new());
+    }
+
+    /// The collected stage taps: after the patch embedding (with the position table added
+    /// for Qwen3-VL), then after each block.
+    pub fn take_stage_tap(&self) -> Vec<Vec<f32>> {
+        self.stage_tap.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take().unwrap_or_default()
+    }
+
+    fn note_stage(&self, x: &[f32]) {
+        if let Ok(mut guard) = self.stage_tap.lock() {
+            if let Some(stages) = guard.as_mut() {
+                stages.push(x.to_vec());
+            }
+        }
+    }
+
+    /// Builds the tower from a llama.cpp mmproj file in clip layout (`qwen3vl_merger`):
+    /// the clip tensor names and shapes map to the fields of this encoder, and everything
+    /// after that is the arithmetic above. `image_token_id`/`video_token_id` are the
+    /// placeholder ids of the language model (the mmproj file does not store them).
+    pub fn from_clip(mapping: &MappedGguf, image_token_id: i64, video_token_id: Option<i64>, threads: usize, device: &str) -> Result<Self, String> {
+        super::mmproj_qwen::from_clip(mapping, image_token_id, video_token_id, threads, device, |cfg, patch_embed, pos_embed, blocks, merger| {
+            let cpu_threads = if !crate::encoder::helper_model_uses_gpu(device) && threads <= 1 {
+                std::thread::available_parallelism().map_or(threads, usize::from).min(16)
+            } else {
+                threads
+            };
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(cpu_threads.clamp(1, 256)).build().map_err(|e| e.to_string())?;
+            let mut encoder = Self { cfg, patch_embed, pos_embed, blocks, merger, deepstack: Vec::new(), pool, family: "qwen35_vl", stage_tap: std::sync::Mutex::new(None) };
+            encoder.set_device(device)?;
+            Ok(encoder)
+        })
     }
 
     fn set_device(&mut self, device: &str) -> Result<(), String> {
@@ -516,6 +590,7 @@ impl QwenVlEncoder {
             if cfg.v3 {
                 compute::add(&mut x, &self.interpolated_positions(grid));
             }
+            self.note_stage(&x);
             let (mut cos, mut sin) = self.rotary(grid);
             let frames: Vec<(usize, usize)> = (0..t).map(|i| (i * gh * gw, gh * gw)).collect();
             let (order, window_segments) = if cfg.v25 {
@@ -555,7 +630,7 @@ impl QwenVlEncoder {
                 let hidden = match &block.mlp {
                     Mlp::Plain { fc1, fc2 } => {
                         let mut h = fc1.forward(&normed)?;
-                        h.par_iter_mut().for_each(|v| *v = cfg.act.apply(*v));
+                        cfg.act.apply_in_place(&mut h);
                         fc2.forward(&h)?
                     }
                     Mlp::Gated { gate, up, down } => {
@@ -566,6 +641,7 @@ impl QwenVlEncoder {
                     }
                 };
                 compute::add(&mut x, &hidden);
+                self.note_stage(&x);
                 if let Some((_, merger)) = self.deepstack.iter().find(|(block, _)| *block == i) {
                     features.push(to_rows(&merger.forward(&x)?, cfg.out_dim));
                 }
@@ -682,46 +758,91 @@ fn rotate(x: &mut [f32], heads: usize, head_dim: usize, cos: &[f32], sin: &[f32]
     });
 }
 
-/// Bidirectional attention inside each `(start, len)` segment of rows.
-fn segment_attention(q: &[f32], k: &[f32], v: &[f32], heads: usize, head_dim: usize, segments: &[(usize, usize)]) -> Vec<f32> {
-    let dim = heads * head_dim;
-    let rows = q.len() / dim;
-    let mut segment_of = vec![(0usize, 0usize); rows];
-    for &(start, len) in segments {
-        for item in &mut segment_of[start..start + len] {
-            *item = (start, len);
+/// The largest value, in sixteen independent lanes so that the compiler can use vector instructions.
+fn largest(values: &[f32]) -> f32 {
+    let mut lanes = [f32::NEG_INFINITY; 16];
+    let (chunks, rest) = values.as_chunks::<16>();
+    for chunk in chunks {
+        for (lane, &x) in lanes.iter_mut().zip(chunk) {
+            *lane = if x > *lane { x } else { *lane };
         }
     }
+    lanes.iter().chain(rest).copied().fold(f32::NEG_INFINITY, f32::max)
+}
+
+/// Query rows per attention task.
+const ATTENTION_TILE: usize = 64;
+
+/// Bidirectional attention inside each `(start, len)` segment of rows. The keys (row-major) and the values
+/// (transposed) of every head are packed once per segment; one parallel region then runs over (segment, head,
+/// tile of query rows): scores, softmax and value sum of a tile.
+///
+/// The matrix kernels run on the thread of their task (`cpu_spin::serial`). A kernel that starts parallel work of
+/// its own lets the waiting thread take the next tile while the score matrix of this one is alive; the memory
+/// then grows with the square of the picture's patches instead of `threads * tile * patches`.
+fn segment_attention(q: &[f32], k: &[f32], v: &[f32], heads: usize, head_dim: usize, segments: &[(usize, usize)]) -> Vec<f32> {
+    let dim = heads * head_dim;
     let scale = (head_dim as f32).sqrt().recip();
     let mut out = vec![0.0f32; q.len()];
-    out.par_chunks_mut(dim).enumerate().for_each(|(i, row)| {
-        let (start, len) = segment_of[i];
-        let mut scores = vec![0.0f32; len];
-        for h in 0..heads {
-            let offset = h * head_dim;
-            let query = &q[i * dim + offset..i * dim + offset + head_dim];
-            for (j, s) in scores.iter_mut().enumerate() {
-                let key = &k[(start + j) * dim + offset..(start + j) * dim + offset + head_dim];
-                *s = compute::dot(query, key) * scale;
-            }
-            let max = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-            let mut sum = 0.0;
-            for s in &mut scores {
-                *s = (*s - max).exp();
-                sum += *s;
-            }
-            let target = &mut row[offset..offset + head_dim];
-            for (j, s) in scores.iter().enumerate() {
-                let weight = *s / sum;
-                let value = &v[(start + j) * dim + offset..(start + j) * dim + offset + head_dim];
-                for (t, x) in target.iter_mut().zip(value) {
-                    *t += weight * x;
+    let gather = |data: &[f32], first: usize, rows: usize, head: usize| -> Vec<f32> {
+        let mut part = Vec::with_capacity(rows * head_dim);
+        for row in data[first * dim..(first + rows) * dim].chunks_exact(dim) {
+            part.extend_from_slice(&row[head * head_dim..(head + 1) * head_dim]);
+        }
+        part
+    };
+    // (segment, head) in this order: keys `len x head_dim`, values `head_dim x len`
+    let packed: Vec<(Vec<f32>, Vec<f32>)> = (0..segments.len() * heads)
+        .into_par_iter()
+        .map(|index| {
+            let ((start, len), head) = (segments[index / heads], index % heads);
+            let mut values = vec![0.0f32; head_dim * len];
+            for (j, row) in v[start * dim..(start + len) * dim].chunks_exact(dim).enumerate() {
+                for (d, &value) in row[head * head_dim..(head + 1) * head_dim].iter().enumerate() {
+                    values[d * len + j] = value;
                 }
             }
+            (gather(k, start, len, head), values)
+        })
+        .collect();
+    let tasks: Vec<(usize, usize)> = (0..packed.len())
+        .flat_map(|index| (0..segments[index / heads].1).step_by(ATTENTION_TILE).map(move |at| (index, at)))
+        .collect();
+    let out_ptr = &SharedMut(out.as_mut_ptr());
+    tasks.par_iter().for_each(|&(index, at)| {
+        let ((start, len), head) = (segments[index / heads], index % heads);
+        let (keys, values) = &packed[index];
+        let rows = ATTENTION_TILE.min(len - at);
+        let mut queries = gather(q, start + at, rows, head);
+        queries.iter_mut().for_each(|x| *x *= scale);
+        let summed = crate::cpu_spin::serial(|| {
+            let mut weights = vec![0.0f32; rows * len];
+            crate::cpu_float::matmul_bt(&queries, keys, &mut weights, rows, head_dim, len);
+            for row in weights.chunks_exact_mut(len) {
+                let inv = 1.0 / crate::cpu_elementwise::exp_shifted(row, largest(row));
+                for w in row.iter_mut() {
+                    *w *= inv;
+                }
+            }
+            let mut summed = vec![0.0f32; rows * head_dim];
+            crate::cpu_float::matmul_bt(&weights, values, &mut summed, rows, len, head_dim);
+            summed
+        });
+        for (i, row) in summed.chunks_exact(head_dim).enumerate() {
+            // SAFETY: this task alone writes head `head` of the rows start+at..start+at+rows.
+            let target = unsafe { std::slice::from_raw_parts_mut(out_ptr.0.add((start + at + i) * dim + head * head_dim), head_dim) };
+            target.copy_from_slice(row);
         }
     });
     out
 }
+
+/// A raw output pointer shared between the attention tasks (disjoint writes, as above).
+#[derive(Clone, Copy)]
+struct SharedMut(*mut f32);
+// SAFETY: every task writes only elements no other task touches (documented at each use).
+unsafe impl Send for SharedMut {}
+unsafe impl Sync for SharedMut {}
 
 impl MultimodalEncoder for QwenVlEncoder {
     fn family(&self) -> &'static str {
@@ -824,6 +945,43 @@ mod tests {
                "tokens": {"image_token_id": 8, "video_token_id": 9}})
     }
 
+    /// Prompt token counts of the mmproj (no metadata) and safetensors (no preprocessor
+    /// section) paths must both follow the Qwen3-VL bounds: tiny pictures are scaled up
+    /// to 256x256 (64 tokens), wide/tall keep their aspect, huge ones are capped by the
+    /// server limit. Token count = (h / (patch*merge)) * (w / (patch*merge)).
+    #[test]
+    fn pixel_bounds_match_the_qwen3vl_processor() {
+        let bounds = |min_pixels: usize, max_pixels: usize, limit: usize, h: usize, w: usize, patch: usize, merge: usize| {
+            let factor = patch * merge;
+            let max = max_pixels.min(limit).max(factor * factor);
+            let min = min_pixels.min(max);
+            let (rh, rw) = crate::vision::preprocess::smart_resize(h, w, factor, min, max).unwrap();
+            (rh / factor) * (rw / factor)
+        };
+        // mmproj path defaults (no clip.vision.image_*_pixels in the file)
+        let mm_min = 65536;
+        let mm_max = 16_777_216;
+        // safetensors path defaults for qwen35_vl without a preprocessor section
+        let cfg = QwenVlConfig::from_json(
+            "qwen35_vl",
+            &json!({"vision": {"depth": 1, "hidden_size": 32, "intermediate_size": 48, "num_heads": 2, "out_hidden_size": 64,
+                                "patch_size": 16, "spatial_merge_size": 2, "temporal_patch_size": 2, "num_position_embeddings": 2304,
+                                "hidden_act": "gelu_pytorch_tanh"},
+                    "tokens": {"image_token_id": 8}}),
+        )
+        .unwrap();
+        assert_eq!((cfg.min_pixels, cfg.max_pixels), (65536, 16_777_216));
+        assert_eq!((cfg.video_min_pixels, cfg.video_max_pixels), (4096, 25_165_824));
+        let server_limit = crate::vision::preprocess::MediaLimits::get().max_image_pixels;
+        for (h, w, want) in [(112, 112, 64), (64, 64, 64), (256, 256, 64), (200, 800, 150), (600, 200, 114)] {
+            assert_eq!(bounds(mm_min, mm_max, server_limit, h, w, 16, 2), want, "mmproj {h}x{w}");
+            assert_eq!(bounds(cfg.min_pixels, cfg.max_pixels, server_limit, h, w, cfg.patch, cfg.merge), want, "safetensors {h}x{w}");
+        }
+        // huge picture: the server limit (1003520) caps it on both paths
+        assert_eq!(bounds(mm_min, mm_max, server_limit, 3000, 4000, 16, 2), 972);
+        assert_eq!(bounds(cfg.min_pixels, cfg.max_pixels, server_limit, 3000, 4000, cfg.patch, cfg.merge), 972);
+    }
+
     #[test]
     fn config_maps_both_families() {
         let a = QwenVlConfig::from_json("qwen2_vl", &config(false)).unwrap();
@@ -859,5 +1017,29 @@ mod tests {
         let out = segment_attention(&q, &k, &v, heads, head_dim, &[(0, 2), (2, 2)]);
         // uniform weights inside each segment: the mean of its values
         assert_eq!(out, vec![2., 2., 2., 2., 20., 20., 20., 20.]);
+    }
+
+    #[test]
+    fn segment_attention_matches_the_pair_loop() {
+        let (heads, head_dim) = (3, 8);
+        let segments = [(0usize, 150usize), (150, 7), (157, 64)];
+        let rows = 221;
+        let value = |seed: usize| (0..rows * heads * head_dim).map(|i| ((i * 37 + seed * 11) % 101) as f32 / 50.0 - 1.0).collect::<Vec<f32>>();
+        let (q, k, v) = (value(1), value(2), value(3));
+        let fast = segment_attention(&q, &k, &v, heads, head_dim, &segments);
+        let dim = heads * head_dim;
+        for &(start, len) in &segments {
+            for row in start..start + len {
+                for head in 0..heads {
+                    let at = |data: &[f32], r: usize, d: usize| f64::from(data[r * dim + head * head_dim + d]);
+                    let scores: Vec<f64> = (start..start + len).map(|j| (0..head_dim).map(|d| at(&q, row, d) * at(&k, j, d)).sum::<f64>() / (head_dim as f64).sqrt()).collect();
+                    let sum: f64 = scores.iter().map(|s| s.exp()).sum();
+                    for d in 0..head_dim {
+                        let want: f64 = scores.iter().zip(start..).map(|(s, j)| s.exp() / sum * at(&v, j, d)).sum();
+                        assert!((want - at(&fast, row, d)).abs() < 1e-5, "row {row} head {head} dim {d}: {want} against {}", at(&fast, row, d));
+                    }
+                }
+            }
+        }
     }
 }

@@ -193,6 +193,10 @@ pub struct DeltaConfig {
     pub norm_eps: Option<f32>,
     /// The gated output norm multiplies with `sigmoid(z)` instead of `silu(z)` (Qwen3.8-Flash-Next, `output_gate_type: sigmoid`).
     pub sigmoid_gate: bool,
+    /// Head grouping of the recurrence: `true` tiles value heads over key heads (`j % k_heads`,
+    /// llama.cpp `qwen35` files), `false` groups them consecutively (`j / ratio`, every
+    /// Hugging Face checkpoint and fLLM's own converter output, arch `qwen3next`).
+    pub tiled_heads: bool,
 }
 
 /// Mamba-2 state-space layers: a recurrent state replaces the KV cache.
@@ -1805,6 +1809,36 @@ fn parse_mamba(meta: &Map<String, Value>, arch: &str) -> Option<MambaConfig> {
     })
 }
 
+#[cfg(test)]
+mod tiled_heads_tests {
+    use super::*;
+    fn delta(arch: &str) -> Option<DeltaConfig> {
+        let mut meta = serde_json::Map::new();
+        let mut put = |k: &str, v: u64| {
+            meta.insert(format!("{arch}.{k}"), Value::from(v));
+        };
+        put("ssm.conv_kernel", 4);
+        put("ssm.group_count", 16);
+        put("ssm.time_step_rank", 32);
+        put("ssm.state_size", 128);
+        put("ssm.inner_size", 4096);
+        parse_delta(&meta, arch)
+    }
+
+    /// The grouping comes from the architecture alone, exactly as the two call sites that
+    /// used `arch.starts_with("qwen35")` before did: llama.cpp files (arch `qwen35` and
+    /// `qwen35moe`) tile the value heads, converted and HF files (`qwen3next`, and the
+    /// other delta arch `olmo_hybrid`) group them. No file changes behaviour.
+    #[test]
+    fn tiled_heads_matches_the_arch_rule() {
+        assert_eq!(delta("qwen35").map(|d| d.tiled_heads), Some(true));
+        assert_eq!(delta("qwen35moe").map(|d| d.tiled_heads), Some(true));
+        assert_eq!(delta("qwen3next").map(|d| d.tiled_heads), Some(false));
+        assert_eq!(delta("olmo_hybrid").map(|d| d.tiled_heads), Some(false));
+        assert_eq!(delta("llama"), None);
+    }
+}
+
 fn parse_delta(meta: &Map<String, Value>, arch: &str) -> Option<DeltaConfig> {
     if !matches!(arch, "qwen3next" | "qwen35" | "qwen35moe" | "olmo_hybrid") {
         return None;
@@ -1819,6 +1853,9 @@ fn parse_delta(meta: &Map<String, Value>, arch: &str) -> Option<DeltaConfig> {
         beta_scale: float(meta, arch, "ssm.beta_scale").unwrap_or(1.0),
         norm_eps: float(meta, arch, "ssm.norm_eps"),
         sigmoid_gate: key(meta, arch, "delta.gate_sigmoid").and_then(Value::as_bool).unwrap_or(false),
+        // llama.cpp writes these models as arch `qwen35`/`qwen35moe` with tiled heads; the
+        // converter (and every HF checkpoint) writes arch `qwen3next` with grouped heads.
+        tiled_heads: arch.starts_with("qwen35"),
     })
 }
 

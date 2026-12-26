@@ -340,6 +340,7 @@ fn test_config(port: u16) -> crate::server::ServerConfig {
         reasoning_parser: None,
         jump_forward: false,
         slot_save_path: None,
+        realtime: crate::server::RealtimeOptions::default(),
     }
 }
 

@@ -8,6 +8,15 @@ use super::{EncodedMedia, MediaKind, MultimodalEncoder};
 pub struct MediaInputs {
     /// Embedding that replaces the token embedding at a prompt index.
     pub overrides: Vec<(usize, Vec<f32>)>,
+    /// Content hash of the whole prompt's media in prompt order, from the embeddings
+    /// (`vision::media_hash::hash_media`); `None` for a text-only prompt. Never 0 and never
+    /// assignable apart from the items: `place_media` computes it, so a caller cannot attach
+    /// media and forget the hash.
+    pub media_hash: Option<u64>,
+    /// Hash of each media item in prompt order, with the prompt index of its first
+    /// placeholder token: the scheduler mixes each one into the first block that holds one
+    /// of that item's placeholders (`scheduler::chain_hashes`).
+    pub media_item_hashes: Vec<(usize, u64)>,
     /// Three-axis position ids for families with multimodal rotary embeddings.
     pub mrope: Option<MropePositions>,
     /// DeepStack features per decoder layer: (prompt index, row to add to the hidden state).
@@ -173,6 +182,12 @@ pub fn place_media(
     }
     let mrope = if media.is_empty() { None } else { encoder.positions(ids.len(), &spans)? };
     let visible_lengths = if media.is_empty() { None } else { encoder.visible_lengths(ids.len(), &spans)? };
+    let (media_hash, item_hashes) = super::media_hash::hash_media(&media);
+    let media_item_hashes: Vec<(usize, u64)> = runs_of
+        .iter()
+        .zip(&item_hashes)
+        .filter_map(|(runs, hash)| runs.first().map(|(start, _)| (*start, *hash)))
+        .collect();
     let mut overrides = Vec::new();
     let mut deepstack: Vec<Vec<(usize, Vec<f32>)>> = Vec::new();
     for (item, m) in media.into_iter().enumerate() {
@@ -192,7 +207,7 @@ pub fn place_media(
         overrides.extend(at.into_iter().zip(m.embeddings));
     }
     overrides.sort_by_key(|o| o.0);
-    Ok(MediaInputs { overrides, mrope, deepstack, visible_lengths })
+    Ok(MediaInputs { overrides, media_hash, media_item_hashes, mrope, deepstack, visible_lengths })
 }
 
 #[cfg(test)]

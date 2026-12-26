@@ -58,6 +58,7 @@ FIXTURES = {
     "qwen2-vl": "Qwen2-VL: ViT with 2D RoPE, LayerNorm, QuickGELU MLP, patch merger, M-RoPE",
     "qwen2.5-vl": "Qwen2.5-VL: RMSNorm, SwiGLU MLP, window attention with full-attention layers, M-RoPE",
     "qwen3-vl": "Qwen3-VL: learned interpolated position embeddings, DeepStack, interleaved M-RoPE, per-frame video",
+    "qwen3.5-vl": "Qwen3.5/3.6: Qwen3-VL tower without DeepStack on a gated-DeltaNet text model, interleaved M-RoPE, per-frame video",
 }
 
 CHAT_TEMPLATE = (
@@ -151,6 +152,47 @@ def qwen_configs(variant: str, vocab: int):
             hidden_act="quick_gelu",
         )
         return T.Qwen2VLConfig(text_config=text, vision_config=vision, tie_word_embeddings=True, **ids), T.Qwen2VLForConditionalGeneration
+    if variant == "qwen3.5-vl":
+        # Qwen3.5 text model: gated DeltaNet layers with a full-attention layer every
+        # `full_attention_interval`, partial rotary factor, interleaved M-RoPE sections.
+        # The tower is the Qwen3-VL tower without DeepStack.
+        text35 = dict(
+            text,
+            head_dim=16,
+            num_hidden_layers=4,
+            full_attention_interval=4,
+            linear_conv_kernel_dim=4,
+            linear_key_head_dim=16,
+            linear_value_head_dim=16,
+            linear_num_key_heads=2,
+            linear_num_value_heads=2,
+            attn_output_gate=True,
+            rope_parameters={
+                "rope_type": "default",
+                "rope_theta": 10000.0,
+                "mrope_section": [2, 1, 1],
+                "mrope_interleaved": True,
+                "partial_rotary_factor": 0.5,
+            },
+        )
+        vision35 = dict(
+            depth=4,
+            hidden_size=32,
+            intermediate_size=48,
+            num_heads=2,
+            out_hidden_size=64,
+            patch_size=16,
+            spatial_merge_size=2,
+            temporal_patch_size=2,
+            in_channels=3,
+            num_position_embeddings=16,
+            deepstack_visual_indexes=[],
+            hidden_act="gelu_pytorch_tanh",
+        )
+        return (
+            T.Qwen3_5Config(text_config=text35, vision_config=vision35, tie_word_embeddings=True, **ids),
+            T.Qwen3_5ForConditionalGeneration,
+        )
     if variant == "qwen3-vl":
         text3 = dict(text, head_dim=16, rope_parameters={"rope_type": "default", "rope_theta": 10000.0, "mrope_section": [4, 2, 2], "mrope_interleaved": True})
         vision3 = dict(
@@ -197,16 +239,27 @@ def build(variant: str, out: Path, vocab: int = 320):
     model = cls._from_config(config, dtype=torch.float32, attn_implementation="eager")
     with torch.no_grad():
         for name, p in model.named_parameters():
-            if name.endswith("norm.weight") or "norm" in name.split(".")[-2] or name.endswith("ln_q.weight"):
+            if variant == "qwen3.5-vl" and "linear_attn.norm" in name:
+                # the gated output norm weight is centred on 1, not 0: keep it near 1
+                p.copy_(0.8 + 0.4 * torch.rand_like(p))
+            elif variant == "qwen3.5-vl" and (name.endswith("norm.weight") or "norm" in name.split(".")[-2] or name.endswith("ln_q.weight")):
+                # Qwen3.5 RMSNorm weights are stored centred on 0 (the engine adds 1)
+                p.normal_(0, 0.05)
+            elif name.endswith("norm.weight") or "norm" in name.split(".")[-2] or name.endswith("ln_q.weight"):
                 p.copy_(0.8 + 0.4 * torch.rand_like(p))
             elif p.dim() > 1:
                 p.normal_(0, 0.12)
             else:
                 p.normal_(0, 0.05)
     model.eval()
+    if variant == "qwen3.5-vl":
+        # a tied checkpoint stores one tensor: lm_head copies embed_tokens so the
+        # converter dropping output.weight stays lossless
+        with torch.no_grad():
+            model.lm_head.weight.copy_(model.model.language_model.embed_tokens.weight)
     model.save_pretrained(out, safe_serialization=True)
 
-    v3 = variant == "qwen3-vl"
+    v3 = variant in ("qwen3-vl", "qwen3.5-vl")
     height, width = (96, 128) if v3 else (84, 112)
     mean = [0.5, 0.5, 0.5] if v3 else [0.48145466, 0.4578275, 0.40821073]
     std = [0.5, 0.5, 0.5] if v3 else [0.26862954, 0.26130258, 0.27577711]

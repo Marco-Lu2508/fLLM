@@ -225,7 +225,7 @@ Only two things count here: whether the **text part** is supported (checkpoints 
 | `Qwen3OmniMoeForConditionalGeneration` | SGLang+vLLM | qwen3moe | U | vision no, audio no | - | As above: `thinker.model.*` text LM + `thinker_config.text_config` converted to `qwen3moe` (tested in `plan.rs`), audio/vision/talker skipped |
 | `Qwen4ExpForConditionalGeneration` | SGLang+vLLM | qwen4_exp | N | vision no | L | see Qwen4Exp (group E) |
 | `Qwen2AudioForConditionalGeneration` | SGLang+vLLM | qwen2 | V | audio no (Whisper encoder) | - |  |
-| `Qwen3ASRForConditionalGeneration`, `Qwen3ASRRealtimeGeneration` | SGLang+vLLM | qwen3 | V | audio no | - | LM = Qwen3; the audio encoder is missing |
+| `Qwen3ASRForConditionalGeneration`, `Qwen3ASRRealtimeGeneration` | SGLang+vLLM | qwen3 | V | audio yes | - | LM = Qwen3 with the audio tower; `/v1/audio/transcriptions` and chat `input_audio` |
 | `Llama4ForConditionalGeneration` | SGLang+vLLM | llama4 | V | vision no | - | Scout/Maverick text |
 | `Mistral3ForConditionalGeneration`, `PixtralForConditionalGeneration`, `PixtralVisionModel` | SGLang+vLLM | ministral3 / mistral | V | vision no (Pixtral ViT) | - | Mistral Small 3.x, Ministral 3, Medium 3.5 |
 | `VoxtralForConditionalGeneration`, `VoxtralRealtimeGeneration` | SGLang+vLLM | mistral (Ministral/Mistral-Small LM) | V | audio no (Whisper-like) | - |  |

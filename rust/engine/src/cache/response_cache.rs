@@ -53,6 +53,10 @@ pub struct Fingerprint {
     pub sampling: Vec<(String, String)>,
     /// Fingerprint of the grammar / JSON schema, empty when generation is unconstrained.
     pub grammar: String,
+    /// Hash of the media embeddings of the prompt, empty for text-only prompts: placeholder
+    /// tokens are identical for different pictures of the same size, so without this the
+    /// key would hand one picture's answer to another.
+    pub media: String,
 }
 
 impl Fingerprint {
@@ -85,6 +89,8 @@ impl Fingerprint {
         for token in prompt {
             hasher.update(token.to_le_bytes());
         }
+        hasher.update(b"\0media\0");
+        hasher.update(self.media.as_bytes());
         hasher.finalize().into()
     }
 
@@ -351,6 +357,7 @@ mod tests {
             loras: vec![],
             sampling: vec![("temperature".into(), temperature.into()), ("max_tokens".into(), "16".into())],
             grammar: String::new(),
+            media: String::new(),
         }
     }
 
@@ -393,6 +400,18 @@ mod tests {
         let key_b = fp("0").key(&[9], "key-b");
         assert_ne!(key_a, key_b);
         assert_eq!(key_a, fp("0").key(&[9], "key-a"));
+    }
+
+    #[test]
+    fn a_picture_is_part_of_the_key() {
+        let base = fp("0");
+        let mut other = base.clone();
+        other.media = "picture-a".into();
+        assert_ne!(base.key(&[1, 2, 3], ""), other.key(&[1, 2, 3], ""), "the same placeholders with another picture get another key");
+        let mut third = base.clone();
+        third.media = "picture-b".into();
+        assert_ne!(other.key(&[1, 2, 3], ""), third.key(&[1, 2, 3], ""));
+        assert_eq!(other.key(&[1, 2, 3], ""), other.key(&[1, 2, 3], ""));
     }
 
     #[test]

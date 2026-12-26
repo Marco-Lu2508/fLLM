@@ -1666,6 +1666,34 @@ pub fn gelu(x: f32) -> f32 {
             * (-a * a).exp();
     0.5 * x * (1.0 + erf.copysign(z))
 }
+
+/// `gelu` over a whole buffer: the exponential goes through the vector form in
+/// `cpu_elementwise` (`exp_shifted` at 0, clamped at -80 like its scalar tail), the rest
+/// of the formula lane by lane. Same values as the scalar form up to the vector
+/// exponential's own rounding (below 1e-6 relative; see its tests).
+pub fn gelu_exact_in_place(values: &mut [f32]) {
+    values.par_chunks_mut(8192).for_each(|chunk| {
+        let mut exps: Vec<f32> = chunk.iter().map(|&x| {
+            let z = x * std::f32::consts::FRAC_1_SQRT_2;
+            -z.abs() * z.abs()
+        }).collect();
+        crate::cpu_elementwise::exp_shifted(&mut exps, 0.0);
+        for (v, e) in chunk.iter_mut().zip(&exps) {
+            let x = *v;
+            let z = x * std::f32::consts::FRAC_1_SQRT_2;
+            let a = z.abs();
+            let t = 1.0 / (1.0 + 0.3275911 * a);
+            let erf = 1.0 - (((((1.0614054 * t - 1.4531521) * t) + 1.4214138) * t - 0.28449672) * t + 0.2548296) * t * e;
+            *v = 0.5 * x * (1.0 + erf.copysign(z));
+        }
+    });
+}
+
+/// Tanh-form GELU over a whole buffer, with the vector tanh of `cpu_elementwise` where
+/// the CPU has one; the scalar tanh otherwise. Same values as the scalar form.
+pub fn gelu_tanh_in_place(values: &mut [f32]) {
+    crate::cpu_elementwise::gelu_tanh(values);
+}
 pub fn normalize(x: &mut [f32]) -> Result<(), String> {
     if x.iter().any(|v| !v.is_finite()) {
         return Err("non-finite encoder result".into());
@@ -1712,6 +1740,24 @@ mod tests {
         assert!((x[0] - 3.0757656).abs() < 1e-5);
         assert!((x[1] - 4.0).abs() < 1e-5);
     }
+    #[test]
+    fn gelu_in_place_matches_the_scalar_form() {
+        for n in [0usize, 1, 7, 8192, 8193, 20000] {
+            let values: Vec<f32> = (0..n).map(|i| (i as f32 - n as f32 / 2.0) * 0.01).collect();
+            let mut fast = values.clone();
+            gelu_exact_in_place(&mut fast);
+            for (x, y) in values.iter().zip(&fast) {
+                assert!((gelu(*x) - *y).abs() <= 1e-6 + 1e-6 * y.abs(), "gelu({x}) = {y}");
+            }
+            let mut tanh_values = values.clone();
+            gelu_tanh_in_place(&mut tanh_values);
+            for (x, y) in values.iter().zip(&tanh_values) {
+                let want = 0.5 * *x * (1.0 + (0.797_884_6 * (*x + 0.044_715 * x * x * x)).tanh());
+                assert!((want - *y).abs() < 2e-6, "gelu_tanh({x}) = {y}, want {want}");
+            }
+        }
+    }
+
     #[test]
     fn gelu_matches_known_values() {
         assert!(gelu(0.0).abs() < 1e-6);

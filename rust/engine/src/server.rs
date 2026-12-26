@@ -13,6 +13,9 @@ use axum::{
     Json, Router,
 };
 mod api;
+
+/// Realtime voice plug-in surface for future recogniser/voice implementations.
+pub use api::realtime::{SpecStats, VoiceFactory, VoiceImpl, VoiceRegistry, VoiceWorker, WorkerSink};
 mod cache_gate;
 pub mod decision;
 pub(crate) mod errors;
@@ -161,6 +164,12 @@ struct AppState {
     /// The model has recurrent layers: only then are the share/boundary checkpoint hints computed (they are useless otherwise,
     /// and computing them re-renders and re-tokenizes the whole history per chat request).
     stateful: bool,
+    /// Realtime session limits; see `api::realtime`.
+    realtime: RealtimeOptions,
+    /// Live realtime sessions and their latency/interruption counters; see `api::realtime`.
+    pub(in crate::server) realtime_state: Arc<api::realtime::RealtimeState>,
+    /// Registered recogniser/voice implementations for this server.
+    pub(in crate::server) realtime_voice: Arc<std::sync::Mutex<api::realtime::VoiceRegistry>>,
     /// Live sampler for GET /v1/telemetry (lazy: no thread until the first poll).
     telemetry_sampler: Arc<crate::live_telemetry::Sampler>,
 }
@@ -175,6 +184,11 @@ enum WorkerCommand {
         max_tokens: usize,
         /// `cache_salt` of the request: 0 when it does not ask for isolation.
         prefix_salt: u64,
+        /// Content hash of the pictures of the request and where each item starts
+        /// (`None` for text-only): only prompts with the same pictures may share prefix
+        /// blocks and state checkpoints from the picture on.
+        media_hash: Option<u64>,
+        media_items: Vec<(usize, u64)>,
         sampling: Box<crate::sampling::SamplingParams>,
         constraint: Option<Box<llguidance::Matcher>>,
         images: Box<ImageOverrides>,
@@ -318,7 +332,11 @@ struct GenerationRx {
     error: Arc<std::sync::Mutex<Option<String>>>,
     _permit: tokio::sync::OwnedSemaphorePermit,
     /// Token budget and counters of the calling API key / HTTP request.
-    caller: Option<security::Caller>,
+    /// Behind a cell so a realtime guess release can attach the caller to
+    /// the already running job (its later tokens then charge as usual).
+    caller: std::sync::Arc<std::sync::Mutex<Option<security::Caller>>>,
+    /// Generated tokens seen through `recv`; counted while `caller` is locked, so a release charges each token once.
+    generated: Arc<std::sync::atomic::AtomicUsize>,
 }
 impl GenerationRx {
     async fn recv(&mut self) -> Option<Result<crate::runtime::TokenEvent, String>> {
@@ -326,7 +344,9 @@ impl GenerationRx {
             Some(event) => {
                 if let Ok(token) = &event {
                     self.observation.token();
-                    if let Some(caller) = &self.caller {
+                    let caller = security::lock(&self.caller);
+                    self.generated.fetch_add(1, Ordering::Relaxed);
+                    if let Some(caller) = caller.as_ref() {
                         caller.stats.completion_tokens.fetch_add(1, Ordering::Relaxed);
                         if let Some(limiter) = &caller.limiter {
                             limiter.charge_tokens(1);
@@ -344,6 +364,10 @@ impl GenerationRx {
             }
             None => security::lock(&self.error).take().map(Err),
         }
+    }
+
+    fn generated_count(&self) -> usize {
+        self.generated.load(Ordering::Relaxed)
     }
 }
 
@@ -515,6 +539,22 @@ pub struct ServerConfig {
     pub diffusion_threshold: Option<f32>,
     /// Directory of `POST /slots/{id}` save/restore/erase (`--slot-save-path`); `None`: the actions answer that they are off.
     pub slot_save_path: Option<std::path::PathBuf>,
+    /// Realtime voice settings (recogniser/voice models, session limits); see `HttpOptions`.
+    pub realtime: RealtimeOptions,
+}
+
+/// Settings of the `/v1/realtime` route.
+#[derive(Clone, Debug)]
+pub struct RealtimeOptions {
+    pub max_sessions: usize,
+    pub idle_timeout: std::time::Duration,
+    pub write_timeout: std::time::Duration,
+}
+
+impl Default for RealtimeOptions {
+    fn default() -> Self {
+        RealtimeOptions { max_sessions: 8, idle_timeout: std::time::Duration::from_secs(300), write_timeout: std::time::Duration::from_secs(10) }
+    }
 }
 
 /// Temperature of an OpenAI-style request that sets none and whose model ships no `generation_config.json` sampling
@@ -683,6 +723,9 @@ fn build(runtime: &InferenceRuntime, tokenizer: TokenizerBundle, config: ServerC
         diffusion_threshold: config.diffusion_threshold,
         slot_save_path: config.slot_save_path.clone(),
         stateful: runtime.model.is_stateful(),
+        realtime: config.realtime.clone(),
+        realtime_state: Arc::new(api::realtime::RealtimeState::new(config.realtime.max_sessions)),
+        realtime_voice: Arc::new(std::sync::Mutex::new(api::realtime::VoiceRegistry::default())),
         telemetry_sampler: crate::live_telemetry::sampler(),
     });
     let upload_limit = api::batches::max_upload_bytes();
@@ -828,6 +871,7 @@ fn build(runtime: &InferenceRuntime, tokenizer: TokenizerBundle, config: ServerC
         .route("/v1/messages", post(api::anthropic::messages))
         .route("/v1/messages/count_tokens", post(api::anthropic::count_tokens))
         .route("/v1/responses", post(api::responses::create))
+        .route("/v1/realtime", get(api::realtime::connect))
         .route("/v1/responses/{id}", get(api::responses::get_one).delete(api::responses::delete_one))
         .route("/v1/completions", post(completions))
         .route("/v1/chat/completions", post(chat_completions))
@@ -939,6 +983,7 @@ pub fn serve(
     let ready = state.ready.clone();
     let exit_signal = state.exit_signal.clone();
     let context = state.http.clone();
+    let rt_state = state.realtime_state.clone();
     api::studio_ops::spawn_idle_unload(state.metrics.clone());
     let scheduler_state = Arc::downgrade(&state);
     // the router owns the last sender of the worker channel; the worker must see it disconnect to stop
@@ -986,7 +1031,11 @@ pub fn serve(
                 ready.store(true, Ordering::Relaxed);
                 api::schedule::start(scheduler_state, tokio::runtime::Handle::current());
                 // the router (and with it the sender of the worker channel) lives until the last connection is gone
-                http::serve(listener, router, context, ready.clone(), shutdown_signal(shutdown_rx, exit_signal)).await
+                let served = http::serve(listener, router, context, ready.clone(), shutdown_signal(shutdown_rx, exit_signal, rt_state.clone())).await;
+                // an upgraded connection is no longer one of the server's: without this wait the runtime would end
+                // before the realtime sessions have sent their Close frame
+                rt_state.sessions_ended(std::time::Duration::from_secs(5)).await;
+                served
             })
         })
         .map_err(|e| format!("cannot start HTTP thread: {e}"))?;
@@ -1034,7 +1083,7 @@ fn listen_address(host: &str, port: u16) -> Result<SocketAddr, String> {
 
 /// Completes on the first SIGINT/SIGTERM (or when the worker has stopped, or `POST /admin/exit`
 /// fires `exit`); a second SIGINT ends the process at once.
-async fn shutdown_signal(mut shutdown: tokio::sync::oneshot::Receiver<()>, exit: Arc<tokio::sync::Notify>) {
+async fn shutdown_signal(mut shutdown: tokio::sync::oneshot::Receiver<()>, exit: Arc<tokio::sync::Notify>, rt_state: Arc<api::realtime::RealtimeState>) {
     #[cfg(unix)]
     {
         let mut terminate =
@@ -1070,6 +1119,7 @@ async fn shutdown_signal(mut shutdown: tokio::sync::oneshot::Receiver<()>, exit:
         _ = exit.notified() => {},
     }
     api::mcp::shutdown();
+    rt_state.begin_shutdown();
     api::agent_browser::shutdown().await;
     crate::backend::npu::flm::shutdown();
     tracing::info!("shutdown requested; finishing requests in flight (press Ctrl-C again to stop immediately)");
@@ -1499,6 +1549,8 @@ fn accept_command(
             prompt,
             max_tokens,
             prefix_salt,
+            media_hash,
+            media_items,
             sampling,
             constraint,
             images,
@@ -1514,6 +1566,7 @@ fn accept_command(
                 };
                 // the salt has to be on the sequence before the first admission computes its prefix chain
                 runtime.set_request_prefix_salt(&request_id, prefix_salt);
+                runtime.set_request_media_hash(&request_id, media_hash, &media_items);
                 let attached = runtime
                     .attach_media(sequence_id, *images)
                     .and_then(|()| match constraint {
@@ -1988,7 +2041,7 @@ async fn health_generate(State(state): State<Arc<AppState>>) -> Response {
         if mode == crate::diffusion_lm::DiffusionMode::Autoregressive {
             Admission::ordinary()
         } else {
-            Admission { diffusion: Some((req, Vec::new())), stop_strings: Vec::new(), autoregressive: false }
+            Admission { diffusion: Some((req, Vec::new())), stop_strings: Vec::new(), autoregressive: false, caller: None, count_request: true }
         }
     } else {
         Admission::ordinary()
@@ -2454,6 +2507,7 @@ async fn metrics(State(state): State<Arc<AppState>>) -> Response {
     ));
         body.push_str(&format!("# TYPE fllm_draft_proposed_tokens_total counter\nfllm_draft_proposed_tokens_total {}\n# TYPE fllm_draft_accepted_tokens_total counter\nfllm_draft_accepted_tokens_total {}\n",state.metrics.draft_proposed.load(Ordering::Relaxed),state.metrics.draft_accepted.load(Ordering::Relaxed)));
         body.push_str(&state.metrics.observability.render());
+        body.push_str(&state.realtime_state.prometheus());
         body.push_str(&server_health_metrics(&state));
     }
     if style != MetricsStyle::Fllm {
@@ -3496,13 +3550,13 @@ fn resolve_diffusion_admission(
     crate::diffusion_lm::generate::refuse_unsupported(cfg, &req, &[])?;
     let (mode, _, _) = req.resolved(cfg);
     if mode == crate::diffusion_lm::DiffusionMode::Autoregressive {
-        return Ok(Some(Admission { diffusion: None, stop_strings: Vec::new(), autoregressive: true }));
+        return Ok(Some(Admission { diffusion: None, stop_strings: Vec::new(), autoregressive: true, caller: None, count_request: true }));
     }
     let features = diffusion_features(body, sampling, mode, has_constraint, has_images, beam);
     if let Some((_, name)) = features.iter().find(|(on, _)| *on) {
         return Err(diffusion_refusal(cfg, name));
     }
-    Ok(Some(Admission { diffusion: Some((req, features)), stop_strings: stop_strings.to_vec(), autoregressive: false }))
+    Ok(Some(Admission { diffusion: Some((req, features)), stop_strings: stop_strings.to_vec(), autoregressive: false, caller: None, count_request: true }))
 }
 
 /// Capabilities a diffusion request asked for that block diffusion cannot honour, as (asked, name)
@@ -3662,7 +3716,8 @@ fn submit_diffusion_request(
         inner: rx,
         error,
         _permit: permit,
-        caller: security::current_caller(),
+        caller: std::sync::Arc::new(std::sync::Mutex::new(security::current_caller())),
+        generated: Arc::default(),
     })
 }
 
@@ -3984,6 +4039,9 @@ async fn openai_generate_pp(
     let mut coal_lead: Option<crate::cache::coalescer::Leader> = None;
     // only a *budgeted* reasoning request changes the text; the parser alone is part of the model identity
     let reasoning_budgeted = reasoning.as_ref().is_some_and(|spec| spec.budget.is_some());
+    // a request with media never takes part in the output cache or the coalescer: its key
+    // would be the placeholder tokens alone, and two different pictures of the same size
+    // share those. (The hash now rides in MediaInputs for the prefix cache only.)
     let cache_eligible = n == 1 && best_of == 1 && images.is_empty() && !reasoning_budgeted;
     // a streamed request is answered from the cache too: the stored tokens are replayed through the stream code below
     let replay = if stream && cache_eligible && !logprobs_requested { cache_gate::replay(&state, &body, &prompt) } else { None };
@@ -4427,8 +4485,9 @@ async fn openai_generate_pp(
         if let Some(slot) = choice_states.first().and_then(|c| c.id_slot) {
             payload["id_slot"] = json!(slot);
         }
-        // remember the answer for an identical, deterministic request
-        if !reasoning_budgeted {
+        // remember the answer for an identical, deterministic request (a media request is
+        // never stored: its tokens alone would not name the picture)
+        if !reasoning_budgeted && cache_eligible {
             let text: String = choice_states.iter().map(|c| c.filter.text()).collect();
             let tokens: Vec<u32> = choice_states.iter().flat_map(|c| c.ids.iter().copied()).collect();
             let finish = choice_states.first().map(|c| c.reason).unwrap_or("stop");
@@ -5454,7 +5513,7 @@ fn submit_constrained(
     images: ImageOverrides,
     prefix_salt: u64,
 ) -> Result<GenerationRx, Response> {
-    submit_request(state, request_id, prompt, max_tokens, sampling, constraint, images, prefix_salt, None)
+    submit_request(state, request_id, prompt, max_tokens, sampling, constraint, images, prefix_salt, None, None, true)
 }
 
 #[allow(clippy::result_large_err, clippy::too_many_arguments)]
@@ -5468,8 +5527,21 @@ fn submit_request(
     images: ImageOverrides,
     prefix_salt: u64,
     beam: Option<crate::beam::BeamParams>,
+    caller_override: Option<Option<security::Caller>>,
+    count_request: bool,
 ) -> Result<GenerationRx, Response> {
-    submit_request_admitted(state, request_id, prompt, max_tokens, sampling, constraint, images, prefix_salt, beam, Admission::ordinary())
+    submit_request_admitted(
+        state,
+        request_id,
+        prompt,
+        max_tokens,
+        sampling,
+        constraint,
+        images,
+        prefix_salt,
+        beam,
+        Admission { caller: caller_override, count_request, ..Admission::ordinary() },
+    )
 }
 
 /// What admitted a request into this function: which Submit command it becomes is decided here,
@@ -5482,11 +5554,17 @@ struct Admission {
     /// The caller explicitly resolved `diffusion_mode=autoregressive` for a Nemotron model (only
     /// the OpenAI path can); such a request takes the ordinary scheduler path by design.
     autoregressive: bool,
+    /// Explicit caller overriding the task-local one (realtime runs its
+    /// jobs outside the HTTP request task); `None` keeps the task-local.
+    caller: Option<Option<security::Caller>>,
+    /// Count this request's prompt tokens in the observability metrics
+    /// (realtime guesses do not count until released).
+    count_request: bool,
 }
 
 impl Admission {
     fn ordinary() -> Self {
-        Admission { diffusion: None, stop_strings: Vec::new(), autoregressive: false }
+        Admission { diffusion: None, stop_strings: Vec::new(), autoregressive: false, caller: None, count_request: true }
     }
 }
 
@@ -5569,7 +5647,11 @@ fn submit_request_admitted(
         .clone()
         .try_acquire_owned()
         .map_err(|_| queue_full(state))?;
-    let caller = security::current_caller();
+    let caller = match &admission.caller {
+        Some(Some(c)) => Some(c.clone()),
+        Some(None) => None,
+        None => security::current_caller(),
+    };
     if let Some(caller) = &caller {
         // prompt tokens count against --rate-limit's token budget when the request is admitted, generated ones as they appear
         caller.stats.prompt_tokens.fetch_add(prompt.len() as u64, Ordering::Relaxed);
@@ -5577,7 +5659,9 @@ fn submit_request_admitted(
             limiter.charge_tokens(prompt.len());
         }
     }
-    state.metrics.observability.prompt_tokens(prompt.len());
+    if admission.count_request {
+        state.metrics.observability.prompt_tokens(prompt.len());
+    }
     if let Some(caller) = &caller {
         tracing::debug!(request_id = %caller.request_id, engine_request = request_id, prompt_tokens = prompt.len(), max_tokens, "request admitted");
     }
@@ -5592,6 +5676,8 @@ fn submit_request_admitted(
             prompt,
             max_tokens,
             prefix_salt,
+            media_hash: images.media_hash,
+            media_items: images.media_item_hashes.clone(),
             sampling: Box::new(sampling),
             constraint: constraint.map(Box::new),
             images: Box::new(images),
@@ -5614,7 +5700,8 @@ fn submit_request_admitted(
         inner: rx,
         error,
         _permit: permit,
-        caller,
+        caller: std::sync::Arc::new(std::sync::Mutex::new(caller)),
+        generated: Arc::default(),
     })
 }
 
@@ -5809,7 +5896,8 @@ mod chat_template_tests {
             error,
             observation: Arc::new(crate::metrics::Metrics::new()).generation(),
             _permit: permit,
-            caller: None,
+            caller: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            generated: Arc::default(),
         };
         assert!(sender.send(Err("first".into())).is_ok());
         assert!(sender.send(Err("second".into())).is_ok());

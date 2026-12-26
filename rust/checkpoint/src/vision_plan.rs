@@ -49,8 +49,17 @@ const FAMILIES: &[Family] = &[
         interleaved_mrope: true,
         prefixes: &["model.visual.", "visual."],
     },
+    // Qwen3.5 / Qwen3.6 (`qwen3_5`, `qwen3_5_moe`) and Qwen3.8-Flash-Next (`qwen4_exp`):
+    // the tower is the Qwen3-VL tower without DeepStack (empty `deepstack_visual_indexes`),
+    // tensors under `model.visual.*` with `mlp.linear_fc1/2`, `merger.*` and `pos_embed.weight`.
     Family {
-        model_types: &["qwen4", "qwen4_moe", "qwen4_exp"],
+        model_types: &["qwen3_5", "qwen3_5_moe", "qwen4_exp"],
+        name: "qwen35_vl",
+        interleaved_mrope: true,
+        prefixes: &["model.visual.", "visual."],
+    },
+    Family {
+        model_types: &["qwen4", "qwen4_moe"],
         name: "qwen4_vl",
         interleaved_mrope: true,
         prefixes: &["model.visual.", "visual."],
@@ -141,8 +150,11 @@ impl VisionPlan {
             .cloned()
             .unwrap_or(Value::Null);
         let is_asr = family.name == "qwen3_asr";
+        // Text-only checkpoints of a multimodal family (e.g. `qwen3_5` text models, and the
+        // `*_text` variants) carry no `vision_config`: they convert without a tower. A
+        // multimodal checkpoint that declares one but malformed still fails below.
         if !is_asr && vision.is_none() {
-            return Err(format!("{model_type} config.json has no vision_config"));
+            return Ok(None);
         }
         let vision = vision.cloned().unwrap_or(Value::Null);
         let preprocessor = match std::fs::read(root.join("preprocessor_config.json")) {
@@ -274,7 +286,31 @@ mod tests {
         let none = |cfg: Value| VisionPlan::from_config(&cfg, Path::new("/nonexistent")).unwrap().is_none();
         assert!(none(json!({"model_type": "llama"})));
         assert!(none(json!({"model_type": "deepseek", "vision_config": {}})));
-        assert!(VisionPlan::from_config(&json!({"model_type": "qwen2_vl"}), Path::new("/x")).is_err());
+        // a text-only checkpoint of a multimodal family (no vision_config) converts without a tower
+        assert!(none(json!({"model_type": "qwen2_vl"})));
+        assert!(none(json!({"model_type": "qwen3_5"})));
+        assert!(none(json!({"model_type": "qwen4_exp"})));
+    }
+
+    #[test]
+    fn qwen35_family_selects_the_tower_tensors() {
+        let cfg = json!({"model_type": "qwen3_5", "vision_config": {"depth": 12}, "image_token_id": 248056});
+        let plan = VisionPlan::from_config(&cfg, Path::new("/nonexistent")).unwrap().unwrap();
+        assert_eq!(
+            plan.tensor_name("model.visual.blocks.0.attn.qkv.weight").as_deref(),
+            Some("v.hf.blocks.0.attn.qkv.weight")
+        );
+        assert_eq!(
+            plan.tensor_name("model.visual.merger.linear_fc1.weight").as_deref(),
+            Some("v.hf.merger.linear_fc1.weight")
+        );
+        assert_eq!(plan.tensor_name("model.language_model.layers.0.mlp.gate_proj.weight"), None);
+        let cfg4 = json!({"model_type": "qwen4_exp", "vision_config": {"depth": 27}, "image_token_id": 248056});
+        let plan4 = VisionPlan::from_config(&cfg4, Path::new("/nonexistent")).unwrap().unwrap();
+        assert_eq!(
+            plan4.tensor_name("model.visual.pos_embed.weight").as_deref(),
+            Some("v.hf.pos_embed.weight")
+        );
     }
 
     #[test]

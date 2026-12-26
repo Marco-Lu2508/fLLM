@@ -72,6 +72,12 @@ pub struct HttpOptions {
     pub server_overrides: BTreeMap<String, String>,
     /// Where the keys made on the Studio page are kept (hashed), so they survive a restart; `None`: they live in memory only.
     pub key_store: Option<PathBuf>,
+    /// Simultaneous realtime sessions (`--realtime-max-sessions`, default 8).
+    pub realtime_max_sessions: usize,
+    /// Idle time after which a realtime session closes (`--realtime-idle-timeout`, default 300 s, 0 = unlimited).
+    pub realtime_idle_timeout: Duration,
+    /// Time one socket send may block before the session closes (`--realtime-write-timeout`, default 10 s).
+    pub realtime_write_timeout: Duration,
     /// Keys that may only read `GET /v1/telemetry` (`--telemetry-key`); kept apart from the full keys.
     pub telemetry_keys: Vec<String>,
 }
@@ -105,6 +111,9 @@ impl Default for HttpOptions {
             config_path: None,
             server_overrides: BTreeMap::new(),
             key_store: None,
+            realtime_max_sessions: 8,
+            realtime_idle_timeout: Duration::from_secs(300),
+            realtime_write_timeout: Duration::from_secs(10),
             telemetry_keys: Vec::new(),
         }
     }
@@ -119,6 +128,7 @@ pub const USAGE: &str = "\
              [--allow-remote-images] [--max-queue N] [--model-alias NAME]... [--max-loaded-models N]
              [--model-memory-budget SIZE] [--metrics-style fllm|vllm|both] [--log-level LEVEL]
              [--log-format text|json] [--access-log]
+             [--realtime-max-sessions N] [--realtime-idle-timeout S] [--realtime-write-timeout S]
        environment: FLLM_CONFIG, FLLM_API_KEY (comma separated keys; used only when no --api-key/--api-key-file is given), RUST_LOG";
 
 fn duration(flag: &str, raw: &str) -> Result<Duration, String> {
@@ -567,6 +577,19 @@ impl HttpOptions {
                 }
             }
             "--log-level" => self.log_level = Some(value(index)?),
+            "--realtime-write-timeout" => {
+                self.realtime_write_timeout = duration(&flag, &value(index)?)?;
+            }
+            "--realtime-max-sessions" => {
+                self.realtime_max_sessions = value(index)?
+                    .parse()
+                    .ok()
+                    .filter(|n| *n > 0)
+                    .ok_or("--realtime-max-sessions must be a positive integer")?;
+            }
+            "--realtime-idle-timeout" => {
+                self.realtime_idle_timeout = duration(&flag, &value(index)?)?;
+            }
             "--log-format" => {
                 self.log_format = match value(index)?.to_ascii_lowercase().as_str() {
                     "text" => LogFormat::Text,

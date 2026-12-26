@@ -1,5 +1,5 @@
 //! Speech-to-text over the engine's Qwen3 decoder: the shared core behind the
-//! REST transcription routes and the realtime `SpeechToText` adapter.
+//! REST transcription routes.
 //!
 //! Flow for one utterance: decode the container to 16 kHz mono
 //! ([`decode_audio`]), cut long recordings at VAD pauses ([`segment`]), and for
@@ -18,7 +18,7 @@
 //! Decoding runs on the runtime worker through the ordinary submit path with
 //! the tower embeddings attached as media ([`crate::vision::pipeline::MediaInputs`]).
 //! The core here is transport-free: it takes a submit closure so the server
-//! (REST), the realtime adapter and tests drive the same code.
+//! (REST) and tests drive the same code.
 
 use crate::asr::decode::{segment, DecodedAudio, Segment, SegmentConfig, SAMPLE_RATE};
 use crate::asr::encoder::Qwen3AsrEncoder;
@@ -360,7 +360,7 @@ pub fn build_prompt(tokenizer: &TokenizerBundle, tower: &Qwen3AsrEncoder, embedd
         ids.push(special_id(tokenizer, "<asr_text>")?);
     }
     let overrides: Vec<(usize, Vec<f32>)> = embeddings.chunks_exact(tower.cfg.output_dim).enumerate().map(|(i, row)| (audio_at + i, row.to_vec())).collect();
-    let media = MediaInputs { overrides, mrope: None, deepstack: Vec::new(), visible_lengths: None };
+    let media = MediaInputs { overrides, ..Default::default() };
     Ok((ids, media))
 }
 

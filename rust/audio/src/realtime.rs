@@ -161,16 +161,42 @@ impl Default for TurnDetection {
 }
 
 impl TurnDetection {
-    #[allow(dead_code)]
-    fn from_wire(v: &serde_json::Value) -> Result<Option<Self>> {
-        Self::from_wire_merged(v, None)
-    }
-
     /// Like `from_wire`, but fields absent from `v` keep the values of
     /// `base` (a session.update is a partial merge, not a full replace).
     fn from_wire_merged(v: &serde_json::Value, base: Option<&TurnDetection>) -> Result<Option<Self>> {
         if v.is_null() {
             return Ok(None);
+        }
+        if let Some(kind) = v.get("type").and_then(|t| t.as_str()) {
+            if !["server_vad", "semantic_vad", "none"].contains(&kind) {
+                return err(format!("unsupported turn_detection type {kind:?}"));
+            }
+        }
+        if let Some(o) = v.as_object() {
+            for key in o.keys() {
+                if !["type", "threshold", "prefix_padding_ms", "silence_duration_ms", "create_response", "interrupt_response", "idle_timeout_ms", "eagerness"].contains(&key.as_str()) {
+                    return err(format!("unknown turn_detection field {key:?}"));
+                }
+            }
+            if o.get("idle_timeout_ms").is_some_and(|x| !x.is_null()) || o.get("eagerness").is_some_and(|x| !x.is_null()) {
+                return Err(Error("turn_detection.idle_timeout_ms and eagerness are not supported on this server".into()));
+            }
+            for key in ["threshold", "prefix_padding_ms", "silence_duration_ms"] {
+                if let Some(val) = o.get(key) {
+                    if !val.is_null() && val.as_f64().is_none() {
+                        return err(format!("turn_detection.{key} must be a number"));
+                    }
+                }
+            }
+            for key in ["create_response", "interrupt_response"] {
+                if let Some(val) = o.get(key) {
+                    if !val.is_null() && val.as_bool().is_none() {
+                        return err(format!("turn_detection.{key} must be a boolean"));
+                    }
+                }
+            }
+        } else {
+            return Err(Error("turn_detection must be an object or null".into()));
         }
         let d = base.cloned().unwrap_or_default();
         let kind = v.get("type").and_then(|t| t.as_str()).unwrap_or(&d.kind).to_string();
@@ -233,6 +259,17 @@ pub struct SessionConfig {
     pub speculative_turns: bool,
     /// Extension: pause (ms) at which speculation may start.
     pub speculative_pause_ms: u32,
+    /// Sampling temperature for this session's responses (`0` = greedy). The engine adapter applies it.
+    pub temperature: Option<f64>,
+    /// Maximum output tokens per response (`None` = the server default).
+    pub max_output_tokens: Option<usize>,
+    /// Context size in tokens, set by the server so the session machine can
+    /// drop old items before the prompt overflows (0 = unknown, no dropping).
+    pub context_tokens: usize,
+    /// Retention fraction for `truncation` (0..=1; `None` = keep the API default behaviour).
+    pub truncation_ratio: Option<f64>,
+    /// Client cache salt (extension, same rule as chat completions `cache_salt`).
+    pub cache_salt: Option<String>,
 }
 
 impl Default for SessionConfig {
@@ -250,6 +287,11 @@ impl Default for SessionConfig {
             tool_choice: None,
             speculative_turns: true,
             speculative_pause_ms: 200,
+            temperature: None,
+            max_output_tokens: None,
+            context_tokens: 0,
+            truncation_ratio: None,
+            cache_salt: None,
         }
     }
 }
@@ -264,76 +306,268 @@ impl SessionConfig {
     }
 
     /// Merges a partial `session` update: only fields present change.
+    /// Lenient shape handling for the old path; `apply_wire_strict` is the
+    /// validating form the server uses for client updates.
     pub fn apply_wire(&mut self, v: &serde_json::Value) -> Result<()> {
+        self.apply_wire_strict(v)
+    }
+
+    /// Validating merge: unknown fields and wrong-typed values are errors,
+    /// so nothing is silently ignored. `cache_salt` and `speculative_*` are
+    /// fLLM extensions.
+    pub fn apply_wire_strict(&mut self, v: &serde_json::Value) -> Result<()> {
         let obj = v.as_object().ok_or_else(|| Error("session must be an object".into()))?;
+        const KNOWN: &[&str] = &[
+            "type", "model", "output_modalities", "modalities", "instructions", "voice", "audio",
+            "input_audio_format", "output_audio_format", "input_audio_transcription_model",
+            "turn_detection", "tools", "tool_choice", "temperature", "max_output_tokens",
+            "truncation", "tracing", "include", "prompt", "reasoning", "parallel_tool_calls",
+            "speculative_turns", "speculative_pause_ms", "cache_salt",
+        ];
+        for key in obj.keys() {
+            if !KNOWN.contains(&key.as_str()) {
+                return err(format!("unknown session field {key:?}"));
+            }
+        }
+        if let Some(ty) = obj.get("type") {
+            if ty.as_str() != Some("realtime") {
+                return err(format!("session.type must be realtime, got {ty:?}"));
+            }
+        }
+        if let Some(m) = obj.get("model") {
+            if !m.is_null() && m.as_str().is_none() {
+                return Err(Error("session.model must be a string".into()));
+            }
+        }
+        for field in ["prompt", "reasoning", "parallel_tool_calls", "tracing", "include"] {
+            if let Some(val) = obj.get(field) {
+                if !val.is_null() {
+                    match field {
+                        "parallel_tool_calls" if val.as_bool().is_none() => {
+                            return Err(Error("session.parallel_tool_calls must be a boolean".into()))
+                        }
+                        "include" if val.as_array().is_none() => return Err(Error("session.include must be an array".into())),
+                        "prompt" | "reasoning" | "tracing" if !val.is_object() && !val.is_string() => {
+                            return err(format!("session.{field} is not supported on this server"))
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        for field in ["prompt", "reasoning", "parallel_tool_calls", "tracing", "include"] {
+            if obj.get(field).is_some_and(|val| !val.is_null()) {
+                return err(format!("session.{field} is not supported on this server"));
+            }
+        }
         if let Some(m) = obj.get("model") {
             self.model = m.as_str().map(|s| s.to_string());
         }
         if let Some(m) = obj.get("output_modalities").or_else(|| obj.get("modalities")) {
-            if let Some(a) = m.as_array() {
-                let mods: Vec<String> = a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect();
-                if !mods.is_empty() {
-                    self.output_modalities = mods;
+            let a = m.as_array().ok_or_else(|| Error("output_modalities must be an array".into()))?;
+            let mut mods = Vec::new();
+            for x in a {
+                match x.as_str() {
+                    Some("text") | Some("audio") => mods.push(x.as_str().unwrap().to_string()),
+                    other => return err(format!("unsupported output modality {other:?} (expected text or audio)")),
                 }
             }
+            if mods.is_empty() {
+                return Err(Error("output_modalities must not be empty".into()));
+            }
+            if mods.iter().filter(|m| m.as_str() == "audio").count() > 1 || mods.iter().filter(|m| m.as_str() == "text").count() > 1 {
+                return Err(Error("output_modalities must not repeat a modality".into()));
+            }
+            self.output_modalities = mods;
         }
         if let Some(i) = obj.get("instructions") {
-            self.instructions = i.as_str().map(|s| s.to_string());
+            if i.is_null() {
+                self.instructions = None;
+            } else if let Some(s) = i.as_str() {
+                self.instructions = Some(s.to_string());
+            } else {
+                return Err(Error("instructions must be a string".into()));
+            }
         }
         if let Some(t) = obj.get("voice") {
+            if !t.is_null() && t.as_str().is_none() {
+                return Err(Error("voice must be a string".into()));
+            }
             self.voice = t.as_str().map(|s| s.to_string());
         }
+        if let Some(t) = obj.get("cache_salt") {
+            if t.is_null() {
+                self.cache_salt = None;
+            } else if let Some(s) = t.as_str() {
+                self.cache_salt = Some(s.to_string());
+            } else if let Some(n) = t.as_u64() {
+                self.cache_salt = Some(n.to_string());
+            } else {
+                return Err(Error("cache_salt must be a string or number".into()));
+            }
+        }
+        if let Some(t) = obj.get("truncation") {
+            if t.is_null() || t.as_str() == Some("auto") {
+                self.truncation_ratio = None;
+            } else if t.as_str() == Some("disabled") {
+                self.truncation_ratio = Some(f64::NAN);
+            } else if let Some(o) = t.as_object() {
+                let ratio = o.get("retention_ratio").and_then(|x| x.as_f64());
+                match ratio {
+                    Some(r) if r.is_finite() && (0.0..=1.0).contains(&r) => self.truncation_ratio = Some(r),
+                    _ => return Err(Error("truncation.retention_ratio must be a number from 0.0 to 1.0".into())),
+                }
+                if let Some(limits) = o.get("token_limits") {
+                    if limits.get("post_instructions").is_some_and(|x| !x.is_null()) {
+                        return Err(Error("truncation.token_limits.post_instructions is not supported on this server".into()));
+                    }
+                }
+                for key in o.keys() {
+                    if !["type", "retention_ratio", "token_limits"].contains(&key.as_str()) {
+                        return err(format!("unknown truncation field {key:?}"));
+                    }
+                }
+            } else {
+                return Err(Error("truncation must be auto, disabled or an object with retention_ratio".into()));
+            }
+        }
         if let Some(t) = obj.get("speculative_turns") {
-            if let Some(b) = t.as_bool() {
-                self.speculative_turns = b;
+            match t.as_bool() {
+                Some(b) => self.speculative_turns = b,
+                None => return Err(Error("speculative_turns must be a boolean".into())),
             }
         }
         if let Some(t) = obj.get("speculative_pause_ms") {
-            if let Some(u) = t.as_u64() {
-                self.speculative_pause_ms = u as u32;
+            match t.as_u64() {
+                Some(u) => self.speculative_pause_ms = u as u32,
+                None => return Err(Error("speculative_pause_ms must be a non-negative integer".into())),
             }
         }
         if let Some(f) = obj.get("input_audio_format") {
-            self.input_audio_format = Some(AudioFormat::parse(f)?);
+            if !f.is_null() {
+                self.input_audio_format = Some(AudioFormat::parse(f)?);
+            }
         }
         if let Some(f) = obj.get("output_audio_format") {
-            self.output_audio_format = Some(AudioFormat::parse(f)?);
+            if !f.is_null() {
+                self.output_audio_format = Some(AudioFormat::parse(f)?);
+            }
         }
         if let Some(td) = obj.get("turn_detection") {
             self.turn_detection = TurnDetection::from_wire_merged(td, self.turn_detection.as_ref())?;
         }
         if let Some(audio) = obj.get("audio") {
-            if let Some(inp) = audio.get("input") {
-                if let Some(f) = inp.get("format") {
-                    self.input_audio_format = Some(AudioFormat::parse(f)?);
+            if !audio.is_null() {
+                let audio_obj = audio.as_object().ok_or_else(|| Error("audio must be an object".into()))?;
+                for key in audio_obj.keys() {
+                    if !["input", "output"].contains(&key.as_str()) {
+                        return err(format!("unknown audio field {key:?}"));
+                    }
                 }
-                if let Some(td) = inp.get("turn_detection") {
-                    self.turn_detection = TurnDetection::from_wire_merged(td, self.turn_detection.as_ref())?;
+                if let Some(inp) = audio.get("input") {
+                    if !inp.is_null() {
+                        let io = inp.as_object().ok_or_else(|| Error("audio.input must be an object".into()))?;
+                        for key in io.keys() {
+                            if !["format", "turn_detection", "transcription", "noise_reduction"].contains(&key.as_str()) {
+                                return err(format!("unknown audio.input field {key:?}"));
+                            }
+                        }
+                        if io.get("noise_reduction").is_some_and(|x| !x.is_null()) {
+                            return Err(Error("audio.input.noise_reduction is not supported on this server".into()));
+                        }
+                        if let Some(f) = inp.get("format") {
+                            self.input_audio_format = Some(AudioFormat::parse(f)?);
+                        }
+                        if let Some(td) = inp.get("turn_detection") {
+                            self.turn_detection = TurnDetection::from_wire_merged(td, self.turn_detection.as_ref())?;
+                        }
+                        if let Some(tr) = inp.get("transcription") {
+                            if tr.is_null() {
+                                self.input_transcription_model = None;
+                            } else {
+                                self.input_transcription_model =
+                                    tr.get("model").and_then(|m| m.as_str()).map(|s| s.to_string());
+                            }
+                        }
+                    }
                 }
-                if let Some(tr) = inp.get("transcription") {
-                    self.input_transcription_model =
-                        tr.get("model").and_then(|m| m.as_str()).map(|s| s.to_string());
-                }
-            }
-            if let Some(out) = audio.get("output") {
-                if let Some(f) = out.get("format") {
-                    self.output_audio_format = Some(AudioFormat::parse(f)?);
-                }
-                if let Some(vc) = out.get("voice") {
-                    self.voice = vc.as_str().map(|s| s.to_string());
+                if let Some(out) = audio.get("output") {
+                    if !out.is_null() {
+                        let oo = out.as_object().ok_or_else(|| Error("audio.output must be an object".into()))?;
+                        for key in oo.keys() {
+                            if !["format", "voice"].contains(&key.as_str()) {
+                                return err(format!("unknown audio.output field {key:?}"));
+                            }
+                        }
+                        if let Some(f) = out.get("format") {
+                            self.output_audio_format = Some(AudioFormat::parse(f)?);
+                        }
+                        if let Some(vc) = out.get("voice") {
+                            if !vc.is_null() && vc.as_str().is_none() {
+                                return Err(Error("audio.output.voice must be a string".into()));
+                            }
+                            self.voice = vc.as_str().map(|s| s.to_string());
+                        }
+                    }
                 }
             }
         }
         if let Some(t) = obj.get("input_audio_transcription_model") {
+            if !t.is_null() && t.as_str().is_none() {
+                return Err(Error("input_audio_transcription_model must be a string".into()));
+            }
             self.input_transcription_model = t.as_str().map(|s| s.to_string());
         }
         if let Some(tools) = obj.get("tools") {
-            if let Some(a) = tools.as_array() {
-                self.tools = a.iter().filter_map(|x| serde_json::from_value::<ToolDef>(x.clone()).ok()).collect();
+            if tools.is_null() {
+                self.tools = Vec::new();
+            } else {
+                let a = tools.as_array().ok_or_else(|| Error("tools must be an array".into()))?;
+                let mut parsed = Vec::new();
+                for tool in a {
+                    let def: ToolDef = serde_json::from_value(tool.clone())
+                        .map_err(|e| Error(format!("invalid tool definition: {e}")))?;
+                    if def.kind != "function" {
+                        return err(format!("unsupported tool type {:?} (only function tools are supported)", def.kind));
+                    }
+                    if def.name.is_empty() {
+                        return Err(Error("tool function name is required".into()));
+                    }
+                    if parsed.iter().any(|d: &ToolDef| d.name == def.name) {
+                        return Err(Error("tool names must be unique".into()));
+                    }
+                    parsed.push(def);
+                }
+                self.tools = parsed;
             }
         }
         if let Some(tc) = obj.get("tool_choice") {
-            self.tool_choice = Some(tc.clone());
+            if tc.is_null() {
+                self.tool_choice = None;
+            } else {
+                validate_tool_choice(tc)?;
+                self.tool_choice = Some(normalize_tool_choice(tc));
+            }
+        }
+        if let Some(t) = obj.get("temperature") {
+            if t.is_null() {
+                self.temperature = None;
+            } else {
+                match t.as_f64().filter(|v| v.is_finite() && *v >= 0.0) {
+                    Some(v) => self.temperature = Some(v),
+                    None => return Err(Error("temperature must be a non-negative number".into())),
+                }
+            }
+        }
+        if let Some(t) = obj.get("max_output_tokens") {
+            if t.is_null() || t.as_str() == Some("inf") {
+                self.max_output_tokens = None;
+            } else {
+                match t.as_u64().and_then(|n| usize::try_from(n).ok()).filter(|n| *n > 0) {
+                    Some(n) => self.max_output_tokens = Some(n),
+                    None => return Err(Error("max_output_tokens must be a positive integer or inf".into())),
+                }
+            }
         }
         Ok(())
     }
@@ -372,9 +606,182 @@ impl SessionConfig {
         if let Some(tc) = &self.tool_choice {
             m.insert("tool_choice".into(), tc.clone());
         }
+        if let Some(t) = self.temperature {
+            m.insert("temperature".into(), serde_json::json!(t));
+        }
+        if let Some(n) = self.max_output_tokens {
+            m.insert("max_output_tokens".into(), serde_json::json!(n));
+        }
+        match self.truncation_ratio {
+            None => {
+                m.insert("truncation".into(), s("auto"));
+            }
+            Some(r) if r.is_nan() => {
+                m.insert("truncation".into(), s("disabled"));
+            }
+            Some(r) => {
+                m.insert("truncation".into(), serde_json::json!({"type": "retention_ratio", "retention_ratio": r}));
+            }
+        }
         serde_json::Value::Object(m)
     }
 }
+
+
+/// Validates a `tool_choice` value (session or per-response, flat Realtime form).
+pub fn validate_tool_choice(tc: &serde_json::Value) -> Result<()> {
+    if let Some(s) = tc.as_str() {
+        return match s {
+            "auto" | "none" | "required" => Ok(()),
+            other => err(format!("tool_choice must be auto, none, required or a function selector, got {other:?}")),
+        };
+    }
+    if let Some(o) = tc.as_object() {
+        let ty = o.get("type").and_then(|x| x.as_str());
+        match ty {
+            Some("function") => {
+                let name = o.get("name").and_then(|x| x.as_str()).filter(|n| !n.is_empty());
+                let nested = o.get("function").and_then(|f| f.get("name")).and_then(|x| x.as_str()).filter(|n| !n.is_empty());
+                if name.is_none() && nested.is_none() {
+                    return Err(Error("tool_choice function needs a name".into()));
+                }
+                Ok(())
+            }
+            Some("mcp") => Err(Error("MCP tool_choice is not supported on this server".into())),
+            other => err(format!("unsupported tool_choice type {other:?}")),
+        }
+    } else {
+        Err(Error("tool_choice must be auto, none, required or a function selector".into()))
+    }
+}
+
+/// Rewrites a flat Realtime named-function choice to the nested chat form.
+pub fn normalize_tool_choice(tc: &serde_json::Value) -> serde_json::Value {
+    if let Some(o) = tc.as_object() {
+        if o.get("type").and_then(|x| x.as_str()) == Some("function") {
+            if let Some(name) = o.get("name").and_then(|x| x.as_str()) {
+                return serde_json::json!({"type": "function", "function": {"name": name}});
+            }
+        }
+    }
+    tc.clone()
+}
+
+/// Parses and validates a `response.create` response object. Unknown fields
+/// and unsupported values are errors, so nothing is ignored silently.
+pub fn parse_response_overrides(v: &serde_json::Value) -> Result<ResponseOverrides> {
+    let obj = v.as_object().ok_or_else(|| Error("response must be an object".into()))?;
+    const KNOWN: &[&str] = &[
+        "instructions", "max_output_tokens", "output_modalities", "tools", "tool_choice",
+        "input", "conversation", "audio", "metadata", "prompt", "reasoning", "parallel_tool_calls",
+    ];
+    for key in obj.keys() {
+        if !KNOWN.contains(&key.as_str()) {
+            return err(format!("unknown response field {key:?}"));
+        }
+    }
+    for field in ["metadata", "prompt", "reasoning", "parallel_tool_calls"] {
+        if obj.get(field).is_some_and(|x| !x.is_null()) {
+            return err(format!("response.{field} is not supported on this server"));
+        }
+    }
+    let mut ov = ResponseOverrides::default();
+    if let Some(i) = obj.get("instructions") {
+        if i.is_null() {
+            ov.instructions = None;
+        } else if let Some(s) = i.as_str() {
+            ov.instructions = Some(s.to_string());
+        } else {
+            return Err(Error("response.instructions must be a string".into()));
+        }
+    }
+    if let Some(m) = obj.get("max_output_tokens") {
+        if m.is_null() || m.as_str() == Some("inf") {
+            ov.max_output_tokens = None;
+        } else {
+            match m.as_u64().and_then(|n| usize::try_from(n).ok()).filter(|n| *n > 0) {
+                Some(n) => ov.max_output_tokens = Some(n),
+                None => return Err(Error("response.max_output_tokens must be a positive integer or inf".into())),
+            }
+        }
+    }
+    if let Some(m) = obj.get("output_modalities") {
+        if !m.is_null() {
+            let a = m.as_array().ok_or_else(|| Error("response.output_modalities must be an array".into()))?;
+            let mut mods = Vec::new();
+            for x in a {
+                match x.as_str() {
+                    Some("text") | Some("audio") => mods.push(x.as_str().unwrap().to_string()),
+                    other => return err(format!("unsupported output modality {other:?}")),
+                }
+            }
+            if mods.is_empty() {
+                return Err(Error("response.output_modalities must not be empty".into()));
+            }
+            ov.output_modalities = Some(mods);
+        }
+    }
+    if let Some(tools) = obj.get("tools") {
+        if !tools.is_null() {
+            let a = tools.as_array().ok_or_else(|| Error("response.tools must be an array".into()))?;
+            let mut parsed = Vec::new();
+            for tool in a {
+                let def: ToolDef = serde_json::from_value(tool.clone())
+                    .map_err(|e| Error(format!("invalid tool definition: {e}")))?;
+                if def.kind != "function" {
+                    return err(format!("unsupported tool type {:?} (only function tools are supported)", def.kind));
+                }
+                if def.name.is_empty() {
+                    return Err(Error("tool function name is required".into()));
+                }
+                parsed.push(def);
+            }
+            ov.tools = Some(parsed);
+        }
+    }
+    if let Some(tc) = obj.get("tool_choice") {
+        if !tc.is_null() {
+            validate_tool_choice(tc)?;
+            ov.tool_choice = Some(normalize_tool_choice(tc));
+        }
+    }
+    if let Some(c) = obj.get("conversation") {
+        if c.is_null() || c.as_str() == Some("auto") {
+            ov.conversation_none = false;
+        } else if c.as_str() == Some("none") {
+            ov.conversation_none = true;
+        } else {
+            return Err(Error("response.conversation must be auto or none".into()));
+        }
+    }
+    if let Some(a) = obj.get("audio") {
+        if !a.is_null() {
+            let o = a.as_object().ok_or_else(|| Error("response.audio must be an object".into()))?;
+            if o.keys().any(|k| !["output"].contains(&k.as_str())) {
+                return Err(Error("response.audio has unsupported fields (only output is supported)".into()));
+            }
+            if let Some(out) = o.get("output") {
+                if !out.is_null() {
+                    let oo = out.as_object().ok_or_else(|| Error("response.audio.output must be an object".into()))?;
+                    for key in oo.keys() {
+                        if !["format", "voice"].contains(&key.as_str()) {
+                            return err(format!("unknown response.audio.output field {key:?}"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(ov)
+}
+
+/// Reads the `input` items of a `response.create` object (each parsed as a
+/// conversation item; item ids that name history items resolve to them).
+pub fn parse_response_input(v: &serde_json::Value) -> Result<Vec<ConversationItem>> {
+    let a = v.as_array().ok_or_else(|| Error("response.input must be an array".into()))?;
+    a.iter().map(ConversationItem::from_wire).collect()
+}
+
 
 // ---------- conversation items ----------
 
@@ -544,6 +951,7 @@ pub enum ClientEvent {
     OutputAudioClear,
     ResponseCreate { response: Option<serde_json::Value> },
     ResponseCancel,
+    ConversationItemRetrieve { item_id: String },
     ConversationItemCreate { item: ConversationItem },
     ConversationItemDelete { item_id: String },
     ConversationItemTruncate { item_id: String, content_index: usize, audio_end_ms: u32 },
@@ -576,6 +984,7 @@ pub fn parse_client_event(json: &str) -> Result<ClientEvent> {
             Ok(ClientEvent::ConversationItemCreate { item: ConversationItem::from_wire(item_v)? })
         }
         "conversation.item.delete" => Ok(ClientEvent::ConversationItemDelete { item_id: req_str("item_id")? }),
+        "conversation.item.retrieve" => Ok(ClientEvent::ConversationItemRetrieve { item_id: req_str("item_id")? }),
         "conversation.item.truncate" => Ok(ClientEvent::ConversationItemTruncate {
             item_id: req_str("item_id")?,
             content_index: v.get("content_index").and_then(|x| x.as_u64()).unwrap_or(0) as usize,
@@ -633,17 +1042,62 @@ fn resp_fields(response_id: &str, output_index: usize, item_id: &str, content_in
 #[derive(Clone, Debug)]
 pub struct CancelToken {
     flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Woken on cancel (async waiters; the audio crate itself stays
+    /// synchronous, the cell is only ever notified, never awaited here).
+    notify: std::sync::Arc<NotifyCell>,
+}
+
+/// Waiters woken by `cancel`: callbacks the caller registers (the
+/// engine registers one that notifies its async task). The audio crate
+/// stays synchronous and free of async dependencies.
+pub struct NotifyCell {
+    state: std::sync::Mutex<Vec<std::sync::Arc<dyn Fn() + Send + Sync>>>,
+}
+
+impl std::fmt::Debug for NotifyCell {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NotifyCell").finish_non_exhaustive()
+    }
+}
+
+impl NotifyCell {
+    fn new() -> Self {
+        NotifyCell { state: std::sync::Mutex::new(Vec::new()) }
+    }
+    fn notify_all(&self) {
+        let callbacks = {
+            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.clone()
+        };
+        for callback in &callbacks {
+            callback();
+        }
+    }
+    fn register(&self, callback: std::sync::Arc<dyn Fn() + Send + Sync>) {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).push(callback);
+    }
 }
 
 impl CancelToken {
     pub fn new() -> Self {
-        CancelToken { flag: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)) }
+        CancelToken {
+            flag: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            notify: std::sync::Arc::new(NotifyCell::new()),
+        }
     }
     pub fn cancel(&self) {
         self.flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.notify.notify_all();
     }
     pub fn is_cancelled(&self) -> bool {
         self.flag.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    /// Registers a callback woken by `cancel` (engine side).
+    pub fn register_waiter(&self, callback: std::sync::Arc<dyn Fn() + Send + Sync>) {
+        self.notify.register(callback.clone());
+        if self.is_cancelled() {
+            callback();
+        }
     }
 }
 
@@ -664,8 +1118,21 @@ pub trait SpeechToText {
 }
 
 /// Starts language-model jobs over a history snapshot.
+/// Per-response settings from `response.create` that override the session
+/// config for this one answer.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ResponseOverrides {
+    pub instructions: Option<String>,
+    pub max_output_tokens: Option<usize>,
+    pub output_modalities: Option<Vec<String>>,
+    pub tools: Option<Vec<ToolDef>>,
+    pub tool_choice: Option<serde_json::Value>,
+    pub conversation_none: bool,
+    pub cache_salt: Option<String>,
+}
+
 pub trait LanguageModel {
-    fn start(&mut self, job: JobId, history: &[ConversationItem], cancel: &CancelToken) -> Result<()>;
+    fn start(&mut self, job: JobId, history: &[ConversationItem], overrides: Option<&ResponseOverrides>, cancel: &CancelToken) -> Result<()>;
 }
 
 /// Starts text-to-speech jobs for one speakable piece of text.
@@ -838,6 +1305,31 @@ pub fn speakable_pieces(text: &str, max_chars: usize) -> Vec<String> {
     out
 }
 
+
+/// Rough token estimate for context truncation (audio content counts by transcript).
+pub fn estimate_text_tokens(text: &str) -> usize {
+    (text.chars().count() / 3).max(1)
+}
+
+fn estimate_item_tokens(item: &ConversationItem) -> usize {
+    let mut n = 4usize;
+    for part in &item.content {
+        match part {
+            ItemContent::InputText { text } | ItemContent::OutputText { text } => n += estimate_text_tokens(text),
+            ItemContent::InputAudio { transcript, .. } | ItemContent::OutputAudio { transcript, .. } => {
+                n += transcript.as_deref().map_or(16, estimate_text_tokens);
+            }
+        }
+    }
+    if let Some(a) = &item.arguments {
+        n += estimate_text_tokens(a);
+    }
+    if let Some(o) = &item.output {
+        n += estimate_text_tokens(o);
+    }
+    n
+}
+
 // ---------- session state machine ----------
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -919,6 +1411,31 @@ pub struct RealtimeSession<S: SpeechToText, L: LanguageModel, T: TextToSpeech> {
     /// Sound or text only, and the sound format, of the running answer or guess. Fixed when it starts: a `session.update`
     /// counts from the next answer on.
     response_output: (bool, AudioFormat),
+    /// Per-response settings of the running answer (`response.create` overrides).
+    response_overrides: Option<ResponseOverrides>,
+    /// Conversation for the running answer: false for `conversation: "none"`.
+    response_in_conversation: bool,
+    /// Input items of the running `conversation: "none"` answer (its context).
+    response_input: Vec<ConversationItem>,
+    /// Speculative LLM job thrown away by the last cancellation. The
+    /// caller drops its charge record for this job.
+    pub thrown_guess_job: Option<JobId>,
+    /// `response.create` that arrived while the text of a committed turn was still being recognised (push to talk sends
+    /// both at once): the answer starts when that text is there.
+    waiting_create: Option<Option<ResponseOverrides>>,
+    /// The answer prepared for the current guess, also when its generation has already ended.
+    guess_job: Option<JobId>,
+    /// event_id of the client message currently being handled; error
+    /// events carry it as error.event_id.
+    pub current_client_event_id: String,
+    /// Cached and input token counts of the running answer, reported by the worker.
+    response_length_cut: bool,
+    response_usage_in: usize,
+    response_usage_cached: usize,
+    response_usage_out: usize,
+    response_estimated_in: usize,
+    /// Items this response produced (for `response.done` output and history).
+    response_items: Vec<ConversationItem>,
     output_index: usize,
     /// Emission gate: false while a speculative reply is held back.
     gate_open: bool,
@@ -934,6 +1451,12 @@ pub struct RealtimeSession<S: SpeechToText, L: LanguageModel, T: TextToSpeech> {
     piece_started: Vec<bool>,
     /// Text of each speakable piece, by index (transcript source).
     piece_texts: Vec<String>,
+    /// Full text of the running answer (text-only deltas and streamed
+    /// chunks alike), so a text answer reaches history even when no audio
+    /// item is playing.
+    answer_text: String,
+    /// Whether the running text answer has opened its output item yet.
+    text_item_open: bool,
     /// Function calls received while the gate was closed (speculation).
     held_function_calls: Vec<(String, String, String)>,
     /// Pieces whose audio has been emitted to the client.
@@ -979,6 +1502,19 @@ impl<S: SpeechToText, L: LanguageModel, T: TextToSpeech> RealtimeSession<S, L, T
             response_id: String::new(),
             response_created: false,
             response_output: (true, AudioFormat::Pcm),
+            response_overrides: None,
+            response_in_conversation: true,
+            response_input: Vec::new(),
+            thrown_guess_job: None,
+            waiting_create: None,
+            guess_job: None,
+            current_client_event_id: String::new(),
+            response_length_cut: false,
+            response_usage_in: 0,
+            response_usage_cached: 0,
+            response_usage_out: 0,
+            response_estimated_in: 0,
+            response_items: Vec::new(),
             output_index: 0,
             gate_open: true,
             splitter: TextSplitter::new(220),
@@ -987,6 +1523,8 @@ impl<S: SpeechToText, L: LanguageModel, T: TextToSpeech> RealtimeSession<S, L, T
             piece_emitted: Vec::new(),
             piece_started: Vec::new(),
             piece_texts: Vec::new(),
+            answer_text: String::new(),
+            text_item_open: false,
             held_function_calls: Vec::new(),
             emitted_pieces: 0,
             tts_in_flight: None,
@@ -1052,7 +1590,7 @@ impl<S: SpeechToText, L: LanguageModel, T: TextToSpeech> RealtimeSession<S, L, T
             "error",
             vec![(
                 "error",
-                serde_json::json!({"type": "invalid_request_error", "code": code, "message": message, "param": null}),
+                serde_json::json!({"type": "invalid_request_error", "code": code, "message": message, "param": null, "event_id": self.current_client_event_id}),
             )],
         )
     }
@@ -1087,6 +1625,8 @@ impl<S: SpeechToText, L: LanguageModel, T: TextToSpeech> RealtimeSession<S, L, T
         self.piece_emitted.clear();
         self.piece_started.clear();
         self.piece_texts.clear();
+        self.answer_text.clear();
+        self.text_item_open = false;
         self.held_function_calls.clear();
         self.emitted_pieces = 0;
         self.tts_in_flight = None;
@@ -1300,6 +1840,19 @@ impl<S: SpeechToText, L: LanguageModel, T: TextToSpeech> RealtimeSession<S, L, T
         }
     }
 
+    /// Removes audio of the playing item that was queued but never sent (purged on interruption), so that the
+    /// sent/heard accounting matches what the client received. `samples` counts at the rate of the output format.
+    pub fn note_audio_purged(&mut self, response_id: &str, samples: usize) {
+        if let Some(p) = &mut self.playing {
+            if p.response_id == response_id && samples > 0 {
+                let drop = samples.min(p.sent_samples);
+                p.sent_samples -= drop;
+                let keep = p.audio_samples.len().saturating_sub(drop);
+                p.audio_samples.truncate(keep);
+            }
+        }
+    }
+
     /// Finalizes the playing assistant item into history with only the
     /// heard part (text and audio cut at the heard position).
     fn finish_playing_item(&mut self, _natural: bool) {
@@ -1319,10 +1872,22 @@ impl<S: SpeechToText, L: LanguageModel, T: TextToSpeech> RealtimeSession<S, L, T
             vec![ItemContent::OutputAudio { audio: fmt.encode_b64(&heard_audio), transcript: Some(heard_text) }],
         );
         // Replace any existing entry for this item (finalized at completion).
-        if let Some(existing) = self.history.iter_mut().find(|it| it.id.as_deref() == Some(p.item_id.as_str())) {
-            *existing = item;
+        let in_conv = self.response_in_conversation || self.history.iter().any(|it| it.id.as_deref() == Some(p.item_id.as_str()));
+        if !in_conv {
+            // Out-of-band answer: keep it only in the response output.
+            if !self.response_items.iter().any(|i| i.id == item.id) {
+                self.response_items.push(item);
+            }
+        } else if let Some(existing) = self.history.iter_mut().find(|it| it.id.as_deref() == Some(p.item_id.as_str())) {
+            *existing = item.clone();
+            if !self.response_items.iter().any(|i| i.id == item.id) {
+                self.response_items.push(item);
+            }
         } else {
-            self.history.push(item);
+            self.history.push(item.clone());
+            if !self.response_items.iter().any(|i| i.id == item.id) {
+                self.response_items.push(item);
+            }
         }
         self.turns.set_assistant_speaking(false);
         self.barge_pending_ms = 0;
@@ -1356,17 +1921,47 @@ impl<S: SpeechToText, L: LanguageModel, T: TextToSpeech> RealtimeSession<S, L, T
                 vec![self.mk("input_audio_buffer.cleared", vec![])]
             }
             ClientEvent::OutputAudioClear => self.interrupt_playback(),
-            ClientEvent::ResponseCreate { .. } => self.begin_response(),
+            ClientEvent::ResponseCreate { response } => match response {
+                None => self.begin_response(),
+                Some(v) => match parse_response_overrides(&v) {
+                    Ok(ov) => {
+                        let input = match v.get("input") {
+                            None | Some(serde_json::Value::Null) => None,
+                            Some(iv) => match parse_response_input(iv) {
+                                Ok(items) => Some(items),
+                                Err(e) => return vec![self.error_event("invalid_request", &e.0)],
+                            },
+                        };
+                        self.begin_response_with(Some(ov), input)
+                    }
+                    Err(e) => vec![self.error_event("invalid_request", &e.0)],
+                },
+            },
             ClientEvent::ResponseCancel => {
+                self.waiting_create = None;
                 if !self.response_created {
                     return Vec::new();
                 }
                 let mut out = self.cancel_response_jobs();
-                out.extend(self.finish_response("cancelled"));
+                out.extend(self.finish_response_incomplete("client_cancelled"));
                 out
             }
+            ClientEvent::ConversationItemRetrieve { item_id } => {
+                match self.history.iter().find(|it| it.id.as_deref() == Some(item_id.as_str())) {
+                    Some(item) => {
+                        let item = item.clone();
+                        vec![self.mk("conversation.item.retrieved", vec![("item", item.to_wire())])]
+                    }
+                    None => vec![self.error_event("item_not_found", &format!("conversation item {item_id:?} does not exist"))],
+                }
+            }
             ClientEvent::ConversationItemCreate { item } => {
-                self.history.push(item.clone());
+                if self.response_in_conversation {
+            self.history.push(item.clone());
+        }
+        if !self.response_items.iter().any(|i| i.id == item.id) {
+            self.response_items.push(item.clone());
+        }
                 vec![self.mk("conversation.item.added", vec![("item", item.to_wire())])]
             }
             ClientEvent::ConversationItemDelete { item_id } => {
@@ -1404,6 +1999,11 @@ impl<S: SpeechToText, L: LanguageModel, T: TextToSpeech> RealtimeSession<S, L, T
         (self.config.output_modalities.iter().any(|m| m == "audio"), self.config.output_audio_format.unwrap_or(AudioFormat::Pcm))
     }
 
+    fn effective_output(&self, ov: Option<&ResponseOverrides>) -> (bool, AudioFormat) {
+        let mods = ov.and_then(|o| o.output_modalities.as_ref()).unwrap_or(&self.config.output_modalities);
+        (mods.iter().any(|m| m == "audio"), self.config.output_audio_format.unwrap_or(AudioFormat::Pcm))
+    }
+
     /// What the running answer or guess was started with, otherwise what the session asks for.
     fn output(&self) -> (bool, AudioFormat) {
         if self.response_created || self.phase == Phase::Speculating {
@@ -1421,7 +2021,8 @@ impl<S: SpeechToText, L: LanguageModel, T: TextToSpeech> RealtimeSession<S, L, T
         self.output().0
     }
 
-    fn out_format(&self) -> AudioFormat {
+    /// Wire format of the output audio: that of the running answer, otherwise of the session.
+    pub fn out_format(&self) -> AudioFormat {
         self.output().1
     }
 
@@ -1496,6 +2097,9 @@ impl<S: SpeechToText, L: LanguageModel, T: TextToSpeech> RealtimeSession<S, L, T
 
     fn cancel_speculation(&mut self) {
         if self.phase == Phase::Speculating {
+            if let Some(guess) = self.guess_job.take() {
+                self.thrown_guess_job = Some(guess);
+            }
             self.cancel_jobs_where(|j| j.spec);
             self.reset_text_pipeline();
             self.gate_open = true;
@@ -1567,7 +2171,8 @@ impl<S: SpeechToText, L: LanguageModel, T: TextToSpeech> RealtimeSession<S, L, T
                     vec![ItemContent::InputText { text: transcript }],
                 ));
                 let (j2, token) = self.alloc_job(JobKind::Llm, true, 0, String::new());
-                if self.llm.start(j2, &hist, &token).is_err() {
+                self.guess_job = Some(j2);
+                if self.llm.start(j2, &hist, None, &token).is_err() {
                     self.jobs.remove(&j2);
                     self.transcripts.remove(&j2);
                     self.cancel_speculation();
@@ -1602,6 +2207,10 @@ impl<S: SpeechToText, L: LanguageModel, T: TextToSpeech> RealtimeSession<S, L, T
                 ],
             ));
         }
+        if let Some(answer) = self.start_waiting_create() {
+            out.extend(answer);
+            return out;
+        }
         let td = self.config.turn_detection.clone().unwrap_or_default();
         let create = self.turn_detection_on() && td.create_response;
         if transcript.is_empty() {
@@ -1612,6 +2221,7 @@ impl<S: SpeechToText, L: LanguageModel, T: TextToSpeech> RealtimeSession<S, L, T
         }
         if self.phase == Phase::Speculating {
             if transcript == self.spec_key {
+                self.guess_job = None;
                 self.stats.speculative_released += 1;
                 self.phase = Phase::Responding;
                 self.gate_open = true;
@@ -1625,7 +2235,7 @@ impl<S: SpeechToText, L: LanguageModel, T: TextToSpeech> RealtimeSession<S, L, T
             // cancel the in-flight response (its done is still emitted),
             // then answer with both messages in history.
             out.extend(self.cancel_response_jobs());
-            out.extend(self.finish_response("cancelled"));
+            out.extend(self.finish_response_incomplete("turn_detected"));
         }
         if create {
             out.extend(self.begin_response());
@@ -1637,10 +2247,32 @@ impl<S: SpeechToText, L: LanguageModel, T: TextToSpeech> RealtimeSession<S, L, T
     /// starts the LLM job. If a response is already running it is cancelled
     /// first (never silently dropped).
     pub fn begin_response(&mut self) -> Vec<ServerEvent> {
+        self.begin_response_with(None, None)
+    }
+
+    /// Whether the text of a committed turn is still missing.
+    fn recognising_a_turn(&self) -> bool {
+        self.jobs.values().any(|j| j.kind == JobKind::SttCommit)
+    }
+
+    /// Starts the answer that waited for the text of a turn, once no turn is being recognised any more.
+    fn start_waiting_create(&mut self) -> Option<Vec<ServerEvent>> {
+        if self.recognising_a_turn() {
+            return None;
+        }
+        self.waiting_create.take().map(|overrides| self.begin_response_with(overrides, None))
+    }
+
+    fn begin_response_with(&mut self, overrides: Option<ResponseOverrides>, input: Option<Vec<ConversationItem>>) -> Vec<ServerEvent> {
         let mut out = Vec::new();
+        let in_conversation = !overrides.as_ref().is_some_and(|o| o.conversation_none);
+        if in_conversation && input.is_none() && self.recognising_a_turn() {
+            self.waiting_create = Some(overrides);
+            return out;
+        }
         if self.phase == Phase::Responding {
             out.extend(self.cancel_response_jobs());
-            out.extend(self.finish_response("cancelled"));
+            out.extend(self.finish_response_incomplete("client_cancelled"));
         }
         self.cancel_speculation();
         self.reset_text_pipeline();
@@ -1649,15 +2281,30 @@ impl<S: SpeechToText, L: LanguageModel, T: TextToSpeech> RealtimeSession<S, L, T
         self.response_id = self.next_id("resp");
         self.response_created = true;
         self.output_index = 0;
-        self.response_output = self.configured_output();
+        self.response_output = self.effective_output(overrides.as_ref());
+        self.response_overrides = overrides;
+        self.response_in_conversation = !self.response_overrides.as_ref().is_some_and(|o| o.conversation_none);
+        self.response_input = input.unwrap_or_default();
+        self.response_length_cut = false;
+        self.response_usage_in = 0;
+        self.response_usage_cached = 0;
+        self.response_usage_out = 0;
+        self.response_estimated_in = 0;
+        self.response_items = Vec::new();
         self.reset_output_resampler();
         out.push(self.mk(
             "response.created",
-            vec![("response", serde_json::json!({"id": self.response_id, "object": "realtime.response", "status": "in_progress", "output_modalities": self.output_names(), "output": []}))],
+            vec![("response", self.response_created_json())],
         ));
         let (job, token) = self.alloc_job(JobKind::Llm, false, 0, String::new());
-        let history = self.history.clone();
-        if let Err(e) = self.llm.start(job, &history, &token) {
+        let history = match self.response_input.is_empty() {
+            true => self.history.clone(),
+            false => self.response_input.clone(),
+        };
+        self.response_estimated_in = history.iter().map(estimate_item_tokens).sum::<usize>()
+            + self.config.instructions.as_ref().map_or(0, |s| estimate_text_tokens(s))
+            + self.response_overrides.as_ref().and_then(|o| o.instructions.as_ref()).map_or(0, |s| estimate_text_tokens(s));
+        if let Err(e) = self.llm.start(job, &history, self.response_overrides.as_ref(), &token) {
             self.jobs.remove(&job);
             self.transcripts.remove(&job);
             out.push(self.error_event("llm_error", &e.0));
@@ -1666,18 +2313,167 @@ impl<S: SpeechToText, L: LanguageModel, T: TextToSpeech> RealtimeSession<S, L, T
         out
     }
 
+    fn response_created_json(&self) -> serde_json::Value {
+        let mut resp = serde_json::json!({
+            "id": self.response_id,
+            "object": "realtime.response",
+            "status": "in_progress",
+            "output_modalities": self.output_names(),
+            "output": self.response_items.iter().map(|i| i.to_wire()).collect::<Vec<_>>(),
+        });
+        if !self.response_in_conversation {
+            resp["conversation_id"] = serde_json::Value::Null;
+        }
+        if let Some(ov) = &self.response_overrides {
+            if let Some(n) = ov.max_output_tokens {
+                resp["max_output_tokens"] = serde_json::json!(n);
+            }
+        } else if let Some(n) = self.config.max_output_tokens {
+            resp["max_output_tokens"] = serde_json::json!(n);
+        }
+        resp
+    }
+
+    fn response_done_json(&self, status: &str, reason: Option<&str>) -> serde_json::Value {
+        let input = if self.response_usage_in > 0 { self.response_usage_in } else { self.response_estimated_in };
+        let output = if self.response_usage_out > 0 {
+            self.response_usage_out
+        } else {
+            self.response_items.iter().map(estimate_item_tokens).sum::<usize>()
+        };
+        let mut resp = serde_json::json!({
+            "id": self.response_id,
+            "object": "realtime.response",
+            "status": status,
+            "output": self.response_items.iter().map(|i| i.to_wire()).collect::<Vec<_>>(),
+            "usage": {
+                "type": "tokens",
+                "input_tokens": input,
+                "input_token_details": {
+                    "audio_tokens": 0,
+                    "cached_tokens": self.response_usage_cached,
+                    "text_tokens": input,
+                    "image_tokens": 0,
+                },
+                "output_tokens": output,
+                "output_token_details": {
+                    "audio_tokens": 0,
+                    "text_tokens": output,
+                },
+                "total_tokens": input + output,
+            },
+        });
+        if let Some(r) = reason {
+            let typ = match status {
+                "cancelled" => "cancelled",
+                "incomplete" => "incomplete",
+                "failed" => "failed",
+                _ => "completed",
+            };
+            resp["status_details"] = serde_json::json!({"type": typ, "reason": r});
+        }
+        if !self.response_in_conversation {
+            resp["conversation_id"] = serde_json::Value::Null;
+        }
+        resp
+    }
+
+    /// The engine truncates with exact token counts; the stored history loses the same items (`dropped` indexes the
+    /// history that `job` received). Only the stored conversation is trimmed: a `conversation: "none"` input is not
+    /// stored, and the report of an answer that was replaced meanwhile no longer fits the history.
+    pub fn note_truncation(&mut self, job: JobId, dropped: std::ops::Range<usize>) {
+        if !self.jobs.contains_key(&job) || !self.response_in_conversation || !self.response_input.is_empty() {
+            return;
+        }
+        if dropped.start < dropped.end && dropped.end < self.history.len() {
+            self.history.drain(dropped);
+        }
+    }
+
+    pub fn set_usage(&mut self, job: JobId, input: usize, cached: usize, output: usize) {
+        if self.jobs.contains_key(&job) {
+            self.response_usage_in = self.response_usage_in.max(input);
+            self.response_usage_cached = self.response_usage_cached.max(cached);
+            self.response_usage_out = self.response_usage_out.max(output);
+        }
+    }
+
     fn finish_response(&mut self, status: &str) -> Vec<ServerEvent> {
+        self.finish_response_status(status, None)
+    }
+
+    fn finish_response_incomplete(&mut self, reason: &str) -> Vec<ServerEvent> {
+        let status = match reason {
+            "max_output_tokens" => "incomplete",
+            _ => "cancelled",
+        };
+        self.finish_response_status(status, Some(reason))
+    }
+
+    fn finish_response_status(&mut self, status: &str, reason: Option<&str>) -> Vec<ServerEvent> {
         let mut out = Vec::new();
         if !self.response_created {
             self.phase = Phase::Idle;
             return out;
         }
         self.finish_playing_item(false);
+        if !self.wants_audio() && !self.answer_text.trim().is_empty() {
+            let item_id = format!("msg_text_{}", self.response_id);
+            let item_status = if status == "completed" { "completed" } else { "incomplete" };
+            let mut done = ConversationItem::message(
+                &item_id,
+                "assistant",
+                vec![ItemContent::OutputText { text: self.answer_text.clone() }],
+            );
+            done.status = Some(item_status.to_string());
+            // Close an open text item for clients (cancel/length paths).
+            if self.text_item_open && status != "completed" {
+                let oi = self.output_index.saturating_sub(1);
+                out.push(self.mk(
+                    "response.output_text.done",
+                    vec![
+                        ("response_id", s(&self.response_id)),
+                        ("output_index", serde_json::json!(oi)),
+                        ("item_id", s(&item_id)),
+                        ("content_index", serde_json::json!(0)),
+                        ("text", s(&self.answer_text.clone())),
+                    ],
+                ));
+                out.push(self.mk(
+                    "response.content_part.done",
+                    vec![
+                        ("response_id", s(&self.response_id)),
+                        ("output_index", serde_json::json!(oi)),
+                        ("item_id", s(&item_id)),
+                        ("content_index", serde_json::json!(0)),
+                        ("part", serde_json::json!({"type": "text", "text": self.answer_text.clone()})),
+                    ],
+                ));
+                out.push(self.mk(
+                    "response.output_item.done",
+                    vec![
+                        ("response_id", s(&self.response_id)),
+                        ("output_index", serde_json::json!(oi)),
+                        ("item", done.to_wire()),
+                    ],
+                ));
+            }
+            if self.response_in_conversation {
+                self.history.push(done.clone());
+            }
+            if !self.response_items.iter().any(|i| i.id == done.id) {
+                self.response_items.push(done);
+            }
+        }
+        // Fold in function call items already recorded, and a playing audio item cut short.
+        if let Some(p) = &self.playing {
+            let _ = p;
+        }
         out.push(self.mk(
             "response.done",
-            vec![("response", serde_json::json!({"id": self.response_id, "object": "realtime.response", "status": status, "output": []}))],
+            vec![("response", self.response_done_json(status, reason))],
         ));
-        if status == "completed" {
+        if status == "completed" || reason == Some("max_output_tokens") {
             self.stats.turns_completed += 1;
         }
         self.response_created = false;
@@ -1686,6 +2482,9 @@ impl<S: SpeechToText, L: LanguageModel, T: TextToSpeech> RealtimeSession<S, L, T
         self.tts_queue.clear();
         self.tts_in_flight = None;
         self.llm_done = false;
+        self.response_overrides = None;
+        self.response_input.clear();
+        self.response_in_conversation = true;
         out
     }
 
@@ -1706,9 +2505,47 @@ impl<S: SpeechToText, L: LanguageModel, T: TextToSpeech> RealtimeSession<S, L, T
         if p.generation_done {
             self.finish_playing_item(false);
         } else {
-            out.extend(self.finish_response("cancelled"));
+            out.extend(self.finish_response_incomplete("turn_detected"));
         }
         out
+    }
+
+    /// Cancels every running job (speculative and live) and finishes the
+    /// running response as cancelled. Used when the connection goes away
+    /// or the server shuts down; no events are sent, the caller is gone.
+    pub fn cancel_all_jobs(&mut self) {
+        let ids: Vec<JobId> = self.jobs.keys().copied().collect();
+        for id in ids {
+            self.cancel_job(id);
+        }
+        self.waiting_create = None;
+        self.cancel_speculation();
+        if self.phase == Phase::Responding {
+            let _ = self.cancel_response_jobs();
+            let _ = self.finish_response_incomplete("client_cancelled");
+        }
+    }
+
+    /// The prepared answer that the end of recogniser job `job` would release. The server admits it first.
+    pub fn guess_released_by(&self, job: JobId) -> Option<JobId> {
+        let info = self.jobs.get(&job)?;
+        let same = self.transcripts.get(&job).is_some_and(|text| !text.is_empty() && *text == self.spec_key);
+        (self.phase == Phase::Speculating && info.kind == JobKind::SttCommit && self.waiting_create.is_none() && same).then_some(self.guess_job).flatten()
+    }
+
+    /// Throws the prepared answer away (it was refused); the turn is then answered like one without a guess.
+    pub fn drop_guess(&mut self) {
+        self.cancel_speculation();
+    }
+
+    /// Whether a speculative job is currently running (guess-early).
+    pub fn is_speculating_job(&self) -> bool {
+        self.jobs.values().any(|j| j.spec)
+    }
+
+    /// Whether `job` is a speculative (guess) job.
+    pub fn job_is_speculative(&self, job: JobId) -> bool {
+        self.jobs.get(&job).is_some_and(|j| j.spec)
     }
 
     // ---------- worker deliveries ----------
@@ -1730,10 +2567,38 @@ impl<S: SpeechToText, L: LanguageModel, T: TextToSpeech> RealtimeSession<S, L, T
         let mut out = Vec::new();
         match chunk {
             LlmChunk::Text(t) => {
+                self.answer_text.push_str(&t);
                 if self.gate_open && !self.wants_audio() {
                     // Text-only answer: text goes out as text, nothing spoken.
                     let oi = self.output_index;
                     let item_id = format!("msg_text_{}", self.response_id);
+                    if !self.text_item_open {
+                        self.text_item_open = true;
+                        let mut open = ConversationItem::message(
+                            &item_id,
+                            "assistant",
+                            vec![ItemContent::OutputText { text: String::new() }],
+                        );
+                        open.status = Some("in_progress".into());
+                        out.push(self.mk(
+                            "response.output_item.added",
+                            vec![
+                                ("response_id", s(&self.response_id)),
+                                ("output_index", serde_json::json!(oi)),
+                                ("item", open.to_wire()),
+                            ],
+                        ));
+                        out.push(self.mk(
+                            "response.content_part.added",
+                            vec![
+                                ("response_id", s(&self.response_id)),
+                                ("output_index", serde_json::json!(oi)),
+                                ("item_id", s(&item_id)),
+                                ("content_index", serde_json::json!(0)),
+                                ("part", serde_json::json!({"type": "text", "text": ""})),
+                            ],
+                        ));
+                    }
                     out.push(self.mk(
                         "response.output_text.delta",
                         vec![
@@ -1747,6 +2612,12 @@ impl<S: SpeechToText, L: LanguageModel, T: TextToSpeech> RealtimeSession<S, L, T
                     if let Some(p) = &mut self.playing {
                         p.text.push_str(&t);
                     }
+                    return out;
+                }
+                if !self.gate_open && !self.wants_audio() {
+                    // Speculative text-only guess: hold it like every other
+                    // guess output. The splitter path below would drop the
+                    // pieces in text-only mode and lose the text on release.
                     return out;
                 }
                 let pieces = self.splitter.feed(&t);
@@ -1798,7 +2669,41 @@ impl<S: SpeechToText, L: LanguageModel, T: TextToSpeech> RealtimeSession<S, L, T
         out
     }
 
+    pub fn deliver_finished_len(&mut self, job: JobId, finish_reason: &str) -> Vec<ServerEvent> {
+        if finish_reason != "length" {
+            return self.deliver_finished_inner(job, finish_reason);
+        }
+        // Length cut: flush the splitter and let the speech jobs that are
+        // already running drain; the response then closes as incomplete
+        // (see maybe_finish_response). Cancelling the speech job here
+        // would drop sound that is already synthesized but not yet
+        // delivered to this machine.
+        let Some(info) = self.jobs.remove(&job) else {
+            self.stats.late_pieces_ignored += 1;
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        if info.kind == JobKind::Llm {
+            self.llm_done = true;
+            self.response_length_cut = true;
+            let rest = self.splitter.finish();
+            for piece in rest {
+                self.tts_queue.push_back(piece);
+            }
+            out.extend(self.pump_tts());
+            if self.gate_open {
+                out.extend(self.emit_ready_pieces());
+            }
+            out.extend(self.maybe_finish_response());
+        }
+        out
+    }
+
     pub fn deliver_finished(&mut self, job: JobId) -> Vec<ServerEvent> {
+        self.deliver_finished_inner(job, "")
+    }
+
+    fn deliver_finished_inner(&mut self, job: JobId, _finish_reason: &str) -> Vec<ServerEvent> {
         let Some(info) = self.jobs.remove(&job) else {
             self.stats.late_pieces_ignored += 1;
             return Vec::new();
@@ -1850,6 +2755,7 @@ impl<S: SpeechToText, L: LanguageModel, T: TextToSpeech> RealtimeSession<S, L, T
                     if self.phase == Phase::Listening {
                         self.phase = Phase::Idle;
                     }
+                    out.extend(self.start_waiting_create().unwrap_or_default());
                 } else {
                     self.cancel_response_jobs();
                     out.extend(self.finish_response("failed"));
@@ -2044,7 +2950,9 @@ impl<S: SpeechToText, L: LanguageModel, T: TextToSpeech> RealtimeSession<S, L, T
             object: "realtime.item".into(),
             status: Some("in_progress".into()),
         };
-        self.history.push(item.clone());
+        if self.response_in_conversation {
+            self.history.push(item.clone());
+        }
         out.push(self.mk(
             "response.output_item.added",
             vec![
@@ -2077,6 +2985,9 @@ impl<S: SpeechToText, L: LanguageModel, T: TextToSpeech> RealtimeSession<S, L, T
             ],
         ));
         item.status = Some("completed".into());
+        if !self.response_items.iter().any(|i| i.id == item.id) {
+            self.response_items.push(item.clone());
+        }
         out.push(self.mk(
             "response.output_item.done",
             vec![
@@ -2120,8 +3031,65 @@ impl<S: SpeechToText, L: LanguageModel, T: TextToSpeech> RealtimeSession<S, L, T
             }
         }
         if !self.wants_audio() {
-            // Text-only answer with no playing item: still finish cleanly.
-            out.extend(self.finish_response_keep_playing());
+            // Text-only answer: close the text item so clients that track
+            // output items see it complete, and keep it in history (the
+            // next turn reads only what is new). A guess released with its
+            // text already complete goes through here too.
+            if self.gate_open && self.response_created && (self.text_item_open || !self.answer_text.trim().is_empty()) {
+                let rid = self.response_id.clone();
+                let item_id = format!("msg_text_{rid}");
+                let text = if self.answer_text.is_empty() {
+                    self.piece_texts.join("")
+                } else {
+                    self.answer_text.clone()
+                };
+                out.push(self.mk(
+                    "response.output_text.done",
+                    vec![
+                        ("response_id", s(&rid)),
+                        ("output_index", serde_json::json!(self.output_index)),
+                        ("item_id", s(&item_id)),
+                        ("content_index", serde_json::json!(0)),
+                        ("text", s(&text)),
+                    ],
+                ));
+                out.push(self.mk(
+                    "response.content_part.done",
+                    vec![
+                        ("response_id", s(&rid)),
+                        ("output_index", serde_json::json!(self.output_index)),
+                        ("item_id", s(&item_id)),
+                        ("content_index", serde_json::json!(0)),
+                        ("part", serde_json::json!({"type": "text", "text": text})),
+                    ],
+                ));
+                let mut done = ConversationItem::message(
+                    &item_id,
+                    "assistant",
+                    vec![ItemContent::OutputText { text: text.clone() }],
+                );
+                done.status = Some((if self.response_length_cut { "incomplete" } else { "completed" }).into());
+                out.push(self.mk(
+                    "response.output_item.done",
+                    vec![
+                        ("response_id", s(&rid)),
+                        ("output_index", serde_json::json!(self.output_index)),
+                        ("item", done.to_wire()),
+                    ],
+                ));
+                self.output_index += 1;
+                if !text.trim().is_empty() {
+                    if self.response_in_conversation {
+                        self.history.push(done.clone());
+                    }
+                    self.response_items.push(done);
+                }
+            }
+            if self.response_length_cut {
+                out.extend(self.finish_response_keep_playing_status("incomplete", Some("max_output_tokens")));
+            } else {
+                out.extend(self.finish_response_keep_playing());
+            }
             return out;
         }
         if let Some(p) = self.playing.clone().filter(|p| p.response_id == self.response_id) {
@@ -2155,7 +3123,7 @@ impl<S: SpeechToText, L: LanguageModel, T: TextToSpeech> RealtimeSession<S, L, T
                 "assistant",
                 vec![ItemContent::OutputAudio { audio: self.out_format().encode_b64(&p.audio_samples), transcript: Some(text.clone()) }],
             );
-            done.status = Some("completed".into());
+            done.status = Some((if self.response_length_cut { "incomplete" } else { "completed" }).into());
             out.push(self.mk(
                 "response.output_item.done",
                 vec![
@@ -2167,13 +3135,24 @@ impl<S: SpeechToText, L: LanguageModel, T: TextToSpeech> RealtimeSession<S, L, T
             if let Some(pp) = &mut self.playing {
                 pp.generation_done = true;
             }
-            self.history.push(done);
+            if self.response_in_conversation {
+                self.history.push(done.clone());
+            }
+            self.response_items.push(done);
         }
-        out.extend(self.finish_response_keep_playing());
+        if self.response_length_cut {
+            out.extend(self.finish_response_keep_playing_status("incomplete", Some("max_output_tokens")));
+        } else {
+            out.extend(self.finish_response_keep_playing());
+        }
         out
     }
 
     fn finish_response_keep_playing(&mut self) -> Vec<ServerEvent> {
+        self.finish_response_keep_playing_status("completed", None)
+    }
+
+    fn finish_response_keep_playing_status(&mut self, status: &str, reason: Option<&str>) -> Vec<ServerEvent> {
         // response.done now; the playing item stays alive for the clock.
         let mut out = Vec::new();
         if !self.response_created {
@@ -2181,9 +3160,11 @@ impl<S: SpeechToText, L: LanguageModel, T: TextToSpeech> RealtimeSession<S, L, T
         }
         out.push(self.mk(
             "response.done",
-            vec![("response", serde_json::json!({"id": self.response_id, "object": "realtime.response", "status": "completed", "output": []}))],
+            vec![("response", self.response_done_json(status, reason))],
         ));
-        self.stats.turns_completed += 1;
+        if status == "completed" || reason == Some("max_output_tokens") {
+            self.stats.turns_completed += 1;
+        }
         self.response_created = false;
         self.response_id.clear();
         self.phase = Phase::Idle;
@@ -2191,6 +3172,9 @@ impl<S: SpeechToText, L: LanguageModel, T: TextToSpeech> RealtimeSession<S, L, T
         self.tts_queue.clear();
         self.tts_in_flight = None;
         self.emitted_pieces = self.piece_audio.len();
+        self.response_overrides = None;
+        self.response_input.clear();
+        self.response_in_conversation = true;
         out
     }
 
@@ -2210,13 +3194,58 @@ impl<S: SpeechToText, L: LanguageModel, T: TextToSpeech> RealtimeSession<S, L, T
         self.reset_output_resampler();
         out.push(self.mk(
             "response.created",
-            vec![("response", serde_json::json!({"id": self.response_id, "object": "realtime.response", "status": "in_progress", "output_modalities": self.output_names(), "output": []}))],
+            vec![("response", self.response_created_json())],
         ));
         if !self.held_function_calls.is_empty() {
             let held: Vec<_> = std::mem::take(&mut self.held_function_calls);
             for (c, n, a) in held {
                 out.extend(self.emit_function_call(c, n, a));
             }
+        }
+        if !self.wants_audio() && !self.answer_text.is_empty() {
+            // A text-only guess already produced its text behind the gate:
+            // open its item and replay the text as deltas (the splitter
+            // path never ran for it), so the client sees the standard
+            // item lifecycle.
+            let item_id = format!("msg_text_{}", self.response_id);
+            if !self.text_item_open {
+                self.text_item_open = true;
+                let mut open = ConversationItem::message(
+                    &item_id,
+                    "assistant",
+                    vec![ItemContent::OutputText { text: String::new() }],
+                );
+                open.status = Some("in_progress".into());
+                out.push(self.mk(
+                    "response.output_item.added",
+                    vec![
+                        ("response_id", s(&self.response_id)),
+                        ("output_index", serde_json::json!(self.output_index)),
+                        ("item", open.to_wire()),
+                    ],
+                ));
+                out.push(self.mk(
+                    "response.content_part.added",
+                    vec![
+                        ("response_id", s(&self.response_id)),
+                        ("output_index", serde_json::json!(self.output_index)),
+                        ("item_id", s(&item_id)),
+                        ("content_index", serde_json::json!(0)),
+                        ("part", serde_json::json!({"type": "text", "text": ""})),
+                    ],
+                ));
+            }
+            let oi = self.output_index;
+            out.push(self.mk(
+                "response.output_text.delta",
+                vec![
+                    ("response_id", s(&self.response_id)),
+                    ("output_index", serde_json::json!(oi)),
+                    ("item_id", s(&item_id)),
+                    ("content_index", serde_json::json!(0)),
+                    ("delta", s(&self.answer_text.clone())),
+                ],
+            ));
         }
         out.extend(self.emit_ready_pieces());
         out.extend(self.pump_tts());
@@ -2226,12 +3255,217 @@ impl<S: SpeechToText, L: LanguageModel, T: TextToSpeech> RealtimeSession<S, L, T
     }
 }
 #[cfg(test)]
+mod protocol_round2 {
+    use super::*;
+
+    #[derive(Default)]
+    struct RecStt(Vec<JobId>);
+    impl SpeechToText for RecStt {
+        fn start(&mut self, j: JobId, _: &[f32], _: &CancelToken) -> Result<()> {
+            self.0.push(j);
+            Ok(())
+        }
+    }
+    #[derive(Default)]
+    struct RecLlm(Vec<(JobId, Vec<ConversationItem>, Option<crate::realtime::ResponseOverrides>)>);
+    impl LanguageModel for RecLlm {
+        fn start(&mut self, j: JobId, h: &[ConversationItem], overrides: Option<&ResponseOverrides>, cancel: &CancelToken) -> Result<()> {
+            self.0.push((j, h.to_vec(), overrides.cloned()));
+            let _ = cancel;
+            Ok(())
+        }
+    }
+    #[derive(Default)]
+    struct RecTts(Vec<JobId>);
+    impl TextToSpeech for RecTts {
+        fn start(&mut self, j: JobId, _: &str, _: &CancelToken) -> Result<()> {
+            self.0.push(j);
+            Ok(())
+        }
+    }
+    type S = RealtimeSession<RecStt, RecLlm, RecTts>;
+
+    fn text_session() -> S {
+        RealtimeSession::new(
+            RecStt::default(),
+            RecLlm::default(),
+            RecTts::default(),
+            SessionConfig { output_modalities: vec!["text".into()], speculative_turns: false, ..Default::default() },
+        )
+    }
+
+    fn push_user(s: &mut S, id: &str, text: &str) {
+        let item = ConversationItem::message(id, "user", vec![ItemContent::InputText { text: text.into() }]);
+        s.handle_client_event(ClientEvent::ConversationItemCreate { item });
+    }
+
+    fn finish_text(s: &mut S, answer: &str) -> Vec<ServerEvent> {
+        let j = s.llm.0.last().unwrap().0;
+        let mut ev = s.deliver_llm_chunk(j, LlmChunk::Text(answer.into()));
+        ev.extend(s.deliver_finished(j));
+        ev
+    }
+
+    fn kinds(ev: &[ServerEvent]) -> Vec<&'static str> {
+        ev.iter().map(|e| e.kind).collect()
+    }
+
+    #[test]
+    fn response_create_instructions_and_limits_reach_the_job() {
+        let mut s = text_session();
+        push_user(&mut s, "m1", "hello");
+        let ev = s.handle_client_event(parse_client_event(
+            r#"{"type":"response.create","response":{"instructions":"Be brief.","max_output_tokens":16,"output_modalities":["text"]}}"#,
+        ).unwrap());
+        assert!(kinds(&ev).contains(&"response.created"), "{ev:?}");
+        let (_, _, ov) = s.llm.0.last().unwrap();
+        assert_eq!(
+            ov,
+            &Some(ResponseOverrides { instructions: Some("Be brief.".into()), max_output_tokens: Some(16), output_modalities: Some(vec!["text".into()]), ..Default::default() }),
+            "response.create overrides must reach the LLM job"
+        );
+    }
+
+    #[test]
+    fn response_create_unknown_field_is_an_error() {
+        let mut s = text_session();
+        push_user(&mut s, "m1", "hello");
+        let ev = s.handle_client_event(parse_client_event(
+            r#"{"type":"response.create","response":{"bogus_field":1}}"#,
+        ).unwrap());
+        assert!(kinds(&ev).contains(&"error"), "unknown response field must error, got {ev:?}");
+    }
+
+    #[test]
+    fn response_create_conversation_none_stays_out_of_history() {
+        let mut s = text_session();
+        push_user(&mut s, "m1", "kept");
+        let ev = s.handle_client_event(parse_client_event(
+            r#"{"type":"response.create","response":{"conversation":"none","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"out of band"}]}]}}"#,
+        ).unwrap());
+        assert!(kinds(&ev).contains(&"response.created"), "{ev:?}");
+        let (_, hist, _) = s.llm.0.last().unwrap().clone();
+        assert_eq!(hist.len(), 1, "out-of-band input is the context, history keeps only kept: {hist:?}");
+        assert!(format!("{:?}", hist[0].content).contains("out of band"), "{hist:?}");
+        finish_text(&mut s, "answer");
+        assert!(
+            !s.history().iter().any(|i| format!("{:?}", i.content).contains("\"answer\"")),
+            "out-of-band answer must not enter history: {:?}",
+            s.history()
+        );
+    }
+
+    #[test]
+    fn session_update_bad_values_error() {
+        let mut s = text_session();
+        for wire in [
+            r#"{"type":"realtime","temperature":"hot"}"#,
+            r#"{"type":"realtime","output_modalities":["smoke"]}"#,
+            r#"{"type":"realtime","max_output_tokens":-3}"#,
+            r#"{"type":"realtime","tools":[{"type":"function"}]}"#,
+            r#"{"type":"realtime","audio":{"input":{"format":{"type":"audio/ogg"}}}}"#,
+        ] {
+            let ev = s.handle_client_event(ClientEvent::SessionUpdate { session: serde_json::json!(serde_json::from_str::<serde_json::Value>(wire).unwrap()) });
+            assert!(kinds(&ev).contains(&"error"), "must error for {wire}, got {ev:?}");
+        }
+    }
+
+    #[test]
+    fn done_carries_output_and_usage() {
+        let mut s = text_session();
+        push_user(&mut s, "m1", "hello");
+        s.handle_client_event(ClientEvent::ResponseCreate { response: None });
+        let ev = finish_text(&mut s, "Hello there.");
+        let done = ev.iter().find(|e| e.kind == "response.done").expect("response.done");
+        let j = done.to_json("evt");
+        let output = j["response"]["output"].as_array().expect("output array");
+        assert!(!output.is_empty(), "output must carry the final item: {j}");
+        assert_eq!(output[0]["content"][0]["text"], "Hello there.");
+        let usage = &j["response"]["usage"];
+        assert!(usage["input_tokens"].as_u64().unwrap_or(0) > 0, "{usage}");
+        assert!(usage["output_tokens"].as_u64().unwrap_or(0) > 0, "{usage}");
+    }
+
+    #[test]
+    fn done_carries_function_call_output() {
+        let mut s = text_session();
+        push_user(&mut s, "m1", "weather?");
+        s.handle_client_event(ClientEvent::ResponseCreate { response: None });
+        let j = s.llm.0.last().unwrap().0;
+        let mut ev = s.deliver_llm_chunk(j, LlmChunk::FunctionCall { call_id: "c1".into(), name: "weather".into(), arguments: "{\"city\":\"Paris\"}".into() });
+        ev.extend(s.deliver_finished(j));
+        let done = ev.iter().find(|e| e.kind == "response.done").expect("done");
+        let jv = done.to_json("evt");
+        let output = jv["response"]["output"].as_array().expect("output");
+        assert!(output.iter().any(|i| i["type"] == "function_call" && i["name"] == "weather"), "{jv}");
+    }
+
+    #[test]
+    fn cancelled_and_length_finish_incomplete_with_reason() {
+        let mut s = text_session();
+        push_user(&mut s, "m1", "hello");
+        s.handle_client_event(ClientEvent::ResponseCreate { response: None });
+        let j = s.llm.0.last().unwrap().0;
+        let mut ev = s.deliver_llm_chunk(j, LlmChunk::Text("partial ".into()));
+        ev.extend(s.handle_client_event(ClientEvent::ResponseCancel));
+        let done = ev.iter().find(|e| e.kind == "response.done").expect("done");
+        let jv = done.to_json("evt");
+        assert_eq!(jv["response"]["status"], "cancelled", "cancelled answer: {jv}");
+        assert_eq!(jv["response"]["status_details"]["reason"], "client_cancelled", "{jv}");
+        assert!(
+            ev.iter().any(|e| e.kind == "response.output_item.done" && e.to_json("e")["item"]["status"] == "incomplete"),
+            "cancel needs output_item.done incomplete: {:?}",
+            kinds(&ev)
+        );
+    }
+
+    #[test]
+    fn length_finish_is_incomplete() {
+        let mut s = text_session();
+        s.config.max_output_tokens = Some(4);
+        push_user(&mut s, "m1", "hello");
+        s.handle_client_event(ClientEvent::ResponseCreate { response: None });
+        let j = s.llm.0.last().unwrap().0;
+        // Four output tokens arrive, then the LLM reports the length finish.
+        let mut ev = Vec::new();
+        for _ in 0..4 {
+            ev.extend(s.deliver_llm_chunk(j, LlmChunk::Text("x".into())));
+        }
+        ev.extend(s.deliver_finished_len(j, "length"));
+        let done = ev.iter().find(|e| e.kind == "response.done").expect("done");
+        let jv = done.to_json("evt");
+        assert_eq!(jv["response"]["status"], "incomplete", "{jv}");
+        assert_eq!(jv["response"]["status_details"]["reason"], "max_output_tokens", "{jv}");
+    }
+
+    #[test]
+    fn conversation_item_retrieve_answers() {
+        let mut s = text_session();
+        push_user(&mut s, "m1", "hello");
+        let ev = s.handle_client_event(parse_client_event(r#"{"type":"conversation.item.retrieve","item_id":"m1"}"#).unwrap());
+        assert!(kinds(&ev).contains(&"conversation.item.retrieved"), "{ev:?}");
+        let ev2 = s.handle_client_event(parse_client_event(r#"{"type":"conversation.item.retrieve","item_id":"nope"}"#).unwrap());
+        assert!(kinds(&ev2).contains(&"error"), "{ev2:?}");
+    }
+
+    #[test]
+    fn apply_wire_strict_rejects_extra_and_bad() {
+        let mut cfg = SessionConfig::default();
+        assert!(cfg.apply_wire_strict(&serde_json::json!({"type": "realtime", "bogus": 1})).is_err());
+        assert!(cfg.apply_wire_strict(&serde_json::json!({"type": "realtime", "temperature": 0.5})).is_ok());
+        assert!(cfg.apply_wire_strict(&serde_json::json!({"type": "realtime", "truncation": {"retention_ratio": 0.5}})).is_ok());
+        assert!(cfg.apply_wire_strict(&serde_json::json!({"type": "realtime", "truncation": {"retention_ratio": 2.0}})).is_err());
+        assert!(cfg.apply_wire_strict(&serde_json::json!({"type": "realtime", "truncation": "disabled"})).is_ok());
+    }
+}
+
+#[cfg(test)]
 mod review_probe2 {
     use super::*;
     #[derive(Default)] struct Stt(Vec<JobId>);
     impl SpeechToText for Stt { fn start(&mut self, j: JobId, _: &[f32], _: &CancelToken) -> Result<()> { self.0.push(j); Ok(()) } }
     #[derive(Default)] struct Llm(Vec<(JobId, usize)>);
-    impl LanguageModel for Llm { fn start(&mut self, j: JobId, h: &[ConversationItem], _: &CancelToken) -> Result<()> { self.0.push((j, h.len())); Ok(()) } }
+    impl LanguageModel for Llm { fn start(&mut self, j: JobId, h: &[ConversationItem], _: Option<&ResponseOverrides>, _: &CancelToken) -> Result<()> { self.0.push((j, h.len())); Ok(()) } }
     #[derive(Default)] struct Tts(Vec<(JobId, String)>);
     impl TextToSpeech for Tts { fn start(&mut self, j: JobId, t: &str, _: &CancelToken) -> Result<()> { self.0.push((j, t.into())); Ok(()) } }
     type S = RealtimeSession<Stt, Llm, Tts>;
@@ -2350,7 +3584,7 @@ mod fuzz_invariants {
     #[derive(Default)]
     struct Llm(Vec<JobId>);
     impl LanguageModel for Llm {
-        fn start(&mut self, j: JobId, _: &[ConversationItem], _: &CancelToken) -> Result<()> {
+        fn start(&mut self, j: JobId, _: &[ConversationItem], _: Option<&ResponseOverrides>, _: &CancelToken) -> Result<()> {
             self.0.push(j);
             Ok(())
         }
@@ -2739,7 +3973,7 @@ mod review_probe3 {
     #[derive(Default)] struct Stt(Vec<JobId>);
     impl SpeechToText for Stt { fn start(&mut self, j: JobId, _: &[f32], _: &CancelToken) -> Result<()> { self.0.push(j); Ok(()) } }
     #[derive(Default)] struct Llm(Vec<(JobId, usize)>);
-    impl LanguageModel for Llm { fn start(&mut self, j: JobId, h: &[ConversationItem], _: &CancelToken) -> Result<()> { self.0.push((j, h.len())); Ok(()) } }
+    impl LanguageModel for Llm { fn start(&mut self, j: JobId, h: &[ConversationItem], _: Option<&ResponseOverrides>, _: &CancelToken) -> Result<()> { self.0.push((j, h.len())); Ok(()) } }
     #[derive(Default)] struct Tts(Vec<(JobId, String)>);
     impl TextToSpeech for Tts { fn start(&mut self, j: JobId, t: &str, _: &CancelToken) -> Result<()> { self.0.push((j, t.into())); Ok(()) } }
     type S = RealtimeSession<Stt, Llm, Tts>;
@@ -2881,7 +4115,7 @@ mod old_tests {
         started: Vec<JobId>,
     }
     impl LanguageModel for FakeLlm {
-        fn start(&mut self, job: JobId, _history: &[ConversationItem], _cancel: &CancelToken) -> Result<()> {
+        fn start(&mut self, job: JobId, _history: &[ConversationItem], _overrides: Option<&ResponseOverrides>, _cancel: &CancelToken) -> Result<()> {
             self.started.push(job);
             Ok(())
         }
@@ -3154,6 +4388,42 @@ mod old_tests {
         let ev = s.handle_client_event(ClientEvent::ResponseCreate { response: None });
         assert!(kinds(&ev).contains(&"response.created"), "{ev:?}");
         assert!(s.is_responding());
+    }
+
+    /// Push to talk: `commit` and `response.create` arrive together, the text of the turn only later.
+    #[test]
+    fn a_response_asked_for_right_after_a_commit_waits_for_the_text() {
+        let mut s = sess(SessionConfig { turn_detection: None, ..Default::default() });
+        s.push_client_audio(&vec![0.1f32; 24_000]);
+        s.handle_client_event(ClientEvent::InputAudioCommit);
+        let job = *s.stt.started.last().unwrap();
+        let early = s.handle_client_event(ClientEvent::ResponseCreate { response: None });
+        assert!(!kinds(&early).contains(&"response.created"), "the turn has no text yet: {early:?}");
+        s.deliver_stt_delta(job, "hi");
+        let events = s.deliver_finished(job);
+        let seen = kinds(&events);
+        let added = seen.iter().position(|k| *k == "conversation.item.added").expect("the user turn is added");
+        let created = seen.iter().position(|k| *k == "response.created").expect("the answer starts");
+        assert!(added < created, "{seen:?}");
+        assert!(!seen.contains(&"response.done"), "{seen:?}");
+        assert!(s.is_responding());
+    }
+
+    #[test]
+    fn a_waiting_response_starts_after_a_failed_recogniser_and_ends_with_a_cancel() {
+        for cancel in [false, true] {
+            let mut s = sess(SessionConfig { turn_detection: None, ..Default::default() });
+            s.push_client_audio(&vec![0.1f32; 24_000]);
+            s.handle_client_event(ClientEvent::InputAudioCommit);
+            let job = *s.stt.started.last().unwrap();
+            s.handle_client_event(ClientEvent::ResponseCreate { response: None });
+            if cancel {
+                s.handle_client_event(ClientEvent::ResponseCancel);
+            }
+            let events = s.deliver_failed(job, "no result");
+            assert!(kinds(&events).contains(&"error"));
+            assert_eq!(kinds(&events).contains(&"response.created"), !cancel, "{events:?}");
+        }
     }
 
     #[test]

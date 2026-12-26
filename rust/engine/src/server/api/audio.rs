@@ -11,6 +11,7 @@
 //! (VAD pause cuts), and `timestamp_granularities` asking for word-level
 //! times is refused with a 400 naming the reason instead of invented times.
 //! A model without an audio tower keeps the clear not-implemented error.
+use super::super::security::{current_caller, Caller};
 use super::super::{api_error, api_error_with, generation_error, submit_request, AppState, GenerationRx};
 use crate::asr::decode::{segment, SegmentConfig};
 use crate::asr::transcribe::{build_prompt, language_name, sampling_for, Generated, Generator, TranscribeOptions, TranscriptResult};
@@ -310,6 +311,8 @@ fn validate(req: &Request) -> Result<TranscribeOptions, Box<Response>> {
 struct WorkerGenerator {
     state: Arc<AppState>,
     request_prefix: String,
+    /// Who pays: taken from the request before the work leaves its task, where it could no longer be found.
+    caller: Option<Caller>,
 }
 
 /// Process-wide counter so request ids never collide between requests.
@@ -334,7 +337,7 @@ impl WorkerGenerator {
         }
         let n = ASR_REQUEST_COUNTER.fetch_add(1, Ordering::Relaxed);
         let request_id = format!("{}-{n}", self.request_prefix);
-        submit_request(&self.state, &request_id, prompt.to_vec(), max_tokens, sampling, None, media, 0, None).map_err(Box::new)
+        submit_request(&self.state, &request_id, prompt.to_vec(), max_tokens, sampling, None, media, 0, None, Some(self.caller.clone()), true).map_err(Box::new)
     }
 }
 
@@ -570,7 +573,7 @@ async fn run(state: Arc<AppState>, headers: HeaderMap, body: bytes::Bytes) -> Re
     // look at it and stop instead of computing for nobody.
     let guard = CancelGuard::new();
     let cancel = guard.flag();
-    let gen = WorkerGenerator { state: state.clone(), request_prefix: "asr".into() };
+    let gen = WorkerGenerator { state: state.clone(), request_prefix: "asr".into(), caller: current_caller() };
     let state_tok = state.tokenizer.clone();
     let result = tokio::task::spawn_blocking(move || crate::asr::transcribe::transcribe_decoded(&tower, &state_tok, &gen, &audio, &options, &cancel)).await;
     match result {
@@ -668,6 +671,7 @@ async fn stream_response(state: Arc<AppState>, tower: Arc<Qwen3AsrEncoder>, audi
         });
     }
     let stream_state = state.clone();
+    let caller = current_caller();
     let stream_options = options.clone();
     let body = async_stream::stream! {
         // The guard lives in the stream: dropping the stream sets the flag.
@@ -706,7 +710,7 @@ async fn stream_response(state: Arc<AppState>, tower: Arc<Qwen3AsrEncoder>, audi
             }
             total_prompt += prompt.len();
             total_audio += job.audio_tokens;
-            let gen = WorkerGenerator { state: stream_state.clone(), request_prefix: "asr-stream".into() };
+            let gen = WorkerGenerator { state: stream_state.clone(), request_prefix: "asr-stream".into(), caller: caller.clone() };
             let mut rx_gen = match gen.submit(&prompt, media, budget_left, sampling_for(&stream_options)) {
                 Ok(rx) => rx,
                 Err(resp) => {

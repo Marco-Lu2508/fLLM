@@ -6,6 +6,8 @@ use fllm_gguf_probe::MappedGguf;
 use serde_json::Value;
 
 pub mod audio;
+pub mod media_hash;
+pub mod mmproj_qwen;
 pub mod mrope;
 pub mod pipeline;
 pub mod preprocess;
@@ -99,11 +101,15 @@ pub trait MultimodalEncoder: Send + Sync {
 
 /// The vision tower stored in a model GGUF by `fllm-rs convert` (`fllm.vision.*` metadata and
 /// `v.hf.*` tensors), or `None` when the file has none or its family has no encoder in this build.
-pub fn load_from_model(
-    mapping: &MappedGguf,
-    threads: usize,
-    device: &str,
-) -> Result<Option<std::sync::Arc<dyn MultimodalEncoder>>, String> {
+pub fn load_from_model(mapping: &MappedGguf, threads: usize, device: &str) -> Result<Option<std::sync::Arc<dyn MultimodalEncoder>>, String> {
+    Ok(load_towers(mapping, threads, device)?.map(|(tower, _)| tower))
+}
+
+/// A tower as chat parts use it, and the same object once more as the recogniser when it is one.
+pub type Towers = (std::sync::Arc<dyn MultimodalEncoder>, Option<std::sync::Arc<crate::asr::Qwen3AsrEncoder>>);
+
+/// [`load_from_model`] with the recogniser beside it, so that the weights of a speech tower are read once.
+pub fn load_towers(mapping: &MappedGguf, threads: usize, device: &str) -> Result<Option<Towers>, String> {
     let meta = &mapping.index().metadata;
     let Some(family) = meta.get("fllm.vision.family").and_then(Value::as_str) else {
         return Ok(None);
@@ -114,60 +120,122 @@ pub fn load_from_model(
             .ok_or("model has fllm.vision.family but no fllm.vision.config")?,
     )
     .map_err(|e| format!("invalid fllm.vision.config: {e}"))?;
-    match family {
-        "qwen2_vl" | "qwen2_5_vl" | "qwen3_vl" | "qwen4_vl" => Ok(Some(std::sync::Arc::new(qwen_vl::QwenVlEncoder::load(
-            mapping, family, &config, threads, device,
-        )?))),
-        "paligemma" | "gemma3" | "mllama" | "llava" => Ok(Some(std::sync::Arc::new(siglip::SiglipEncoder::load(
-            mapping, family, &config, threads, device,
-        )?))),
-        "qwen3_asr" => Ok(Some(concrete_asr(mapping, threads, device)? as std::sync::Arc<dyn MultimodalEncoder>)),
+    let tower: std::sync::Arc<dyn MultimodalEncoder> = match family {
+        "qwen2_vl" | "qwen2_5_vl" | "qwen3_vl" | "qwen35_vl" | "qwen4_vl" => std::sync::Arc::new(qwen_vl::QwenVlEncoder::load(mapping, family, &config, threads, device)?),
+        "paligemma" | "gemma3" | "mllama" | "llava" => std::sync::Arc::new(siglip::SiglipEncoder::load(mapping, family, &config, threads, device)?),
+        "qwen3_asr" => {
+            let tower = std::sync::Arc::new(crate::asr::Qwen3AsrEncoder::load(mapping, &config, threads, device)?);
+            return Ok(Some((tower.clone(), Some(tower))));
+        }
         // No whisper arm: vision/audio.rs has no weight loader, and the converter stores no
         // whisper tower any more, so a model file can never carry this family. If one is
         // handed in by hand, the "unsupported vision family" error below is the honest answer.
-        other => Err(format!("unsupported vision family {other:?} in the model file")),
+        other => return Err(format!("unsupported vision family {other:?} in the model file")),
+    };
+    Ok(Some((tower, None)))
+}
+
+/// Loads a llama.cpp mmproj file (`--mmproj FILE`) next to a text model.
+///
+/// A `qwen3vl_merger` projector (the Qwen3.5 / Qwen3.6 / Flash-Next tower in clip layout)
+/// goes to [`qwen_vl::QwenVlEncoder::from_clip`]; the SigLIP/Idefics3 projector keeps the
+/// existing `VisionEncoder` path. The mmproj file is never loaded as the text model: callers
+/// pass its path explicitly (`--mmproj`) or find it with [`find_mmproj_beside`].
+pub fn load_mmproj(
+    path: &str,
+    image_token_id: i64,
+    video_token_id: Option<i64>,
+    threads: usize,
+    device: &str,
+) -> Result<std::sync::Arc<dyn MultimodalEncoder>, String> {
+    let mapping = MappedGguf::open(path).map_err(|e| e.to_string())?;
+    let meta = &mapping.index().metadata;
+    match meta.get("clip.projector_type").and_then(Value::as_str) {
+        Some("qwen3vl_merger") => Ok(std::sync::Arc::new(qwen_vl::QwenVlEncoder::from_clip(
+            &mapping,
+            image_token_id,
+            video_token_id,
+            threads,
+            device,
+        )?)),
+        Some("idefics3") => Ok(std::sync::Arc::new(VisionEncoder::load(path, threads, device)?)),
+        other => Err(format!(
+            "mmproj projector {other:?} is not supported (this engine loads qwen3vl_merger and idefics3 projectors)"
+        )),
     }
 }
 
-/// The one Qwen3-ASR tower of a converted model file. Serve keeps this
-/// single handle behind both the trait object (chat media) and the
-/// concrete transcription handle, so the tower weights are read once.
-fn concrete_asr(mapping: &MappedGguf, threads: usize, device: &str) -> Result<std::sync::Arc<crate::asr::Qwen3AsrEncoder>, String> {
-    let meta = &mapping.index().metadata;
-    let config: Value = serde_json::from_str(
-        meta.get("fllm.vision.config")
-            .and_then(Value::as_str)
-            .ok_or("model has fllm.vision.family but no fllm.vision.config")?,
-    )
-    .map_err(|e| format!("invalid fllm.vision.config: {e}"))?;
-    Ok(std::sync::Arc::new(crate::asr::Qwen3AsrEncoder::load(mapping, &config, threads, device)?))
+/// The projector type of an mmproj file; the ones for speech store it under a key of their own.
+pub fn projector_type(metadata: &serde_json::Map<String, Value>) -> Option<&str> {
+    metadata.get("clip.projector_type").or_else(|| metadata.get("clip.audio.projector_type")).and_then(Value::as_str)
 }
 
-/// Loads the converted tower once and returns both handles (the trait
-/// object for chat media and the concrete Arc for transcription), so serve
-/// does not read the tower weights twice.
-pub type AsrHandles = (std::sync::Arc<dyn MultimodalEncoder>, std::sync::Arc<crate::asr::Qwen3AsrEncoder>);
-
-pub fn load_asr_and_vision(mapping: &MappedGguf, threads: usize, device: &str) -> Result<Option<AsrHandles>, String> {
-    let meta = &mapping.index().metadata;
-    if meta.get("fllm.vision.family").and_then(Value::as_str) != Some("qwen3_asr") {
-        return Ok(None);
-    }
-    let tower = concrete_asr(mapping, threads, device)?;
-    let vision: std::sync::Arc<dyn MultimodalEncoder> = tower.clone();
-    Ok(Some((vision, tower)))
+/// Whether an mmproj file with this projector type can be loaded at all.
+pub fn projector_supported(projector: Option<&str>) -> bool {
+    matches!(projector, Some("qwen3vl_merger" | "idefics3" | "qwen3a"))
 }
 
-/// The Qwen3-ASR tower stored in a model GGUF by `fllm-rs convert`
-/// (`fllm.vision.family == "qwen3_asr"`), as the concrete type, or `None`
-/// when the file carries no audio tower. Serve uses this to keep an owned
-/// handle for transcription alongside the trait object.
-pub fn load_asr_from_model(mapping: &MappedGguf, threads: usize, device: &str) -> Result<Option<std::sync::Arc<crate::asr::Qwen3AsrEncoder>>, String> {
-    let meta = &mapping.index().metadata;
-    if meta.get("fllm.vision.family").and_then(Value::as_str) != Some("qwen3_asr") {
-        return Ok(None);
+/// `true` when `path` names a llama.cpp mmproj file (name contains `mmproj`), so folder
+/// scans and model pickers never take it for the text model.
+pub fn is_mmproj_name(name: &str) -> bool {
+    name.to_ascii_lowercase().contains("mmproj")
+}
+
+/// Finds the mmproj file beside a text model GGUF: a sibling whose name contains `mmproj`
+/// and ends in `.gguf`, whose projector this engine supports and whose
+/// `clip.vision.projection_dim` equals `projection_dim`. A supported file with the wrong
+/// width, an unsupported projector, a damaged file and a second matching file are all
+/// reported as a warning and give `None`: the automatic search never ends a start, and a
+/// text model keeps working beside an unrelated mmproj (the usual folder layout). Only an
+/// explicit `--mmproj` may end the start. An explicit `--mmproj` always wins over this
+/// search (the caller checks it first).
+pub fn find_mmproj_beside(model_path: &std::path::Path, projection_dim: usize) -> Option<std::path::PathBuf> {
+    let dir = model_path.parent()?;
+    let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+    for entry in std::fs::read_dir(dir).ok()?.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let name = path.file_name()?.to_string_lossy();
+        if is_mmproj_name(&name) && name.to_ascii_lowercase().ends_with(".gguf") {
+            // never the model itself (a text file whose name happens to contain mmproj)
+            if path.canonicalize().ok() != model_path.canonicalize().ok() {
+                candidates.push(path);
+            }
+        }
     }
-    Ok(Some(concrete_asr(mapping, threads, device)?))
+    candidates.sort();
+    let mut matching: Vec<std::path::PathBuf> = Vec::new();
+    for path in &candidates {
+        let shown = path.display();
+        match MappedGguf::open(path.to_str().unwrap_or_default()) {
+            Ok(mapping) => {
+                let meta = &mapping.index().metadata;
+                let projector = projector_type(meta);
+                if !projector_supported(projector) {
+                    eprintln!("[fllm-rs] warning: ignoring mmproj {shown}: projector {projector:?} is not supported by this engine; the model starts without pictures");
+                    continue;
+                }
+                let width = if projector == Some("qwen3a") { "clip.audio.projection_dim" } else { "clip.vision.projection_dim" };
+                match meta.get(width).and_then(Value::as_u64) {
+                    Some(dim) if dim == projection_dim as u64 => matching.push(path.clone()),
+                    Some(dim) => eprintln!("[fllm-rs] warning: ignoring mmproj {shown}: its projection width {dim} does not match this model ({projection_dim}); the model starts without pictures"),
+                    None => eprintln!("[fllm-rs] warning: ignoring mmproj {shown}: it has no projection width; the model starts without pictures"),
+                }
+            }
+            Err(error) => eprintln!("[fllm-rs] warning: ignoring mmproj {shown}: it cannot be read ({error}); the model starts without pictures"),
+        }
+    }
+    match matching.as_slice() {
+        [only] => Some(only.clone()),
+        [] => None,
+        many => {
+            let names: Vec<String> = many.iter().map(|p| p.display().to_string()).collect();
+            eprintln!("[fllm-rs] warning: several mmproj files beside the model match its width ({}); none was taken, the model starts without pictures (name one with --mmproj)", names.join(", "));
+            None
+        }
+    }
 }
 
 struct VisionLayer {
@@ -483,6 +551,23 @@ impl MultimodalEncoder for VisionEncoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fllm_checkpoint::gguf::{write_to, Meta, OutTensor};
+
+    fn test_gguf(dir: &std::path::Path, name: &str, meta: Vec<(String, Meta)>) -> std::path::PathBuf {
+        let path = dir.join(name);
+        let mut file = std::fs::File::create(&path).unwrap();
+        write_to(&mut file, &meta, &[] as &[OutTensor]).unwrap();
+        path
+    }
+
+    fn mmproj_meta(projector: &str, width: u64) -> Vec<(String, Meta)> {
+        vec![
+            ("general.architecture".into(), Meta::Str("clip".into())),
+            ("clip.projector_type".into(), Meta::Str(projector.into())),
+            ("clip.vision.projection_dim".into(), Meta::U32(width as u32)),
+        ]
+    }
+
     #[test]
     fn shuffle_preserves_patch_channel_order() {
         let x = (0..16).map(|n| n as f32).collect::<Vec<_>>();
@@ -491,5 +576,49 @@ mod tests {
             vec![0., 1., 4., 5., 2., 3., 6., 7., 8., 9., 12., 13., 10., 11., 14., 15.]
         );
         assert!(pixel_shuffle(&x, 4, 1, 3).is_err());
+    }
+
+    /// The automatic search takes only a supported projector with the right width: an
+    /// unrelated mmproj, a damaged one and two matching files all give `None` (the model
+    /// starts without pictures), one matching file is taken.
+    #[test]
+    fn find_mmproj_beside_takes_only_a_matching_supported_file() {
+        let dir = std::env::temp_dir().join(format!("fllm-mmproj-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let model = dir.join("model.gguf");
+        std::fs::write(&model, b"GGUF").unwrap();
+        // an unrelated projector (Gemma 3 shape) beside the model
+        test_gguf(&dir, "mmproj-gemma.gguf", mmproj_meta("siglip", 768));
+        assert_eq!(find_mmproj_beside(&model, 768), None, "an unsupported projector is not taken");
+        // a supported projector with the wrong width
+        test_gguf(&dir, "mmproj-F16.gguf", mmproj_meta("qwen3vl_merger", 1024));
+        assert_eq!(find_mmproj_beside(&model, 768), None, "the wrong width is not taken");
+        // a damaged file (not a GGUF at all)
+        std::fs::write(dir.join("mmproj-broken.gguf"), b"not a gguf").unwrap();
+        assert_eq!(find_mmproj_beside(&model, 768), None, "a damaged mmproj is not taken");
+        // the matching file
+        let good = test_gguf(&dir, "mmproj-good.gguf", mmproj_meta("qwen3vl_merger", 768));
+        assert_eq!(find_mmproj_beside(&model, 768), Some(good), "one matching file is taken");
+        // a projector for speech names its type and its width under keys of its own
+        let speech = dir.join("speech");
+        std::fs::create_dir_all(&speech).unwrap();
+        let text_model = speech.join("model.gguf");
+        std::fs::write(&text_model, b"GGUF").unwrap();
+        let recogniser = test_gguf(
+            &speech,
+            "mmproj-asr.gguf",
+            vec![
+                ("general.architecture".into(), Meta::Str("clip".into())),
+                ("clip.audio.projector_type".into(), Meta::Str("qwen3a".into())),
+                ("clip.audio.projection_dim".into(), Meta::U32(1024)),
+            ],
+        );
+        assert_eq!(find_mmproj_beside(&text_model, 1024), Some(recogniser), "the projector of a speech model is taken");
+        assert_eq!(find_mmproj_beside(&text_model, 768), None, "but only with the right width");
+        // a second matching file: ambiguous, take none
+        test_gguf(&dir, "mmproj-other.gguf", mmproj_meta("qwen3vl_merger", 768));
+        assert_eq!(find_mmproj_beside(&model, 768), None, "two matching files are ambiguous");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
