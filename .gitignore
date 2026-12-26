@@ -12,6 +12,9 @@ target/
 # tiny synthetic fixtures of the fllm-audio codec and VAD tests
 !rust/audio/tests/fixtures/**/*.safetensors
 !rust/audio/tests/fixtures/**/*.bin
+# tiny synthetic fixtures of the Qwen3-ASR parity and format tests
+!rust/engine/tests/fixtures/asr-parity/*.gguf
+!rust/engine/tests/fixtures/asr-parity/*.bin
 *.bin
 *.pt
 *.pth
