@@ -638,7 +638,7 @@ mod tests {
         // dropped block by block in result_media, never collected for the whole call.
         assert_eq!(MAX_MEDIA_BYTES, 9 * 1024 * 1024);
         assert_eq!(MAX_IMAGES_PER_CALL, 4);
-        assert!(MAX_MEDIA_BYTES * MAX_IMAGES_PER_CALL <= 36 * 1024 * 1024);
+        const { assert!(MAX_MEDIA_BYTES * MAX_IMAGES_PER_CALL <= 36 * 1024 * 1024) }
         let (_guard, _dir, dir) = fresh();
         let png = png_bytes(2, 2, [5, 5, 5, 255]);
         let (e, _) = store(&dir, "anonymous", "image/png", &b64(&png)).unwrap();

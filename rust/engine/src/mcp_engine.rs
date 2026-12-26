@@ -697,6 +697,7 @@ mod tests {
         assert_eq!(by_name("fllm_install")["annotations"]["destructiveHint"], false, "a download only adds files");
     }
 
+    #[test]
     fn a_model_must_be_a_reference_not_a_path() {
         assert_eq!(clean_model("qwen3.5:9b").unwrap(), "qwen3.5:9b");
         assert_eq!(clean_model("owner/repo:Q4_K_M").unwrap(), "owner/repo:Q4_K_M");
