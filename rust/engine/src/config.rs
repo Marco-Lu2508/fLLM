@@ -1276,6 +1276,18 @@ impl ModelConfig {
         if attention_scale.is_none() && matches!(a, "gemma4" | "gemma3n") {
             attention_scale = Some(1.0);
         }
+        // `yarn_log_multiplier` m (Ministral 3 files of llama.cpp): the rotation has the magnitude
+        // (1 + 0.1 ln f) / (1 + 0.1 m ln f). `rope::build` supplies the numerator. A file that also names
+        // `yarn_attn_factor` has the quotient in it (fLLM's converter), and older files of that converter
+        // store 0.1 m here, so the explicit factor wins.
+        if mla.is_none() && key(meta, a, "rope.scaling.yarn_attn_factor").is_none() {
+            let m = float(meta, a, "rope.scaling.yarn_log_multiplier").unwrap_or(0.0);
+            if let RopeScaling::Yarn { factor, extrapolation, attention, .. } = &mut rope.scaling {
+                if *extrapolation != 0.0 && *factor > 1.0 {
+                    *attention /= 1.0 + 0.1 * m * factor.ln();
+                }
+            }
+        }
         if mla.is_some() {
             // ggml folds the YaRN magnitude into the softmax scale for DeepSeek models
             let multiplier = float(meta, a, "rope.scaling.yarn_log_multiplier").unwrap_or(0.0);
@@ -2197,6 +2209,44 @@ mod tests {
         assert!(!moe.swiglu_clamp_shared);
         assert_eq!(moe.routed_clamp(0), Some(10.0));
         assert_eq!(moe.shared_clamp(0), None);
+    }
+
+    #[test]
+    fn yarn_log_multiplier_sets_the_rotation_magnitude() {
+        let ln = 16.0f32.ln();
+        let plain = 1.0 + 0.1 * ln;
+        // (log multiplier, explicit factor, extrapolation) -> magnitude of the rotation
+        for (m, explicit, extrapolation, want) in [
+            (None, None, None, plain),
+            (Some(0.0), None, None, plain),
+            (Some(1.0), None, None, 1.0),
+            (Some(0.5), None, None, plain / (1.0 + 0.05 * ln)),
+            // fLLM's converter: the factor is explicit, with 0.1 m (older files) or m beside it
+            (Some(0.1), Some(1.0 / plain), None, 1.0),
+            (Some(1.0), Some(1.0 / plain), None, 1.0),
+            // llama.cpp leaves the rotation alone when the extrapolation is off
+            (Some(1.0), None, Some(0.0), 1.0),
+        ] {
+            let emb = vec![0.0f32; 32 * 16];
+            let mut meta = base_meta("llama");
+            meta.extend([
+                ("llama.rope.dimension_count".into(), Meta::U32(16)),
+                ("llama.rope.freq_base".into(), Meta::F32(1_000_000.0)),
+                ("llama.rope.scaling.type".into(), Meta::Str("yarn".into())),
+                ("llama.rope.scaling.factor".into(), Meta::F32(16.0)),
+                ("llama.rope.scaling.original_context_length".into(), Meta::U32(16384)),
+            ]);
+            for (name, value) in [("yarn_log_multiplier", m), ("yarn_attn_factor", explicit), ("yarn_ext_factor", extrapolation)] {
+                if let Some(v) = value {
+                    meta.push((format!("llama.rope.scaling.{name}"), Meta::F32(v)));
+                }
+            }
+            let mapped = write_test_gguf(meta, vec![f32_tensor("token_embd.weight", vec![32, 16], &emb)]);
+            let cfg = ModelConfig::from_gguf(&mapped).unwrap();
+            let tables = crate::rope::build(&cfg.rope, 1_000_000.0, 4);
+            let got = tables.cos[0].hypot(tables.sin[0]);
+            assert!((got - want).abs() < 1e-6, "m {m:?}, factor {explicit:?}, extrapolation {extrapolation:?}: {got}, want {want}");
+        }
     }
 
     #[test]
