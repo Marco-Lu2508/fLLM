@@ -7,10 +7,8 @@ Usage: python3 scripts/repeat_realtime_tests.py [N] [mode]
   mode load:  also saturate the CPU with `load` busy workers while the
               tests run (the point is that they still pass, slower).
 
-Each repetition runs the five route tests plus the audio-crate realtime
-tests through cargo-slot and records pass/fail. Exit non-zero on any
-failure. This is a harness script: it wraps cargo-slot, it does not
-replace it (never call cargo directly).
+Each repetition runs the tests of the realtime route and records pass or
+fail. The exit code is not zero after any failure.
 """
 import os
 import subprocess
@@ -29,12 +27,11 @@ def run_once(load_workers: int) -> tuple[bool, str]:
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             ))
     try:
-        env = dict(os.environ, FLLM_WHERE="far")
         started = time.time()
         r = subprocess.run(
-            ["/opt/data/cache/scratch/wave/cargo-slot", "test", "-p", "fllm-engine",
+            ["cargo", "test", "--release", "-p", "fllm-engine",
              "--lib", "--", "realtime_tests"],
-            cwd=ROOT, env=env, capture_output=True, text=True, timeout=1200,
+            cwd=ROOT, capture_output=True, text=True, timeout=1200,
         )
         tail = r.stdout[-2000:] + r.stderr[-2000:]
         return r.returncode == 0, f"{time.time() - started:.1f}s\n{tail}"

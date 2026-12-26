@@ -157,7 +157,6 @@ impl RealtimeState {
         Some(SessionGuard { state: self.clone() })
     }
 
-
     #[cfg(test)]
     pub fn active_sessions(&self) -> u64 {
         self.active.load(Ordering::Relaxed)
@@ -169,6 +168,14 @@ impl RealtimeState {
 
     pub fn begin_shutdown(&self) {
         self.shutting_down.store(true, Ordering::SeqCst);
+    }
+
+    /// Waits until every session has ended, at most `limit`.
+    pub async fn sessions_ended(&self, limit: Duration) {
+        let started = Instant::now();
+        while self.active.load(Ordering::SeqCst) > 0 && started.elapsed() < limit {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 
     pub fn is_shutting_down(&self) -> bool {

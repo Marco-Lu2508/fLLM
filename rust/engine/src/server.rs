@@ -1027,7 +1027,11 @@ pub fn serve(
                 ready.store(true, Ordering::Relaxed);
                 api::schedule::start(scheduler_state, tokio::runtime::Handle::current());
                 // the router (and with it the sender of the worker channel) lives until the last connection is gone
-                http::serve(listener, router, context, ready.clone(), shutdown_signal(shutdown_rx, exit_signal, rt_state)).await
+                let served = http::serve(listener, router, context, ready.clone(), shutdown_signal(shutdown_rx, exit_signal, rt_state.clone())).await;
+                // an upgraded connection is no longer one of the server's: without this wait the runtime would end
+                // before the realtime sessions have sent their Close frame
+                rt_state.sessions_ended(std::time::Duration::from_secs(5)).await;
+                served
             })
         })
         .map_err(|e| format!("cannot start HTTP thread: {e}"))?;
