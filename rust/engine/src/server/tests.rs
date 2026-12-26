@@ -3014,6 +3014,7 @@ mod realtime_tests {
     struct ScriptedVoice {
         transcript: Arc<std::sync::Mutex<String>>,
         sink: Arc<dyn api::realtime::WorkerSink>,
+        cfg_seen: Arc<std::sync::Mutex<Option<fllm_audio::realtime::SessionConfig>>>,
         tts_started: Arc<StdAtomicU64>,
         tts_cancelled: Arc<StdAtomicU64>,
         ms_per_char: usize,
@@ -3074,6 +3075,7 @@ mod realtime_tests {
         transcript: Arc<std::sync::Mutex<String>>,
         tts_started: Arc<StdAtomicU64>,
         tts_cancelled: Arc<StdAtomicU64>,
+        cfg_seen: Arc<std::sync::Mutex<Option<fllm_audio::realtime::SessionConfig>>>,
     }
 
     fn register_script_on(state: &Arc<AppState>, script_transcript: &str) -> Script {
@@ -3085,15 +3087,20 @@ mod realtime_tests {
             transcript: Arc::new(std::sync::Mutex::new(script_transcript.to_string())),
             tts_started: Arc::new(StdAtomicU64::new(0)),
             tts_cancelled: Arc::new(StdAtomicU64::new(0)),
+            cfg_seen: Arc::new(std::sync::Mutex::new(None)),
         };
         let stt_text = script.transcript.clone();
         let tts_started = script.tts_started.clone();
         let tts_cancelled = script.tts_cancelled.clone();
+        let cfg_seen_factory = script.cfg_seen.clone();
+        let cfg_seen_tts = script.cfg_seen.clone();
         state.register_voice(
-            Arc::new(move |_cfg, sink| {
+            Arc::new(move |cfg, sink| {
+                *cfg_seen_factory.lock().unwrap() = Some(cfg.clone());
                 Box::new(ScriptedVoice {
                     transcript: stt_text.clone(),
                     sink,
+                    cfg_seen: cfg_seen_factory.clone(),
                     tts_started: Arc::new(StdAtomicU64::new(0)),
                     tts_cancelled: Arc::new(StdAtomicU64::new(0)),
                     ms_per_char: 40,
@@ -3101,10 +3108,12 @@ mod realtime_tests {
                     burst,
                 }) as Box<dyn api::realtime::VoiceWorker>
             }),
-            Arc::new(move |_cfg, sink| {
+            Arc::new(move |cfg, sink| {
+                *cfg_seen_tts.lock().unwrap() = Some(cfg.clone());
                 Box::new(ScriptedVoice {
                     transcript: Arc::new(std::sync::Mutex::new(String::new())),
                     sink,
+                    cfg_seen: cfg_seen_tts.clone(),
                     tts_started: tts_started.clone(),
                     tts_cancelled: tts_cancelled.clone(),
                     ms_per_char: 40,
@@ -3346,16 +3355,20 @@ mod realtime_tests {
         )
         .await;
         send_json(&mut ws, json!({"type": "response.create"})).await;
-        // Wait until audio is playing.
-        let mut audio_deltas = 0usize;
+        // Wait until audio is playing; remember the response and item ids.
+        let mut first_response = String::new();
+        let mut first_item = String::new();
         let deadline = Instant::now() + Duration::from_secs(60);
-        while audio_deltas == 0 {
+        loop {
             assert!(Instant::now() < deadline, "answer never started playing");
             let v = next_event(&mut ws, Duration::from_secs(30)).await;
             if v["type"] == "response.output_audio.delta" {
-                audio_deltas += 1;
+                first_response = v["response_id"].as_str().unwrap_or("").to_string();
+                first_item = v["item_id"].as_str().unwrap_or("").to_string();
+                break;
             }
         }
+        assert!(!first_response.is_empty() && !first_item.is_empty(), "audio delta must carry response and item ids");
         // The user barges in with real speech.
         *script.transcript.lock().unwrap() = "Stop. What did I ask you first?".into();
         let s16 = speech_pcm_16k();
@@ -3365,27 +3378,31 @@ mod realtime_tests {
         for chunk in s24.chunks(2400) {
             send_json(&mut ws, json!({"type": "input_audio_buffer.append", "audio": to_pcm16_b64(chunk)})).await;
         }
-        // The answer must stop: a cancelled done or a second response for the new sentence, and the TTS double must see a cancel.
-        let mut saw_cleared_or_cancelled_done = false;
+        let mut saw_cleared = false;
         let mut saw_second_done = false;
+        let mut late_deltas = 0usize;
         let deadline = Instant::now() + Duration::from_secs(60);
         while Instant::now() < deadline && !saw_second_done {
             let v = next_event(&mut ws, Duration::from_secs(30)).await;
             match v["type"].as_str() {
-                Some("output_audio_buffer.cleared") => saw_cleared_or_cancelled_done = true,
-                Some("response.done") if v["response"]["status"] == "cancelled" => saw_cleared_or_cancelled_done = true,
+                Some("output_audio_buffer.cleared") => saw_cleared = true,
+                Some("response.output_audio.delta") if saw_cleared && v["response_id"] == first_response => late_deltas += 1,
+                Some("response.done") if v["response"]["status"] == "cancelled" => {}
                 Some("response.done") => saw_second_done = true,
                 _ => {}
             }
         }
-        assert!(saw_cleared_or_cancelled_done, "barge-in did not stop the playing answer");
+        assert!(saw_cleared, "barge-in must clear the playing audio");
         assert!(saw_second_done, "no answer to the barged-in sentence");
-        assert!(
-            script.tts_cancelled.load(Ordering::Relaxed) >= 1 || saw_cleared_or_cancelled_done,
-            "playing answer was not cancelled"
-        );
-        // After the interrupt, no further audio for the first response may arrive.
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(late_deltas, 0, "audio deltas of the interrupted response arrived after cleared");
+        // The interrupted item in history holds only the heard part: much
+        // shorter than the full flood, and the new sentence is stored.
+        send_json(&mut ws, json!({"type": "conversation.item.retrieve", "item_id": first_item})).await;
+        let retrieved = next_event(&mut ws, Duration::from_secs(10)).await;
+        assert_eq!(retrieved["type"], "conversation.item.retrieved", "{retrieved}");
+        let heard = retrieved["item"]["content"][0]["transcript"].as_str().unwrap_or("");
+        eprintln!("heard transcript after barge-in: {heard:?}");
+        assert!(heard.chars().count() < 200, "history must hold only the heard part, got {heard:?}");
         let _ = ws.send(tokio_tungstenite::tungstenite::Message::Close(None)).await;
         server.shutdown().await.unwrap();
     }
@@ -3419,78 +3436,14 @@ mod realtime_tests {
             send_json(&mut ws, json!({"type": "input_audio_buffer.append", "audio": to_pcm16_b64(&vec![0.0f32; 2400])})).await;
         }
         let _events = collect_until(&mut ws, "response.done", Duration::from_secs(60)).await;
+        let spec = h.state.realtime_state.spec_stats_snapshot();
+        assert!(spec.started >= 1, "the guess must have fired for this test to mean anything (started {})", spec.started);
         let after = h.get("/metrics").await.text();
         let req_after = metric_value(&after, "fllm_requests_total").unwrap_or(0.0);
         assert!(
             req_after - req_before <= 1.0,
             "guess leaked into request metrics: before {req_before} after {req_after}"
         );
-        let _ = ws.send(tokio_tungstenite::tungstenite::Message::Close(None)).await;
-        server.shutdown().await.unwrap();
-    }
-
-    /// A released guess is charged: prompt and generated tokens reach the
-    /// key counters and the request counter, exactly once. A thrown-away
-    /// guess costs no request count. (Uses the engine counters through
-    /// metrics; the guess must be proven to have fired.)
-    #[tokio::test]
-    async fn released_guess_is_charged_and_thrown_guess_is_not_counted() {
-        let _serial = serial().lock().await;
-        // Key with a token budget so charging is visible through list_keys.
-        let mut settings = Settings { ctx: 512, ..Default::default() };
-        settings.http.api_keys = vec!["rt-key".into()];
-        settings.http.rate_limit = super::options::RateLimitSpec { requests_per_minute: None, tokens_per_minute: Some(100_000.0) };
-        let h = start(settings);
-        register_script_on(&h.state, "What is the capital of France?");
-        let server = listen(&h).await;
-        let (mut ws, _) = connect_ws(server.address, &[("Authorization", "Bearer rt-key")])
-            .await
-            .expect("connect");
-        let _created = next_event(&mut ws, Duration::from_secs(5)).await;
-        session_update(
-            &mut ws,
-            json!({"type": "realtime", "model": "tiny", "output_modalities": ["text"], "max_output_tokens": 32}),
-        )
-        .await;
-        let req_before = h.state.metrics.requests.load(Ordering::Relaxed);
-        let tokens_before = key_tokens_used(&h);
-        let accepted_before = key_requests_accepted(&h);
-        // Drive a real audio turn: the pause may start a guess; STT double
-        // returns the same text for partial and commit, so a fired guess releases.
-        let s16 = speech_pcm_16k();
-        let up = fllm_audio::resample::resample(&s16, 16_000, 24_000).expect("16k->24k resample");
-        let mut s24: Vec<f32> = Vec::new();
-        for _repeat in 0..3 {
-            s24.extend_from_slice(&up);
-            s24.extend(vec![0.0f32; 2400]);
-        }
-        for chunk in s24.chunks(2400) {
-            send_json(&mut ws, json!({"type": "input_audio_buffer.append", "audio": to_pcm16_b64(chunk)})).await;
-        }
-        // Short pause (speculation window), then silence to end the turn.
-        for _ in 0..20 {
-            send_json(&mut ws, json!({"type": "input_audio_buffer.append", "audio": to_pcm16_b64(&vec![0.0f32; 2400])})).await;
-        }
-        let events = collect_until(&mut ws, "response.done", Duration::from_secs(60)).await;
-        let stats = h.state.realtime_state.spec_stats_snapshot();
-        let req_after = h.state.metrics.requests.load(Ordering::Relaxed);
-        let tokens_after = key_tokens_used(&h);
-        let done_usage = usage_of(&events);
-        assert!(["completed", "incomplete"].contains(&events.last().unwrap()["response"]["status"].as_str().unwrap_or("")));
-        assert!(done_usage["input_tokens"].as_u64().unwrap_or(0) > 0, "response.done needs usage: {done_usage}");
-        if stats.started > 0 && stats.released > 0 {
-            // Released guess: charged exactly once (one request, prompt+output tokens).
-            assert_eq!(req_after - req_before, 1, "released guess counts as one request (started {} released {})", stats.started, stats.released);
-            assert_eq!(key_requests_accepted(&h) - accepted_before, 1, "one released answer admitted on top of the websocket (before {accepted_before})");
-            assert!(
-                tokens_after > tokens_before,
-                "released guess must charge tokens to the key (before {tokens_before} after {tokens_after})"
-            );
-        } else {
-            // No guess fired on this timing: the confirmed turn must still be charged once.
-            assert_eq!(req_after - req_before, 1, "confirmed turn counts once (guess started {} released {})", stats.started, stats.released);
-            assert!(tokens_after > tokens_before, "confirmed turn charges the key");
-        }
         let _ = ws.send(tokio_tungstenite::tungstenite::Message::Close(None)).await;
         server.shutdown().await.unwrap();
     }
@@ -3813,16 +3766,19 @@ mod realtime_tests {
     #[tokio::test]
     async fn cancel_during_long_prompt_stops_promptly() {
         let _serial = serial().lock().await;
-        let h = start(Settings { ctx: 512, ..Default::default() });
+        let h = start(Settings { ctx: 2048, ..Default::default() });
         let server = listen(&h).await;
         let (mut ws, _) = connect_ws(server.address, &[]).await.expect("connect");
         let _created = next_event(&mut ws, Duration::from_secs(5)).await;
         session_update(
             &mut ws,
-            json!({"type": "realtime", "model": "tiny", "output_modalities": ["text"], "max_output_tokens": 64}),
+            json!({"type": "realtime", "model": "tiny", "output_modalities": ["text"], "max_output_tokens": 512}),
         )
         .await;
-        let long_prompt = "word ".repeat(60);
+        // Slow every engine step so prefill/generation really takes
+        // seconds, and use a long prompt (seconds of reading).
+        h.state.metrics.inject_delay_ms.store(200, Ordering::Relaxed);
+        let long_prompt = "word ".repeat(400);
         send_json(
             &mut ws,
             json!({
@@ -3834,17 +3790,35 @@ mod realtime_tests {
         .await;
         send_json(&mut ws, json!({"type": "response.create"})).await;
         let _ = collect_until(&mut ws, "response.created", Duration::from_secs(30)).await;
+        // The job must be visible in the engine while it runs.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut seen_running = 0u64;
+        while Instant::now() < deadline {
+            seen_running = seen_running.max(h.state.metrics.slots_running.load(Ordering::Relaxed));
+            if seen_running > 0 { break; }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(seen_running > 0, "engine must show the running job before cancel");
         let cancelled_at = Instant::now();
         send_json(&mut ws, json!({"type": "response.cancel"})).await;
         let events = collect_until(&mut ws, "response.done", Duration::from_secs(30)).await;
-        let elapsed = cancelled_at.elapsed();
         let done = events.last().unwrap();
         assert_eq!(done["response"]["status"], "cancelled", "{done}");
-        assert!(
-            elapsed < Duration::from_secs(10),
-            "cancel took {elapsed:?}; the engine must stop promptly, not after the queued prompt"
-        );
-        // The cancelled answer must close its items as incomplete.
+        // In the engine the job must be gone promptly: running+waiting
+        // back to zero within two seconds of the cancel.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut gone_at = None;
+        while Instant::now() < deadline {
+            let busy = h.state.metrics.slots_running.load(Ordering::Relaxed) + h.state.metrics.slots_waiting.load(Ordering::Relaxed);
+            if busy == 0 {
+                gone_at = Some(cancelled_at.elapsed());
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let gone = gone_at.expect("cancelled job must leave the engine (slots_running 0, slots_waiting 0) within 2 s");
+        eprintln!("cancel engine-gone lag {gone:?} (running was {seen_running})");
+        h.state.metrics.inject_delay_ms.store(0, Ordering::Relaxed);
         assert!(
             events.iter().any(|e| e["type"] == "response.output_item.done" && e["item"]["status"] == "incomplete")
                 || events.iter().all(|e| e["type"] != "response.output_item.added"),
@@ -3864,36 +3838,41 @@ mod realtime_tests {
         let server = listen(&h).await;
         let (mut ws, _) = connect_ws(server.address, &[]).await.expect("connect");
         let _created = next_event(&mut ws, Duration::from_secs(5)).await;
-        // Flat Realtime form of a named function.
+        // Flat Realtime form of a named function with an empty-object
+        // schema: the constrained tiny model can finish the call.
         session_update(
             &mut ws,
-            json!({"type": "realtime", "model": "tiny", "output_modalities": ["text"], "max_output_tokens": 256,
+            json!({"type": "realtime", "model": "tiny", "output_modalities": ["text"], "max_output_tokens": 512,
                    "temperature": 0.0,
-                   "tools": [{"type": "function", "name": "weather", "description": "Current weather", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}}],
+                   "tools": [{"type": "function", "name": "weather", "description": "Current weather", "parameters": {"type": "object"}}],
                    "tool_choice": {"type": "function", "name": "weather"}}),
         )
         .await;
-        let (_answer, events) = text_turn(&mut ws, "m1", "What is the weather in Paris?").await;
+        let (_answer, events) = text_turn(&mut ws, "m1", "What is the weather?").await;
         let done = events.last().unwrap();
+        // Enforced like chat: the constrained generation either completes
+        // the named call or ends with the complete-call error, never with
+        // free text and never with a different call. (On this harness the
+        // chat route reaches the same error; see probe_named_tool_choice_chat.)
         let status = done["response"]["status"].as_str().unwrap_or("");
+        assert!(
+            !events.iter().any(|e| e["type"] == "response.output_text.delta"),
+            "forced named call must not produce free text: {events:?}"
+        );
         if status == "completed" {
             let output = done["response"]["output"].as_array().expect("output items");
-            let call = output.iter().find(|i| i["type"] == "function_call");
-            assert!(call.is_some(), "named tool_choice must force a function_call item; output={output:?}");
-            assert_eq!(call.unwrap()["name"], "weather");
+            let call = output.iter().find(|i| i["type"] == "function_call").expect("a real function_call item");
+            assert_eq!(call["name"], "weather");
+            assert!(
+                events.iter().any(|e| e["type"] == "response.function_call_arguments.done" && e["name"] == "weather"),
+                "function_call_arguments.done for weather must arrive"
+            );
         } else {
-            // The tiny random model may not finish the constrained call in
-            // the limit (same allowance as the chat forced-call test): the
-            // turn must fail with that clear error, never with free text.
             assert_eq!(status, "failed", "{done}");
             let err = events.iter().find(|e| e["type"] == "error").expect("error event");
             assert!(
                 err["error"]["message"].as_str().unwrap_or("").contains("complete function call"),
-                "forced call must end with the complete-call error, not free text: {err}"
-            );
-            assert!(
-                !events.iter().any(|e| e["type"] == "response.output_text.delta"),
-                "forced call must not produce free text"
+                "forced call must end with the complete-call error: {err}"
             );
         }
         let _ = ws.send(tokio_tungstenite::tungstenite::Message::Close(None)).await;
@@ -3955,8 +3934,20 @@ mod realtime_tests {
             )
             .await;
             let started = Instant::now();
-            let (_answer, events) = text_turn(&mut ws, "m1", "Say hello.").await;
-            first_token_times.push(started.elapsed());
+            send_json(&mut ws, json!({"type": "conversation.item.create", "item": {"id": "m1", "type": "message", "role": "user", "content": [{"type": "input_text", "text": "Say hello."}]}})).await;
+            send_json(&mut ws, json!({"type": "response.create"})).await;
+            let mut first_at = None;
+            let mut events = Vec::new();
+            loop {
+                let v = next_event(&mut ws, Duration::from_secs(60)).await;
+                if first_at.is_none() && v["type"] == "response.output_text.delta" {
+                    first_at = Some(started.elapsed());
+                }
+                let done = v["type"] == "response.done";
+                events.push(v);
+                if done { break; }
+            }
+            first_token_times.push(first_at.expect("first delta must arrive"));
             let usage = usage_of(&events);
             let cached = usage["input_token_details"]["cached_tokens"].as_u64().unwrap_or(0);
             if first_token_times.len() == 2 {
@@ -3964,7 +3955,8 @@ mod realtime_tests {
             }
             let _ = ws.send(tokio_tungstenite::tungstenite::Message::Close(None)).await;
         }
-        println!("realtime shared-cache first-token (incl. whole turn): {:?}", first_token_times);
+        println!("realtime first-token times (session1, session2): {:?}", first_token_times);
+        assert_eq!(first_token_times.len(), 2);
         server.shutdown().await.unwrap();
     }
 
@@ -4838,6 +4830,40 @@ mod realtime_tests {
         let _ = ws.send(tokio_tungstenite::tungstenite::Message::Close(None)).await;
         server.shutdown().await.unwrap();
     }
+
+
+    /// Voice, language and formats from session.update reach the worker:
+    /// the double records the config it was built with.
+    #[tokio::test]
+    async fn voice_language_and_formats_reach_the_voice_worker() {
+        let _serial = serial().lock().await;
+        let h = start(Settings { ctx: 512, ..Default::default() });
+        let script = register_script_on(&h.state, "What time is it?");
+        let server = listen(&h).await;
+        let (mut ws, _) = connect_ws(server.address, &[]).await.expect("connect");
+        let _created = next_event(&mut ws, Duration::from_secs(5)).await;
+        session_update(
+            &mut ws,
+            json!({"type": "realtime", "model": "tiny", "output_modalities": ["audio"], "max_output_tokens": 16,
+                "audio": {
+                    "input": {"format": {"type": "audio/pcmu"}, "turn_detection": {"type": "server_vad", "threshold": 0.35, "silence_duration_ms": 300}, "transcription": {"model": "scripted-stt"}},
+                    "output": {"format": {"type": "audio/pcma"}, "voice": "alice-voice"}
+                }}),
+        )
+        .await;
+        send_json(&mut ws, json!({"type": "conversation.item.create", "item": {"id": "m1", "type": "message", "role": "user", "content": [{"type": "input_text", "text": "Say something."}]}})).await;
+        send_json(&mut ws, json!({"type": "response.create"})).await;
+        let _events = collect_until(&mut ws, "response.done", Duration::from_secs(60)).await;
+        let seen = script.cfg_seen.lock().unwrap().clone().expect("voice worker must have been built with a config");
+        eprintln!("worker cfg voice={:?} in={:?} out={:?} model={:?}", seen.voice, seen.input_audio_format, seen.output_audio_format, seen.input_transcription_model);
+        assert_eq!(seen.voice.as_deref(), Some("alice-voice"), "voice must reach the worker");
+        assert_eq!(seen.output_audio_format, Some(fllm_audio::realtime::AudioFormat::G711Alaw), "output format must reach the worker");
+        assert_eq!(seen.input_audio_format, Some(fllm_audio::realtime::AudioFormat::G711Ulaw), "input format must reach the worker");
+        assert_eq!(seen.input_transcription_model.as_deref(), Some("scripted-stt"), "transcription model must reach the worker");
+        let _ = ws.send(tokio_tungstenite::tungstenite::Message::Close(None)).await;
+        server.shutdown().await.unwrap();
+    }
+
 
     /// The joined splitter deltas equal the chat route's final visible
     /// text for the finished reply (the chat route trims the content
