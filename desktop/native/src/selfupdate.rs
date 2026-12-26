@@ -1503,7 +1503,9 @@ mod tests {
             std::os::unix::fs::symlink("A", &link).unwrap();
         }
         std::fs::write(stage.path().join(".complete"), b"").unwrap();
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut old = snap(old_files);
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut new = snap(new_files);
         #[cfg(unix)]
         {
