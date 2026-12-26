@@ -2786,9 +2786,6 @@ impl InferenceRuntime {
         self.slot_saved.get(&slot).map(|(tokens, salt, media)| (tokens.clone(), *salt != 0, *media))
     }
 
-    fn slot_salt(&self, slot: usize) -> u64 {
-        self.slot_saved.get(&slot).map_or(0, |(_, salt, _)| *salt)
-    }
 
     /// Geometry of this server's KV cache: a chain exported by another server is only taken when this matches.
     pub fn kv_fingerprint(&self) -> String {

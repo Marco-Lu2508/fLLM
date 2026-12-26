@@ -73,6 +73,7 @@ pub(crate) fn sigmoid(values: &mut [f32]) {
 /// weights are the gathered head slices and the activations the query rows, so the result
 /// is the same products with a different addition order only. A head slice that is the
 /// whole row (`head_dim == row_dim`) needs no gather.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn scores_blocked(queries: &[f32], keys: &[f32], row_dim: usize, head_dim: usize, count_q: usize, offset: usize, count_k: usize, scale: f32) -> Vec<f32> {
     let gather = |rows: &[f32], count: usize| -> Vec<f32> {
         if head_dim == row_dim {

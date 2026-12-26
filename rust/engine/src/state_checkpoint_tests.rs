@@ -680,8 +680,7 @@ mod media_runtime_tests {
     fn serve_media(rt: &mut InferenceRuntime, prompt: &[i64], overrides: Vec<(usize, Vec<f32>)>, tokens: usize) -> (Vec<i64>, usize) {
         let params = SamplingParams { ignore_eos: true, temperature: 0.0, ..Default::default() };
         let sid = rt.submit_with_sampling("m".into(), prompt.to_vec(), tokens, params).unwrap();
-        let mut inputs = crate::vision::pipeline::MediaInputs::default();
-        inputs.overrides = overrides;
+        let inputs = crate::vision::pipeline::MediaInputs { overrides, ..Default::default() };
         rt.attach_media(sid, inputs).unwrap();
         let mut out = Vec::new();
         let mut cached = 0usize;
@@ -709,8 +708,8 @@ mod media_runtime_tests {
         let hidden = rt.model.hidden_size();
         // prompt: 16 text tokens, 4 placeholders at 16..20, 12 text tokens (32 total, 2 full blocks of 16 before the picture end matters via cached count)
         let mut prompt: Vec<i64> = (0..32).map(|i| 3 + (i * 7) % 90).collect();
-        for p in 16..20 {
-            prompt[p] = 100;
+        for slot in prompt.iter_mut().take(20).skip(16) {
+            *slot = 100;
         }
         let picture = |tag: f32| -> Vec<(usize, Vec<f32>)> { (16..20).map(|p| (p, vec![tag; hidden])).collect() };
         let (first, cached_first) = serve_media(&mut rt, &prompt, picture(0.5), 6);
@@ -730,8 +729,8 @@ mod media_runtime_tests {
         let gguf = tiny("media-spec", Arch::Qwen35);
         let hidden = 256usize;
         let mut prompt: Vec<i64> = (0..40).map(|i| 3 + (i * 11) % 90).collect();
-        for p in 8..12 {
-            prompt[p] = 100;
+        for slot in prompt.iter_mut().take(12).skip(8) {
+            *slot = 100;
         }
         let picture = || -> Vec<(usize, Vec<f32>)> { (8..12).map(|p| (p, vec![0.25f32; hidden])).collect() };
         let plain = |lookup: usize| {
