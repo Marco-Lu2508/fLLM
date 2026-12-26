@@ -20,7 +20,7 @@
 //! The core here is transport-free: it takes a submit closure so the server
 //! (REST), the realtime adapter and tests drive the same code.
 
-use crate::asr::decode::{has_speech, segment, DecodedAudio, SegmentConfig, Segment, SAMPLE_RATE};
+use crate::asr::decode::{segment, DecodedAudio, Segment, SegmentConfig, SAMPLE_RATE};
 use crate::asr::encoder::Qwen3AsrEncoder;
 use crate::sampling::SamplingParams;
 use crate::tokenizer::TokenizerBundle;
@@ -398,23 +398,21 @@ pub fn transcribe_decoded(tower: &Qwen3AsrEncoder, tokenizer: &TokenizerBundle, 
         return Err("the audio file holds no samples".into());
     }
     let forced: Option<String> = forced_language(options).map(str::to_owned);
-    let vad_timer = crate::asr::profile::span("vad");
-    let segments: Vec<Segment> = segment(&audio.samples, &SegmentConfig::default())?;
-    drop(vad_timer);
+    let (segments, spoken): (Vec<Segment>, Vec<bool>) = segment(&audio.samples, &SegmentConfig::default())?.into_iter().unzip();
     let mut pieces: Vec<Piece> = Vec::new();
     let mut prompt_tokens = 0usize;
     let mut audio_tokens = 0usize;
     let mut completion_tokens = 0usize;
     let mut budget_left = options.max_tokens;
     let mut truncated = false;
-    for seg in &segments {
+    for (seg, &spoken) in segments.iter().zip(&spoken) {
         if cancel.load(Ordering::Relaxed) {
             return Err("cancelled".into());
         }
         let piece_samples = seg.samples(&audio.samples);
         let start_s = seg.start as f32 / SAMPLE_RATE as f32;
         let end_s = seg.end as f32 / SAMPLE_RATE as f32;
-        if !has_speech(piece_samples, 0.5)? {
+        if !spoken {
             pieces.push(Piece { text: String::new(), language: String::new(), start_seconds: start_s, end_seconds: end_s, has_speech: false, avg_logprob: None, logprobs: Vec::new(), logprob_bytes: Vec::new(), truncated: false });
             continue;
         }
@@ -476,22 +474,9 @@ pub fn transcribe_decoded(tower: &Qwen3AsrEncoder, tokenizer: &TokenizerBundle, 
     })
 }
 
-/// Raw bytes of one token id for `include[]=logprobs` (the chat route's
-/// `probability_token_bytes` through the grammar factory trie).
+/// Raw bytes of one token id for `include[]=logprobs`.
 pub fn token_bytes(tokenizer: &TokenizerBundle, id: i64) -> Vec<u8> {
-    match tokenizer.grammar_factory() {
-        Ok(factory) => {
-            let trie = factory.tok_env().tok_trie();
-            let uid = id.max(0) as u32;
-            let bytes = trie.token(uid);
-            if trie.is_special_token(uid) {
-                bytes.get(1..).unwrap_or_default().to_vec()
-            } else {
-                bytes.to_vec()
-            }
-        }
-        Err(_) => Vec::new(),
-    }
+    u32::try_from(id).map(|id| tokenizer.token_bytes(id).to_vec()).unwrap_or_default()
 }
 
 fn ends_with_stop(tokenizer: &TokenizerBundle, ids: &[i64]) -> bool {

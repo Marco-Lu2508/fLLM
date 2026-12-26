@@ -12,7 +12,7 @@
 //! times is refused with a 400 naming the reason instead of invented times.
 //! A model without an audio tower keeps the clear not-implemented error.
 use super::super::{api_error, api_error_with, generation_error, submit_request, AppState, GenerationRx};
-use crate::asr::decode::{has_speech, segment, SegmentConfig};
+use crate::asr::decode::{segment, SegmentConfig};
 use crate::asr::transcribe::{build_prompt, language_name, sampling_for, Generated, Generator, TranscribeOptions, TranscriptResult};
 use crate::asr::Qwen3AsrEncoder;
 use crate::sampling::SamplingParams;
@@ -30,6 +30,7 @@ use std::sync::Arc;
 const MAX_AUDIO_BYTES: usize = 25 * 1024 * 1024;
 const DEFAULT_MAX_TOKENS: usize = 4096;
 const MAX_MAX_TOKENS: usize = 32_768;
+const NO_SPEECH: &str = "the audio file contains no speech (empty sound)";
 const NOT_AN_ASR_MODEL: &str = "this model cannot transcribe audio: it has no audio tower loaded (a Qwen3-ASR checkpoint converted with fllm-rs, or its llama.cpp mmproj with --mmproj, is required); text models keep answering 501 here";
 
 fn asr_tower(state: &AppState) -> Option<Arc<Qwen3AsrEncoder>> {
@@ -343,92 +344,37 @@ impl Generator for WorkerGenerator {
             let status = resp.status();
             format!("could not start transcription (HTTP {status}, prompt {} tokens, max_tokens {max_tokens}, context {})", prompt.len(), self.state.max_context)
         })?;
-        // GenerationRx is async; drive it through a blocking bridge: poll on
-        // a current-thread runtime owned by this call. The wait selects on a
-        // watch flag as well as on the receiver, so a client that leaves
-        // while the request waits in the queue or in prefill (no token has
-        // arrived yet) still stops the work at once: dropping the receiver
-        // ends the worker generation through its closed channel.
-        // A `watch` channel carries state, not an edge: a cancel that lands
-        // before the wait begins is still seen (with `Notify`, a
-        // `notify_waiters` that ran before any waiter registered would be
-        // lost and the bridge would wait forever). Log-probabilities stay
-        // `None` for tokens the runtime did not report; no NaN
-        // placeholders are invented.
-        let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
-        let cancel_ptr = cancel as *const AtomicBool as usize;
-        let done = std::sync::Arc::new(AtomicBool::new(false));
-        let watcher_done = done.clone();
-        let watcher = std::thread::Builder::new()
-            .name("asr-cancel-watch".to_string())
-            .spawn(move || {
-                let flag = unsafe { &*(cancel_ptr as *const AtomicBool) };
-                loop {
-                    if flag.load(Ordering::Relaxed) {
-                        let _ = stop_tx.send(true);
-                        return;
-                    }
-                    if watcher_done.load(Ordering::Relaxed) {
-                        let _ = stop_tx.send(true);
-                        return;
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(2));
-                }
-            })
-            .ok();
-        let mut timer = Some(crate::asr::profile::span("prefill"));
+        let _timer = crate::asr::profile::span("prefill");
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| e.to_string())?;
-        let result = rt.block_on(async move {
-            let mut ids: Vec<i64> = Vec::new();
-            let mut logprobs: Vec<Option<f32>> = Vec::new();
-            let mut first = true;
-            loop {
+        // Returning drops the receiver, which ends a generation that is still queued or running.
+        rt.block_on(collect_tokens(async || rx.recv().await, cancel))
+    }
+}
+
+/// Collects the tokens of one generation until its last one. `cancel` is looked at every few milliseconds, also while the
+/// request still waits for its first token. A channel that closes before the last token is an error: a worker that ended
+/// must neither look like a finished transcript nor leave the caller waiting.
+async fn collect_tokens(mut next: impl AsyncFnMut() -> Option<Result<crate::runtime::TokenEvent, String>>, cancel: &AtomicBool) -> Result<Generated, String> {
+    let mut ids: Vec<i64> = Vec::new();
+    let mut logprobs: Vec<Option<f32>> = Vec::new();
+    let mut tick = tokio::time::interval(std::time::Duration::from_millis(5));
+    loop {
+        let message = tokio::select! {
+            biased;
+            _ = tick.tick() => {
                 if cancel.load(Ordering::Relaxed) {
                     return Err("cancelled".into());
                 }
-                let message = tokio::select! {
-                    biased;
-                    _ = stop_rx.changed() => None,
-                    m = rx.recv() => m,
-                };
-                match message {
-                    Some(Ok(event)) => {
-                        let _ = first;
-                        first = false;
-                        if let Some(span) = timer.take() {
-                            drop(span);
-                        }
-                        ids.push(event.token_id);
-                        // Log-probabilities stay `None` for tokens the
-                        // runtime did not report; no NaN placeholders.
-                        logprobs.push(event.logprobs.as_ref().map(|lp| lp.logprob as f32));
-                        if event.finished || event.request_finished {
-                            break;
-                        }
-                    }
-                    Some(Err(e)) => return Err(e),
-                    None => {
-                        // The watch fired: either a cancel, or the done
-                        // signal after a normal finish. The loop top
-                        // re-checks the flag; `stop_rx` already holds the
-                        // value, so no wake-up can be lost.
-                        if cancel.load(Ordering::Relaxed) {
-                            return Err("cancelled".into());
-                        }
-                        if *stop_rx.borrow() {
-                            break;
-                        }
-                        continue;
-                    }
-                }
+                continue;
             }
-            Ok((ids, logprobs))
-        });
-        done.store(true, Ordering::Relaxed);
-        if let Some(handle) = watcher {
-            let _ = handle.join();
+            message = next() => message,
+        };
+        let event = message.ok_or("the generation ended before the transcript was complete")??;
+        ids.push(event.token_id);
+        logprobs.push(event.logprobs.as_ref().map(|lp| lp.logprob as f32));
+        if event.finished || event.request_finished {
+            return Ok((ids, logprobs));
         }
-        result
     }
 }
 
@@ -630,7 +576,7 @@ async fn run(state: Arc<AppState>, headers: HeaderMap, body: bytes::Bytes) -> Re
     match result {
         Ok(Ok(r)) => {
             if !state_has_speech(&r) {
-                return api_error(StatusCode::BAD_REQUEST, "the audio file contains no speech (empty sound)");
+                return api_error(StatusCode::BAD_REQUEST, NO_SPEECH);
             }
             crate::asr::profile::print_report();
             render(&r, &req.response_format, &model_name, req.include_logprobs)
@@ -657,27 +603,29 @@ fn state_has_speech(result: &TranscriptResult) -> bool {
 /// ahead of the generation that consumes it), so the first token arrives
 /// after the first piece instead of after the whole recording, and at
 /// most two pieces' embeddings are alive at once. Dropping the stream (a
-/// client that leaves) sets the cancel flag through the guard; the
-/// encode checks it between chunks and layers, and the token loop
-/// selects on the flag through a watcher watch flag. When the server drains,
-/// the loop sends an error event instead of a done event with half the
-/// text: a cut transcript must not look complete.
+/// client that leaves) ends the running generation and sets the cancel flag
+/// through the guard, which the tower checks between chunks and layers. A
+/// draining server finishes the running transcript, as every other route.
 async fn stream_response(state: Arc<AppState>, tower: Arc<Qwen3AsrEncoder>, audio: crate::asr::decode::DecodedAudio, options: TranscribeOptions, format: String, _model_name: String, include_logprobs: bool) -> Response {
     if format != "json" {
         return api_error_with(StatusCode::BAD_REQUEST, &format!("stream=true needs response_format json (got {format:?}); streaming text, srt, vtt and verbose_json are not streamed"), None, Some("response_format"));
     }
-    let segments = match segment(&audio.samples, &SegmentConfig::default()) {
-        Ok(s) => s,
-        Err(e) => return api_error_with(StatusCode::BAD_REQUEST, &e, None, Some("file")),
+    let samples = Arc::new(audio.samples);
+    let cut = samples.clone();
+    let segments = match tokio::task::spawn_blocking(move || segment(&cut, &SegmentConfig::default())).await {
+        Ok(Ok(pieces)) => pieces.into_iter().filter(|(_, spoken)| *spoken).map(|(piece, _)| piece).collect::<Vec<_>>(),
+        Ok(Err(e)) => return api_error_with(StatusCode::BAD_REQUEST, &e, None, Some("file")),
+        Err(_) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, "the audio segmentation worker failed"),
     };
+    if segments.is_empty() {
+        return api_error(StatusCode::BAD_REQUEST, NO_SPEECH);
+    }
     let guard = CancelGuard::new();
     let cancel = guard.flag();
-    let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<Option<(usize, StreamJob)>, String>>(1);
     {
         let tower = tower.clone();
         let state = state.clone();
-        let samples = Arc::new(audio.samples.clone());
         let cancel = cancel.clone();
         let options = options.clone();
         tokio::task::spawn_blocking(move || {
@@ -688,9 +636,6 @@ async fn stream_response(state: Arc<AppState>, tower: Arc<Qwen3AsrEncoder>, audi
                     return;
                 }
                 let piece_samples = seg.samples(&samples);
-                if !matches!(has_speech(piece_samples, 0.5), Ok(true)) {
-                    continue;
-                }
                 let timer = crate::asr::profile::span("mel");
                 let mel = match fllm_audio::mel::qwen3_asr_features(piece_samples) {
                     Ok(m) => m,
@@ -722,9 +667,6 @@ async fn stream_response(state: Arc<AppState>, tower: Arc<Qwen3AsrEncoder>, audi
             let _ = tx.blocking_send(Ok(None));
         });
     }
-    let watch_stop = stop_tx;
-    let watch_cancel = cancel.clone();
-    let watch_state = state.clone();
     let stream_state = state.clone();
     let stream_options = options.clone();
     let body = async_stream::stream! {
@@ -735,36 +677,37 @@ async fn stream_response(state: Arc<AppState>, tower: Arc<Qwen3AsrEncoder>, audi
         let mut total_audio = 0usize;
         let mut total_completion = 0usize;
         let mut all_logprobs: Vec<Value> = Vec::new();
-        let mut draining_hit = false;
-        // One piece buffered ahead: the bounded (1) channel parks the
-        // producer until this loop takes a job, so the tower of piece
+        // The bounded (1) channel parks the producer until this loop takes a job, so the tower of piece
         // n+1 runs while piece n is decoded, never more than one ahead.
-        let mut pending: Option<StreamJob> = None;
         'pieces: loop {
-            let job = match pending.take() {
-                Some(j) => Some(j),
-                None => match rx.recv().await {
-                    Some(Ok(Some((_, j)))) => Some(j),
-                    Some(Ok(None)) => None,
-                    Some(Err(e)) => {
-                        if e == "cancelled" {
-                            return;
-                        }
-                        yield Ok::<Event, Infallible>(Event::default().event("error").data(json!({"error": {"message": e, "type": "invalid_request_error"}}).to_string()));
+            let job = match rx.recv().await {
+                Some(Ok(job)) => job.map(|(_, job)| job),
+                Some(Err(e)) => {
+                    if e == "cancelled" {
                         return;
                     }
-                    None => None,
-                },
+                    yield Ok::<Event, Infallible>(Event::default().event("error").data(json!({"error": {"message": e, "type": "invalid_request_error"}}).to_string()));
+                    return;
+                }
+                None => {
+                    yield Ok::<Event, Infallible>(Event::default().event("error").data(json!({"error": {"message": "the transcription worker failed", "type": "server_error"}}).to_string()));
+                    return;
+                }
             };
             let Some(job) = job else { break 'pieces };
             // The producer already holds piece n+1 (or is computing it)
             // while this piece generates; at most one ahead by the
             // bounded channel.
             let (prompt, media) = (job.prompt, job.media);
+            // max_tokens counts for the whole recording, as without streaming
+            let budget_left = stream_options.max_tokens.saturating_sub(total_completion);
+            if budget_left == 0 {
+                break 'pieces;
+            }
             total_prompt += prompt.len();
             total_audio += job.audio_tokens;
             let gen = WorkerGenerator { state: stream_state.clone(), request_prefix: "asr-stream".into() };
-            let mut rx_gen = match gen.submit(&prompt, media, stream_options.max_tokens.max(1), sampling_for(&stream_options)) {
+            let mut rx_gen = match gen.submit(&prompt, media, budget_left, sampling_for(&stream_options)) {
                 Ok(rx) => rx,
                 Err(resp) => {
                     let status = resp.status();
@@ -777,17 +720,7 @@ async fn stream_response(state: Arc<AppState>, tower: Arc<Qwen3AsrEncoder>, audi
             let mut piece_done = false;
             let timer = crate::asr::profile::span("tokens");
             'tokens: loop {
-                let message = tokio::select! {
-                    biased;
-                    _ = stop_rx.changed() => None,
-                    m = rx_gen.recv() => m,
-                };
-                let Some(message) = message else {
-                    if stream_state.draining.load(Ordering::Relaxed) {
-                        draining_hit = true;
-                    }
-                    break 'tokens;
-                };
+                let Some(message) = rx_gen.recv().await else { break 'tokens };
                 let event = match message {
                     Ok(event) => event,
                     Err(e) => {
@@ -834,9 +767,6 @@ async fn stream_response(state: Arc<AppState>, tower: Arc<Qwen3AsrEncoder>, audi
                 }
             }
             drop(timer);
-            if draining_hit {
-                break 'pieces;
-            }
             if !piece_done {
                 if cancel.load(Ordering::Relaxed) {
                     return;
@@ -870,10 +800,6 @@ async fn stream_response(state: Arc<AppState>, tower: Arc<Qwen3AsrEncoder>, audi
                 }
             }
         }
-        if draining_hit {
-            yield Ok::<Event, Infallible>(Event::default().event("error").data(json!({"error": {"message": "the server is draining: the transcription was cut short", "type": "server_error"}}).to_string()));
-            return;
-        }
         let mut done = json!({"type": "transcript.text.done", "text": full_text, "usage": usage_json(total_prompt, total_completion, total_audio)});
         if include_logprobs {
             done["logprobs"] = Value::Array(all_logprobs);
@@ -882,21 +808,6 @@ async fn stream_response(state: Arc<AppState>, tower: Arc<Qwen3AsrEncoder>, audi
         yield Ok::<Event, Infallible>(Event::default().data(done.to_string()));
         yield Ok::<Event, Infallible>(Event::default().data("[DONE]"));
     };
-    // Watcher: copies cancel/drain into the watch flag so the token loop
-    // wakes at once instead of polling. It lives until the stream ends
-    // (it exits as soon as the guard flag is set, which the stream drop
-    // does) and the flag is sticky state, so a drain that lands before
-    // the token loop waits is still seen.
-    let _watcher = std::thread::Builder::new().name("asr-stream-watch".to_string()).spawn(move || {
-        while !watch_cancel.load(Ordering::Relaxed) {
-            if watch_state.draining.load(Ordering::Relaxed) {
-                let _ = watch_stop.send(true);
-                return;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(2));
-        }
-        let _ = watch_stop.send(true);
-    }).ok();
     Sse::new(body).into_response()
 }
 
@@ -986,41 +897,28 @@ mod render_tests {
 }
 
 #[cfg(test)]
-mod cancel_watch_tests {
-    /// The cancel bridge must see a flag that was set before the wait
-    /// began: the watcher is started, the flag is set immediately, and
-    /// only then does the select wait on the watch channel. With an
-    /// edge-triggered `Notify` the early `notify_waiters` would be lost
-    /// and this select would hang; the watch channel holds the state.
-    /// The receiver is a channel that never produces, standing in for a
-    /// worker still in its queue.
+mod collect_tests {
+    use super::*;
+    use std::time::Duration;
+
     #[tokio::test]
-    async fn cancel_set_before_the_wait_is_not_lost() {
-        let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
-        let watcher_flag = flag.clone();
-        let watcher = std::thread::Builder::new()
-            .name("asr-cancel-watch-test".to_string())
-            .spawn(move || {
-                while !watcher_flag.load(std::sync::atomic::Ordering::Relaxed) {
-                    std::thread::sleep(std::time::Duration::from_millis(1));
-                }
-                let _ = stop_tx.send(true);
-            })
-            .unwrap();
-        // Set the flag before anyone waits.
-        flag.store(true, std::sync::atomic::Ordering::Relaxed);
-        let (_tx, mut rx) = tokio::sync::mpsc::channel::<i64>(1);
-        let message = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            tokio::select! {
-                biased;
-                _ = stop_rx.changed() => None,
-                m = rx.recv() => m,
-            }
-        })
-        .await;
-        assert!(matches!(message, Ok(None)), "wait must wake on the pre-set cancel, got {message:?}");
-        assert!(*stop_rx.borrow(), "watch value must hold the cancel state");
-        watcher.join().unwrap();
+    async fn a_cancel_ends_the_wait_for_the_first_token() {
+        for early in [true, false] {
+            let cancel = Arc::new(AtomicBool::new(early));
+            let later = cancel.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                later.store(true, Ordering::Relaxed);
+            });
+            let result = tokio::time::timeout(Duration::from_secs(10), collect_tokens(async || std::future::pending().await, &cancel)).await;
+            assert_eq!(result.expect("the wait must end").unwrap_err(), "cancelled");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_worker_that_ends_early_is_an_error_and_not_a_hang() {
+        let cancel = AtomicBool::new(false);
+        let result = tokio::time::timeout(Duration::from_secs(10), collect_tokens(async || None, &cancel)).await;
+        assert!(result.expect("the wait must end").unwrap_err().contains("ended before"));
     }
 }

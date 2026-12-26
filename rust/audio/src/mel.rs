@@ -36,25 +36,41 @@ pub const SAMPLE_RATE: u32 = 16_000;
 pub const N_FFT: usize = 400;
 pub const HOP_LENGTH: usize = 160;
 
-/// FFT of length `n` for `n` in {400 (2^4 x 5^2), 512, 256} used in this crate.
-/// 400 is done as a Cooley-Tukey factorization 400 = 20 x 20? No: 400 = 16*25,
-/// radix-2 stages for 16 and a radix-5 twice for 25. Implemented generically
-/// as a recursive mixed-radix DFT with precomputed twiddles, which is exact
-/// and fast enough for 400-point frames (a few hundred flops per bin set).
-pub fn fft_frame(input: &[f32]) -> Vec<(f32, f32)> {
-    let n = input.len();
-    let mut re = input.to_vec();
-    let mut im = vec![0.0f32; n];
-    fft_inplace(&mut re, &mut im);
-    re.into_iter().zip(im).collect()
+type Twiddles = std::rc::Rc<Vec<(f64, f64)>>;
+
+thread_local! {
+    /// `(cos, sin)` of `-2 pi x / n` for every length met so far (400, 200, 100, 50, 25 and 5 here).
+    static TWIDDLES: std::cell::RefCell<Vec<(usize, Twiddles)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-fn fft_inplace(re: &mut [f32], im: &mut [f32]) {
-    let n = re.len();
+fn twiddles(n: usize) -> Twiddles {
+    TWIDDLES.with_borrow_mut(|tables| {
+        if let Some((_, table)) = tables.iter().find(|(len, _)| *len == n) {
+            return table.clone();
+        }
+        let angle = |x: usize| -2.0 * std::f64::consts::PI * x as f64 / n as f64;
+        let table = std::rc::Rc::new((0..n).map(|x| (angle(x).cos(), angle(x).sin())).collect::<Vec<_>>());
+        tables.push((n, table.clone()));
+        table
+    })
+}
+
+/// DFT of any length as a recursive mixed-radix transform with double-precision twiddles from a table.
+pub fn fft_frame(input: &[f32]) -> Vec<(f32, f32)> {
+    let mut out = vec![(0.0f32, 0.0f32); input.len()];
+    if !input.is_empty() {
+        fft_strided(input, 0, 1, &mut out);
+    }
+    out
+}
+
+/// Transform of `input[at + i * stride]` for `i < out.len()`.
+fn fft_strided(input: &[f32], at: usize, stride: usize, out: &mut [(f32, f32)]) {
+    let n = out.len();
     if n == 1 {
+        out[0] = (input[at], 0.0);
         return;
     }
-    // Find the smallest prime factor.
     let mut p = 2usize;
     while p * p <= n && !n.is_multiple_of(p) {
         p += 1;
@@ -63,39 +79,39 @@ fn fft_inplace(re: &mut [f32], im: &mut [f32]) {
         p = n;
     }
     let m = n / p;
-    // Split into p subsequences, transform each, combine.
-    let mut sub_re: Vec<Vec<f32>> = Vec::with_capacity(p);
-    let mut sub_im: Vec<Vec<f32>> = Vec::with_capacity(p);
-    for s in 0..p {
-        let mut r = vec![0.0f32; m];
-        let mut i = vec![0.0f32; m];
-        for (j, slot) in r.iter_mut().enumerate() {
-            *slot = re[s + j * p];
-        }
-        for (j, slot) in i.iter_mut().enumerate() {
-            *slot = im[s + j * p];
-        }
-        fft_inplace(&mut r, &mut i);
-        sub_re.push(r);
-        sub_im.push(i);
+    let mut sub = vec![(0.0f32, 0.0f32); n];
+    for (s, part) in sub.chunks_exact_mut(m).enumerate() {
+        fft_strided(input, at + s * stride, stride * p, part);
     }
-    let old_re = re.to_vec();
-    let old_im = im.to_vec();
-    let _ = (old_re, old_im);
-    for k in 0..n {
-        let mut sr = 0.0f64;
-        let mut si = 0.0f64;
-        for s in 0..p {
-            let j = k % m;
-            let ang = -2.0 * std::f64::consts::PI * (s * k % n) as f64 / n as f64;
-            let (tw_re, tw_im) = (ang.cos(), ang.sin());
-            let (a, b) = (sub_re[s][j] as f64, sub_im[s][j] as f64);
-            sr += a * tw_re - b * tw_im;
-            si += a * tw_im + b * tw_re;
+    let table = twiddles(n);
+    for (k, slot) in out.iter_mut().enumerate() {
+        let (mut re, mut im) = (0.0f64, 0.0f64);
+        let (mut index, mut x) = (k % m, 0);
+        for _ in 0..p {
+            let (a, b) = (sub[index].0 as f64, sub[index].1 as f64);
+            let (cos, sin) = table[x];
+            re += a * cos - b * sin;
+            im += a * sin + b * cos;
+            index += m;
+            x += k;
+            if x >= n {
+                x -= n;
+            }
         }
-        re[k] = sr as f32;
-        im[k] = si as f32;
+        *slot = (re as f32, im as f32);
     }
+}
+
+/// For each mel row the range of bins with a weight that is not zero (each row is one narrow triangle).
+fn filter_ranges(filters: &[f32], n_freqs: usize) -> Vec<std::ops::Range<usize>> {
+    filters
+        .chunks_exact(n_freqs)
+        .map(|row| {
+            let start = row.iter().position(|&w| w != 0.0).unwrap_or(0);
+            let end = row.iter().rposition(|&w| w != 0.0).map_or(start, |last| last + 1);
+            start..end
+        })
+        .collect()
 }
 
 /// Periodic Hann window of length `n`: 0.5 * (1 - cos(2 pi i / n)).
@@ -224,6 +240,7 @@ pub fn log_mel(audio: &[f32], n_mels: usize) -> Vec<Vec<f32>> {
     let power = power_spectrogram(audio);
     let filters = mel_filters(n_mels, N_FFT, SAMPLE_RATE);
     let n_freqs = N_FFT / 2 + 1;
+    let ranges = filter_ranges(&filters, n_freqs);
     let n_frames = power.first().map(|r| r.len()).unwrap_or(0);
     let mut mel = vec![vec![0.0f32; n_frames]; n_mels];
     let mut max_val = f32::NEG_INFINITY;
@@ -231,7 +248,7 @@ pub fn log_mel(audio: &[f32], n_mels: usize) -> Vec<Vec<f32>> {
         for m in 0..n_mels {
             let f = &filters[m * n_freqs..(m + 1) * n_freqs];
             let mut sum = 0.0f32;
-            for k in 0..n_freqs {
+            for k in ranges[m].clone() {
                 sum += f[k] * power[k][t];
             }
             let v = sum.max(1e-10).log10();
@@ -468,6 +485,64 @@ pub fn whisper_normalize(frames: &[Vec<f32>], max_log: f32) -> Vec<Vec<f32>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The transform with every angle computed on the spot, which the table has to reproduce bit for bit.
+    fn fft_inplace(re: &mut [f32], im: &mut [f32]) {
+        let n = re.len();
+        if n == 1 {
+            return;
+        }
+        // Find the smallest prime factor.
+        let mut p = 2usize;
+        while p * p <= n && !n.is_multiple_of(p) {
+            p += 1;
+        }
+        if !n.is_multiple_of(p) {
+            p = n;
+        }
+        let m = n / p;
+        // Split into p subsequences, transform each, combine.
+        let mut sub_re: Vec<Vec<f32>> = Vec::with_capacity(p);
+        let mut sub_im: Vec<Vec<f32>> = Vec::with_capacity(p);
+        for s in 0..p {
+            let mut r = vec![0.0f32; m];
+            let mut i = vec![0.0f32; m];
+            for (j, slot) in r.iter_mut().enumerate() {
+                *slot = re[s + j * p];
+            }
+            for (j, slot) in i.iter_mut().enumerate() {
+                *slot = im[s + j * p];
+            }
+            fft_inplace(&mut r, &mut i);
+            sub_re.push(r);
+            sub_im.push(i);
+        }
+        for k in 0..n {
+            let mut sr = 0.0f64;
+            let mut si = 0.0f64;
+            for s in 0..p {
+                let j = k % m;
+                let ang = -2.0 * std::f64::consts::PI * (s * k % n) as f64 / n as f64;
+                let (tw_re, tw_im) = (ang.cos(), ang.sin());
+                let (a, b) = (sub_re[s][j] as f64, sub_im[s][j] as f64);
+                sr += a * tw_re - b * tw_im;
+                si += a * tw_im + b * tw_re;
+            }
+            re[k] = sr as f32;
+            im[k] = si as f32;
+        }
+    }
+
+    #[test]
+    fn the_twiddle_table_changes_no_bit() {
+        for n in [1usize, 5, 16, 25, 256, 400, 512] {
+            let signal: Vec<f32> = (0..n).map(|i| ((i * i * 7 + 3) % 101) as f32 / 50.0 - 1.0).collect();
+            let (mut re, mut im) = (signal.clone(), vec![0.0f32; n]);
+            fft_inplace(&mut re, &mut im);
+            let bits = |v: Vec<(f32, f32)>| v.into_iter().map(|(a, b)| (a.to_bits(), b.to_bits())).collect::<Vec<_>>();
+            assert_eq!(bits(fft_frame(&signal)), bits(re.into_iter().zip(im).collect()), "length {n}");
+        }
+    }
 
     fn speech_like(n: usize) -> Vec<f32> {
         let mut v = Vec::with_capacity(n);

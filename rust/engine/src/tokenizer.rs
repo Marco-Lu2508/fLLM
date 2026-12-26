@@ -303,6 +303,12 @@ impl TokenizerBundle {
         &self.bos_ids
     }
 
+    /// The bytes one token stands for (the text of a special token), empty for an id outside the vocabulary.
+    pub fn token_bytes(&self, id: u32) -> &[u8] {
+        let bytes = self.grammar_bytes.get(id as usize).map(Vec::as_slice).unwrap_or_default();
+        bytes.strip_prefix(&[0xff]).unwrap_or(bytes)
+    }
+
     pub fn grammar_factory(&self) -> Result<llguidance::ParserFactory, String> {
         self.grammar_factory_with(&[])
     }

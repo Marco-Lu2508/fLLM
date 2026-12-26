@@ -506,7 +506,9 @@ impl Segment {
 /// input exactly. A signal with no speech at all (every probability below
 /// the threshold) is returned as one piece, so the caller can report empty
 /// sound instead of silence-shaped text.
-pub fn segment(samples: &[f32], cfg: &SegmentConfig) -> Result<Vec<Segment>, String> {
+///
+/// The flag beside each piece says whether it holds a speech frame.
+pub fn segment(samples: &[f32], cfg: &SegmentConfig) -> Result<Vec<(Segment, bool)>, String> {
     if samples.is_empty() {
         return Err("the audio file holds no samples".into());
     }
@@ -515,7 +517,15 @@ pub fn segment(samples: &[f32], cfg: &SegmentConfig) -> Result<Vec<Segment>, Str
     let mut stream = vad.stream();
     let probs = stream.push_samples(samples);
     drop(timer);
-    segment_with_probs(samples.len(), &probs, cfg)
+    let pieces = segment_with_probs(samples.len(), &probs, cfg)?;
+    Ok(pieces.into_iter().map(|piece| (piece, holds_speech(&piece, &probs, cfg.threshold))).collect())
+}
+
+/// Whether one of the frames that touch the piece reaches the threshold.
+fn holds_speech(piece: &Segment, probs: &[f32], threshold: f32) -> bool {
+    let end = piece.end.div_ceil(VAD_FRAME_SAMPLES).min(probs.len());
+    let start = (piece.start / VAD_FRAME_SAMPLES).min(end);
+    probs[start..end].iter().any(|&p| p >= threshold)
 }
 
 /// The segmentation rule on precomputed per-frame probabilities (32 ms frames
@@ -566,16 +576,6 @@ pub fn segment_with_probs(total_samples: usize, probs: &[f32], cfg: &SegmentConf
         }
     }
     Ok(out)
-}
-
-/// True when the signal has no speech frame at the threshold (used for the
-/// empty-sound error and for verbose_json segment timing).
-pub fn has_speech(samples: &[f32], threshold: f32) -> Result<bool, String> {
-    if samples.is_empty() {
-        return Ok(false);
-    }
-    let vad = SileroVad::bundled().map_err(|e| e.0)?;
-    Ok(vad.stream().push_samples(samples).iter().any(|&p| p >= threshold))
 }
 
 #[cfg(test)]
