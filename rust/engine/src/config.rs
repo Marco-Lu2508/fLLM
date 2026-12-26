@@ -1797,6 +1797,36 @@ fn parse_mamba(meta: &Map<String, Value>, arch: &str) -> Option<MambaConfig> {
     })
 }
 
+#[cfg(test)]
+mod tiled_heads_tests {
+    use super::*;
+    fn delta(arch: &str) -> Option<DeltaConfig> {
+        let mut meta = serde_json::Map::new();
+        let mut put = |k: &str, v: u64| {
+            meta.insert(format!("{arch}.{k}"), Value::from(v));
+        };
+        put("ssm.conv_kernel", 4);
+        put("ssm.group_count", 16);
+        put("ssm.time_step_rank", 32);
+        put("ssm.state_size", 128);
+        put("ssm.inner_size", 4096);
+        parse_delta(&meta, arch)
+    }
+
+    /// The grouping comes from the architecture alone, exactly as the two call sites that
+    /// used `arch.starts_with("qwen35")` before did: llama.cpp files (arch `qwen35` and
+    /// `qwen35moe`) tile the value heads, converted and HF files (`qwen3next`, and the
+    /// other delta arch `olmo_hybrid`) group them. No file changes behaviour.
+    #[test]
+    fn tiled_heads_matches_the_arch_rule() {
+        assert_eq!(delta("qwen35").map(|d| d.tiled_heads), Some(true));
+        assert_eq!(delta("qwen35moe").map(|d| d.tiled_heads), Some(true));
+        assert_eq!(delta("qwen3next").map(|d| d.tiled_heads), Some(false));
+        assert_eq!(delta("olmo_hybrid").map(|d| d.tiled_heads), Some(false));
+        assert_eq!(delta("llama"), None);
+    }
+}
+
 fn parse_delta(meta: &Map<String, Value>, arch: &str) -> Option<DeltaConfig> {
     if !matches!(arch, "qwen3next" | "qwen35" | "qwen35moe" | "olmo_hybrid") {
         return None;

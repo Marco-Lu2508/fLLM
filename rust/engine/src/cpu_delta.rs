@@ -363,20 +363,24 @@ mod tests {
     use super::*;
 
     /// The multi-token run against the transformers recurrence for the tiny Qwen3.5 fixture
-    /// (golden from `probe/mkgolden.py`): the run must match token by token, which pins the
-    /// convolution history and the recurrent state carry-over. Skipped when the golden file
-    /// is not present (it is a probe artifact, not a checked-in fixture).
+    /// (`tests/fixtures/delta_golden.json`, the first tokens of the transformers run): the
+    /// run must match token by token, which pins the convolution history and the recurrent
+    /// state carry-over. `DELTA_GOLDEN` still names another file when set.
     #[test]
     fn golden_run_matches_transformers() {
-        let path = std::env::var("DELTA_GOLDEN").unwrap_or_default();
-        if path.is_empty() || !std::path::Path::new(&path).exists() {
-            return;
-        }
+        let from_env = std::env::var("DELTA_GOLDEN").unwrap_or_default();
+        let path = if !from_env.is_empty() && std::path::Path::new(&from_env).exists() {
+            from_env
+        } else {
+            concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/delta_golden.json").to_owned()
+        };
         let golden: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         let get = |k: &str| golden[k].as_array().unwrap().iter().map(|v| v.as_f64().unwrap() as f32).collect::<Vec<f32>>();
         let (mixed, z, beta, alpha, conv, dt_bias, decay, norm, normed) =
             (get("mixed"), get("z"), get("beta"), get("alpha_raw"), get("conv"), get("dt_bias"), get("decay"), get("norm"), get("normed"));
-        let (kh, vh, hk, hv, ksz, n) = (2usize, 2usize, 16usize, 16usize, 4usize, 23usize);
+        let (kh, vh, hk, hv, ksz) = (2usize, 2usize, 16usize, 16usize, 4usize);
+        let n = beta.len() / vh;
+        assert!(n > 0 && mixed.len() == n * (2 * kh * hk + vh * hv) && normed.len() == n * vh * hv, "golden shapes do not agree");
         let conv_dim = 2 * kh * hk + vh * hv;
         let layer = Layer {
             k_heads: kh,
