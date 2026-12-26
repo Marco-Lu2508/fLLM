@@ -96,7 +96,7 @@ fn main() -> Result<(), String> {
                 let r = fllm_engine::asr::transcribe::transcribe_decoded(&tower, &tokenizer, &gen, &audio, &options, &cancel)?;
                 let wall = t0.elapsed().as_secs_f64();
                 let stages = fllm_engine::asr::profile::take_report_ms();
-                if best.as_ref().map_or(true, |(b, _)| wall < *b) {
+                if best.as_ref().is_none_or(|(b, _)| wall < *b) {
                     best = Some((wall, stages));
                 }
                 let _ = &r;
