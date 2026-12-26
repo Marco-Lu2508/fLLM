@@ -2272,7 +2272,6 @@ impl<S: SpeechToText, L: LanguageModel, T: TextToSpeech> RealtimeSession<S, L, T
             true => self.history.clone(),
             false => self.response_input.clone(),
         };
-        let history = history;
         self.response_estimated_in = history.iter().map(estimate_item_tokens).sum::<usize>()
             + self.config.instructions.as_ref().map_or(0, |s| estimate_text_tokens(s))
             + self.response_overrides.as_ref().and_then(|o| o.instructions.as_ref()).map_or(0, |s| estimate_text_tokens(s));
