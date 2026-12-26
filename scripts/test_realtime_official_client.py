@@ -107,6 +107,13 @@ async def main() -> int:
         check("first text turn answers", bool(answer1) and status1 == "completed",
               f"status={status1} answer={answer1[:40]!r}")
 
+        # Non-ASCII round trip: umlauts, ß and an emoji must survive the
+        # incremental decoder (byte-level pieces) without replacement chars.
+        german, german_status = await text_turn(conn, "u1g", "Antworte auf Deutsch: Grüße aus München! Wie ist das Wetter? 😀")
+        check("german turn answers", bool(german) and german_status == "completed",
+              f"status={german_status} answer={german[:60]!r}")
+        check("german answer has no replacement character", "\ufffd" not in german, f"answer={german[:80]!r}")
+
         await conn.conversation.item.create(
             item={"id": "u2", "type": "message", "role": "user",
                   "content": [{"type": "input_text", "text": "Say goodbye."}]}
