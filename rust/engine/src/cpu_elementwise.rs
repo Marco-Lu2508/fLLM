@@ -269,10 +269,11 @@ mod x86 {
             p = _mm256_mul_ps(p, t);
             let e = exp(_mm256_mul_ps(_mm256_set1_ps(-1.0), _mm256_mul_ps(a, a)));
             let erf_abs = _mm256_sub_ps(one, _mm256_mul_ps(p, e));
-            // copysign(z): the sign bit of z on the magnitude of erf_abs,
-            // one blend through the sign-bit mask.
-            let sign_mask = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_castps_si256(z), 1));
-            let erf = _mm256_blendv_ps(erf_abs, _mm256_xor_ps(erf_abs, sign_mask), _mm256_cmp_ps(z, _mm256_setzero_ps(), _CMP_LT_OQ));
+            // copysign(z): sign bit of z times the magnitude of erf_abs,
+            // one blend through the z < 0 mask.
+            let neg = _mm256_cmp_ps(z, _mm256_setzero_ps(), _CMP_LT_OQ);
+            let signed = _mm256_mul_ps(erf_abs, _mm256_blendv_ps(one, _mm256_set1_ps(-1.0), neg));
+            let erf = _mm256_blendv_ps(erf_abs, signed, neg);
             let y = _mm256_mul_ps(half, _mm256_mul_ps(x, _mm256_add_ps(one, erf)));
             _mm256_storeu_ps(values.as_mut_ptr().add(j), y);
         }
@@ -304,8 +305,8 @@ mod x86 {
             let e = exp512(_mm512_mul_ps(_mm512_set1_ps(-1.0), _mm512_mul_ps(a, a)));
             let erf_abs = _mm512_sub_ps(one, _mm512_mul_ps(pp, e));
             let neg = _mm512_cmp_ps_mask::<_CMP_LT_OQ>(z, _mm512_setzero_ps());
-            let sign_mask = _mm512_castsi512_ps(_mm512_slli_epi32::<1>(_mm512_castps_si512(z)));
-            let erf = _mm512_mask_mov_ps(erf_abs, neg, _mm512_xor_ps(erf_abs, sign_mask));
+            let signed = _mm512_mul_ps(erf_abs, _mm512_mask_mov_ps(one, neg, _mm512_set1_ps(-1.0)));
+            let erf = _mm512_mask_mov_ps(erf_abs, neg, signed);
             let y = _mm512_mul_ps(half, _mm512_mul_ps(x, _mm512_add_ps(one, erf)));
             _mm512_mask_storeu_ps(p, mask, y);
             j += 16;

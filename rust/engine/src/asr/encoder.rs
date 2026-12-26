@@ -318,6 +318,11 @@ fn make_conv(weight: Vec<f32>, bias: Vec<f32>, out_ch: usize, in_ch: usize) -> R
     // `Linear::from_parts` expects the GGUF matrix shape [cols, rows] with
     // the payload in row-major `[rows][cols]` order, which is exactly the
     // im2col `[out][in*9]` order `load_conv` produces.
+    // The payload `Linear` reads row by row (both the packed float
+    // kernels and the scalar path) is [rows][cols] row-major: output row
+    // o is weight[o*cols..(o+1)*cols]. The im2col matrix is already in
+    // that order, so the payload passes through unchanged; the tensor
+    // shape [cols, rows] is the GGUF declaration of the same matrix.
     let tensor = Tensor { shape: vec![cols, out_ch], data: weight };
     let mut proj = Linear::from_parts(tensor, out_ch, cols, Some(bias))?;
     proj.enable_fast_cpu();
