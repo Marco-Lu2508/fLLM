@@ -15,7 +15,9 @@ regex = "1"
 fllm-checkpoint = { path = "../checkpoint" }
 fllm-audio = { path = "../audio" }
 # Compressed audio containers (FLAC, MP3, OGG/Vorbis, MP4/M4A) for the transcription routes; MPL-2.0 (see THIRD_PARTY.md and deny.toml)
-symphonia = { version = "0.5", default-features = false, features = ["flac", "mp3", "vorbis", "ogg", "isomp4", "pcm", "aac", "alac"] }
+symphonia = { version = "0.5", default-features = false, features = ["flac", "mp3", "vorbis", "ogg", "isomp4", "pcm", "aac", "alac", "mkv"] }
+# Opus has no decoder in symphonia 0.5; this pure Rust decoder (MIT OR Apache-2.0, RFC 8251 vectors) carries OGG and WebM/Matroska Opus
+opus-decoder = "0.1"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls", "stream"] }
 ahash = "0.8.12"
 fllm-gguf-probe = { path = "../gguf-probe" }

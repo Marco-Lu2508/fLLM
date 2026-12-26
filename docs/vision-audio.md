@@ -134,22 +134,33 @@ Speech recognition runs on Qwen3-ASR (`Qwen/Qwen3-ASR-0.6B`, and the 1.7B size w
   kernels run the tower on CPU, and with `--features rust-gpu` its projections can move to the
   card through the same `Backend` operations the vision towers use.
 - Containers decode to the tower's 16 kHz mono input in pure Rust (`rust/engine/src/asr/decode.rs`):
-  WAV and raw PCM16 through `fllm-audio`; FLAC, MP3, OGG (Vorbis/Opus) and MP4/M4A (AAC/ALAC)
-  through Symphonia (MPL-2.0, see `THIRD_PARTY.md`). Resampling covers 8/16/24/48 kHz; other
-  rates and unsupported containers are refused by name. Mel features come from
-  `fllm-audio`'s `qwen3_asr_features`, not a second frontend.
+  WAV through `fllm-audio`; FLAC, MP3, OGG (Vorbis) and MP4/M4A (AAC/ALAC) through Symphonia
+  (MPL-2.0, see `THIRD_PARTY.md`); Opus in OGG and in WebM/Matroska through the pure Rust
+  `opus-decoder` crate (MIT OR Apache-2.0; symphonia 0.5 has no Opus decoder), verified against
+  ffmpeg/libopus on the committed fixtures. Resampling covers any rate from 8 to 192 kHz with
+  exact integer positions (no drift); unsupported containers are refused by name. Raw PCM16 is
+  accepted only when the request or part content type declares it (`audio/pcm`, `audio/L16`),
+  so an unknown file can never become invented speech. A damaged packet is skipped and counted;
+  the rest of the file still decodes. Mel features come from `fllm-audio`'s
+  `qwen3_asr_features`, not a second frontend.
 - Long recordings are cut at VAD pauses (pieces tile the whole signal, cuts land mid-silence,
   so no word is lost or doubled at a boundary). `language` forces a language (German included)
   or the model detects one and the `language X<asr_text>` prefix is parsed off; `prompt` becomes
   the system context.
-- `POST /v1/audio/transcriptions` and `POST /v1/audio/translations` accept a multipart `file`
-  (plus the historic JSON base64 and raw-body forms), `response_format`
-  `json|text|srt|vtt|verbose_json`, `stream=true` text deltas ending in `[DONE]`, `language`,
-  `prompt`, `temperature` and a token budget clamped to the context. The model emits no
-  timestamps of its own, so `srt`/`vtt`/`verbose_json` segment times are the VAD cut boundaries,
-  and `timestamp_granularities` asking for `word` is a clear 400. Files are capped at 25 MiB;
-  an empty file, a broken container and sound with no speech are 400s, and a client that leaves
-  cancels the generation. A model without the tower answers 501 naming the missing tower.
+- `POST /v1/audio/transcriptions` accepts a multipart `file` (plus the historic JSON base64 and
+  raw-body forms), `response_format` `json|text|srt|vtt|verbose_json`, `stream=true` events in
+  the OpenAI shape (`transcript.text.delta`, ending `transcript.text.done` then `[DONE]`),
+  `language`, `prompt`, `temperature` and a token budget clamped to the context; streaming with
+  other response formats is a clear 400. The model emits no timestamps of its own, so
+  `srt`/`vtt`/`verbose_json` segment times are the VAD cut boundaries, segment ids are
+  sequential, `avg_logprob` is the real mean when the runtime reports it (else null), and
+  `compression_ratio`/`no_speech_prob` are null rather than invented; `timestamp_granularities`
+  asking for `word` is a clear 400. Files are capped at 25 MiB; an empty file, a broken
+  container and sound with no speech are 400s. A client that leaves stops the work (the cancel
+  flag is set on drop and checked between chunks, layers and tokens). A model without the tower
+  answers 501 naming the missing tower. `POST /v1/audio/translations` answers 501: Qwen3-ASR is
+  not trained to translate (on ten German clips it answers in German, not English), so the route
+  does not promise a translation it cannot give.
 - `/v1/models` reports `audio: true` (and the `audio` modality) exactly when the loaded model
   carries the Qwen3-ASR tower; chat `input_audio` parts reach the same tower through the media
   pipeline, so the flag and the behaviour agree.
@@ -174,28 +185,33 @@ and VAD; the realtime WebSocket route itself is not in the server yet.
 
 ## Qwen3-ASR floor budget, 10 s of audio (0.6B, CPU)
 
-Counted work for the shipped shapes (1000 mel frames, 1300 tower positions, 28 decoder layers,
-hidden 1024): the conv stack is 210 G MACs, the transformer layers 230 G (MLP 150 G inside it),
-`conv_out` 9 G and the projector 2 G, for 451 G MACs (903 GFLOP) in the tower. At this machine's
-sustained FP32 ceilings (118 GFLOP/s at 1 thread, 166 at 4, 243 at 8) the tower floor is 7.7 s
-(1 thread), 5.4 s (4 threads) and 3.7 s (8 threads) per 10 s of audio, an RTF floor of 0.54 at
-4 threads. The decoder prefill over the ~1340-token prompt floors at about 4.3 s of matmul plus
-0.5 s of causal attention at 4 threads, and 50 output tokens floor at roughly one weight pass
-per token (about 1.1 GB at F32, far less quantized). The tower weights are 186 M parameters
-(746 MB at F32), read once per recording, not per token, so the tower stays compute-bound while
-decoding is read-bound.
+Counted work for the shipped shapes (1000 mel frames give 130 tower positions,
+not 1300; the prompt is about 150 tokens, not 1340; 28 decoder layers, hidden
+1024): the convolutions are 21.0 G multiply-adds, the transformer layers 23.0 G,
+`conv_out` 0.9 G and the projector 0.2 G, together about 45 G MACs (90 GFLOP) in
+the tower — not 451 G. At this machine's sustained FP32 ceilings (118 GFLOP/s at
+1 thread, 166 at 4, 243 at 8) the tower floor is about 0.8 s (1 thread), 0.55 s
+(4 threads) and 0.4 s (8 threads) per 10 s of audio, an RTF floor of about 0.05
+at 4 threads. The decoder prefill over the ~150-token prompt floors at about
+0.5 s of matmul at 4 threads with the quantized weights, and 50 output tokens
+floor at roughly one weight pass per token (about 1.1 GB at F32, far less
+quantized). The tower weights are 186 M parameters (746 MB at F32), read once per
+recording, not per token, so the tower stays compute-bound while decoding is
+read-bound.
 
 Measured on this machine (release build, 8 threads, the converted F32 file,
 35 English clips from LibriSpeech test-clean totalling 242 s of audio and
 35 German slices totalling 251 s): the server took 703 s for the English set
 (RTF 2.90) and 801 s for the German set (RTF 3.19), against transformers
 (bf16, 8 torch threads, same clips) at 429 s (RTF 1.77) and 409 s (RTF 1.63).
-So the measured RTF sits about 5.4x above the 4-thread tower floor (0.54):
-the tower's convolutions and attention are scalar loops in release (the
-convs dominate the count), the per-layer projections deliberately keep the
-plain F32 path instead of the quantized-activation fast path the vision
-towers use (exactness first; the fast path is the named speed lever), and
-the machine was shared with other builders during the run (load 14 to 23).
+So the measured RTF sat about 50 times above the corrected floor: the tower's
+convolutions and attention were scalar loops, and the per-layer projections
+kept the plain F32 path instead of the packed float kernels. The speed work in
+this branch (batched im2col convolutions through the packed float GEMM, the
+fast CPU linear path for tower weights, joined QKV, vector GELU and window
+attention as matrix products, positions precomputed once) brings the tower
+close to the floor; the stage table and the RTF numbers at 1, 4 and 8 threads
+are measured with the final build.
 Text agreement with the reference on the same clips: English word agreement
 0.996 (34 of 35 transcripts identical), German 0.967 (18 of 35 identical,
 the rest differing in single words); WER against the dataset references is

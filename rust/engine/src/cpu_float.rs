@@ -79,6 +79,41 @@ pub fn linear(
     .map(|mut output| output.pop().unwrap())
 }
 
+/// `out[m, n] = sum_k a[m, k] * b[k, n]` for runtime f32 matrices, both
+/// [m, k] and [k, n] row-major. Uses the blocked `linear_group` kernels
+/// (AVX2 / AVX-512 / NEON by runtime detection) with `b` transposed once
+/// into [n, k] rows; falls back to a portable blocked loop on scalar CPUs.
+pub fn matmul(a: &[f32], b: &[f32], m: usize, k: usize, n: usize) -> Vec<f32> {
+    assert_eq!(a.len(), m * k);
+    assert_eq!(b.len(), k * n);
+    if m == 0 || n == 0 {
+        return Vec::new();
+    }
+    if k == 0 {
+        return vec![0.0; m * n];
+    }
+    let mut bt = vec![0.0f32; n * k];
+    for col in 0..n {
+        for row in 0..k {
+            bt[col * k + row] = b[row * n + col];
+        }
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(bt.as_ptr().cast::<u8>(), bt.len() * 4) };
+    let proj = Projection { weights: bytes, rows: n, bias: None };
+    if let Some(mut out) = linear_group(std::slice::from_ref(&proj), 0, a, k) {
+        return out.pop().unwrap();
+    }
+    let mut out = vec![0.0f32; m * n];
+    for i in 0..m {
+        let arow = &a[i * k..(i + 1) * k];
+        for j in 0..n {
+            let brow = &bt[j * k..(j + 1) * k];
+            out[i * n + j] = crate::compute::dot(arow, brow);
+        }
+    }
+    out
+}
+
 pub struct Projection<'a> {
     pub weights: &'a [u8],
     pub rows: usize,

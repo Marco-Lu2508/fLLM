@@ -9,7 +9,7 @@
 //!
 //! Entry points:
 //! - REST `/v1/audio/transcriptions` and `/v1/audio/translations`
-//!   (`server/api/audio.rs`) drive [`transcribe::transcribe_bytes`] through the
+//!   (`server/api/audio.rs`) drive [`transcribe::transcribe_decoded`] through the
 //!   runtime worker.
 //! - The realtime builder connects `/v1/realtime` to
 //!   [`realtime_stt::RealtimeStt`], which implements

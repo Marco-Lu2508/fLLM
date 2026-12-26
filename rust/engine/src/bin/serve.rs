@@ -1901,12 +1901,25 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     if mmproj.is_none() && !no_vision {
         // a GGUF written by `fllm-rs convert` carries the vision tower of a multimodal checkpoint
         // the tower runs on the CPU unless a wgpu build can take its projections (CUDA builds keep it on the host)
-        let tower = match fllm_engine::vision::load_from_model(runtime.model.mapping(), threads.max(1) as usize, &device) {
+        // A converted Qwen3-ASR file loads its tower once behind both handles.
+        let paired_asr = fllm_engine::vision::load_asr_and_vision(runtime.model.mapping(), threads.max(1) as usize, &device).ok().flatten();
+        let tower = match paired_asr {
+            Some((vision, asr)) => {
+                if asr.cfg.output_dim != runtime.model.hidden_size() {
+                    return Err("the vision tower in the model file does not match its language model".into());
+                }
+                eprintln!("[fllm-rs] Own Rust {} vision encoder enabled (tower from the model file; --no-vision turns it off)", vision.family());
+                runtime.asr = Some(asr);
+                runtime.vision = Some(vision);
+                None
+            }
+            None => match fllm_engine::vision::load_from_model(runtime.model.mapping(), threads.max(1) as usize, &device) {
             Err(error) if !matches!(device.as_str(), "cpu" | "auto") => {
                 eprintln!("[fllm-rs] vision tower on {device} unavailable ({error}); running it on the CPU");
                 fllm_engine::vision::load_from_model(runtime.model.mapping(), threads.max(1) as usize, "cpu")?
             }
             other => other?,
+        }
         };
         if let Some(vision) = tower {
             if vision.output_hidden() != runtime.model.hidden_size() {
@@ -1914,13 +1927,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
             eprintln!("[fllm-rs] Own Rust {} vision encoder enabled (tower from the model file; --no-vision turns it off)", vision.family());
             if vision.family() == "qwen3_asr" {
-                // Keep an owned concrete handle for transcription; the trait
-                // object serves the chat media path.
-                runtime.asr = fllm_engine::vision::load_asr_from_model(runtime.model.mapping(), threads.max(1) as usize, &device)
-                    .unwrap_or_else(|e| {
-                        eprintln!("[fllm-rs] Qwen3-ASR tower handle unavailable ({e}); transcription stays off");
-                        None
-                    });
+                // One tower, two handles: the trait object serves the chat
+                // media path and this concrete handle transcription. The
+                // weights are read once, not twice (see `vision::load_from_model`,
+                // which hands back this same Arc for the ASR family).
             }
             runtime.vision = Some(vision);
         }

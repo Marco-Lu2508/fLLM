@@ -3,7 +3,7 @@
 //!
 //! What exists here (see `docs/audio.md` for the exact state):
 //! - WAV and raw PCM in and out (16 and 24 bit, float), mono downmix, mono out.
-//! - A band-limited streaming resampler between 8, 16, 24 and 48 kHz.
+//! - A band-limited streaming resampler for any rate from 8 to 192 kHz.
 //! - G.711 mu-law and A-law encode/decode.
 //! - Log-mel front ends matching the transformers Whisper and Qwen3-ASR feature
 //!   extractors (radix-2 FFT, streaming form included).

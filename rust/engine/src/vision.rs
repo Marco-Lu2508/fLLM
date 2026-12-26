@@ -121,12 +121,41 @@ pub fn load_from_model(
         "paligemma" | "gemma3" | "mllama" | "llava" => Ok(Some(std::sync::Arc::new(siglip::SiglipEncoder::load(
             mapping, family, &config, threads, device,
         )?))),
-        "qwen3_asr" => Ok(Some(std::sync::Arc::new(crate::asr::Qwen3AsrEncoder::load(mapping, &config, threads, device)?))),
+        "qwen3_asr" => Ok(Some(concrete_asr(mapping, threads, device)? as std::sync::Arc<dyn MultimodalEncoder>)),
         // No whisper arm: vision/audio.rs has no weight loader, and the converter stores no
         // whisper tower any more, so a model file can never carry this family. If one is
         // handed in by hand, the "unsupported vision family" error below is the honest answer.
         other => Err(format!("unsupported vision family {other:?} in the model file")),
     }
+}
+
+/// The one Qwen3-ASR tower of a converted model file. Serve keeps this
+/// single handle behind both the trait object (chat media) and the
+/// concrete transcription handle, so the tower weights are read once.
+fn concrete_asr(mapping: &MappedGguf, threads: usize, device: &str) -> Result<std::sync::Arc<crate::asr::Qwen3AsrEncoder>, String> {
+    let meta = &mapping.index().metadata;
+    let config: Value = serde_json::from_str(
+        meta.get("fllm.vision.config")
+            .and_then(Value::as_str)
+            .ok_or("model has fllm.vision.family but no fllm.vision.config")?,
+    )
+    .map_err(|e| format!("invalid fllm.vision.config: {e}"))?;
+    Ok(std::sync::Arc::new(crate::asr::Qwen3AsrEncoder::load(mapping, &config, threads, device)?))
+}
+
+/// Loads the converted tower once and returns both handles (the trait
+/// object for chat media and the concrete Arc for transcription), so serve
+/// does not read the tower weights twice.
+pub type AsrHandles = (std::sync::Arc<dyn MultimodalEncoder>, std::sync::Arc<crate::asr::Qwen3AsrEncoder>);
+
+pub fn load_asr_and_vision(mapping: &MappedGguf, threads: usize, device: &str) -> Result<Option<AsrHandles>, String> {
+    let meta = &mapping.index().metadata;
+    if meta.get("fllm.vision.family").and_then(Value::as_str) != Some("qwen3_asr") {
+        return Ok(None);
+    }
+    let tower = concrete_asr(mapping, threads, device)?;
+    let vision: std::sync::Arc<dyn MultimodalEncoder> = tower.clone();
+    Ok(Some((vision, tower)))
 }
 
 /// The Qwen3-ASR tower stored in a model GGUF by `fllm-rs convert`
@@ -138,13 +167,7 @@ pub fn load_asr_from_model(mapping: &MappedGguf, threads: usize, device: &str) -
     if meta.get("fllm.vision.family").and_then(Value::as_str) != Some("qwen3_asr") {
         return Ok(None);
     }
-    let config: Value = serde_json::from_str(
-        meta.get("fllm.vision.config")
-            .and_then(Value::as_str)
-            .ok_or("model has fllm.vision.family but no fllm.vision.config")?,
-    )
-    .map_err(|e| format!("invalid fllm.vision.config: {e}"))?;
-    Ok(Some(std::sync::Arc::new(crate::asr::Qwen3AsrEncoder::load(mapping, &config, threads, device)?)))
+    Ok(Some(concrete_asr(mapping, threads, device)?))
 }
 
 struct VisionLayer {

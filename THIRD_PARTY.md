@@ -48,7 +48,8 @@ Rust crate licences are checked by `cargo deny` (`deny.toml`, workflow `supply-c
 | transformers (`WhisperFeatureExtractor`, `Qwen3ASRFeatureExtractor`, `audio_utils`) | Apache-2.0 | `vLLM-Apache-2.0.txt` (standard Apache-2.0 text) | design reference: Slaney mel frontend reimplemented (`rust/audio/src/mel.rs`), verified against both extractors |
 | OpenAI Realtime API (event names/fields) | documentation terms | - | layout facts: event type names and field names restated in `rust/audio/src/realtime.rs` |
 | RubyBit `aec3` crate / WebRTC AEC3 | MIT OR BSD-3-Clause (crate) over WebRTC-derived code (BSD-style) | - | evaluated only (not depended on): example build needs system ALSA here; the in-tree FDAF is the default (see `docs/audio.md`) |
-| Symphonia audio decoders (`symphonia` 0.5, features `flac`, `mp3`, `vorbis`, `ogg`, `isomp4`, `pcm`, `aac`, `alac`) | MPL-2.0 | - | dependency (not copied): compressed audio containers for the transcription routes (`rust/engine/src/asr/decode.rs`); MPL-2.0 is file-level copyleft, allowed in `deny.toml` for this reason |
+| Symphonia audio decoders (`symphonia` 0.5, features `flac`, `mp3`, `vorbis`, `ogg`, `isomp4`, `pcm`, `aac`, `alac`, `mkv`) | MPL-2.0 | - | dependency (not copied): compressed audio containers for the transcription routes (`rust/engine/src/asr/decode.rs`); MPL-2.0 is file-level copyleft, allowed in `deny.toml` for this reason |
+| `opus-decoder` 0.1 (pure Rust Opus decoder) | MIT OR Apache-2.0 | - | dependency (not copied): Opus in OGG and WebM/Matroska for the transcription routes (symphonia 0.5 has no Opus decoder); verified against the RFC 8251 test vectors by its authors and against ffmpeg/libopus here |
 
 ### ggml / llama.cpp: GGUF layouts, dequantization and codebooks
 

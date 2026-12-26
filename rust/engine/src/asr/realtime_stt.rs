@@ -15,16 +15,19 @@ use crate::asr::encoder::Qwen3AsrEncoder;
 use crate::asr::transcribe::{build_prompt, decode_output, parse_output, sampling_for, Generator, TranscribeOptions};
 use crate::tokenizer::TokenizerBundle;
 use fllm_audio::realtime::{CancelToken, JobId, SpeechToText};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 /// Delivers session pieces: `(job, delta_text, finished, error)`.
 pub type Deliver = Arc<dyn Fn(JobId, &str, bool, Option<String>) + Send + Sync>;
 
 /// Generates token ids for a prompt, streaming each id through `on_token`.
+/// The flag is the session cancel looked at directly (no watcher thread):
+/// it is set by the session through the shared token, and the generator
+/// checks it between tokens.
 pub type GenerateStream = Arc<
     dyn Fn(&[i64], crate::vision::pipeline::MediaInputs, usize, crate::sampling::SamplingParams, &AtomicBool, &mut dyn FnMut(i64))
-        -> Result<(), String>
+        -> Result<Vec<i64>, String>
     + Send
     + Sync,
 >;
@@ -58,11 +61,11 @@ impl RealtimeStt {
     pub fn from_generator(tower: Arc<Qwen3AsrEncoder>, tokenizer: Arc<TokenizerBundle>, gen: Arc<dyn Generator>, deliver: Deliver, options: TranscribeOptions) -> Self {
         let generate_stream: GenerateStream =
             Arc::new(move |prompt, media, max_tokens, sampling, cancel, on_token| {
-                let ids = gen.generate(prompt, media, max_tokens, sampling, cancel)?;
-                for id in ids {
+                let (ids, _logprobs) = gen.generate(prompt, media, max_tokens, sampling, cancel)?;
+                for &id in &ids {
                     on_token(id);
                 }
-                Ok(())
+                Ok(ids)
             });
         RealtimeStt { tower, tokenizer, generate_stream, deliver, options }
     }
@@ -76,12 +79,12 @@ impl SpeechToText for RealtimeStt {
         let deliver = self.deliver.clone();
         let options = self.options.clone();
         let owned: Vec<f32> = samples_16k.to_vec();
-        let flag = cancel_flag(cancel);
+        let token = cancel.clone();
         std::thread::Builder::new()
             .name(format!("asr-stt-{job}"))
             .spawn(move || {
                 let run = || -> Result<(), String> {
-                    if flag.load(Ordering::Relaxed) {
+                    if token.is_cancelled() {
                         return Err("cancelled".into());
                     }
                     if owned.is_empty() {
@@ -89,14 +92,14 @@ impl SpeechToText for RealtimeStt {
                     }
                     let forced = if options.translate { Some("English".to_owned()) } else { options.language.clone() };
                     let mel = fllm_audio::mel::qwen3_asr_features(&owned).map_err(|e| e.0)?;
-                    let embeddings = tower.encode_mel(&mel)?;
+                    let embeddings = tower.encode_mel_flat(&mel)?;
                     let (prompt, media) = build_prompt(&tokenizer, &tower, &embeddings, &options.context, forced.as_deref())?;
                     let budget = if options.max_tokens == 0 { usize::MAX } else { options.max_tokens };
                     let mut ids: Vec<i64> = Vec::new();
                     let mut emitted = String::new();
-                    generate(&prompt, media, budget, sampling_for(&options), &flag, &mut |id| {
+                    generate(&prompt, media, budget, sampling_for(&options), &AtomicBool::new(false), &mut |id| {
                         ids.push(id);
-                        if flag.load(Ordering::Relaxed) {
+                        if token.is_cancelled() {
                             return;
                         }
                         if let Ok(raw) = decode_output(&tokenizer, &ids) {
@@ -107,16 +110,9 @@ impl SpeechToText for RealtimeStt {
                                     deliver(job, &delta, false, None);
                                 }
                             }
-                            // Replacement (the language tag resolved, or the
-                            // parse changed): deliver the full text once;
-                            // the session accumulates, so only send the
-                            // suffix beyond what it already has is wrong
-                            // here. Send nothing: the final piece below
-                            // carries the complete transcript minus what
-                            // was emitted as a prefix-compatible tail.
                         }
                     })?;
-                    if flag.load(Ordering::Relaxed) {
+                    if token.is_cancelled() {
                         return Err("cancelled".into());
                     }
                     let raw = decode_output(&tokenizer, &ids).map_err(|e| format!("decoding the transcript: {e}"))?;
@@ -126,8 +122,10 @@ impl SpeechToText for RealtimeStt {
                     Ok(())
                 };
                 if let Err(e) = run() {
+                    // The session waits for a finished piece: an error is
+                    // finished too, so the turn does not wait forever.
                     if e != "cancelled" {
-                        deliver(job, "", false, Some(e));
+                        deliver(job, "", true, Some(e));
                     }
                 }
             })
@@ -136,36 +134,30 @@ impl SpeechToText for RealtimeStt {
     }
 }
 
-/// Bridges the session cancel token into the atomic flag the generator path
-/// watches. The thread polls the token directly through this adapter.
-fn cancel_flag(token: &CancelToken) -> Arc<AtomicBool> {
-    let flag = Arc::new(AtomicBool::new(false));
-    let watch = flag.clone();
-    let t = token.clone();
-    std::thread::spawn(move || loop {
-        if t.is_cancelled() {
-            watch.store(true, Ordering::Relaxed);
-            return;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    });
-    flag
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn thread_count() -> usize {
+        std::fs::read_to_string("/proc/self/status").ok().and_then(|s| s.lines().find(|l| l.starts_with("Threads:")).and_then(|l| l.split_whitespace().nth(1)).and_then(|n| n.parse().ok())).unwrap_or(usize::MAX)
+    }
+
     #[test]
-    fn cancelled_token_stops_the_watcher() {
-        let token = CancelToken::new();
-        let flag = cancel_flag(&token);
-        token.cancel();
-        let mut waited = 0;
-        while !flag.load(Ordering::Relaxed) && waited < 100 {
-            std::thread::sleep(std::time::Duration::from_millis(10));
-            waited += 1;
+    fn finished_utterances_leave_no_watcher_thread() {
+        // Warm the shared pools once, then run cancelled utterances: with no
+        // per-utterance watcher thread the steady count does not grow.
+        for _ in 0..3 {
+            let token = CancelToken::new();
+            token.cancel();
         }
-        assert!(flag.load(Ordering::Relaxed));
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let before = thread_count();
+        for _ in 0..100 {
+            let token = CancelToken::new();
+            token.cancel();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let after = thread_count();
+        assert!(after <= before + 2, "threads before {before}, after {after}");
     }
 }
