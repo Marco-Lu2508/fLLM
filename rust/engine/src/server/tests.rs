@@ -3429,8 +3429,8 @@ mod realtime_tests {
         .await;
         send_json(&mut ws, json!({"type": "response.create"})).await;
         // Wait until audio is playing; remember the response and item ids.
-        let mut first_response;
-        let mut first_item;
+        let first_response;
+        let first_item;
         let deadline = Instant::now() + Duration::from_secs(60);
         loop {
             assert!(Instant::now() < deadline, "answer never started playing");
@@ -4349,7 +4349,7 @@ mod realtime_tests {
         .await;
         send_json(&mut ws, json!({"type": "conversation.item.create", "item": {"id": "m1", "type": "message", "role": "user", "content": [{"type": "input_text", "text": "Tell me a very long story please."}]}})).await;
         send_json(&mut ws, json!({"type": "response.create"})).await;
-        let mut old_response;
+        let old_response;
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             assert!(Instant::now() < deadline, "answer never started");
