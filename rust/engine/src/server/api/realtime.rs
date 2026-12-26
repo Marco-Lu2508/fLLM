@@ -66,6 +66,7 @@ pub trait VoiceWorker: Send {
 pub trait WorkerSink: Send + Sync {
     fn stt_delta(&self, job: JobId, text: &str);
     fn stt_finished(&self, job: JobId);
+    fn stt_failed(&self, job: JobId, message: &str);
     fn tts_audio(&self, job: JobId, samples_24k: &[f32]);
     fn tts_finished(&self, job: JobId);
     fn tts_failed(&self, job: JobId, message: &str);
@@ -776,6 +777,41 @@ impl LanguageModel for EngineLlm {
 
 // ---------- STT/TTS adapters over the per-server registry ----------
 
+
+/// Wraps the session sink for one worker start: remembers whether the
+/// job reported finished/failed, so a worker that returns without a
+/// word (its thread died) still ends its job instead of hanging it.
+struct TrackingSink {
+    inner: Arc<dyn WorkerSink>,
+    stt_done: Arc<std::sync::atomic::AtomicBool>,
+    tts_done: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl WorkerSink for TrackingSink {
+    fn stt_delta(&self, job: JobId, text: &str) {
+        self.inner.stt_delta(job, text);
+    }
+    fn stt_finished(&self, job: JobId) {
+        self.stt_done.store(true, Ordering::SeqCst);
+        self.inner.stt_finished(job);
+    }
+    fn stt_failed(&self, job: JobId, message: &str) {
+        self.stt_done.store(true, Ordering::SeqCst);
+        self.inner.stt_failed(job, message);
+    }
+    fn tts_audio(&self, job: JobId, samples_24k: &[f32]) {
+        self.inner.tts_audio(job, samples_24k);
+    }
+    fn tts_finished(&self, job: JobId) {
+        self.tts_done.store(true, Ordering::SeqCst);
+        self.inner.tts_finished(job);
+    }
+    fn tts_failed(&self, job: JobId, message: &str) {
+        self.tts_done.store(true, Ordering::SeqCst);
+        self.inner.tts_failed(job, message);
+    }
+}
+
 pub struct RegistryStt {
     voice: Arc<std::sync::Mutex<VoiceRegistry>>,
     cfg_handle: Arc<std::sync::Mutex<SessionConfig>>,
@@ -797,8 +833,29 @@ impl SpeechToText for RegistryStt {
         match factory {
             Some(factory) => {
                 let cfg = security::lock(&self.cfg_handle).clone();
-                let mut worker = factory(&cfg, self.sink.clone());
-                worker.start_stt(job, samples_16k, cancel).map_err(fllm_audio::Error)
+                let done = Arc::new(AtomicBool::new(false));
+                let tracking: Arc<dyn WorkerSink> = Arc::new(TrackingSink {
+                    inner: self.sink.clone(),
+                    stt_done: done.clone(),
+                    tts_done: Arc::new(AtomicBool::new(false)),
+                });
+                let mut worker = factory(&cfg, tracking);
+                match worker.start_stt(job, samples_16k, cancel) {
+                    Ok(()) => {
+                        if !done.load(Ordering::SeqCst) {
+                            // The worker returned without finished/failed
+                            // (its thread died): end the job with an error.
+                            self.sink.stt_failed(job, "speech recogniser ended without a result");
+                        }
+                        Ok(())
+                    }
+                    Err(message) => {
+                        // The worker returned an error here instead of
+                        // reporting it through the sink: still end the job.
+                        self.sink.stt_failed(job, &message);
+                        Ok(())
+                    }
+                }
             }
             None => Err(fllm_audio::Error(
                 "no speech recogniser is configured on this server; sound does not work on this route yet, text input still works: set output_modalities to [\"text\"] and use conversation.item.create"
@@ -829,8 +886,25 @@ impl TextToSpeech for RegistryTts {
         match factory {
             Some(factory) => {
                 let cfg = security::lock(&self.cfg_handle).clone();
-                let mut worker = factory(&cfg, self.sink.clone());
-                worker.start_tts(job, text, cancel).map_err(fllm_audio::Error)
+                let done = Arc::new(AtomicBool::new(false));
+                let tracking: Arc<dyn WorkerSink> = Arc::new(TrackingSink {
+                    inner: self.sink.clone(),
+                    stt_done: Arc::new(AtomicBool::new(false)),
+                    tts_done: done.clone(),
+                });
+                let mut worker = factory(&cfg, tracking);
+                match worker.start_tts(job, text, cancel) {
+                    Ok(()) => {
+                        if !done.load(Ordering::SeqCst) {
+                            self.sink.tts_failed(job, "voice ended without a result");
+                        }
+                        Ok(())
+                    }
+                    Err(message) => {
+                        self.sink.tts_failed(job, &message);
+                        Ok(())
+                    }
+                }
             }
             None => Err(fllm_audio::Error(
                 "no voice is configured on this server; sound does not work on this route yet, request output_modalities [\"text\"] for answers without sound"
@@ -848,6 +922,7 @@ enum Inbound {
     Llm(JobId, LlmPiece),
     SttDelta(JobId, String),
     SttFinished(JobId),
+    SttFailed(JobId, String),
     TtsAudio(JobId, Vec<f32>),
     TtsFinished(JobId),
     TtsFailed(JobId, String),
@@ -864,6 +939,9 @@ impl WorkerSink for ActorSink {
     }
     fn stt_finished(&self, job: JobId) {
         let _ = self.tx.send(Inbound::SttFinished(job));
+    }
+    fn stt_failed(&self, job: JobId, message: &str) {
+        let _ = self.tx.send(Inbound::SttFailed(job, message.to_string()));
     }
     fn tts_audio(&self, job: JobId, samples_24k: &[f32]) {
         let _ = self.tx.send(Inbound::TtsAudio(job, samples_24k.to_vec()));
@@ -1101,6 +1179,13 @@ impl Actor {
             },
             Inbound::SttDelta(job, text) => {
                 let events = self.session.deliver_stt_delta(job, &text);
+                self.emit_observed(events).await;
+            }
+            Inbound::SttFailed(job, message) => {
+                if let Some(thrown) = self.session.thrown_guess_job.take() {
+                    self.shared.forget(thrown);
+                }
+                let events = self.session.deliver_failed(job, &message);
                 self.emit_observed(events).await;
             }
             Inbound::SttFinished(job) => {

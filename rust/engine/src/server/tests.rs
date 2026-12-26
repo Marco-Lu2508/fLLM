@@ -4446,6 +4446,128 @@ mod realtime_tests {
         server.shutdown().await.unwrap();
     }
 
+
+    /// A recogniser that fails after its start: the turn ends with an
+    /// error event and the session goes on with a text turn.
+    #[tokio::test]
+    async fn stt_failure_ends_turn_with_error_and_session_continues() {
+        let _serial = serial().lock().await;
+        let h = start(Settings { ctx: 512, ..Default::default() });
+        state_register_failing_stt(&h.state);
+        let server = listen(&h).await;
+        let (mut ws, _) = connect_ws(server.address, &[]).await.expect("connect");
+        let _created = next_event(&mut ws, Duration::from_secs(5)).await;
+        session_update(
+            &mut ws,
+            json!({"type": "realtime", "model": "tiny", "output_modalities": ["text"], "max_output_tokens": 16,
+                "audio": {"input": {"format": {"type": "audio/pcm", "rate": 24000}, "turn_detection": {"type": "server_vad", "threshold": 0.35, "silence_duration_ms": 300}}}}),
+        )
+        .await;
+        let s16 = speech_pcm_16k();
+        let up = fllm_audio::resample::resample(&s16, 16_000, 24_000).expect("16k->24k resample");
+        let mut s24: Vec<f32> = up;
+        s24.extend(vec![0.0f32; 2400 * 12]);
+        for chunk in s24.chunks(2400) {
+            send_json(&mut ws, json!({"type": "input_audio_buffer.append", "audio": to_pcm16_b64(chunk)})).await;
+        }
+        let mut saw_error = false;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while Instant::now() < deadline && !saw_error {
+            let v = next_event(&mut ws, Duration::from_secs(30)).await;
+            if v["type"] == "error" {
+                saw_error = true;
+                assert!(v["error"]["message"].as_str().unwrap_or("").contains("recogniser exploded"), "error must carry the failure: {v}");
+            }
+        }
+        assert!(saw_error, "failed recognition must end the turn with an error event");
+        // The session goes on: a plain text turn still works.
+        session_update(&mut ws, json!({"type": "realtime", "model": "tiny", "output_modalities": ["text"], "max_output_tokens": 16})).await;
+        let (answer, _events) = text_turn(&mut ws, "m1", "Say hello.").await;
+        assert!(!answer.is_empty(), "text turn after STT failure must answer");
+        let _ = ws.send(tokio_tungstenite::tungstenite::Message::Close(None)).await;
+        server.shutdown().await.unwrap();
+    }
+
+    /// A worker thread that dies without a word (sink dropped without
+    /// finished): the turn must end instead of hanging.
+    #[tokio::test]
+    async fn dead_worker_thread_ends_the_turn() {
+        let _serial = serial().lock().await;
+        let h = start(Settings { ctx: 512, ..Default::default() });
+        state_register_dying_stt(&h.state);
+        let server = listen(&h).await;
+        let (mut ws, _) = connect_ws(server.address, &[]).await.expect("connect");
+        let _created = next_event(&mut ws, Duration::from_secs(5)).await;
+        session_update(
+            &mut ws,
+            json!({"type": "realtime", "model": "tiny", "output_modalities": ["audio"], "max_output_tokens": 16,
+                "audio": {"input": {"format": {"type": "audio/pcm", "rate": 24000}, "turn_detection": {"type": "server_vad", "threshold": 0.35, "silence_duration_ms": 300}}, "output": {"format": {"type": "audio/pcm", "rate": 24000}, "voice": "scripted"}}}),
+        )
+        .await;
+        let s16 = speech_pcm_16k();
+        let up = fllm_audio::resample::resample(&s16, 16_000, 24_000).expect("16k->24k resample");
+        let mut s24: Vec<f32> = up;
+        s24.extend(vec![0.0f32; 2400 * 12]);
+        for chunk in s24.chunks(2400) {
+            send_json(&mut ws, json!({"type": "input_audio_buffer.append", "audio": to_pcm16_b64(chunk)})).await;
+        }
+        // The turn must end (error or a done) within the deadline, not hang.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut ended = false;
+        while Instant::now() < deadline && !ended {
+            let v = next_event(&mut ws, Duration::from_secs(30)).await;
+            if v["type"] == "error" || v["type"] == "response.done" {
+                ended = true;
+            }
+        }
+        assert!(ended, "a dead worker must end the turn");
+        let _ = ws.send(tokio_tungstenite::tungstenite::Message::Close(None)).await;
+        server.shutdown().await.unwrap();
+    }
+
+    fn state_register_failing_stt(state: &Arc<AppState>) {
+        struct FailingStt { sink: Arc<dyn api::realtime::WorkerSink> }
+        impl api::realtime::VoiceWorker for FailingStt {
+            fn start_stt(&mut self, job: fllm_audio::realtime::JobId, _s: &[f32], _c: &fllm_audio::realtime::CancelToken) -> Result<(), String> {
+                self.sink.stt_failed(job, "recogniser exploded");
+                Ok(())
+            }
+            fn start_tts(&mut self, job: fllm_audio::realtime::JobId, _t: &str, _c: &fllm_audio::realtime::CancelToken) -> Result<(), String> {
+                self.sink.tts_failed(job, "no voice in this double");
+                Ok(())
+            }
+        }
+        state.register_voice(
+            Arc::new(|_cfg, sink| Box::new(FailingStt { sink }) as Box<dyn api::realtime::VoiceWorker>),
+            Arc::new(|_cfg, sink| Box::new(FailingStt { sink }) as Box<dyn api::realtime::VoiceWorker>),
+        );
+    }
+
+    fn state_register_dying_stt(state: &Arc<AppState>) {
+        /// Drops the sink without finished: the worker thread dies silently.
+        struct DyingVoice { sink: Arc<dyn api::realtime::WorkerSink> }
+        impl api::realtime::VoiceWorker for DyingVoice {
+            fn start_stt(&mut self, job: fllm_audio::realtime::JobId, _s: &[f32], _c: &fllm_audio::realtime::CancelToken) -> Result<(), String> {
+                let sink = self.sink.clone();
+                let handle = std::thread::spawn(move || {
+                    // Die without a word: no delta, no finished, no failed.
+                    drop(sink);
+                    let _ = job;
+                });
+                handle.join().map_err(|_| "worker thread died".to_string())?;
+                Ok(())
+            }
+            fn start_tts(&mut self, job: fllm_audio::realtime::JobId, _t: &str, _c: &fllm_audio::realtime::CancelToken) -> Result<(), String> {
+                self.sink.tts_finished(job);
+                Ok(())
+            }
+        }
+        state.register_voice(
+            Arc::new(|_cfg, sink| Box::new(DyingVoice { sink }) as Box<dyn api::realtime::VoiceWorker>),
+            Arc::new(|_cfg, sink| Box::new(DyingVoice { sink }) as Box<dyn api::realtime::VoiceWorker>),
+        );
+    }
+
     /// The joined splitter deltas equal the chat route's final visible
     /// text for the finished reply (the chat route trims the content
     /// view of the reasoning split, then parses tools from it), even when
