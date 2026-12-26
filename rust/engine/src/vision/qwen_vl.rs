@@ -177,13 +177,13 @@ impl QwenVlConfig {
         };
         let video_pre = config.get("video_preprocessor").unwrap_or(&Value::Null);
         // Bounds from the preprocessor config when present; the defaults are those of
-        // each generation's processor (Qwen2-VL 3136/1003520, Qwen2.5-VL 4096/12845056,
+        // each generation's processor (Qwen2-VL 3136/1003520, Qwen2.5-VL 3136/12845056,
         // Qwen3-VL and Qwen3.5 65536/16777216; video: 4096/25165824 for Qwen3-VL,
         // else the image bounds).
         let (default_min, default_max, default_video_min, default_video_max) = if v3 {
             (65536, 16_777_216, 4096, 25_165_824)
         } else if v25 {
-            (4096, 12_845_056, 4096, 12_845_056)
+            (3136, 12_845_056, 3136, 12_845_056)
         } else {
             (3136, 1_003_520, 3136, 1_003_520)
         };
@@ -757,122 +757,80 @@ fn rotate(x: &mut [f32], heads: usize, head_dim: usize, cos: &[f32], sin: &[f32]
     });
 }
 
-/// Bidirectional attention inside each `(start, len)` segment of rows. Keys and values are
-/// packed once per (segment, head) — keys row-major for the score product, values
-/// transposed for the value product — then one parallel region over (segment, head, query
-/// tile) computes scores through the blocked float kernels, softmax through the vector
-/// exponential, and the value sum as one blocked product. Query tiles of 64 rows keep the
-/// score tile in cache. The arithmetic per element is the same as the pair loop; only the
-/// order of additions inside one dot product can differ.
+/// The largest value, in sixteen independent lanes so that the compiler can use vector instructions.
+fn largest(values: &[f32]) -> f32 {
+    let mut lanes = [f32::NEG_INFINITY; 16];
+    let (chunks, rest) = values.as_chunks::<16>();
+    for chunk in chunks {
+        for (lane, &x) in lanes.iter_mut().zip(chunk) {
+            *lane = if x > *lane { x } else { *lane };
+        }
+    }
+    lanes.iter().chain(rest).copied().fold(f32::NEG_INFINITY, f32::max)
+}
+
+/// Query rows per attention task.
+const ATTENTION_TILE: usize = 64;
+
+/// Bidirectional attention inside each `(start, len)` segment of rows. The keys (row-major) and the values
+/// (transposed) of every head are packed once per segment; one parallel region then runs over (segment, head,
+/// tile of query rows): scores, softmax and value sum of a tile.
+///
+/// The matrix kernels run on the thread of their task (`cpu_spin::serial`). A kernel that starts parallel work of
+/// its own lets the waiting thread take the next tile while the score matrix of this one is alive; the memory
+/// then grows with the square of the picture's patches instead of `threads * tile * patches`.
 fn segment_attention(q: &[f32], k: &[f32], v: &[f32], heads: usize, head_dim: usize, segments: &[(usize, usize)]) -> Vec<f32> {
     let dim = heads * head_dim;
     let scale = (head_dim as f32).sqrt().recip();
     let mut out = vec![0.0f32; q.len()];
-    const TILE: usize = 64;
-    // Pack keys (per head slice, row-major) and values transposed (per head slice) once.
-    // packed_key[(segment, head)] is len x head_dim; packed_val_t is head_dim x len.
-    let mut packed_key: Vec<Vec<f32>> = Vec::new();
-    let mut packed_val_t: Vec<Vec<f32>> = Vec::new();
-    for &(start, len) in segments {
-        for h in 0..heads {
-            let offset = h * head_dim;
-            let mut kp = Vec::with_capacity(len * head_dim);
-            let mut vt = vec![0.0f32; head_dim * len];
-            for j in 0..len {
-                let row = &k[(start + j) * dim + offset..(start + j) * dim + offset + head_dim];
-                kp.extend_from_slice(row);
-                let vrow = &v[(start + j) * dim + offset..(start + j) * dim + offset + head_dim];
-                for d in 0..head_dim {
-                    vt[d * len + j] = vrow[d];
-                }
-            }
-            packed_key.push(kp);
-            packed_val_t.push(vt);
+    let gather = |data: &[f32], first: usize, rows: usize, head: usize| -> Vec<f32> {
+        let mut part = Vec::with_capacity(rows * head_dim);
+        for row in data[first * dim..(first + rows) * dim].chunks_exact(dim) {
+            part.extend_from_slice(&row[head * head_dim..(head + 1) * head_dim]);
         }
-    }
-    // one task per (segment, head, query tile): tasks write disjoint head slices of
-    // disjoint rows, so the shared output buffer needs no lock
-    let tasks: Vec<(usize, usize, usize, usize)> = {
-        let mut list = Vec::new();
-        for (si, &(start, len)) in segments.iter().enumerate() {
-            for h in 0..heads {
-                let mut at = 0;
-                while at < len {
-                    list.push((si, h, len, at));
-                    at += TILE;
-                }
-                let _ = start;
-            }
-        }
-        list
+        part
     };
+    // (segment, head) in this order: keys `len x head_dim`, values `head_dim x len`
+    let packed: Vec<(Vec<f32>, Vec<f32>)> = (0..segments.len() * heads)
+        .into_par_iter()
+        .map(|index| {
+            let ((start, len), head) = (segments[index / heads], index % heads);
+            let mut values = vec![0.0f32; head_dim * len];
+            for (j, row) in v[start * dim..(start + len) * dim].chunks_exact(dim).enumerate() {
+                for (d, &value) in row[head * head_dim..(head + 1) * head_dim].iter().enumerate() {
+                    values[d * len + j] = value;
+                }
+            }
+            (gather(k, start, len, head), values)
+        })
+        .collect();
+    let tasks: Vec<(usize, usize)> = (0..packed.len())
+        .flat_map(|index| (0..segments[index / heads].1).step_by(ATTENTION_TILE).map(move |at| (index, at)))
+        .collect();
     let out_ptr = &SharedMut(out.as_mut_ptr());
-    tasks.par_iter().for_each(|&(si, h, len, at)| {
-        let (start, _) = segments[si];
-        let pk = si * heads + h;
-        let offset = h * head_dim;
-        let take = TILE.min(len - at);
-        let keys = &packed_key[pk];
-        // scores of this tile against every key: take x len through the blocked kernel
-        // (activations are the gathered query rows, weights are the packed keys)
-        let q_gathered: Vec<f32> = {
-            let mut g = Vec::with_capacity(take * head_dim);
-            for i in 0..take {
-                g.extend_from_slice(&q[(start + at + i) * dim + offset..(start + at + i) * dim + offset + head_dim]);
-            }
-            g
-        };
-        let mut scores = vec![0.0f32; take * len];
-        {
-            // SAFETY: both buffers are f32; kind 0 reads the weights as f32 rows.
-            let k_bytes = unsafe { std::slice::from_raw_parts(keys.as_ptr().cast::<u8>(), keys.len() * 4) };
-            if let Some(out_scores) = crate::cpu_float::linear(k_bytes, 0, &q_gathered, len, head_dim, None) {
-                if out_scores.len() == take * len {
-                    scores = out_scores;
-                    for s in scores.iter_mut() {
-                        *s *= scale;
-                    }
+    tasks.par_iter().for_each(|&(index, at)| {
+        let ((start, len), head) = (segments[index / heads], index % heads);
+        let (keys, values) = &packed[index];
+        let rows = ATTENTION_TILE.min(len - at);
+        let mut queries = gather(q, start + at, rows, head);
+        queries.iter_mut().for_each(|x| *x *= scale);
+        let summed = crate::cpu_spin::serial(|| {
+            let mut weights = vec![0.0f32; rows * len];
+            crate::cpu_float::matmul_bt(&queries, keys, &mut weights, rows, head_dim, len);
+            for row in weights.chunks_exact_mut(len) {
+                let inv = 1.0 / crate::cpu_elementwise::exp_shifted(row, largest(row));
+                for w in row.iter_mut() {
+                    *w *= inv;
                 }
             }
-        }
-        // softmax per row through the vector exponential
-        let mut probs_all = vec![0.0f32; take * len];
-        for i in 0..take {
-            let row = &mut scores[i * len..(i + 1) * len];
-            let max = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-            let sum = crate::cpu_elementwise::exp_shifted(row, max);
-            let inv = 1.0 / sum;
-            for (j, w) in row.iter().enumerate() {
-                probs_all[i * len + j] = w * inv;
-            }
-        }
-        // value product for the tile: activations = probability rows, weights = packed
-        // transposed values: out[token][d] = sum_j P[token][j] * V[j][d]
-        let vals_t = &packed_val_t[pk];
-        let tile_out = {
-            // SAFETY: both buffers are f32; kind 0 reads the weights as f32 rows.
-            let v_bytes = unsafe { std::slice::from_raw_parts(vals_t.as_ptr().cast::<u8>(), vals_t.len() * 4) };
-            crate::cpu_float::linear(v_bytes, 0, &probs_all, head_dim, len, None)
-        };
-        if let Some(tile_out) = tile_out.filter(|t| t.len() == take * head_dim) {
-            for i in 0..take {
-                // SAFETY: this task owns rows start+at..start+at+take of head h only.
-                let target = unsafe { std::slice::from_raw_parts_mut(out_ptr.0.add((start + at + i) * dim + offset), head_dim) };
-                target.copy_from_slice(&tile_out[i * head_dim..(i + 1) * head_dim]);
-            }
-        } else {
-            // scalar fallback over the transposed values (vals_t[d * len + j] = V[j][d])
-            for i in 0..take {
-                // SAFETY: this task owns rows start+at..start+at+take of head h only.
-                let target = unsafe { std::slice::from_raw_parts_mut(out_ptr.0.add((start + at + i) * dim + offset), head_dim) };
-                for d in 0..head_dim {
-                    let mut acc = 0.0f32;
-                    for j in 0..len {
-                        acc += probs_all[i * len + j] * vals_t[d * len + j];
-                    }
-                    target[d] = acc;
-                }
-            }
+            let mut summed = vec![0.0f32; rows * head_dim];
+            crate::cpu_float::matmul_bt(&weights, values, &mut summed, rows, len, head_dim);
+            summed
+        });
+        for (i, row) in summed.chunks_exact(head_dim).enumerate() {
+            // SAFETY: this task alone writes head `head` of the rows start+at..start+at+rows.
+            let target = unsafe { std::slice::from_raw_parts_mut(out_ptr.0.add((start + at + i) * dim + head * head_dim), head_dim) };
+            target.copy_from_slice(row);
         }
     });
     out
@@ -1055,5 +1013,29 @@ mod tests {
         let out = segment_attention(&q, &k, &v, heads, head_dim, &[(0, 2), (2, 2)]);
         // uniform weights inside each segment: the mean of its values
         assert_eq!(out, vec![2., 2., 2., 2., 20., 20., 20., 20.]);
+    }
+
+    #[test]
+    fn segment_attention_matches_the_pair_loop() {
+        let (heads, head_dim) = (3, 8);
+        let segments = [(0usize, 150usize), (150, 7), (157, 64)];
+        let rows = 221;
+        let value = |seed: usize| (0..rows * heads * head_dim).map(|i| ((i * 37 + seed * 11) % 101) as f32 / 50.0 - 1.0).collect::<Vec<f32>>();
+        let (q, k, v) = (value(1), value(2), value(3));
+        let fast = segment_attention(&q, &k, &v, heads, head_dim, &segments);
+        let dim = heads * head_dim;
+        for &(start, len) in &segments {
+            for row in start..start + len {
+                for head in 0..heads {
+                    let at = |data: &[f32], r: usize, d: usize| f64::from(data[r * dim + head * head_dim + d]);
+                    let scores: Vec<f64> = (start..start + len).map(|j| (0..head_dim).map(|d| at(&q, row, d) * at(&k, j, d)).sum::<f64>() / (head_dim as f64).sqrt()).collect();
+                    let sum: f64 = scores.iter().map(|s| s.exp()).sum();
+                    for d in 0..head_dim {
+                        let want: f64 = scores.iter().zip(start..).map(|(s, j)| s.exp() / sum * at(&v, j, d)).sum();
+                        assert!((want - at(&fast, row, d)).abs() < 1e-5, "row {row} head {head} dim {d}: {want} against {}", at(&fast, row, d));
+                    }
+                }
+            }
+        }
     }
 }

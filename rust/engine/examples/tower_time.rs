@@ -1,9 +1,5 @@
-//! Per-stage timing of one tower encode at a given size: decode+resize/patchify,
-//! patch embedding, per block (attention vs rest is split by two runs with the stage
-//! tap), merger. Stage times come from re-running encode_patches with the tap on and
-//! diffing successive tap timestamps is not available in the tower, so this example
-//! times: total encode_image, encode_patches alone, and reports the grid. The finer
-//! budget lives in the sorted stage deltas of towerstages runs (see README in probe/).
+//! Time of one picture through a Qwen vision tower: the whole `encode_image`, the tower alone, and resizing with patch
+//! extraction. Arguments: mmproj file, picture, repetitions (2), threads (4). `FLLM_MAX_IMAGE_PIXELS` sets the size limit.
 use fllm_engine::vision::qwen_vl::QwenVlEncoder;
 use fllm_engine::vision::{preprocess, MultimodalEncoder};
 use fllm_gguf_probe::MappedGguf;

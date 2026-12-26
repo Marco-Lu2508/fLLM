@@ -21,6 +21,7 @@ behaviour between versions).
   model does not fit here). Greedy answers on 24 picture prompts plus video, two pictures, an
   earlier-turn picture, a very wide and a very small picture were compared under teacher
   forcing: every remaining difference sits at a token whose reference margin is below 0.1.
+  Speed on four CPU threads is on par with llama.cpp at 256x256 and 9 to 18 % behind it for larger pictures.
   See [docs/vision-audio.md](docs/vision-audio.md).
 - **MCP tool results with pictures, sound and files:** a binary block of a tool answer is kept in the media cache
   (`/tool-media/<sha256>.<ext>`, only for the caller that stored it) instead of the text `[image]`. The chat draws

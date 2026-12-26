@@ -36,11 +36,10 @@ within 5e-3 and the late blocks grow with their activation scale (values up to a
 2400), which is panel rounding accumulating, not a wrong stage. A position-table
 transpose with the wrong stride hid behind the same symptom and is fixed. The converted
 Q8_0 model answers picture questions sensibly on all routes below. Greedy text against
-the FP32 reference was compared token by token under teacher forcing: the engine's
-probability of the reference token is within a few hundredths of the reference at every
-first differing token, and each such token has a reference margin below 0.1, so the
-walk-offs are near ties (transformers BF16 itself is 0.10 to 0.48 in log-probability
-from its own FP32 on these prompts). Qwen3.8-Flash-Next is far too large for this
+the FP32 reference was compared token by token under teacher forcing: each first differing
+token has a reference margin below 0.1. The ten most likely first tokens of ten picture
+prompts are within 0.05 to 0.30 of the FP32 reference in log-probability; transformers
+in BF16 is 0.10 to 0.48 away from its own FP32 on the same prompts. Qwen3.8-Flash-Next is far too large for this
 machine: only its tower weights were compared, through the mmproj loader, at rms 4e-5
 of the embedding scale against `Qwen4ExpVisionModel` with a strict load.
 
@@ -130,6 +129,27 @@ tokens, not pictures. CUDA graphs are skipped for steps that carry multimodal po
 | `--vision-concurrency N`, `FLLM_VISION_CONCURRENCY` | 2 | images preprocessed and encoded at the same time (was 1); further requests wait |
 | `FLLM_CONVERT_VISION=0` | unset | converter: do not copy the vision tower |
 | `--mmproj FILE` | none | llama.cpp projector file (SigLIP/Idefics3, or `qwen3vl_merger` for Qwen3.5/3.6 and Flash-Next); without it, a matching `mmproj-*.gguf` beside the text model is used |
+
+### Picture size, time and memory
+
+Qwen3.5-0.8B Q8_0 with the F16 mmproj on four threads of an EPYC 9255, one token of answer, both servers with the same
+pixel limit, median of three alternating runs:
+
+| Picture | Picture and text tokens | llama.cpp wall / CPU | fLLM wall / CPU |
+|---|---|---|---|
+| 256x256 | 82 | 0.42 s / 1.6 s | 0.42 s / 1.8 s |
+| 512x512 | 274 | 1.44 s / 5.7 s | 1.70 s / 6.3 s |
+| 1024x1024 | 1042 | 7.45 s / 28.7 s | 8.61 s / 32.7 s |
+| 1920x1080 | 2058 | 19.61 s / 75.6 s | 21.37 s / 79.5 s |
+
+About a third of the difference at 1024x1024 is the text model reading the prompt, the rest is the tower. The
+server peaks at 1.8 GB for a 1920x1080 picture and at 2.7 GB for 2560x1440 (limit of 4 million pixels, 0.46 GB of it before the
+first picture).
+
+`--max-image-pixels` decides how small text may be. With the default of 1 million pixels a 1920x1080 screenshot is
+read correctly at 12 and 14 pixel text, but not at 10 pixels; a 2560x1440 screenshot needs 2 million pixels for
+12 pixel text and 4 million for 10 pixel text. The time grows faster than the pixel count, because every patch
+attends to every other one.
 
 Fixed limits: 9 MiB per image, 8192 x 8192 decoded pixels, 32 frames per clip, GIF/APNG up to
 4096 frames read. Decoding formats: PNG, JPEG, GIF, WebP (still).
