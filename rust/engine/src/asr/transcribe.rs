@@ -229,37 +229,40 @@ impl<'a> IncrementalPieceDecoder<'a> {
 
     /// Feeds one generated id; returns the newly visible transcript text
     /// (empty while the language prefix is still arriving or a UTF-8 code
-    /// point is incomplete).
+    /// point is incomplete). Deltas are append-only: concatenating every
+    /// push result plus the `finish` tail gives the piece text, exactly
+    /// [`parse_output`] of the whole piece (the streamed sum must equal
+    /// the non-streamed answer).
     pub fn push(&mut self, id: i64) -> Result<String, String> {
         let chunk = self.stream.push(id as u32)?;
         self.raw_shown.push_str(&chunk);
         if !self.prefix_done {
-            if !self.raw_shown.contains("<asr_text>") {
+            let Some(at) = self.raw_shown.find("<asr_text>") else {
                 return Ok(String::new());
-            }
+            };
             self.prefix_done = true;
-            // The chunk that completed the prefix also carried the first
-            // transcript characters (e.g. `<asr_text>Concord` as one
-            // token's text) or the whole prefix flush: emit only what
-            // follows the marker, never the marker itself.
-            let (_, text) = parse_output(&self.raw_shown, self.forced.as_deref());
-            let text = text.trim_end_matches('\u{FFFD}');
-            if let Some(delta) = text.strip_prefix(self.visible.as_str()) {
-                let delta = delta.to_owned();
-                self.visible = text.to_owned();
-                return Ok(delta);
-            }
-            return Ok(String::new());
+            // The chunk that completed the prefix may also carry the first
+            // transcript characters: emit only what follows the marker,
+            // never the marker itself. The meta part is dropped for good,
+            // so nothing is ever re-parsed or taken back.
+            // raw_shown holds everything the stream emitted, prefix
+            // flush included. The visible part is exactly what follows
+            // the marker; chunks emitted before the marker completed
+            // contributed only the meta part, which is dropped here.
+            let rest = self.raw_shown[at + "<asr_text>".len()..].trim_start().trim_end_matches('\u{FFFD}');
+            let delta = rest.to_owned();
+            self.visible = delta.clone();
+            return Ok(delta);
         }
-        let (_, text) = parse_output(&self.raw_shown, self.forced.as_deref());
-        let text = text.trim_end_matches('\u{FFFD}');
-        if let Some(delta) = text.strip_prefix(self.visible.as_str()) {
-            let delta = delta.to_owned();
-            self.visible = text.to_owned();
-            Ok(delta)
-        } else {
-            Ok(String::new())
-        }
+        // Append-only delta: the new chunk minus a still incomplete tail
+        // (replacement characters are held for `finish`). Re-parsing the
+        // whole raw text here would trim the tail at the end of EVERY
+        // push, so a character completed by a later token could never be
+        // the prefix of `visible` again and would be lost.
+        let delta = chunk.trim_end_matches('\u{FFFD}');
+        let delta = delta.to_owned();
+        self.visible.push_str(&delta);
+        Ok(delta)
     }
 
     /// The visible text so far (held UTF-8 tails excluded).
@@ -267,7 +270,10 @@ impl<'a> IncrementalPieceDecoder<'a> {
         &self.visible
     }
 
-    /// Flushes the held tail at the end of a piece.
+    /// Flushes the held tail at the end of a piece: returns the full
+    /// visible text of the piece. Callers that already emitted the push
+    /// deltas take the suffix after what they emitted (the audio route
+    /// does this); the sum of deltas plus that suffix is the piece text.
     pub fn finish(mut self) -> Result<String, String> {
         let raw = self.stream.finish()?;
         let (_, text) = parse_output(&raw, self.forced.as_deref());
@@ -626,6 +632,74 @@ mod tests {
         assert_eq!(mean_logprob(&[]), None);
         assert_eq!(mean_logprob(&[None]), None);
         assert_eq!(mean_logprob(&[Some(f32::NAN)]), None);
+    }
+
+    #[test]
+    fn incremental_decoder_deltas_sum_to_the_piece_text() {
+        // Streamed German and Chinese pieces, token by token: the sum of
+        // every push delta plus the finish tail must equal parse_output
+        // of the whole piece (and therefore the non-streamed answer).
+        // The committed tiny fixture cannot encode Chinese (unknown id),
+        // so this test builds a byte-fallback SentencePiece bundle (the
+        // same construction as the tokenizer tests), which carries every
+        // byte of both languages.
+        fn bundle() -> crate::tokenizer::TokenizerBundle {
+            let mut tokens: Vec<String> = vec!["<unk>".to_owned()];
+            tokens.extend((0u16..=255).map(|b| format!("<0x{b:02X}>")));
+            tokens.push("<asr_text>".to_owned());
+            let n = tokens.len();
+            let mut types = vec![1u32; n];
+            types[0] = 2; // unknown
+            for b in 1..=256 { types[b] = 6; } // byte pieces
+            types[n - 1] = 3; // control (kept marker)
+            let mut meta = serde_json::Map::new();
+            meta.insert("tokenizer.ggml.tokens".into(), serde_json::json!(tokens));
+            meta.insert("tokenizer.ggml.scores".into(), serde_json::json!(vec![0.0f32; n]));
+            meta.insert("tokenizer.ggml.token_type".into(), serde_json::json!(types));
+            meta.insert("tokenizer.ggml.unknown_token_id".into(), serde_json::json!(0));
+            meta.insert("tokenizer.ggml.byte_fallback".into(), serde_json::json!(true));
+            meta.insert("tokenizer.ggml.add_space_prefix".into(), serde_json::json!(false));
+            meta.insert("tokenizer.ggml.remove_extra_whitespaces".into(), serde_json::json!(false));
+            meta.insert("tokenizer.ggml.model".into(), serde_json::json!("llama"));
+            meta.insert("tokenizer.ggml.pre".into(), serde_json::json!("llama-bpe"));
+            crate::tokenizer::TokenizerBundle::from_metadata_for_test(&meta).expect("byte fallback bundle")
+        }
+        let tok = bundle();
+        for (raw, forced) in [
+            ("language German<asr_text>Hallo Welt, dies ist ein Test.", None),
+            ("language Chinese<asr_text>\u{4f60}\u{597d}\u{4e16}\u{754c}\u{ff0c}\u{8fd9}\u{662f}\u{6d4b}\u{8bd5}\u{3002}", None),
+            ("Hallo Welt ohne Praefix.", Some("German")),
+        ] {
+            let ids: Vec<i64> = tok.encode_without_bos(raw).expect("encode").into_iter().map(i64::from).collect();
+            let mut dec = IncrementalPieceDecoder::new(&tok, forced);
+            let mut sum = String::new();
+            for &id in &ids {
+                sum.push_str(&dec.push(id).expect("push"));
+            }
+            let tail = dec.finish().expect("finish");
+            assert!(tail.starts_with(sum.as_str()), "finish {tail:?} must extend the emitted {sum:?}");
+            sum.push_str(&tail[sum.len()..]);
+            let (_, want) = parse_output(raw, forced);
+            assert_eq!(sum, want, "raw {raw:?}");
+        }
+    }
+
+    #[test]
+    fn streamed_pieces_join_like_join_pieces() {
+        // The separator between pieces is the first delta of the next
+        // piece (needs_space), so joining streamed deltas equals
+        // join_pieces for German and for Chinese pieces.
+        fn piece(text: &str) -> Piece {
+            Piece { text: text.into(), language: "German".into(), start_seconds: 0.0, end_seconds: 1.0, has_speech: true, avg_logprob: None, logprobs: Vec::new(), logprob_bytes: Vec::new(), truncated: false }
+        }
+        let joined = join_pieces(&[piece("Ende."), piece("Naechster Satz.")]);
+        let streamed = format!("Ende.{}Naechster Satz.", if needs_space('.', 'N') { " " } else { "" });
+        assert_eq!(streamed, joined);
+        let joined = join_pieces(&[piece("\u{4f60}\u{597d}"), piece("\u{4e16}\u{754c}")]);
+        let streamed = format!("\u{4f60}\u{597d}\u{4e16}\u{754c}");
+        assert_eq!(streamed, joined);
+        assert!(!needs_space('\u{4f60}', '\u{4e16}'));
+        assert!(needs_space('.', 'N'));
     }
 
     #[test]
