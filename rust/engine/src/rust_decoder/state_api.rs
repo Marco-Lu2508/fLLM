@@ -238,16 +238,15 @@ impl SequenceSnapshot {
 /// per-channel symmetric INT8 quantization of resting recurrent state snapshots.
 const STATE_TIER_CHANNEL: usize = 128;
 
-/// Whether StateTier resting checkpoint compression is enabled (`FLLM_STATE_TIER=0` disables it).
+/// Whether resting checkpoints are rounded to INT8 (`FLLM_STATE_TIER=1`). Off unless it is asked for: the rounding error of the
+/// recurrent state moves the probabilities of everything after it (up to 0.64 in the log-probability of a likely token of
+/// Qwen3.5-0.8B), so an answer read from a checkpoint would no longer be the one of a full read.
 pub fn state_tier_enabled() -> bool {
-    !matches!(
-        std::env::var("FLLM_STATE_TIER")
-            .unwrap_or_default()
-            .trim()
-            .to_ascii_lowercase()
-            .as_str(),
-        "0" | "off" | "no" | "false"
-    )
+    state_tier_from(&std::env::var("FLLM_STATE_TIER").unwrap_or_default())
+}
+
+fn state_tier_from(text: &str) -> bool {
+    matches!(text.trim().to_ascii_lowercase().as_str(), "1" | "on" | "yes" | "true")
 }
 
 fn quantize_f32_per_channel(data: &[f32], channel_width: usize) -> (Vec<i8>, Vec<f32>) {
@@ -1047,6 +1046,16 @@ mod tests {
         assert_eq!(snap.tokens(), Some(4));
         assert_eq!(snap.bytes(), 2 * 8 * 4 + 16);
         assert_eq!(SequenceSnapshot::default().tokens(), None);
+    }
+
+    #[test]
+    fn rounded_checkpoints_are_only_used_when_they_are_asked_for() {
+        for off in ["", "0", "off", "no", "false", "typo"] {
+            assert!(!state_tier_from(off), "{off:?}");
+        }
+        for on in ["1", "on", " Yes ", "TRUE"] {
+            assert!(state_tier_from(on), "{on:?}");
+        }
     }
 
     #[test]

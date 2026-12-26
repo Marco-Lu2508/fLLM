@@ -308,6 +308,10 @@ fn dispatch_workers<F>(scoped: bool, body: F)
 where
     F: Fn() + Sync,
 {
+    if crate::cpu_spin::is_serial() {
+        body();
+        return;
+    }
     // Decode runs a hundred short projections per token: keep the workers awake between them.
     if crate::cpu_spin::run(&body) {
         return;

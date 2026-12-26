@@ -111,6 +111,35 @@ pub fn matmul_serial(a: &[f32], b: &[f32], m: usize, k: usize, n: usize) -> Vec<
     out
 }
 
+/// `out[m, n] = sum_k a[m, k] * b[n, k]`: the second matrix is already in
+/// the row layout the projection kernels want, so no transposition is
+/// needed. Writes into `out` (exactly `m * n` values); sizes must match.
+pub fn matmul_bt(a: &[f32], bt: &[f32], out: &mut [f32], m: usize, k: usize, n: usize) {
+    assert_eq!(a.len(), m * k);
+    assert_eq!(bt.len(), n * k);
+    assert_eq!(out.len(), m * n);
+    if m == 0 || n == 0 {
+        return;
+    }
+    if k == 0 {
+        out.fill(0.0);
+        return;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(bt.as_ptr().cast::<u8>(), bt.len() * 4) };
+    let proj = Projection { weights: bytes, rows: n, bias: None };
+    if let Some(mut result) = linear_group(std::slice::from_ref(&proj), 0, a, k) {
+        out.copy_from_slice(&result.pop().unwrap());
+        return;
+    }
+    // Portable fallback: dot products over k.
+    for i in 0..m {
+        let arow = &a[i * k..(i + 1) * k];
+        for j in 0..n {
+            out[i * n + j] = crate::compute::dot(arow, &bt[j * k..(j + 1) * k]);
+        }
+    }
+}
+
 /// `out[m, n] = sum_k a[m, k] * b[k, n]` for runtime f32 matrices, both
 /// [m, k] and [k, n] row-major. Uses the blocked `linear_group` kernels
 /// (AVX2 / AVX-512 / NEON by runtime detection) with `b` transposed once
@@ -124,25 +153,15 @@ pub fn matmul(a: &[f32], b: &[f32], m: usize, k: usize, n: usize) -> Vec<f32> {
     if k == 0 {
         return vec![0.0; m * n];
     }
+    // Transpose B [k, n] -> [n, k] so it can serve as Linear weights.
     let mut bt = vec![0.0f32; n * k];
     for col in 0..n {
         for row in 0..k {
             bt[col * k + row] = b[row * n + col];
         }
     }
-    let bytes = unsafe { std::slice::from_raw_parts(bt.as_ptr().cast::<u8>(), bt.len() * 4) };
-    let proj = Projection { weights: bytes, rows: n, bias: None };
-    if let Some(mut out) = linear_group(std::slice::from_ref(&proj), 0, a, k) {
-        return out.pop().unwrap();
-    }
     let mut out = vec![0.0f32; m * n];
-    for i in 0..m {
-        let arow = &a[i * k..(i + 1) * k];
-        for j in 0..n {
-            let brow = &bt[j * k..(j + 1) * k];
-            out[i * n + j] = crate::compute::dot(arow, brow);
-        }
-    }
+    matmul_bt(a, &bt, &mut out, m, k, n);
     out
 }
 
@@ -478,6 +497,28 @@ pub fn linear_group(
 
 #[cfg(all(test, target_arch = "x86_64"))]
 mod tests {
+    #[test]
+    fn matmul_bt_matches_scalar() {
+        if crate::cpu_kernels::isa() == "scalar" { return; }
+        let (m, k, n) = (7usize, 13usize, 11usize);
+        let a: Vec<f32> = (0..m * k).map(|i| (i % 17) as f32 / 9.0 - 1.0).collect();
+        // bt rows are the second matrix in transposed layout: bt[j, k]
+        let bt: Vec<f32> = (0..n * k).map(|i| (i % 23) as f32 / 11.0 - 1.0).collect();
+        let mut out = vec![0.0f32; m * n];
+        super::matmul_bt(&a, &bt, &mut out, m, k, n);
+        for i in 0..m {
+            for j in 0..n {
+                let want: f32 = (0..k).map(|t| a[i * k + t] * bt[j * k + t]).sum();
+                assert!((out[i * n + j] - want).abs() < 1e-4, "({i},{j}) got {} want {want}", out[i * n + j]);
+            }
+        }
+        // matmul (transposing entry) must agree on the same numbers with b[k, n] = bt^T.
+        let mut b = vec![0.0f32; k * n];
+        for j in 0..n { for t in 0..k { b[t * n + j] = bt[j * k + t]; } }
+        let out2 = super::matmul(&a, &b, m, k, n);
+        for i in 0..m * n { assert!((out[i] - out2[i]).abs() < 1e-4, "index {i}: {} vs {}", out[i], out2[i]); }
+    }
+
     use super::*;
 
     // One dispatch over four-row panels must give every token the bits of a single-token call, including

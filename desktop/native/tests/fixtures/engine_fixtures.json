@@ -608,7 +608,7 @@
   },
   {
    "title": "Compress resting state (StateTier)",
-   "desc": "Keep active sequence states exact (FP32) while compressing idle snapshots to INT8 on RAM (~3-4x more cached conversations).",
+   "desc": "Keeps the idle copies rounded to 8 bits, so 3 to 4 times as many fit. An answer that continues from a rounded copy can differ from one that read the whole conversation. Off (the default): the copies are exact.",
    "id": "engStateTier"
   },
   {

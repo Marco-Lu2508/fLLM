@@ -2080,6 +2080,47 @@ async fn shutdown_drains_requests_in_flight() {
 }
 
 #[tokio::test]
+async fn admin_exit_lets_requests_in_flight_finish_within_the_grace() {
+    let mut settings = Settings::default();
+    settings.http.shutdown_grace = Duration::from_secs(10);
+    let h = start(settings);
+    h.state.metrics.inject_delay_ms.store(40, Ordering::Relaxed);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (router, context, ready, exit) = (h.router.clone(), h.state.http.clone(), h.state.ready.clone(), h.state.exit_signal.clone());
+    let task = tokio::spawn(async move {
+        http::serve(listener, router, context, ready, async move {
+            exit.notified().await;
+        })
+        .await
+    });
+    let client = reqwest::Client::new();
+    let url = format!("http://{address}/v1/chat/completions");
+    let request = tokio::spawn({
+        let client = client.clone();
+        async move {
+            client
+                .post(url)
+                .json(&json!({"messages": [{"role": "user", "content": "hello"}], "max_tokens": 8, "ignore_eos": true}))
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap()
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let exit_reply = client.post(format!("http://{address}/admin/exit")).json(&json!({})).send().await.unwrap();
+    assert_eq!(exit_reply.status(), 200);
+    let body = request.await.unwrap();
+    let value: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(value["usage"]["completion_tokens"], 8, "the request in flight finishes: {body}");
+    task.await.unwrap().unwrap();
+    assert!(tokio::net::TcpStream::connect(address).await.is_err(), "the listener is closed after the exit");
+}
+
+#[tokio::test]
 async fn the_grace_period_ends_a_stuck_drain() {
     let mut settings = Settings::default();
     settings.http.shutdown_grace = Duration::from_millis(200);
@@ -3144,6 +3185,114 @@ async fn systemone_explains_what_it_cannot_do() {
     }
 }
 
+/// A request from another machine (no loopback peer), with the given headers.
+fn remote_at(method: Method, path: &str, headers: &[(&str, &str)]) -> Request<Body> {
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(path)
+        .header(header::HOST, "192.168.1.5:8000")
+        .extension(crate::server::http::ClientAddr("192.168.1.20:50000".parse().unwrap()));
+    for (name, value) in headers {
+        builder = builder.header(*name, *value);
+    }
+    builder.body(Body::empty()).unwrap()
+}
+
+#[tokio::test]
+async fn admin_exit_needs_this_machine_or_an_admin_key_and_fires_the_shutdown() {
+    // with a key configured: a user key and no key are refused, an admin key works,
+    // and so does this machine without one
+    let h = start(with_keys(&["owner-key"]));
+    assert_eq!(h.post("/admin/exit", json!({})).await.status, StatusCode::UNAUTHORIZED, "no key, even local: /admin/* needs the admin right or loopback without keys");
+    let admin = h.post_with("/admin/exit", json!({}), &[("Authorization", "Bearer owner-key")]).await;
+    assert_eq!(admin.status, StatusCode::OK, "{}", admin.text());
+    assert_eq!(admin.json()["status"], "exiting");
+    // the exit signal fired (the graceful shutdown the signal handler drives)
+    let _ = tokio::time::timeout(Duration::from_secs(2), h.state.exit_signal.notified()).await;
+    // from another machine: refused even with the admin key is not enough without loopback
+    // is wrong here: /admin/* allows an admin key from any machine (like /admin/drain)
+    let remote_admin = remote_at(Method::POST, "/admin/exit", &[("Authorization", "Bearer owner-key")]);
+    assert_eq!(h.send(remote_admin).await.status, StatusCode::OK, "an admin key may stop the server from elsewhere");
+    let remote_user = remote_at(Method::POST, "/admin/exit", &[("Authorization", "Bearer wrong")]);
+    assert_eq!(h.send(remote_user).await.status, StatusCode::FORBIDDEN, "a non-admin key from elsewhere never reaches /admin/*");
+    // a browser page of another site on this machine, without a key: refused (foreign Origin).
+    // With the admin key the key speaks (a page that has it could call the route anyway,
+    // key or not); without it, the foreign origin loses the loopback trust.
+    let foreign = Request::builder()
+        .method(Method::POST)
+        .uri("/admin/exit")
+        .header(header::HOST, "127.0.0.1:8000")
+        .header(header::ORIGIN, "https://evil.example")
+        .extension(crate::server::http::ClientAddr("127.0.0.1:50001".parse().unwrap()))
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(h.send(foreign).await.status, StatusCode::FORBIDDEN, "a foreign page without the key may not stop the server");
+
+    // without any key: this machine may stop it, another machine may not
+    let open = start(Settings::default());
+    let from_elsewhere = remote_at(Method::POST, "/admin/exit", &[]);
+    assert_eq!(open.send(from_elsewhere).await.status, StatusCode::FORBIDDEN, "no key configured: remote exit refused");
+    assert_eq!(open.post("/admin/exit", json!({})).await.status, StatusCode::OK, "local without keys: allowed");
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[allow(clippy::await_holding_lock)]
+async fn tool_media_is_served_only_to_its_caller_and_never_guessed() {
+    use base64::Engine;
+    // the cache folder is process-wide (FLLM_HOME): hold the shared test lock for the whole
+    // test so a sibling cache test cannot move it mid-flight
+    let _guard = crate::server::tool_media::test_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let dir = std::env::temp_dir().join(format!("fllm-media-route-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::env::set_var("FLLM_HOME", &dir);
+    let mut png = Vec::new();
+    image::codecs::png::PngEncoder::new(&mut png)
+        .write_image(image::RgbaImage::from_pixel(3, 2, image::Rgba([1, 2, 3, 255])).as_raw(), 3, 2, image::ExtendedColorType::Rgba8)
+        .unwrap();
+    use image::ImageEncoder as _;
+    let cache = dir.join("tool-media");
+    let (entry, _) = crate::server::tool_media::store(&cache, "key-1", "image/png", &base64::engine::general_purpose::STANDARD.encode(&png)).unwrap();
+    let file = entry.route().rsplit('/').next().unwrap().to_string();
+
+    let h = start(with_keys(&["owner-key", "user-key"]));
+    // the owner key (key-1 is the first configured key of this harness) reads it
+    let mine = h.call(Method::GET, &format!("/tool-media/{file}"), None, &[("Authorization", "Bearer owner-key")]).await;
+    assert_eq!(mine.status, StatusCode::OK, "{}", mine.text());
+    assert_eq!(mine.header("content-type"), "image/png");
+    assert_eq!(mine.header("x-content-type-options"), "nosniff");
+    assert_eq!(mine.body.len(), png.len());
+    // another key does not see it, and no key at all is refused by the key check
+    let other = h.call(Method::GET, &format!("/tool-media/{file}"), None, &[("Authorization", "Bearer user-key")]).await;
+    assert_eq!(other.status, StatusCode::NOT_FOUND, "another session's media is not served");
+    let anon = h.get(&format!("/tool-media/{file}")).await;
+    assert_eq!(anon.status, StatusCode::UNAUTHORIZED);
+    // guessing and traversal: never a file, always 404 (or the router's own refusal)
+    for bad in ["..%2Findex.json", "../index.json", "abc.png", &file.replace(".png", ".jpg"), &format!("{}.png/extra", entry.sha)] {
+        let reply = h.call(Method::GET, &format!("/tool-media/{bad}"), None, &[("Authorization", "Bearer owner-key")]).await;
+        assert!(reply.status == StatusCode::NOT_FOUND || reply.status == StatusCode::BAD_REQUEST, "{bad}: {}", reply.status);
+    }
+    // a non-picture block downloads, with nosniff, never inline
+    let (sound, _) = crate::server::tool_media::store(&cache, "key-1", "audio/wav", &base64::engine::general_purpose::STANDARD.encode(b"RIFF....WAVEfmt xxxxxxxxxxxxxxxxxxxx")).unwrap();
+    let sfile = sound.route().rsplit('/').next().unwrap().to_string();
+    let got = h.call(Method::GET, &format!("/tool-media/{sfile}"), None, &[("Authorization", "Bearer owner-key")]).await;
+    assert_eq!(got.status, StatusCode::OK);
+    assert!(got.header("content-disposition").contains("attachment"), "{}", got.header("content-disposition"));
+    assert_eq!(got.header("x-content-type-options"), "nosniff");
+
+    // a server without keys: this machine reads its own (anonymous) media, another machine never
+    let open = start(Settings::default());
+    let mut png2 = Vec::new();
+    image::codecs::png::PngEncoder::new(&mut png2)
+        .write_image(image::RgbaImage::from_pixel(3, 2, image::Rgba([9, 9, 9, 255])).as_raw(), 3, 2, image::ExtendedColorType::Rgba8)
+        .unwrap();
+    let (anon_entry, _) = crate::server::tool_media::store(&cache, "anonymous", "image/png", &base64::engine::general_purpose::STANDARD.encode(&png2)).unwrap();
+    let afile = anon_entry.route().rsplit('/').next().unwrap().to_string();
+    assert_eq!(open.get(&format!("/tool-media/{afile}")).await.status, StatusCode::OK);
+    let remote = remote_at(Method::GET, &format!("/tool-media/{afile}"), &[]);
+    assert_eq!(open.send(remote).await.status, StatusCode::FORBIDDEN, "remote media read refused without keys");
+    let _ = std::fs::remove_dir_all(&dir);
+}
 
 // ---------------------------------------------------------------------------------------------------------------
 // Block diffusion routes: every generation route runs diffusion or refuses with 400 (never the

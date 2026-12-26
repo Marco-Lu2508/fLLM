@@ -267,13 +267,11 @@ mod x86 {
             p = _mm256_fmadd_ps(p, t, _mm256_set1_ps(-0.28449672));
             p = _mm256_fmadd_ps(p, t, _mm256_set1_ps(0.2548296));
             p = _mm256_mul_ps(p, t);
-            let e = exp(_mm256_mul_ps(_mm256_set1_ps(-1.0), _mm256_mul_ps(a, a)));
+            let e = exp(_mm256_xor_ps(_mm256_set1_ps(-0.0), _mm256_mul_ps(a, a)));
             let erf_abs = _mm256_sub_ps(one, _mm256_mul_ps(p, e));
-            // copysign(z): sign bit of z times the magnitude of erf_abs,
-            // one blend through the z < 0 mask.
-            let neg = _mm256_cmp_ps(z, _mm256_setzero_ps(), _CMP_LT_OQ);
-            let signed = _mm256_mul_ps(erf_abs, _mm256_blendv_ps(one, _mm256_set1_ps(-1.0), neg));
-            let erf = _mm256_blendv_ps(erf_abs, signed, neg);
+            // The sign of `z` on the magnitude of the error function:
+            // sign-bit logic (keep the sign bit of z, magnitude of erf).
+            let erf = _mm256_or_ps(erf_abs, _mm256_and_ps(_mm256_set1_ps(-0.0), z));
             let y = _mm256_mul_ps(half, _mm256_mul_ps(x, _mm256_add_ps(one, erf)));
             _mm256_storeu_ps(values.as_mut_ptr().add(j), y);
         }

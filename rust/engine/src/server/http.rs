@@ -250,6 +250,9 @@ fn is_agent_config_path(path: &str) -> bool {
 fn is_personal_path(path: &str) -> bool {
     path.starts_with("/api/studio/sessions/")
         || ["/api/studio/skills", "/api/studio/schedule", "/api/studio/learn"].iter().any(|p| path == *p || path.strip_prefix(p).is_some_and(|rest| rest.starts_with('/')))
+        // the pictures, sound and files of MCP tool results are one session's media: served only
+        // to their own caller (the key check in `media_file`), and never to another machine
+        || path.starts_with("/tool-media/")
 }
 
 /// The Studio routes that change something (settings, model downloads and deletions, API keys) are
@@ -301,6 +304,11 @@ pub fn studio_admin_blocked_for(
         || path == "/api/studio/memory";
     // the list of changes names files of the workspace, so even this read stays on this machine
     let reads_workspace = path == "/api/studio/fs/browse" || path == "/api/studio/models/inspect" || path == "/api/studio/agent/changes" || path.starts_with("/api/studio/agent/computer") || path == "/api/studio/agent/browser" || path.starts_with("/api/studio/agent/browser/") || is_providers_path(path) || is_personal_path(path) || is_agent_config_path(path) || path == "/api/studio/memory" || path == "/api/studio/npu/amd";
+    // the media cache route is not under /api/studio/, so the early return below must not
+    // exempt it: it carries one session's pictures and sound, this machine only
+    if path.starts_with("/tool-media/") {
+        return !local_browser_request(peer, headers);
+    }
     if (auth_required && !agent)
         || !path.starts_with("/api/studio/")
         || (matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS) && !reads_workspace)

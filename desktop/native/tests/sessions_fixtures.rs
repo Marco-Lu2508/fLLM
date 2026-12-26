@@ -30,6 +30,7 @@ fn saved_of(item: &Value) -> Saved {
             children: item["children"].as_array().map(|c| c.iter().map(saved_of).collect()).unwrap_or_default(),
             agent: None,
             gone: false,
+            media: Vec::new(),
         },
     }
 }

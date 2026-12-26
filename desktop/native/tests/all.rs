@@ -83,6 +83,8 @@ mod logs_window;
 mod look_window;
 #[path = "math_window.rs"]
 mod math_window;
+#[path = "mcp_media_window.rs"]
+mod mcp_media_window;
 #[path = "mcp_window.rs"]
 mod mcp_window;
 #[path = "minimized.rs"]

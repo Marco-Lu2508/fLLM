@@ -1,0 +1,7 @@
+{
+ "model_type": "extractor",
+ "counting_layer": "count_lstm_v2",
+ "max_width": 8,
+ "model_name": "tiny",
+ "token_pooling": "first"
+}
