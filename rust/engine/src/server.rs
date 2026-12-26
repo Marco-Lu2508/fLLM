@@ -659,6 +659,7 @@ fn build(runtime: &InferenceRuntime, tokenizer: TokenizerBundle, config: ServerC
         .route("/api/studio/status", get(api::studio::status))
         .route("/api/studio/config", post(api::studio::update_config))
         .route("/api/studio/hardware", get(api::studio::hardware))
+        .route("/api/studio/plan", post(api::studio::plan))
         .route("/api/studio/npu", get(api::npu::state))
         .route("/api/studio/npu/setup", post(api::npu::start_setup).delete(api::npu::remove_runtime))
         .route("/api/studio/npu/amd", get(api::amd_npu::state).post(api::amd_npu::action))

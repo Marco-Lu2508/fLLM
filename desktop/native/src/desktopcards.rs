@@ -45,8 +45,8 @@ pub struct DesktopPane {
     pub release: Option<crate::updates::Release>,
     /// The unpacked new version that waits for the restart.
     pub stage: Option<std::path::PathBuf>,
-    /// The pending update this version replaced (shown with its *Roll back* button until the
-    /// update is committed at a healthy start).
+    /// The pending update this version replaced (shown with its *Roll back* button for this
+    /// run; the next healthy start keeps the update by itself).
     pub pending: Option<crate::selfupdate::Pending>,
     /// What the engine says of its build (`build_info`), for the kind of bundle an update fetches.
     pub build_info: String,
@@ -105,9 +105,10 @@ impl DesktopPane {
         self.file.with_file_name("update")
     }
 
-    /// The folder the app itself lives in (where an update's journal sits).
+    /// The folder that holds an update's journal (`selfupdate::install_folder`: beside a
+    /// macOS bundle, the exe's folder elsewhere -- the one place every caller asks).
     pub fn install_dir(&self) -> Option<std::path::PathBuf> {
-        std::env::current_exe().ok().and_then(|p| p.parent().map(std::path::Path::to_path_buf))
+        std::env::current_exe().ok().map(|p| crate::selfupdate::install_folder(&p))
     }
 
     /// The build of this installation: the marker of its bundle, else what the engine says.
@@ -269,8 +270,8 @@ impl DesktopPane {
             DkMsg::Rollback => Task::done(Message::UpdateRollback),
             DkMsg::KeepVersion => {
                 if let Some(install) = self.install_dir() {
-                    if let Some(p) = crate::selfupdate::pending(&install) {
-                        let _ = crate::selfupdate::commit(&install, &p);
+                    if crate::selfupdate::pending(&install).is_some() {
+                        let _ = crate::selfupdate::commit(&install);
                     }
                 }
                 self.pending = None;
@@ -351,7 +352,7 @@ pub fn view<'a>(t: Tokens, pane: &'a DesktopPane, log_folder: String) -> Element
     if ready {
         update_actions = update_actions.push(button(text("Restart to update").size(12)).on_press(Message::Dk(DkMsg::UpdateRestart)).padding([4, 10]).style(theme::primary_button(t)));
     }
-    if let Some(p) = &pane.pending {
+    if pane.pending.is_some() {
         update_actions = update_actions
             .push(
                 button(text("Roll back").size(12))
@@ -365,7 +366,6 @@ pub fn view<'a>(t: Tokens, pane: &'a DesktopPane, log_folder: String) -> Element
                     .padding([4, 10])
                     .style(theme::ghost_button(t)),
             );
-        let _ = p;
     }
     if pane.release.is_some() && !ready {
         update_actions = update_actions.push(button(text("Open the download page").size(12)).on_press(Message::Dk(DkMsg::UpdateOpen)).padding([4, 10]).style(theme::ghost_button(t)));

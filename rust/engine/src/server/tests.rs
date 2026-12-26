@@ -2980,7 +2980,8 @@ async fn tool_media_is_served_only_to_its_caller_and_never_guessed() {
         .write_image(image::RgbaImage::from_pixel(3, 2, image::Rgba([1, 2, 3, 255])).as_raw(), 3, 2, image::ExtendedColorType::Rgba8)
         .unwrap();
     use image::ImageEncoder as _;
-    let (entry, _) = crate::server::tool_media::store("key-1", "image/png", &base64::engine::general_purpose::STANDARD.encode(&png)).unwrap();
+    let cache = dir.join("tool-media");
+    let (entry, _) = crate::server::tool_media::store(&cache, "key-1", "image/png", &base64::engine::general_purpose::STANDARD.encode(&png)).unwrap();
     let file = entry.route().rsplit('/').next().unwrap().to_string();
 
     let h = start(with_keys(&["owner-key", "user-key"]));
@@ -3001,7 +3002,7 @@ async fn tool_media_is_served_only_to_its_caller_and_never_guessed() {
         assert!(reply.status == StatusCode::NOT_FOUND || reply.status == StatusCode::BAD_REQUEST, "{bad}: {}", reply.status);
     }
     // a non-picture block downloads, with nosniff, never inline
-    let (sound, _) = crate::server::tool_media::store("key-1", "audio/wav", &base64::engine::general_purpose::STANDARD.encode(b"RIFF....WAVEfmt xxxxxxxxxxxxxxxxxxxx")).unwrap();
+    let (sound, _) = crate::server::tool_media::store(&cache, "key-1", "audio/wav", &base64::engine::general_purpose::STANDARD.encode(b"RIFF....WAVEfmt xxxxxxxxxxxxxxxxxxxx")).unwrap();
     let sfile = sound.route().rsplit('/').next().unwrap().to_string();
     let got = h.call(Method::GET, &format!("/tool-media/{sfile}"), None, &[("Authorization", "Bearer owner-key")]).await;
     assert_eq!(got.status, StatusCode::OK);
@@ -3014,7 +3015,7 @@ async fn tool_media_is_served_only_to_its_caller_and_never_guessed() {
     image::codecs::png::PngEncoder::new(&mut png2)
         .write_image(image::RgbaImage::from_pixel(3, 2, image::Rgba([9, 9, 9, 255])).as_raw(), 3, 2, image::ExtendedColorType::Rgba8)
         .unwrap();
-    let (anon_entry, _) = crate::server::tool_media::store("anonymous", "image/png", &base64::engine::general_purpose::STANDARD.encode(&png2)).unwrap();
+    let (anon_entry, _) = crate::server::tool_media::store(&cache, "anonymous", "image/png", &base64::engine::general_purpose::STANDARD.encode(&png2)).unwrap();
     let afile = anon_entry.route().rsplit('/').next().unwrap().to_string();
     assert_eq!(open.get(&format!("/tool-media/{afile}")).await.status, StatusCode::OK);
     let remote = remote_at(Method::GET, &format!("/tool-media/{afile}"), &[]);

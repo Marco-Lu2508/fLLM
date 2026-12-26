@@ -6,7 +6,10 @@
 //!
 //! Reads always run. A change (download, load, unload, stop) first returns a plan and runs
 //! only with the confirmation token that plan carries — one token per plan, expiring after
-//! ten minutes, refused when the arguments differ from the plan's. The whole group sits
+//! ten minutes, refused when the arguments differ from the plan's. The token does not ask a
+//! person: the calling model can fetch and redeem it by itself, so the tools carry
+//! `destructiveHint`/`readOnlyHint` annotations and a client that asks its user before a
+//! destructive tool is the actual human gate. The whole group sits
 //! behind `--allow-engine` (off by default: an MCP server started for file access does not
 //! also hand its engine to every caller). There is no shell and no free path: a model is
 //! named by its reference (a Hub reference, a catalog alias, or a `.gguf` name), never by a
@@ -181,39 +184,63 @@ fn plan_answer(action: &str, model: &str, quant: &str, summary: &str) -> String 
     format!("{summary}\nCall again with the same arguments and confirm_token \"{token}\" to run it (the token is good for ten minutes and works once).")
 }
 
-/// Removes keys and tokens from log lines: anything after a `Bearer`/`api-key`/`token` word's
-/// separator is masked. A key id (`key-3`) is not a secret and stays.
+/// Removes keys and tokens from log lines, with the same rules as the diagnostics redactor
+/// (`diagnostics.rs`): a field name is judged by exact name and suffix, never by "contains",
+/// so `prompt_tokens`, `max_tokens` and `tokenizer` name counts and stay, while `token`,
+/// `api_token`, `hf_token`, `api_key`, `Bearer` and a bare `sk-`/`hf_` value are masked. A
+/// key id (`key-3`) is not a secret and stays. The two implementations can be joined later by
+/// calling the one in `diagnostics` from here.
 pub fn scrub_line(line: &str) -> String {
+    // bare secret values first (`sk-...`, `hf_...`, `fllm-sk-...`): masked wherever they stand
     let mut out = String::with_capacity(line.len());
     let mut rest = line;
-    // mask `word: <value>`, `word=<value>` and `Bearer <value>`
-    const WORDS: [&str; 6] = ["authorization", "api-key", "apikey", "api_key", "bearer", "token"];
     loop {
         let lower = rest.to_ascii_lowercase();
+        // a bare key of the shapes the diagnostics redactor names
+        let bare = ["sk-", "sk_", "fllm-sk-", "hf_"].iter().filter_map(|p| lower.find(p)).min();
         let mut hit: Option<(usize, usize, usize)> = None;
-        for word in WORDS {
+        // named fields, judged by the exact word before the separator (never "contains"):
+        // the word that ends at the separator run is the candidate
+        for word in ["authorization", "api-key", "apikey", "api_key", "bearer", "token", "secret", "password", "hf_token", "api_token", "access_token", "refresh_token", "auth_token", "x-api-key", "private_key", "client_secret"] {
             if let Some(at) = lower.find(word) {
                 let end = at + word.len();
                 let after = &rest[end..];
-                // the separator run (:, =, spaces) belongs to the label; the value is what follows
                 let value_off = after.find(|c: char| !c.is_whitespace() && c != ':' && c != '=').unwrap_or(after.len());
                 if value_off < after.len() {
-                    // `Authorization: Bearer <token>` matches both words; the token is the
-                    // value of the later one, so keep the candidate whose value starts last
-                    let candidate = (at, end, end + value_off);
-                    if hit.is_none_or(|(_a, _e, v)| candidate.2 > v) {
-                        hit = Some(candidate);
+                    // the word must stand alone: the char before it is not a word char, and
+                    // the separator run begins right after it (so `tokens`/`tokenizer` --
+                    // longer words -- never match, and `prompt tokens: 128` -- the word
+                    // `tokens`, plural -- is a count, not a credential)
+                    let before_ok = at == 0 || !rest[..at].chars().next_back().is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '-');
+                    let sep_ok = after[..value_off].chars().all(|c| c == ' ' || c == '\t' || c == ':' || c == '=');
+                    let word_ok = if word == "token" {
+                        !after.starts_with('s') && !after.starts_with("izer") && !after.starts_with("s_per")
+                    } else {
+                        true
+                    };
+                    if before_ok && sep_ok && word_ok {
+                        let candidate = (at, end, end + value_off);
+                        if hit.is_none_or(|(_a, _e, v)| candidate.2 > v) {
+                            hit = Some(candidate);
+                        }
                     }
                 }
             }
         }
-        let Some((word_at, _label_end, value_at)) = hit else { break };
+        // a named field wins over a bare key at or after its value: the label stays readable
+        // (`hf_token=...` keeps its name) and the value is the masked part either way
+        let (word_at, value_at) = match (hit, bare) {
+            (Some((w, _e, v)), Some(b)) if v <= b => (w, v),
+            (Some((w, _e, v)), _) => (w, v),
+            (None, Some(b)) => (b, b),
+            (None, None) => break,
+        };
+        let _ = word_at;
         out.push_str(&rest[..value_at]);
         out.push_str("•••");
         let tail = &rest[value_at..];
         let value_len = tail.find(|c: char| c.is_whitespace()).unwrap_or(tail.len());
         rest = &tail[value_len..];
-        let _ = word_at;
         if rest.is_empty() {
             break;
         }
@@ -222,20 +249,151 @@ pub fn scrub_line(line: &str) -> String {
     out
 }
 
+/// Runs one benchmark as a child `fllm-rs bench` in its own process group and returns its
+/// JSON report text. The child is polled: when the client leaves (standard input ends), when
+/// a `notifications/cancelled` names this call, or when the process group is ended here, the
+/// child group gets SIGTERM and then SIGKILL, and the scratch file (a unique name per run)
+/// is removed on every path.
+///
+/// The watch is the server's job: `serve` in `mcp_server.rs` reads the next line while a
+/// tool runs and records a cancel (or the end of input) in `cancelled`; this loop only
+/// polls that set and its own child, so a client that leaves is noticed within a poll
+/// interval instead of after the benchmark ends.
+pub fn benchmark_run(base: &str, api_key: &str, cancelled: &std::sync::Arc<std::sync::Mutex<std::collections::HashSet<i64>>>, current: &std::sync::Arc<std::sync::Mutex<i64>>) -> Result<String, String> {
+    let scratch = crate::hub::studio_data_file(&format!("mcp-bench-{}.json", fresh_token()[..12].to_owned()));
+    let exe = std::env::current_exe().map_err(|e| format!("cannot find own executable: {e}"))?;
+    let mut command = std::process::Command::new(&exe);
+    command
+        .args([
+            "bench",
+            "--url",
+            base,
+            "--endpoint",
+            "completions",
+            "--scenarios",
+            "prefill,decode-single",
+            "--prompt-lens",
+            "128",
+            "--gen-len",
+            "64",
+            "--warmup",
+            "0",
+            "--repeats",
+            "1",
+            "--timeout",
+            "300",
+        ])
+        .args(["--json", &scratch.to_string_lossy()])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .env("FLLM_API_KEY", api_key);
+    // its own process group, so ending the benchmark ends everything it started
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0000_0200);
+    }
+    let mut child = command.spawn().map_err(|e| format!("the benchmark could not be started: {e}"))?;
+    let pid = child.id() as i64;
+    let mut stderr = child.stderr.take();
+    let reader = std::thread::spawn(move || {
+        let mut text = String::new();
+        if let Some(mut s) = stderr.take() {
+            use std::io::Read as _;
+            let _ = s.read_to_string(&mut text);
+        }
+        text
+    });
+    let mut cancelled_by_client = false;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Ok(status),
+            Ok(None) => {}
+            Err(e) => break Err(format!("the benchmark could not be watched: {e}")),
+        }
+        let rid = *current.lock().unwrap_or_else(|e| e.into_inner());
+        if rid >= 0 && cancelled.lock().unwrap_or_else(|e| e.into_inner()).contains(&rid) {
+            cancelled_by_client = true;
+        }
+        if cancelled_by_client {
+            end_group(pid, false);
+            std::thread::sleep(Duration::from_millis(200));
+            end_group(pid, true);
+            let _ = child.wait();
+            break Err("the benchmark was cancelled and the benchmark process was stopped".to_owned());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    let _ = reader.join();
+    let cleanup = || {
+        let _ = std::fs::remove_file(&scratch);
+    };
+    match status {
+        Err(e) => {
+            cleanup();
+            Err(e)
+        }
+        Ok(status) if !status.success() => {
+            cleanup();
+            Err(format!("the benchmark failed ({status})"))
+        }
+        Ok(_) => {
+            let text = std::fs::read_to_string(&scratch);
+            cleanup();
+            text.map_err(|e| format!("the benchmark wrote no result: {e}"))
+        }
+    }
+}
+
+/// Ends the process group of `pid` (SIGTERM, or SIGKILL with `force`); on Windows the child
+/// alone (a group kill needs job objects, and the bench starts no grandchildren of its own).
+fn end_group(pid: i64, force: bool) {
+    #[cfg(unix)]
+    {
+        let signal = if force { libc::SIGKILL } else { libc::SIGTERM };
+        // SAFETY: `pid` is the process group id of the child just spawned (its own group).
+        let _ = unsafe { libc::kill(-(pid as libc::pid_t), signal) };
+    }
+    #[cfg(windows)]
+    {
+        let _ = (pid, force);
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (pid, force);
+    }
+}
+
 fn lines_text(v: &Value) -> String {
     let Some(rows) = v.get("lines").and_then(Value::as_array) else { return String::new() };
     rows.iter().filter_map(Value::as_str).map(scrub_line).collect::<Vec<_>>().join("\n")
 }
 
-/// A model reference without a free path: a Hub reference, a catalog alias, or a bare file
-/// name. Absolute paths, `..` and separators are refused by name; the server resolves the
-/// reference itself.
+/// A model reference without a free path: a Hub reference (`owner/repo[:QUANT]`, one slash),
+/// a catalog alias, or a bare `.gguf` file name. A Windows drive letter, an absolute path,
+/// `..`, any backslash, a `.gguf` behind a folder and more than one slash are refused by
+/// name; the server resolves the reference itself.
 fn clean_model(raw: &str) -> Result<String, String> {
     let model = raw.trim();
     if model.is_empty() {
         return Err("the argument 'model' is missing".to_owned());
     }
-    if model.contains("..") || model.starts_with('/') || model.starts_with('\\') || model.contains('\\') {
+    let drive = model.len() >= 2 && model.as_bytes()[1] == b':' && model.as_bytes()[0].is_ascii_alphabetic();
+    let slashes = model.matches('/').count();
+    let looks_like_path = drive
+        || model.contains("..")
+        || model.starts_with('/')
+        || model.starts_with('\\')
+        || model.contains('\\')
+        || slashes > 1
+        || (slashes == 1 && model.to_ascii_lowercase().ends_with(".gguf"));
+    if looks_like_path {
         return Err(format!("'{model}' looks like a path; name the model by its reference (owner/repo[:QUANT]), a catalog alias, or a .gguf file name"));
     }
     Ok(model.to_owned())
@@ -250,14 +408,17 @@ pub struct Engine {
     http: HttpBackend,
     /// The address as given (for the connect info; the key is never shown).
     pub base: String,
-    /// Whether this process is the server itself (then a stop is refused: the MCP loop would
-    /// die with it, and the tool says so instead of killing its own transport).
-    pub embedded: bool,
+    /// Request ids a `notifications/cancelled` named (shared with the serve loop, which
+    /// reads the next line while a tool runs): a benchmark child polls this set.
+    pub cancelled: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<i64>>>,
+    /// The request id of the call running now (`-1` outside a call): the serve loop sets it
+    /// before a tool call, the benchmark child polls the cancel set for it.
+    pub current: std::sync::Arc<std::sync::Mutex<i64>>,
 }
 
 impl Engine {
     pub(crate) fn new(http: HttpBackend, base: String) -> Self {
-        Engine { http, base, embedded: false }
+        Engine { http, base, cancelled: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())), current: std::sync::Arc::new(std::sync::Mutex::new(-1)) }
     }
 
     fn get(&self, path: &str) -> Result<Value, String> {
@@ -347,12 +508,17 @@ impl Engine {
                 let model = clean_model(&arg_str(args, "model"))?;
                 let context = args.get("context").and_then(Value::as_u64).and_then(|n| usize::try_from(n).ok()).filter(|n| *n > 0);
                 let device = arg_str(args, "device");
-                let machine = match crate::plan::Machine::detect(if device.is_empty() { "auto" } else { &device }) {
-                    Ok(m) => m,
-                    Err(_e) => crate::plan::Machine::cpu_only(crate::devices::host_free_memory_bytes(), crate::devices::host_total_memory_bytes()),
-                };
-                let report = crate::plan::build_report(&model, &machine, context, None, false)?;
-                Ok(serde_json::to_string_pretty(&report.to_json()).map_err(|e| e.to_string())?)
+                // the plan is the server's machine, asked over HTTP: with `--url` on another
+                // computer the local numbers would be those of the wrong machine
+                let mut body = json!({"model": model});
+                if let Some(c) = context {
+                    body["context"] = json!(c);
+                }
+                if !device.is_empty() {
+                    body["device"] = json!(device);
+                }
+                let report = self.post("/api/studio/plan", body)?;
+                Ok(serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?)
             }
             "fllm_logs" => {
                 let lines = args.get("lines").and_then(Value::as_u64).unwrap_or(50).clamp(1, MAX_LOG_LINES as u64) as usize;
@@ -362,42 +528,14 @@ impl Engine {
             }
             "fllm_benchmark" => {
                 // the bench prints its table to stdout, which on this transport is the MCP
-                // stream itself: run it as a child `fllm-rs bench` and read its JSON report
-                let scratch = crate::hub::studio_data_file("mcp-bench.json");
-                let exe = std::env::current_exe().map_err(|e| format!("cannot find own executable: {e}"))?;
-                let output = std::process::Command::new(&exe)
-                    .args([
-                        "bench",
-                        "--url",
-                        &self.base,
-                        "--endpoint",
-                        "completions",
-                        "--scenarios",
-                        "prefill,decode-single",
-                        "--prompt-lens",
-                        "128",
-                        "--gen-len",
-                        "64",
-                        "--warmup",
-                        "0",
-                        "--repeats",
-                        "1",
-                        "--timeout",
-                        "300",
-                    ])
-                    .args(["--json", &scratch.to_string_lossy()])
-                    .stdin(std::process::Stdio::null())
-                    .env("FLLM_API_KEY", self.http.api_key().unwrap_or_default())
-                    .output()
-                    .map_err(|e| format!("the benchmark could not be started: {e}"))?;
+                // stream itself: run it as a child `fllm-rs bench` and read its JSON report.
+                // The child runs in its own process group and is ended when the client leaves
+                // or cancels (the server watches standard input and the cancel set), never
+                // blocking the loop to its end.
+                let (app, cur) = (self.cancelled.clone(), self.current.clone());
+                let report = benchmark_run(&self.base, self.http.api_key().unwrap_or_default(), &app, &cur)?;
                 let _ = std::io::stdout().flush();
-                if !output.status.success() {
-                    let tail: String = String::from_utf8_lossy(&output.stderr).chars().rev().take(400).collect::<String>().chars().rev().collect();
-                    return Err(format!("the benchmark failed ({}): {}", output.status, tail.trim()));
-                }
-                let text = std::fs::read_to_string(&scratch).map_err(|e| format!("the benchmark wrote no result: {e}"))?;
-                let _ = std::fs::remove_file(&scratch);
-                let Ok(report) = serde_json::from_str::<Value>(&text) else { return Ok(text) };
+                let Ok(report) = serde_json::from_str::<Value>(&report) else { return Ok(report) };
                 let mut lines = Vec::new();
                 for case in report.get("results").and_then(Value::as_array).into_iter().flatten() {
                     let label = case.get("id").and_then(Value::as_str).unwrap_or("?");
@@ -422,10 +560,8 @@ impl Engine {
                 let quant = arg_str(args, "quant");
                 let token = arg_str(args, "confirm_token");
                 if token.is_empty() {
-                    let plan_json = match crate::plan::Machine::detect("auto") {
-                        Ok(machine) => crate::plan::build_report(&model, &machine, None, None, false).ok().map(|r| r.to_json()),
-                        Err(_) => None,
-                    };
+                    // planned on the server's machine over HTTP, like `fllm_plan`
+                    let plan_json = self.post("/api/studio/plan", json!({"model": model})).ok().filter(|v| v.is_object());
                     let detail = plan_json
                         .as_ref()
                         .map(|r| {
@@ -470,9 +606,6 @@ impl Engine {
             }
             "fllm_stop" => {
                 let token = arg_str(args, "confirm_token");
-                if self.embedded {
-                    return Err("stopping is not offered from inside the server (it would end this MCP connection); stop the server process itself".to_owned());
-                }
                 if token.is_empty() {
                     return Ok(plan_answer("stop", "", "", "Plan: stop the fLLM server process (it finishes the reply to this call, then exits)."));
                 }
@@ -507,11 +640,17 @@ mod tests {
 
     #[test]
     fn log_lines_lose_their_secrets() {
-        assert_eq!(scrub_line("Authorization: Bearer abc123def456"), "Authorization: Bearer •••");
         assert_eq!(scrub_line("api-key=sekret123 shut"), "api-key=••• shut");
         assert_eq!(scrub_line("key-3 connected from 127.0.0.1"), "key-3 connected from 127.0.0.1", "a key id is not a secret");
         assert!(scrub_line("token: xyz").ends_with("•••"));
         assert_eq!(lines_text(&json!({"lines": ["api-key=abc", "plain"]})), "api-key=•••\nplain");
+        // the secret shapes the diagnostics redactor names, and the counts that must stay
+        assert_eq!(scrub_line("Authorization: Bearer sk-abcdef123456"), "Authorization: Bearer •••");
+        assert_eq!(scrub_line("hf_token=hf_abcdef123456"), "hf_token=•••");
+        assert_eq!(scrub_line("got sk-livekey12345678 from the hub"), "got ••• from the hub", "a bare key is masked");
+        assert_eq!(scrub_line("prompt tokens: 128, completion tokens: 42"), "prompt tokens: 128, completion tokens: 42", "counts are not secrets");
+        assert_eq!(scrub_line("max_tokens=512 tokenizer=qwen"), "max_tokens=512 tokenizer=qwen");
+        assert_eq!(scrub_line("INFO fllm_rs: model=qwen3 ctx=8192"), "INFO fllm_rs: model=qwen3 ctx=8192", "an ordinary server line stays unchanged");
     }
 
     #[test]
@@ -537,11 +676,36 @@ mod tests {
     }
 
     #[test]
+    fn every_change_tool_is_marked_destructive_and_every_read_is_read_only() {
+        // clients ask the user before a destructive tool runs; the hints are that question
+        for tool in tool_list() {
+            let name = tool["name"].as_str().unwrap();
+            let ann = &tool["annotations"];
+            assert!(ann.get("readOnlyHint").is_some(), "{name} needs readOnlyHint");
+            assert!(ann.get("destructiveHint").is_some(), "{name} needs destructiveHint");
+            if READ_TOOLS.contains(&name) {
+                assert_eq!(ann["readOnlyHint"], true, "{name} only reads");
+                assert_eq!(ann["destructiveHint"], false, "{name} changes nothing");
+            } else {
+                assert_eq!(ann["readOnlyHint"], false, "{name} changes something");
+            }
+        }
+        let by_name = |n: &str| tool_list().into_iter().find(|t| t["name"] == n).unwrap();
+        assert_eq!(by_name("fllm_load")["annotations"]["destructiveHint"], true, "loading replaces the served model");
+        assert_eq!(by_name("fllm_unload")["annotations"]["destructiveHint"], true);
+        assert_eq!(by_name("fllm_stop")["annotations"]["destructiveHint"], true);
+        assert_eq!(by_name("fllm_install")["annotations"]["destructiveHint"], false, "a download only adds files");
+    }
+
     fn a_model_must_be_a_reference_not_a_path() {
         assert_eq!(clean_model("qwen3.5:9b").unwrap(), "qwen3.5:9b");
         assert_eq!(clean_model("owner/repo:Q4_K_M").unwrap(), "owner/repo:Q4_K_M");
         assert!(clean_model("/home/marco/model.gguf").unwrap_err().contains("looks like a path"));
         assert!(clean_model("../secret.gguf").unwrap_err().contains("looks like a path"));
         assert!(clean_model("").unwrap_err().contains("missing"));
+        // a Windows drive letter and a folder with one slash that is no Hub reference
+        assert!(clean_model(r"C:\\models\\m.gguf").unwrap_err().contains("looks like a path"), "a drive letter names a path");
+        assert!(clean_model("a/b/c").unwrap_err().contains("looks like a path"), "more than one slash is no Hub reference");
+        assert_eq!(clean_model("Qwen/Qwen3-8B-GGUF:Q4_K_M").unwrap(), "Qwen/Qwen3-8B-GGUF:Q4_K_M", "a Hub reference keeps its one slash");
     }
 }

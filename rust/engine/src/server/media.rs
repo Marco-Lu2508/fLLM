@@ -166,7 +166,10 @@ async fn resolve_remote(state: &AppState, requests: Vec<MediaRequest>) -> Result
         .into_iter()
         .map(|url| {
             if url.starts_with("/tool-media/") || url.starts_with("tool-media:") {
-                super::tool_media::vision_data_url(&url).map_err(|e| format!("{url}: {e}"))
+                let owner = crate::server::security::current_caller()
+                    .and_then(|c| c.limiter.map(|k| k.id.clone()))
+                    .unwrap_or_else(|| "anonymous".to_owned());
+                super::tool_media::vision_data_url(&super::tool_media::cache_dir(), &owner, &url).map_err(|e| format!("{url}: {e}"))
             } else {
                 // remote URLs stay for the SSRF-checked resolver below; a local path a tool
                 // sent is neither: it is refused by name instead of being read from disk

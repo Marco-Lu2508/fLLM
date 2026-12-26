@@ -3223,7 +3223,7 @@ impl App {
             }
             Message::UpdateRollback => {
                 let Ok(exe) = std::env::current_exe() else { return Task::none() };
-                let Some(install) = exe.parent().map(std::path::Path::to_path_buf) else { return Task::none() };
+                let install = crate::selfupdate::install_folder(&exe);
                 let Some(p) = crate::selfupdate::pending(&install) else { return Task::none() };
                 let name = crate::selfupdate::exe_name(&exe);
                 match crate::selfupdate::rollback(&install, &p) {
@@ -12963,18 +12963,18 @@ pub fn run() -> iced::Result {
             }
         }
     }
-    // an interrupted update is repaired first (a version that starts, always), then a
-    // pending update this healthy start commits, with its previous files
+    // an interrupted update is repaired first (a version that starts, always). The folder
+    // comes from `install_folder`, the one place that knows where a bundle's journal sits;
+    // a pending update this healthy start brings is offered by the card for this run, and
+    // the next healthy start keeps it by itself (the rule in `selfupdate`).
     if let (Ok(exe), Some(data)) = (std::env::current_exe(), store::data_file().parent().map(std::path::Path::to_path_buf)) {
-        if let Some(install) = exe.parent() {
-            let name = crate::selfupdate::exe_name(&exe);
-            match crate::selfupdate::recover(install, &name) {
-                Ok(pending) => {
-                    crate::selfupdate::clean_up(install, &data.join("update"), env!("CARGO_PKG_VERSION"));
-                    let _ = pending;
-                }
-                Err(e) => eprintln!("fLLM: the last update could not be repaired ({e}); starting with what is there."),
+        let install = crate::selfupdate::install_folder(&exe);
+        let name = crate::selfupdate::exe_name(&exe);
+        match crate::selfupdate::recover(&install, &name) {
+            Ok(_) => {
+                crate::selfupdate::clean_up(&install, &data.join("update"), env!("CARGO_PKG_VERSION"));
             }
+            Err(e) => eprintln!("fLLM: the last update could not be repaired ({e}); starting with what is there."),
         }
     }
     let (size, position) = crate::desktop::Desktop::load(&store::data_file().with_file_name("desktop.json"))

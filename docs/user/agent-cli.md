@@ -281,7 +281,11 @@ With `--allow-engine` the same server also offers tools to manage the engine its
 `fllm_logs` (the last log lines, with keys and tokens taken out), `fllm_benchmark` and `fllm_connect_info`. The group is off by
 default, so a server started for file access does not also hand its engine to every caller. The changing tools (`fllm_install`,
 `fllm_load`, `fllm_unload`, `fllm_stop`) never run on the first call: they return a plan with a confirmation token (one token per
-plan, good for ten minutes), and run the change only when the same arguments come back with that token. There is no shell and no
+plan, good for ten minutes), and run the change only when the same arguments come back with that token. The token does not ask a
+person — the calling model can fetch and redeem it by itself — so the tools carry `destructiveHint`/`readOnlyHint` annotations and
+a client that asks its user before a destructive tool is the actual human gate. `fllm_plan` and the plan of `fllm_install` are
+computed on the server's own machine (`POST /api/studio/plan`), so with `--url` on another computer the numbers are that
+computer's. A `notifications/cancelled` (or leaving) ends a running benchmark's child process at once. There is no shell and no
 free path: a model is named by its reference, never by a folder.
 
 `fllm-rs acp` runs the agent as an [Agent Client Protocol](https://agentclientprotocol.com) agent for editors such as Zed: the editor

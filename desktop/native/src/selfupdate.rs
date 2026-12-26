@@ -8,7 +8,21 @@
 //!
 //! **What this does not do:** the check is the checksum that the release publishes next to the
 //! file, which finds a damaged or cut-off download. It is not a signature of the maker: the
+//! **What this does not do:** the check is the checksum that the release publishes next to the
+//! file, which finds a damaged or cut-off download. It is not a signature of the maker: the
 //! bundles carry a Sigstore signature that this app does not verify.
+//!
+//! **The one rule for a pending update** (code, card text and PARITY.md say the same): the
+//! journal is written and synced *before* the first file moves, with the complete plan and
+//! the state `installing`; the exe is replaced last, as shortly as possible; the state then
+//! becomes `installed`. A start that finds `installing` puts the previous version back (so
+//! every interruption leaves a version that starts). A start that finds `installed` offers
+//! *Roll back* and *Keep this version* for that one run; a second healthy start keeps the
+//! update by itself and deletes the previous files, so they never stay forever. On Windows
+//! the exe swap is two renames (the running file cannot be overwritten): if the power fails
+//! between them the new exe sits beside the old one as `<name>.fllm-new`, the running program
+//! cannot start, and the way out is to rename that file over the missing exe by hand (or
+//! start the previous exe, which the journal kept as `<name>.fllm-old`).
 
 use futures::StreamExt;
 use sha2::{Digest, Sha256};
@@ -222,6 +236,40 @@ pub fn unpack(archive: &Path, dest: &Path) -> Result<(), String> {
 /// The ending of a file that was replaced and waits to be deleted.
 pub const OLD: &str = ".fllm-old";
 
+/// Test hook: counts the filesystem steps of an update and stops (panics) at a chosen one,
+/// so a test can look at the folder exactly as a power loss would leave it.
+static STEP_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static CRASH_AT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(usize::MAX);
+static HALF_COPY: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(usize::MAX);
+#[allow(dead_code)]
+fn crash_step() {
+    let n = STEP_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+    if n == CRASH_AT.load(std::sync::atomic::Ordering::SeqCst) {
+        panic!("power loss at step {n}");
+    }
+}
+#[allow(dead_code)]
+fn crash_reset() {
+    use std::sync::atomic::Ordering::SeqCst;
+    STEP_COUNT.store(0, SeqCst);
+    CRASH_AT.store(usize::MAX, SeqCst);
+    HALF_COPY.store(usize::MAX, SeqCst);
+}
+#[allow(dead_code)]
+fn crash_arm(step: usize) {
+    use std::sync::atomic::Ordering::SeqCst;
+    crash_reset();
+    CRASH_AT.store(step, SeqCst);
+}
+#[allow(dead_code)]
+fn crash_steps() -> usize {
+    STEP_COUNT.load(std::sync::atomic::Ordering::SeqCst)
+}
+#[allow(dead_code)]
+fn crash_half(index: usize) {
+    HALF_COPY.store(index, std::sync::atomic::Ordering::SeqCst);
+}
+
 /// The journal of an update that was put in place but not yet kept: `update-pending.json` in
 /// the install folder. It names the previous version, the new one, and the exe, and exists
 /// from the moment the new files are in place until the new app commits (below).
@@ -239,7 +287,11 @@ pub struct Pending {
     pub added: Vec<String>,
     /// Files that had a previous copy (relative paths): a rollback puts that copy back.
     pub replaced: Vec<String>,
+    /// `installing` while the files move, `installed` once they are in place. A journal in
+    /// `installing` is rolled back by the next start; one in `installed` waits for the user.
+    pub state: String,
 }
+
 
 /// The free bytes of the volume holding `dir` (the nearest existing ancestor), or `None` when
 /// the system does not say. Unix asks `df` (as the engine does); Windows asks the API; other
@@ -294,16 +346,16 @@ pub fn fits_with_margin(dir: &Path, needed: u64, margin: u64) -> Option<bool> {
     free_bytes(dir).map(|free| free >= needed.saturating_add(margin))
 }
 
-/// Puts the files of `stage` over those of `install`. A file in use cannot be written but can be
-/// renamed, so every file that is there is renamed to `<name>.fllm-old` first and the new one is
-/// copied in its place; when something fails everything is put back.
+/// Puts the files of `stage` over those of `install`. A file in use cannot be written but can
+/// be renamed, so every file that is there is renamed to `<name>.fllm-old` first and the new one
+/// is copied in its place; when something fails everything is put back.
 ///
-/// The previous files stay as `.fllm-old` beside the new ones, and an `update-pending.json`
-/// journal is written, until [`commit`] drops them: the new app runs first, and only then is
-/// the update kept (inside `clean_up` at the next start, or from the *Roll back* button's
-/// counterpart action). `stage` is removed on success; `from_version`/`to_version` are the
-/// journal's entries (empty strings keep the journal from being written, for callers that
-/// only swap files).
+/// The journal (see the module rule) is written and synced before the first rename, with the
+/// complete plan, so a power loss at any point is recoverable by [`recover`]. The exe is moved
+/// last: its new copy is written beside it and synced, then the old one is renamed aside and
+/// the new one renamed over it (one rename on Unix). `stage` is removed on success.
+/// `from_version`/`to_version` are the journal's entries (empty strings keep the journal from
+/// being written, for callers that only swap files).
 pub fn apply(stage: &Path, install: &Path, exe_name: &str) -> Result<usize, String> {
     apply_with(stage, install, exe_name, "", "")
 }
@@ -339,44 +391,52 @@ pub fn apply_with(stage: &Path, install: &Path, exe_name: &str, from_version: &s
     let _ = std::fs::remove_file(&probe);
     let mut files = Vec::new();
     collect(stage, stage, &mut files)?;
+    files.sort();
+    // the exe goes last: it is the file the next start runs, so until it is in place the
+    // previous version still starts (and on Windows, once it is gone, nobody can repair it)
+    files.retain(|f| f != Path::new(exe_name));
+    if stage.join(exe_name).is_file() {
+        files.push(PathBuf::from(exe_name));
+    }
     // an earlier update that was never committed is finished first (its previous files are
     // dropped, as a healthy start would): two journals must never pile up
-    if let Some(old) = pending(install) {
-        let _ = commit(install, &old);
+    if pending(install).is_some() {
+        let _ = commit(install);
     }
-    files.sort();
     let exe_existed = install.join(exe_name).is_file();
     let total: u64 = files.iter().map(|rel| std::fs::metadata(stage.join(rel)).map_or(0, |m| m.len())).sum();
     // the new files plus the kept-aside previous ones must fit before anything moves
     if fits_with_margin(install, total, 16 * 1024 * 1024) == Some(false) {
         return Err(format!("There is not enough free disk space to install the update ({} MB needed). Free some space, then try again.", total / 1_000_000));
     }
-    let mut moved: Vec<(PathBuf, PathBuf)> = Vec::new();
-    let mut made: Vec<PathBuf> = Vec::new();
-    let result = (|| -> Result<(), String> {
-        for rel in &files {
-            let target = install.join(rel);
-            if let Some(parent) = target.parent() {
-                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-            }
-            if target.exists() {
-                let old = PathBuf::from(format!("{}{OLD}", target.display()));
-                let _ = std::fs::remove_file(&old);
-                std::fs::rename(&target, &old).map_err(|e| format!("{} could not be moved aside: {e}", rel.display()))?;
-                moved.push((target.clone(), old));
-            }
-            std::fs::copy(stage.join(rel), &target).map_err(|e| format!("{} could not be written: {e}", rel.display()))?;
-            made.push(target);
+    let journaled = !from_version.is_empty() || !to_version.is_empty();
+    let (mut replaced, mut added): (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
+    for rel in &files {
+        if install.join(rel).exists() {
+            replaced.push(journal_path(rel));
+        } else {
+            added.push(journal_path(rel));
         }
-        Ok(())
-    })();
-    if let Err(e) = result {
-        for t in &made {
+    }
+    let mut pending = Pending {
+        from_version: from_version.to_owned(),
+        to_version: to_version.to_owned(),
+        exe: exe_name.to_owned(),
+        exe_existed,
+        added: added.clone(),
+        replaced: replaced.clone(),
+        state: "installing".into(),
+    };
+    // the journal first, synced: from here on a power loss is recoverable, because the plan
+    // is on disk before the first file moves
+    if journaled {
+        write_pending(install, &pending).map_err(|e| format!("The update was not installed, nothing was changed: the journal could not be written ({e})."))?;
+    }
+    let put_back = |install: &Path, made: &[PathBuf], moved: &[(PathBuf, PathBuf)]| {
+        for t in made {
             let _ = std::fs::remove_file(t);
         }
         for (target, old) in moved.iter().rev() {
-            // a file just copied in cannot be removed on Windows when it is the running exe:
-            // move it aside first, then put the previous one back (the same order rollback uses)
             let aside = PathBuf::from(format!("{}{OLD}.new", target.display()));
             let _ = std::fs::remove_file(&aside);
             if target.exists() {
@@ -385,25 +445,96 @@ pub fn apply_with(stage: &Path, install: &Path, exe_name: &str, from_version: &s
             let _ = std::fs::rename(old, target);
             let _ = std::fs::remove_file(&aside);
         }
+        let _ = install;
+    };
+    let mut moved: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut made: Vec<PathBuf> = Vec::new();
+    let result = (|| -> Result<(), String> {
+        for rel in &files {
+            let target = install.join(rel);
+            if let Some(parent) = target.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            crash_step();
+            if rel.as_os_str() == exe_name {
+                // the exe last and as shortly as possible: copy beside it and sync, then
+                // move the old one aside and the new one over (one rename on Unix)
+                let staged_new = PathBuf::from(format!("{}.fllm-new", target.display()));
+                let _ = std::fs::remove_file(&staged_new);
+                #[cfg(test)]
+                if HALF_COPY.load(std::sync::atomic::Ordering::SeqCst) == files.iter().position(|f| f == rel).unwrap_or(usize::MAX) {
+                    let data = std::fs::read(stage.join(rel)).unwrap();
+                    std::fs::write(&staged_new, &data[..data.len() / 2]).unwrap();
+                    panic!("power loss mid-copy");
+                }
+                std::fs::copy(stage.join(rel), &staged_new).map_err(|e| format!("{} could not be written: {e}", rel.display()))?;
+                sync_file(&staged_new)?;
+                made.push(staged_new.clone());
+                crash_step();
+                if target.exists() {
+                    let old = PathBuf::from(format!("{}{OLD}", target.display()));
+                    let _ = std::fs::remove_file(&old);
+                    std::fs::rename(&target, &old).map_err(|e| format!("{} could not be moved aside: {e}", rel.display()))?;
+                    moved.push((target.clone(), old));
+                    crash_step();
+                }
+                #[cfg(unix)]
+                {
+                    std::fs::rename(&staged_new, &target).map_err(|e| format!("{} could not be put in place: {e}", rel.display()))?;
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = std::fs::remove_file(&target);
+                    std::fs::rename(&staged_new, &target).map_err(|e| format!("{} could not be put in place: {e}", rel.display()))?;
+                }
+                made.push(target);
+                crash_step();
+                continue;
+            }
+            if target.exists() {
+                let old = PathBuf::from(format!("{}{OLD}", target.display()));
+                let _ = std::fs::remove_file(&old);
+                std::fs::rename(&target, &old).map_err(|e| format!("{} could not be moved aside: {e}", rel.display()))?;
+                moved.push((target.clone(), old));
+                crash_step();
+            }
+            #[cfg(test)]
+            if HALF_COPY.load(std::sync::atomic::Ordering::SeqCst) == files.iter().position(|f| f == rel).unwrap_or(usize::MAX) {
+                let data = std::fs::read(stage.join(rel)).unwrap();
+                std::fs::write(&target, &data[..data.len() / 2]).unwrap();
+                panic!("power loss mid-copy");
+            }
+            std::fs::copy(stage.join(rel), &target).map_err(|e| format!("{} could not be written: {e}", rel.display()))?;
+            made.push(target);
+            crash_step();
+        }
+        Ok(())
+    })();
+    if let Err(e) = result {
+        put_back(install, &made, &moved);
+        if journaled {
+            // the journal goes with the files: nothing half-installed is left behind
+            remove_pending(install);
+        }
         return Err(format!("The update was not installed, nothing was changed: {e}"));
     }
-    // journal first (temp file, then rename): from here on the previous files are the
-    // `.fllm-old` set of this update, and the next start either commits or rolls back
-    if !from_version.is_empty() || !to_version.is_empty() {
-        let replaced: Vec<String> = moved.iter().map(|(target, _)| target.strip_prefix(install).map_or_else(|_| String::new(), journal_path)).collect();
-        let added: Vec<String> = files
-            .iter()
-            .filter(|rel| !moved.iter().any(|(target, _)| target == &install.join(rel)))
-            .map(|rel| journal_path(rel))
-            .collect();
-        let pending = Pending { from_version: from_version.to_owned(), to_version: to_version.to_owned(), exe: exe_name.to_owned(), exe_existed, added, replaced };
+    if journaled {
+        pending.state = "installed".into();
         if let Err(e) = write_pending(install, &pending) {
-            return Err(format!("The update was installed, but its journal could not be written ({e}); nothing was changed back. The previous files are the .fllm-old ones beside the new ones."));
+            put_back(install, &made, &moved);
+            remove_pending(install);
+            return Err(format!("The update was not kept, nothing was changed back in place: the journal could not be finished ({e}). The previous version was put back."));
         }
     }
     let _ = std::fs::remove_dir_all(stage);
     Ok(files.len())
 }
+
+/// Flushes a file to the disk (a synced copy survives a power loss; a buffered one may not).
+fn sync_file(path: &Path) -> Result<(), String> {
+    std::fs::OpenOptions::new().append(true).open(path).map_err(|e| e.to_string())?.sync_all().map_err(|e| e.to_string())
+}
+
 
 /// The folder beside a bundle (where its journal sits: next to the bundle, never inside it,
 /// so writing the journal cannot invalidate the signature).
@@ -421,8 +552,10 @@ fn bundle_pending(bundle: &Path, from_version: &str, to_version: &str, exe_name:
         exe_existed: true,
         added: Vec::new(),
         replaced: vec![name],
+        state: "installed".into(),
     }
 }
+
 
 /// Puts a new bundle over the old one as one unit: the old folder is renamed aside
 /// (`<name>.fllm-old` beside it), the new one copied in; any failure puts the old folder
@@ -432,8 +565,8 @@ fn apply_bundle(stage: &Path, bundle: &Path, staged: &Path, exe_name: &str, from
     let probe = parent.join(".fllm-write-test");
     std::fs::write(&probe, b"").map_err(|e| format!("fLLM is installed where it cannot be changed ({}): {e}. Download the new version from its page.", parent.display()))?;
     let _ = std::fs::remove_file(&probe);
-    if let Some(old) = pending(parent) {
-        let _ = commit(parent, &old);
+    if pending(parent).is_some() {
+        let _ = commit(parent);
     }
     let mut total = 0u64;
     fn size_of(dir: &Path, total: &mut u64) {
@@ -451,37 +584,101 @@ fn apply_bundle(stage: &Path, bundle: &Path, staged: &Path, exe_name: &str, from
     if fits_with_margin(parent, total, 16 * 1024 * 1024) == Some(false) {
         return Err(format!("There is not enough free disk space to install the update ({} MB needed). Free some space, then try again.", total / 1_000_000));
     }
+    let journaled = !from_version.is_empty() || !to_version.is_empty();
+    // the journal first, synced, beside the bundle (never inside the signature)
+    let mut pending = bundle_pending(bundle, from_version, to_version, exe_name);
+    pending.state = "installing".into();
+    if journaled {
+        write_pending(parent, &pending).map_err(|e| format!("The update was not installed, nothing was changed: the journal could not be written ({e})."))?;
+    }
     let aside = PathBuf::from(format!("{}{OLD}", bundle.display()));
     let _ = std::fs::remove_dir_all(&aside);
-    std::fs::rename(bundle, &aside).map_err(|e| format!("The previous app bundle could not be moved aside: {e}"))?;
-    if let Err(e) = copy_dir_all(staged, bundle) {
-        let _ = std::fs::remove_dir_all(bundle);
-        let _ = std::fs::rename(&aside, bundle);
-        return Err(format!("The update was not installed, nothing was changed: {e}"));
+    // one rename on the same volume when both folders sit beside each other (the staged
+    // bundle is unpacked under the data folder, which may be another volume than the
+    // install; then the copy below is the way, and the journal above covers it)
+    let staged_moved = bundle.parent() == staged.parent() && std::fs::rename(staged, bundle).is_ok();
+    if staged_moved {
+        crash_step();
+        std::fs::rename(bundle, &aside).map_err(|e| format!("The previous app bundle could not be moved aside: {e}"))?;
+        crash_step();
+        if let Err(e) = std::fs::rename(&aside, bundle) {
+            // put back: move the new bundle aside, the previous one in
+            let aside_new = PathBuf::from(format!("{}{OLD}.new", bundle.display()));
+            let _ = std::fs::remove_dir_all(&aside_new);
+            let _ = std::fs::rename(bundle, &aside_new);
+            let _ = std::fs::rename(&aside, bundle);
+            if journaled {
+                remove_pending(parent);
+            }
+            return Err(format!("The update was not installed, nothing was changed: {e}"));
+        }
+    } else {
+        std::fs::rename(bundle, &aside).map_err(|e| format!("The previous app bundle could not be moved aside: {e}"))?;
+        crash_step();
+        if let Err(e) = copy_dir_all(staged, bundle) {
+            let _ = std::fs::remove_dir_all(bundle);
+            let _ = std::fs::rename(&aside, bundle);
+            if journaled {
+                remove_pending(parent);
+            }
+            return Err(format!("The update was not installed, nothing was changed: {e}"));
+        }
+        crash_step();
     }
-    if !from_version.is_empty() || !to_version.is_empty() {
-        let pending = bundle_pending(bundle, from_version, to_version, exe_name);
+    if journaled {
+        pending.state = "installed".into();
         if let Err(e) = write_pending(parent, &pending) {
-            return Err(format!("The update was installed, but its journal could not be written ({e}); nothing was changed back. The previous bundle is beside the new one."));
+            // take the update back at once: the previous bundle goes in again
+            let aside_new = PathBuf::from(format!("{}{OLD}.new", bundle.display()));
+            let _ = std::fs::remove_dir_all(&aside_new);
+            let _ = std::fs::rename(bundle, &aside_new);
+            let _ = std::fs::rename(&aside, bundle);
+            let _ = std::fs::remove_dir_all(&aside_new);
+            remove_pending(parent);
+            return Err(format!("The update was not kept: the journal could not be finished ({e}). The previous version was put back."));
         }
     }
     let _ = std::fs::remove_dir_all(stage);
     Ok(1)
 }
 
-/// Copies a folder tree (the bundle copy of `apply_bundle`).
+
+/// Copies a folder tree (the bundle copy of `apply_bundle`). A symbolic link stays a link:
+/// copying through it would turn a framework link into a second copy of the files and break
+/// the signature of the bundle. A copied file is synced before the copy counts as done.
 fn copy_dir_all(from: &Path, to: &Path) -> Result<(), String> {
     std::fs::create_dir_all(to).map_err(|e| e.to_string())?;
     for entry in std::fs::read_dir(from).map_err(|e| e.to_string())? {
         let entry = entry.map_err(|e| e.to_string())?;
         let (src, dst) = (entry.path(), to.join(entry.file_name()));
-        if src.is_dir() {
+        let kind = std::fs::symlink_metadata(&src).map(|m| m.file_type()).map_err(|e| e.to_string())?;
+        if kind.is_symlink() {
+            let target = std::fs::read_link(&src).map_err(|e| e.to_string())?;
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(&target, &dst).map_err(|e| format!("{} could not be linked: {e}", dst.display()))?;
+            #[cfg(not(unix))]
+            {
+                let _ = target;
+                std::fs::copy(&src, &dst).map_err(|e| format!("{} could not be written: {e}", dst.display()))?;
+            }
+        } else if kind.is_dir() {
             copy_dir_all(&src, &dst)?;
         } else {
             std::fs::copy(&src, &dst).map_err(|e| format!("{} could not be written: {e}", dst.display()))?;
+            sync_file(&dst)?;
         }
+        crash_step();
     }
     Ok(())
+}
+
+
+/// Whether no `.fllm-old` copy sits beside `path`: after an interrupted rollback the previous
+/// exe is already in place and its kept-aside copy is gone, which is how the rest of the
+/// rollback knows the exe swap is done (every other file is put back from its own copy, so
+/// only the exe needs this check).
+fn tgt_is_new(path: &Path) -> bool {
+    path.is_file() && !PathBuf::from(format!("{}{OLD}", path.display())).exists()
 }
 
 /// A relative path as the journal stores it: components joined by `/`, on every system (a
@@ -505,8 +702,28 @@ pub fn bundle_root(exe: &Path) -> Option<PathBuf> {
     }
 }
 
+/// The folder that holds the journal for a path: when the path is the folder of an exe inside
+/// a bundle (`Contents/MacOS`), the bundle's parent; the path itself otherwise. `pending`,
+/// `recover`, `commit`, `rollback` and `clean_up` all resolve through here, so no caller can
+/// look in the wrong folder.
+fn install_folder_of(install: &Path) -> PathBuf {
+    let mut at = install.to_path_buf();
+    loop {
+        if at.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.ends_with(".app")) {
+            return at.parent().map(Path::to_path_buf).unwrap_or(at);
+        }
+        match at.parent() {
+            Some(parent) => at = parent.to_path_buf(),
+            None => return install.to_path_buf(),
+        }
+    }
+}
+
 /// The journal of a pending update in `install`, if it is whole and readable.
 pub fn pending(install: &Path) -> Option<Pending> {
+    // every caller asks through here, so the folder of the exe inside a bundle is resolved
+    // to the bundle's parent (where the journal sits) -- see `install_folder`
+    let install = install_folder_of(install);
     let text = std::fs::read_to_string(install.join(PENDING)).ok()?;
     let v: serde_json::Value = serde_json::from_str(&text).ok()?;
     let list = |key: &str| -> Vec<String> {
@@ -521,6 +738,8 @@ pub fn pending(install: &Path) -> Option<Pending> {
         exe_existed: v.get("exe_existed")?.as_bool()?,
         added: list("added"),
         replaced: list("replaced"),
+        // a journal written before the state existed was written after the files were in place
+        state: v.get("state").and_then(Value::as_str).unwrap_or("installed").to_owned(),
     })
 }
 
@@ -532,12 +751,18 @@ fn write_pending(install: &Path, pending: &Pending) -> Result<(), String> {
         "exe_existed": pending.exe_existed,
         "added": pending.added,
         "replaced": pending.replaced,
+        "state": pending.state,
     })
     .to_string();
     let tmp = install.join(format!("{PENDING}.tmp"));
     std::fs::write(&tmp, text).map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, install.join(PENDING)).map_err(|e| e.to_string())
+    crash_step();
+    sync_file(&tmp)?;
+    let renamed = std::fs::rename(&tmp, install.join(PENDING)).map_err(|e| e.to_string());
+    crash_step();
+    renamed
 }
+
 
 fn remove_pending(install: &Path) {
     let _ = std::fs::remove_file(install.join(PENDING));
@@ -545,51 +770,62 @@ fn remove_pending(install: &Path) {
 }
 
 /// Keeps a pending update: the previous files (`.fllm-old`) and the journal go. Called from
-/// the update card's *Keep this version* button (and by `apply_with` before a newer update
-/// replaces a still-pending one). A no-op without a journal.
-pub fn commit(install: &Path, pending: &Pending) -> Result<(), String> {
-    let _ = pending;
+/// the update card's *Keep this version* button, by the second healthy start, and by
+/// `apply_with` before a newer update replaces a still-pending one. A no-op without a journal.
+pub fn commit(install: &Path) -> Result<(), String> {
+    let install = &install_folder_of(install);
     delete_old_files(install);
     remove_pending(install);
+    clear_start(install);
     Ok(())
 }
 
-/// Puts the previous version back: every `.fllm-old` file replaces the new one at its place,
-/// files the update only added are removed, and the journal goes. Byte-identical afterwards
-/// (the old files were never edited, only renamed). A running exe cannot be overwritten on
-/// Windows: the new exe is renamed aside first (the same trick `apply` uses everywhere).
+/// Puts the previous version back: files the update only added are removed, the new exe is
+/// moved aside and the previous one put in its place, then every other replaced file gets its
+/// previous copy back, byte for byte (the old files were never edited, only renamed), and the
+/// journal goes. A running exe cannot be overwritten on Windows: the new exe is renamed aside
+/// first (the same trick `apply` uses everywhere). A start that finds this rollback half done
+/// (the journal still says `installing`) runs it to the end.
 pub fn rollback(install: &Path, pending: &Pending) -> Result<(), String> {
+    let install = &install_folder_of(install);
+    // stamp the journal before the first file moves: a rollback that is itself interrupted
+    // is recognised by `recover` (state `rolling-back`) and run to the end, at whatever
+    // step the power went off
+    if pending.state != "rolling-back" {
+        let mut stamped = pending.clone();
+        stamped.state = "rolling-back".into();
+        let _ = write_pending(install, &stamped);
+    }
     // a bundle update journalled the bundle folder itself as the replaced unit: put the
     // previous folder back as one piece (the new one is renamed aside, never overwritten
     // file by file inside a signed bundle)
     if pending.replaced.iter().any(|r| r.ends_with(".app")) {
         return rollback_bundle(install, pending);
     }
-    // files the update only added go first (the new exe among them when it is new)
-    for rel in &pending.added {
+    let others: Vec<&String> = pending.replaced.iter().filter(|r| r.as_str() != pending.exe.as_str() && !r.ends_with(&format!("{}{OLD}", ""))).collect();
+    // files the update only added go first (the new exe among the other files, not with the exe swap)
+    for rel in pending.added.iter().filter(|r| r.as_str() != pending.exe.as_str()) {
         let target = install.join(rel);
         if target.is_file() {
             std::fs::remove_file(&target).map_err(|e| format!("{rel} could not be removed: {e}"))?;
+            crash_step();
         }
     }
-    if !pending.exe_existed && !pending.added.iter().any(|r| r == &pending.exe) {
-        let target = install.join(&pending.exe);
-        if target.is_file() {
-            let _ = std::fs::remove_file(&target);
-        }
-    }
-    // every replaced file gets its previous copy back, byte for byte (it was only renamed)
-    for rel in &pending.replaced {
+    // every replaced file except the exe, then the exe itself last (the file that must start):
+    // a new exe is moved aside, the previous exe renamed in; an only-added exe goes
+    let exe_old = install.join(format!("{}{OLD}", pending.exe));
+    let exe_target = install.join(&pending.exe);
+    for rel in &others {
         let old = install.join(format!("{rel}{OLD}"));
         let target = install.join(rel);
         if !old.is_file() {
             continue;
         }
         if target.exists() {
-            // a running exe cannot be overwritten (Windows): move the new one aside first
             let aside = PathBuf::from(format!("{}{OLD}.new", target.display()));
             let _ = std::fs::remove_file(&aside);
             std::fs::rename(&target, &aside).map_err(|e| format!("{rel} could not be moved aside: {e}"))?;
+            crash_step();
             if let Err(e) = std::fs::rename(&old, &target) {
                 let _ = std::fs::rename(&aside, &target);
                 return Err(format!("{rel} could not be put back: {e}"));
@@ -601,10 +837,53 @@ pub fn rollback(install: &Path, pending: &Pending) -> Result<(), String> {
         } else {
             std::fs::rename(&old, &target).map_err(|e| format!("{rel} could not be put back: {e}"))?;
         }
+        crash_step();
+    }
+    if pending.exe_existed {
+        if !exe_old.is_file() && tgt_is_new(&exe_target) {
+            // the previous exe is already in place (an interrupted rollback put it there):
+            // everything else is done too, so the journal only has to go
+        } else if exe_old.is_file() {
+            if exe_target.exists() {
+                let aside = PathBuf::from(format!("{}{OLD}.new", exe_target.display()));
+                let _ = std::fs::remove_file(&aside);
+                std::fs::rename(&exe_target, &aside).map_err(|e| format!("{} could not be moved aside: {e}", pending.exe))?;
+                crash_step();
+                if let Err(e) = std::fs::rename(&exe_old, &exe_target) {
+                    let _ = std::fs::rename(&aside, &exe_target);
+                    return Err(format!("{} could not be put back: {e}", pending.exe));
+                }
+                crash_step();
+                let _ = std::fs::remove_file(&aside);
+            } else if let Some(parent) = exe_target.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                std::fs::rename(&exe_old, &exe_target).map_err(|e| format!("{} could not be put back: {e}", pending.exe))?;
+                crash_step();
+            } else {
+                std::fs::rename(&exe_old, &exe_target).map_err(|e| format!("{} could not be put back: {e}", pending.exe))?;
+                crash_step();
+            }
+        }
+    } else {
+        // the update only added the exe: it goes, and whatever sits beside it (the synced
+        // copy of a swap that never finished) goes with it
+        let staged_new = PathBuf::from(format!("{}.fllm-new", exe_target.display()));
+        let _ = std::fs::remove_file(&staged_new);
+        if exe_target.is_file() {
+            let aside = PathBuf::from(format!("{}{OLD}.new", exe_target.display()));
+            let _ = std::fs::remove_file(&aside);
+            if std::fs::remove_file(&exe_target).is_err() {
+                let _ = std::fs::rename(&exe_target, &aside);
+                let _ = std::fs::remove_file(&aside);
+            }
+            crash_step();
+        }
     }
     remove_pending(install);
+    clear_start(install);
     Ok(())
 }
+
 
 /// Puts the previous bundle folder back as one unit (see `apply_bundle`): the new bundle is
 /// renamed aside, the previous one renamed in, and the journal goes.
@@ -613,12 +892,21 @@ fn rollback_bundle(install: &Path, pending: &Pending) -> Result<(), String> {
     let bundle = install.join(&name);
     let aside_old = PathBuf::from(format!("{}{OLD}", bundle.display()));
     if !aside_old.is_dir() {
+        // a rollback that was itself interrupted after the previous bundle went back:
+        // the folder in place is the previous one, so the rollback is already done
+        let aside_new = PathBuf::from(format!("{}{OLD}.new", bundle.display()));
+        if bundle.is_dir() {
+            let _ = std::fs::remove_dir_all(&aside_new);
+            remove_pending(install);
+            return Ok(());
+        }
         return Err(format!("The previous app bundle ({name}{OLD}) is not there, so it cannot be put back."));
     }
     let aside_new = PathBuf::from(format!("{}{OLD}.new", bundle.display()));
     let _ = std::fs::remove_dir_all(&aside_new);
     if bundle.exists() {
         std::fs::rename(&bundle, &aside_new).map_err(|e| format!("The new app bundle could not be moved aside: {e}"))?;
+        crash_step();
     }
     if let Err(e) = std::fs::rename(&aside_old, &bundle) {
         if aside_new.exists() {
@@ -626,6 +914,7 @@ fn rollback_bundle(install: &Path, pending: &Pending) -> Result<(), String> {
         }
         return Err(format!("The previous app bundle could not be put back: {e}"));
     }
+    crash_step();
     let _ = std::fs::remove_dir_all(&aside_new);
     remove_pending(install);
     Ok(())
@@ -642,38 +931,121 @@ fn delete_old_files(dir: &Path) {
             } else if is_old {
                 // a kept-aside bundle folder is a directory: remove it as one
                 let _ = if p.is_dir() { std::fs::remove_dir_all(&p) } else { std::fs::remove_file(&p) };
+                crash_step();
             }
         }
     }
     walk(dir, 0);
 }
 
+/// The folder that holds an update's journal for an exe path: beside a macOS bundle when the
+/// exe sits in one (the journal must never sit inside the signed bundle), the exe's own folder
+/// everywhere else. Every caller (apply, recover, the update card, the start) asks here, so
+/// they can never disagree about where the journal is.
+pub fn install_folder(exe: &Path) -> PathBuf {
+    match bundle_root(exe) {
+        Some(bundle) => bundle.parent().map(Path::to_path_buf).unwrap_or_else(|| bundle.clone()),
+        None => exe.parent().map(Path::to_path_buf).unwrap_or_default(),
+    }
+}
+
+/// Whether a rollback of this journal was interrupted halfway: any `.fllm-old.new` beside a
+/// file, or an `.fllm-old` gone while its file is the new one. A journal in state `installed`
+/// with no such trace is a finished update that waits for the user (the first arm of
+/// `recover` handles `installing`; this one finishes a rollback the user started).
+fn rollback_half_done(install: &Path, pending: &Pending) -> bool {
+    let mut aside_seen = false;
+    fn walk(dir: &Path, aside: &mut bool) {
+        let Ok(entries) = std::fs::read_dir(dir) else { return };
+        for e in entries.flatten() {
+            let p = e.path();
+            if e.file_name().to_string_lossy().ends_with(&format!("{OLD}.new")) {
+                *aside = true;
+            } else if p.is_dir() {
+                walk(&p, aside);
+            }
+        }
+    }
+    walk(install, &mut aside_seen);
+    if aside_seen {
+        return true;
+    }
+    // no aside file, but a replaced file whose new copy is already in place while its
+    // previous copy is gone, and the exe is one of them (the exe goes last in a rollback)
+    pending.replaced.iter().any(|rel| !install.join(format!("{rel}{OLD}")).is_file() && install.join(rel).is_file())
+}
+
+/// Whether a healthy start already saw the pending update (the marker an update leaves in
+/// the install folder on its first start; `recover` reads it to tell a first start, which
+/// offers the choice, from a second one, which keeps the update by itself).
+fn mark_start(install: &Path) {
+    let _ = std::fs::write(install.join("update-seen"), b"");
+}
+fn install_starts(install: &Path) -> Option<()> {
+    install.join("update-seen").is_file().then_some(())
+}
+fn clear_start(install: &Path) {
+    let _ = std::fs::remove_file(install.join("update-seen"));
+}
+
 /// Repairs an install after an interrupted update, before anything else runs:
 ///
-/// - a torn journal write (no readable journal, but `.fllm-old` files beside a new exe):
-///   the update is taken back, so the previous version starts;
-/// - a whole journal: the update is **not** committed here; the caller decides (commit when
-///   the new app runs well, roll back from the button). Only a journal whose target exe is
-///   missing while its previous exe sits in `.fllm-old` is rolled back at once, so every
-///   interruption leaves a version that starts.
+/// - a journal in state `installing` (the power went off while the files moved, or while a
+///   rollback ran): everything is taken back, so the previous version starts;
+/// - a whole journal in state `installed`: the update is **not** committed here; the caller
+///   offers *Roll back* / *Keep* for this run, and the next healthy start keeps it by itself
+///   (see the module rule) — the returned pending is counted, so the caller can tell a first
+///   start from a second one;
+/// - no readable journal but `.fllm-old` files beside a missing exe: the previous files are
+///   put back from the `.fllm-old` set itself (the list is read from the folder, so a torn
+///   journal write still rolls back), never deleted.
 pub fn recover(install: &Path, exe_name: &str) -> Result<Option<Pending>, String> {
+    let install = &install_folder_of(install);
     match pending(install) {
+        Some(p) if p.state == "installing" || p.state == "rolling-back" => {
+            rollback(install, &p)?;
+            Ok(None)
+        }
+        Some(p) if rollback_half_done(install, &p) => {
+            rollback(install, &p)?;
+            Ok(None)
+        }
         Some(p) => {
-            let exe_missing = !install.join(exe_name).is_file();
-            let prev_there = install.join(format!("{}{OLD}", exe_name)).is_file();
-            if exe_missing && prev_there {
+            // the second healthy start: the first start already offered Roll back / Keep for
+            // this journal (it returned it), so this start keeps the update by itself
+            if install_starts(install).is_some() {
+                commit(install)?;
+                return Ok(None);
+            }
+            mark_start(install);
+            // the files are in place, but the exe is not: nobody could have started this
+            // update, so it is taken back at once (the window between the two renames on
+            // Windows leaves exactly this, plus the synced new exe beside it)
+            let exe_missing = !install.join(&p.exe).is_file();
+            if exe_missing && (p.exe_existed || install.join(format!("{}.fllm-new", install.join(&p.exe).display())).is_file()) {
                 rollback(install, &p)?;
                 return Ok(None);
             }
             Ok(Some(p))
         }
         None => {
-            // no readable journal: a `.fllm-old` set without one means the update never
-            // finished being journalled; put the previous files back if the exe is gone
+            // no readable journal: an update that was never journalled to the end. Put the
+            // previous files back if the exe is gone; otherwise the leftovers are dropped by
+            // `clean_up` as before (an update from before journals existed).
             let exe_missing = !install.join(exe_name).is_file();
             let prev_there = install.join(format!("{}{OLD}", exe_name)).is_file();
             if exe_missing && prev_there {
-                let p = Pending { from_version: String::new(), to_version: String::new(), exe: exe_name.to_owned(), exe_existed: true, added: Vec::new(), replaced: Vec::new() };
+                let mut replaced = Vec::new();
+                collect_old(install, install, &mut replaced);
+                let p = Pending {
+                    from_version: String::new(),
+                    to_version: String::new(),
+                    exe: exe_name.to_owned(),
+                    exe_existed: true,
+                    added: Vec::new(),
+                    replaced,
+                    state: "installing".into(),
+                };
                 rollback(install, &p)?;
             }
             remove_pending(install);
@@ -681,6 +1053,27 @@ pub fn recover(install: &Path, exe_name: &str) -> Result<Option<Pending>, String
         }
     }
 }
+
+/// The relative paths of every `.fllm-old` file under `dir` (the rollback plan of a journal-less
+/// leftover: the folder itself is the list).
+fn collect_old(root: &Path, dir: &Path, out: &mut Vec<String>) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for e in entries.flatten() {
+        let p = e.path();
+        let name = e.file_name().to_string_lossy().into_owned();
+        if name.ends_with(OLD) {
+            if let Ok(rel) = p.strip_prefix(root) {
+                let rel = journal_path(rel);
+                if let Some(base) = rel.strip_suffix(OLD) {
+                    out.push(base.to_owned());
+                }
+            }
+        } else if p.is_dir() {
+            collect_old(root, &p, out);
+        }
+    }
+}
+
 
 fn collect(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
     for entry in std::fs::read_dir(dir).map_err(|e| e.to_string())? {
@@ -696,10 +1089,11 @@ fn collect(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String
 
 /// At the start: a journal-less `.fllm-old` set is deleted (updates from before journals
 /// existed), and so are the downloads of versions that are not newer than this one. A
-/// journalled update is **not** committed here: its previous files stay until the user
-/// keeps the new version or rolls back (the buttons of the update card), so a bad update
-/// can be taken back after the first start too.
+/// journalled update waits for the user's choice on the first run (see the module rule);
+/// on the second healthy start it is kept by itself, so the previous files (hundreds of MB)
+/// never stay forever.
 pub fn clean_up(install: &Path, stage_root: &Path, current: &str) {
+    let install = &install_folder_of(install);
     if pending(install).is_none() {
         delete_old_files(install);
     }
@@ -707,13 +1101,14 @@ pub fn clean_up(install: &Path, stage_root: &Path, current: &str) {
     let now = crate::updates::parse_version(current);
     for e in entries.flatten() {
         let p = e.path();
-        let name = e.file_name().to_string_lossy().to_string();
+        let name = e.file_name().to_string_lossy().into_owned();
         let keep = p.is_dir() && crate::updates::parse_version(&name).zip(now).is_some_and(|(v, c)| v > c);
         if !keep {
             let _ = if p.is_dir() { std::fs::remove_dir_all(&p) } else { std::fs::remove_file(&p) };
         }
     }
 }
+
 
 /// The unpacked version of a release that is already waiting, if it is whole.
 pub fn waiting(stage_root: &Path, version: &str) -> Option<PathBuf> {
@@ -940,12 +1335,12 @@ mod tests {
         let stage = staged(&[("fllm-app", "new app"), ("fllm-rs", "new engine")], true);
         apply_with(stage.path(), install.path(), "fllm-app", "0.2.2", "0.3.0").unwrap();
         let kept = recover(install.path(), "fllm-app").unwrap().expect("the journal waits");
-        assert!(recover(install.path(), "fllm-app").unwrap().is_some(), "the new version starts, the journal waits");
-        clean_up(install.path(), &install.path().join("none"), "0.3.0");
+        assert_eq!(kept.to_version, "0.3.0");
+        assert!(install.path().join("fllm-app.fllm-old").is_file(), "the previous files wait during the first run");
+        // the second healthy start keeps the update by itself (the module rule)
+        assert!(recover(install.path(), "fllm-app").unwrap().is_none(), "the second healthy start keeps it");
         assert_eq!(std::fs::read_to_string(install.path().join("fllm-app")).unwrap(), "new app");
-        assert!(pending(install.path()).is_some() && install.path().join("fllm-app.fllm-old").is_file(), "not committed by the start: the user still chooses");
-        commit(install.path(), &kept).unwrap();
-        assert!(pending(install.path()).is_none() && !install.path().join("fllm-app.fllm-old").exists(), "kept by the user: previous files gone");
+        assert!(pending(install.path()).is_none() && !install.path().join("fllm-app.fllm-old").exists(), "kept by the second start: previous files gone");
 
         // killed mid-apply with the exe gone: recover rolls the journal back at once
         let install = staged(&[("fllm-app", "old app"), ("fllm-rs", "old engine")], false);
@@ -954,6 +1349,7 @@ mod tests {
         std::fs::remove_file(install.path().join("fllm-app")).unwrap();
         assert!(recover(install.path(), "fllm-app").unwrap().is_none(), "rolled back, nothing pending");
         assert_eq!(std::fs::read_to_string(install.path().join("fllm-app")).unwrap(), "old app", "the previous version starts");
+        assert!(!install.path().join("fllm-app.fllm-new").exists(), "no synced copy is left behind");
 
         // killed while writing the journal (torn file, no readable journal): still recoverable
         let install = staged(&[("fllm-app", "old app")], false);
@@ -1038,4 +1434,281 @@ mod tests {
         assert!(waiting(root.path(), "0.3.0").is_some());
         assert_eq!(exe_name(Path::new("/opt/fllm/fllm-app (deleted)")), "fllm-app");
     }
+    // --- interruption tests: after every single step the folder is the whole old or the
+    // whole new version, never a mixture (the journal is written first, the exe is
+    // replaced last, and a rollback that was itself interrupted is finished by recover) ---
+
+    fn tree(root: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+        fn walk(root: &Path, dir: &Path, out: &mut std::collections::BTreeMap<String, Vec<u8>>) {
+            let Ok(entries) = std::fs::read_dir(dir) else { return };
+            for e in entries.flatten() {
+                let p = e.path();
+                let name = e.file_name().to_string_lossy().into_owned();
+                if name == PENDING || name == format!("{PENDING}.tmp") || name == ".complete" || name == ".fllm-write-test" || name == "update-seen" {
+                    continue;
+                }
+                let rel = p.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/");
+                let Ok(md) = std::fs::symlink_metadata(&p) else { continue };
+                if md.file_type().is_symlink() {
+                    let target = std::fs::read_link(&p).map(|t| t.to_string_lossy().into_owned()).unwrap_or_default();
+                    out.insert(rel, format!("link:{target}").into_bytes());
+                } else if md.is_dir() {
+                    if name.ends_with(OLD) {
+                        continue;
+                    }
+                    walk(root, &p, out);
+                } else if name.ends_with(OLD) || name.ends_with(".fllm-new") || name.ends_with(&format!("{OLD}.new")) {
+                    continue;
+                } else {
+                    out.insert(rel, std::fs::read(&p).unwrap_or_default());
+                }
+            }
+        }
+        let mut out = std::collections::BTreeMap::new();
+        walk(root, root, &mut out);
+        out
+    }
+
+    fn snap(files: &[(&str, &str)]) -> std::collections::BTreeMap<String, Vec<u8>> {
+        files.iter().map(|(k, v)| ((*k).to_owned(), v.as_bytes().to_vec())).collect()
+    }
+
+    fn has_old(root: &Path) -> bool {
+        fn walk(dir: &Path) -> bool {
+            let Ok(entries) = std::fs::read_dir(dir) else { return false };
+            entries.flatten().any(|e| {
+                let p = e.path();
+                let name = e.file_name().to_string_lossy().into_owned();
+                name.contains(OLD) || (p.is_dir() && walk(&p))
+            })
+        }
+        walk(root)
+    }
+
+    fn layout_a() -> (tempfile::TempDir, tempfile::TempDir, std::collections::BTreeMap<String, Vec<u8>>, std::collections::BTreeMap<String, Vec<u8>>) {
+        let install = staged(&[("fllm-app", "old-app"), ("fllm-rs", "old-engine"), ("keep.txt", "mine"), ("lib/core.dll", "old-dll")], false);
+        let stage = staged(&[("fllm-app", "new-app"), ("fllm-rs", "new-engine"), ("lib/core.dll", "new-dll"), ("sub/new.txt", "new-file")], true);
+        let old = snap(&[("fllm-app", "old-app"), ("fllm-rs", "old-engine"), ("keep.txt", "mine"), ("lib/core.dll", "old-dll")]);
+        let new = snap(&[("fllm-app", "new-app"), ("fllm-rs", "new-engine"), ("keep.txt", "mine"), ("lib/core.dll", "new-dll"), ("sub/new.txt", "new-file")]);
+        (install, stage, old, new)
+    }
+
+    fn bundle_layout() -> (tempfile::TempDir, tempfile::TempDir, std::collections::BTreeMap<String, Vec<u8>>, std::collections::BTreeMap<String, Vec<u8>>) {
+        let root = tempfile::tempdir().unwrap();
+        let stage = tempfile::tempdir().unwrap();
+        let write = |base: &Path, files: &[(&str, &str)]| {
+            for (name, data) in files {
+                let p = base.join(name);
+                std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+                std::fs::write(&p, data).unwrap();
+            }
+        };
+        let old_files: &[(&str, &str)] = &[("fLLM.app/Contents/MacOS/fllm-app", "old-app"), ("fLLM.app/Contents/Info.plist", "old-plist"), ("fLLM.app/Contents/Frameworks/Foo.framework/Versions/A/Foo", "old-fw"), ("keep.txt", "mine")];
+        let new_files: &[(&str, &str)] = &[("fLLM.app/Contents/MacOS/fllm-app", "new-app"), ("fLLM.app/Contents/Info.plist", "new-plist"), ("fLLM.app/Contents/Frameworks/Foo.framework/Versions/A/Foo", "new-fw"), ("keep.txt", "mine")];
+        write(root.path(), old_files);
+        write(stage.path(), new_files);
+        #[cfg(unix)]
+        for base in [root.path(), stage.path()] {
+            let link = base.join("fLLM.app/Contents/Frameworks/Foo.framework/Versions/Current");
+            let _ = std::fs::remove_file(&link);
+            std::os::unix::fs::symlink("A", &link).unwrap();
+        }
+        std::fs::write(stage.path().join(".complete"), b"").unwrap();
+        let mut old = snap(old_files);
+        let mut new = snap(new_files);
+        #[cfg(unix)]
+        {
+            old.insert("fLLM.app/Contents/Frameworks/Foo.framework/Versions/Current".into(), b"link:A".to_vec());
+            new.insert("fLLM.app/Contents/Frameworks/Foo.framework/Versions/Current".into(), b"link:A".to_vec());
+        }
+        (root, stage, old, new)
+    }
+
+    fn crashed(f: impl FnOnce()) -> bool {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).is_err()
+    }
+
+    #[test]
+    fn every_interruption_of_a_file_update_leaves_the_old_or_the_new_version() {
+        let (install, stage, _o, _n) = layout_a();
+        crash_reset();
+        apply_with(stage.path(), install.path(), "fllm-app", "0.2.2", "0.3.0").unwrap();
+        let total = crash_steps();
+        assert!(total >= 6, "steps counted: {total}");
+        let (_i, _s, old, new) = layout_a();
+        for k in 1..=total {
+            let (install, stage, _, _) = layout_a();
+            crash_arm(k);
+            assert!(crashed(|| {
+                let _ = apply_with(stage.path(), install.path(), "fllm-app", "0.2.2", "0.3.0");
+            }), "step {k}");
+            crash_reset();
+            recover(install.path(), "fllm-app").unwrap();
+            let got = tree(install.path());
+            assert!(got == old || got == new, "step {k}/{total}: mixture {:?}", got.keys().collect::<Vec<_>>());
+            assert!(got.contains_key("fllm-app"), "step {k}: the exe is there");
+        }
+    }
+
+    #[test]
+    fn every_interruption_of_a_bundle_update_leaves_the_old_or_the_new_bundle() {
+        let (root, stage, _o, _n) = bundle_layout();
+        crash_reset();
+        apply_with(stage.path(), root.path(), "fllm-app", "0.2.2", "0.3.0").unwrap();
+        let total = crash_steps();
+        assert!(total >= 3, "steps counted: {total}");
+        let (_r, _s, old, new) = bundle_layout();
+        for k in 1..=total {
+            let (root, stage, _, _) = bundle_layout();
+            crash_arm(k);
+            assert!(crashed(|| {
+                let _ = apply_with(stage.path(), root.path(), "fllm-app", "0.2.2", "0.3.0");
+            }), "step {k}");
+            crash_reset();
+            recover(root.path(), "fllm-app").unwrap();
+            let got = tree(root.path());
+            assert!(got == old || got == new, "step {k}/{total}: mixture {:?}", got.keys().collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
+    fn an_interruption_during_rollback_still_ends_with_the_old_version() {
+        let (install, stage, old, _n) = layout_a();
+        apply_with(stage.path(), install.path(), "fllm-app", "0.2.2", "0.3.0").unwrap();
+        let p = pending(install.path()).unwrap();
+        crash_reset();
+        rollback(install.path(), &p).unwrap();
+        let total = crash_steps();
+        assert!(total >= 3, "steps counted: {total}");
+        for k in 1..=total {
+            let (install, stage, _, _) = layout_a();
+            apply_with(stage.path(), install.path(), "fllm-app", "0.2.2", "0.3.0").unwrap();
+            let p = pending(install.path()).unwrap();
+            crash_arm(k);
+            assert!(crashed(|| {
+                let _ = rollback(install.path(), &p);
+            }), "step {k}");
+            crash_reset();
+            recover(install.path(), "fllm-app").unwrap();
+            // a crash before the stamp landed (the first two steps write and rename the
+            // journal) leaves the finished new version with its journal waiting -- the
+            // rollback simply never started; every later step ends with the old version
+            let got = tree(install.path());
+            assert!(got == old || (k <= 2 && pending(install.path()).is_some()), "rollback step {k}/{total}: {:?}", got.keys().collect::<Vec<_>>());
+            if k > 2 {
+                assert_eq!(got, old, "rollback step {k}/{total}");
+                assert!(pending(install.path()).is_none(), "step {k}: the journal is gone");
+            }
+        }
+    }
+
+    #[test]
+    fn a_half_copied_file_is_never_the_installed_one() {
+        let (_i, _s, old, new) = layout_a();
+        for index in 0..4 {
+            let (install, stage, _, _) = layout_a();
+            crash_reset();
+            crash_half(index);
+            assert!(crashed(|| {
+                let _ = apply_with(stage.path(), install.path(), "fllm-app", "0.2.2", "0.3.0");
+            }), "file {index}");
+            crash_reset();
+            recover(install.path(), "fllm-app").unwrap();
+            let got = tree(install.path());
+            assert!(got == old || got == new, "file {index}: mixture");
+        }
+    }
+
+    #[test]
+    fn a_journal_that_cannot_be_written_takes_the_update_back() {
+        let (install, stage, old, _) = layout_a();
+        // the journal temp file cannot be written: the update must not be left in place
+        std::fs::create_dir_all(install.path().join(format!("{PENDING}.tmp"))).unwrap();
+        let err = apply_with(stage.path(), install.path(), "fllm-app", "0.2.2", "0.3.0").unwrap_err();
+        assert!(err.contains("journal") || err.contains("nothing was changed") || err.contains("could not be written"), "{err}");
+        assert_eq!(tree(install.path()), old, "nothing moved when the journal cannot be written");
+        assert!(stage.path().exists(), "the staged copy stays for a retry");
+        assert!(!has_old(install.path()), "no previous files are kept aside without a journal");
+
+        let (root, stage, old_b, _) = bundle_layout();
+        std::fs::create_dir_all(root.path().join(format!("{PENDING}.tmp"))).unwrap();
+        assert!(apply_with(stage.path(), root.path(), "fllm-app", "0.2.2", "0.3.0").is_err());
+        assert_eq!(tree(root.path()), old_b, "the bundle is untouched");
+        assert!(!has_old(root.path()));
+    }
+
+    #[test]
+    fn a_journal_less_leftover_with_a_missing_exe_is_put_back_not_deleted() {
+        let install = staged(&[("fllm-rs", "new-engine"), ("fllm-rs.fllm-old", "old-engine"), ("fllm-app.fllm-old", "old-app")], false);
+        recover(install.path(), "fllm-app").unwrap();
+        assert_eq!(std::fs::read_to_string(install.path().join("fllm-app")).unwrap(), "old-app", "the previous exe is back");
+        assert_eq!(std::fs::read_to_string(install.path().join("fllm-rs")).unwrap(), "old-engine", "and the previous engine with it");
+        assert!(!install.path().join("fllm-app.fllm-old").exists());
+    }
+
+    #[test]
+    fn a_healthy_second_start_keeps_the_update_by_itself() {
+        let (install, stage, _o, new) = layout_a();
+        apply_with(stage.path(), install.path(), "fllm-app", "0.2.2", "0.3.0").unwrap();
+        assert!(recover(install.path(), "fllm-app").unwrap().is_some(), "the first start offers Roll back / Keep");
+        assert!(install.path().join("fllm-app.fllm-old").is_file(), "the previous files wait during the first run");
+        assert!(recover(install.path(), "fllm-app").unwrap().is_none(), "the second healthy start keeps the update");
+        assert!(pending(install.path()).is_none());
+        assert!(!has_old(install.path()), "the previous files are gone, the current version is kept");
+        assert!(pending(install.path()).is_none());
+        assert_eq!(tree(install.path()), new);
+    }
+
+    #[test]
+    fn a_second_update_over_a_pending_one_leaves_no_mixture() {
+        let (install, stage, _o, v2) = layout_a();
+        apply_with(stage.path(), install.path(), "fllm-app", "0.2.2", "0.3.0").unwrap();
+        // a second update while the first still waits: the first is kept, then the second lands whole
+        let stage3 = staged(&[("fllm-app", "v3-app"), ("fllm-rs", "v3-engine"), ("lib/core.dll", "v3-dll")], true);
+        apply_with(stage3.path(), install.path(), "fllm-app", "0.3.0", "0.4.0").unwrap();
+        let kept = recover(install.path(), "fllm-app").unwrap();
+        assert!(kept.is_some());
+        commit(install.path()).unwrap();
+        let mut expect = v2.clone();
+        expect.insert("fllm-app".into(), b"v3-app".to_vec());
+        expect.insert("fllm-rs".into(), b"v3-engine".to_vec());
+        expect.insert("lib/core.dll".into(), b"v3-dll".to_vec());
+        assert_eq!(tree(install.path()), expect);
+        assert!(!has_old(install.path()));
+
+        // and interrupted: the second update rolls back to the second version, not a mixture
+        let (install, stage, _o, v2) = layout_a();
+        apply_with(stage.path(), install.path(), "fllm-app", "0.2.2", "0.3.0").unwrap();
+        let stage3 = staged(&[("fllm-app", "v3-app"), ("fllm-rs", "v3-engine"), ("lib/core.dll", "v3-dll")], true);
+        crash_arm(4);
+        assert!(crashed(|| {
+            let _ = apply_with(stage3.path(), install.path(), "fllm-app", "0.3.0", "0.4.0");
+        }));
+        crash_reset();
+        recover(install.path(), "fllm-app").unwrap();
+        assert_eq!(tree(install.path()), v2, "back to the pending version, whole");
+        assert!(install.path().join("sub/new.txt").is_file(), "the file the first update added is still there");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn links_in_a_bundle_stay_links() {
+        let (root, stage, _o, _n) = bundle_layout();
+        apply_with(stage.path(), root.path(), "fllm-app", "0.2.2", "0.3.0").unwrap();
+        let current = root.path().join("fLLM.app/Contents/Frameworks/Foo.framework/Versions/Current");
+        assert!(std::fs::symlink_metadata(&current).unwrap().file_type().is_symlink(), "Versions/Current is still a link");
+        assert_eq!(std::fs::read_link(&current).unwrap(), Path::new("A"));
+        assert_eq!(std::fs::read_to_string(current.join("Foo")).unwrap(), "new-fw");
+    }
+
+    #[test]
+    fn the_caller_looks_for_the_journal_where_apply_writes_it_on_macos() {
+        // the exe path of a bundle: Contents/MacOS is the exe folder, the bundle parent
+        // is where the journal belongs (one helper must give that folder to every caller)
+        let (root, stage, _o, _n) = bundle_layout();
+        apply_with(stage.path(), root.path(), "fllm-app", "0.2.2", "0.3.0").unwrap();
+        let macos = root.path().join("fLLM.app/Contents/MacOS");
+        assert!(pending(&macos).is_some(), "the folder of the exe finds the journal");
+    }
 }
+

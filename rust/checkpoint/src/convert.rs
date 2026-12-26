@@ -2792,6 +2792,18 @@ fn output_dtype(source: &str, requested: OutputDType) -> Result<String, String> 
         _ => Err(format!("unsupported source dtype {source}")),
     }
 }
+/// The text alias of a vision model type (Qwen2-VL and friends carry the text shape under
+/// the VL name; the text plan knows the alias, not the VL name).
+fn text_alias(model_type: &str) -> Option<&'static str> {
+    Some(match model_type {
+        "qwen2_vl" => "qwen2_vl_text",
+        "qwen2_5_vl" => "qwen2_5_vl_text",
+        "qwen3_vl" => "qwen3_vl_text",
+        "qwen3_vl_moe" => "qwen3_vl_moe_text",
+        _ => return None,
+    })
+}
+
 /// Multimodal configs keep the language model in `text_config` (or `thinker_config.text_config`); use that as the model config.
 fn flatten_text_config(cfg: Value) -> Value {
     let thinker = cfg.get("thinker_config").filter(|v| v.is_object());
@@ -2806,14 +2818,7 @@ fn flatten_text_config(cfg: Value) -> Value {
         // `convert`, so the text plan sees the `<family>_text` alias it knows.
         let mut cfg = cfg;
         if let Some(mt) = cfg.get("model_type").and_then(Value::as_str).map(str::to_owned) {
-            let alias = match mt.as_str() {
-                "qwen2_vl" => Some("qwen2_vl_text"),
-                "qwen2_5_vl" => Some("qwen2_5_vl_text"),
-                "qwen3_vl" => Some("qwen3_vl_text"),
-                "qwen3_vl_moe" => Some("qwen3_vl_moe_text"),
-                _ => None,
-            };
-            if let Some(alias) = alias {
+            if let Some(alias) = text_alias(&mt) {
                 if let Some(obj) = cfg.as_object_mut() {
                     obj.insert("model_type".into(), Value::String(alias.into()));
                 }
@@ -2838,14 +2843,7 @@ fn flatten_text_config(cfg: Value) -> Value {
     // a text_config that inherits the VL model_type gets the text alias (`Plan::from_config`
     // knows the alias, not the VL name; the vision plan was taken from the original config)
     if let Some(mt) = text.get("model_type").and_then(Value::as_str).map(str::to_owned) {
-        let alias = match mt.as_str() {
-            "qwen2_vl" => Some("qwen2_vl_text"),
-            "qwen2_5_vl" => Some("qwen2_5_vl_text"),
-            "qwen3_vl" => Some("qwen3_vl_text"),
-            "qwen3_vl_moe" => Some("qwen3_vl_moe_text"),
-            _ => None,
-        };
-        if let Some(alias) = alias {
+        if let Some(alias) = text_alias(&mt) {
             if let Some(obj) = text.as_object_mut() {
                 obj.insert("model_type".into(), Value::String(alias.into()));
             }
@@ -3146,11 +3144,13 @@ pub(crate) fn tokenizer(
     // tokenizer_config.json's added_tokens_decoder: the VL placeholder tokens
     // (<|image_pad|>, <|video_pad|>, <|vision_start|>, ...) live here, not in
     // tokenizer.json, so without this merge they never become tokens the encoder can
-    // find in a prompt. Same insertion rule as added_tokens above. The stored
-    // tokenizer.huggingface.json gets them too, or its vocabulary disagrees with the
-    // GGUF tokens at load time.
-    let mut decoder_merged = false;
+    // find in a prompt. tokenizer.json wins, as in transformers, which adds only the
+    // tokens the fast tokenizer lacks: an id that is already taken keeps the token of
+    // tokenizer.json (one warning line for the whole table), an id that is free gets the
+    // decoder entry with its own flags. When nothing was added the stored text is the
+    // input bytes, unchanged.
     let mut decoder_added: Vec<Value> = Vec::new();
+    let mut decoder_differs = false;
     if let Some(decoder) = tc.get("added_tokens_decoder").and_then(Value::as_object) {
         for (id_text, entry) in decoder {
             let Ok(id) = id_text.parse::<usize>() else { continue };
@@ -3158,6 +3158,12 @@ pub(crate) fn tokenizer(
                 return Err("tokenizer vocabulary exceeds safety limit".into());
             }
             let Some(content) = entry.get("content").and_then(Value::as_str) else { continue };
+            if id < pieces.len() && occupied[id] {
+                if pieces[id] != content {
+                    decoder_differs = true;
+                }
+                continue;
+            }
             if id >= pieces.len() {
                 pieces.resize(id + 1, String::new());
                 occupied.resize(id + 1, false);
@@ -3166,39 +3172,39 @@ pub(crate) fn tokenizer(
                     scores.resize(id + 1, 0.0);
                 }
             }
-            if occupied[id] && pieces[id] != content {
-                return Err("added_tokens_decoder entry conflicts with model vocabulary".into());
-            }
             pieces[id] = content.into();
             occupied[id] = true;
             types[id] = if entry.get("special").and_then(Value::as_bool) == Some(true) { 3 } else { 4 };
             ids.insert(content.into(), id as u32);
-            decoder_merged = true;
-            {
-                let mut entry_map = serde_json::Map::new();
-                entry_map.insert("id".into(), Value::from(id as u64));
-                entry_map.insert("content".into(), Value::String(content.to_owned()));
-                entry_map.insert("special".into(), entry.get("special").cloned().unwrap_or(Value::Bool(true)));
-                entry_map.insert("single_word".into(), Value::Bool(false));
-                entry_map.insert("lstrip".into(), Value::Bool(false));
-                entry_map.insert("rstrip".into(), Value::Bool(false));
-                entry_map.insert("normalized".into(), Value::Bool(false));
-                decoder_added.push(Value::Object(entry_map));
-            }
+            let flag = |key: &str| entry.get(key).and_then(Value::as_bool).unwrap_or(false);
+            let mut entry_map = serde_json::Map::new();
+            entry_map.insert("id".into(), Value::from(id as u64));
+            entry_map.insert("content".into(), Value::String(content.to_owned()));
+            entry_map.insert("special".into(), Value::Bool(flag("special")));
+            entry_map.insert("single_word".into(), Value::Bool(flag("single_word")));
+            entry_map.insert("lstrip".into(), Value::Bool(flag("lstrip")));
+            entry_map.insert("rstrip".into(), Value::Bool(flag("rstrip")));
+            entry_map.insert("normalized".into(), Value::Bool(flag("normalized")));
+            decoder_added.push(Value::Object(entry_map));
         }
     }
-    let raw_text = if decoder_merged {
+    if decoder_differs {
+        eprintln!("tokenizer: added_tokens_decoder differs from tokenizer.json for some ids; tokenizer.json wins");
+    }
+    let raw_text = if decoder_added.is_empty() {
+        raw_text
+    } else {
         if let Some(added) = t.get_mut("added_tokens").and_then(Value::as_array_mut) {
-            for entry in decoder_added {
+            for entry in decoder_added.iter() {
                 let id = entry.get("id").and_then(Value::as_u64);
                 if !added.iter().any(|a| a.get("id").and_then(Value::as_u64) == id) {
-                    added.push(entry);
+                    added.push(entry.clone());
                 }
             }
+        } else if let Some(obj) = t.as_object_mut() {
+            obj.insert("added_tokens".into(), Value::Array(decoder_added));
         }
         t.to_string()
-    } else {
-        raw_text
     };
     if occupied.iter().any(|present| !present) {
         return Err(
@@ -3939,6 +3945,102 @@ mod zero_bias_tests {
 
         let non_bias = make_tensor("model.layers.0.mlp.experts.0.gate_proj.weight", "F16", vec![0, 0]);
         assert!(!is_all_zero_bias(&non_bias));
+    }
+}
+
+
+#[cfg(test)]
+mod tokenizer_decoder_tests {
+    use super::{tokenizer, Meta};
+    use serde_json::{json, Value};
+
+    fn fixture(tokenizer_json: &Value, config: &Value) -> (tempfile::TempDir, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let text = serde_json::to_string(tokenizer_json).unwrap();
+        std::fs::write(dir.path().join("tokenizer.json"), &text).unwrap();
+        std::fs::write(dir.path().join("tokenizer_config.json"), serde_json::to_string(config).unwrap()).unwrap();
+        (dir, text)
+    }
+
+    fn base() -> Value {
+        json!({
+            "model": {"type": "BPE", "vocab": {"a": 0, "b": 1, "<|endoftext|>": 2}, "merges": []},
+            "added_tokens": [{"id": 2, "content": "<|endoftext|>", "special": true}]
+        })
+    }
+
+    fn meta<'a>(out: &'a [(String, Meta)], key: &str) -> &'a Meta {
+        out.iter().find(|(k, _)| k == key).map(|(_, v)| v).unwrap()
+    }
+
+    fn hf_json(out: &[(String, Meta)]) -> String {
+        match meta(out, "tokenizer.huggingface.json") {
+            Meta::Str(s) => s.clone(),
+            _ => panic!("stored json"),
+        }
+    }
+
+    fn tokens(out: &[(String, Meta)]) -> Vec<String> {
+        match meta(out, "tokenizer.ggml.tokens") {
+            Meta::Strs(v) => v.clone(),
+            _ => panic!("tokens"),
+        }
+    }
+
+    #[test]
+    fn without_missing_decoder_tokens_the_stored_json_is_the_input_bytes() {
+        // same content in both files (the common case): the stored text is untouched
+        let cfg = json!({"added_tokens_decoder": {"2": {"content": "<|endoftext|>", "special": true}}});
+        let (dir, text) = fixture(&base(), &cfg);
+        let (_, out) = tokenizer(dir.path(), 3, &json!({})).unwrap();
+        assert_eq!(hf_json(&out), text, "no token was added, the stored text must not change");
+        assert_eq!(tokens(&out), ["a", "b", "<|endoftext|>"]);
+    }
+
+    #[test]
+    fn a_conflicting_decoder_entry_keeps_the_tokenizer_json_token() {
+        // tokenizer.json wins: the decoder names a different text for an occupied id
+        let cfg = json!({"added_tokens_decoder": {"1": {"content": "ZZZ", "special": false}}});
+        let (dir, text) = fixture(&base(), &cfg);
+        let r = tokenizer(dir.path(), 3, &json!({}));
+        let (_, out) = r.expect("a differing entry is a warning, not an error");
+        assert_eq!(tokens(&out)[1], "b", "the tokenizer.json token stays");
+        assert_eq!(hf_json(&out), text, "nothing was added, so the stored text is untouched");
+    }
+
+    #[test]
+    fn a_decoder_id_beyond_the_vocabulary_adds_only_that_token() {
+        // the Qwen2-VL case: ids the fast tokenizer lacks are added, with their flags
+        let mut tj = base();
+        tj["model"]["vocab"] = json!({"a": 0, "b": 1});
+        tj["added_tokens"] = json!([]);
+        let cfg = json!({"added_tokens_decoder": {
+            "2": {"content": "<|image_pad|>", "special": true, "lstrip": true, "rstrip": false, "single_word": true, "normalized": true},
+            "3": {"content": "<|video_pad|>", "special": false}
+        }});
+        let (dir, _text) = fixture(&tj, &cfg);
+        let (_, out) = tokenizer(dir.path(), 4, &json!({})).unwrap();
+        assert_eq!(tokens(&out), ["a", "b", "<|image_pad|>", "<|video_pad|>"]);
+        let stored: Value = serde_json::from_str(&hf_json(&out)).unwrap();
+        let added = stored["added_tokens"].as_array().unwrap();
+        let img = added.iter().find(|a| a["id"] == 2).expect("image_pad stored");
+        assert_eq!(img["lstrip"], true, "lstrip is taken from the entry");
+        assert_eq!(img["rstrip"], false);
+        assert_eq!(img["single_word"], true);
+        assert_eq!(img["normalized"], true);
+        assert_eq!(img["special"], true);
+        let vid = added.iter().find(|a| a["id"] == 3).expect("video_pad stored");
+        assert_eq!(vid["special"], false);
+        assert_eq!(vid["lstrip"], false, "a flag the entry does not name stays false");
+    }
+
+    #[test]
+    fn an_entry_for_an_occupied_id_that_agrees_adds_nothing() {
+        let cfg = json!({"added_tokens_decoder": {"2": {"content": "<|endoftext|>", "special": true, "lstrip": true}}});
+        let (dir, text) = fixture(&base(), &cfg);
+        let (_, out) = tokenizer(dir.path(), 3, &json!({})).unwrap();
+        assert_eq!(hf_json(&out), text, "the token is already there: nothing is added or rewritten");
+        assert_eq!(tokens(&out), ["a", "b", "<|endoftext|>"]);
     }
 }
 

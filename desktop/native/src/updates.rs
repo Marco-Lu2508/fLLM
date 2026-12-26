@@ -126,7 +126,7 @@ fn megabytes(bytes: u64) -> String {
 /// The line under the *Updates* title; with a pending update it says what rolling back does.
 pub fn update_line(state: &State, current: &str, tag: &str, pending: Option<&crate::selfupdate::Pending>) -> String {
     if let Some(p) = pending {
-        return format!("This is version {}. The update from {} is not kept yet: Roll back puts version {} back.", p.to_version, p.from_version, p.from_version);
+        return format!("This is version {}. The update from {} is not kept yet: Roll back puts version {} back, and the next start keeps this version by itself.", p.to_version, p.from_version, p.from_version);
     }
     let version = tag.trim_start_matches('v');
     match state {

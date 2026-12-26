@@ -324,6 +324,26 @@ pub(in crate::server) async fn update_config(
     Json(build_status_json(&state)).into_response()
 }
 
+/// `POST /api/studio/plan`: what a model needs on *this* computer (the server's own
+/// machine), so a remote MCP caller plans against the server's hardware, not its own.
+/// Body: `{"model": ..., "context": ..., "device": ...}`.
+pub(in crate::server) async fn plan(Json(body): Json<Value>) -> Response {
+    let model = body.get("model").and_then(Value::as_str).unwrap_or_default().trim();
+    if model.is_empty() {
+        return api_error(StatusCode::BAD_REQUEST, "name a model to plan for");
+    }
+    let context = body.get("context").and_then(Value::as_u64).and_then(|n| usize::try_from(n).ok()).filter(|n| *n > 0);
+    let device = body.get("device").and_then(Value::as_str).unwrap_or("auto");
+    let machine = match crate::plan::Machine::detect(device) {
+        Ok(m) => m,
+        Err(_) => crate::plan::Machine::cpu_only(crate::devices::host_free_memory_bytes(), crate::devices::host_total_memory_bytes()),
+    };
+    match crate::plan::build_report(model, &machine, context, None, false) {
+        Ok(report) => Json(report.to_json()).into_response(),
+        Err(e) => api_error(StatusCode::BAD_REQUEST, &e),
+    }
+}
+
 pub(in crate::server) async fn hardware(
     Query(query): Query<HashMap<String, String>>,
 ) -> Response {

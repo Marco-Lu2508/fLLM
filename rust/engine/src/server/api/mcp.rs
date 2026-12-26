@@ -221,13 +221,13 @@ impl<T: Transport> Client<T> {
 
     #[cfg(test)]
     pub fn call_tool(&mut self, name: &str, arguments: Value, timeout: Duration) -> Result<(String, bool), McpError> {
-        Ok(result_media(&self.request("tools/call", json!({"name": name, "arguments": arguments}), timeout)?, "anonymous").0)
+        Ok(result_media(&self.request("tools/call", json!({"name": name, "arguments": arguments}), timeout)?, "anonymous", &tool_media::cache_dir()).0)
     }
 
     /// Like [`Self::call_tool`], with the media of the answer parsed out (see `result_media`).
     pub fn call_tool_full(&mut self, name: &str, arguments: Value, timeout: Duration, owner: &str) -> Result<CallAnswer, McpError> {
         let result = self.request("tools/call", json!({"name": name, "arguments": arguments}), timeout)?;
-        let ((text, is_error), media, cards) = result_media(&result, owner);
+        let ((text, is_error), media, cards) = result_media(&result, owner, &tool_media::cache_dir());
         Ok(CallAnswer { text, is_error, media, cards })
     }
 }
@@ -243,7 +243,7 @@ pub(super) struct CallAnswer {
 /// The text of a `tools/call` result: text blocks joined by newlines, images and audio noted, resources by their text.
 #[cfg(test)]
 fn result_text(result: &Value) -> (String, bool) {
-    result_media(result, "anonymous").0
+    result_media(result, "anonymous", &tool_media::cache_dir()).0
 }
 
 /// One parsed `tools/call` result: the text for the model, its media (cached, with the cards'
@@ -253,19 +253,24 @@ fn result_text(result: &Value) -> (String, bool) {
 /// becomes a card line with its size, sound and other files a line with a download. A block
 /// that does not pass the cache checks is noted with the reason instead of `[image]`, and no
 /// block is ever fetched from an address a tool sent.
-pub(super) fn result_media(result: &Value, owner: &str) -> ((String, bool), Vec<Value>, Vec<String>) {
+pub(super) fn result_media(result: &Value, owner: &str, dir: &std::path::Path) -> ((String, bool), Vec<Value>, Vec<String>) {
     let mut parts: Vec<String> = Vec::new();
     let mut media: Vec<Value> = Vec::new();
     let mut cards: Vec<String> = Vec::new();
     let mut images = 0usize;
+    // the limit of four counts pictures; sound and files are kept as downloads beside them,
+    // and the note names the kind that was turned away
     let keep = |parts: &mut Vec<String>, media: &mut Vec<Value>, cards: &mut Vec<String>, images: &mut usize, mime: &str, data: &str, kind: &str| {
-        if *images >= tool_media::MAX_IMAGES_PER_CALL {
-            parts.push("the picture was not kept (at most four per call)".to_owned());
+        let picture = kind == "image";
+        if picture && *images >= tool_media::MAX_IMAGES_PER_CALL {
+            parts.push(format!("the {kind} was not kept (at most {} pictures per call)", tool_media::MAX_IMAGES_PER_CALL));
             return;
         }
-        match tool_media::store(owner, mime, data) {
+        match tool_media::store(dir, owner, mime, data) {
             Ok((entry, _)) => {
-                *images += 1;
+                if picture {
+                    *images += 1;
+                }
                 cards.push(entry.card_line());
                 parts.push(format!("[{} {}]", kind, entry.route()));
                 media.push(entry.to_json());
@@ -1133,29 +1138,34 @@ pub(in crate::server) async fn media_file(axum::extract::Path(file): axum::extra
     let owner = crate::server::security::current_caller()
         .and_then(|c| c.limiter.map(|k| k.id.clone()))
         .unwrap_or_else(|| "anonymous".to_owned());
-    let Some(entry) = tool_media::lookup(&owner, &file) else {
+    let dir = tool_media::cache_dir();
+    // the record lookup and the file read are file access: they run on a blocking thread,
+    // never inside the async handler
+    let found = tokio::task::spawn_blocking(move || -> Option<(tool_media::MediaEntry, Vec<u8>)> {
+        let entry = tool_media::lookup(&dir, &owner, &file)?;
+        let bytes = std::fs::read(dir.join(format!("{}.{}", entry.sha, entry.ext))).ok()?;
+        Some((entry, bytes))
+    })
+    .await
+    .ok()
+    .flatten();
+    let Some((entry, bytes)) = found else {
         return api_error(StatusCode::NOT_FOUND, "that media is not in the cache (or it belongs to another session)");
     };
-    let path = tool_media::cache_dir().join(format!("{}.{}", entry.sha, entry.ext));
-    match std::fs::read(&path) {
-        Ok(bytes) => {
-            let mime = entry.mime.clone();
-            let mut response = Body::from(bytes).into_response();
-            response.headers_mut().insert(header::CONTENT_TYPE, axum::http::HeaderValue::from_str(&mime).unwrap_or(header::HeaderValue::from_static("application/octet-stream")));
-            response.headers_mut().insert(header::HeaderName::from_static("cache-control"), axum::http::HeaderValue::from_static("private, max-age=31536000, immutable"));
-            // never sniff: a block is served exactly as its checked type says, and anything
-            // that is not a picture downloads instead of rendering in the browser
-            response.headers_mut().insert(header::HeaderName::from_static("x-content-type-options"), axum::http::HeaderValue::from_static("nosniff"));
-            if entry.kind != "image" {
-                let name = format!("{}.{}", entry.sha, entry.ext);
-                if let Ok(value) = axum::http::HeaderValue::from_str(&format!("attachment; filename=\"{name}\"")) {
-                    response.headers_mut().insert(header::CONTENT_DISPOSITION, value);
-                }
-            }
-            response
+    let mime = entry.mime.clone();
+    let mut response = Body::from(bytes).into_response();
+    response.headers_mut().insert(header::CONTENT_TYPE, axum::http::HeaderValue::from_str(&mime).unwrap_or(header::HeaderValue::from_static("application/octet-stream")));
+    response.headers_mut().insert(header::HeaderName::from_static("cache-control"), axum::http::HeaderValue::from_static("private, max-age=31536000, immutable"));
+    // never sniff: a block is served exactly as its checked type says, and anything
+    // that is not a picture downloads instead of rendering in the browser
+    response.headers_mut().insert(header::HeaderName::from_static("x-content-type-options"), axum::http::HeaderValue::from_static("nosniff"));
+    if entry.kind != "image" {
+        let name = format!("{}.{}", entry.sha, entry.ext);
+        if let Ok(value) = axum::http::HeaderValue::from_str(&format!("attachment; filename=\"{name}\"")) {
+            response.headers_mut().insert(header::CONTENT_DISPOSITION, value);
         }
-        Err(_) => api_error(StatusCode::NOT_FOUND, "that media is not in the cache (or it belongs to another session)"),
     }
+    response
 }
 
 /// `POST /api/studio/mcp/resources` `{server}`: the resources a server publishes.
@@ -1319,7 +1329,6 @@ mod tests {
         let _dir = std::env::temp_dir().join(format!("fllm-mcp-media-{}-{}", std::process::id(), _dir_tag()));
         let _ = std::fs::remove_dir_all(&_dir);
         std::fs::create_dir_all(&_dir).unwrap();
-        std::env::set_var("FLLM_HOME", &_dir);
         let mut client = Client::new(Mock::new(|req| {
             assert_eq!(req["method"], "tools/call");
             assert_eq!(req["params"]["name"], "echo");
@@ -1345,7 +1354,6 @@ mod tests {
         let _dir = std::env::temp_dir().join(format!("fllm-mcp-media-{}-{}", std::process::id(), _dir_tag()));
         let _ = std::fs::remove_dir_all(&_dir);
         std::fs::create_dir_all(&_dir).unwrap();
-        std::env::set_var("FLLM_HOME", &_dir);
         use base64::Engine;
         use image::ImageEncoder;
         let mut png = Vec::new();
