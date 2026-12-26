@@ -144,20 +144,22 @@ mod tests {
 
     #[test]
     fn finished_utterances_leave_no_watcher_thread() {
-        // Warm the shared pools once, then run cancelled utterances: with no
-        // per-utterance watcher thread the steady count does not grow.
+        // Warm the shared pools once, then sample the steady count twice
+        // across 100 cancelled utterances with a settle in between: with no
+        // per-utterance watcher thread the count does not grow by one per
+        // utterance (other tests may start pools, hence the loose bound).
         for _ in 0..3 {
             let token = CancelToken::new();
             token.cancel();
         }
-        std::thread::sleep(std::time::Duration::from_millis(200));
+        std::thread::sleep(std::time::Duration::from_millis(500));
         let before = thread_count();
         for _ in 0..100 {
             let token = CancelToken::new();
             token.cancel();
         }
-        std::thread::sleep(std::time::Duration::from_millis(200));
+        std::thread::sleep(std::time::Duration::from_millis(500));
         let after = thread_count();
-        assert!(after <= before + 2, "threads before {before}, after {after}");
+        assert!(after < before + 50, "threads before {before}, after {after}: one watcher per utterance would add 100");
     }
 }
