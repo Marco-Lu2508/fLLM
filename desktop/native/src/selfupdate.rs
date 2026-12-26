@@ -1438,7 +1438,7 @@ mod tests {
     // whole new version, never a mixture (the journal is written first, the exe is
     // replaced last, and a rollback that was itself interrupted is finished by recover) ---
 
-    fn tree(root: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+    fn tree(root: &Path) -> Tree {
         fn walk(root: &Path, dir: &Path, out: &mut std::collections::BTreeMap<String, Vec<u8>>) {
             let Ok(entries) = std::fs::read_dir(dir) else { return };
             for e in entries.flatten() {
@@ -1469,7 +1469,7 @@ mod tests {
         out
     }
 
-    fn snap(files: &[(&str, &str)]) -> std::collections::BTreeMap<String, Vec<u8>> {
+    fn snap(files: &[(&str, &str)]) -> Tree {
         files.iter().map(|(k, v)| ((*k).to_owned(), v.as_bytes().to_vec())).collect()
     }
 
@@ -1485,7 +1485,10 @@ mod tests {
         walk(root)
     }
 
-    fn layout_a() -> (tempfile::TempDir, tempfile::TempDir, std::collections::BTreeMap<String, Vec<u8>>, std::collections::BTreeMap<String, Vec<u8>>) {
+    type Tree = std::collections::BTreeMap<String, Vec<u8>>;
+    type Layout = (tempfile::TempDir, tempfile::TempDir, Tree, Tree);
+
+    fn layout_a() -> Layout {
         let install = staged(&[("fllm-app", "old-app"), ("fllm-rs", "old-engine"), ("keep.txt", "mine"), ("lib/core.dll", "old-dll")], false);
         let stage = staged(&[("fllm-app", "new-app"), ("fllm-rs", "new-engine"), ("lib/core.dll", "new-dll"), ("sub/new.txt", "new-file")], true);
         let old = snap(&[("fllm-app", "old-app"), ("fllm-rs", "old-engine"), ("keep.txt", "mine"), ("lib/core.dll", "old-dll")]);
@@ -1493,7 +1496,7 @@ mod tests {
         (install, stage, old, new)
     }
 
-    fn bundle_layout() -> (tempfile::TempDir, tempfile::TempDir, std::collections::BTreeMap<String, Vec<u8>>, std::collections::BTreeMap<String, Vec<u8>>) {
+    fn bundle_layout() -> Layout {
         let root = tempfile::tempdir().unwrap();
         let stage = tempfile::tempdir().unwrap();
         let write = |base: &Path, files: &[(&str, &str)]| {
