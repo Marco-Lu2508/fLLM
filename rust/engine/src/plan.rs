@@ -179,7 +179,23 @@ pub fn gguf_download_files(inventory: &[(String, u64)], selected: &str, dest_of:
     for part in crate::hub::gguf_shards(&first, &names)? {
         files.push(planned_file(&part, dest_of(&part), size_of(&part)));
     }
+    // the vision projector the repository publishes beside the text model: `run` and
+    // `serve` fetch it too (F16/BF16 first, then Q8_0), so the plan counts it. A missing
+    // one changes nothing; an unsupported one is named in the report notes, not counted.
+    if let Some(name) = mmproj_file(inventory) {
+        if crate::hub::mmproj_rank_pub(&name) < 2 || inventory.iter().any(|(n, _)| n == &name) {
+            files.push(planned_file(&name, dest_of(&name), size_of(&name)));
+        }
+    }
     Ok(files)
+}
+
+/// The mmproj file of a repository inventory that `run`/`serve` would fetch: the best ranked
+/// candidate (F16/BF16, then Q8_0, then by name), or `None` when the repository has none.
+pub fn mmproj_file(inventory: &[(String, u64)]) -> Option<String> {
+    let mut candidates: Vec<String> = inventory.iter().map(|(n, _)| n.clone()).filter(|n| crate::hub::mmproj_name_pub(n)).collect();
+    candidates.sort_by(|a, b| crate::hub::mmproj_rank_pub(a).cmp(&crate::hub::mmproj_rank_pub(b)).then_with(|| a.cmp(b)));
+    candidates.into_iter().next()
 }
 
 /// What the safe-tensors header of one file says: `(tensor name, dtype, shape, stored bytes)`.
@@ -624,6 +640,11 @@ pub(crate) fn missing_bytes_for_resolve(
     };
     let selected = crate::hub::first_shard(selected, &siblings)?;
     let mut names: Vec<String> = Vec::new();
+    if selected.is_some() {
+        if let Some(mm) = mmproj_file(&siblings.iter().map(|n| ((*n).to_owned(), session.size_of(n).unwrap_or(0))).collect::<Vec<_>>()) {
+            names.push(mm);
+        }
+    }
     if let Some(file) = &selected {
         if !siblings.contains(&file.as_str()) {
             return Ok(0);
