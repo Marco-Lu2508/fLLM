@@ -230,6 +230,7 @@ impl Tester<'_> {
             chunk: None,
             sinks: case.sinks.then(|| Arc::new(self.rng.vector(heads, 2.0))),
             alibi_slopes: None,
+        prefix_unresident: false,
         };
         let layers = 1usize;
         let layer = 0usize;

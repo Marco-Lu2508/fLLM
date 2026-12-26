@@ -412,6 +412,15 @@ struct FllmStream {
         cudaEvent_t ev = nullptr;
         bool pending = false;
     } aout[2];
+    // Asynchronous downloads into pinned slots (fllm_cuda_download_async): each slot owns
+    // one pinned buffer and one event, so a copy can be in flight while the host keeps
+    // computing and is collected later with fllm_cuda_download_wait.
+    struct AsyncDl {
+        void *host = nullptr;
+        size_t cap = 0;
+        cudaEvent_t ev = nullptr;
+        bool pending = false;
+    } adl[2];
     const int *last_ids_dev = nullptr;  // device ids of the last argmax / sample launch: the input of fllm_cuda_embed_gather
     // CUDA graphs of whole decode steps (see fllm_cuda_graph_begin): the one being captured, and a counter that is bumped whenever a
     // scratch buffer a captured kernel may point to is freed (a graph captured before that is stale)
@@ -522,6 +531,10 @@ void fllm_cuda_stream_destroy(FllmStream *st) {
         cudaFreeHost(o.top_ids);
         cudaFreeHost(o.top_lp);
         if (o.ev) cudaEventDestroy(o.ev);
+    }
+    for (auto &d : st->adl) {
+        cudaFreeHost(d.host);
+        if (d.ev) cudaEventDestroy(d.ev);
     }
     for (auto *g : st->graphs) {
         if (g) {
@@ -708,6 +721,42 @@ int fllm_cuda_download(FllmStream *st, void *dst, const void *src, size_t bytes)
 int fllm_cuda_copy(FllmStream *st, void *dst, const void *src, size_t bytes) {
     PREP(st);
     CHECK(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToDevice, st->s), "copy");
+    return 0;
+}
+
+// Enqueue a download into the pinned buffer of slot `slot` (0 or 1) and return at once;
+// the event records when the copy is done. fllm_cuda_download_wait collects it into the
+// caller's buffer. A slot still pending is an error.
+int fllm_cuda_download_async(FllmStream *st, int slot, const void *src, size_t bytes) {
+    PREP(st);
+    if (slot < 0 || slot > 1) return fllm_set_error("download_async: slot %d out of range (0 or 1)", slot);
+    FllmStream::AsyncDl &d = st->adl[slot];
+    if (d.pending) return fllm_set_error("download_async: slot %d is still pending", slot);
+    if (bytes > d.cap) {
+        CHECK(cudaStreamSynchronize(st->s), "cudaStreamSynchronize");
+        cudaFreeHost(d.host);
+        d.host = nullptr;
+        d.cap = 0;
+        CHECK(cudaHostAlloc(&d.host, bytes > 0 ? bytes : 1, cudaHostAllocDefault), "cudaHostAlloc(download_async)");
+        d.cap = bytes;
+    }
+    if (!d.ev) CHECK(cudaEventCreateWithFlags(&d.ev, cudaEventDisableTiming), "cudaEventCreate(download_async)");
+    CHECK(cudaMemcpyAsync(d.host, src, bytes, cudaMemcpyDeviceToHost, st->s), "download_async");
+    CHECK(cudaEventRecord(d.ev, st->s), "cudaEventRecord(download_async)");
+    d.pending = true;
+    return 0;
+}
+
+// Wait for the asynchronous download of `slot` and copy its bytes into `dst`. A finished
+// (or never enqueued) slot is a no-op success.
+int fllm_cuda_download_wait(FllmStream *st, int slot, void *dst, size_t bytes) {
+    if (slot < 0 || slot > 1) return fllm_set_error("download_wait: slot %d out of range (0 or 1)", slot);
+    FllmStream::AsyncDl &d = st->adl[slot];
+    if (!d.pending) return 0;
+    CHECK(cudaEventSynchronize(d.ev), "download_wait");
+    d.pending = false;
+    if (bytes > d.cap) return fllm_set_error("download_wait: %zu bytes into a %zu byte slot", bytes, d.cap);
+    if (dst && dst != d.host) memcpy(dst, d.host, bytes);
     return 0;
 }
 

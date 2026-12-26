@@ -144,6 +144,8 @@ mod msl_check;
 
 #[cfg(test)]
 mod tiny_models;
+#[cfg(test)]
+mod kv_resident_tests;
 
 pub mod devices;
 pub mod placement;
@@ -258,6 +260,7 @@ pub mod version;
 pub mod import;
 pub mod kv_format;
 pub mod kv_geometry;
+pub mod kv_resident;
 pub mod catalog;
 pub mod image_gen;
 pub mod ppl;

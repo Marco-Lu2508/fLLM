@@ -143,6 +143,10 @@ pub enum MtpSource {
 
 pub struct InferenceRuntime {
     pub model: GgufModel,
+    /// Typed `--kv-resident` option (no environment bridge): request plus
+    /// the planner's complete-fits verdict, applied at attach.
+    kv_resident_request: crate::kv_resident::KvResidentRequest,
+    kv_resident_complete_fits: bool,
     pub(crate) scheduler: Scheduler,
     pub(crate) key: Vec<u16>,
     pub(crate) value: Vec<u16>,
@@ -269,6 +273,12 @@ impl InferenceRuntime {
         Self::with_speculative(model, max_sequences, max_batched_tokens, eos_ids, 0, 0)
     }
 
+    /// Set the typed `--kv-resident` option before `attach_compute`.
+    pub fn set_kv_resident(&mut self, request: crate::kv_resident::KvResidentRequest, complete_fits: bool) {
+        self.kv_resident_request = request;
+        self.kv_resident_complete_fits = complete_fits;
+    }
+
     pub fn with_speculative(
         model: GgufModel,
         max_sequences: usize,
@@ -336,6 +346,8 @@ impl InferenceRuntime {
         let prefetch_tx = spawn_prefetcher(std::sync::Arc::clone(&kv_tier));
         Ok(Self {
             model,
+            kv_resident_request: crate::kv_resident::KvResidentRequest::Off,
+            kv_resident_complete_fits: true,
             scheduler,
             key: vec![0; key_len],
             value: vec![0; value_len],
@@ -2226,7 +2238,15 @@ impl InferenceRuntime {
             value_format.check_dim(self.model.config().layer_value_dim(l))?;
         }
         // one decoder, or rank 0 of the group the command line asked for (`--tensor-parallel-size`, `--pipeline-parallel-size`, `--device a,b`)
-        self.decoder = Some(crate::parallel::load_main(&self.model, device)?);
+        // `load_main` attaches the device inside `RustDecoder::load`
+        // (`attach_accelerator` -> `init_backend`), so the typed request
+        // must reach the decoder BEFORE that call. `load_main` therefore
+        // takes the request as a parameter (see `parallel::load_main_req`);
+        // setting it afterwards errors in `set_kv_resident`.
+        self.decoder = Some(crate::parallel::load_main_req(&self.model, device, self.kv_resident_request, self.kv_resident_complete_fits)?);
+        if let Some(dec) = self.decoder.as_mut() {
+            dec.set_kv_resident_complete_fits(self.kv_resident_complete_fits);
+        }
         // the host CPU runs the model unless an accelerator backend took it (`auto` falls back to the CPU on machines without a usable GPU);
         // a parallel group keeps the KV of every layer on the rank that runs it, so block copies on rank 0 alone would be wrong
         self.shared_choices_cpu = self.decoder.as_ref().is_some_and(|decoder| !decoder.uses_accelerator() && !decoder.is_parallel());
@@ -3419,6 +3439,9 @@ impl InferenceRuntime {
         if let Some(metrics) = &self.metrics {
             let (running, waiting, free, total, hits) = self.metrics_snapshot();
             metrics.snapshot(running, waiting, free, total, hits);
+            if let Some((h, m, b, e, _, _)) = self.decoder.as_ref().and_then(|d| d.kv_resident_counters()) {
+                metrics.set_kv_resident(h, m, b, e);
+            }
         }
         self.batch_stats.scheduler_ns += schedule_started.elapsed().as_nanos() as u64;
         if let Some(metrics) = &self.metrics {

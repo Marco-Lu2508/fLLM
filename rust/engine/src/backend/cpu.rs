@@ -264,6 +264,10 @@ impl CpuBackend {
 }
 
 impl Backend for CpuBackend {
+    fn reads_visible_blocks_only(&self) -> bool {
+        true
+    }
+
     fn name(&self) -> &str {
         "CPU"
     }
@@ -277,7 +281,7 @@ impl Backend for CpuBackend {
     }
 
     fn create_stream(&self) -> Result<Box<dyn Stream>, BackendError> {
-        Ok(Box::new(CpuStream))
+        Ok(Box::new(CpuStream::default()))
     }
 
     fn allocate_buffer(&self, size: usize) -> Result<DeviceBuffer, BackendError> {
@@ -673,9 +677,41 @@ fn attention_scalar(
 }
 
 /// Execution stream for host CPU.
-pub struct CpuStream;
+#[derive(Default)]
+pub struct CpuStream {
+    /// Bytes of the asynchronous downloads queued in slots 0 and 1, waiting
+    /// for `download_collect` (the stand-in copies at queue time, so the
+    /// host bytes are already final; the slot only tracks what is pending).
+    pub pending: [usize; 2],
+    /// Test builds: the block tables and lengths seen since `begin_step`, by address and length, with their contents.
+    #[cfg(test)]
+    step_arrays: Option<Vec<(usize, Vec<i64>)>>,
+}
+
+#[cfg(test)]
+impl CpuStream {
+    /// CUDA and HIP stage a host array once per `begin_step` and know it by its address and size: an array that is written again within a
+    /// step would be read in its old state there.
+    fn check_step_array(&mut self, array: &[i64]) {
+        let Some(seen) = self.step_arrays.as_mut() else { return };
+        match seen.iter().find(|(at, old)| *at == array.as_ptr() as usize && old.len() == array.len()) {
+            Some((_, old)) => assert!(old == array, "a block table changed within a step without a new begin_step"),
+            None => seen.push((array.as_ptr() as usize, array.to_vec())),
+        }
+    }
+}
 
 impl Stream for CpuStream {
+    #[cfg(test)]
+    fn begin_step(&mut self) {
+        self.step_arrays = Some(Vec::new());
+    }
+
+    #[cfg(test)]
+    fn end_step(&mut self) {
+        self.step_arrays = None;
+    }
+
     fn synchronize(&mut self) -> Result<(), BackendError> {
         Ok(())
     }
@@ -700,6 +736,33 @@ impl Stream for CpuStream {
             )));
         }
         with_buffer_slice(src, |s| dst.copy_from_slice(&s[..dst.len()]))
+    }
+
+    fn download_async(&mut self, slot: usize, dst: &mut [u8], src: &DeviceBuffer) -> Result<(), BackendError> {
+        if slot > 1 {
+            return Err(BackendError::BufferError(format!("download slot {slot} out of range (0 or 1)")));
+        }
+        if self.pending[slot] > 0 {
+            return Err(BackendError::BufferError(format!("download slot {slot} still pending")));
+        }
+        self.download(dst, src)?;
+        self.pending[slot] = dst.len();
+        Ok(())
+    }
+
+    fn download_collect(&mut self, slot: usize, dst: &mut [u8]) -> Result<(), BackendError> {
+        if slot > 1 {
+            return Err(BackendError::BufferError(format!("download slot {slot} out of range (0 or 1)")));
+        }
+        if dst.len() < self.pending[slot] {
+            return Err(BackendError::BufferError(format!(
+                "download collect of {} bytes into a {} byte buffer",
+                self.pending[slot],
+                dst.len()
+            )));
+        }
+        self.pending[slot] = 0;
+        Ok(())
     }
 
     fn copy_buffer(
@@ -2283,6 +2346,11 @@ fn attention_paged(
         layer_idx: usize,
         params: &AttentionParams,
     ) -> Result<(), BackendError> {
+        #[cfg(test)]
+        {
+            self.check_step_array(block_tables);
+            self.check_step_array(lengths);
+        }
         params.validate(kv, block_tables, lengths, layer_idx)?;
         let (dk, dv, heads) = (params.head_dim, params.value_dim, params.num_heads);
         let rows = lengths.len();
@@ -2350,6 +2418,234 @@ fn attention_paged(
             ),
         };
         write_f32(out, &attn_out, "attention_paged")
+    }
+
+    fn supports_dsa(&self, _params: &DsaParams, _key_dim: usize, _kv_kind: i32) -> bool {
+        true
+    }
+
+    /// CPU stand-in for `dsa.cu`: writes indexer keys to the store, scores
+    /// every visible position through the block table (slot =
+    /// table[p/block] * block + p%block, exactly as the kernel), and keeps
+    /// the best `topk` positions ascending (-1 padded). Pooled mode pools
+    /// per-channel softmax(gate+ape) over each pool first (as
+    /// `dsa_pool_scores_kernel`), then expands kept pools to tokens plus
+    /// the always-tail unfinished pool (as `dsa_expand_kernel`).
+    #[allow(clippy::too_many_arguments)]
+    fn dsa_select(
+        &mut self,
+        sel: &mut DeviceBuffer,
+        store: &mut DeviceBuffer,
+        q: &DeviceBuffer,
+        k: &DeviceBuffer,
+        gate: Option<&DeviceBuffer>,
+        ape: Option<&DeviceBuffer>,
+        w: &DeviceBuffer,
+        slots: &[usize],
+        block_tables: &[i64],
+        lengths: &[i64],
+        params: &DsaParams,
+    ) -> Result<(), BackendError> {
+        let rows = lengths.len();
+        let (dim, heads) = (params.dim, params.heads);
+        let width = params.store_width();
+        let slot_of = |r: usize, p: usize| -> usize {
+            block_tables[r * params.stride + p / params.block_size] as usize * params.block_size + p % params.block_size
+        };
+        let q_data = read_f32(q)?;
+        let k_data = read_f32(k)?;
+        let w_data = read_f32(w)?;
+        let gate_data: Vec<f32> = match gate {
+            Some(g) => read_f32(g)?,
+            None => Vec::new(),
+        };
+        let ape_data: Vec<f32> = match ape {
+            Some(a) => read_f32(a)?,
+            None => Vec::new(),
+        };
+        // Write new keys (and gate scores) into the store.
+        let mut store_data = read_f32(store)?;
+        for r in 0..rows {
+            let slot = slots[r];
+            for d in 0..dim {
+                store_data[slot * width + d] = k_data[r * dim + d];
+                if params.kpool > 1 {
+                    store_data[slot * width + dim + d] = gate_data[r * dim + d];
+                }
+            }
+        }
+        write_f32(store, &store_data, "dsa_select")?;
+        let sel_width = params.sel_width();
+        let mut out: Vec<i32> = vec![-1; rows * sel_width];
+        for r in 0..rows {
+            let n = lengths[r] as usize;
+            let qw = &q_data[r * heads * dim..(r + 1) * heads * dim];
+            let ws = &w_data[r * heads..(r + 1) * heads];
+            let list: Vec<u32> = if params.kpool > 1 {
+                let kpool = params.kpool;
+                let complete = n / kpool;
+                let mut scored: Vec<(f32, u32)> = (0..complete)
+                    .map(|pool| {
+                        let mut pooled = vec![0.0f32; dim];
+                        for c in 0..dim {
+                            let mut mx = f32::NEG_INFINITY;
+                            let mut lg = vec![0.0f32; kpool];
+                            for j in 0..kpool {
+                                let p = pool * kpool + j;
+                                let sl = slot_of(r, p);
+                                lg[j] = store_data[sl * width + dim + c] + ape_data[j * dim + c];
+                                if lg[j] > mx { mx = lg[j]; }
+                            }
+                            let ex: Vec<f32> = lg.iter().map(|&v| (v - mx).exp()).collect();
+                            let sum: f32 = ex.iter().sum();
+                            let acc: f32 = ex.iter().enumerate().map(|(j, &e)| {
+                                let sl = slot_of(r, pool * kpool + j);
+                                e / sum * store_data[sl * width + c]
+                            }).sum();
+                            pooled[c] = acc;
+                        }
+                        let mut score = 0.0f32;
+                        for h in 0..heads {
+                            let mut dot = 0.0f32;
+                            for d in 0..dim {
+                                dot += qw[h * dim + d] * pooled[d];
+                            }
+                            dot *= params.scale;
+                            if dot > 0.0 {
+                                score += dot * ws[h] * params.head_scale;
+                            }
+                        }
+                        (score, pool as u32)
+                    })
+                    .collect();
+                let keep = (params.topk / kpool).min(scored.len());
+                scored.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+                let mut pools: Vec<u32> = scored[..keep].iter().map(|s| s.1).collect();
+                pools.sort_unstable();
+                let mut v: Vec<u32> = pools.iter().flat_map(|&pool| (0..kpool as u32).map(move |j| pool * kpool as u32 + j)).collect();
+                if params.always_tail {
+                    v.extend((n - n % kpool) as u32..n as u32);
+                }
+                v.sort_unstable();
+                v
+            } else {
+                let mut scored: Vec<(f32, u32)> = (0..n)
+                    .map(|p| {
+                        let sl = slot_of(r, p);
+                        let key = &store_data[sl * width..sl * width + dim];
+                        let mut score = 0.0f32;
+                        for h in 0..heads {
+                            let mut dot = 0.0f32;
+                            for d in 0..dim {
+                                dot += qw[h * dim + d] * key[d];
+                            }
+                            dot *= params.scale;
+                            if dot > 0.0 {
+                                score += dot * ws[h] * params.head_scale;
+                            }
+                        }
+                        (score, p as u32)
+                    })
+                    .collect();
+                if n <= params.topk {
+                    scored.iter().map(|s| s.1).collect()
+                } else {
+                    scored.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+                    let mut best: Vec<u32> = scored[..params.topk].iter().map(|s| s.1).collect();
+                    best.sort_unstable();
+                    best
+                }
+            };
+            for (j, &pos) in list.iter().enumerate() {
+                if j < sel_width {
+                    out[r * sel_width + j] = pos as i32;
+                }
+            }
+        }
+        with_typed_mut::<i32, _>(sel, |dst| {
+            if dst.len() < out.len() {
+                return Err(invalid("dsa_select output too small"));
+            }
+            dst[..out.len()].copy_from_slice(&out);
+            Ok(())
+        })??;
+        Ok(())
+    }
+
+    /// CPU stand-in for `dsa_attn_kernel`: attention over the POSITIONS in
+    /// `sel`, translated through `block_tables` exactly as the kernel does
+    /// (slot = tables[row][p/block_size] * block_size + p%block_size), so a
+    /// remapped (window) table works with unchanged positions.
+    fn dsa_attention(
+        &mut self,
+        out: &mut DeviceBuffer,
+        q: &DeviceBuffer,
+        kv: &DeviceKvCache,
+        block_tables: &[i64],
+        layer_idx: usize,
+        sel: &DeviceBuffer,
+        topk: usize,
+        params: &AttentionParams,
+    ) -> Result<(), BackendError> {
+        #[cfg(test)]
+        self.check_step_array(block_tables);
+        let rows = sel.size / (topk.max(1) * 4);
+        #[allow(clippy::items_after_statements)]
+        let read_i32 = |buf: &DeviceBuffer| -> Result<Vec<i32>, BackendError> {
+            with_buffer_slice(buf, |b| b.as_chunks::<4>().0.iter().map(|c| i32::from_le_bytes(*c)).collect())
+        };
+        let ids = read_i32(sel)?;
+        let q_data = read_f32(q)?;
+        let key_words = with_typed_mut::<u16, _>(&kv.key_pool, |s| s.to_vec())?;
+        let value_words = with_typed_mut::<u16, _>(&kv.value_pool, |s| s.to_vec())?;
+        let (k_off, v_off) = (kv.layer_key_offset(layer_idx), kv.layer_value_offset(layer_idx));
+        let (words_k, words_v) = (kv.layer_key_words(layer_idx), kv.layer_value_words(layer_idx));
+        let key_layer = &key_words[k_off..k_off + words_k];
+        let value_layer = &value_words[v_off..v_off + words_v];
+        let key_cache = LayerCache::new(key_layer, kv, true);
+        let value_cache = LayerCache::new(value_layer, kv, false);
+        let (dk, dv, heads) = (params.head_dim, params.value_dim, params.num_heads);
+        let group = heads / params.num_kv_heads.max(1);
+        let mut attn_out = vec![0.0f32; rows * heads * dv];
+        for r in 0..rows {
+            let list = &ids[r * topk..(r + 1) * topk];
+            let positions: Vec<usize> = list.iter().filter(|&&p| p >= 0).map(|&p| p as usize).collect();
+            if positions.is_empty() {
+                continue;
+            }
+            let slots: Vec<usize> = positions
+                .iter()
+                .map(|&p| {
+                    block_tables[r * params.stride + p / params.block_size] as usize * params.block_size + p % params.block_size
+                })
+                .collect();
+            for h in 0..heads {
+                let kh = h / group;
+                let query = &q_data[(r * heads + h) * dk..(r * heads + h + 1) * dk];
+                let mut scores: Vec<f32> = slots
+                    .iter()
+                    .map(|&slot| {
+                        let s: f32 = query.iter().enumerate().map(|(d, &qv)| qv * key_cache.value(slot, kh * dk + d)).sum();
+                        s * params.scale
+                    })
+                    .collect();
+                let sink = params.sinks.as_ref().map(|s| s[h]);
+                let max = scores.iter().copied().fold(sink.unwrap_or(f32::NEG_INFINITY), f32::max);
+                let mut sum = sink.map_or(0.0, |s| (s - max).exp());
+                for s in &mut scores {
+                    *s = (*s - max).exp();
+                    sum += *s;
+                }
+                let head_out = &mut attn_out[(r * heads + h) * dv..(r * heads + h + 1) * dv];
+                for (i, &slot) in slots.iter().enumerate() {
+                    let wgt = scores[i] / sum;
+                    for (d, o) in head_out.iter_mut().enumerate() {
+                        *o += wgt * value_cache.value(slot, kh * dv + d);
+                    }
+                }
+            }
+        }
+        write_f32(out, &attn_out, "dsa_attention")
     }
 
     fn kv_cache_write(

@@ -62,7 +62,7 @@ fn usage(error: &str) -> ! {
     if !error.is_empty() {
         eprintln!("{error}");
     }
-    eprintln!("usage: fllm-rs [serve] --model MODEL [--quant TYPE] [--outtype preserve|f16|f32] [--device auto|cpu|cuda|hip|metal|vulkan|dx12|sycl|npu|tpu|BACKEND:N|DEV,DEV,...] [--gpu-memory-utilization 0.90] [--gpu-layers auto|N] [--strict-device] [--expert-cache-mb auto|SIZE|off] [--gpu-expert-cache auto|SIZE|off] [--kv-cache-type TYPE | --kv-cache-dtype TYPE] [--cache-type-k TYPE] [--cache-type-v TYPE] [--speculative off|ngram|draft|dspine|dflash|mtp|medusa|eagle|eagle3|suffix|N] [--speculative-lookup N] [--speculative-window W] [--pin-cores N] [--pool-cores LIST] [--aux-cpus LIST] [--table-io auto|cached|direct|ram] [--expert-io auto|faults|direct|sequential] [--warm-start] [--speculative-model PATH_OR_HF] [--num-speculative-tokens N] [--host 127.0.0.1] [--port 8000] [--ctx auto|N] [--max-seqs 16] [--max-batched-tokens 512] [--threads auto|N] [--tensor-parallel N|auto | --tensor-parallel-size N | -tp N] [--tensor-split 3,1] [--pipeline-parallel-size N | -pp N] [--expert-parallel] [--devices 0,1,..] [--distributed-backend nccl|p2p|local] [--nnodes N --node-rank R --master-addr HOST --master-port P] [--api-key KEY] [--model-name NAME[,ALIAS...]] [--tool-parser auto|ID] [--reasoning-parser auto|ID] [--no-repack] [--no-jump-forward] [--diffusion-mode autoregressive|diffusion|self_speculation] [--diffusion-max-passes N] [--diffusion-threshold F] [--temp T] [--top-p P] [--top-k K]");
+    eprintln!("usage: fllm-rs [serve] --model MODEL [--quant TYPE] [--outtype preserve|f16|f32] [--device auto|cpu|cuda|hip|metal|vulkan|dx12|sycl|npu|tpu|BACKEND:N|DEV,DEV,...] [--gpu-memory-utilization 0.90] [--gpu-layers auto|N] [--strict-device] [--expert-cache-mb auto|SIZE|off] [--gpu-expert-cache auto|SIZE|off] [--kv-resident auto|off|N] [--kv-cache-type TYPE | --kv-cache-dtype TYPE] [--cache-type-k TYPE] [--cache-type-v TYPE] [--speculative off|ngram|draft|dspine|dflash|mtp|medusa|eagle|eagle3|suffix|N] [--speculative-lookup N] [--speculative-window W] [--pin-cores N] [--pool-cores LIST] [--aux-cpus LIST] [--table-io auto|cached|direct|ram] [--expert-io auto|faults|direct|sequential] [--warm-start] [--speculative-model PATH_OR_HF] [--num-speculative-tokens N] [--host 127.0.0.1] [--port 8000] [--ctx auto|N] [--max-seqs 16] [--max-batched-tokens 512] [--threads auto|N] [--tensor-parallel N|auto | --tensor-parallel-size N | -tp N] [--tensor-split 3,1] [--pipeline-parallel-size N | -pp N] [--expert-parallel] [--devices 0,1,..] [--distributed-backend nccl|p2p|local] [--nnodes N --node-rank R --master-addr HOST --master-port P] [--api-key KEY] [--model-name NAME[,ALIAS...]] [--tool-parser auto|ID] [--reasoning-parser auto|ID] [--no-repack] [--no-jump-forward] [--diffusion-mode autoregressive|diffusion|self_speculation] [--diffusion-max-passes N] [--diffusion-threshold F] [--temp T] [--top-p P] [--top-k K]");
     eprintln!("       --multi-step N (alias --num-scheduler-steps): up to N decode rounds per scheduler round while the batch does not change; off by default, CPU backend only until verified elsewhere");
     eprintln!("       --device A,B,C (two or more devices of any backends, the CPU too): the model is split over them by layers in proportion to their free memory and speed (`fllm-rs devices --split MODEL --device A,B,C` shows the plan); --tensor-parallel N|auto groups N same-backend devices per stage, --tensor-split 3,1 sets the shares");
     eprintln!("       --device: BACKEND:N counts the devices of that backend from 0 (vulkan:1 = second Vulkan device; `fllm-rs devices` prints the value to use); auto = best GPU (CUDA > ROCm > Metal > Vulkan > DX12 > SYCL), else CPU");
@@ -85,6 +85,7 @@ fn usage(error: &str) -> ! {
     eprintln!(
         "       sampling: --min-p P --typical-p P --mirostat 0|1|2 --dry-multiplier M --seed S"
     );
+    eprintln!("       --kv-resident auto|off|N (default off): keep the complete KV cache in host RAM and only N resident tokens per layer in VRAM (0/off = whole KV in VRAM); only models whose layers all use a sliding window or chunks qualify, others are refused with the reason (see docs/kv-resident.md). It pays when the weights do not fit beside the KV cache; auto stays off for now");
     eprintln!("       --ctx auto (default) = the trained context of the model: at most 32768 tokens on a GPU (the memory planner lowers it to what fits), at most 8192 on the CPU");
     eprintln!("       --generation-config auto|vllm|PATH (default auto): sampling defaults shipped with the model (GGUF metadata, generation_config.json) for requests that omit them; vllm or --no-generation-config uses none");
     eprintln!("{}", fllm_engine::server::options::USAGE);
@@ -615,6 +616,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut kv_cache_type: Option<String> = None;
     let mut kv_cache_type_k: Option<String> = None;
     let mut kv_cache_type_v: Option<String> = None;
+    let mut kv_resident_request = fllm_engine::kv_resident::KvResidentRequest::Off;
     let mut speculative_lookup = 0usize;
     let mut speculative_mtp = false;
     let mut speculative_window = 32usize;
@@ -981,6 +983,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             "--cache-type-v" | "-ctv" => {
                 let flag = args[i].clone();
                 kv_cache_type_v = Some(value(&args, &mut i, &flag).to_lowercase());
+            }
+            "--kv-resident" => {
+                let flag = args[i].clone();
+                let text = value(&args, &mut i, &flag);
+                kv_resident_request = fllm_engine::kv_resident::KvResidentRequest::parse(&text)
+                    .unwrap_or_else(|e| usage(&e));
             }
             "--speculative" => {
                 let source = value(&args, &mut i, "--speculative");
@@ -1588,8 +1596,46 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     if host_clamp { ", clamped to the free system memory less a reserve: the device shares the RAM of the host" } else { "" },
                     device_free >> 20
                 );
+                // --kv-resident (typed option, no env bridge): resolve the
+                // window BEFORE the memory plan chooses pool size and
+                // offloaded layers, so freed device bytes go to weights.
+                // Auto engages only when the complete KV does not fit beside
+                // the weights; the verdict needs a first unwindowed pass,
+                // compared against the logical pool: fits iff the unwindowed
+                // plan's device KV would hold the complete pool.
+                let kv_bytes_per_block = fllm_engine::kv_geometry::bytes_per_token(model.config(), key_format, value_format) * model.block_size() as u64;
+                let weights_in_ram = model.mapping().index().tensors.iter().map(|t| fllm_engine::backend::memory::device_tensor_bytes(t, &selected_backend)).sum::<u64>();
+                let kv_host_budget = fllm_engine::kv_resident::host_budget_bytes(weights_in_ram);
+                let kv_complete_fits = match fllm_engine::backend::memory::MemoryPlan::plan_for_device(&model, device_free.saturating_sub(draft_reserve), d.total_memory_bytes, gpu_memory_utilization, Some(&gpu_layers), max_batched_tokens, &selected_backend) {
+                    Ok(first) => first.kv_block_count >= model.pool_blocks(),
+                    Err(_) => false,
+                };
+                let kv_window_blocks: Option<usize> = match kv_resident_request {
+                    fllm_engine::kv_resident::KvResidentRequest::Off => None,
+                    req => {
+                        // Indexer flags from the model file: Qwen4 carries
+                        // indexer metadata in the GGUF, MLA sparse models
+                        // carry indexer metadata in the config. Reading them
+                        // here lets the planner classify sparse layers before
+                        // attach (the decoder re-checks with loaded tensors).
+                        let flags = fllm_engine::kv_resident::indexer_flags_from_model(&model);
+                        match fllm_engine::kv_resident::plan_window_sized(req, model.config(), &flags, model.pool_blocks(), model.block_size(), kv_bytes_per_block, kv_host_budget, kv_complete_fits) {
+                            Ok(Some((plan, how))) => {
+                                tracing::info!("{how}: window {} blocks ({:.3} GB on the device), complete copy {:.3} GB in host RAM, freed {:.3} GB (planned before pool/offload choices)", plan.window_blocks, plan.window_bytes() as f64 / 1e9, plan.host_bytes() as f64 / 1e9, plan.freed_bytes() as f64 / 1e9);
+                                Some(plan.window_blocks)
+                            }
+                            Ok(None) => {
+                                if req == fllm_engine::kv_resident::KvResidentRequest::Auto {
+                                    tracing::info!("--kv-resident auto stays off: auto stays off until a card measurement shows a gain for the model family, and the host copy does not fit in the free host RAM (cgroup-aware budget)");
+                                }
+                                None
+                            }
+                            Err(e) => return Err(e.into()),
+                        }
+                    }
+                };
                 let plan_for = |m: &GgufModel, tokens: usize| {
-                    fllm_engine::backend::memory::MemoryPlan::plan_for_device(
+                    fllm_engine::backend::memory::MemoryPlan::plan_for_device_windowed(
                         m,
                         device_free.saturating_sub(draft_reserve),
                         d.total_memory_bytes,
@@ -1597,6 +1643,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         Some(&gpu_layers),
                         tokens,
                         &selected_backend,
+                        kv_window_blocks,
                     )
                 };
                 let mut planned = plan_for(&model, max_batched_tokens);
@@ -1674,8 +1721,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     // (and with an automatic context, also when the full context would only fit next to some layers whose feed-forward weights
                     // then stream from the host: a window of 4096 tokens or more with every layer on the device decodes two to three times faster;
                     // `--ctx N` keeps the longer window and the offload)
-                    let speed_first = context_request.is_none() && p.offload_layers < p.total_layers && p.all_on_device_kv_blocks >= 256;
-                    if p.kv_block_count < model.table_stride() || speed_first {
+                    let speed_first = context_request.is_none() && p.offload_layers < p.total_layers && p.all_on_device_kv_blocks >= 256 && kv_window_blocks.is_none();
+                    if fllm_engine::backend::memory::serve_plan_decision(p, model.table_stride(), model.pool_blocks(), kv_window_blocks.is_some(), context_request.is_none()).lower_context {
                         // keep every layer on the device (decode speed) when that still leaves a usable window; when not even that fits, a context
                         // of 8192 tokens at most (512 blocks of 16): every block above it costs feed-forward weights that then stream from the host,
                         // and a model that is too big for the device is slow enough already (--ctx asks for more)
@@ -1716,7 +1763,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         let block_tokens = model.block_size();
                         let keeps = |bigger: &fllm_engine::backend::memory::MemoryPlan| {
                             bigger.offload_layers == first.offload_layers
-                                && (bigger.kv_block_count * 10 >= first.kv_block_count * 9 || bigger.kv_block_count * block_tokens >= 2 * context)
+                                && (bigger.kv_logical_blocks * 10 >= first.kv_logical_blocks * 9 || bigger.kv_logical_blocks * block_tokens >= 2 * context)
                         };
                         let wide = (!unified && max_sequences > 1).then(|| plan_for(&model, 2048).ok()).flatten().filter(|b| keeps(b));
                         match wide {
@@ -1735,7 +1782,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     } else {
                         first
                     };
-                    if plan.kv_block_count < model.pool_blocks() {
+                    if fllm_engine::backend::memory::serve_plan_decision(&plan, model.table_stride(), model.pool_blocks(), kv_window_blocks.is_some(), context_request.is_none()).cut_pool {
                         tracing::info!(
                             "KV pool limited to {} of {} blocks to fit the device ({} tokens)",
                             plan.kv_block_count,
@@ -1833,6 +1880,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         max_sequences = (pool_tokens / 512).clamp(1, model.max_sequences().min(256));
         eprintln!("[fllm-rs] --max-seqs auto: {max_sequences} sequences ({pool_tokens} KV tokens in the pool)");
     }
+    // --kv-resident reaches the decoder as a typed runtime option below
+    // (no environment bridge). The window was planned above, before the
+    // pool/offload choices; the decoder attach re-validates with the real
+    // indexer flags and prints the authoritative sizes.
+    let kv_complete_fits_for_runtime = single_device_plan.as_ref().is_none_or(|p| p.kv_resident_complete_fits);
     let runtime_pool_blocks = model.pool_blocks();
     let mut runtime = InferenceRuntime::with_speculative(
         model,
@@ -1842,6 +1894,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         speculative_lookup,
         speculative_window,
     )?;
+    runtime.set_kv_resident(kv_resident_request, kv_complete_fits_for_runtime);
     {
         // the blocks on the KV tiers are valid for these weights only: the model file, and the adapters applied on top of it
         let mut weights = facts.digest.clone();

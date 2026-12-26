@@ -2015,7 +2015,7 @@ impl WgpuStream {
             map_state: Arc::new(AtomicU8::new(0)),
             rope_tables: Vec::new(),
             cpu: cpu::CpuBackend::new(),
-            cpu_stream: cpu::CpuStream,
+            cpu_stream: cpu::CpuStream::default(),
         })
     }
 

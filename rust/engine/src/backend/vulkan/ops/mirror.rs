@@ -942,6 +942,7 @@ fn params_of(c: &Case, bs: usize, stride: usize, rng: &mut Lcg) -> AttentionPara
         alibi_slopes: c
             .alibi
             .then(|| Arc::new((0..c.heads).map(|h| 0.05 + 0.02 * h as f32).collect())),
+        prefix_unresident: false,
     }
 }
 

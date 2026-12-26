@@ -19,7 +19,12 @@ pub struct MemoryPlan {
     pub non_layer_bytes: u64,
     pub scratchpad_bytes: u64,
     pub kv_cache_bytes: u64,
+    /// Device KV blocks the plan budgets (the window when resident).
     pub kv_block_count: usize,
+    /// Logical KV blocks (pool at full context); equals `model.pool_blocks()`
+    /// when resident, `kv_block_count` otherwise. Readers that size the
+    /// context or the logical pool use this, never the device count.
+    pub kv_logical_blocks: usize,
     /// KV blocks that would fit with every layer completely on the device (the context to choose when the requested
     /// one does not fit and decode speed matters more than context length).
     pub all_on_device_kv_blocks: usize,
@@ -42,6 +47,17 @@ pub struct MemoryPlan {
     /// Bytes the routed experts of layers beyond the whole-layer split occupy: they stay in host memory
     /// and are computed by the processor (or streamed, for prompts).
     pub host_expert_bytes: u64,
+    /// Host-resident KV (`--kv-resident`): device bytes are the window, host
+    /// bytes are the complete copy. Zero when off. Set by the planner
+    /// BEFORE `kv_block_count` and `offload_layers` are chosen (the window
+    /// frees device bytes for weights/hot experts), and read by the start
+    /// report.
+    pub kv_resident_window_bytes: u64,
+    pub kv_resident_host_bytes: u64,
+    pub kv_resident_freed_bytes: u64,
+    /// Whether the complete KV fits beside the weights on this device
+    /// (the `auto` verdict). `true` when resident mode is off.
+    pub kv_resident_complete_fits: bool,
 }
 
 /// One routed expert tensor family of the model file (`ffn_gate_exps.weight` and its siblings): the plan
@@ -89,6 +105,30 @@ pub fn pin_budget_for(model_bytes: u64, host_free: u64, explicit_mb: Option<u64>
     // Bounded part: a quarter of the free RAM, at least 2 GiB while the machine has it, never more
     // than the usable memory.
     usable.min((host_free / 4).max(2 << 30))
+}
+
+/// Serve start decision for one single-device plan: whether the plan
+/// forces a context lowering or a logical-pool cut. With a resident
+/// window the device count is the window, so neither may fire on it:
+/// context and logical pool stay, and the freed bytes go to weights.
+/// `context_auto` says whether `--ctx` was left automatic; only then may
+/// `speed_first` lower the context (keeping every layer on the device
+/// beats the full window next to offloaded feed-forward weights).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ServePlanDecision {
+    pub lower_context: bool,
+    pub cut_pool: bool,
+}
+
+pub fn serve_plan_decision(plan: &MemoryPlan, table_stride: usize, pool_blocks: usize, resident: bool, context_auto: bool) -> ServePlanDecision {
+    if resident {
+        return ServePlanDecision { lower_context: false, cut_pool: false };
+    }
+    let speed_first = context_auto && plan.offload_layers < plan.total_layers && plan.all_on_device_kv_blocks >= 256;
+    ServePlanDecision {
+        lower_context: plan.kv_block_count < table_stride || speed_first,
+        cut_pool: plan.kv_block_count < pool_blocks,
+    }
 }
 
 /// Bytes the weights of a model occupy on a device of `backend`: the stored sizes, except that block-wise and per-row FP8 tensors are expanded
@@ -229,6 +269,25 @@ impl MemoryPlan {
         Self::plan_for_device(model, free_vram, total_vram, utilization, gpu_layers_arg, max_tokens, if marlin_q4k_allowed { "cuda" } else { "" })
     }
 
+    /// As `plan_for_device`, but the KV-resident window (blocks per layer,
+    /// `Some` only when the typed request engages) is planned BEFORE the
+    /// device pool size and the offloaded layers: the device holds only the
+    /// window, so the freed bytes go to weights/hot experts. The complete
+    /// KV stays logical (`model.pool_blocks()` unchanged).
+    #[allow(clippy::too_many_arguments)]
+    pub fn plan_for_device_windowed(
+        model: &GgufModel,
+        free_vram: u64,
+        total_vram: u64,
+        utilization: f64,
+        gpu_layers_arg: Option<&str>,
+        max_tokens: usize,
+        backend: &str,
+        window_blocks: Option<usize>,
+    ) -> Result<Self, String> {
+        Self::plan_inner(model, free_vram, total_vram, utilization, gpu_layers_arg, max_tokens, backend, window_blocks)
+    }
+
     /// `plan_for_backend` for a named backend ("cuda", "vulkan", ...): the weights count with the size they take on that device after the
     /// upload step (`device_tensor_bytes`), so a model whose formats the backend has to expand is planned with the expanded sizes and the
     /// layers that do not fit keep their feed-forward weights in host memory (memory-mapped, through the expert cache) instead of
@@ -241,6 +300,20 @@ impl MemoryPlan {
         gpu_layers_arg: Option<&str>,
         max_tokens: usize,
         backend: &str,
+    ) -> Result<Self, String> {
+        Self::plan_inner(model, free_vram, total_vram, utilization, gpu_layers_arg, max_tokens, backend, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn plan_inner(
+        model: &GgufModel,
+        free_vram: u64,
+        total_vram: u64,
+        utilization: f64,
+        gpu_layers_arg: Option<&str>,
+        max_tokens: usize,
+        backend: &str,
+        window_blocks: Option<usize>,
     ) -> Result<Self, String> {
         let marlin_q4k_allowed = backend == "cuda";
         let util = utilization.clamp(0.01, 1.0);
@@ -336,7 +409,9 @@ impl MemoryPlan {
         // Smallest pool worth giving up decode speed for: one full-context sequence. More concurrent sequences share the
         // pool (the scheduler preempts when it runs dry); offloading feed-forward layers to the host costs far more.
         let min_blocks = model.table_stride().max(1) as u64;
-        let fixed = non_layer_bytes + scratchpad_bytes + overhead_bytes + min_blocks * kv_block_bytes;
+        // Device pool when resident: the window (logical pool unchanged).
+        let device_min_blocks = window_blocks.map(|w| (w as u64).min(min_blocks)).unwrap_or(min_blocks);
+        let fixed = non_layer_bytes + scratchpad_bytes + overhead_bytes + device_min_blocks * kv_block_bytes;
 
         // Leading layers whose weights are completely on the device; the others keep only their attention there.
         let all_on_device = total_layers as u64 * bytes_per_layer;
@@ -402,9 +477,13 @@ impl MemoryPlan {
         };
         let final_available_for_kv = budget_bytes.saturating_sub(final_reserved);
 
-        let kv_block_count = final_available_for_kv
-            .checked_div(kv_block_bytes)
-            .map_or(model.pool_blocks(), |blocks| (blocks as usize).min(model.pool_blocks()));
+        let kv_block_count = match window_blocks {
+            // Device holds the window only; the logical pool is model.pool_blocks().
+            Some(w) => w.min(model.pool_blocks()),
+            None => final_available_for_kv
+                .checked_div(kv_block_bytes)
+                .map_or(model.pool_blocks(), |blocks| (blocks as usize).min(model.pool_blocks())),
+        };
         let kv_cache_bytes = (kv_block_count as u64) * kv_block_bytes;
         let all_reserved = non_layer_bytes + total_layers as u64 * bytes_per_layer + scratchpad_bytes + overhead_bytes
             + if marlin_q4k_dual { marlin_q4k_extra } else { 0 };
@@ -514,6 +593,7 @@ impl MemoryPlan {
             scratchpad_bytes,
             kv_cache_bytes,
             kv_block_count,
+            kv_logical_blocks: model.pool_blocks(),
             all_on_device_kv_blocks,
             offload_layers,
             total_layers,
@@ -526,6 +606,10 @@ impl MemoryPlan {
             expert_share,
             uses_slots,
             host_expert_bytes,
+            kv_resident_window_bytes: window_blocks.map_or(0, |w| w as u64 * kv_block_bytes),
+            kv_resident_host_bytes: window_blocks.map_or(0, |_| model.pool_blocks() as u64 * kv_block_bytes),
+            kv_resident_freed_bytes: window_blocks.map_or(0, |w| (model.pool_blocks().saturating_sub(w) as u64) * kv_block_bytes),
+            kv_resident_complete_fits: window_blocks.is_none(),
         })
     }
 
@@ -1080,6 +1164,44 @@ mod tests {
     fn pathlib_root() -> std::path::PathBuf {
         // The workspace root from this file's location (rust/engine/src/backend/memory.rs).
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().unwrap_or_else(|_| std::path::PathBuf::from("."))
+    }
+
+    #[test]
+    fn resident_window_never_shrinks_context_or_logical_pool() {
+        // Model that does not fit whole: with a window the plan must keep
+        // the logical pool and context, and put at least as many layers
+        // on the device as without the option.
+        let model = model("llama-q4k");
+        let free = 900u64 << 20;
+        let plain = MemoryPlan::plan_for_device(&model, free, free, 0.9, None, 512, "cuda").unwrap();
+        let windowed = MemoryPlan::plan_for_device_windowed(&model, free, free, 0.9, None, 512, "cuda", Some(4)).unwrap();
+        assert_eq!(windowed.kv_logical_blocks, model.pool_blocks(), "logical pool unchanged by window");
+        assert_eq!(windowed.kv_block_count, 4.min(model.pool_blocks()), "device count is the window");
+        let d_plain = serve_plan_decision(&plain, model.table_stride(), model.pool_blocks(), false, true);
+        let d_res = serve_plan_decision(&windowed, model.table_stride(), model.pool_blocks(), true, true);
+        assert!(!d_res.lower_context && !d_res.cut_pool, "resident must not lower context or cut pool: {d_res:?} vs plain {d_plain:?}");
+        assert!(windowed.offload_layers >= plain.offload_layers, "window frees bytes for weights: {} vs {}", windowed.offload_layers, plain.offload_layers);
+        assert!(windowed.kv_resident_freed_bytes > 0 || model.pool_blocks() <= 4);
+    }
+
+    #[test]
+    fn resident_window_keeps_context_even_when_all_on_device_context_exists() {
+        // The shape that used to lose: window on, some layers still off the
+        // device, and all_on_device_kv_blocks >= 256. Without the window the
+        // decision lowers the context for speed; with it, it must not.
+        let model = model("llama-q4k");
+        let free = 900u64 << 20;
+        let windowed = MemoryPlan::plan_for_device_windowed(&model, free, free, 0.9, None, 512, "cuda", Some(4)).unwrap();
+        let mut windowed = windowed;
+        windowed.offload_layers = windowed.total_layers.saturating_sub(1);
+        windowed.all_on_device_kv_blocks = 1024;
+        let plain = { let mut p = windowed.clone(); p.kv_block_count = model.pool_blocks(); p };
+        let d_plain_auto = serve_plan_decision(&plain, model.table_stride(), model.pool_blocks(), false, true);
+        let d_plain_ctx = serve_plan_decision(&plain, model.table_stride(), model.pool_blocks(), false, false);
+        let d_res = serve_plan_decision(&windowed, model.table_stride(), model.pool_blocks(), true, true);
+        assert!(d_plain_auto.lower_context, "speed_first lowers without a window (all-on-device ctx?): {d_plain_auto:?}");
+        assert!(!d_plain_ctx.lower_context, "explicit --ctx keeps the long window: {d_plain_ctx:?}");
+        assert!(!d_res.lower_context && !d_res.cut_pool, "resident must never lower the context it exists to keep: {d_res:?}");
     }
 
 }

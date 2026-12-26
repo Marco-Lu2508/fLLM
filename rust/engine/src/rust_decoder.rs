@@ -2086,6 +2086,24 @@ fn run_device_sample(stream: &mut dyn crate::backend::Stream, logits: &crate::ba
     }
 }
 
+/// Snapshot of the KV-resident window counters.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct KvResidentStats {
+    pub hits: u64,
+    pub misses: u64,
+    pub bytes_copied: u64,
+    pub evictions: u64,
+    pub calls: u64,
+    pub overflows: u64,
+    pub resident: usize,
+    pub window: usize,
+    /// Synchronising downloads/uploads of the write-back and miss copies.
+    pub sync_downloads: u64,
+    pub sync_uploads: u64,
+    /// Row-group splits of over-window unions in this decoder's lifetime.
+    pub row_group_splits: u64,
+}
+
 pub struct RustDecoder {
     mtp: Option<MtpProjection>,
     /// The hyper-connection NextN block loaded for MTP drafting (Qwen3.8-Flash-Next): when present,
@@ -2167,6 +2185,13 @@ pub struct RustDecoder {
     /// forward, so the pool is only written between steps).
     expert_pool: std::sync::Mutex<Option<ExpertPool>>,
     backend_kv: Option<crate::backend::DeviceKvCache>,
+    /// KV-resident window (`--kv-resident`): set before `init_backend` attaches
+    /// a device; the host copy and map are built when the window pool is allocated.
+    kv_resident_request: crate::kv_resident::KvResidentRequest,
+    /// Complete-KV-fits-beside-weights verdict from the planner (`true` when
+    /// unknown: auto then stays off, which is the safe side).
+    kv_resident_complete_fits: bool,
+    kv_resident: std::sync::Mutex<Option<crate::kv_resident::KvResidentState>>,
     backend_scratch: Option<std::sync::Mutex<crate::backend::BufferPool>>,
     /// CUDA graphs of decode steps by padded batch size (see `try_graph_decode`).
     graphs: std::sync::Mutex<std::collections::HashMap<usize, DecodeGraph>>,
@@ -2665,6 +2690,17 @@ impl Drop for RustDecoder {
     }
 }
 
+
+/// Rows `first..first + count` of an activation array with `width` values per row. A stream with FP16 or BF16 activations packs them into the
+/// first half of a buffer that is sized for FP32, so the position follows the stored type; the length stays the FP32 one that the operations check.
+fn act_rows(stream: &dyn crate::backend::Stream, buf: &crate::backend::DeviceBuffer, first: usize, count: usize, width: usize) -> Result<crate::backend::DeviceBuffer, String> {
+    buf.slice(first * width * stream.act_dtype().bytes(), count * width * 4).map_err(|e| e.to_string())
+}
+
+/// Sparse attention callback of `kv_resident_run_groups`:
+/// (stream, out, q, kv, remap tables, pool layer, selection, width, params).
+#[allow(clippy::type_complexity)]
+type KvSparseAttn = dyn Fn(&mut dyn crate::backend::Stream, &mut crate::backend::DeviceBuffer, &crate::backend::DeviceBuffer, &crate::backend::DeviceKvCache, &[i64], usize, &crate::backend::DeviceBuffer, usize, &crate::backend::AttentionParams) -> Result<(), String>;
 impl RustDecoder {
     /// The pool for a step of `rows` rows: single rows (decoding) use the decode pool.
     fn pool_for(&self, rows: usize) -> &rayon::ThreadPool {
@@ -2676,6 +2712,12 @@ impl RustDecoder {
 
     pub fn load(model: &GgufModel, device: &str) -> Result<Self, String> {
         Self::load_layers(model, device, None)
+    }
+
+    /// Load with the typed `--kv-resident` request set before any device
+    /// attaches (see `load_layers_ex_req`).
+    pub fn load_with_kv_resident(model: &GgufModel, device: &str, request: crate::kv_resident::KvResidentRequest, complete_fits: bool) -> Result<Self, String> {
+        Self::load_layers_ex_req(model, device, None, None, request, complete_fits)
     }
 
     /// One rank of a parallel group: only this rank's pipeline stage is loaded, and every projection is cut to this rank's share.
@@ -2798,6 +2840,20 @@ impl RustDecoder {
         device: &str,
         mtp_prefix: Option<&str>,
         par: Option<Arc<crate::parallel::ParCtx>>,
+    ) -> Result<Self, String> {
+        Self::load_layers_ex_req(model, device, mtp_prefix, par, crate::kv_resident::KvResidentRequest::Off, true)
+    }
+
+    /// As `load_layers_ex`, with the typed `--kv-resident` request set on
+    /// the decoder before `set_device` attaches a backend (the request
+    /// must arrive before `init_backend` allocates the KV pool).
+    fn load_layers_ex_req(
+        model: &GgufModel,
+        device: &str,
+        mtp_prefix: Option<&str>,
+        par: Option<Arc<crate::parallel::ParCtx>>,
+        kv_req: crate::kv_resident::KvResidentRequest,
+        kv_fits: bool,
     ) -> Result<Self, String> {
         if par.is_some() && mtp_prefix.is_some() {
             return Err("MTP speculative decoding is not available with tensor / pipeline parallelism".into());
@@ -3787,6 +3843,9 @@ impl RustDecoder {
             backend_weights: None,
             expert_pool: std::sync::Mutex::new(None),
             backend_kv: None,
+            kv_resident_request: kv_req,
+            kv_resident_complete_fits: kv_fits,
+            kv_resident: std::sync::Mutex::new(None),
             backend_scratch: None,
             graphs: std::sync::Mutex::new(std::collections::HashMap::new()),
             graph_ok: std::sync::OnceLock::new(),
@@ -3832,6 +3891,8 @@ impl RustDecoder {
             q4_device: false,
             layer_tap: std::sync::Mutex::new(None),
         };
+        // --kv-resident is a typed option now (set_kv_resident before
+        // attach); no environment bridge remains.
         decoder.set_device(device)?;
         decoder.gpu_expert_model = decoder.gpu_expert_identity(mapping);
         decoder.plan_expert_cache(mapping);
@@ -6109,6 +6170,116 @@ impl RustDecoder {
         dtype
     }
 
+    /// Ask for host-resident KV (`--kv-resident`) before attaching a device.
+    pub fn set_kv_resident(&mut self, request: crate::kv_resident::KvResidentRequest) -> Result<(), String> {
+        if self.backend.is_some() || self.backend_stream.is_some() {
+            return Err("--kv-resident must be set before the decoder attaches a device (attach_accelerator calls init_backend inside load)".into());
+        }
+        self.kv_resident_request = request;
+        Ok(())
+    }
+
+    /// Typed planner verdict for `auto`: whether the complete KV fits beside
+    /// the weights on the device. Set by the server before attach.
+    pub fn set_kv_resident_complete_fits(&mut self, fits: bool) {
+        self.kv_resident_complete_fits = fits;
+    }
+
+    /// Whether host-resident KV is active (window pool allocated).
+    pub fn kv_resident_active(&self) -> bool {
+        self.kv_resident.lock().map(|g| g.is_some()).unwrap_or(false)
+    }
+
+    /// Whether the window pool is active (locked check for the graph gate).
+    fn kv_resident_on(&self) -> bool {
+        self.kv_resident_active()
+    }
+
+    /// Test-only handle to the resident state (host-copy comparisons).
+    #[cfg(test)]
+    pub(crate) fn kv_resident_lock_for_test(&self) -> std::sync::MutexGuard<'_, Option<crate::kv_resident::KvResidentState>> {
+        self.kv_resident.lock().unwrap()
+    }
+
+    /// Test-only: bytes of one window block of one layer (keys then
+    /// values, block pieces), for host-copy comparison.
+    #[cfg(test)]
+    pub(crate) fn kv_resident_window_block_bytes(&self, layer: usize, window_block: usize) -> Result<Vec<u8>, String> {
+        let kv = self.backend_kv.as_ref().ok_or("no device KV in test helper")?;
+        let mut stream = self.backend_stream.as_ref().ok_or("no stream in test helper")?.lock().map_err(|_| "stream lock poisoned".to_string())?;
+        let owner = crate::kv_geometry::KvPoolLayout::owner(&self.cfg, layer);
+        let (fmt_k, fmt_v) = self.kv_formats();
+        let heads = self.cfg.layer_kv_heads(owner);
+        let kd = self.cfg.layer_head_dim(owner);
+        let vd = self.cfg.layer_value_dim(owner);
+        let win_slots = {
+            let guard = self.kv_resident.lock().map_err(|_| "kv-resident lock poisoned".to_string())?;
+            let st = guard.as_ref().ok_or("no resident state in test helper")?;
+            st.win_slots()
+        };
+        let mut out = Vec::new();
+        for (pool, fmt, dim) in [(&kv.key_pool, fmt_k, kd), (&kv.value_pool, fmt_v, vd)] {
+            let layout = crate::kv_format::KvLayout::new(fmt, win_slots, heads, dim);
+            let regions = layout.block_regions(self.block_size).ok_or("block regions missing")?;
+            let layer_off = if std::ptr::eq(pool, &kv.key_pool) { kv.layer_key_offset(owner) } else { kv.layer_value_offset(owner) };
+            for &(offset, words) in &regions {
+                let start = layer_off + offset + window_block * words;
+                let part = pool.slice(start * 2, words * 2).map_err(|e| e.to_string())?;
+                let mut bytes = vec![0u8; words * 2];
+                stream.download(&mut bytes, &part).map_err(|e| e.to_string())?;
+                out.extend_from_slice(&bytes);
+            }
+        }
+        Ok(out)
+    }
+
+    /// (hits, misses, bytes copied, evictions, calls, overflows) of the window.
+    pub fn kv_resident_counters(&self) -> Option<(u64, u64, u64, u64, u64, u64)> {
+        let guard = self.kv_resident.lock().ok()?;
+        guard.as_ref().map(|st| {
+            st.maps.iter().fold((0u64, 0u64, 0u64, 0u64, 0u64, 0u64), |(h, m, b, e, c, o), mp| {
+                let (h2, m2, b2, e2, c2, o2) = mp.counters.snapshot();
+                (h + h2, m + m2, b + b2, e + e2, c + c2, o + o2)
+            })
+        })
+    }
+
+    /// (hits, misses, bytes copied, evictions, calls, overflows, resident blocks, window blocks)
+    pub fn kv_resident_stats(&self) -> Option<KvResidentStats> {
+        let guard = self.kv_resident.lock().ok()?;
+        let st = guard.as_ref()?;
+        let (h, m, b, e, c, o) = st.maps.iter().fold((0u64, 0u64, 0u64, 0u64, 0u64, 0u64), |(h, m, b, e, c, o), mp| {
+            let (h2, m2, b2, e2, c2, o2) = mp.counters.snapshot();
+            (h + h2, m + m2, b + b2, e + e2, c + c2, o + o2)
+        });
+        let resident: usize = st.maps.iter().map(|mp| mp.resident_blocks()).sum();
+        let window = st.maps.first().map(|mp| mp.window_blocks()).unwrap_or(0);
+        Some(KvResidentStats { hits: h, misses: m, bytes_copied: b, evictions: e, calls: c, overflows: o, resident, window, sync_downloads: st.sync_downloads, sync_uploads: st.sync_uploads, row_group_splits: st.row_group_splits })
+    }
+
+    /// Indexer flags per layer for the qualifier (Qwen4 keeps its indexers
+    /// outside `ModelConfig`).
+    fn kv_resident_indexer_flags(&self) -> Vec<bool> {
+        let mut flags = vec![false; self.cfg.kv_layers()];
+        if let Some(q4) = &self.qwen4 {
+            for (i, has) in q4.indexer_layers().iter().enumerate() {
+                if *has {
+                    if let Some(f) = flags.get_mut(i) {
+                        *f = true;
+                    }
+                }
+            }
+        }
+        for (i, l) in self.layers.iter().enumerate() {
+            if l.indexer.is_some() || l.dsa_shared {
+                if let Some(f) = flags.get_mut(i) {
+                    *f = true;
+                }
+            }
+        }
+        flags
+    }
+
     pub fn init_backend(
         &mut self,
         backend: Arc<dyn crate::backend::Backend>,
@@ -6301,19 +6472,145 @@ impl RustDecoder {
         } else {
             (self.cfg.kv_layers(), self.kvl.clone(), self.cfg.layer_geoms.clone())
         };
+        // Host-resident KV (`--kv-resident`): the device pool becomes the window
+        // and the complete copy lives in host RAM. Explicit requests are errors
+        // with the reason; auto stays off with the reason printed.
+        let kv_resident_plan = match self.kv_resident_request {
+            crate::kv_resident::KvResidentRequest::Off => None,
+            request => {
+                if self.par.is_some() {
+                    if request == crate::kv_resident::KvResidentRequest::Auto {
+                        eprintln!("[fllm-rs] --kv-resident auto stays off: parallel placement: each stage would need its own residency map and host copy");
+                        None
+                    } else {
+                        return Err("--kv-resident: parallel placement: each stage would need its own residency map and host copy".into());
+                    }
+                } else {
+                let flags = self.kv_resident_indexer_flags();
+                // A KV layer the backend cannot run goes through the host
+                // reference (caller KV arrays), not the resident window.
+                // Refuse (explicit) / stay off (auto) instead of engaging a
+                // window no attention reads. This covers the Qwen4 family
+                // on backends without its stream kernels (e.g. the CPU
+                // stand-in): resident mode needs the device Qwen4 path.
+                let host_kv_layer = (0..self.cfg.kv_layers()).find(|&l| {
+                    let phys = l % self.layers.len().max(1);
+                    layer_reasons.get(phys).is_some_and(|r| r.is_some())
+                });
+                let refusal = if let Some(l) = host_kv_layer {
+                    Err(format!("layer {l} runs on the host on this backend ({}): resident KV needs the device attention path for every KV layer", layer_reasons[l % self.layers.len().max(1)].unwrap_or("no device kernels")))
+                } else if !backend.reads_visible_blocks_only() {
+                    Err(crate::kv_resident::unchecked_backend(backend.name()))
+                } else {
+                    crate::kv_resident::refusal_reason(
+                        &self.cfg,
+                        &flags,
+                        self.mla_latent,
+                        self.par.is_some(),
+                        self.dsa_dense,
+                    )
+                };
+                match &refusal {
+                    Err(reason) if request != crate::kv_resident::KvResidentRequest::Auto => {
+                        return Err(format!("--kv-resident: {reason}"));
+                    }
+                    Err(reason) => {
+                        eprintln!("[fllm-rs] --kv-resident auto stays off: {reason}");
+                        None
+                    }
+                    Ok(()) => {
+                        let (fmt_k, fmt_v) = self.kv_formats();
+                        // every block must be copyable as whole-word pieces
+                        let mut bad_format = None;
+                        for layer in 0..self.cfg.kv_layers() {
+                            if self.cfg.layer_kv_source(layer).is_some() {
+                                continue;
+                            }
+                            let kl = crate::kv_format::KvLayout::new(fmt_k, self.pool_blocks * self.block_size, self.cfg.layer_kv_heads(layer), self.cfg.layer_head_dim(layer));
+                            let vl = crate::kv_format::KvLayout::new(fmt_v, self.pool_blocks * self.block_size, self.cfg.layer_kv_heads(layer), self.cfg.layer_value_dim(layer));
+                            if kl.block_regions(self.block_size).is_none() || vl.block_regions(self.block_size).is_none() {
+                                bad_format = Some((fmt_k.name(), fmt_v.name()));
+                                break;
+                            }
+                        }
+                        if let Some((kn, vn)) = bad_format {
+                            let msg = format!("KV formats {kn}/{vn} do not hold whole blocks (a block is not a whole number of words)");
+                            if request == crate::kv_resident::KvResidentRequest::Auto {
+                                eprintln!("[fllm-rs] --kv-resident auto stays off: {msg}");
+                                None
+                            } else {
+                                return Err(format!("--kv-resident: {msg}"));
+                            }
+                        } else {
+                            let bytes_per_block = crate::kv_geometry::bytes_per_token(&self.cfg, fmt_k, fmt_v) * self.block_size as u64;
+                            match crate::kv_resident::plan_window_sized(
+                                request,
+                                &self.cfg,
+                                &flags,
+                                self.pool_blocks,
+                                self.block_size,
+                                bytes_per_block,
+                                crate::kv_resident::host_budget_bytes(0),
+                                self.kv_resident_complete_fits,
+                            ) {
+                                Err(e) => return Err(e),
+                                Ok(None) => {
+                                    if request == crate::kv_resident::KvResidentRequest::Auto {
+                                        eprintln!("[fllm-rs] --kv-resident auto stays off: auto stays off until a card measurement shows a gain for the model family, and the host copy does not fit in the free host RAM (cgroup-aware budget)");
+                                    }
+                                    None
+                                }
+                                Ok(Some((plan, how))) => {
+                                    eprintln!(
+                                        "[fllm-rs] {how}: window {} blocks ({:.3} GB on the device), complete copy {:.3} GB in host RAM, freed {:.3} GB of device memory",
+                                        plan.window_blocks,
+                                        plan.window_bytes() as f64 / 1e9,
+                                        plan.host_bytes() as f64 / 1e9,
+                                        plan.freed_bytes() as f64 / 1e9
+                                    );
+                                    Some(plan)
+                                }
+                            }
+                        }
+                    }
+                }
+                }
+            }
+        };
+        // The device pool holds the window plus one scratch block per layer
+        // (the deferred write-back encodes into it; see
+        // `kv_resident_defer_write`).
+        let kv_pool_blocks = kv_resident_plan.map_or(self.pool_blocks, |plan| plan.window_blocks + 1);
+        let kv_win_layout = kv_resident_plan.as_ref().map(|plan| {
+            crate::kv_geometry::KvPoolLayout::new(
+                &self.cfg,
+                self.kv_formats().0,
+                self.kv_formats().1,
+                (plan.window_blocks + 1) * self.block_size,
+            )
+        });
         let kv = backend
             .allocate_kv_cache_layered(
                 kv_layers,
-                self.pool_blocks,
+                kv_pool_blocks,
                 self.block_size,
                 self.cfg.kv_heads,
                 self.cfg.head_dim,
                 self.cfg.value_dim,
                 self.kv_kind,
-                Some(kv_layout),
+                Some(kv_win_layout.unwrap_or(kv_layout)),
                 kv_geoms,
             )
             .map_err(|e| e.to_string())?;
+        if let Some(plan) = kv_resident_plan {
+            let (fmt_k, fmt_v) = self.kv_formats();
+            let state = crate::kv_resident::KvResidentState::new(
+                &self.cfg, fmt_k, fmt_v, self.pool_blocks, self.block_size, plan.window_blocks, plan.bytes_per_block, plan.min_blocks,
+            );
+            if let Ok(mut guard) = self.kv_resident.lock() {
+                *guard = Some(state);
+            }
+        }
 
         // an integrated GPU keeps its weights in the RAM the model file is mapped in: once a weight is copied, its mapped pages are dropped
         // (FLLM_KEEP_HOST_PAGES=1 keeps them) so that the file and the device copy are not both resident
@@ -7744,6 +8041,635 @@ impl RustDecoder {
         Ok(())
     }
 
+    /// KV-resident: upload every miss of one call in ONE host-to-device
+    /// transfer. The host pieces are packed once into the reused staging
+    /// Vec (u16 words copied as bytes), uploaded into a scratch device
+    /// buffer, then copied piece by piece on the device into the window
+    /// pool (stream order, no extra synchronisation). `scratch` is the
+    /// per-step BufferPool; the staging buffer is recycled. Returns bytes
+    /// uploaded host-to-device (miss bytes, counted once).
+    fn kv_resident_upload_copies(
+        &self,
+        stream: &mut dyn crate::backend::Stream,
+        scratch: &mut crate::backend::BufferPool,
+        state: &mut crate::kv_resident::KvResidentState,
+        dev_kv: &crate::backend::DeviceKvCache,
+        layer: usize,
+        copies: &[(usize, usize)],
+    ) -> Result<u64, String> {
+        if copies.is_empty() {
+            return Ok(0);
+        }
+        let err = |e: crate::backend::BackendError| e.to_string();
+        let (fmt_k, fmt_v) = self.kv_formats();
+        let kh = self.cfg.layer_kv_heads(layer);
+        let kd = self.cfg.layer_head_dim(layer);
+        let vd = self.cfg.layer_value_dim(layer);
+        let host_off_k = state.host_layout.key_offsets[layer];
+        let host_off_v = state.host_layout.value_offsets[layer];
+        let win_off_k = state.win_layout.key_offsets[layer];
+        let win_off_v = state.win_layout.value_offsets[layer];
+        let host_layout_k = crate::kv_format::KvLayout::new(fmt_k, self.pool_blocks * self.block_size, kh, kd);
+        let host_layout_v = crate::kv_format::KvLayout::new(fmt_v, self.pool_blocks * self.block_size, kh, vd);
+        let win_slots = state.win_slots();
+        let win_layout_k = crate::kv_format::KvLayout::new(fmt_k, win_slots, kh, kd);
+        let win_layout_v = crate::kv_format::KvLayout::new(fmt_v, win_slots, kh, vd);
+        let regions_k = host_layout_k.block_regions(self.block_size).ok_or("this KV format has blocks that are not whole words")?;
+        let regions_v = host_layout_v.block_regions(self.block_size).ok_or("this KV format has blocks that are not whole words")?;
+        let win_regions_k = win_layout_k.block_regions(self.block_size).ok_or("this KV format has blocks that are not whole words")?;
+        let win_regions_v = win_layout_v.block_regions(self.block_size).ok_or("this KV format has blocks that are not whole words")?;
+        let per_copy_bytes: usize = regions_k.iter().chain(regions_v.iter()).map(|&(_, w)| w * 2).sum();
+        let need = per_copy_bytes * copies.len();
+        if state.staging.len() < need {
+            state.staging.resize(need, 0);
+        }
+        // Pack pieces contiguously; record device destinations.
+        let mut pieces: Vec<(bool, usize, usize)> = Vec::with_capacity(copies.len() * (regions_k.len() + regions_v.len()));
+        let mut cursor = 0usize;
+        for &(logical, slot) in copies {
+            for (&(offset, words), &(woff, _)) in regions_k.iter().zip(win_regions_k.iter()) {
+                let src = host_off_k + offset + logical * words;
+                let dst = &mut state.staging[cursor..cursor + words * 2];
+                for (d, w) in dst.chunks_mut(2).zip(&state.host_key[src..src + words]) {
+                    d.copy_from_slice(&w.to_le_bytes());
+                }
+                pieces.push((true, win_off_k + woff + slot * words, words * 2));
+                cursor += words * 2;
+            }
+            for (&(offset, words), &(woff, _)) in regions_v.iter().zip(win_regions_v.iter()) {
+                let src = host_off_v + offset + logical * words;
+                let dst = &mut state.staging[cursor..cursor + words * 2];
+                for (d, w) in dst.chunks_mut(2).zip(&state.host_value[src..src + words]) {
+                    d.copy_from_slice(&w.to_le_bytes());
+                }
+                pieces.push((false, win_off_v + woff + slot * words, words * 2));
+                cursor += words * 2;
+            }
+        }
+        // One host-to-device upload into the device staging buffer, then
+        // device-to-device copies into the window slots.
+        let mut stage_dev = scratch.acquire(need).map_err(err)?;
+        stream.upload(&mut stage_dev, &state.staging[..need]).map_err(err)?;
+        state.sync_uploads += 1;
+        let mut src_off = 0usize;
+        for &(is_key, dst_words, len) in &pieces {
+            let src = stage_dev.slice(src_off, len).map_err(err)?;
+            if is_key {
+                let mut dst = dev_kv.key_pool.slice(dst_words * 2, len).map_err(err)?;
+                stream.copy_buffer(&mut dst, &src).map_err(err)?;
+            } else {
+                let mut dst = dev_kv.value_pool.slice(dst_words * 2, len).map_err(err)?;
+                stream.copy_buffer(&mut dst, &src).map_err(err)?;
+            }
+            src_off += len;
+        }
+        scratch.recycle(stage_dev);
+        Ok(need as u64)
+    }
+
+    /// KV-resident write-back, deferred: encode this layer's rows with the
+    /// device encoder (one encoder for host and window, so a block is byte
+    /// identical wherever it lives) and copy the encoded bytes into the
+    /// call buffer. Nothing is downloaded here; the call collects once at
+    /// its end (`kv_resident_finish_call`), except when a later claim of
+    /// this same call evicts a block written here (`kv_resident_prepare`
+    /// collects just that layer first).
+    ///
+    /// The encoder runs into scratch window slots 0..rows of the layer
+    /// (chunks of at most the window size), then each row's region pieces
+    /// are copied out as whole words. Resident rows are mirrored into
+    /// their real slots by the attention path, so the scratch slots never
+    /// overwrite live data (slot 0..rows are rewritten by the mirror of
+    /// the group that owns them before attention reads them).
+    #[allow(clippy::too_many_arguments)]
+    fn kv_resident_defer_write(
+        &self,
+        stream: &mut dyn crate::backend::Stream,
+        scratch: &mut crate::backend::BufferPool,
+        state: &mut crate::kv_resident::KvResidentState,
+        dev_kv: &crate::backend::DeviceKvCache,
+        kvi: usize,
+        layer: usize,
+        slots: &[usize],
+        k_buf: &crate::backend::DeviceBuffer,
+        v_buf: &crate::backend::DeviceBuffer,
+    ) -> Result<(), String> {
+        let rows = slots.len();
+        if rows == 0 {
+            return Ok(());
+        }
+        let err = |e: crate::backend::BackendError| e.to_string();
+        let owner = crate::kv_geometry::KvPoolLayout::owner(&self.cfg, layer);
+        let (fmt_k, fmt_v) = self.kv_formats();
+        let kh = self.cfg.layer_kv_heads(owner);
+        let kd = self.cfg.layer_head_dim(owner);
+        let vd = self.cfg.layer_value_dim(owner);
+        let win_k = crate::kv_format::KvLayout::new(fmt_k, state.win_slots(), kh, kd);
+        let win_v = crate::kv_format::KvLayout::new(fmt_v, state.win_slots(), kh, vd);
+        let rk = win_k.block_regions(self.block_size).ok_or("this KV format has blocks that are not whole words")?;
+        let rv = win_v.block_regions(self.block_size).ok_or("this KV format has blocks that are not whole words")?;
+        let row_kb = rk.iter().map(|&(_, w)| w).sum::<usize>() / self.block_size * 2;
+        let row_vb = rv.iter().map(|&(_, w)| w).sum::<usize>() / self.block_size * 2;
+        let need = (row_kb + row_vb) * rows;
+        state.writeback.resize(state.writeback.len() + need, 0);
+        let key_off = state.writeback.len() - need;
+        let val_off = key_off + row_kb * rows;
+        if state.writeback_dev.as_ref().is_none_or(|b| b.size < state.writeback.len()) {
+            // Grow with headroom and carry the rows already copied in this
+            // call over (a fresh buffer would lose them).
+            let want = state.writeback.len() * 2;
+            let fresh = scratch.acquire(want).map_err(err)?;
+            if let Some(old) = state.writeback_dev.take() {
+                let keep = old.size.min(want);
+                let mut dst = fresh.slice(0, keep).map_err(err)?;
+                stream.copy_buffer(&mut dst, &old).map_err(err)?;
+                scratch.recycle(old);
+            }
+            state.writeback_dev = Some(fresh);
+        }
+        let dev = state.writeback_dev.clone().ok_or("kv-resident write-back buffer missing")?;
+        let chunk_rows = self.block_size;
+        let scratch_base = state.plan.window_blocks * self.block_size;
+        // Encode chunk by chunk into scratch slots, copy region pieces out.
+        let mut done = 0usize;
+        while done < rows {
+            let n = (rows - done).min(chunk_rows);
+            let scratch_slots: Vec<usize> = (scratch_base..scratch_base + n).collect();
+            let k_chunk = act_rows(stream, k_buf, done, n, kh * kd)?;
+            let v_chunk = act_rows(stream, v_buf, done, n, kh * vd)?;
+            stream.kv_cache_write(dev_kv, kvi, &scratch_slots, &k_chunk, &v_chunk).map_err(err)?;
+            // Region-major within the chunk: region i's n pieces are one
+            // contiguous run, at chunk_base + (offset of region i in one
+            // row) * n. The scatter reads the same layout.
+            let mut kcursor = key_off + done * row_kb;
+            for &(off, words) in &rk {
+                let piece = words / self.block_size * 2;
+                let src = dev_kv.key_pool.slice(state.win_layout.key_offsets[owner] * 2 + off * 2 + scratch_base * (words / self.block_size) * 2, piece * n).map_err(err)?;
+                let mut dst = dev.slice(kcursor, piece * n).map_err(err)?;
+                stream.copy_buffer(&mut dst, &src).map_err(err)?;
+                kcursor += piece * n;
+            }
+            let mut vcursor = val_off + done * row_vb;
+            for &(off, words) in &rv {
+                let piece = words / self.block_size * 2;
+                let src = dev_kv.value_pool.slice(state.win_layout.value_offsets[owner] * 2 + off * 2 + scratch_base * (words / self.block_size) * 2, piece * n).map_err(err)?;
+                let mut dst = dev.slice(vcursor, piece * n).map_err(err)?;
+                stream.copy_buffer(&mut dst, &src).map_err(err)?;
+                vcursor += piece * n;
+            }
+            done += n;
+        }
+        state.pending_writes.push(crate::kv_resident::PendingWrite {
+            layer,
+            slots: slots.to_vec(),
+            key_off,
+            key_len: row_kb * rows,
+            val_off,
+            val_len: row_vb * rows,
+        });
+        Ok(())
+    }
+
+    /// KV-resident: collect the deferred write-back of this call: one
+    /// download of the whole call buffer (asynchronous where the backend
+    /// supports it, one synchronising transfer otherwise), then scatter
+    /// the encoded rows into the host copy. `only_layer` restricts the
+    /// collect to one layer (the eviction case); `None` collects everything
+    /// and recycles the call buffer.
+    fn kv_resident_finish_call(
+        &self,
+        stream: &mut dyn crate::backend::Stream,
+        scratch: &mut crate::backend::BufferPool,
+        state: &mut crate::kv_resident::KvResidentState,
+        only_layer: Option<usize>,
+    ) -> Result<(), String> {
+        let err = |e: crate::backend::BackendError| e.to_string();
+        if state.pending_writes.is_empty() {
+            return Ok(());
+        }
+        if only_layer.is_none() {
+            let total = state.writeback.len();
+            if total > 0 {
+                if let Some(dev) = &state.writeback_dev.clone() {
+                    match stream.download_async(0, &mut state.writeback[..total], dev) {
+                        Ok(()) => {
+                            state.writeback_slot = Some(0);
+                            stream.download_collect(0, &mut state.writeback[..total]).map_err(err)?;
+                        }
+                        Err(_) => {
+                            stream.download(&mut state.writeback[..total], dev).map_err(err)?;
+                        }
+                    }
+                    state.sync_downloads += 1;
+                }
+            }
+            state.writeback_slot = None;
+        } else {
+            // One layer must become visible now (its block is about to be
+            // evicted): download only its rows, synchronising.
+            let w = state.pending_writes.iter().find(|w| Some(w.layer) == only_layer).ok_or("kv-resident pending write of the evicting layer missing")?.clone();
+            if let Some(dev) = &state.writeback_dev.clone() {
+                if state.staging.len() < w.key_len + w.val_len {
+                    state.staging.resize(w.key_len + w.val_len, 0);
+                }
+                let ksrc = dev.slice(w.key_off, w.key_len).map_err(err)?;
+                stream.download(&mut state.staging[..w.key_len], &ksrc).map_err(err)?;
+                let vsrc = dev.slice(w.val_off, w.val_len).map_err(err)?;
+                stream.download(&mut state.staging[w.key_len..w.key_len + w.val_len], &vsrc).map_err(err)?;
+                state.sync_downloads += 1;
+                state.writeback[w.key_off..w.key_off + w.key_len].copy_from_slice(&state.staging[..w.key_len]);
+                state.writeback[w.val_off..w.val_off + w.val_len].copy_from_slice(&state.staging[w.key_len..w.key_len + w.val_len]);
+            }
+        }
+        // Scatter the collected layers into the host copy (encoded words,
+        // region by region, as byte slices reinterpreted as words).
+        let pending: Vec<crate::kv_resident::PendingWrite> = std::mem::take(&mut state.pending_writes);
+        let (fmt_k, fmt_v) = self.kv_formats();
+        for w in &pending {
+            if only_layer.is_some() && Some(w.layer) != only_layer {
+                continue;
+            }
+            let owner = crate::kv_geometry::KvPoolLayout::owner(&self.cfg, w.layer);
+            let kh = self.cfg.layer_kv_heads(owner);
+            let kd = self.cfg.layer_head_dim(owner);
+            let vd = self.cfg.layer_value_dim(owner);
+            let host_off_k = state.host_layout.key_offsets[owner];
+            let host_off_v = state.host_layout.value_offsets[owner];
+            let host_k = crate::kv_format::KvLayout::new(fmt_k, self.pool_blocks * self.block_size, kh, kd);
+            let host_v = crate::kv_format::KvLayout::new(fmt_v, self.pool_blocks * self.block_size, kh, vd);
+            let win_k = crate::kv_format::KvLayout::new(fmt_k, state.win_slots(), kh, kd);
+            let win_v = crate::kv_format::KvLayout::new(fmt_v, state.win_slots(), kh, vd);
+            let rk = host_k.block_regions(self.block_size).ok_or("this KV format has blocks that are not whole words")?;
+            let rv = host_v.block_regions(self.block_size).ok_or("this KV format has blocks that are not whole words")?;
+            debug_assert_eq!(Some(rk.iter().map(|&(_, w)| w).sum::<usize>()), win_k.block_regions(self.block_size).map(|r| r.iter().map(|&(_, w)| w).sum::<usize>()));
+            debug_assert_eq!(Some(rv.iter().map(|&(_, w)| w).sum::<usize>()), win_v.block_regions(self.block_size).map(|r| r.iter().map(|&(_, w)| w).sum::<usize>()));
+            let rows = w.slots.len().max(1);
+            for (r, &slot) in w.slots.iter().enumerate() {
+                // Region-major within its chunk of one block of rows, as `kv_resident_defer_write` packs them:
+                // region i of row r sits at chunk_off + sum_{j<i}(piece_j*chunk_n)
+                // + (r - chunk_start)*piece_i, all in bytes.
+                let chunk_start = r / self.block_size * self.block_size;
+                let chunk_n = (rows - chunk_start).min(self.block_size);
+                let within = r - chunk_start;
+                let mut kbytes = w.key_off + chunk_start * (w.key_len / rows);
+                for &(off, words) in &rk {
+                    let piece_b = words / self.block_size * 2;
+                    let piece = words / self.block_size;
+                    let base = host_off_k + off + (slot / self.block_size) * words + (slot % self.block_size) * piece;
+                    let src_b = kbytes + within * piece_b;
+                    let src: Vec<u16> = state.writeback[src_b..src_b + piece_b].as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect();
+                    state.host_key[base..base + piece].copy_from_slice(&src);
+                    kbytes += piece_b * chunk_n;
+                }
+                let mut vbytes = w.val_off + chunk_start * (w.val_len / rows);
+                for &(off, words) in &rv {
+                    let piece_b = words / self.block_size * 2;
+                    let piece = words / self.block_size;
+                    let base = host_off_v + off + (slot / self.block_size) * words + (slot % self.block_size) * piece;
+                    let src_b = vbytes + within * piece_b;
+                    let src: Vec<u16> = state.writeback[src_b..src_b + piece_b].as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect();
+                    state.host_value[base..base + piece].copy_from_slice(&src);
+                    vbytes += piece_b * chunk_n;
+                }
+            }
+        }
+        if only_layer.is_some() {
+            state.pending_writes = pending.into_iter().filter(|w| Some(w.layer) != only_layer).collect();
+        } else {
+            state.writeback.clear();
+            if let Some(b) = state.writeback_dev.take() {
+                scratch.recycle(b);
+            }
+            state.writeback_slot = None;
+        }
+        Ok(())
+    }
+
+    /// KV-resident: claim `used` blocks for `layer` in its map, copying
+    /// misses from the host copy in one staged upload, and rewrite the
+    /// block-table rows of `rows_slice` (one row group) into
+    /// `remap_scratch`, sized exactly `rows x stride` for this group.
+    /// If the claim evicts a block this same call wrote and has not
+    /// collected yet, that layer's write-back is collected first (the one
+    /// synchronising wait of the eviction case); everything else uploads
+    /// from the host copy as it stands.
+    #[allow(clippy::too_many_arguments)]
+    fn kv_resident_prepare(
+        &self,
+        stream: &mut dyn crate::backend::Stream,
+        scratch: &mut crate::backend::BufferPool,
+        dev_kv: &crate::backend::DeviceKvCache,
+        layer: usize,
+        used: &[usize],
+        outcome: &mut crate::kv_resident::ResolveOutcome,
+        remap_scratch: &mut Vec<i64>,
+        tables: &[i64],
+        tstride: usize,
+        rows_slice: std::ops::Range<usize>,
+    ) -> Result<(), String> {
+        let owner = crate::kv_geometry::KvPoolLayout::owner(&self.cfg, layer);
+        let evicted_written: Vec<usize> = {
+            let mut guard = self.kv_resident.lock().map_err(|_| "kv-resident state lock poisoned".to_string())?;
+            let state = guard.as_mut().ok_or("kv-resident state missing")?;
+            let before = state.maps[owner].resident_set();
+            state.maps[owner].resolve(used, outcome).map_err(|e| format!("kv-resident layer {layer}: {e}"))?;
+            let after = state.maps[owner].resident_set();
+            let mut v = Vec::new();
+            for w in &state.pending_writes {
+                if w.slots.iter().map(|&sl| sl / self.block_size).any(|b| before.contains(&b) && !after.contains(&b)) {
+                    v.push(w.layer);
+                }
+            }
+            v
+        };
+        for l in evicted_written {
+            let mut guard = self.kv_resident.lock().map_err(|_| "kv-resident state lock poisoned".to_string())?;
+            let state = guard.as_mut().ok_or("kv-resident state missing")?;
+            self.kv_resident_finish_call(stream, scratch, state, Some(l))?;
+        }
+        {
+            let mut guard = self.kv_resident.lock().map_err(|_| "kv-resident state lock poisoned".to_string())?;
+            let state = guard.as_mut().ok_or("kv-resident state missing")?;
+            let copies: Vec<(usize, usize)> = outcome.copies.clone();
+            let bytes = self.kv_resident_upload_copies(stream, scratch, state, dev_kv, layer, &copies)?;
+            state.maps[owner].counters.bytes_copied.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+            let nrows = rows_slice.end - rows_slice.start;
+            remap_scratch.clear();
+            remap_scratch.resize(nrows * tstride, -1);
+            for (gi, r) in rows_slice.clone().enumerate() {
+                let row = &tables[r * tstride..(r + 1) * tstride];
+                let dst = &mut remap_scratch[gi * tstride..(gi + 1) * tstride];
+                state.maps[owner].remap_row(row, dst);
+            }
+        }
+        // the block table is another one now, for this layer and these rows: the stream must not use the one it staged before
+        stream.begin_step();
+        Ok(())
+    }
+
+    /// Split the row groups of state.per_row (already built by the caller)
+    /// into ranges whose unions fit the window, and flatten each group's
+    /// union into state.gflat on demand (`kv_resident_group_union`).
+    fn kv_resident_row_groups(state: &mut crate::kv_resident::KvResidentState, rows: usize, window_blocks: usize) {
+        state.groups.clear();
+        if rows == 0 {
+            state.groups.push(0..0);
+            return;
+        }
+        let mut serial = state.next_gstamp();
+        let mut start = 0usize;
+        let mut distinct = 0usize;
+        for r in 0..rows {
+            let blocks_len = state.per_row[r].len();
+            let mut new_blocks = 0usize;
+            for i in 0..blocks_len {
+                let b = state.per_row[r][i];
+                if b < state.gstamp.len() && state.gstamp[b] != serial {
+                    new_blocks += 1;
+                }
+            }
+            if distinct + new_blocks > window_blocks && r > start {
+                state.groups.push(start..r);
+                start = r;
+                distinct = 0;
+                serial = state.next_gstamp();
+            }
+            for i in 0..blocks_len {
+                let b = state.per_row[r][i];
+                if b < state.gstamp.len() && state.gstamp[b] != serial {
+                    state.gstamp[b] = serial;
+                    distinct += 1;
+                }
+            }
+        }
+        if start < rows {
+            state.groups.push(start..rows);
+        }
+        if state.groups.is_empty() {
+            state.groups.push(0..0);
+        }
+    }
+
+    /// Flattened union (first-use order) of `state.per_row[g]` into
+    /// `state.gflat` (reused buffer, no allocation per token).
+    fn kv_resident_group_union(state: &mut crate::kv_resident::KvResidentState, g: &std::ops::Range<usize>) {
+        let serial = state.next_gstamp();
+        state.gflat.clear();
+        for r in g.clone() {
+            for i in 0..state.per_row[r].len() {
+                let b = state.per_row[r][i];
+                if b < state.gstamp.len() && state.gstamp[b] != serial {
+                    state.gstamp[b] = serial;
+                    state.gflat.push(b);
+                }
+            }
+        }
+    }
+
+    /// Per-row block lists of the standard (non-sparse) read: the read
+    /// range of `layer` plus each row's written block, deduped. Reuses the
+    /// state's scratch (no per-token allocation).
+    #[allow(clippy::too_many_arguments)]
+    fn kv_resident_std_per_row(&self, state: &mut crate::kv_resident::KvResidentState, layer: usize, rows: usize, tables: &[i64], stride: usize, lengths: &[i64], slots: &[usize]) {
+        state.per_row.clear();
+        state.per_row.resize_with(rows, Vec::new);
+        for r in 0..rows {
+            let serial = state.next_stamp();
+            let blocks = &mut state.per_row[r];
+            blocks.clear();
+            let n = lengths[r] as usize;
+            let (start_pos, end_pos) = self.kv_resident_read_range(layer, n);
+            if end_pos > 0 {
+                for bi in start_pos / self.block_size..=(end_pos - 1) / self.block_size {
+                    let b = tables[r * stride + bi];
+                    if b >= 0 && (b as usize) < state.stamp.len() && state.stamp[b as usize] != serial {
+                        state.stamp[b as usize] = serial;
+                        blocks.push(b as usize);
+                    }
+                }
+            }
+            let wb = slots[r] / self.block_size;
+            if wb < state.stamp.len() && state.stamp[wb] != serial {
+                state.stamp[wb] = serial;
+                blocks.push(wb);
+            }
+        }
+    }
+
+    /// Per-row block lists of a sparse selection (positions in `ids`,
+    /// `width` per row) plus each row's written block. A selected position
+    /// without a table block yields `usize::MAX` (the caller errors).
+    #[allow(clippy::too_many_arguments)]
+    fn kv_resident_selection_blocks(&self, state: &mut crate::kv_resident::KvResidentState, ids: &[i32], width: usize, rows: usize, tables: &[i64], stride: usize, slots: &[usize]) {
+        state.per_row.clear();
+        state.per_row.resize_with(rows, Vec::new);
+        for r in 0..rows {
+            let serial = state.next_stamp();
+            let blocks = &mut state.per_row[r];
+            blocks.clear();
+            for &v in &ids[r * width..(r + 1) * width] {
+                if v >= 0 {
+                    let bi = (v as usize) / self.block_size.max(1);
+                    let b = tables.get(r * stride + bi).copied().unwrap_or(-1);
+                    if b < 0 {
+                        blocks.push(usize::MAX);
+                    } else if (b as usize) < state.stamp.len() && state.stamp[b as usize] != serial {
+                        state.stamp[b as usize] = serial;
+                        blocks.push(b as usize);
+                    }
+                }
+            }
+            let wb = slots[r] / self.block_size.max(1);
+            if wb < state.stamp.len() && state.stamp[wb] != serial {
+                state.stamp[wb] = serial;
+                blocks.push(wb);
+            }
+        }
+    }
+
+    /// Mirror one group's resident rows into the window (per-row decision:
+    /// a non-resident row keeps only its host copy, which a later claim
+    /// copies). Resident rows are written with `kv_cache_write`.
+    #[allow(clippy::too_many_arguments)]
+    fn kv_resident_mirror(
+        &self,
+        stream: &mut dyn crate::backend::Stream,
+        dev_kv: &crate::backend::DeviceKvCache,
+        kvi: usize,
+        layer: usize,
+        slots: &[usize],
+        k_buf: &crate::backend::DeviceBuffer,
+        v_buf: &crate::backend::DeviceBuffer,
+        layer_kv_heads: usize,
+        dk: usize,
+        dv: usize,
+    ) -> Result<(), String> {
+        let err = |e: crate::backend::BackendError| e.to_string();
+        let mut mirror: Vec<(usize, usize)> = Vec::new();
+        for (r, &logical_slot) in slots.iter().enumerate() {
+            if let Some(ws) = self.kv_resident_slot_of(layer, logical_slot) {
+                mirror.push((r, ws));
+            }
+        }
+        if mirror.is_empty() {
+            return Ok(());
+        }
+        if mirror.len() == slots.len() {
+            let ws: Vec<usize> = mirror.iter().map(|&(_, s)| s).collect();
+            stream.kv_cache_write(dev_kv, kvi, &ws, k_buf, v_buf).map_err(err)?;
+        } else {
+            for &(r, ws) in &mirror {
+                let k_row = act_rows(stream, k_buf, r, 1, layer_kv_heads * dk)?;
+                let v_row = act_rows(stream, v_buf, r, 1, layer_kv_heads * dv)?;
+                stream.kv_cache_write(dev_kv, kvi, &[ws], &k_row, &v_row).map_err(err)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Resident window slot (per layer) of a logical slot, or `None`.
+    fn kv_resident_slot_of(&self, layer: usize, logical_slot: usize) -> Option<usize> {
+        let owner = crate::kv_geometry::KvPoolLayout::owner(&self.cfg, layer);
+        let guard = self.kv_resident.lock().ok()?;
+        let state = guard.as_ref()?;
+        let block = logical_slot / self.block_size;
+        state.maps[owner].slot_of(block).map(|s| s * self.block_size + logical_slot % self.block_size)
+    }
+
+    /// Run `attn` per row group of `state.per_row`: claim, upload, remap,
+    /// mirror this layer's rows, then attention. Groups whose union fits
+    /// the window are claimed in order; a block written in a later layer
+    /// of this call can only be evicted here when it is not needed again,
+    /// and `kv_resident_prepare` collects its write-back first.
+    #[allow(clippy::too_many_arguments)]
+    fn kv_resident_run_groups(
+        &self,
+        stream: &mut dyn crate::backend::Stream,
+        scratch: &mut crate::backend::BufferPool,
+        dev_kv: &crate::backend::DeviceKvCache,
+        kvi: usize,
+        layer: usize,
+        rows: usize,
+        tables: &[i64],
+        stride: usize,
+        slots: &[usize],
+        lengths: &[i64],
+        k_buf: &crate::backend::DeviceBuffer,
+        v_buf: &crate::backend::DeviceBuffer,
+        q_buf: &crate::backend::DeviceBuffer,
+        attn_buf: &mut crate::backend::DeviceBuffer,
+        attn_params: &crate::backend::AttentionParams,
+        sparse: Option<(&std::sync::Arc<crate::backend::DeviceBuffer>, usize, &KvSparseAttn)>,
+    ) -> Result<(), String> {
+        let err = |e: crate::backend::BackendError| e.to_string();
+        let mut outcome = crate::kv_resident::ResolveOutcome::default();
+        let mut remap: Vec<i64> = Vec::new();
+        let _ = (rows, lengths);
+        let groups: Vec<std::ops::Range<usize>> = {
+            let mut guard = self.kv_resident.lock().map_err(|_| "kv-resident state lock poisoned".to_string())?;
+            let state = guard.as_mut().ok_or("kv-resident state missing")?;
+            Self::kv_resident_row_groups(state, rows, state.plan.window_blocks);
+            state.groups.clone()
+        };
+        let single = groups.len() == 1;
+        for g in &groups {
+            let gflat: Vec<usize> = {
+                let mut guard = self.kv_resident.lock().map_err(|_| "kv-resident state lock poisoned".to_string())?;
+                let state = guard.as_mut().ok_or("kv-resident state missing")?;
+                Self::kv_resident_group_union(state, g);
+                state.gflat.clone()
+            };
+            self.kv_resident_prepare(stream, scratch, dev_kv, layer, &gflat, &mut outcome, &mut remap, tables, stride, g.clone())?;
+            // Mirror this group's rows that are resident now.
+            {
+                let gslots: Vec<usize> = slots[g.clone()].to_vec();
+                let layer_kv_heads = self.cfg.layer_kv_heads(layer);
+                let dk = self.cfg.layer_head_dim(layer);
+                let dv = self.cfg.layer_value_dim(layer);
+                let k_g = act_rows(stream, k_buf, g.start, gslots.len(), layer_kv_heads * dk)?;
+                let v_g = act_rows(stream, v_buf, g.start, gslots.len(), layer_kv_heads * dv)?;
+                self.kv_resident_mirror(stream, dev_kv, kvi, layer, &gslots, &k_g, &v_g, layer_kv_heads, dk, dv)?;
+            }
+            if let Some((sel, width, attn)) = &sparse {
+                if single {
+                    attn(stream, attn_buf, q_buf, dev_kv, &remap, kvi, sel, *width, attn_params)?;
+                } else {
+                    let start = g.start;
+                    let count = g.end - g.start;
+                    let q_g = act_rows(stream, q_buf, start, count, attn_params.num_heads * attn_params.head_dim)?;
+                    let mut out_g = act_rows(stream, attn_buf, start, count, attn_params.num_heads * attn_params.value_dim)?;
+                    let ids_slice: Vec<i32> = {
+                        let guard = self.kv_resident.lock().map_err(|_| "kv-resident state lock poisoned".to_string())?;
+                        guard.as_ref().map(|st| st.ids[start * width..g.end * width].to_vec()).unwrap_or_default()
+                    };
+                    let mut sel_buf = scratch.acquire(ids_slice.len() * 4).map_err(err)?;
+                    stream.upload(&mut sel_buf, cast_i32_to_u8(&ids_slice)).map_err(err)?;
+                    attn(stream, &mut out_g, &q_g, dev_kv, &remap, kvi, &sel_buf, *width, attn_params)?;
+                    scratch.recycle(sel_buf);
+                }
+            } else if single {
+                stream.attention_paged(attn_buf, q_buf, dev_kv, &remap, lengths, kvi, attn_params).map_err(err)?;
+            } else {
+                let glen = lengths[g.clone()].to_vec();
+                let q_g = act_rows(stream, q_buf, g.start, g.end - g.start, attn_params.num_heads * attn_params.head_dim)?;
+                let mut out_g = act_rows(stream, attn_buf, g.start, g.end - g.start, attn_params.num_heads * attn_params.value_dim)?;
+                stream.attention_paged(&mut out_g, &q_g, dev_kv, &remap, &glen, kvi, attn_params).map_err(err)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Read range (start..visible) of one row for `layer` (window/chunk aware),
+    /// mirroring `attention_selected`.
+    fn kv_resident_read_range(&self, layer: usize, n: usize) -> (usize, usize) {
+        let l = &self.layers[layer];
+        let start = match l.chunk {
+            Some(c) => (n - 1) / c * c,
+            None => l.window.map_or(0, |w| n.saturating_sub(w)),
+        };
+        (start, n)
+    }
+
     /// Forward pass on the accelerator backend. Activations stay on the device from the
     /// embedding upload to the logits download; keys and values are written into the device
     /// KV cache (`kv_cache_write`) and read there by `attention_paged`, so no step moves cache
@@ -7839,6 +8765,20 @@ impl RustDecoder {
                 (&compact[..], eff)
             }
             None => (tables, tstride),
+        };
+
+        // KV-resident needs full-width tables (remapping rewrites every entry);
+        // packed narrow tables would have to be widened per layer. Widen once.
+        let kv_widened: Vec<i64>;
+        let (tables, stride) = if self.kv_resident_on() {
+            if stride < self.stride {
+                kv_widened = pad_tables(rows, self.stride, tables);
+                (&kv_widened[..], self.stride)
+            } else {
+                (tables, stride)
+            }
+        } else {
+            (tables, stride)
         };
 
         let not_ready = "accelerator backend is not initialised";
@@ -8284,6 +9224,7 @@ impl RustDecoder {
                 let mut fused_qkv = false;
                 let plain_kv = !layer.kv_shared && !layer.k_eq_v && layer.moa.is_none() && layer.q_low.is_none() && layer.diff.is_none() && layer.zaya.is_none() && dev_layer.v_norm.is_none() && cfg.value_scale == 1.0;
                 if plain_kv
+                    && !self.kv_resident_on()
                     && positions3.is_none()
                     && cfg.rope.dims > 0
                     && cfg.layer_rotates(i)
@@ -8340,6 +9281,7 @@ impl RustDecoder {
                 if let Some(mq) = &dev_layer.qkv {
                     let (nq, nk, nv) = (mq.parts[0], mq.parts[1], mq.parts[2]);
                     let can_fuse = plain_kv
+                        && !self.kv_resident_on()
                         && positions3.is_none()
                         && cfg.rope.dims > 0
                         && cfg.layer_rotates(i)
@@ -8505,6 +9447,7 @@ impl RustDecoder {
                 // QK norm, rotary embedding and cache write in one kernel (FLLM_FUSE_QK_NORM_ROPE; per-head norm weights, norm before the rotation)
                 let mut qk_fused = merged_fused;
                 if qk_norm_rope_fusion()
+                    && !self.kv_resident_on()
                     && positions3.is_none()
                     && !qk_fused
                     && !layer.kv_shared
@@ -8548,7 +9491,7 @@ impl RustDecoder {
                     device_rms_inplace(&mut **stream, &mut scratch, &mut k_buf, dev_layer.k_norm.as_ref(), cfg.eps, 1)?;
                 }
                 // rotary embedding and the cache write in one kernel (f16 cache, nothing between them)
-                let mut kv_written = qk_fused;
+                let mut kv_written = qk_fused && !self.kv_resident_on();
                 if cfg.rope.dims > 0 && cfg.layer_rotates(i) && !qk_fused {
                     let (cos, sin) = &dev_weights.rope[layer.rope_table];
                     let rope_params = RopeParams {
@@ -8568,7 +9511,7 @@ impl RustDecoder {
                             stream.rope(&mut q_buf, &mut k_buf, &axis_positions, &axis_params).map_err(err)?;
                         }
                     } else {
-                        if !cfg.qk_norm_after_rope && !layer.kv_shared && layer.diff.is_none() && layer.zaya.is_none() && std::env::var_os("FLLM_DEBUG_SUMS").is_none() {
+                        if !self.kv_resident_on() && !cfg.qk_norm_after_rope && !layer.kv_shared && layer.diff.is_none() && layer.zaya.is_none() && std::env::var_os("FLLM_DEBUG_SUMS").is_none() {
                             kv_written = stream
                                 .rope_kv_write(&mut q_buf, &k_buf, &v_buf, dev_kv, kvi, &positions, &slots, &rope_params)
                                 .map_err(err)?;
@@ -8588,7 +9531,29 @@ impl RustDecoder {
                     device_rms_inplace(&mut **stream, &mut scratch, &mut q_buf, dev_layer.q_norm.as_ref(), cfg.eps, 1)?;
                     device_rms_inplace(&mut **stream, &mut scratch, &mut k_buf, dev_layer.k_norm.as_ref(), cfg.eps, 1)?;
                 }
-                if !kv_written && cfg.layer_kv_source(i).is_none() {
+                if self.kv_resident_on() && cfg.layer_kv_source(i).is_none() {
+                    // Deferred write-back (encoded once on the device, one
+                    // download per call at the end); the attention below
+                    // claims+mirs per group. Sparse layers claim their
+                    // selection there instead of this read range.
+                    let sparse_std = self.dsa_device && (dev_layer.dsa.is_some() || layer.dsa_shared);
+                    {
+                        let mut guard = self.kv_resident.lock().map_err(|_| "kv-resident state lock poisoned".to_string())?;
+                        let state = guard.as_mut().ok_or("kv-resident state missing")?;
+                        if !sparse_std {
+                            self.kv_resident_std_per_row(state, i, rows, tables, stride, lengths, &slots);
+                        } else {
+                            state.per_row.clear();
+                            state.per_row.resize_with(rows, Vec::new);
+                            for r in 0..rows {
+                                let wb = slots[r] / self.block_size;
+                                state.per_row[r].clear();
+                                state.per_row[r].push(wb);
+                            }
+                        }
+                        self.kv_resident_defer_write(&mut **stream, &mut scratch, state, dev_kv, kvi, i, &slots, &k_buf, &v_buf)?;
+                    }
+                } else if !kv_written && cfg.layer_kv_source(i).is_none() {
                     stream
                         .kv_cache_write(dev_kv, kvi, &slots, &k_buf, &v_buf)
                         .map_err(err)?;
@@ -8693,7 +9658,21 @@ impl RustDecoder {
                     if mc.rotary && mc.rope > 0 {
                         stream.rope(&mut q_buf, &mut k_buf, &positions, &rope_params).map_err(err)?;
                     }
-                    stream.kv_cache_write(dev_kv, kvi, &slots, &k_buf, &v_buf).map_err(err)?;
+                    if self.kv_resident_on() {
+                        // Written blocks only; the sparse selection below
+                        // claims its blocks per group.
+                        let mut guard = self.kv_resident.lock().map_err(|_| "kv-resident state lock poisoned".to_string())?;
+                        let state = guard.as_mut().ok_or("kv-resident state missing")?;
+                        state.per_row.clear();
+                        state.per_row.resize_with(rows, Vec::new);
+                        for r in 0..rows {
+                            state.per_row[r].clear();
+                            state.per_row[r].push(slots[r] / self.block_size);
+                        }
+                        self.kv_resident_defer_write(&mut **stream, &mut scratch, state, dev_kv, kvi, i, &slots, &k_buf, &v_buf)?;
+                    } else {
+                        stream.kv_cache_write(dev_kv, kvi, &slots, &k_buf, &v_buf).map_err(err)?;
+                    }
                 }
 
                 if let Some(g_w) = &dev_layer.attn_gate {
@@ -8722,6 +9701,7 @@ impl RustDecoder {
                     chunk: layer.chunk,
                     sinks: dev_layer.sinks.clone(),
                     alibi_slopes: dev_weights.alibi.clone(),
+                    prefix_unresident: self.kv_resident_on(),
                 };
                 if !lat {
                     let read_layer = kv_offset + crate::kv_geometry::KvPoolLayout::owner(cfg, i) - kv_base;
@@ -8779,7 +9759,38 @@ impl RustDecoder {
                             }
                         }
                         let sel = dsa_sel.as_ref().ok_or_else(|| format!("layer {i} shares the sparse-attention selection of the layer before, which did not run"))?;
-                        stream.dsa_attention(&mut attn_buf, &q_buf, dev_kv, tables, read_layer, sel, dp.sel_width(), &attn_params).map_err(err)?;
+                        if self.kv_resident_on() {
+                            // `sel` holds POSITIONS. Claim each group's selected
+                            // blocks, upload misses, remap only that group's
+                            // rows, then run that group's attention.
+                            let width = dp.sel_width();
+                            {
+                                let mut bytes = vec![0u8; sel.size];
+                                stream.download(&mut bytes, sel).map_err(err)?;
+                                let mut guard = self.kv_resident.lock().map_err(|_| "kv-resident state lock poisoned".to_string())?;
+                                let state = guard.as_mut().ok_or("kv-resident state missing")?;
+                                state.ids.clear();
+                                state.ids.extend(bytes.as_chunks::<4>().0.iter().map(|c| i32::from_le_bytes(*c)));
+                                let ids: Vec<i32> = state.ids.clone();
+                                self.kv_resident_selection_blocks(state, &ids, width, rows, tables, stride, &slots);
+                                if state.per_row.iter().flatten().any(|&b| b == usize::MAX) {
+                                    return Err(format!("kv-resident layer {i}: a selected position has no block in its row table"));
+                                }
+                            }
+                            let read_layer_c = read_layer;
+                            let attn = move |stream: &mut dyn crate::backend::Stream, out: &mut crate::backend::DeviceBuffer, q: &crate::backend::DeviceBuffer, kv: &crate::backend::DeviceKvCache, remap: &[i64], _kvi: usize, selb: &crate::backend::DeviceBuffer, w: usize, params: &crate::backend::AttentionParams| -> Result<(), String> {
+                                stream.dsa_attention(out, q, kv, remap, read_layer_c, selb, w, params).map_err(|e| e.to_string())
+                            };
+                            let sel_arc = std::sync::Arc::new(sel.clone());
+                            // The helper needs a DeviceBuffer view of the selection; clone the handle.
+                            let sel_buf = sel.clone();
+                            self.kv_resident_run_groups(&mut **stream, &mut scratch, dev_kv, read_layer, i, rows, tables, stride, &slots, lengths, &k_buf, &v_buf, &q_buf, &mut attn_buf, &attn_params, Some((&sel_arc, width, &attn)))?;
+                            let _ = sel_buf;
+                            // The helper uploads per-group selections itself; the
+                            // single-group case re-uploaded them from state.ids.
+                        } else {
+                            stream.dsa_attention(&mut attn_buf, &q_buf, dev_kv, tables, read_layer, sel, dp.sel_width(), &attn_params).map_err(err)?;
+                        }
                     } else if let Some(ix) = q4_dev.and_then(|q| q.layers[i].index.as_ref()) {
                         // Qwen3.8-Flash-Next: the token indexer picks the best blocks of tokens (and the unfinished last block) of every row
                         if q4_step.is_none() {
@@ -8788,16 +9799,53 @@ impl RustDecoder {
                         let step = q4_step.as_ref().ok_or("token indexer step vanished")?;
                         let width = self.q4_dsa_params().ok_or("token indexer configuration missing")?.sel_width();
                         let sel = self.q4_select_device(&mut **stream, &mut scratch, ix, step, &dev_weights.rope[layer.rope_table], &normed_buf, (i, &positions, &slots, tables, lengths))?;
-                        stream.dsa_attention(&mut attn_buf, &q_buf, dev_kv, tables, read_layer, &sel, width, &attn_params).map_err(err)?;
+                        if self.kv_resident_on() {
+                            // `sel` holds POSITIONS. Per group: claim, upload,
+                            // remap that group's rows, run its attention.
+                            {
+                                let mut bytes = vec![0u8; sel.size];
+                                stream.download(&mut bytes, &sel).map_err(err)?;
+                                let mut guard = self.kv_resident.lock().map_err(|_| "kv-resident state lock poisoned".to_string())?;
+                                let state = guard.as_mut().ok_or("kv-resident state missing")?;
+                                state.ids.clear();
+                                state.ids.extend(bytes.as_chunks::<4>().0.iter().map(|c| i32::from_le_bytes(*c)));
+                                let ids: Vec<i32> = state.ids.clone();
+                                self.kv_resident_selection_blocks(state, &ids, width, rows, tables, stride, &slots);
+                                if state.per_row.iter().flatten().any(|&b| b == usize::MAX) {
+                                    return Err(format!("kv-resident layer {i}: a selected position has no block in its row table"));
+                                }
+                            }
+                            let read_layer_c = read_layer;
+                            let attn = move |stream: &mut dyn crate::backend::Stream, out: &mut crate::backend::DeviceBuffer, q: &crate::backend::DeviceBuffer, kv: &crate::backend::DeviceKvCache, remap: &[i64], _kvi: usize, selb: &crate::backend::DeviceBuffer, w: usize, params: &crate::backend::AttentionParams| -> Result<(), String> {
+                                stream.dsa_attention(out, q, kv, remap, read_layer_c, selb, w, params).map_err(|e| e.to_string())
+                            };
+                            let sel_arc = std::sync::Arc::new(sel.clone());
+                            self.kv_resident_run_groups(&mut **stream, &mut scratch, dev_kv, read_layer, i, rows, tables, stride, &slots, lengths, &k_buf, &v_buf, &q_buf, &mut attn_buf, &attn_params, Some((&sel_arc, width, &attn)))?;
+                        }
                         scratch.recycle(sel);
                     } else if let (Some(dd), Some(dc)) = (&dev_layer.doge, cfg.doge.as_ref()) {
                         stream.doge_attention(&mut attn_buf, &q_buf, dev_kv, tables, lengths, read_layer, &attn_params, &dd.dt, dc.keep).map_err(err)?;
                     } else if let Some(vis) = vis_i64.as_deref() {
                         // Block-diffusion pass (and prefix-LM style masks): a row attends `vis[r]`
                         // positions, which may exceed its own length inside the current block.
+                        if self.kv_resident_on() {
+                            return Err("block diffusion needs the whole KV cache on the device: start without --kv-resident".into());
+                        }
                         stream
                             .attention_block(&mut attn_buf, &q_buf, dev_kv, tables, lengths, vis, read_layer, &attn_params)
                             .map_err(err)?;
+                    } else if self.kv_resident_on() {
+                        // Per group: claim this group's blocks, remap only its
+                        // rows, mirror, then run its paged attention. The
+                        // per-row read sets survived in the state from the
+                        // write block (sparse layers rebuilt theirs above).
+                        let sparse_std_here = self.dsa_device && (dev_layer.dsa.is_some() || layer.dsa_shared);
+                        if sparse_std_here {
+                            // The selection branch above already ran this
+                            // layer's groups; nothing to do here.
+                        } else {
+                            self.kv_resident_run_groups(&mut **stream, &mut scratch, dev_kv, read_layer, i, rows, tables, stride, &slots, lengths, &k_buf, &v_buf, &q_buf, &mut attn_buf, &attn_params, None)?;
+                        }
                     } else {
                         stream
                             .attention_paged(&mut attn_buf, &q_buf, dev_kv, tables, lengths, read_layer, &attn_params)
@@ -9589,6 +10637,12 @@ impl RustDecoder {
         }
         if act_check {
             report_act_check(&mut **stream, rows, &act_stats);
+        }
+        if self.kv_resident_on() {
+            // One download for the whole call's deferred write-back.
+            let mut guard = self.kv_resident.lock().map_err(|_| "kv-resident state lock poisoned".to_string())?;
+            let state = guard.as_mut().ok_or("kv-resident state missing")?;
+            self.kv_resident_finish_call(&mut **stream, &mut scratch, state, None)?;
         }
         if let Some(sel) = dsa_sel.take() {
             scratch.recycle(sel);
@@ -13291,14 +14345,51 @@ impl RustDecoder {
             // the other stages hold the KV of their layers: a block operation on this rank alone would be wrong
             return None;
         }
+        if self.kv_resident_on() {
+            // the host copy is authoritative: copy there and drop both map entries
+            let mut guard = match self.kv_resident.lock() {
+                Ok(g) => g,
+                Err(_) => return Some(Err("kv-resident state lock poisoned".into())),
+            };
+            let state = guard.as_mut()?;
+            let result = (|| -> Result<(), String> {
+                let pieces = crate::kv_blocks::host_pieces(&self.cfg, self.kv_formats().0, self.kv_formats().1, self.pool_blocks * self.block_size, self.block_size, src)?;
+                let dst_pieces = crate::kv_blocks::host_pieces(&self.cfg, self.kv_formats().0, self.kv_formats().1, self.pool_blocks * self.block_size, self.block_size, dst)?;
+                    crate::kv_blocks::host_copy(&mut state.host_key, &mut state.host_value, &pieces, &dst_pieces)
+            })();
+            // A written block invalidates every layer's entry for it: each
+            // layer holds its own copy of the block's content.
+            for mp in state.maps.iter_mut() {
+                mp.invalidate(src);
+                mp.invalidate(dst);
+            }
+            return Some(result);
+        }
         let kv = self.backend_kv.as_ref()?;
         let mut stream = self.backend_stream.as_ref()?.lock().ok()?;
         Some(crate::kv_blocks::device_copy(&mut **stream, kv, src, dst))
     }
     pub(crate) fn device_kv_export(&self, block: usize) -> Option<Result<Vec<u8>, String>> {
+        self.device_kv_export_inner(block)
+    }
+    #[cfg(test)]
+    pub(crate) fn device_kv_export_pub(&self, block: usize) -> Option<Result<Vec<u8>, String>> {
+        self.device_kv_export_inner(block)
+    }
+    fn device_kv_export_inner(&self, block: usize) -> Option<Result<Vec<u8>, String>> {
         if self.par.is_some() {
             // the other stages hold the KV of their layers: a block operation on this rank alone would be wrong
             return None;
+        }
+        if self.kv_resident_on() {
+            let guard = match self.kv_resident.lock() {
+                Ok(g) => g,
+                Err(_) => return Some(Err("kv-resident state lock poisoned".into())),
+            };
+            let state = guard.as_ref()?;
+            let result = crate::kv_blocks::host_pieces(&self.cfg, self.kv_formats().0, self.kv_formats().1, self.pool_blocks * self.block_size, self.block_size, block)
+                .and_then(|pieces| crate::kv_blocks::host_export(&state.host_key, &state.host_value, &pieces));
+            return Some(result);
         }
         let kv = self.backend_kv.as_ref()?;
         let mut stream = self.backend_stream.as_ref()?.lock().ok()?;
@@ -13308,6 +14399,19 @@ impl RustDecoder {
         if self.par.is_some() {
             // the other stages hold the KV of their layers: a block operation on this rank alone would be wrong
             return None;
+        }
+        if self.kv_resident_on() {
+            let mut guard = match self.kv_resident.lock() {
+                Ok(g) => g,
+                Err(_) => return Some(Err("kv-resident state lock poisoned".into())),
+            };
+            let state = guard.as_mut()?;
+            let result = crate::kv_blocks::host_pieces(&self.cfg, self.kv_formats().0, self.kv_formats().1, self.pool_blocks * self.block_size, self.block_size, block)
+                .and_then(|pieces| crate::kv_blocks::host_import(&mut state.host_key, &mut state.host_value, &pieces, data));
+            for mp in state.maps.iter_mut() {
+                mp.invalidate(block);
+            }
+            return Some(result);
         }
         let kv = self.backend_kv.as_ref()?;
         let mut stream = self.backend_stream.as_ref()?.lock().ok()?;
@@ -14554,6 +15658,10 @@ impl RustDecoder {
     /// and the quantized-format kernels (`kv_quant.cu`) read the staged slot, table and length arrays like the f16 ones and size
     /// their split-KV launch for the longest context while recording.
     fn graph_eligible(&self) -> bool {
+        if self.kv_resident_on() {
+            // resolve decisions and host-device copies happen outside capture
+            return false;
+        }
         let (Some(weights), Some(stream)) = (self.backend_weights.as_ref(), self.backend_stream.as_ref()) else {
             return false;
         };
@@ -14787,6 +15895,7 @@ impl RustDecoder {
         let rows = ids.len();
         let stride = self.stride;
         if embeddings
+            || self.kv_resident_on()
             || !overrides.is_empty()
             || self.mtp.is_some()
             || rows == 0

@@ -29,6 +29,8 @@ int fllm_cuda_stream_wait_stream(FllmStream *waiter, FllmStream *target);
 void *fllm_cuda_stream_native(FllmStream *st);
 int fllm_cuda_upload(FllmStream *st, void *dst, const void *src, size_t bytes);
 int fllm_cuda_download(FllmStream *st, void *dst, const void *src, size_t bytes);
+int fllm_cuda_download_async(FllmStream *st, int slot, const void *src, size_t bytes);
+int fllm_cuda_download_wait(FllmStream *st, int slot, void *dst, size_t bytes);
 int fllm_cuda_copy(FllmStream *st, void *dst, const void *src, size_t bytes);
 
 int fllm_cuda_linear(FllmStream *st, const void *w, int kind, const float *x, float *y, const float *bias, int rows,

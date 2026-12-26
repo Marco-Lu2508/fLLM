@@ -44,6 +44,8 @@ pub(crate) enum Arch {
     K2Horizon,
     Deepseek,
     Exaone,
+    /// Exaone with every layer sliding-windowed (KV-resident fixture).
+    ExaoneWindowed,
     ChatGLM,
     Cohere2Moe,
     Laguna,
@@ -470,6 +472,14 @@ fn config_json(arch: Arch) -> Value {
             cfg["architectures"] = json!(["ExaoneForCausalLM"]);
             cfg["num_layers"] = LAYERS.into();
         }
+        Arch::ExaoneWindowed => {
+            cfg["model_type"] = "exaone".into();
+            cfg["architectures"] = json!(["ExaoneForCausalLM"]);
+            cfg["num_layers"] = LAYERS.into();
+            // every layer slides (the KV-resident qualifier needs all layers windowed)
+            cfg["sliding_window"] = 48.into();
+            cfg["use_sliding_window"] = true.into();
+        }
         Arch::Qwen => {
             cfg["model_type"] = "qwen".into();
             cfg["architectures"] = json!(["QWenLMHeadModel"]);
@@ -635,11 +645,11 @@ pub(crate) fn write_checkpoint(dir: &Path, arch: Arch, seed: u64) {
     }
     let mut entries = Vec::new();
     let embed: Vec<f32> = (0..VOCAB * HIDDEN).map(|_| rng.unit()).collect();
-    let emb_name = match arch { Arch::Exaone | Arch::Qwen => "transformer.wte.weight", Arch::ChatGLM => "transformer.embedding.word_embeddings.weight", _ => "model.embed_tokens.weight" };
+    let emb_name = match arch { Arch::Exaone | Arch::ExaoneWindowed | Arch::Qwen => "transformer.wte.weight", Arch::ChatGLM => "transformer.embedding.word_embeddings.weight", _ => "model.embed_tokens.weight" };
     entries.push(Entry { name: emb_name.into(), shape: vec![VOCAB, HIDDEN], values: embed });
     let head_name = if arch == Arch::ChatGLM { "transformer.output_layer.weight" } else { "lm_head.weight" };
     entries.push(linear(&mut rng, head_name, VOCAB, HIDDEN, 1.5));
-    let norm_name = match arch { Arch::Exaone | Arch::Qwen => "transformer.ln_f.weight", Arch::ChatGLM => "transformer.encoder.final_layernorm.weight", _ => "model.norm.weight" };
+    let norm_name = match arch { Arch::Exaone | Arch::ExaoneWindowed | Arch::Qwen => "transformer.ln_f.weight", Arch::ChatGLM => "transformer.encoder.final_layernorm.weight", _ => "model.norm.weight" };
     entries.push(norm(&mut rng, norm_name, HIDDEN));
     let qwen_style = matches!(arch, Arch::Qwen3 | Arch::Qwen3Moe | Arch::Qwen35);
     if arch == Arch::Qwen35 || arch == Arch::VaultGemma {
@@ -677,7 +687,7 @@ pub(crate) fn write_checkpoint(dir: &Path, arch: Arch, seed: u64) {
             entries.push(linear(&mut rng, &format!("{p}.mlp.dense_4h_to_h.weight"), HIDDEN, INTER, 1.0));
             continue;
         }
-        if arch == Arch::Exaone {
+        if matches!(arch, Arch::Exaone | Arch::ExaoneWindowed) {
             let p = format!("transformer.h.{layer}");
             entries.push(norm(&mut rng, &format!("{p}.ln_1.weight"), HIDDEN));
             entries.push(norm(&mut rng, &format!("{p}.ln_2.weight"), HIDDEN));
@@ -739,7 +749,7 @@ pub(crate) fn write_checkpoint(dir: &Path, arch: Arch, seed: u64) {
         }
         match arch {
             Arch::Qwen35 => unreachable!("handled by qwen35_layer"),
-            Arch::Exaone | Arch::ChatGLM | Arch::VaultGemma | Arch::Qwen | Arch::Baichuan | Arch::Rwkv7 | Arch::Rwkv6 | Arch::Qwen4 => unreachable!("handled above"),
+            Arch::Exaone | Arch::ExaoneWindowed | Arch::ChatGLM | Arch::VaultGemma | Arch::Qwen | Arch::Baichuan | Arch::Rwkv7 | Arch::Rwkv6 | Arch::Qwen4 => unreachable!("handled above"),
             Arch::Mellum => {
                 if layer < 1 {
                     entries.push(linear(&mut rng, &format!("{p}.mlp.gate_proj.weight"), INTER, HIDDEN, 1.0));

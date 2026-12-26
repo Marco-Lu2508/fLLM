@@ -13,6 +13,12 @@ use std::sync::Arc;
 
 /// `RustDecoder::load` for the main model: one rank of a parallel group when the command line asked for one.
 pub fn load_main(model: &GgufModel, device: &str) -> Result<RustDecoder, String> {
+    load_main_req(model, device, crate::kv_resident::KvResidentRequest::Off, true)
+}
+
+/// As `load_main`, with the typed `--kv-resident` request applied before
+/// the decoder attaches its device (attach happens inside load).
+pub fn load_main_req(model: &GgufModel, device: &str, kv_request: crate::kv_resident::KvResidentRequest, kv_fits: bool) -> Result<RustDecoder, String> {
     // a node other than the first of a multi-node run holds its share of the model and executes the steps rank 0 announces; it serves nothing
     if let Some(cfg) = crate::parallel::config::global().filter(|c| c.rendezvous.nnodes > 1 && c.rendezvous.node_rank > 0) {
         eprintln!("[fllm-rs] node {} of {}: waiting for the first node to drive the model (no HTTP server on this node)", cfg.rendezvous.node_rank, cfg.rendezvous.nnodes);
@@ -21,8 +27,21 @@ pub fn load_main(model: &GgufModel, device: &str) -> Result<RustDecoder, String>
         std::process::exit(0);
     }
     match config::global() {
-        None => RustDecoder::load(model, device),
-        Some(cfg) => launch(model, device, cfg),
+        None => RustDecoder::load_with_kv_resident(model, device, kv_request, kv_fits),
+        Some(cfg) => {
+            if kv_request != crate::kv_resident::KvResidentRequest::Off {
+                // Parallel placements refuse resident mode at attach; surface
+                // it here instead of silently dropping the request.
+                if kv_request == crate::kv_resident::KvResidentRequest::Auto {
+                    eprintln!("[fllm-rs] --kv-resident auto stays off: parallel placement: each stage would need its own residency map and host copy");
+                    launch(model, device, cfg)
+                } else {
+                    Err("--kv-resident: parallel placement: each stage would need its own residency map and host copy".into())
+                }
+            } else {
+                launch(model, device, cfg)
+            }
+        }
     }
 }
 

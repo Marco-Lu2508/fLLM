@@ -95,6 +95,10 @@ pub struct Metrics {
     queue_wait: Histogram,
     preemptions: AtomicU64,
     timeouts: AtomicU64,
+    kv_resident_hits: AtomicU64,
+    kv_resident_misses: AtomicU64,
+    kv_resident_bytes: AtomicU64,
+    kv_resident_evictions: AtomicU64,
 }
 impl Default for Metrics {
     fn default() -> Self {
@@ -138,6 +142,10 @@ impl Metrics {
             queue_wait: Histogram::new(),
             preemptions: AtomicU64::new(0),
             timeouts: AtomicU64::new(0),
+            kv_resident_hits: AtomicU64::new(0),
+            kv_resident_misses: AtomicU64::new(0),
+            kv_resident_bytes: AtomicU64::new(0),
+            kv_resident_evictions: AtomicU64::new(0),
         }
     }
     /// The `model_name` label of the `vllm:*` series.
@@ -320,6 +328,14 @@ impl Metrics {
         self.generated.fetch_add(1, Relaxed);
         self.add_to_rate_buckets(&self.rate_buckets, 1);
     }
+    /// KV-resident window counters (absolute totals from the decoder).
+    pub fn set_kv_resident(&self, hits: u64, misses: u64, bytes: u64, evictions: u64) {
+        self.kv_resident_hits.store(hits, Relaxed);
+        self.kv_resident_misses.store(misses, Relaxed);
+        self.kv_resident_bytes.store(bytes, Relaxed);
+        self.kv_resident_evictions.store(evictions, Relaxed);
+    }
+
     pub fn snapshot(&self, running: usize, waiting: usize, free: usize, total: usize, hits: u64) {
         self.running.store(running as u64, Relaxed);
         self.waiting.store(waiting as u64, Relaxed);
@@ -504,6 +520,7 @@ fllm_spec_speedup_estimate {:.6}",
                 self.finished[index].load(Relaxed)
             );
         }
+        let _ = writeln!(&mut out, "# HELP fllm_kv_resident_hits_total KV-resident window hits (blocks already on the device)\n# TYPE fllm_kv_resident_hits_total counter\nfllm_kv_resident_hits_total {}\n# HELP fllm_kv_resident_misses_total KV-resident window misses (blocks copied from host RAM)\n# TYPE fllm_kv_resident_misses_total counter\nfllm_kv_resident_misses_total {}\n# HELP fllm_kv_resident_bytes_copied_total Bytes copied host to device for KV-resident misses\n# TYPE fllm_kv_resident_bytes_copied_total counter\nfllm_kv_resident_bytes_copied_total {}\n# HELP fllm_kv_resident_evictions_total KV-resident CLOCK evictions\n# TYPE fllm_kv_resident_evictions_total counter\nfllm_kv_resident_evictions_total {}", self.kv_resident_hits.load(Relaxed), self.kv_resident_misses.load(Relaxed), self.kv_resident_bytes.load(Relaxed), self.kv_resident_evictions.load(Relaxed));
         crate::expert_cache::render_metrics(&mut out);
         crate::gpu_expert_cache::render_metrics(&mut out);
         // The CPU placement of this process: the layout the workers run on, how many there are, and whether they

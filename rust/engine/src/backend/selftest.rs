@@ -22,6 +22,7 @@ mod inkling;
 mod hc;
 mod v4;
 mod kv;
+mod kvenc;
 mod mlx;
 mod moe;
 mod qwen4;
@@ -82,6 +83,7 @@ pub const GROUPS: &[(&str, &str)] = &[
     ("rope", "rope (neox and pair layout, partial rotary dimensions)"),
     ("activation", "swiglu, geglu, residual_add"),
     ("kv", "kv_cache_write for the f16 and q8_0 caches"),
+    ("kvenc", "KV encoder agreement: device kv_cache_write bytes equal the CPU encoder bytes exactly, every format, random and extreme values (needed by --kv-resident)"),
     ("attention", "attention_paged: decode, prefill, window, chunks, softcap, sinks, ALiBi, f16 and q8_0 caches"),
     ("sampling", "argmax_rows (greedy sampling on the device) and sample_rows (penalties, bias, grammar mask, temperature, top-k / min-p / typical-p / top-p, seeded draws, log-probabilities)"),
     ("host", "host_linear (weights streamed from host memory)"),
@@ -2787,6 +2789,9 @@ impl<'a> Tester<'a> {
         }
         if self.enter("kv") {
             self.kv_cases();
+        }
+        if self.enter("kvenc") {
+            self.run_kvenc();
         }
         if self.enter("attention") {
             self.attention_run();
@@ -6188,6 +6193,7 @@ impl<'a> Tester<'a> {
             chunk: case.chunk,
             sinks: sinks.clone(),
             alibi_slopes: alibi.clone(),
+        prefix_unresident: false,
         };
         let layers = 2usize;
         let layer = 1usize;

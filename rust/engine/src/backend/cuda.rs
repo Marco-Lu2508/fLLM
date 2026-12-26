@@ -125,6 +125,8 @@ extern "C" {
     fn fllm_cuda_stream_native(st: *mut RawStream) -> *mut c_void;
     fn fllm_cuda_upload(st: *mut RawStream, dst: *mut c_void, src: *const c_void, bytes: usize) -> c_int;
     fn fllm_cuda_download(st: *mut RawStream, dst: *mut c_void, src: *const c_void, bytes: usize) -> c_int;
+    fn fllm_cuda_download_async(st: *mut RawStream, slot: c_int, src: *const c_void, bytes: usize) -> c_int;
+    fn fllm_cuda_download_wait(st: *mut RawStream, slot: c_int, dst: *mut c_void, bytes: usize) -> c_int;
     fn fllm_cuda_copy(st: *mut RawStream, dst: *mut c_void, src: *const c_void, bytes: usize) -> c_int;
     fn fllm_cuda_linear(
         st: *mut RawStream,
@@ -3056,6 +3058,10 @@ impl AlsoLog for BackendError {
 }
 
 impl Backend for CudaBackend {
+    fn reads_visible_blocks_only(&self) -> bool {
+        true
+    }
+
     fn name(&self) -> &str {
         &self.name
     }
@@ -3098,7 +3104,7 @@ impl Backend for CudaBackend {
             cc: self.cc,
             tables: HashMap::new(),
             cpu: CpuBackend::new(),
-            cpu_stream: CpuStream,
+            cpu_stream: CpuStream::default(),
             next_id: Arc::new(AtomicU64::new(1 << 40)),
             staging: None,
             staging_raw: None,
@@ -5033,6 +5039,29 @@ impl Stream for CudaStream {
         }
         // SAFETY: bounds checked above; the call returns after the copy completed.
         check(unsafe { fllm_cuda_download(self.raw, dst.as_mut_ptr().cast(), dev_ptr(src)?.cast(), dst.len()) })
+    }
+
+    fn download_async(&mut self, slot: usize, dst: &mut [u8], src: &DeviceBuffer) -> Result<(), BackendError> {
+        if slot > 1 {
+            return Err(BackendError::BufferError(format!("download slot {slot} out of range (0 or 1)")));
+        }
+        if dst.len() > src.size {
+            return Err(BackendError::BufferError(format!(
+                "download of {} bytes from a {} byte buffer",
+                dst.len(),
+                src.size
+            )));
+        }
+        // The copy lands in the slot's pinned buffer; `dst` is only the size
+        // witness here (its bytes are filled by download_collect).
+        check(unsafe { fllm_cuda_download_async(self.raw, slot as c_int, dev_ptr(src)?.cast(), dst.len()) })
+    }
+
+    fn download_collect(&mut self, slot: usize, dst: &mut [u8]) -> Result<(), BackendError> {
+        if slot > 1 {
+            return Err(BackendError::BufferError(format!("download slot {slot} out of range (0 or 1)")));
+        }
+        check(unsafe { fllm_cuda_download_wait(self.raw, slot as c_int, dst.as_mut_ptr().cast(), dst.len()) })
     }
 
     fn copy_buffer(&mut self, dst: &mut DeviceBuffer, src: &DeviceBuffer) -> Result<(), BackendError> {

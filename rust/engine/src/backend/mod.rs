@@ -1411,6 +1411,11 @@ pub struct AttentionParams {
     pub chunk: Option<usize>,
     pub sinks: Option<Arc<Vec<f32>>>,
     pub alibi_slopes: Option<Arc<Vec<f32>>>,
+    /// Host-resident window mode only: blocks before the visible range may
+    /// hold -1 (non-resident). Kernels that honour `window`/`chunk` start
+    /// at the visible range and never read them; dense kernels validate
+    /// the full range. Set only by the resident decoder path.
+    pub prefix_unresident: bool,
 }
 
 impl AttentionParams {
@@ -1482,7 +1487,28 @@ impl AttentionParams {
             if n <= 0 || (n as usize).div_ceil(self.block_size) > self.stride {
                 return shape(format!("row {r}: length {n} does not fit its block table"));
             }
-            let blocks = &block_tables[r * self.stride..][..(n as usize).div_ceil(self.block_size)];
+            // Only the blocks this call reads need to be inside the pool,
+            // and only in window mode (`prefix_unresident`, set only by the
+            // host-resident decoder): sliding-window/chunked kernels start
+            // at the visible range and never read earlier blocks, which the
+            // resident remap marks -1. Every other caller validates the
+            // full visible range, so a stray -1 is an error as before.
+            // Kernels verified to start at the visible range: CPU scalar
+            // and tiled (`cpu_attention`), CUDA decode/prefill kernels
+            // (window/chunk arguments), Vulkan decode/prefill plans
+            // (`start_of`). Packed prefill and prefix-sharing paths run
+            // only through `attention_paged` with these params.
+            let start = if self.prefix_unresident {
+                match (self.chunk, self.window) {
+                    (Some(c), _) => (n as usize - 1) / c * c,
+                    (None, Some(w)) => (n as usize).saturating_sub(w),
+                    (None, None) => 0,
+                }
+            } else {
+                0
+            };
+            let first_block = start / self.block_size.max(1);
+            let blocks = &block_tables[r * self.stride..][first_block..(n as usize).div_ceil(self.block_size)];
             if blocks
                 .iter()
                 .any(|&b| b < 0 || b as usize >= kv.pool_blocks)
@@ -2015,6 +2041,23 @@ pub trait Stream: Send {
 
     /// Download data from device buffer to host slice, synchronizing.
     fn download(&mut self, dst: &mut [u8], src: &DeviceBuffer) -> Result<(), BackendError>;
+
+    /// Enqueue a download into host slot `slot` (0 or 1) and return at once: the copy runs
+    /// behind everything already on the stream, and [`Stream::download_collect`] waits for
+    /// its event and copies the bytes out. `dst` MUST be pinned host memory (the copy may
+    /// still be in flight when this returns). Backends without an asynchronous download
+    /// return `UnsupportedOperation`; callers that need a copy may fall back to `download`
+    /// (still counted as one synchronising transfer). The default keeps the old contract:
+    /// with no async path the copy simply happens now and `download_collect` finds nothing.
+    fn download_async(&mut self, _slot: usize, _dst: &mut [u8], _src: &DeviceBuffer) -> Result<(), BackendError> {
+        Err(BackendError::UnsupportedOperation("download_async".into()))
+    }
+
+    /// Wait for the asynchronous download enqueued in `slot` and copy its bytes into `dst`.
+    /// A slot with a finished (or never enqueued) download is a no-op success.
+    fn download_collect(&mut self, _slot: usize, _dst: &mut [u8]) -> Result<(), BackendError> {
+        Ok(())
+    }
 
     /// Copy buffer on device.
     fn copy_buffer(
@@ -4133,6 +4176,12 @@ pub type ExpertDevicePart = (QuantType, Vec<u8>, Option<Vec<u8>>);
 pub trait Backend: Send + Sync {
     /// Friendly name of this backend.
     fn name(&self) -> &str;
+
+    /// Whether the attention kernels start at the visible range of a sliding window or chunk and never read the
+    /// blocks before it. The window of `--kv-resident` needs that; it is stated only where it was checked.
+    fn reads_visible_blocks_only(&self) -> bool {
+        false
+    }
 
     /// Unique index of this device.
     fn device_id(&self) -> usize;

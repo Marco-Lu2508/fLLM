@@ -385,6 +385,11 @@ impl Qwen4Model {
         Ok(())
     }
 
+    /// Per-layer: carries a token indexer (for the KV-resident qualifier).
+    pub(super) fn indexer_layers(&self) -> Vec<bool> {
+        self.layers.iter().map(|l| l.indexer.is_some()).collect()
+    }
+
     /// Forgets what a finished sequence kept.
     pub(super) fn forget(&self, first: i64) {
         if let Ok(mut store) = self.seqs.lock() {
@@ -899,6 +904,9 @@ impl RustDecoder {
             backend_weights: None,
             expert_pool: std::sync::Mutex::new(None),
             backend_kv: None,
+            kv_resident_request: crate::kv_resident::KvResidentRequest::Off,
+            kv_resident_complete_fits: true,
+            kv_resident: std::sync::Mutex::new(None),
             backend_scratch: None,
             graphs: std::sync::Mutex::new(std::collections::HashMap::new()),
             graph_ok: std::sync::OnceLock::new(),
