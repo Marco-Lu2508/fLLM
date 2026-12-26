@@ -2861,7 +2861,9 @@ impl<S: SpeechToText, L: LanguageModel, T: TextToSpeech> RealtimeSession<S, L, T
             object: "realtime.item".into(),
             status: Some("in_progress".into()),
         };
-        self.history.push(item.clone());
+        if self.response_in_conversation {
+            self.history.push(item.clone());
+        }
         out.push(self.mk(
             "response.output_item.added",
             vec![
@@ -2894,6 +2896,9 @@ impl<S: SpeechToText, L: LanguageModel, T: TextToSpeech> RealtimeSession<S, L, T
             ],
         ));
         item.status = Some("completed".into());
+        if !self.response_items.iter().any(|i| i.id == item.id) {
+            self.response_items.push(item.clone());
+        }
         out.push(self.mk(
             "response.output_item.done",
             vec![
@@ -2941,7 +2946,7 @@ impl<S: SpeechToText, L: LanguageModel, T: TextToSpeech> RealtimeSession<S, L, T
             // output items see it complete, and keep it in history (the
             // next turn reads only what is new). A guess released with its
             // text already complete goes through here too.
-            if self.gate_open && self.response_created {
+            if self.gate_open && self.response_created && (self.text_item_open || !self.answer_text.trim().is_empty()) {
                 let rid = self.response_id.clone();
                 let item_id = format!("msg_text_{rid}");
                 let text = if self.answer_text.is_empty() {
@@ -3290,6 +3295,20 @@ mod protocol_round2 {
         let usage = &j["response"]["usage"];
         assert!(usage["input_tokens"].as_u64().unwrap_or(0) > 0, "{usage}");
         assert!(usage["output_tokens"].as_u64().unwrap_or(0) > 0, "{usage}");
+    }
+
+    #[test]
+    fn done_carries_function_call_output() {
+        let mut s = text_session();
+        push_user(&mut s, "m1", "weather?");
+        s.handle_client_event(ClientEvent::ResponseCreate { response: None });
+        let j = s.llm.0.last().unwrap().0;
+        let mut ev = s.deliver_llm_chunk(j, LlmChunk::FunctionCall { call_id: "c1".into(), name: "weather".into(), arguments: "{\"city\":\"Paris\"}".into() });
+        ev.extend(s.deliver_finished(j));
+        let done = ev.iter().find(|e| e.kind == "response.done").expect("done");
+        let jv = done.to_json("evt");
+        let output = jv["response"]["output"].as_array().expect("output");
+        assert!(output.iter().any(|i| i["type"] == "function_call" && i["name"] == "weather"), "{jv}");
     }
 
     #[test]
