@@ -583,8 +583,9 @@ async fn run(state: Arc<AppState>, headers: HeaderMap, body: bytes::Bytes, trans
         return refusal;
     }
     if translate {
-        // Qwen3-ASR is not trained to translate: measured on German clips it
-        // answers in German (see docs/vision-audio.md), so this route must
+        // Qwen3-ASR is not trained to translate: forced to English on ten
+        // German clips it answers in English only four times (see
+        // docs/vision-audio.md), so this route must
         // not return a transcription dressed as a translation.
         return api_error(StatusCode::NOT_IMPLEMENTED, "translation is not supported: Qwen3-ASR transcribes in the spoken language and is not trained to translate to English; use /v1/audio/transcriptions");
     }

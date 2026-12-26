@@ -159,7 +159,7 @@ Speech recognition runs on Qwen3-ASR (`Qwen/Qwen3-ASR-0.6B`, and the 1.7B size w
   container and sound with no speech are 400s. A client that leaves stops the work (the cancel
   flag is set on drop and checked between chunks, layers and tokens). A model without the tower
   answers 501 naming the missing tower. `POST /v1/audio/translations` answers 501: Qwen3-ASR is
-  not trained to translate (on ten German clips it answers in German, not English), so the route
+  not trained to translate (measured 2026-12-26 on ten German clips with the language forced to English: four come out in English, six stay in German -- the model transcribes, it does not translate reliably), so the route
   does not promise a translation it cannot give.
 - `/v1/models` reports `audio: true` (and the `audio` modality) exactly when the loaded model
   carries the Qwen3-ASR tower; chat `input_audio` parts reach the same tower through the media
