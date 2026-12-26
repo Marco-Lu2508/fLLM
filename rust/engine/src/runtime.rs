@@ -22,6 +22,18 @@ pub struct TokenEvent {
     pub request_finished: bool,
 }
 
+/// One sequence the runtime is currently holding, without any text: what the monitor's Requests
+/// view and the telemetry snapshot show. Token counts and age only, never the words.
+#[derive(Debug, Clone)]
+pub struct SlotRow {
+    pub slot: Option<usize>,
+    pub state: String,
+    pub prompt_tokens: usize,
+    pub generated_tokens: usize,
+    pub age_s: f64,
+    pub tokens_per_s: f64,
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct BatchStats {
     pub forward_calls: usize,
@@ -2619,6 +2631,36 @@ impl InferenceRuntime {
     /// The slots the scheduler currently runs on, for `GET /slots` (a slot is processing while a sequence holds it).
     pub fn running_slots(&self) -> Vec<usize> {
         self.scheduler.running.iter().filter_map(|sid| self.scheduler.sequences.get(sid).and_then(|s| s.assigned_slot)).collect()
+    }
+
+    /// Every sequence the scheduler holds right now (running first, then waiting), as text-free
+    /// rows for the telemetry snapshot and the monitor. The per-request rate is the generated
+    /// count over the age since it was enqueued; a just-admitted sequence reports 0.
+    pub fn slot_rows(&self) -> Vec<SlotRow> {
+        let mut rows: Vec<SlotRow> = Vec::new();
+        let push = |seq: &Sequence, rows: &mut Vec<SlotRow>| {
+            let age_s = seq.enqueued.elapsed().as_secs_f64();
+            let generated = seq.output_len;
+            rows.push(SlotRow {
+                slot: seq.assigned_slot,
+                state: seq.state.clone(),
+                prompt_tokens: seq.tokens.len().saturating_sub(seq.output_len),
+                generated_tokens: generated,
+                age_s,
+                tokens_per_s: if age_s > 0.0 { generated as f64 / age_s } else { 0.0 },
+            });
+        };
+        for sid in &self.scheduler.running {
+            if let Some(seq) = self.scheduler.sequences.get(sid) {
+                push(seq, &mut rows);
+            }
+        }
+        for sid in &self.scheduler.waiting {
+            if let Some(seq) = self.scheduler.sequences.get(sid) {
+                push(seq, &mut rows);
+            }
+        }
+        rows
     }
 
     /// The prompt and whether it was salted, of the last finished sequence on `slot`.

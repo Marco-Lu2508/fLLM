@@ -2872,3 +2872,131 @@ async fn systemone_explains_what_it_cannot_do() {
         assert!(reply.text().contains(expected), "{}", reply.text());
     }
 }
+
+#[tokio::test]
+async fn telemetry_endpoint_answers_the_versioned_schema() {
+    let h = start(Settings::default());
+    let reply = h.get("/v1/telemetry").await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+    let body = reply.json();
+    assert_eq!(body["telemetry_version"], crate::live_telemetry::TELEMETRY_VERSION);
+    assert!(body["sampled_at"].as_f64().is_some_and(|v| v > 0.0));
+    assert!(body["gpus"].is_array());
+    for card in body["gpus"].as_array().cloned().unwrap_or_default() {
+        assert!(card["vendor"].as_str().is_some());
+        // every number is a number or null with a reason; never a made-up 0 for an unreadable field
+        for field in ["utilisation_percent", "temperature_c", "power_w"] {
+            if card[field].is_null() {
+                let why = format!("{field}_unavailable");
+                assert!(card[&why].as_str().is_some_and(|r| !r.is_empty()), "{why} missing on {card}");
+            }
+        }
+    }
+    assert!(body["cpu"]["utilisation_percent"].is_number() || body["cpu"]["utilisation_percent"].is_null());
+    assert!(body["memory"]["total_bytes"].is_number() || body["memory"]["total_bytes"].is_null());
+    assert!(body["disk"]["process_read_bytes_total"].is_number() || body["disk"]["process_read_bytes_total"].is_null());
+    let engine = &body["engine"];
+    assert_eq!(engine["model"], "tiny");
+    for field in ["requests_running", "requests_waiting", "prompt_tokens_per_s", "generated_tokens_per_s", "cache_hits", "speculation"] {
+        assert!(!engine[field].is_null(), "engine.{field} missing");
+    }
+    assert_eq!(engine["loaded_model"], "tiny", "the loaded model is named");
+}
+
+#[tokio::test]
+async fn a_telemetry_key_reads_telemetry_and_nothing_else() {
+    let mut settings = with_keys(&["full-key"]);
+    settings.http.telemetry_keys = vec!["monitor-key".into()];
+    let h = start(settings);
+    // the monitor key reads telemetry
+    let ok = h.call(Method::GET, "/v1/telemetry", None, &[("authorization", "Bearer monitor-key")]).await;
+    assert_eq!(ok.status, StatusCode::OK, "{}", ok.text());
+    assert_eq!(ok.json()["telemetry_version"], crate::live_telemetry::TELEMETRY_VERSION);
+    // ... and nothing else, chat included
+    for (method, path, body) in [
+        (Method::GET, "/v1/models", None),
+        (Method::GET, "/metrics", None),
+        (Method::GET, "/health", None),
+        (Method::POST, "/v1/chat/completions", Some(json!({"messages": [{"role": "user", "content": "x"}], "max_tokens": 1}))),
+        (Method::POST, "/v1/completions", Some(json!({"prompt": "x", "max_tokens": 1}))),
+    ] {
+        let reply = h.call(method.clone(), path, body, &[("authorization", "Bearer monitor-key")]).await;
+        assert_eq!(reply.status, StatusCode::FORBIDDEN, "{method} {path}: {}", reply.text());
+        assert_eq!(reply.json()["error"]["code"], "telemetry_key_forbidden", "{method} {path}");
+    }
+    // the full key still does everything
+    let full = h.call(Method::GET, "/v1/telemetry", None, &[("authorization", "Bearer full-key")]).await;
+    assert_eq!(full.status, StatusCode::OK);
+    let chat = h.post_with("/v1/chat/completions", json!({"messages": [{"role": "user", "content": "x"}], "max_tokens": 1}), &[("authorization", "Bearer full-key")]).await;
+    assert_eq!(chat.status, StatusCode::OK, "{}", chat.text());
+    // without any key telemetry is closed like everything else
+    let anon = h.get("/v1/telemetry").await;
+    assert_eq!(anon.status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn sampling_costs_nothing_when_nobody_polls() {
+    // A fresh sampler (its own, not the process-wide one) must stay idle until touched:
+    // no thread, no samples. This is the property the alternating decode measurement relies on.
+    let sampler = crate::live_telemetry::sampler_at("", std::path::Path::new("/nonexistent"));
+    assert!(!sampler.is_running());
+    assert!(sampler.history().is_empty());
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(sampler.history().is_empty(), "nothing may be sampled without a poll");
+    sampler.touch();
+    // first sample lands within a few hundred milliseconds (it may wait 100 ms for its CPU span)
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while sampler.history().is_empty() && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!sampler.history().is_empty(), "the first poll starts sampling");
+}
+
+#[tokio::test]
+async fn a_telemetry_key_alone_leaves_an_open_server_open() {
+    // Only a telemetry key (command line): no full key exists that could open the server, so
+    // anonymous clients keep the access they had; the key itself reads telemetry only.
+    let mut settings = Settings::default();
+    settings.http.telemetry_keys = vec!["monitor-key".into()];
+    let h = start(settings);
+    let models = h.get("/v1/models").await;
+    assert_eq!(models.status, StatusCode::OK, "{}", models.text());
+    let chat = h.post_with("/v1/chat/completions", json!({"messages": [{"role": "user", "content": "x"}], "max_tokens": 1}), &[]).await;
+    assert_eq!(chat.status, StatusCode::OK, "chat without a key on an open server: {}", chat.text());
+    // The telemetry key still works, and only for telemetry.
+    let t = h.call(Method::GET, "/v1/telemetry", None, &[("authorization", "Bearer monitor-key")]).await;
+    assert_eq!(t.status, StatusCode::OK, "{}", t.text());
+    let blocked = h.post_with("/v1/chat/completions", json!({"messages": [{"role": "user", "content": "x"}], "max_tokens": 1}), &[("authorization", "Bearer monitor-key")]).await;
+    assert_eq!(blocked.status, StatusCode::FORBIDDEN, "{}", blocked.text());
+    assert_eq!(blocked.json()["error"]["code"], "telemetry_key_forbidden");
+    // And the open server's auth_required stays false (startup warning and web page agree).
+    let keys = h.get("/api/studio/keys").await.json();
+    assert_eq!(keys["auth_required"], false, "a telemetry-only key must not turn auth on: {keys}");
+}
+
+#[tokio::test]
+async fn the_prompt_rate_of_an_idle_server_decays_to_zero() {
+    let h = start(Settings::default());
+    for i in 0..5 {
+        h.post_with("/v1/chat/completions", json!({"messages": [{"role": "user", "content": format!("hello there number {i}")}], "max_tokens": 1}), &[]).await;
+    }
+    // Past the ten-second window both rates are 0, whatever the lifetime totals are.
+    std::thread::sleep(std::time::Duration::from_secs(12));
+    h.get("/v1/telemetry").await;
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    let t = h.get("/v1/telemetry").await.json();
+    assert!(t["engine"]["prompt_tokens_total"].as_u64().unwrap_or(0) > 0, "the counter is there: {t}");
+    assert_eq!(t["engine"]["prompt_tokens_per_s"].as_f64(), Some(0.0), "idle prompt rate: {}", t["engine"]);
+    assert_eq!(t["engine"]["generated_tokens_per_s"].as_f64(), Some(0.0), "idle generated rate: {}", t["engine"]);
+}
+
+#[tokio::test]
+async fn the_telemetry_snapshot_carries_slot_rows_and_placement() {
+    let h = start(Settings::default());
+    let t = h.get("/v1/telemetry").await.json();
+    let engine = &t["engine"];
+    assert!(engine["running_slots"].is_array(), "slot rows ride in the snapshot: {engine}");
+    assert!(engine["placement"].is_object(), "placement rides in the snapshot: {engine}");
+    assert!(engine["placement"]["layers_total"].is_number(), "layers total: {}", engine["placement"]);
+    assert!(engine["placement"]["weight_format"].is_string() || engine["placement"]["weight_format"].is_null(), "weight format: {}", engine["placement"]);
+}

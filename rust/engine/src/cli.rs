@@ -134,6 +134,13 @@ pub fn dispatch(args: &[String]) -> Result<bool, String> {
             }
             Ok(true)
         }
+        "monitor" => {
+            let code = crate::monitor::run(&args[1..])?;
+            if code != 0 {
+                std::process::exit(code);
+            }
+            Ok(true)
+        }
         "cp" => {
             cp(&args[1..])?;
             Ok(true)

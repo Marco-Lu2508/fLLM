@@ -106,7 +106,7 @@ pub mod runtime;
 pub mod scheduler;
 pub mod server;
 pub mod tiny_model;
-pub use runtime::{BatchStats, InferenceRuntime, MtpSource, TokenEvent};
+pub use runtime::{BatchStats, InferenceRuntime, MtpSource, SlotRow, TokenEvent};
 
 pub mod tokenizer;
 mod tokenizer_rwkv;
@@ -246,6 +246,9 @@ pub mod cli;
 pub mod hub;
 pub mod plan;
 pub mod launch;
+pub mod monitor;
+pub mod diagnostics;
+pub mod live_telemetry;
 pub mod model_inspect;
 pub mod model_scan;
 pub mod version;

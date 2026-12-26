@@ -252,6 +252,126 @@ statuses appear), gauge `fllm_tokens_per_second` (last ten seconds) and the hist
 curl -s http://127.0.0.1:8000/metrics
 ```
 
+## GET /v1/telemetry (live telemetry, schema v1)
+
+No parameters. Auth applies like every other route; a key with the telemetry-only scope (see
+below) may read this route and nothing else. Returns one JSON snapshot (`telemetry_version`: 1):
+hardware readings from the last sampler pass (1 s cadence, 60 samples kept; `age_s` and `stale`
+say how old the numbers are) plus the engine counters at answer time:
+
+```json
+{
+  "telemetry_version": 1,
+  "sampled_at": 1766670000.42,
+  "age_s": 0.3,
+  "stale": false,
+  "sampling": true,
+  "probe_ms": 1.8,
+  "gpus": [{
+    "index": 0, "vendor": "nvidia", "name": "NVIDIA GeForce RTX 4090",
+    "utilisation_percent": 87, "memory_used_bytes": 12000000000, "memory_total_bytes": 25769803776,
+    "memory_free_bytes": 13769803776, "temperature_c": 71, "power_w": 231.5, "power_limit_w": 450,
+    "clock_mhz": 2610, "memory_clock_mhz": 10501,
+    "pcie_generation": 4, "pcie_generation_max": 4, "pcie_width": 16, "pcie_width_max": 16,
+    "pcie_rx_mb_s": 2.0, "pcie_tx_mb_s": 1.0, "driver_version": "555.42.02", "unavailable": []
+  }],
+  "cpu": {"utilisation_percent": 42.0, "process_percent": 310.0, "process_ticks": 123456,
+          "span_s": 1.0, "classes": [{"rank": 0, "cores": 8, "threads": 16, "utilisation_percent": null}],
+          "unavailable": []},
+  "memory": {"total_bytes": 16000000000, "available_bytes": 9000000000, "used_bytes": 7000000000,
+             "process_rss_bytes": 900000000, "container_limited": false, "unavailable": []},
+  "disk": {"process_read_bytes_total": 123456789, "process_read_bytes_per_s": 42100000.0, "unavailable": []},
+  "engine": {"model": "tiny", "loaded_model": "tiny", "requests_running": 1, "requests_waiting": 0,
+             "generated_tokens_per_s": 12.3, "prompt_tokens_per_s": 40.0, "cache_hits": 2,
+             "speculation": {"acceptance_rate": 0.75}, "expert_cache": null}
+}
+```
+
+Fields by group:
+
+- `gpus[]`: `utilisation_percent`, `memory_used_bytes`/`memory_total_bytes`/`memory_free_bytes`,
+  `temperature_c`, `power_w`/`power_limit_w`, `clock_mhz`/`memory_clock_mhz`, PCIe link
+  (`pcie_generation`, `pcie_generation_max`, `pcie_width`, `pcie_width_max`,
+  `pcie_path_generation`, `pcie_path_width`) and rate
+  (`pcie_rx_mb_s`, `pcie_tx_mb_s`), `driver_version`. NVIDIA is read through NVML
+  (`libnvidia-ml.so.1` / `nvml.dll`, the `nvidia-smi` library) loaded at run time in every
+  build (`FLLM_NVML_PATH` overrides the file), opened once and kept; AMD on Linux through the
+  amdgpu sysfs files (`FLLM_SYSFS_ROOT` overrides `/sys`). A field that cannot be read is
+  `null` with a `<field>_unavailable` reason and an entry in the card's `unavailable` list; a
+  sensor that reports 0 is reported as 0. On AMD, `pcie_generation`/`pcie_width` are the
+  card's own current link and `pcie_generation_max`/`pcie_width_max` its capability, while
+  `pcie_path_generation`/`pcie_path_width` are the bottleneck of the whole path (the
+  slowest/narrowest hop between the root port and the card) and are claimed only when every
+  hop could be read. AMD clocks come from the hwmon `freq1_input` (graphics) and
+  `freq2_input` (memory) files in Hz, with the active `pp_dpm_sclk`/`pp_dpm_mclk` level as
+  the fallback. The amdgpu `pcie_bw` file counts sent/received messages plus the maximum
+  payload size (kernel documentation, `gpu/amdgpu`); it does not count bytes, and the driver
+  waits one second per read, so no MB/s rate is reported for AMD cards.
+- `cpu`: whole-processor and this-process utilisation (percent; process percent can exceed 100),
+  `classes` (cores/threads and utilisation percent per performance class; the class of each
+  logical processor comes from the CPU topology and the use from the per-processor
+  `cpu0`, `cpu1`, ... lines of `/proc/stat` over the same window), `span_s` the two readings
+  covered. On Windows the readings come from `GetSystemTimes`/`GetProcessTimes`, on macOS
+  from `host_processor_info`/`proc_pid_rusage`.
+- `memory`: host totals, or the container's cgroup limit when it is smaller
+  (`container_limited: true`; the limit is the total, the headroom the available), plus this
+  process's resident set. The cgroup reader is shared with the expert cache and reads both
+  v2 (`memory.max`) and v1 (`memory.limit_in_bytes`); on Windows the totals come from
+  `GlobalMemoryStatusEx` and the resident set from `GetProcessMemoryInfo`, on macOS from
+  `host_statistics64`/`task_info`.
+- `disk`: bytes this process read from storage since start (Linux `/proc/self/io`, Windows
+  `GetProcessIoCounters`, macOS `proc_pid_rusage`) and the rate over the last sample interval.
+- `engine`: the loaded model (`model`, `loaded_model`, `model_arch`), requests running/waiting
+  and totals, prompt and generated token rates (both over the last ten seconds, the same
+  window the Prometheus `fllm_tokens_per_second` gauge uses; an idle server reports 0),
+  output-cache hits/misses, prefix-cache hits, speculation (`steps`, `proposed`, `accepted`,
+  `emitted`, `acceptance_rate`, `mean_accepted_length`, `mean_tokens_per_step`,
+  `speedup_estimate`), the expert-cache status (`null` when no expert layer streams from the
+  host), text-free per-sequence rows (`running_slots`: `slot`, `state`, `prompt_tokens`,
+  `generated_tokens`, `age_s`, `tokens_per_s`), the placement (`placement`: layers on the
+  card and on the CPU, whole-model-on-CPU, the weight format, and the KV cache blocks in use
+  and in total) and the OTLP tracer stats. No prompt, answer or client address is ever
+  included.
+
+Sampling costs nothing when nobody polls: the sampler thread starts at the first telemetry
+request and stops after 10 s without one, so decoding speed is unchanged with no monitor attached.
+One sample pass runs at a time. Reads never happen on the inference step thread. A request
+whose newest sample is older than three seconds (for example the first poll after a pause)
+takes a new sample instead of answering with the old one; the handler waits at most two
+seconds for it and otherwise answers with empty sensors and the reason, so a slow or hanging
+driver call delays the sample (visible as `age_s`/`stale`), never a request without that
+limit.
+
+Polling once per second costs the sampler one pass per second (a few milliseconds of file
+reads and driver calls on its own thread; the passes land in `probe_ms`). Measured on a
+release build against a small model (see the table in `docs/user/commands.md`, "monitor"):
+12 alternating rounds with and without polling leave the decode rate unchanged within the
+round-to-round spread, and one telemetry request answers in a few milliseconds (it reuses
+the running sampler's newest sample).
+
+A telemetry-only key reads this route and no other (`--telemetry-key KEY`, comma-separated
+`FLLM_TELEMETRY_KEY`, or a Studio key created with `"telemetry": true`); it gets
+403 `telemetry_key_forbidden` everywhere else, chat completions included. Full keys read it too.
+A telemetry-only key on its own does not turn authentication on: with no full key configured
+the server stays as open as it was without one, and the telemetry key only restricts the
+client that presents it (to this route). The start-up warning about an open port and the web
+page follow the same rule, because both read `auth_required`, which counts only full keys.
+
+## GET /admin/diagnostics
+
+Admin only (like the other `/admin/*` routes; a client on this machine reaches it through
+the local-browser rule). Answers the finished diagnostics bundle as plain text: versions,
+devices, allow-listed configuration (secret values are never read in, only set/unset), doctor
+lines and the last log lines, with keys, tokens, Authorization headers, URL passwords,
+prompts and home paths removed. The desktop app shows and saves exactly this text; when the
+server does not run, the app runs `fllm-rs doctor --bundle --print` instead.
+
+```sh
+curl -s http://127.0.0.1:8000/v1/telemetry
+curl -s -H "Authorization: Bearer $FLLM_TELEMETRY_KEY" http://127.0.0.1:8000/v1/telemetry
+fllm-rs monitor --url http://127.0.0.1:8000 --once
+```
+
 ## GET /v1/models
 
 No parameters (auth applies). Returns the single loaded model:

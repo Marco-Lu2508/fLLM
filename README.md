@@ -296,7 +296,8 @@ and the log folder.
 - **Skills and MCP servers**: install skills from any GitHub repository or the skills.sh directory, and find MCP servers
   in the official registry or on Smithery; nothing runs before you read the command and save it.
 - **Settings > Engine** for the output cache, prompt sharing, telemetry (OTLP) and the disk tier; **API keys with an
-  admin right** protect the server's own settings. Settings, plugins, agents and notes live in fLLM's own folder
+  admin right** protect the server's own settings.
+- **Live telemetry and a terminal monitor:** `GET /v1/telemetry` (schema v1) reports per-card utilisation, memory, temperature, power, clock and PCIe rate (NVML at run time, AMD through sysfs), processor, memory (container limits included) and disk reads, plus the engine's own counters; `fllm-rs monitor` watches it in seven terminal views, and a telemetry-only key can read that one route and nothing else. `fllm-rs doctor --bundle` (and Save diagnostics in the app) writes one redacted diagnostics file for bug reports. Settings, plugins, agents and notes live in fLLM's own folder
   (`%LOCALAPPDATA%\fLLM`, `~/.local/share/fllm`, or `FLLM_HOME`).
 - **Operation**: Docker images and Compose files, Kubernetes manifests and a Helm chart in [deploy/](deploy), and
   `fllm-router`, a prefix-aware router for several servers, which can also run disaggregated prefill / decode ([docs/router.md](docs/router.md),

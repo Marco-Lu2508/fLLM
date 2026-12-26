@@ -43,7 +43,7 @@ use std::{
         mpsc as std_mpsc, Arc,
     },
     thread,
-    time::{Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::mpsc as tokio_mpsc;
 
@@ -81,6 +81,8 @@ struct Metrics {
     slots_waiting: AtomicU64,
     /// Slots a running sequence holds, written by the worker before each step: what `GET /slots` reports.
     running_slots: std::sync::Mutex<Vec<usize>>,
+    /// Text-free rows of every held sequence, for the telemetry snapshot (the Requests view).
+    slot_rows: std::sync::Mutex<Vec<crate::runtime::SlotRow>>,
     postprocess_ns: AtomicU64,
 }
 
@@ -143,6 +145,8 @@ struct AppState {
     /// The model has recurrent layers: only then are the share/boundary checkpoint hints computed (they are useless otherwise,
     /// and computing them re-renders and re-tokenizes the whole history per chat request).
     stateful: bool,
+    /// Live sampler for GET /v1/telemetry (lazy: no thread until the first poll).
+    telemetry_sampler: Arc<crate::live_telemetry::Sampler>,
 }
 
 /// One row per requested position of every prompt, and the number of tokens the prompts shared.
@@ -534,6 +538,7 @@ fn build(runtime: &InferenceRuntime, tokenizer: TokenizerBundle, config: ServerC
         slots_running: AtomicU64::new(0),
         slots_waiting: AtomicU64::new(0),
         running_slots: std::sync::Mutex::new(Vec::new()),
+        slot_rows: std::sync::Mutex::new(Vec::new()),
     });
     server_metrics.observability.set_model_name(&config.model_name);
     let (worker_tx, worker_rx) = std_mpsc::channel::<WorkerCommand>();
@@ -628,6 +633,7 @@ fn build(runtime: &InferenceRuntime, tokenizer: TokenizerBundle, config: ServerC
         video_job: Arc::new(api::media::VideoJobTracker::default()),
         slot_save_path: config.slot_save_path.clone(),
         stateful: runtime.model.is_stateful(),
+        telemetry_sampler: crate::live_telemetry::sampler(),
     });
     let upload_limit = api::batches::max_upload_bytes();
     // the provider list follows the model FastFlowLM runs on an AMD NPU
@@ -638,10 +644,12 @@ fn build(runtime: &InferenceRuntime, tokenizer: TokenizerBundle, config: ServerC
         .route("/health", get(health))
         .route("/ready", get(ready_check))
         .route("/metrics", get(metrics))
+        .route("/v1/telemetry", get(telemetry_snapshot))
         .route("/admin/cache", get(admin_cache).delete(admin_cache_clear))
         .route("/admin/drain", post(admin_drain).delete(admin_undrain))
         .route("/admin/telemetry", get(admin_telemetry))
         .route("/admin/config", get(admin_config))
+        .route("/admin/diagnostics", get(admin_diagnostics))
         .route("/admin/prefix-cache", get(admin_prefix_cache).delete(admin_prefix_cache_clear))
         .route("/admin/kv-tier", get(admin_kv_tier).delete(admin_kv_tier_clear))
         .route("/admin/prefix-cache/pin", post(admin_prefix_pin))
@@ -1056,6 +1064,7 @@ fn run_worker_loop(
         metrics.slots_running.store(running as u64, Ordering::Relaxed);
         metrics.slots_waiting.store(waiting as u64, Ordering::Relaxed);
         *metrics.running_slots.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = runtime.running_slots();
+        *metrics.slot_rows.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = runtime.slot_rows();
         let cancelled = outputs
             .iter()
             .filter(|(_, output)| output.is_closed())
@@ -2074,6 +2083,134 @@ async fn admin_config(State(state): State<Arc<AppState>>) -> Response {
         "sandbox": crate::server::api::agent_sandbox::status_json(),
     }))
     .into_response()
+}
+
+/// The engine half of `GET /v1/telemetry` (schema v1): requests, tokens, caches, speculation,
+/// the expert cache and the loaded model. Token rates are the last ten seconds from the metrics
+/// counters, the same window the Prometheus gauge uses.
+fn telemetry_engine_json(state: &AppState) -> serde_json::Map<String, Value> {
+    let m = &state.metrics;
+    let obs = &m.observability;
+    let cache = state.cache.stats();
+    let spec = obs.speculative_totals();
+    let mut out = serde_json::Map::new();
+    out.insert("model".into(), json!(state.model_name));
+    out.insert("model_arch".into(), json!(state.model_arch));
+    out.insert("max_context".into(), json!(state.max_context));
+    out.insert("max_sequences".into(), json!(state.max_sequences));
+    out.insert("ready".into(), json!(state.ready.load(Ordering::Relaxed)));
+    out.insert("draining".into(), json!(state.draining.load(Ordering::Relaxed)));
+    out.insert("uptime_s".into(), json!(m.started.elapsed().as_secs_f64()));
+    out.insert("requests_running".into(), json!(m.slots_running.load(Ordering::Relaxed)));
+    out.insert("requests_waiting".into(), json!(m.slots_waiting.load(Ordering::Relaxed)));
+    out.insert("requests_total".into(), json!(m.requests.load(Ordering::Relaxed)));
+    out.insert("prompt_tokens_total".into(), json!(obs.prompt_tokens_total()));
+    out.insert("generated_tokens_total".into(), json!(m.generated_tokens.load(Ordering::Relaxed)));
+    out.insert("generated_tokens_per_s".into(), json!(obs.tokens_per_second()));
+    out.insert("prompt_tokens_per_s".into(), json!(obs.prompt_tokens_per_second()));
+    out.insert("cache_hits".into(), cache.get("hits").cloned().unwrap_or(json!(0)));
+    out.insert("cache_misses".into(), cache.get("misses").cloned().unwrap_or(json!(0)));
+    out.insert("prefix_cache_hits".into(), json!(obs.prefix_cache_hits()));
+    out.insert(
+        "speculation".into(),
+        json!({
+            "steps": spec.steps,
+            "proposed": spec.proposed,
+            "accepted": spec.accepted,
+            "emitted": spec.emitted,
+            "acceptance_rate": spec.acceptance_rate(),
+            "mean_accepted_length": spec.mean_accepted_length(),
+            "mean_tokens_per_step": spec.mean_emitted(),
+            "speedup_estimate": spec.speedup_estimate(),
+        }),
+    );
+    out.insert("expert_cache".into(), crate::expert_cache::status_json());
+    out.insert("loaded_model".into(), json!(state.model_name));
+    out.insert("tracer".into(), state.tracer.stats());
+    // Text-free per-sequence rows (the monitor's Requests view): number, state, token counts,
+    // age and rate. No prompt or answer text ever leaves the worker through here.
+    let rows = m.slot_rows.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let row_json: Vec<Value> = rows
+        .iter()
+        .map(|r| {
+            json!({
+                "slot": r.slot,
+                "state": r.state,
+                "prompt_tokens": r.prompt_tokens,
+                "generated_tokens": r.generated_tokens,
+                "age_s": r.age_s,
+                "tokens_per_s": r.tokens_per_s,
+            })
+        })
+        .collect();
+    out.insert("running_slots".into(), json!(row_json));
+    // What the Model view shows: where the layers run, the weight format the file name
+    // carries, and the KV cache size with its current use.
+    let placement = crate::placement::report().to_json();
+    let (kv_used_blocks, kv_total_blocks) = obs.kv_blocks();
+    out.insert(
+        "placement".into(),
+        json!({
+            "mode": placement.get("mode").cloned().unwrap_or(Value::Null),
+            "device": placement.get("device").cloned().unwrap_or(Value::Null),
+            "backend": placement.get("backend").cloned().unwrap_or(Value::Null),
+            "layers_total": layers_total_value(&placement),
+            "layers_on_card": placement.get("layers_on_device").cloned().unwrap_or(Value::Null),
+            "layers_on_cpu": placement.get("layers_on_cpu").cloned().unwrap_or(Value::Null),
+            "layers_feed_forward_on_cpu": placement.get("layers_feed_forward_on_cpu").cloned().unwrap_or(Value::Null),
+            "layers_mixer_on_cpu": placement.get("layers_mixer_on_cpu").cloned().unwrap_or(Value::Null),
+            "whole_model_on_cpu": placement.get("whole_model_on_cpu").cloned().unwrap_or(Value::Null),
+            "summary": placement.get("summary").cloned().unwrap_or(Value::Null),
+            "weight_format": if state.facts.quantization.is_empty() { crate::hub::quant_of_filename(&state.model_name) } else { Some(state.facts.quantization.clone()) },
+            "kv_cache_used_blocks": kv_used_blocks,
+            "kv_cache_total_blocks": kv_total_blocks,
+        }),
+    );
+    out
+}
+
+/// `GET /admin/diagnostics`: the finished diagnostics bundle text, built by the one builder
+/// in `diagnostics` (the desktop app shows and saves exactly this). Admin-gated like the
+/// other `/admin/*` routes; a local client reaches it through the local-browser rule.
+async fn admin_diagnostics(State(state): State<Arc<AppState>>) -> Response {
+    let admin = serde_json::json!({
+        "model": state.model_name,
+        "max_context": state.max_context,
+        "max_sequences": state.max_sequences,
+        "ready": state.ready.load(Ordering::Relaxed),
+    });
+    let log_lines = crate::server::logging::recent_lines(200);
+    // the doctor lines read files and ask the devices
+    let Ok(text) = tokio::task::spawn_blocking(move || crate::diagnostics::bundle_from_server(log_lines, &admin)).await else {
+        return api_error(StatusCode::INTERNAL_SERVER_ERROR, "the diagnostics could not be collected");
+    };
+    ([(axum::http::header::CONTENT_TYPE, "text/plain; charset=utf-8")], text).into_response()
+}
+
+/// The placement's layer total: the four place counts summed, or null when the placement
+/// reported none of them (a CPU-only load notes no layers, and a 0 would lie).
+fn layers_total_value(placement: &Value) -> Value {
+    let keys = ["layers_on_device", "layers_on_cpu", "layers_feed_forward_on_cpu", "layers_mixer_on_cpu"];
+    if keys.iter().all(|k| placement.get(k).is_none()) {
+        return Value::Null;
+    }
+    json!(keys.iter().filter_map(|k| placement.get(k).and_then(Value::as_u64)).sum::<u64>())
+}
+
+/// `GET /v1/telemetry` (schema v1): one hardware sample plus the engine numbers. The sampler
+/// thread does the hardware reads. This handler waits at most two seconds for a fresh sample
+/// (running on the sampler thread or taken here when no pass is in flight); a slower driver
+/// answers with empty sensors and the reason instead of blocking the request without a limit.
+async fn telemetry_snapshot(State(state): State<Arc<AppState>>) -> Response {
+    let sampler = state.telemetry_sampler.clone();
+    let engine = telemetry_engine_json(&state);
+    let s2 = sampler.clone();
+    let fresh = tokio::task::spawn_blocking(move || { let s3 = s2.clone(); s2.fresh_or_wait(Duration::from_secs(2), move || s3.take_sample()) }).await;
+    let (sample, age) = match fresh {
+        Ok(Some(v)) => v,
+        _ => (crate::live_telemetry::empty_sample("the telemetry sample did not finish within 2 s (a driver call may be slow)"), Duration::ZERO),
+    };
+    Json(crate::live_telemetry::snapshot_json(&sample, age, &engine)).into_response()
 }
 
 /// `GET /admin/telemetry`: whether the OTLP exporter is on and how many spans left the process.
