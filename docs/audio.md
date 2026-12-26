@@ -195,8 +195,14 @@ registered in the server binary, so a session that asks for sound gets a
 clear `error` event; text-only sessions (`output_modalities: ["text"]`)
 work completely with any text model. The plug-in surface
 (`AppState::register_voice` with `VoiceWorker` factories, in
-`rust/engine/src/server/api/realtime.rs`) is exercised by scripted test
-doubles only. There are no `--asr-model` / `--tts-model` flags.
+`rust/engine/src/server/api/realtime.rs`) is exercised by test doubles
+only. A worker returns from `start_*` at once and works on a thread of
+its own; a job whose thread ends without a result ends with an error.
+Client messages keep their order: a `commit` or `session.update` sent
+behind a long append applies after all of its sound, and only
+`response.cancel` and `output_audio_buffer.clear` overtake it.
+`response.create` sent together with a `commit` (push to talk) starts
+the answer when the text of that turn is there. There are no `--asr-model` / `--tts-model` flags.
 `serve` accepts `--realtime-max-sessions` (default 8),
 `--realtime-idle-timeout` (default 300 s) and `--realtime-write-timeout`
 (default 10 s).

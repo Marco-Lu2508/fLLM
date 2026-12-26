@@ -1417,12 +1417,14 @@ pub struct RealtimeSession<S: SpeechToText, L: LanguageModel, T: TextToSpeech> {
     response_in_conversation: bool,
     /// Input items of the running `conversation: "none"` answer (its context).
     response_input: Vec<ConversationItem>,
-    /// Speculative LLM job released by the last confirmed transcript, if
-    /// any. The caller reads this after delivering the commit STT finish.
-    pub released_job: Option<JobId>,
     /// Speculative LLM job thrown away by the last cancellation. The
     /// caller drops its charge record for this job.
     pub thrown_guess_job: Option<JobId>,
+    /// `response.create` that arrived while the text of a committed turn was still being recognised (push to talk sends
+    /// both at once): the answer starts when that text is there.
+    waiting_create: Option<Option<ResponseOverrides>>,
+    /// The answer prepared for the current guess, also when its generation has already ended.
+    guess_job: Option<JobId>,
     /// event_id of the client message currently being handled; error
     /// events carry it as error.event_id.
     pub current_client_event_id: String,
@@ -1503,8 +1505,9 @@ impl<S: SpeechToText, L: LanguageModel, T: TextToSpeech> RealtimeSession<S, L, T
             response_overrides: None,
             response_in_conversation: true,
             response_input: Vec::new(),
-            released_job: None,
             thrown_guess_job: None,
+            waiting_create: None,
+            guess_job: None,
             current_client_event_id: String::new(),
             response_length_cut: false,
             response_usage_in: 0,
@@ -1837,11 +1840,8 @@ impl<S: SpeechToText, L: LanguageModel, T: TextToSpeech> RealtimeSession<S, L, T
         }
     }
 
-    /// Finalizes the playing assistant item into history with only the
-    /// heard part (text and audio cut at the heard position).
-    /// Removes audio of the playing item that was queued but never sent
-    /// (purged on interruption): the sent/heard accounting then matches
-    /// what the client actually received.
+    /// Removes audio of the playing item that was queued but never sent (purged on interruption), so that the
+    /// sent/heard accounting matches what the client received. `samples` counts at the rate of the output format.
     pub fn note_audio_purged(&mut self, response_id: &str, samples: usize) {
         if let Some(p) = &mut self.playing {
             if p.response_id == response_id && samples > 0 {
@@ -1853,6 +1853,8 @@ impl<S: SpeechToText, L: LanguageModel, T: TextToSpeech> RealtimeSession<S, L, T
         }
     }
 
+    /// Finalizes the playing assistant item into history with only the
+    /// heard part (text and audio cut at the heard position).
     fn finish_playing_item(&mut self, _natural: bool) {
         let Some(p) = self.playing.take() else { return };
         let rate = p.format.sample_rate();
@@ -1936,6 +1938,7 @@ impl<S: SpeechToText, L: LanguageModel, T: TextToSpeech> RealtimeSession<S, L, T
                 },
             },
             ClientEvent::ResponseCancel => {
+                self.waiting_create = None;
                 if !self.response_created {
                     return Vec::new();
                 }
@@ -2018,7 +2021,8 @@ impl<S: SpeechToText, L: LanguageModel, T: TextToSpeech> RealtimeSession<S, L, T
         self.output().0
     }
 
-    fn out_format(&self) -> AudioFormat {
+    /// Wire format of the output audio: that of the running answer, otherwise of the session.
+    pub fn out_format(&self) -> AudioFormat {
         self.output().1
     }
 
@@ -2093,7 +2097,9 @@ impl<S: SpeechToText, L: LanguageModel, T: TextToSpeech> RealtimeSession<S, L, T
 
     fn cancel_speculation(&mut self) {
         if self.phase == Phase::Speculating {
-            self.thrown_guess_job = self.jobs.iter().find(|(_, j)| j.spec && j.kind == JobKind::Llm).map(|(id, _)| *id);
+            if let Some(guess) = self.guess_job.take() {
+                self.thrown_guess_job = Some(guess);
+            }
             self.cancel_jobs_where(|j| j.spec);
             self.reset_text_pipeline();
             self.gate_open = true;
@@ -2165,6 +2171,7 @@ impl<S: SpeechToText, L: LanguageModel, T: TextToSpeech> RealtimeSession<S, L, T
                     vec![ItemContent::InputText { text: transcript }],
                 ));
                 let (j2, token) = self.alloc_job(JobKind::Llm, true, 0, String::new());
+                self.guess_job = Some(j2);
                 if self.llm.start(j2, &hist, None, &token).is_err() {
                     self.jobs.remove(&j2);
                     self.transcripts.remove(&j2);
@@ -2200,6 +2207,10 @@ impl<S: SpeechToText, L: LanguageModel, T: TextToSpeech> RealtimeSession<S, L, T
                 ],
             ));
         }
+        if let Some(answer) = self.start_waiting_create() {
+            out.extend(answer);
+            return out;
+        }
         let td = self.config.turn_detection.clone().unwrap_or_default();
         let create = self.turn_detection_on() && td.create_response;
         if transcript.is_empty() {
@@ -2210,7 +2221,7 @@ impl<S: SpeechToText, L: LanguageModel, T: TextToSpeech> RealtimeSession<S, L, T
         }
         if self.phase == Phase::Speculating {
             if transcript == self.spec_key {
-                self.released_job = self.jobs.iter().find(|(_, j)| j.spec && j.kind == JobKind::Llm).map(|(id, _)| *id);
+                self.guess_job = None;
                 self.stats.speculative_released += 1;
                 self.phase = Phase::Responding;
                 self.gate_open = true;
@@ -2239,8 +2250,26 @@ impl<S: SpeechToText, L: LanguageModel, T: TextToSpeech> RealtimeSession<S, L, T
         self.begin_response_with(None, None)
     }
 
+    /// Whether the text of a committed turn is still missing.
+    fn recognising_a_turn(&self) -> bool {
+        self.jobs.values().any(|j| j.kind == JobKind::SttCommit)
+    }
+
+    /// Starts the answer that waited for the text of a turn, once no turn is being recognised any more.
+    fn start_waiting_create(&mut self) -> Option<Vec<ServerEvent>> {
+        if self.recognising_a_turn() {
+            return None;
+        }
+        self.waiting_create.take().map(|overrides| self.begin_response_with(overrides, None))
+    }
+
     fn begin_response_with(&mut self, overrides: Option<ResponseOverrides>, input: Option<Vec<ConversationItem>>) -> Vec<ServerEvent> {
         let mut out = Vec::new();
+        let in_conversation = !overrides.as_ref().is_some_and(|o| o.conversation_none);
+        if in_conversation && input.is_none() && self.recognising_a_turn() {
+            self.waiting_create = Some(overrides);
+            return out;
+        }
         if self.phase == Phase::Responding {
             out.extend(self.cancel_response_jobs());
             out.extend(self.finish_response_incomplete("client_cancelled"));
@@ -2349,16 +2378,15 @@ impl<S: SpeechToText, L: LanguageModel, T: TextToSpeech> RealtimeSession<S, L, T
         resp
     }
 
-    /// The engine truncates with exact token counts; the stored history
-    /// drops the same oldest items (`kept_from` indexes the history the
-    /// engine received). Only the stored conversation history is trimmed:
-    /// a `conversation: "none"` input is not stored.
-    pub fn note_truncation(&mut self, kept_from: usize) {
-        if kept_from == 0 || !self.response_in_conversation || !self.response_input.is_empty() {
+    /// The engine truncates with exact token counts; the stored history loses the same items (`dropped` indexes the
+    /// history that `job` received). Only the stored conversation is trimmed: a `conversation: "none"` input is not
+    /// stored, and the report of an answer that was replaced meanwhile no longer fits the history.
+    pub fn note_truncation(&mut self, job: JobId, dropped: std::ops::Range<usize>) {
+        if !self.jobs.contains_key(&job) || !self.response_in_conversation || !self.response_input.is_empty() {
             return;
         }
-        if kept_from < self.history.len() {
-            self.history.drain(..kept_from);
+        if dropped.start < dropped.end && dropped.end < self.history.len() {
+            self.history.drain(dropped);
         }
     }
 
@@ -2490,11 +2518,24 @@ impl<S: SpeechToText, L: LanguageModel, T: TextToSpeech> RealtimeSession<S, L, T
         for id in ids {
             self.cancel_job(id);
         }
+        self.waiting_create = None;
         self.cancel_speculation();
         if self.phase == Phase::Responding {
             let _ = self.cancel_response_jobs();
             let _ = self.finish_response_incomplete("client_cancelled");
         }
+    }
+
+    /// The prepared answer that the end of recogniser job `job` would release. The server admits it first.
+    pub fn guess_released_by(&self, job: JobId) -> Option<JobId> {
+        let info = self.jobs.get(&job)?;
+        let same = self.transcripts.get(&job).is_some_and(|text| !text.is_empty() && *text == self.spec_key);
+        (self.phase == Phase::Speculating && info.kind == JobKind::SttCommit && self.waiting_create.is_none() && same).then_some(self.guess_job).flatten()
+    }
+
+    /// Throws the prepared answer away (it was refused); the turn is then answered like one without a guess.
+    pub fn drop_guess(&mut self) {
+        self.cancel_speculation();
     }
 
     /// Whether a speculative job is currently running (guess-early).
@@ -2714,6 +2755,7 @@ impl<S: SpeechToText, L: LanguageModel, T: TextToSpeech> RealtimeSession<S, L, T
                     if self.phase == Phase::Listening {
                         self.phase = Phase::Idle;
                     }
+                    out.extend(self.start_waiting_create().unwrap_or_default());
                 } else {
                     self.cancel_response_jobs();
                     out.extend(self.finish_response("failed"));
@@ -4346,6 +4388,42 @@ mod old_tests {
         let ev = s.handle_client_event(ClientEvent::ResponseCreate { response: None });
         assert!(kinds(&ev).contains(&"response.created"), "{ev:?}");
         assert!(s.is_responding());
+    }
+
+    /// Push to talk: `commit` and `response.create` arrive together, the text of the turn only later.
+    #[test]
+    fn a_response_asked_for_right_after_a_commit_waits_for_the_text() {
+        let mut s = sess(SessionConfig { turn_detection: None, ..Default::default() });
+        s.push_client_audio(&vec![0.1f32; 24_000]);
+        s.handle_client_event(ClientEvent::InputAudioCommit);
+        let job = *s.stt.started.last().unwrap();
+        let early = s.handle_client_event(ClientEvent::ResponseCreate { response: None });
+        assert!(!kinds(&early).contains(&"response.created"), "the turn has no text yet: {early:?}");
+        s.deliver_stt_delta(job, "hi");
+        let events = s.deliver_finished(job);
+        let seen = kinds(&events);
+        let added = seen.iter().position(|k| *k == "conversation.item.added").expect("the user turn is added");
+        let created = seen.iter().position(|k| *k == "response.created").expect("the answer starts");
+        assert!(added < created, "{seen:?}");
+        assert!(!seen.contains(&"response.done"), "{seen:?}");
+        assert!(s.is_responding());
+    }
+
+    #[test]
+    fn a_waiting_response_starts_after_a_failed_recogniser_and_ends_with_a_cancel() {
+        for cancel in [false, true] {
+            let mut s = sess(SessionConfig { turn_detection: None, ..Default::default() });
+            s.push_client_audio(&vec![0.1f32; 24_000]);
+            s.handle_client_event(ClientEvent::InputAudioCommit);
+            let job = *s.stt.started.last().unwrap();
+            s.handle_client_event(ClientEvent::ResponseCreate { response: None });
+            if cancel {
+                s.handle_client_event(ClientEvent::ResponseCancel);
+            }
+            let events = s.deliver_failed(job, "no result");
+            assert!(kinds(&events).contains(&"error"));
+            assert_eq!(kinds(&events).contains(&"response.created"), !cancel, "{events:?}");
+        }
     }
 
     #[test]

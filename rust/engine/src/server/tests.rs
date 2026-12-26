@@ -4615,6 +4615,67 @@ mod realtime_tests {
         server.shutdown().await.unwrap();
     }
 
+    /// A recogniser and a voice that work on their own threads, as real ones do: `start_*` returns at once.
+    /// The recogniser answers with the number of samples it was given.
+    struct ThreadedVoice {
+        sink: Arc<dyn api::realtime::WorkerSink>,
+    }
+
+    impl api::realtime::VoiceWorker for ThreadedVoice {
+        fn start_stt(&mut self, job: fllm_audio::realtime::JobId, samples: &[f32], _cancel: &fllm_audio::realtime::CancelToken) -> Result<(), String> {
+            let (sink, count) = (self.sink.clone(), samples.len());
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(150));
+                sink.stt_delta(job, &format!("samples {count}"));
+                sink.stt_finished(job);
+            });
+            Ok(())
+        }
+        fn start_tts(&mut self, job: fllm_audio::realtime::JobId, _text: &str, _cancel: &fllm_audio::realtime::CancelToken) -> Result<(), String> {
+            let sink = self.sink.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(50));
+                sink.tts_audio(job, &[0.1; 480]);
+                sink.tts_finished(job);
+            });
+            Ok(())
+        }
+    }
+
+    /// Push to talk as clients send it: sound, `commit` and `response.create` without waiting in between. All of the
+    /// sound belongs to the turn, a worker that is still busy is not a dead one, and the answer has text and sound.
+    #[tokio::test]
+    async fn push_to_talk_sent_at_once_answers_the_whole_turn() {
+        let _serial = serial().lock().await;
+        let h = start(Settings { ctx: 512, ..Default::default() });
+        h.state.register_voice(
+            Arc::new(|_cfg, sink| Box::new(ThreadedVoice { sink }) as Box<dyn api::realtime::VoiceWorker>),
+            Arc::new(|_cfg, sink| Box::new(ThreadedVoice { sink }) as Box<dyn api::realtime::VoiceWorker>),
+        );
+        let server = listen(&h).await;
+        let (mut ws, _) = connect_ws(server.address, &[]).await.expect("connect");
+        let _created = next_event(&mut ws, Duration::from_secs(5)).await;
+        session_update(
+            &mut ws,
+            json!({"type": "realtime", "model": "tiny", "output_modalities": ["audio"], "max_output_tokens": 12,
+                "audio": {"input": {"format": {"type": "audio/pcm", "rate": 24000}, "turn_detection": null}, "output": {"format": {"type": "audio/pcm", "rate": 24000}, "voice": "threaded"}}}),
+        )
+        .await;
+        send_json(&mut ws, json!({"type": "input_audio_buffer.append", "audio": to_pcm16_b64(&vec![0.1f32; 24_000 * 20])})).await;
+        send_json(&mut ws, json!({"type": "input_audio_buffer.commit"})).await;
+        send_json(&mut ws, json!({"type": "response.create"})).await;
+        let events = collect_until(&mut ws, "response.done", Duration::from_secs(30)).await;
+        let kinds: Vec<&str> = events.iter().filter_map(|e| e["type"].as_str()).collect();
+        assert!(!kinds.contains(&"error"), "{events:?}");
+        let heard = events.iter().find(|e| e["type"] == "conversation.item.input_audio_transcription.completed").expect("the turn was recognised");
+        let count: usize = heard["transcript"].as_str().unwrap().trim_start_matches("samples ").parse().unwrap();
+        assert!((319_000..=321_000).contains(&count), "20 s of sound at 16 kHz, got {count} samples");
+        assert!(kinds.contains(&"response.output_audio.delta"), "{kinds:?}");
+        assert_eq!(kinds.iter().filter(|k| **k == "response.created").count(), 1, "{kinds:?}");
+        let _ = ws.send(tokio_tungstenite::tungstenite::Message::Close(None)).await;
+        server.shutdown().await.unwrap();
+    }
+
     fn state_register_failing_stt(state: &Arc<AppState>) {
         struct FailingStt { sink: Arc<dyn api::realtime::WorkerSink> }
         impl api::realtime::VoiceWorker for FailingStt {
@@ -4711,35 +4772,72 @@ mod realtime_tests {
         assert_eq!(tools, vec!["c1", "c2"]);
     }
 
-    /// Dropping exchanges keeps tool pairs together: no output without
-    /// its call, whichever end is dropped.
+    /// Cutting the history: the rest starts with a user message, a tool result never loses its call, the system message
+    /// stays, and the reported items are exactly those behind the messages that left.
     #[test]
     fn dropping_exchanges_never_splits_tool_pairs() {
-        let mut messages = vec![
-            json!({"role": "user", "content": "first"}),
-            json!({"role": "assistant", "content": "", "tool_calls": [{"id": "c1"}, {"id": "c2"}]}),
-            json!({"role": "tool", "tool_call_id": "c1", "content": "a"}),
-            json!({"role": "tool", "tool_call_id": "c2", "content": "b"}),
-            json!({"role": "user", "content": "last"}),
+        use fllm_audio::realtime::{ConversationItem, ItemContent};
+        let text = |id: &str, role: &str| ConversationItem::message(id, role, vec![ItemContent::InputText { text: id.into() }]);
+        let turns = vec![
+            text("u1", "user"),
+            fc_item("c1", "weather"),
+            fc_item("c2", "time"),
+            fco_item("c1"),
+            fco_item("c2"),
+            text("a1", "assistant"),
+            text("u2", "user"),
+            text("a2", "assistant"),
+            text("u3", "user"),
         ];
-        // Fit only the last message: all older exchanges go together.
-        api::realtime::drop_oldest_exchanges_for_test(&mut messages, |suffix| suffix.len() <= 1);
-        assert_eq!(messages.len(), 1, "{messages:?}");
-        assert_eq!(messages[0]["content"], "last");
-        // Every remaining tool output has its call in the same suffix.
-        let mut messages = vec![
-            json!({"role": "system", "content": "sys"}),
-            json!({"role": "assistant", "content": "", "tool_calls": [{"id": "c1"}]}),
-            json!({"role": "tool", "tool_call_id": "c1", "content": "a"}),
-            json!({"role": "user", "content": "u2"}),
-        ];
-        api::realtime::drop_oldest_exchanges_for_test(&mut messages, |suffix| suffix.iter().filter(|m| m["role"] == "tool").count() == 0);
-        for m in &messages {
-            if m["role"] == "tool" {
-                assert!(messages.iter().any(|a| a.get("tool_calls").is_some()), "tool output without call: {messages:?}");
+        for (instructions, system_item) in [(None, false), (Some("be brief"), false), (None, true)] {
+            let mut history = turns.clone();
+            if system_item {
+                history.insert(0, text("s", "system"));
+            }
+            // one token per message, exact counts from `measure`; the estimate is wrong on purpose
+            for (target, left) in [(9, 9), (3, 3), (2, 1), (1, 1)] {
+                for estimate in [1usize, 100] {
+                    let full = api::realtime::history_messages_for_test(&history, instructions);
+                    let system = usize::from(full[0]["role"] == "system");
+                    let mut messages = full.clone();
+                    let mut measured = 0;
+                    let dropped = api::realtime::drop_exchanges(
+                        &mut messages,
+                        &api::realtime::message_item_spans(&history),
+                        instructions.is_some(),
+                        full.len() - system,
+                        target,
+                        &|_| estimate,
+                        &mut |rest| {
+                            measured += 1;
+                            Ok(rest.len() - system)
+                        },
+                    )
+                    .unwrap();
+                    let kept = &messages[system..];
+                    assert!(kept.len() <= left.max(1), "target {target}: {messages:?}");
+                    assert_eq!(kept[0]["role"], "user", "{messages:?}");
+                    assert_eq!(messages.last(), full.last());
+                    assert_eq!(system == 1, messages[0]["role"] == "system");
+                    let mut stored = history.clone();
+                    stored.drain(dropped);
+                    assert_eq!(api::realtime::history_messages_for_test(&stored, instructions), messages, "the stored history is what the model saw");
+                    assert!(measured <= 3, "{measured} renders");
+                }
             }
         }
-        assert_eq!(messages[0]["role"], "system", "system kept: {messages:?}");
+    }
+
+    /// The samples of a delta count at the wire rate, whatever the format; they decide what an interrupted listener heard.
+    #[test]
+    fn output_audio_is_counted_in_samples_of_its_format() {
+        use fllm_audio::realtime::AudioFormat;
+        for format in [AudioFormat::Pcm, AudioFormat::G711Ulaw, AudioFormat::G711Alaw] {
+            for samples in [1usize, 2, 3, 160, 481] {
+                let delta = json!({"delta": format.encode_b64(&vec![0.1; samples])});
+                assert_eq!(api::realtime::audio_delta_samples(&delta, format), samples, "{format:?}");
+            }
+        }
     }
 
     /// Without instructions the oldest user message is dropped (no
@@ -4841,8 +4939,7 @@ mod realtime_tests {
         });
         let big = vec![0.0f32; 24_000 * 60];
         send_json(&mut ws, json!({"type": "input_audio_buffer.append", "audio": to_pcm16_b64(&big)})).await;
-        // Cancel must not stop behind the append: send a session.update
-        // and measure until session.updated arrives.
+        // An update sent behind the sound keeps its place; the server stays responsive meanwhile.
         let cancel_probe = Instant::now();
         send_json(&mut ws, json!({"type": "session.update", "session": {"type": "realtime", "output_modalities": ["text"]}})).await;
         let mut updated_at = None;

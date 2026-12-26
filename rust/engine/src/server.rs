@@ -327,8 +327,8 @@ struct GenerationRx {
     /// Behind a cell so a realtime guess release can attach the caller to
     /// the already running job (its later tokens then charge as usual).
     caller: std::sync::Arc<std::sync::Mutex<Option<security::Caller>>>,
-    /// Generated tokens seen through `recv`.
-    generated: usize,
+    /// Generated tokens seen through `recv`; counted while `caller` is locked, so a release charges each token once.
+    generated: Arc<std::sync::atomic::AtomicUsize>,
 }
 impl GenerationRx {
     async fn recv(&mut self) -> Option<Result<crate::runtime::TokenEvent, String>> {
@@ -336,9 +336,9 @@ impl GenerationRx {
             Some(event) => {
                 if let Ok(token) = &event {
                     self.observation.token();
-                    self.generated += 1;
-                    let caller = security::lock(&self.caller).clone();
-                    if let Some(caller) = &caller {
+                    let caller = security::lock(&self.caller);
+                    self.generated.fetch_add(1, Ordering::Relaxed);
+                    if let Some(caller) = caller.as_ref() {
                         caller.stats.completion_tokens.fetch_add(1, Ordering::Relaxed);
                         if let Some(limiter) = &caller.limiter {
                             limiter.charge_tokens(1);
@@ -359,9 +359,8 @@ impl GenerationRx {
     }
 
     fn generated_count(&self) -> usize {
-        self.generated
+        self.generated.load(Ordering::Relaxed)
     }
-
 }
 
 /// Budget forcing for `thinking_budget`: the state of a request whose reasoning block is cut after a number of tokens.
@@ -3701,7 +3700,7 @@ fn submit_diffusion_request(
         error,
         _permit: permit,
         caller: std::sync::Arc::new(std::sync::Mutex::new(security::current_caller())),
-        generated: 0,
+        generated: Arc::default(),
     })
 }
 
@@ -5679,7 +5678,7 @@ fn submit_request_admitted(
         error,
         _permit: permit,
         caller: std::sync::Arc::new(std::sync::Mutex::new(caller)),
-        generated: 0,
+        generated: Arc::default(),
     })
 }
 
@@ -5875,7 +5874,7 @@ mod chat_template_tests {
             observation: Arc::new(crate::metrics::Metrics::new()).generation(),
             _permit: permit,
             caller: std::sync::Arc::new(std::sync::Mutex::new(None)),
-            generated: 0,
+            generated: Arc::default(),
         };
         assert!(sender.send(Err("first".into())).is_ok());
         assert!(sender.send(Err("second".into())).is_ok());

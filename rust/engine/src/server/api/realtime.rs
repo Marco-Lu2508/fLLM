@@ -47,7 +47,7 @@ fn now_ms() -> u64 {
 
 // ---------- voice registration (per server) ----------
 
-/// Builds one worker per session; `sink` reports pieces back to that
+/// Builds the worker of one job; `sink` reports its pieces back to the
 /// session's actor.
 pub type VoiceFactory = Arc<dyn Fn(&SessionConfig, Arc<dyn WorkerSink>) -> Box<dyn VoiceWorker> + Send + Sync>;
 
@@ -55,8 +55,10 @@ pub struct VoiceImpl {
     pub factory: VoiceFactory,
 }
 
-/// A per-session STT/TTS worker. The session machine calls `start` from
-/// the session actor only.
+/// A recogniser or a voice. The factory builds one per job and `start_*` runs on the session's task: it has to return at
+/// once and do the work on a thread of its own, which keeps the sink and looks at `cancel` between its steps. While
+/// `start_*` runs, the session cannot hear an interruption. The job ends with `*_finished` or `*_failed`, or with an
+/// error when the last copy of the sink is dropped before.
 pub trait VoiceWorker: Send {
     fn start_stt(&mut self, job: JobId, samples_16k: &[f32], cancel: &CancelToken) -> Result<(), String>;
     fn start_tts(&mut self, job: JobId, text: &str, cancel: &CancelToken) -> Result<(), String>;
@@ -328,18 +330,11 @@ fn history_messages(history: &[ConversationItem], instructions: Option<&str>) ->
     messages
 }
 
-/// Drops whole exchanges from the front of `messages` until `fits` holds
-/// for the remaining suffix. An exchange is a run starting at a non-tool,
-/// non-system message and including its following tool results; an
-/// assistant message with tool_calls and all its tool outputs always
-/// leave together, so no output is ever left without its call. The
-/// system message (index 0, when present) is never dropped. Returns the
-/// number of messages dropped.
 /// Number of history items behind each rendered message (for mapping a
 /// dropped message span back to history items). Grouped function calls
 /// count as one span of several items; empty-text items produce no
 /// message and are counted into the following message's span.
-fn message_item_spans(history: &[ConversationItem]) -> Vec<usize> {
+pub(crate) fn message_item_spans(history: &[ConversationItem]) -> Vec<usize> {
     let mut spans = Vec::new();
     let mut pending = 0usize;
     let mut i = 0usize;
@@ -393,25 +388,54 @@ fn message_item_spans(history: &[ConversationItem]) -> Vec<usize> {
     spans
 }
 
-#[cfg(test)]
-pub(crate) fn drop_oldest_exchanges_for_test<F: Fn(&[Value]) -> bool>(messages: &mut Vec<Value>, fits: F) {
-    drop_oldest_exchanges(messages, fits)
+fn is_role(message: &Value, role: &str) -> bool {
+    message.get("role").and_then(Value::as_str) == Some(role)
 }
 
-#[cfg(test)]
-fn drop_oldest_exchanges<F: Fn(&[Value]) -> bool>(messages: &mut Vec<Value>, fits: F) {
-    let start = usize::from(messages.first().is_some_and(|m| m.get("role").and_then(|r| r.as_str()) == Some("system")));
-    while messages.len() > start + 1 {
-        if fits(&messages[start..]) {
-            return;
+/// End of the oldest droppable part of `messages[at..]`: everything before the next user message, so that the rest
+/// starts with a user again and a tool result never loses its call. Without a later user message it is one message with
+/// the tool results behind it; the newest part always stays (`None`).
+fn exchange_end(messages: &[Value], at: usize) -> Option<usize> {
+    let rest = messages.get(at + 1..)?;
+    let end = match rest.iter().position(|m| is_role(m, "user")) {
+        Some(next) => at + 1 + next,
+        None => at + 1 + rest.iter().take_while(|m| is_role(m, "tool")).count(),
+    };
+    (end < messages.len()).then_some(end)
+}
+
+/// Cuts `messages` from the front until the rendered prompt has at most `target` tokens and returns the history items
+/// that left with them. The first message stays when it is a system message. `spans` are the history items behind each
+/// message (`message_item_spans`), `instructions` tells that the first message is not from the history. `cost` estimates
+/// the tokens of one message, to cut in as few steps as possible; `measure` renders and counts exactly.
+pub(crate) fn drop_exchanges(
+    messages: &mut Vec<Value>,
+    spans: &[usize],
+    instructions: bool,
+    mut tokens: usize,
+    target: usize,
+    cost: &dyn Fn(&Value) -> usize,
+    measure: &mut dyn FnMut(&[Value]) -> Result<usize, String>,
+) -> Result<std::ops::Range<usize>, String> {
+    let kept = usize::from(messages.first().is_some_and(|m| is_role(m, "system")));
+    let first = kept - usize::from(instructions).min(kept);
+    let mut dropped = 0;
+    while tokens > target {
+        let (mut end, mut estimate) = (kept, tokens);
+        while estimate > target {
+            let Some(next) = exchange_end(messages, end) else { break };
+            estimate = estimate.saturating_sub(messages[end..next].iter().map(cost).sum());
+            end = next;
         }
-        // Drop one exchange: messages[start] plus any tool results after it.
-        let mut end = start + 1;
-        while end < messages.len() && messages[end].get("role").and_then(|r| r.as_str()) == Some("tool") {
-            end += 1;
+        if end == kept {
+            break;
         }
-        messages.drain(start..end);
+        messages.drain(kept..end);
+        dropped += end - kept;
+        tokens = measure(messages)?;
     }
+    let start: usize = spans.iter().take(first).sum();
+    Ok(start..start + spans.iter().skip(first).take(dropped).sum::<usize>())
 }
 
 fn tools_value(tools: &[fllm_audio::realtime::ToolDef], choice: Option<&Value>) -> Value {
@@ -557,7 +581,8 @@ impl IncrementalDecoder {
 pub enum LlmPiece {
     Text(String),
     FunctionCall { call_id: String, name: String, arguments: String },
-    Usage { input: usize, cached: usize, output: usize, kept_from: usize },
+    /// `dropped`: items of the submitted history that did not fit the context.
+    Usage { input: usize, cached: usize, output: usize, dropped: std::ops::Range<usize> },
     Finished(String),
     Failed(String),
 }
@@ -647,14 +672,7 @@ impl EngineLlm {
                 Err(e) => return Err(e),
             };
         }
-        // One exact truncation with real token counts. Render and
-        // tokenise once; while the prompt exceeds the budget (context
-        // minus the reserved output, tightened by the retention ratio),
-        // drop whole oldest exchanges. Bulk drops use per-exchange
-        // token estimates from one tokenisation of each exchange text,
-        // then exact renders confirm the fit, so a long history needs
-        // only a few renders. The system message is kept; an assistant
-        // tool-call message and its tool outputs leave together.
+        // The prompt has to leave room for the answer (`retention_ratio` makes the kept part smaller once it is cut).
         let requested_max = max_output_tokens.unwrap_or(1024);
         let reserve = requested_max.min(1024);
         let budget = self.state.max_context.saturating_sub(reserve);
@@ -671,9 +689,8 @@ impl EngineLlm {
         if prompt_ids.is_empty() {
             return Err("the conversation renders to an empty prompt".into());
         }
-        // Index in the submitted history of the first kept item; reported
-        // back through the usage piece so the stored history matches.
-        let mut kept_from_item = 0usize;
+        // Items of the submitted history that were cut; the usage piece reports them, so that the stored history matches.
+        let mut dropped_items = 0..0;
         if prompt_ids.len() > budget {
             if disabled {
                 return Err(format!(
@@ -682,77 +699,26 @@ impl EngineLlm {
                     self.state.max_context
                 ));
             }
-            let has_system = messages.first().is_some_and(|m| m.get("role").and_then(|r| r.as_str()) == Some("system"));
-            // Per-message token estimates (one encode per message text) to
-            // choose bulk drops without rendering per drop.
-            let message_cost = |m: &Value| -> usize {
-                let text = match m.get("content").and_then(|c| c.as_str()) {
+            let cost = |m: &Value| -> usize {
+                let text = match m.get("content").and_then(Value::as_str).filter(|t| !t.is_empty()) {
                     Some(t) => t.to_string(),
                     None => m.to_string(),
                 };
                 self.state.tokenizer.encode(&text).map_or(1, |ids| ids.len().max(1))
             };
-            let mut work: Vec<Value> = messages.clone();
-            let msg_start = usize::from(has_system);
-            // History index of work[0] (excluding system): items map 1:1
-            // except grouped calls; track by counting dropped items through
-            // the exchange structure on the original history below instead.
-            let mut dropped_items = 0usize;
-            // Rebuild the item-span of each message.
-            let spans = message_item_spans(history);
-            while prompt_ids.len() > target {
-                // Estimate the cost of the oldest exchange and drop it if
-                // that can plausibly reach the target; otherwise drop in
-                // bulk until the estimate fits, then render exactly.
-                let mut estimated = 0usize;
-                let mut drop_end = msg_start;
-                if work.len() <= msg_start + 1 {
-                    break;
-                }
-                // Find the oldest exchange span [msg_start, exch_end).
-                let mut exch_end = msg_start + 1;
-                while exch_end < work.len() && work[exch_end].get("role").and_then(|r| r.as_str()) == Some("tool") {
-                    exch_end += 1;
-                }
-                for m in &work[msg_start..] {
-                    estimated += message_cost(m);
-                }
-                let overhead = prompt_ids.len().saturating_sub(estimated);
-                // Drop exchanges until the estimate (plus overhead share)
-                // fits the target, at least one exchange.
-                let mut acc = estimated;
-                while drop_end < work.len() && acc > target.saturating_sub(overhead) {
-                    let mut e = drop_end + 1;
-                    if drop_end == msg_start {
-                        e = exch_end;
-                    } else {
-                        while e < work.len() && work[e].get("role").and_then(|r| r.as_str()) == Some("tool") {
-                            e += 1;
-                        }
-                    }
-                    for m in &work[drop_end..e] {
-                        acc = acc.saturating_sub(message_cost(m));
-                    }
-                    drop_end = e;
-                    if drop_end >= work.len() {
-                        break;
-                    }
-                }
-                if drop_end == msg_start {
-                    drop_end = exch_end;
-                }
-                if drop_end >= work.len() {
-                    break;
-                }
-                    // Count dropped history items in this span.
-                let span_count: usize = spans.iter().skip(msg_start).take(drop_end - msg_start).sum();
-                dropped_items += span_count;
-                work.drain(msg_start..drop_end);
-                let (r, ids) = render(&work)?;
-                rendered = r;
-                prompt_ids = ids;
-            }
-            kept_from_item = dropped_items;
+            let mut work = messages.clone();
+            dropped_items = drop_exchanges(
+                &mut work,
+                &message_item_spans(history),
+                instructions.as_deref().is_some_and(|t| !t.is_empty()),
+                prompt_ids.len(),
+                target,
+                &cost,
+                &mut |rest| {
+                    (rendered, prompt_ids) = render(rest)?;
+                    Ok(prompt_ids.len())
+                },
+            )?;
         }
         if prompt_ids.len() >= self.state.max_context {
             return Err(format!(
@@ -808,7 +774,7 @@ impl EngineLlm {
             .unwrap_or(self.salt);
         // A guess runs without a caller; its cell is filled at release so
         // the tokens after the release charge like any other request.
-        let guess_cell = if spec { Some(self.shared.register(job, prompt_len)) } else { None };
+        let guess = if spec { Some(self.shared.register(job, prompt_len)) } else { None };
         let caller_override = if spec { Some(None) } else { Some(self.caller.clone()) };
         let mut rx = match submit_request(
             &self.state,
@@ -838,43 +804,35 @@ impl EngineLlm {
         if !spec {
             self.state.metrics.requests.fetch_add(1, Ordering::Relaxed);
         }
-        if let Some(cell) = &guess_cell {
-            // Share the cell with the receiver: filling it at release is
-            // enough for later tokens to charge.
-            rx.caller = cell.clone();
+        if let Some(record) = guess {
+            // Shared with the receiver: attaching the caller at release is enough for later tokens to charge.
+            rx.caller = record.caller_cell.clone();
+            rx.generated = record.generated.clone();
         }
-        let release_flag = guess_cell.is_some();
         let splitter = ReplySplitter::new(&self.state, &rendered, &spec_tools);
         let reasoning = splitter.reasoning.clone();
         let tokenizer = self.state.tokenizer.clone();
         let sender = self.sink_sender.clone();
-        let shared_forget = self.shared.clone();
         let prefix = format!("{request_id}_");
         let cancel_token = cancel.clone();
-        let kept_from_item = kept_from_item;
         tokio::spawn(async move {
             let mut decoder = IncrementalDecoder::new(tokenizer, Some(reasoning));
             let mut splitter = splitter;
             let mut cached = 0usize;
             let mut ended = false;
             let mut finish_reason = "stop".to_string();
+            let cancelled = Arc::new(tokio::sync::Notify::new());
+            let wake = cancelled.clone();
+            cancel_token.register_waiter(Arc::new(move || wake.notify_one()));
             loop {
-                let cancel_notify = std::sync::Arc::new(tokio::sync::Notify::new());
-                {
-                    let notify = cancel_notify.clone();
-                    cancel_token.register_waiter(std::sync::Arc::new(move || notify.notify_one()));
-                }
                 let next = tokio::select! {
                     biased;
+                    _ = cancelled.notified() => None,
                     msg = rx.recv() => msg,
-                    _ = cancel_notify.notified() => None,
                 };
                 let Some(message) = next else { break };
                 match message {
                     Ok(event) => {
-                        if release_flag {
-                            shared_forget.set_generated(job, rx.generated_count());
-                        }
                         cached = cached.max(event.cached_prompt_tokens);
                         let token_id = event.token_id as u32;
                         let done = event.finished || event.request_finished;
@@ -940,15 +898,12 @@ impl EngineLlm {
                     }
                 }
             }
-            if release_flag {
-                shared_forget.set_generated(job, rx.generated_count());
-            }
             // The charge record stays until the release or throw decision:
             // generation can end before the confirmed transcript arrives.
             let _ = sender
                 .send((
                     job,
-                    LlmPiece::Usage { input: prompt_len, cached, output: rx.generated_count(), kept_from: kept_from_item },
+                    LlmPiece::Usage { input: prompt_len, cached, output: rx.generated_count(), dropped: dropped_items },
                 ))
                 .await;
             if !ended {
@@ -971,36 +926,60 @@ impl LanguageModel for EngineLlm {
 // ---------- STT/TTS adapters over the per-server registry ----------
 
 
-/// Wraps the session sink for one worker start: remembers whether the
-/// job reported finished/failed, so a worker that returns without a
-/// word (its thread died) still ends its job instead of hanging it.
-struct TrackingSink {
+/// The session sink handed to a worker for one job. The worker may keep it on a thread of its own; when the last copy
+/// is dropped before the job reported its end (the thread died), the job ends with an error instead of hanging.
+struct JobSink {
     inner: Arc<dyn WorkerSink>,
-    stt_done: Arc<std::sync::atomic::AtomicBool>,
-    tts_done: Arc<std::sync::atomic::AtomicBool>,
+    job: JobId,
+    recogniser: bool,
+    reported: AtomicBool,
 }
 
-impl WorkerSink for TrackingSink {
+impl JobSink {
+    fn new(inner: Arc<dyn WorkerSink>, job: JobId, recogniser: bool) -> Arc<Self> {
+        Arc::new(JobSink { inner, job, recogniser, reported: AtomicBool::new(false) })
+    }
+
+    /// Ends the job with an error, unless it has already ended.
+    fn fail(&self, message: &str) {
+        if self.reported.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        if self.recogniser {
+            self.inner.stt_failed(self.job, message);
+        } else {
+            self.inner.tts_failed(self.job, message);
+        }
+    }
+}
+
+impl Drop for JobSink {
+    fn drop(&mut self) {
+        self.fail(if self.recogniser { "speech recogniser ended without a result" } else { "voice ended without a result" });
+    }
+}
+
+impl WorkerSink for JobSink {
     fn stt_delta(&self, job: JobId, text: &str) {
         self.inner.stt_delta(job, text);
     }
     fn stt_finished(&self, job: JobId) {
-        self.stt_done.store(true, Ordering::SeqCst);
+        self.reported.store(true, Ordering::SeqCst);
         self.inner.stt_finished(job);
     }
     fn stt_failed(&self, job: JobId, message: &str) {
-        self.stt_done.store(true, Ordering::SeqCst);
+        self.reported.store(true, Ordering::SeqCst);
         self.inner.stt_failed(job, message);
     }
     fn tts_audio(&self, job: JobId, samples_24k: &[f32]) {
         self.inner.tts_audio(job, samples_24k);
     }
     fn tts_finished(&self, job: JobId) {
-        self.tts_done.store(true, Ordering::SeqCst);
+        self.reported.store(true, Ordering::SeqCst);
         self.inner.tts_finished(job);
     }
     fn tts_failed(&self, job: JobId, message: &str) {
-        self.tts_done.store(true, Ordering::SeqCst);
+        self.reported.store(true, Ordering::SeqCst);
         self.inner.tts_failed(job, message);
     }
 }
@@ -1026,29 +1005,11 @@ impl SpeechToText for RegistryStt {
         match factory {
             Some(factory) => {
                 let cfg = security::lock(&self.cfg_handle).clone();
-                let done = Arc::new(AtomicBool::new(false));
-                let tracking: Arc<dyn WorkerSink> = Arc::new(TrackingSink {
-                    inner: self.sink.clone(),
-                    stt_done: done.clone(),
-                    tts_done: Arc::new(AtomicBool::new(false)),
-                });
-                let mut worker = factory(&cfg, tracking);
-                match worker.start_stt(job, samples_16k, cancel) {
-                    Ok(()) => {
-                        if !done.load(Ordering::SeqCst) {
-                            // The worker returned without finished/failed
-                            // (its thread died): end the job with an error.
-                            self.sink.stt_failed(job, "speech recogniser ended without a result");
-                        }
-                        Ok(())
-                    }
-                    Err(message) => {
-                        // The worker returned an error here instead of
-                        // reporting it through the sink: still end the job.
-                        self.sink.stt_failed(job, &message);
-                        Ok(())
-                    }
+                let sink = JobSink::new(self.sink.clone(), job, true);
+                if let Err(message) = factory(&cfg, sink.clone()).start_stt(job, samples_16k, cancel) {
+                    sink.fail(&message);
                 }
+                Ok(())
             }
             None => Err(fllm_audio::Error(
                 "no speech recogniser is configured on this server; sound does not work on this route yet, text input still works: set output_modalities to [\"text\"] and use conversation.item.create"
@@ -1079,25 +1040,11 @@ impl TextToSpeech for RegistryTts {
         match factory {
             Some(factory) => {
                 let cfg = security::lock(&self.cfg_handle).clone();
-                let done = Arc::new(AtomicBool::new(false));
-                let tracking: Arc<dyn WorkerSink> = Arc::new(TrackingSink {
-                    inner: self.sink.clone(),
-                    stt_done: Arc::new(AtomicBool::new(false)),
-                    tts_done: done.clone(),
-                });
-                let mut worker = factory(&cfg, tracking);
-                match worker.start_tts(job, text, cancel) {
-                    Ok(()) => {
-                        if !done.load(Ordering::SeqCst) {
-                            self.sink.tts_failed(job, "voice ended without a result");
-                        }
-                        Ok(())
-                    }
-                    Err(message) => {
-                        self.sink.tts_failed(job, &message);
-                        Ok(())
-                    }
+                let sink = JobSink::new(self.sink.clone(), job, false);
+                if let Err(message) = factory(&cfg, sink.clone()).start_tts(job, text, cancel) {
+                    sink.fail(&message);
                 }
+                Ok(())
             }
             None => Err(fllm_audio::Error(
                 "no voice is configured on this server; sound does not work on this route yet, request output_modalities [\"text\"] for answers without sound"
@@ -1120,6 +1067,14 @@ enum Inbound {
     TtsFinished(JobId),
     TtsFailed(JobId, String),
     AudioAppend(String),
+}
+
+impl Inbound {
+    /// Messages that only end what the client hears now, so they need not wait for sound sent before them.
+    fn stops_the_answer(&self) -> bool {
+        let Inbound::Client(value) = self else { return false };
+        matches!(value.get("type").and_then(Value::as_str), Some("response.cancel" | "output_audio_buffer.clear"))
+    }
 }
 
 struct ActorSink {
@@ -1176,9 +1131,9 @@ struct Actor {
     last_spec_released: u64,
     done: bool,
     closed: bool,
-    /// Remaining decoded samples of a long append, pushed to the session
-    /// in slices on a blocking thread (see run_append_slice).
-    append_rest: Option<Vec<f32>>,
+    /// Decoded samples of an append and how many of them the session has;
+    /// they go there in slices on a blocking thread (see run_append_slice).
+    append: Option<(Vec<f32>, usize)>,
 }
 
 impl Actor {
@@ -1190,21 +1145,18 @@ impl Actor {
         self.session.as_mut().expect("session present outside its blocking slice")
     }
 
-    /// Pushes at most one slice (100 ms at the input rate) of a pending
-    /// append through the session on a blocking thread.
-    async fn run_append_slice(&mut self) -> bool {
-        let Some(rest) = self.append_rest.take() else { return false };
-        if rest.is_empty() {
-            return true;
-        }
+    /// Pushes one slice (100 ms at the input rate) of a pending append
+    /// through the session on a blocking thread.
+    async fn run_append_slice(&mut self) {
+        let Some((samples, at)) = self.append.take() else { return };
         let rate = self.session_ref().config().input_audio_format.unwrap_or(fllm_audio::realtime::AudioFormat::Pcm).sample_rate() as usize;
-        let take = (rate / 10).max(1).min(rest.len());
-        let slice: Vec<f32> = rest[..take].to_vec();
-        if take < rest.len() {
-            self.append_rest = Some(rest[take..].to_vec());
+        let end = (at + (rate / 10).max(1)).min(samples.len());
+        let slice = samples[at..end].to_vec();
+        if end < samples.len() {
+            self.append = Some((samples, end));
         }
         let slice_started = Instant::now();
-        let Some(mut session) = self.session.take() else { return false };
+        let Some(mut session) = self.session.take() else { return };
         let joined = tokio::task::spawn_blocking(move || {
             let events = session.push_client_audio(&slice);
             let thrown = session.thrown_guess_job.take();
@@ -1225,7 +1177,6 @@ impl Actor {
                 self.closed = true;
             }
         }
-        true
     }
 
     async fn emit_observed(&mut self, events: Vec<ServerEvent>) {
@@ -1246,10 +1197,11 @@ impl Actor {
             }
             if event.kind == "response.output_audio.delta" {
                 let rid = value.get("response_id").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                let samples = audio_delta_samples(&value);
-                self.out.push_audio(value, &rid, samples);
+                let format = self.session_ref().out_format();
+                let samples = audio_delta_samples(&value, format);
+                self.out.push(value, Some((rid, samples)));
             } else {
-                self.out.push_event(value);
+                self.out.push(value, None);
             }
             if self.out.closed.load(Ordering::SeqCst) {
                 self.closed = true;
@@ -1401,9 +1353,8 @@ impl Actor {
                 .await;
                 match decoded {
                     Ok(Ok(samples)) => {
-                        match &mut self.append_rest {
-                            Some(rest) => rest.extend(samples),
-                            None => self.append_rest = Some(samples),
+                        if !samples.is_empty() {
+                            self.append = Some((samples, 0));
                         }
                     }
                     Ok(Err(message)) => {
@@ -1422,11 +1373,9 @@ impl Actor {
                     let events = self.session_mut().deliver_llm_chunk(job, LlmChunk::FunctionCall { call_id, name, arguments });
                     self.emit_observed(events).await;
                 }
-                LlmPiece::Usage { input, cached, output, kept_from } => {
+                LlmPiece::Usage { input, cached, output, dropped } => {
                     self.session_mut().set_usage(job, input, cached, output);
-                    if kept_from > 0 {
-                        self.session_mut().note_truncation(kept_from);
-                    }
+                    self.session_mut().note_truncation(job, dropped);
                 }
                 LlmPiece::Finished(reason) => {
                     let events = self.session_mut().deliver_finished_len(job, &reason);
@@ -1442,34 +1391,24 @@ impl Actor {
                 self.emit_observed(events).await;
             }
             Inbound::SttFailed(job, message) => {
+                let events = self.session_mut().deliver_failed(job, &message);
                 if let Some(thrown) = self.session_mut().thrown_guess_job.take() {
                     self.shared.forget(thrown);
                 }
-                let events = self.session_mut().deliver_failed(job, &message);
                 self.emit_observed(events).await;
             }
             Inbound::SttFinished(job) => {
                 self.refresh_llm_config();
-                let before = self.session_ref().stats().speculative_released;
-                if let Some(thrown) = self.session_mut().thrown_guess_job.take() {
-                    self.shared.forget(thrown);
+                // A released guess is admitted and charged like any request. When the key has no budget left, the guess
+                // is dropped and the turn takes the ordinary way, which reports the refusal.
+                if let Some(guess) = self.session_ref().guess_released_by(job) {
+                    if self.shared.charge_release(&self.app, guess).is_err() {
+                        self.session_mut().drop_guess();
+                    }
                 }
                 let events = self.session_mut().deliver_finished(job);
                 if let Some(thrown) = self.session_mut().thrown_guess_job.take() {
                     self.shared.forget(thrown);
-                }
-                if self.session_ref().stats().speculative_released > before {
-                    if let Some(released) = self.session_ref().released_job {
-                        if let Err(message) = self.shared.charge_release(&self.app, released) {
-                            // Refusal at the release: stop the answer with an
-                            // error event; the session goes on.
-                            let ev = self.error_event("rate_limit_exceeded", &message);
-                            let failed = self.session_mut().deliver_failed(released, &message);
-                            self.emit_observed(vec![ev]).await;
-                            self.emit_observed(failed).await;
-                            return;
-                        }
-                    }
                 }
                 self.emit_observed(events).await;
             }
@@ -1493,7 +1432,8 @@ impl Actor {
 
 pub struct JobCharge {
     prompt_len: usize,
-    generated: std::sync::atomic::AtomicUsize,
+    /// Tokens the job has produced; shared with its `GenerationRx`.
+    generated: Arc<std::sync::atomic::AtomicUsize>,
     /// Caller slot of the running job: a release attaches the session
     /// caller here, so tokens generated after the release charge as for
     /// any request.
@@ -1510,23 +1450,11 @@ impl LlmShared {
         LlmShared { caller, charges: std::sync::Mutex::new(HashMap::new()) }
     }
 
-    fn register(&self, job: JobId, prompt_len: usize) -> Arc<std::sync::Mutex<Option<Caller>>> {
-        let cell = Arc::new(std::sync::Mutex::new(None));
-        security::lock(&self.charges).insert(
-            job,
-            Arc::new(JobCharge {
-                prompt_len,
-                generated: std::sync::atomic::AtomicUsize::new(0),
-                caller_cell: cell.clone(),
-            }),
-        );
-        cell
-    }
-
-    fn set_generated(&self, job: JobId, generated: usize) {
-        if let Some(rec) = security::lock(&self.charges).get(&job) {
-            rec.generated.store(generated, Ordering::SeqCst);
-        }
+    /// Notes a guess whose tokens nobody pays for yet.
+    fn register(&self, job: JobId, prompt_len: usize) -> Arc<JobCharge> {
+        let record = Arc::new(JobCharge { prompt_len, generated: Arc::default(), caller_cell: Arc::default() });
+        security::lock(&self.charges).insert(job, record.clone());
+        record
     }
 
     /// Charges the one released job: admission first (a refusal charges
@@ -1541,8 +1469,7 @@ impl LlmShared {
         };
         if let Some(limiter) = &caller.limiter {
             if let Err(wait) = limiter.admit() {
-                // Put the record back so nothing is charged for a refused
-                // guess; the caller stops the answer with an error event.
+                // The record goes back; it is forgotten when the guess is dropped.
                 security::lock(&self.charges).insert(job, rec);
                 return Err(format!(
                     "rate limit reached for this API key; retry after {} seconds",
@@ -1551,14 +1478,17 @@ impl LlmShared {
             }
             limiter.accepted.fetch_add(1, Ordering::Relaxed);
         }
-        *security::lock(&rec.caller_cell) = Some(caller.clone());
+        let generated = {
+            let mut cell = security::lock(&rec.caller_cell);
+            *cell = Some(caller.clone());
+            rec.generated.load(Ordering::Relaxed)
+        };
         caller.stats.prompt_tokens.fetch_add(rec.prompt_len as u64, Ordering::Relaxed);
         if let Some(limiter) = &caller.limiter {
             limiter.charge_tokens(rec.prompt_len);
         }
         state.metrics.observability.prompt_tokens(rec.prompt_len);
         state.metrics.requests.fetch_add(1, Ordering::Relaxed);
-        let generated = rec.generated.load(Ordering::SeqCst);
         if generated > 0 {
             caller.stats.completion_tokens.fetch_add(generated as u64, Ordering::Relaxed);
             if let Some(limiter) = &caller.limiter {
@@ -1659,12 +1589,19 @@ pub async fn connect(
 
 // ---------- the socket loop ----------
 
+/// One message on its way to the client; output audio carries its response and its samples at the wire rate.
+struct Outgoing {
+    value: Value,
+    audio: Option<(String, usize)>,
+}
+
 /// The session-owned outbound queue: the actor pushes without ever
 /// waiting for the socket; the writer task drains it. Removal of queued
 /// audio on interruption happens here, before the writer sees it.
 struct OutboundQueue {
-    queue: std::sync::Mutex<std::collections::VecDeque<Value>>,
-    audio_samples: std::sync::Mutex<HashMap<String, usize>>,
+    queue: std::sync::Mutex<std::collections::VecDeque<Outgoing>>,
+    /// Output audio samples queued and being sent.
+    audio_samples: std::sync::atomic::AtomicUsize,
     notify: tokio::sync::Notify,
     closed: AtomicBool,
     /// (code, reason) for the Close frame the writer sends at the end.
@@ -1675,55 +1612,49 @@ impl OutboundQueue {
     fn new() -> Self {
         OutboundQueue {
             queue: std::sync::Mutex::new(std::collections::VecDeque::new()),
-            audio_samples: std::sync::Mutex::new(HashMap::new()),
+            audio_samples: std::sync::atomic::AtomicUsize::new(0),
             notify: tokio::sync::Notify::new(),
             closed: AtomicBool::new(false),
             close_reason: std::sync::Mutex::new(None),
         }
     }
 
-    fn push_event(&self, value: Value) {
-        security::lock(&self.queue).push_back(value);
+    fn push(&self, value: Value, audio: Option<(String, usize)>) {
+        if let Some((_, samples)) = &audio {
+            self.audio_samples.fetch_add(*samples, Ordering::SeqCst);
+        }
+        security::lock(&self.queue).push_back(Outgoing { value, audio });
         self.notify.notify_one();
     }
 
-    fn push_audio(&self, value: Value, response_id: &str, samples: usize) {
-        *security::lock(&self.audio_samples).entry(response_id.to_string()).or_default() += samples;
-        security::lock(&self.queue).push_back(value);
-        self.notify.notify_one();
+    fn pop(&self) -> Option<Outgoing> {
+        security::lock(&self.queue).pop_front()
+    }
+
+    /// Called by the writer when a message has left (or never will).
+    fn sent(&self, message: &Outgoing) {
+        if let Some((_, samples)) = &message.audio {
+            self.audio_samples.fetch_sub(*samples, Ordering::SeqCst);
+        }
     }
 
     /// True when queued audio is within budget.
     fn audio_within_budget(&self) -> bool {
-        security::lock(&self.audio_samples).values().sum::<usize>() <= OUTBOUND_AUDIO_BUDGET
+        self.audio_samples.load(Ordering::SeqCst) <= OUTBOUND_AUDIO_BUDGET
     }
 
     /// Drops queued output audio deltas of `response_id` (not yet sent by
     /// the writer) and returns how many samples were dropped.
     fn purge_audio(&self, response_id: &str) -> usize {
         let mut dropped = 0usize;
-        // Sample counts ride along in a side map keyed by queue position is
-        // complex; instead each queued audio value is matched by its
-        // response_id field and its delta decoded length.
-        let mut queue = security::lock(&self.queue);
-        queue.retain(|v| {
-            if v.get("type").and_then(|x| x.as_str()) == Some("response.output_audio.delta")
-                && v.get("response_id").and_then(|x| x.as_str()) == Some(response_id)
-            {
-                dropped += audio_delta_samples(v);
+        security::lock(&self.queue).retain(|message| match &message.audio {
+            Some((id, samples)) if id == response_id => {
+                dropped += samples;
                 false
-            } else {
-                true
             }
+            _ => true,
         });
-        drop(queue);
-        if dropped > 0 {
-            let mut map = security::lock(&self.audio_samples);
-            if let Some(entry) = map.get_mut(response_id) {
-                *entry = entry.saturating_sub(dropped);
-                if *entry == 0 { map.remove(response_id); }
-            }
-        }
+        self.audio_samples.fetch_sub(dropped, Ordering::SeqCst);
         dropped
     }
 
@@ -1739,7 +1670,8 @@ impl OutboundQueue {
             }
         }
         self.closed.store(true, Ordering::SeqCst);
-        self.notify.notify_waiters();
+        // `notify_one` leaves a permit when the writer is just about to wait; `notify_waiters` would be lost then.
+        self.notify.notify_one();
     }
 
     fn close_frame(&self) -> Option<(u16, String)> {
@@ -1747,17 +1679,15 @@ impl OutboundQueue {
     }
 }
 
-fn audio_delta_samples(value: &Value) -> usize {
-    let delta = value.get("delta").and_then(|d| d.as_str()).unwrap_or("");
-    // base64 length to bytes: 3 bytes per 4 chars (padding ignored, the
-    // count only feeds budgets and purge accounting).
-    let bytes = delta.len() * 3 / 4;
-    // PCM16 wire format is 2 bytes per sample; G.711 is 1. The session
-    // format decides; the queue only tracks the wire rate it was given
-    // through push_audio. Here fall back to bytes (G.711) or half
-    // (PCM16) by checking the recorded totals is overkill: purge uses
-    // the delta itself, and PCM16 halves it.
-    bytes / 2
+/// Samples of an output audio delta at the wire rate: PCM16 has two bytes per sample, G.711 one.
+pub(crate) fn audio_delta_samples(value: &Value, format: fllm_audio::realtime::AudioFormat) -> usize {
+    let delta = value.get("delta").and_then(Value::as_str).unwrap_or("");
+    let padding = delta.bytes().rev().take_while(|b| *b == b'=').count();
+    let bytes = (delta.len() * 3 / 4).saturating_sub(padding);
+    match format {
+        fllm_audio::realtime::AudioFormat::Pcm => bytes / 2,
+        _ => bytes,
+    }
 }
 
 struct WriterShared {
@@ -1782,7 +1712,9 @@ async fn run_session(
     // Client messages have their own queue and are handled first; worker
     // pieces arrive on the bounded worker queue (backpressure through the
     // forwarder, never through the actor).
-    let (client_tx, mut client_rx) = tokio_mpsc::channel::<Inbound>(INBOUND_CAPACITY);
+    let (client_tx, mut client_rx) = tokio_mpsc::channel::<(Inbound, tokio::sync::OwnedSemaphorePermit)>(INBOUND_CAPACITY);
+    // Bytes of client messages that may wait; beyond them the socket is not read (one message always fits).
+    let waiting_bytes = Arc::new(tokio::sync::Semaphore::new(2 * MAX_CLIENT_MESSAGE));
     let (worker_tx, mut worker_rx) = tokio_mpsc::channel::<Inbound>(WORKER_CAPACITY);
     let (sink_tx, mut sink_rx) = tokio_mpsc::unbounded_channel::<Inbound>();
     let shared_writer = Arc::new(WriterShared { dead: AtomicBool::new(false), reader_done: AtomicBool::new(false), too_large: AtomicBool::new(false) });
@@ -1799,31 +1731,17 @@ async fn run_session(
     let writer_out = outbound.clone();
     let writer = tokio::spawn(async move {
         loop {
-            let value = {
-                let mut queue = security::lock(&writer_out.queue);
-                queue.pop_front()
-            };
-            let Some(value) = value else {
+            let Some(message) = writer_out.pop() else {
                 if writer_out.closed.load(Ordering::SeqCst) {
                     break;
                 }
                 writer_out.notify.notified().await;
                 continue;
             };
-            match tokio::time::timeout(write_limit, write_half.send(Message::Text(value.to_string().into()))).await {
-                Ok(Ok(())) => {
-                    if value.get("type").and_then(|x| x.as_str()) == Some("response.output_audio.delta") {
-                        if let Some(rid) = value.get("response_id").and_then(|x| x.as_str()) {
-                            let samples = audio_delta_samples(&value);
-                            let mut map = security::lock(&writer_out.audio_samples);
-                            if let Some(entry) = map.get_mut(rid) {
-                                *entry = entry.saturating_sub(samples);
-                                if *entry == 0 { map.remove(rid); }
-                            }
-                        }
-                    }
-                }
-                _ => break,
+            let result = tokio::time::timeout(write_limit, write_half.send(Message::Text(message.value.to_string().into()))).await;
+            writer_out.sent(&message);
+            if !matches!(result, Ok(Ok(()))) {
+                break;
             }
         }
         writer_shared.dead.store(true, Ordering::SeqCst);
@@ -1839,49 +1757,34 @@ async fn run_session(
     let reader_shared = shared_writer.clone();
     let reader = tokio::spawn(async move {
         while let Some(frame) = read_half.next().await {
-            match frame {
+            let (item, size) = match frame {
                 Ok(Message::Text(text)) => {
                     let item = match serde_json::from_str::<Value>(&text) {
-                        Ok(value) => {
-                            if value.get("type").and_then(|x| x.as_str()) == Some("input_audio_buffer.append") {
-                                match value.get("audio").and_then(|x| x.as_str()) {
-                                    Some(audio) => Inbound::AudioAppend(audio.to_string()),
-                                    None => Inbound::Client(value),
-                                }
-                            } else {
-                                Inbound::Client(value)
+                        Ok(value) if value.get("type").and_then(Value::as_str) == Some("input_audio_buffer.append") => {
+                            match value.get("audio").and_then(Value::as_str) {
+                                Some(audio) => Inbound::AudioAppend(audio.to_string()),
+                                None => Inbound::Client(value),
                             }
                         }
+                        Ok(value) => Inbound::Client(value),
                         Err(e) => Inbound::Invalid(format!("invalid JSON message: {e}")),
                     };
-                    if reader_tx.send(item).await.is_err() {
-                        break;
-                    }
+                    (item, text.len())
                 }
                 Ok(Message::Binary(_)) => {
-                    if reader_tx
-                        .send(Inbound::Invalid("binary messages are not part of the Realtime API; send JSON text messages".into()))
-                        .await
-                        .is_err()
-                    {
-                        break;
-                    }
+                    (Inbound::Invalid("binary messages are not part of the Realtime API; send JSON text messages".into()), 0)
                 }
-                Ok(Message::Ping(payload)) => {
-                    let _ = payload;
-                    // Pong goes through a small side queue drained by the
-                    // writer is unnecessary here: answer inline is not
-                    // possible on the read half, so queue it as an event
-                    // would corrupt the stream. tungstenite answers ping
-                    // automatically on poll; the split halves share the
-                    // protocol state, so simply continue.
-                }
-                Ok(Message::Pong(_)) => {}
+                // The WebSocket library answers pings itself.
+                Ok(Message::Ping(_) | Message::Pong(_)) => continue,
                 Ok(Message::Close(_)) => break,
-                Err(_) => {
-                    reader_shared.too_large.store(true, Ordering::SeqCst);
+                Err(error) => {
+                    reader_shared.too_large.store(error.to_string().contains("too long"), Ordering::SeqCst);
                     break;
                 }
+            };
+            let Ok(permit) = waiting_bytes.clone().acquire_many_owned(size as u32).await else { break };
+            if reader_tx.send((item, permit)).await.is_err() {
+                break;
             }
         }
         reader_shared.reader_done.store(true, Ordering::SeqCst);
@@ -1921,7 +1824,7 @@ async fn run_session(
         last_spec_released: 0,
         done: false,
         closed: false,
-        append_rest: None,
+        append: None,
     };
     actor.refresh_llm_config();
     let created = actor.session_mut().session_created();
@@ -1930,6 +1833,7 @@ async fn run_session(
 
     let mut last_activity = Instant::now();
     let mut end_reason: Option<(u16, String)> = None;
+    let mut held: Option<(Inbound, tokio::sync::OwnedSemaphorePermit)> = None;
     loop {
         if actor.done || actor.closed || shared_writer.dead.load(Ordering::SeqCst) {
             break;
@@ -1938,7 +1842,7 @@ async fn run_session(
             end_reason = Some((1001, "server is ending".to_string()));
             break;
         }
-        if shared_writer.reader_done.load(Ordering::SeqCst) && client_rx.is_empty() && worker_rx.is_empty() {
+        if shared_writer.reader_done.load(Ordering::SeqCst) && actor.append.is_none() && held.is_none() && client_rx.is_empty() && worker_rx.is_empty() {
             if shared_writer.too_large.load(Ordering::SeqCst) {
                 end_reason = Some((1009, "message too large".to_string()));
             }
@@ -1948,15 +1852,33 @@ async fn run_session(
             end_reason = Some((1001, "idle timeout".to_string()));
             break;
         }
-        if actor.append_rest.as_ref().is_some_and(|r| !r.is_empty()) && client_rx.is_empty() {
+        if actor.append.is_some() {
+            // Sound first: a `commit` or an update sent behind an append is about all of it. Only stopping the answer
+            // may overtake; anything else waits in `held` and nothing more is read until its turn comes.
             actor.run_append_slice().await;
+            last_activity = Instant::now();
+            if held.is_none() {
+                held = client_rx.try_recv().ok();
+            }
+            if held.as_ref().is_some_and(|(message, _)| message.stops_the_answer()) {
+                if let Some((message, _)) = held.take() {
+                    actor.handle(message).await;
+                }
+            }
+            if let Ok(message) = worker_rx.try_recv() {
+                actor.handle(message).await;
+            }
+            continue;
+        }
+        if let Some((message, _)) = held.take() {
+            actor.handle(message).await;
             continue;
         }
         tokio::select! {
             biased;
             msg = client_rx.recv() => {
                 match msg {
-                    Some(inbound) => {
+                    Some((inbound, _size)) => {
                         last_activity = Instant::now();
                         actor.handle(inbound).await;
                     }
@@ -1967,17 +1889,10 @@ async fn run_session(
                 match msg {
                     Some(inbound) => {
                         last_activity = Instant::now();
-                        // Backpressure point for voice output: while queued
-                        // audio is over budget, hold TTS pieces in the
-                        // worker queue instead of growing memory. Client
-                        // messages stay ahead via the biased select.
+                        // A voice faster than the socket: give the writer
+                        // a moment to send before more sound is encoded.
                         if matches!(inbound, Inbound::TtsAudio(_, _)) && !actor.out.audio_within_budget() {
-                            let delayed = tokio::time::sleep(Duration::from_millis(5));
-                            tokio::pin!(delayed);
-                            // Requeue after a short wait by handling this
-                            // piece now would grow the queue; instead wait
-                            // briefly for the writer to drain, then handle.
-                            delayed.await;
+                            tokio::time::sleep(Duration::from_millis(5)).await;
                         }
                         actor.handle(inbound).await;
                     }
