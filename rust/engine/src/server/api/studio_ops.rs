@@ -693,6 +693,8 @@ fn idle_due(minutes: u64, idle: Duration) -> bool {
 /// Unloads the model after the idle time set in the Studio. Started once with the server; reads the setting again at every check.
 pub(in crate::server) fn spawn_idle_unload(metrics: Arc<Metrics>) {
     let _ = std::thread::Builder::new().name("fllm-idle-unload".into()).spawn(move || {
+        // not a CPU worker: keep it on the aux set when one was recorded, like the HTTP threads
+        crate::cpu_placement::pin_aux_thread();
         let activity = || metrics.requests.load(Ordering::Relaxed).wrapping_add(metrics.forward_calls.load(Ordering::Relaxed));
         let mut last = activity();
         let mut since = std::time::Instant::now();

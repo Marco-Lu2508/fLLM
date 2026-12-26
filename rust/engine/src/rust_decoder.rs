@@ -11,6 +11,7 @@ use half::f16;
 use fllm_gguf_probe::MappedGguf;
 use rayon::prelude::*;
 use serde_json::Value;
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 mod mla_latent;
@@ -864,6 +865,8 @@ struct Embedding {
     held: usize,
     /// Prism files store rotated rows (`prism.hadamard.inverse_weight_names`): turned back after the lookup.
     inverse: Option<Arc<crate::hadamard::InverseTransform>>,
+    /// How this table's rows are read from the SSD (page cache, direct, or RAM); `None` means the mapped bytes.
+    table: Option<Arc<crate::table_read::TableReader>>,
 }
 impl Embedding {
     fn load_named(model: &GgufModel, name: &str) -> Result<Self, String> {
@@ -894,8 +897,29 @@ impl Embedding {
         if name != "token_embd.weight" || map.index().tensors.iter().any(|t| t.name == "output.weight") {
             crate::expert_cache::gather_table(&data);
         }
+        // Only the lookup tables beside the token embedding (n-gram, per-layer) get a read mode: a device uploads the token
+        // embedding as a whole, and a tied one is read completely for every token.
+        let is_gather = name != "token_embd.weight";
         // Validate one full row with the same reader used for lookup.
         compute::dequantize(&data[..row_bytes], info.type_id, cols)?;
+        // Decide once how this table is read (reported at load). Only a gather table can be direct or RAM; a tied
+        // embedding that is also the output head stays on the mapping, because the head reads all of it per token.
+        let table = if is_gather && data.is_mapped() {
+            let requested = crate::expert_cache::options().table;
+            let (path, offset) = map.tensor_file(name).map(|(p, off)| (Some(p.to_path_buf()), off)).unwrap_or((None, 0));
+            let plan = crate::table_read::plan_table(name, path.as_deref(), offset, data.len() as u64, requested);
+            let ram = if plan.chosen == crate::expert_cache::TableMode::Ram {
+                match &path {
+                    Some(p) => Some(crate::table_read::load_ram(p, offset, data.len())?),
+                    None => data.as_ref().to_vec().into(),
+                }
+            } else {
+                None
+            };
+            Some(Arc::new(crate::table_read::TableReader::new(plan, path, offset, row_bytes, ram)))
+        } else {
+            None
+        };
         Ok(Self {
             data,
             kind: info.type_id,
@@ -905,19 +929,13 @@ impl Embedding {
             first_row: 0,
             held: rows,
             inverse: None,
+            table,
         })
     }
-    fn row(&self, id: usize) -> Result<Vec<f32>, String> {
-        if id < self.first_row || id >= self.first_row + self.held {
-            // a row another tensor-parallel rank holds: contributes zeros to the sum over the group
-            return Ok(vec![0.0; self.cols]);
-        }
-        let id = id - self.first_row;
-        let mut values = compute::dequantize(
-            &self.data[id * self.row_bytes..(id + 1) * self.row_bytes],
-            self.kind,
-            self.cols,
-        )?;
+    /// Finish one raw row: dequantize, refuse non-finite values, undo a prism rotation. Every read mode
+    /// (mapping slice, RAM slice, queued bytes) ends here, so the three paths cannot drift apart.
+    fn finish_row(&self, raw: &[u8]) -> Result<Vec<f32>, String> {
+        let mut values = compute::dequantize(raw, self.kind, self.cols)?;
         if values.iter().any(|v| !v.is_finite()) {
             return Err("non-finite token embeddings".into());
         }
@@ -925,6 +943,69 @@ impl Embedding {
             inverse.apply_row(&mut values)?;
         }
         Ok(values)
+    }
+
+    /// One row. A direct table read is a single row (microseconds at queue depth); there is no per-request cancel flag
+    /// to connect it to, so the read runs to completion with a fresh, never-set flag. The expert queue's flag is the
+    /// whole-cache one and is for background work only.
+    fn row(&self, id: usize) -> Result<Vec<f32>, String> {
+        if id < self.first_row || id >= self.first_row + self.held {
+            // a row another tensor-parallel rank holds: contributes zeros to the sum over the group
+            return Ok(vec![0.0; self.cols]);
+        }
+        let local = id - self.first_row;
+        match &self.table {
+            Some(t) if t.is_ram() => {
+                // RAM: dequantize the resident slice itself, no raw copy of the row first.
+                match t.ram_row(local as u64)? {
+                    Some(raw) => self.finish_row(raw),
+                    None => {
+                        let cancel = Arc::new(AtomicBool::new(false));
+                        let raw = t.rows(&[local as u64], &cancel)?.into_iter().next().ok_or("table reader returned no row")?;
+                        self.finish_row(&raw)
+                    }
+                }
+            }
+            Some(t) if t.is_direct() => {
+                // Queued: read the raw row through the reader (with the hot-row cache), dequantize the owned bytes.
+                // A single row is microseconds at queue depth; there is no per-request flag to connect it to.
+                let cancel = Arc::new(AtomicBool::new(false));
+                let raw = t.rows(&[local as u64], &cancel)?.into_iter().next().ok_or("table reader returned no row")?;
+                self.finish_row(&raw)
+            }
+            _ => {
+                // Cached: dequantize straight from the mapping, no raw copy of the row.
+                self.finish_row(&self.data[local * self.row_bytes..(local + 1) * self.row_bytes])
+            }
+        }
+    }
+
+    /// Several rows at once, in one deep queue when the table is read that way (the common case is one token's
+    /// rows). Rows another tensor-parallel rank holds contribute zeros, like `row` does, and are never asked of
+    /// the table reader (its ids are shard-local; an id of another rank would read a wrong row or run off the end).
+    fn rows(&self, ids: &[usize]) -> Result<Vec<Vec<f32>>, String> {
+        if let Some(t) = &self.table {
+            if t.is_direct() || t.is_ram() {
+                let mut wanted: Vec<u64> = Vec::new();
+                let mut wanted_at: Vec<usize> = Vec::new();
+                for (i, &id) in ids.iter().enumerate() {
+                    if id >= self.first_row && id < self.first_row + self.held {
+                        wanted_at.push(i);
+                        wanted.push((id - self.first_row) as u64);
+                    }
+                }
+                let raw_rows = if wanted.is_empty() { Vec::new() } else {
+                    let cancel = Arc::new(AtomicBool::new(false));
+                    t.rows(&wanted, &cancel)?
+                };
+                let mut out: Vec<Vec<f32>> = ids.iter().map(|_| vec![0.0f32; self.cols]).collect();
+                for (j, &i) in wanted_at.iter().enumerate() {
+                    out[i] = self.finish_row(&raw_rows[j])?;
+                }
+                return Ok(out);
+            }
+        }
+        ids.iter().map(|&id| self.row(id)).collect()
     }
 }
 
@@ -3325,12 +3406,9 @@ impl RustDecoder {
                 }
                 kvl
             },
-            pool: rayon::ThreadPoolBuilder::new()
-                .num_threads(model.threads().max(1) as usize)
-                .build()
-                .map_err(|e| e.to_string())?,
+            pool: crate::cpu_threads::pinned_pool(model.threads().max(1) as usize, &crate::cpu_placement::current().map_or_else(Vec::new, |p| p.cores))?,
             prefill_pool: if model.prefill_threads() > model.threads() {
-                rayon::ThreadPoolBuilder::new().num_threads(model.prefill_threads() as usize).build().ok()
+                crate::cpu_threads::pinned_pool(model.prefill_threads() as usize, &crate::cpu_placement::current().map_or_else(Vec::new, |p| if p.cores.len() >= model.prefill_threads() as usize { p.cores.clone() } else { Vec::new() })).ok()
             } else {
                 None
             },
@@ -3425,6 +3503,16 @@ impl RustDecoder {
         }
         if tables == 0 {
             return;
+        }
+        // Which files the mappings came from, so cold expert ranges can be read directly (one line).
+        let files: Vec<(usize, std::path::PathBuf, u64)> = mapping
+            .paths()
+            .iter()
+            .zip(mapping.mapping_bases().iter())
+            .map(|(p, &base)| (base, p.clone(), std::fs::metadata(p).map(|m| m.len()).unwrap_or(0)))
+            .collect();
+        if !files.is_empty() {
+            cache.set_files(files);
         }
         // lookup tables (token and n-gram embeddings) are not dense weights: a token reads a few rows of them
         let dense = crate::expert_cache::split_mapped(mapping).dense;
@@ -13749,3 +13837,67 @@ mod device_sampling_default_tests {
     }
 }
 
+#[cfg(test)]
+mod embedding_shard_tests {
+    use super::*;
+
+    fn shard_table_file(mode: crate::expert_cache::TableMode, tag: &str) -> (std::path::PathBuf, Vec<u8>) {
+        let dir = std::env::temp_dir().join(format!("fllm-emb-shard-{tag}-{mode:?}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("table.gguf");
+        let mut bytes = Vec::new();
+        for r in 0..8u32 {
+            let v = r as f32;
+            for x in [v, v + 0.5, -v, 2.0 * v] { bytes.extend_from_slice(&x.to_ne_bytes()); }
+        }
+        // Pad past one aligned block: a queued row read rounds out to whole aligned blocks.
+        let mut file_bytes = bytes.clone();
+        file_bytes.resize(8192, 0);
+        std::fs::write(&path, &file_bytes).unwrap();
+        (path, bytes)
+    }
+
+    fn shard_embedding_for(path: &std::path::Path, bytes: &[u8], mode: crate::expert_cache::TableMode) -> Embedding {
+        let row_bytes = 16usize;
+        let plan = crate::table_read::TablePlan { mode, chosen: mode, why: String::new(), table_bytes: bytes.len() as u64, probe_rows_per_sec: None };
+        let ram = if mode == crate::expert_cache::TableMode::Ram { Some(bytes.to_vec()) } else { None };
+        let table = crate::table_read::TableReader::new(plan, Some(path.to_path_buf()), 0, row_bytes, ram);
+        Embedding {
+            data: fllm_gguf_probe::TensorBytes::from_vec(bytes.to_vec()),
+            kind: 0, row_bytes, rows: 8, cols: 4, first_row: 0, held: 8, inverse: None,
+            table: Some(Arc::new(table)),
+        }
+    }
+
+    #[test]
+    fn vocabulary_shard_reads_its_own_rows_in_ram_direct_and_cached() {
+        for mode in [crate::expert_cache::TableMode::Ram, crate::expert_cache::TableMode::Direct, crate::expert_cache::TableMode::Cached] {
+            let (path, bytes) = shard_table_file(mode, "v1");
+            let world = crate::comm::local::LocalComm::world(2);
+            let path2 = path.clone();
+            let bytes2 = bytes.clone();
+            let results = crate::comm::local::run_ranks(&world, |rank, comm| -> Result<Vec<Vec<f32>>, String> {
+                let cfg = crate::parallel::config::ParallelConfig { tp: 2, vocab_parallel_embedding: true, ..Default::default() };
+                let ctx = crate::parallel::ParCtx::new_host(Arc::new(cfg), rank, comm)?;
+                let mut emb = shard_embedding_for(&path2, &bytes2, mode);
+                super::par_shard::shard_embedding(&ctx, &mut emb)?;
+                // Rank 1 holds rows 4..8, rank 0 rows 0..4. Ask for row 5 (rank 1's own) and row 1.
+                // Ask for this rank's second row (global 1 on rank 0, global 5 on rank 1) and the other rank's row.
+                let (mine, theirs) = if rank == 0 { (1usize, 5usize) } else { (5usize, 1usize) };
+                let own = emb.row(mine)?;
+                let other = emb.row(theirs)?;
+                let many = emb.rows(&[theirs, mine + 1])?;
+                Ok(vec![own, other, many[0].clone(), many[1].clone()])
+            }).unwrap();
+            let rank1 = &results[1];
+            assert_eq!(rank1[0], vec![5.0, 5.5, -5.0, 10.0], "{mode:?} rank 1 row 5 must be its own row, not rank 0's row 1");
+            assert_eq!(rank1[1], vec![0.0; 4], "{mode:?} rank 1 row of rank 0 is zeros");
+            assert_eq!(rank1[2], vec![0.0; 4], "{mode:?} rows() other-rank entry is zeros, never a read of another rank's row");
+            assert_eq!(rank1[3], vec![6.0, 6.5, -6.0, 12.0], "{mode:?} rows() own entry");
+            let rank0 = &results[0];
+            assert_eq!(rank0[0], vec![1.0, 1.5, -1.0, 2.0], "{mode:?} rank 0 row 1");
+            assert_eq!(rank0[3], vec![2.0, 2.5, -2.0, 4.0], "{mode:?} rank 0 rows() own entry");
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
