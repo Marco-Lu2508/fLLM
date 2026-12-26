@@ -113,6 +113,11 @@ impl TokenizerBundle {
         Self::from_metadata(&mapping.index().metadata)
     }
 
+    /// Builds a bundle from raw GGUF-style tokenizer metadata (tests).
+    pub(crate) fn from_metadata_for_test(metadata: &serde_json::Map<String, Value>) -> Result<Self, String> {
+        Self::from_metadata(metadata)
+    }
+
     fn from_metadata(metadata: &serde_json::Map<String, Value>) -> Result<Self, String> {
         let tokens = metadata
             .get("tokenizer.ggml.tokens")

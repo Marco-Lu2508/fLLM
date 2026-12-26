@@ -3978,4 +3978,123 @@ mod realtime_tests {
         let _ = ws.send(tokio_tungstenite::tungstenite::Message::Close(None)).await;
         server.shutdown().await.unwrap();
     }
+
+    /// Builds a `TokenizerBundle` over a committed tokenizer fixture
+    /// (byte-level tiktoken or SentencePiece), marking the fixture's
+    /// special tokens through token types like a converted GGUF does.
+    fn fixture_tokenizer(name: &str) -> Arc<crate::tokenizer::TokenizerBundle> {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/tokenizers").join(name);
+        let text = fllm_checkpoint::tokenizer_json_from_dir(&dir).unwrap();
+        let hf = tokenizers::Tokenizer::from_bytes(text.as_bytes()).unwrap();
+        let count = hf.get_vocab_size(true) as u32;
+        let tokens: Vec<String> = (0..count).map(|id| hf.id_to_token(id).unwrap()).collect();
+        let types: Vec<i32> = tokens
+            .iter()
+            .map(|t| if ["<unk>", "<s>", "</s>", "<|im_start|>", "<|im_end|>"].contains(&t.as_str()) { 3 } else { 1 })
+            .collect();
+        let bos = tokens.iter().position(|t| t == "<s>").unwrap_or(0);
+        let eos = tokens.iter().position(|t| t == "</s>").unwrap_or(0);
+        let metadata: serde_json::Map<String, serde_json::Value> = serde_json::from_value(json!({
+            "tokenizer.huggingface.json": text,
+            "tokenizer.ggml.model": "gpt2",
+            "tokenizer.ggml.tokens": tokens,
+            "tokenizer.ggml.token_type": types,
+            "tokenizer.ggml.bos_token_id": bos,
+            "tokenizer.ggml.eos_token_id": eos,
+            "tokenizer.ggml.add_bos_token": false,
+        }))
+        .unwrap();
+        Arc::new(crate::tokenizer::TokenizerBundle::from_metadata_for_test(&metadata).unwrap())
+    }
+
+    /// The joined deltas of the incremental decoder equal one full decode
+    /// of all ids, no replacement character ever appears, and the first
+    /// token already yields text (no fixed delay).
+    #[test]
+    fn incremental_decoder_matches_full_decode_byte_level_and_sentencepiece() {
+        let texts = [
+            " Grüße aus München! 😀😀 你好，世界。 café über alles — und noch mehr Text zum Prüfen, wirklich lange Sätze mit Ümläuten und Emoji 🎉🎉🎉.",
+            "   leading spaces stay, and a second line follows here: naïve façade Straße Æsop œuvre and more words.",
+        ];
+        for fixture in ["tiktoken_small", "spm_bpe_llama"] {
+            let bundle = fixture_tokenizer(fixture);
+            for text in texts {
+                let ids = bundle.encode_without_bos(text).unwrap();
+                assert!(ids.len() > 8, "{fixture}: fixture text must tokenize into many tokens, got {ids:?}");
+                let expected = bundle.decode(&ids, true).unwrap();
+                let mut decoder = api::realtime::IncrementalDecoder::new(bundle.clone(), None);
+                let mut joined = String::new();
+                let mut first_len = 0usize;
+                for (i, id) in ids.iter().enumerate() {
+                    let now = decoder.push(*id).unwrap().to_owned();
+                    if i == 0 {
+                        first_len = now.len();
+                    }
+                    assert!(!now.contains('\u{FFFD}'), "{fixture}: replacement character after token {i}: {now:?}");
+                    assert!(now.starts_with(&joined), "{fixture}: snapshot at token {i} is not an extension of the previous text: {now:?}");
+                    joined = now;
+                }
+                let tail = decoder.finish().unwrap().to_owned();
+                assert!(tail.starts_with(&joined), "{fixture}: finished text is not an extension of the streamed text");
+                joined = tail;
+                assert_eq!(joined, expected, "{fixture}: joined incremental deltas differ from decode of all ids for {text:?}");
+                assert!(first_len > 0 || fixture == "spm_bpe_llama", "{fixture}: first token produced no text (fixed delay); expected text starts {expected:?}");
+            }
+        }
+    }
+
+    /// A marker token kept by the reasoning spec stays visible in the
+    /// incremental decoder, also when it sits in the tail window.
+    #[test]
+    fn incremental_decoder_keeps_marker_tokens() {
+        let bundle = fixture_tokenizer("tiktoken_small");
+        let im_end = bundle.special_token_id("<|im_end|>").expect("fixture has <|im_end|>");
+        let mut ids = bundle.encode_without_bos("hello world, this is a longer sentence to push the marker into the tail ").unwrap();
+        ids.push(im_end);
+        ids.extend(bundle.encode_without_bos(" again and again").unwrap());
+        let keep = vec![(im_end, "<|im_end|>".to_string())];
+        let spec = ReasoningSpec { parser: crate::reasoning::Family::Think.parser("x"), keep: keep.clone(), budget: None };
+        let mut decoder = api::realtime::IncrementalDecoder::new(bundle.clone(), Some(spec));
+        for id in &ids {
+            let last = decoder.push(*id).unwrap().to_owned();
+            assert!(!last.contains('\u{FFFD}') || last.ends_with("<|im_end|>"), "replacement character mid-stream: {last:?}");
+        }
+        let finished = decoder.finish().unwrap().to_owned();
+        let expected = bundle.decode_keeping(&ids, &keep).unwrap();
+        assert_eq!(finished, expected, "decoder must keep marker tokens: {finished:?} vs {expected:?}");
+        assert!(finished.contains("<|im_end|>"), "marker lost: {finished:?}");
+    }
+
+    /// The joined splitter deltas equal the chat route's final visible
+    /// text for the finished reply (the chat route trims the content
+    /// view of the reasoning split, then parses tools from it), even when
+    /// an intermediate view would have shown text the final view drops.
+    #[test]
+    fn splitter_final_text_equals_chat_final_text() {
+        let h = start(Settings { ctx: 512, ..Default::default() });
+        let state = &h.state;
+        let body = json!({});
+        let spec_tools = crate::tools::ToolSpec::from_request(&body).unwrap().with_parser(state.tool_parser.clone());
+        let reasoning = ReasoningSpec::for_request(state, "", &spec_tools);
+        // A reply whose leading whitespace is trimmed by the reasoning
+        // split once the block closes: intermediate incomplete views keep
+        // a leading space the final view drops.
+        let stages = [
+            "  Hello",
+            "  Hello München",
+            "  Hello München, this is the answer.",
+        ];
+        let mut splitter = api::realtime::ReplySplitter::new(state, "", &spec_tools);
+        let mut sent = String::new();
+        for (i, full) in stages.iter().enumerate() {
+            let done = i + 1 == stages.len();
+            let (delta, _) = splitter.feed(full, done, "p_").unwrap();
+            sent.push_str(&delta);
+        }
+        let full = stages[stages.len() - 1];
+        let held = hold_incomplete_utf8(full, true);
+        let content_view = reasoning.split_views(held, true).content;
+        let (chat_text, _) = spec_tools.parse_reply(&content_view, true, "p_").unwrap();
+        assert_eq!(sent, chat_text, "joined splitter deltas must equal the final chat text");
+    }
 }

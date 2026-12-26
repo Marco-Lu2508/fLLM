@@ -305,12 +305,14 @@ fn tools_value(tools: &[fllm_audio::realtime::ToolDef], choice: Option<&Value>) 
 }
 
 /// Splits one generated text stream into visible content and tool calls.
-/// Keeps the full visible text and the sent prefix; when the visible text
-/// is not an extension of what was sent (a parser correction), it holds
-/// the delta back instead of repeating or losing text.
+/// The chat route behaviour this mirrors: keep what was sent, emit only
+/// the part of the current visible text that extends it, and on the final
+/// chunk emit whatever remains of the final visible text after the sent
+/// prefix (common-prefix aware, so a parser correction at the end still
+/// delivers the final text instead of losing it).
 type ToolCallParts = (String, String, String);
 
-struct ReplySplitter {
+pub(crate) struct ReplySplitter {
     reasoning: ReasoningSpec,
     tools: crate::tools::ToolSpec,
     sent_content: String,
@@ -318,7 +320,7 @@ struct ReplySplitter {
 }
 
 impl ReplySplitter {
-    fn new(state: &AppState, prompt: &str, spec: &crate::tools::ToolSpec) -> Self {
+    pub(crate) fn new(state: &AppState, prompt: &str, spec: &crate::tools::ToolSpec) -> Self {
         ReplySplitter {
             reasoning: ReasoningSpec::for_request(state, prompt, spec),
             tools: spec.clone(),
@@ -327,16 +329,28 @@ impl ReplySplitter {
         }
     }
 
-    fn feed(&mut self, full: &str, done: bool, prefix: &str) -> Result<(String, Vec<ToolCallParts>), String> {
+    pub(crate) fn feed(&mut self, full: &str, done: bool, prefix: &str) -> Result<(String, Vec<ToolCallParts>), String> {
         let held = hold_incomplete_utf8(full, done).to_owned();
         let content_view = self.reasoning.split_views(&held, done).content;
         let (visible, calls) = self.tools.parse_reply(&content_view, done, prefix)?;
-        let new_text = match visible.strip_prefix(&self.sent_content) {
-            Some(rest) => {
-                self.sent_content = visible.clone();
-                rest.to_owned()
+        let new_text = if done {
+            // Final text: everything after the sent prefix. When the final
+            // text is not an extension of what was sent (a correction in
+            // the tail the parsers trimmed differently at the end), emit
+            // the final text after the common prefix so the joined deltas
+            // end at the final visible text rather than losing the tail.
+            let common = common_prefix_len(&self.sent_content, &visible);
+            let rest = visible[common..].to_owned();
+            self.sent_content = visible.clone();
+            rest
+        } else {
+            match visible.strip_prefix(&self.sent_content) {
+                Some(rest) => {
+                    self.sent_content = visible.clone();
+                    rest.to_owned()
+                }
+                None => String::new(),
             }
-            None => String::new(),
         };
         let mut new_calls = Vec::new();
         for call in calls.iter().skip(self.sent_calls) {
@@ -351,41 +365,54 @@ impl ReplySplitter {
     }
 }
 
-/// Incremental text decoder: decodes only the new token ids each step and
-/// appends, instead of decoding all ids again per token.
-struct IncrementalDecoder {
+fn common_prefix_len(a: &str, b: &str) -> usize {
+    let mut n = 0;
+    for (x, y) in a.chars().zip(b.chars()) {
+        if x != y {
+            break;
+        }
+        n += x.len_utf8();
+    }
+    n
+}
+
+/// Incremental text decoder with the chat route's streaming rule: each
+/// step decodes all ids so far, and the returned text is that decode
+/// without a trailing incomplete character (trimmed replacement
+/// characters while generation runs). Multi-token characters and
+/// SentencePiece pieces (whose leading space belongs to the piece)
+/// therefore decode exactly as one full decode of all ids, and the
+/// first token already produces its text. `finish` returns the full
+/// decode including a trailing incomplete character.
+pub(crate) struct IncrementalDecoder {
     tokenizer: Arc<TokenizerBundle>,
     spec: Option<ReasoningSpec>,
     ids: Vec<u32>,
-    text: String,
-    decoded_upto: usize,
+    pub(crate) text: String,
 }
 
 impl IncrementalDecoder {
-    fn new(tokenizer: Arc<TokenizerBundle>, spec: Option<ReasoningSpec>) -> Self {
-        IncrementalDecoder { tokenizer, spec, ids: Vec::new(), text: String::new(), decoded_upto: 0 }
+    pub(crate) fn new(tokenizer: Arc<TokenizerBundle>, spec: Option<ReasoningSpec>) -> Self {
+        IncrementalDecoder { tokenizer, spec, ids: Vec::new(), text: String::new() }
     }
 
-    fn push(&mut self, token_id: u32) -> Result<&str, String> {
+    pub(crate) fn push(&mut self, token_id: u32) -> Result<&str, String> {
         self.ids.push(token_id);
-        // Decode the tail from the last safe point: keep the last few
-        // tokens undecoded until more arrive, so multi-token characters
-        // and marker tokens join correctly.
-        let safe = self.ids.len().saturating_sub(4);
-        if safe > self.decoded_upto {
-            let piece = decode_chat_text(&self.tokenizer, &self.ids[self.decoded_upto..safe], self.spec.as_ref())?;
-            self.text.push_str(&piece);
-            self.decoded_upto = safe;
+        let whole = decode_chat_text(&self.tokenizer, &self.ids, self.spec.as_ref())?;
+        let held = hold_incomplete_utf8(&whole, false);
+        // A SentencePiece piece can change the text before it (its
+        // leading space joins the previous piece), so the decode of the
+        // prefix is not always an extension of what was emitted. Keep
+        // the emitted text until the decode extends it again, as the
+        // chat route does with its sent prefix.
+        if held.starts_with(&self.text) {
+            self.text = held.to_owned();
         }
         Ok(&self.text)
     }
 
-    fn finish(&mut self) -> Result<&str, String> {
-        if self.decoded_upto < self.ids.len() {
-            let piece = decode_chat_text(&self.tokenizer, &self.ids[self.decoded_upto..], self.spec.as_ref())?;
-            self.text.push_str(&piece);
-            self.decoded_upto = self.ids.len();
-        }
+    pub(crate) fn finish(&mut self) -> Result<&str, String> {
+        self.text = decode_chat_text(&self.tokenizer, &self.ids, self.spec.as_ref())?;
         Ok(&self.text)
     }
 }
