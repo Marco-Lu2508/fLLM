@@ -3283,7 +3283,8 @@ fn attention_paged(
 }
 
 // Probe device layouts for the hot-expert promotion tests: the mode the next
-// `upload_expert_weight` behaves with. Tests hold the decoder test lock while a mode is set.
+// `upload_expert_weight` behaves with. A test that sets a mode, and one that uploads experts and
+// expects the layout of the file, holds `gpu_expert_cache::test_lock`.
 #[cfg(test)]
 pub(crate) const PROBE_OFF: u8 = 0;
 #[cfg(test)]

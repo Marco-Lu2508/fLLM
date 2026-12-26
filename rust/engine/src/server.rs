@@ -32,6 +32,7 @@ mod tests;
 pub use model_facts::ModelFacts;
 use options::HttpOptions;
 mod media;
+pub(crate) mod tool_media;
 
 use minijinja::Environment;
 use serde_json::{json, Map, Value};
@@ -112,6 +113,9 @@ struct AppState {
     decision: Option<Result<decision::DecisionModel, String>>,
     /// `false` while the server is starting or shutting down (`/ready`).
     ready: Arc<AtomicBool>,
+    /// Fired by `POST /admin/exit`: the same graceful shutdown as SIGTERM (`http::serve`
+    /// stops accepting and waits `--shutdown-grace` for the requests in flight).
+    exit_signal: Arc<tokio::sync::Notify>,
     /// Last Ollama `keep_alive` the clients asked for. HOOK(multi-model): unloading idle models is not implemented
     /// here, the single resident model only reports the expiry in `/api/ps`.
     keep_alive: std::sync::Mutex<Option<(SystemTime, api::ollama_extra::KeepAlive)>>,
@@ -663,6 +667,7 @@ fn build(runtime: &InferenceRuntime, tokenizer: TokenizerBundle, config: ServerC
         cache,
         cache_identity,
         draining: Arc::new(AtomicBool::new(false)),
+        exit_signal: Arc::new(tokio::sync::Notify::new()),
         tracer: Arc::new(crate::telemetry::Tracer::from_env()),
         coalesce: crate::cache::coalescer::Coalescer::new(),
         image_cache: Arc::new(std::sync::Mutex::new(
@@ -693,6 +698,7 @@ fn build(runtime: &InferenceRuntime, tokenizer: TokenizerBundle, config: ServerC
         .route("/v1/telemetry", get(telemetry_snapshot))
         .route("/admin/cache", get(admin_cache).delete(admin_cache_clear))
         .route("/admin/drain", post(admin_drain).delete(admin_undrain))
+        .route("/admin/exit", post(admin_exit))
         .route("/admin/telemetry", get(admin_telemetry))
         .route("/admin/config", get(admin_config))
         .route("/admin/diagnostics", get(admin_diagnostics))
@@ -707,6 +713,7 @@ fn build(runtime: &InferenceRuntime, tokenizer: TokenizerBundle, config: ServerC
         .route("/api/studio/status", get(api::studio::status))
         .route("/api/studio/config", post(api::studio::update_config))
         .route("/api/studio/hardware", get(api::studio::hardware))
+        .route("/api/studio/plan", post(api::studio::plan))
         .route("/api/studio/npu", get(api::npu::state))
         .route("/api/studio/npu/setup", post(api::npu::start_setup).delete(api::npu::remove_runtime))
         .route("/api/studio/npu/amd", get(api::amd_npu::state).post(api::amd_npu::action))
@@ -745,6 +752,7 @@ fn build(runtime: &InferenceRuntime, tokenizer: TokenizerBundle, config: ServerC
         .route("/api/studio/mcp/restart", post(api::mcp::restart))
         .route("/api/studio/mcp/tools", get(api::mcp::tools))
         .route("/api/studio/mcp/call", post(api::mcp::call))
+        .route("/tool-media/{file}", get(api::mcp::media_file))
         .route("/api/studio/mcp/resources", post(api::mcp::resources))
         .route("/api/studio/mcp/resource", post(api::mcp::resource))
         .route("/api/studio/providers", get(api::providers::list).post(api::providers::upsert).delete(api::providers::remove))
@@ -930,6 +938,7 @@ pub fn serve(
     let Built { state, router, worker_rx, metrics, jump_forward } = build(&runtime, tokenizer, config)?;
     runtime.set_jump_forward(jump_forward);
     let ready = state.ready.clone();
+    let exit_signal = state.exit_signal.clone();
     let context = state.http.clone();
     api::studio_ops::spawn_idle_unload(state.metrics.clone());
     let scheduler_state = Arc::downgrade(&state);
@@ -978,7 +987,7 @@ pub fn serve(
                 ready.store(true, Ordering::Relaxed);
                 api::schedule::start(scheduler_state, tokio::runtime::Handle::current());
                 // the router (and with it the sender of the worker channel) lives until the last connection is gone
-                http::serve(listener, router, context, ready.clone(), shutdown_signal(shutdown_rx)).await
+                http::serve(listener, router, context, ready.clone(), shutdown_signal(shutdown_rx, exit_signal)).await
             })
         })
         .map_err(|e| format!("cannot start HTTP thread: {e}"))?;
@@ -1024,8 +1033,9 @@ fn listen_address(host: &str, port: u16) -> Result<SocketAddr, String> {
         .ok_or_else(|| format!("invalid listen address: {host}"))
 }
 
-/// Completes on the first SIGINT/SIGTERM (or when the worker has stopped); a second SIGINT ends the process at once.
-async fn shutdown_signal(mut shutdown: tokio::sync::oneshot::Receiver<()>) {
+/// Completes on the first SIGINT/SIGTERM (or when the worker has stopped, or `POST /admin/exit`
+/// fires `exit`); a second SIGINT ends the process at once.
+async fn shutdown_signal(mut shutdown: tokio::sync::oneshot::Receiver<()>, exit: Arc<tokio::sync::Notify>) {
     #[cfg(unix)]
     {
         let mut terminate =
@@ -1035,6 +1045,7 @@ async fn shutdown_signal(mut shutdown: tokio::sync::oneshot::Receiver<()>) {
             _ = &mut shutdown => return,
             _ = tokio::signal::ctrl_c() => {},
             _ = terminate.recv() => {},
+            _ = exit.notified() => {},
         }
     }
     #[cfg(windows)]
@@ -1050,12 +1061,14 @@ async fn shutdown_signal(mut shutdown: tokio::sync::oneshot::Receiver<()>) {
             _ = brk.recv() => {},
             _ = close.recv() => {},
             _ = system.recv() => {},
+            _ = exit.notified() => {},
         }
     }
     #[cfg(not(any(unix, windows)))]
     tokio::select! {
         _ = &mut shutdown => return,
         _ = tokio::signal::ctrl_c() => {},
+        _ = exit.notified() => {},
     }
     api::mcp::shutdown();
     api::agent_browser::shutdown().await;
@@ -2380,6 +2393,17 @@ async fn admin_undrain(State(state): State<Arc<AppState>>) -> Response {
     state.draining.store(false, Ordering::Relaxed);
     tracing::info!("draining cancelled");
     Json(json!({"draining": false})).into_response()
+}
+
+/// `POST /admin/exit`: stop the server (after this reply). For the engine-management MCP
+/// tool's confirmed `fllm_stop`; the route is admin-only like the other `/admin/*` routes.
+/// It fires the same shutdown signal as SIGTERM, so requests in flight finish within
+/// `--shutdown-grace` and the caches are flushed before the process ends.
+async fn admin_exit(State(state): State<Arc<AppState>>) -> Response {
+    tracing::info!("exit requested over /admin/exit");
+    // notify_one stores a permit: the shutdown fires even if its waiter has not polled yet
+    state.exit_signal.notify_one();
+    Json(json!({"status": "exiting"})).into_response()
 }
 
 /// `GET /admin/cache`: what the output cache holds and how often it was used.

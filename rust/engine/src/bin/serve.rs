@@ -91,6 +91,7 @@ fn usage(error: &str) -> ! {
     eprintln!("{}", fllm_engine::server::options::USAGE);
     eprintln!("       adapters/draft: --lora FILE --lora-scaled FILE SCALE --draft-model FILE --draft-tokens N");
     eprintln!("       Rust encoder: --model BERT.gguf --embeddings [--pooling cls|mean|last]");
+    eprintln!("       Extraction: --model fastino/gliner2-base-v1 (GLiNER2 span checkpoint; serves POST /v1/extract and /v1/systemone)");
     eprintln!("       vision: --mmproj FILE | --no-vision | --max-image-pixels N | --limit-mm-per-prompt N | --vision-concurrency N");
     process::exit(if error.is_empty() { 0 } else { 2 })
 }
@@ -1152,6 +1153,63 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         None if env::var_os("FLLM_STUDIO").is_some() => return Err("--model is required".into()),
         None => usage("--model is required"),
     };
+    // GLiNER2 span extraction checkpoints (Hub repo id or local directory) are loaded
+    // directly from safetensors and served by the extraction server. The kind is
+    // decided from config.json (extraction::reference_kind, the same place the
+    // import path classifies repositories); anything else takes the ordinary
+    // import path below unchanged.
+    {
+        let reference = model_path.clone();
+        let local_dir = std::path::Path::new(&reference);
+        let is_extraction = fllm_engine::extraction::reference_kind(&reference, hub_revision.as_deref(), hub_offline)
+            .map(|k| k == fllm_engine::extraction::Kind::Extraction)
+            .unwrap_or(false)
+            || fllm_engine::extraction::is_extraction_dir(local_dir);
+        if is_extraction {
+            if draft_model.is_some() || !lora_paths.is_empty() || speculative_lookup > 0 || speculative_mtp {
+                return Err("draft models, LoRA and speculative decoding do not apply to extraction models".into());
+            }
+            if diffusion_mode.is_some() || diffusion_max_passes.is_some() || diffusion_threshold.is_some() {
+                return Err("the diffusion options do not apply to extraction models".into());
+            }
+            if let Some(ref cores) = pin_cores {
+                pin_threads_to_cores(cores);
+            }
+            let mut model = fllm_engine::extraction::load(&reference, threads.max(1) as usize, hub_revision.as_deref(), hub_offline)?;
+            model.encoder.set_device(&device)?;
+            let inferred = if local_dir.is_dir() {
+                local_dir.file_name().and_then(|n| n.to_str()).unwrap_or("gliner2").to_owned()
+            } else {
+                reference.rsplit('/').next().unwrap_or(&reference).to_owned()
+            };
+            tracing::info!(
+                "GLiNER2 span extraction model (CPU): {} dimensions, {} token context, counting={}, max_width={}",
+                model.hidden, model.context, model.counting_layer, model.max_width
+            );
+            return fllm_engine::extraction::server::serve(
+                model,
+                ServerConfig {
+                    host,
+                    port,
+                    model_name: model_name.unwrap_or(inferred),
+                    http,
+                    facts: Default::default(),
+                    default_temperature,
+                    default_top_p,
+                    default_top_k,
+                    sampling_defaults: Default::default(),
+                    tool_parser: None,
+                    reasoning_parser: None,
+                    jump_forward: false,
+                    slot_save_path: None,
+                    diffusion_mode: None,
+                    diffusion_max_passes: None,
+                    diffusion_threshold: None,
+                },
+            )
+            .map_err(Into::into);
+        }
+    }
     // `--device cuda:0,vulkan:1,cpu`: the model is split over these devices; `device` names the first one for everything that is not split
     let multi_devices: Option<Vec<(String, usize)>> = if fllm_engine::devices::is_list(&device) {
         let list = fllm_engine::devices::parse_device_list(&device).unwrap_or_else(|e| usage(&e));

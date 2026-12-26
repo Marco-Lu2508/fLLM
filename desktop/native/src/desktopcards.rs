@@ -45,6 +45,9 @@ pub struct DesktopPane {
     pub release: Option<crate::updates::Release>,
     /// The unpacked new version that waits for the restart.
     pub stage: Option<std::path::PathBuf>,
+    /// The pending update this version replaced (shown with its *Roll back* button for this
+    /// run; the next healthy start keeps the update by itself).
+    pub pending: Option<crate::selfupdate::Pending>,
     /// What the engine says of its build (`build_info`), for the kind of bundle an update fetches.
     pub build_info: String,
 }
@@ -75,13 +78,21 @@ pub enum DkMsg {
     UpdateEvent(UpdEvent),
     /// *Restart to update*.
     UpdateRestart,
+    /// *Roll back* (the previous version is in place again, then the app restarts).
+    Rollback,
+    /// *Keep this version* (the previous files of a pending update go).
+    KeepVersion,
     UpdateOpen,
     UpdateAuto(bool),
 }
 
 impl DesktopPane {
     pub fn load(file: &Path) -> DesktopPane {
-        DesktopPane { s: Desktop::load(file), file: file.to_path_buf(), ..Default::default() }
+        let mut pane = DesktopPane { s: Desktop::load(file), file: file.to_path_buf(), ..Default::default() };
+        if let Some(install) = pane.install_dir() {
+            pane.pending = crate::selfupdate::pending(&install);
+        }
+        pane
     }
 
     /// Looks at the start at sign-in (`refresh` of the page).
@@ -92,6 +103,12 @@ impl DesktopPane {
     /// Where the new versions are unpacked.
     pub fn stage_root(&self) -> std::path::PathBuf {
         self.file.with_file_name("update")
+    }
+
+    /// The folder that holds an update's journal (`selfupdate::install_folder`: beside a
+    /// macOS bundle, the exe's folder elsewhere -- the one place every caller asks).
+    pub fn install_dir(&self) -> Option<std::path::PathBuf> {
+        std::env::current_exe().ok().map(|p| crate::selfupdate::install_folder(&p))
     }
 
     /// The build of this installation: the marker of its bundle, else what the engine says.
@@ -250,6 +267,19 @@ impl DesktopPane {
                 Task::none()
             }
             DkMsg::UpdateRestart => Task::done(Message::UpdateInstall),
+            DkMsg::Rollback => Task::done(Message::UpdateRollback),
+            DkMsg::KeepVersion => {
+                if let Some(install) = self.install_dir() {
+                    if crate::selfupdate::pending(&install).is_some() {
+                        if let Err(e) = crate::selfupdate::commit(&install) {
+                            self.update = crate::updates::State::Failed(e);
+                            return Task::none();
+                        }
+                    }
+                }
+                self.pending = None;
+                Task::none()
+            }
             DkMsg::UpdateOpen => {
                 if let Some(r) = &self.release {
                     crate::app::open_link(&r.url);
@@ -325,6 +355,21 @@ pub fn view<'a>(t: Tokens, pane: &'a DesktopPane, log_folder: String) -> Element
     if ready {
         update_actions = update_actions.push(button(text("Restart to update").size(12)).on_press(Message::Dk(DkMsg::UpdateRestart)).padding([4, 10]).style(theme::primary_button(t)));
     }
+    if pane.pending.is_some() {
+        update_actions = update_actions
+            .push(
+                button(text("Roll back").size(12))
+                    .on_press(Message::Dk(DkMsg::Rollback))
+                    .padding([4, 10])
+                    .style(theme::secondary_button(t)),
+            )
+            .push(
+                button(text("Keep this version").size(12))
+                    .on_press(Message::Dk(DkMsg::KeepVersion))
+                    .padding([4, 10])
+                    .style(theme::ghost_button(t)),
+            );
+    }
     if pane.release.is_some() && !ready {
         update_actions = update_actions.push(button(text("Open the download page").size(12)).on_press(Message::Dk(DkMsg::UpdateOpen)).padding([4, 10]).style(theme::ghost_button(t)));
     }
@@ -336,7 +381,7 @@ pub fn view<'a>(t: Tokens, pane: &'a DesktopPane, log_folder: String) -> Element
         item(t, HOTKEY_TITLE, HOTKEY_TEXT.into(), hotkey.into()),
         item(t, VARIANT_TITLE, VARIANT_TEXT.into(), variants),
         item(t, LOG_TITLE, log_folder, button(text("Open log folder").size(12)).on_press(Message::Dk(DkMsg::Logs)).padding([4, 10]).style(theme::secondary_button(t)).into()),
-        item(t, UPDATE_TITLE, pane.update.line(env!("CARGO_PKG_VERSION"), tag), update_actions),
+        item(t, UPDATE_TITLE, crate::updates::update_line(&pane.update, env!("CARGO_PKG_VERSION"), tag, pane.pending.as_ref()), update_actions),
         item(t, BUILD_TITLE, format!("{} Updates fetch the bundle of this build.", pane.variant().label()), Space::new().into()),
         item(t, UPDATE_AUTO_TITLE, UPDATE_AUTO_TEXT.into(), checkbox(pane.s.check_updates).on_toggle(|on| Message::Dk(DkMsg::UpdateAuto(on))).into()),
         item(t, SERVER_TITLE, SERVER_TEXT.into(), button(text("Restart server").size(12)).on_press(Message::RestartServer).padding([4, 10]).style(theme::secondary_button(t)).into()),

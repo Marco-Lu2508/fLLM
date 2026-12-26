@@ -133,6 +133,36 @@ fn check(label: &str, gguf: &Path, vocab: i64) {
     assert_eq!(serve(&mut rt, std::slice::from_ref(&a), 14).remove(0), want_a, "{label}: after the concurrent ones");
 }
 
+/// The probabilities of the first token of an answer: the chosen token and the ten best, with their log-probabilities.
+fn first_logprobs(rt: &mut InferenceRuntime, p: &[i64]) -> Vec<(i64, f64)> {
+    let params = SamplingParams { ignore_eos: true, logprobs: Some(10), ..Default::default() };
+    rt.submit_with_sampling("p".into(), p.to_vec(), 1, params).unwrap();
+    for _ in 0..1_000 {
+        if let Some(e) = rt.step().unwrap().into_iter().next() {
+            let l = e.logprobs.expect("log-probabilities were asked for");
+            return std::iter::once((e.token_id, l.logprob)).chain(l.top.iter().map(|&(t, v)| (i64::from(t), v))).collect();
+        }
+    }
+    panic!("no progress");
+}
+
+/// With the default settings a prompt that continues from a checkpoint has the probabilities of a full read, not only the same
+/// best token: small models hide a rounded state behind an unchanged argmax.
+#[test]
+fn a_restored_state_gives_the_probabilities_of_a_full_read() {
+    for (label, arch) in [("probs-q35", Arch::Qwen35), ("probs-rwkv7", Arch::Rwkv7)] {
+        let gguf = tiny(label, arch);
+        let p = prompt(1, 70, 100);
+        let mut rt = runtime(&gguf);
+        let full = first_logprobs(&mut rt, &p);
+        let restored = first_logprobs(&mut rt, &p);
+        assert_eq!(states(&rt).0, 1, "{label}: the second prompt was read from the checkpoint");
+        for (a, b) in full.iter().zip(&restored) {
+            assert!(a.0 == b.0 && (a.1 - b.1).abs() < 1e-6, "{label}: full read {full:?}, restored {restored:?}");
+        }
+    }
+}
+
 fn tiny(label: &str, arch: Arch) -> PathBuf {
     build_gguf(&scratch(label), arch, Encoding::F32, 0x1234_5678_9abc_def1)
 }

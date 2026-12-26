@@ -9,10 +9,12 @@ use std::collections::{BTreeSet, HashMap};
 use std::io::{BufRead, Write};
 
 pub const HELP: &str = "usage: fllm-rs mcp-server [--folder DIR] [--url http://127.0.0.1:8000] [--api-key KEY]
-                      [--allow-edit] [--allow-command] [--allow-network] [--allow-memory] [--yes] [--no-agent]
+                      [--allow-edit] [--allow-command] [--allow-network] [--allow-memory] [--allow-engine] [--yes] [--no-agent]
 Speaks MCP (JSON-RPC, one message per line) on standard input and output. Tools: the agent tools of a running fllm-rs server
-(read_file, grep, edit_file, bash ...; only those whose kind of action is allowed) and `fllm_agent`, which runs the whole coding
-agent on a task with the local model and returns its report (switch it off with --no-agent).
+(read_file, grep, edit_file, bash ...; only those whose kind of action is allowed), `fllm_agent`, which runs the whole coding
+agent on a task with the local model and returns its report (switch it off with --no-agent), and -- with --allow-engine --
+the engine tools (fllm_status, fllm_devices, fllm_models, fllm_plan, fllm_logs, fllm_benchmark, fllm_connect_info and the
+plan-first fllm_install, fllm_load, fllm_unload, fllm_stop).
 Register it in an MCP client, for example: claude mcp add fllm -- fllm-rs mcp-server --folder /path/to/project --allow-edit
 Reading and searching is always allowed; deny rules of permissions.json apply; an ask rule cannot be answered here and refuses.";
 
@@ -24,6 +26,9 @@ pub struct McpServer<'a> {
     pub allow: BTreeSet<String>,
     pub rules: Rules,
     pub agent: Option<AgentRunner<'a>>,
+    /// The engine-management tools (`--allow-engine`, off by default): a second HTTP
+    /// connection, so the loop does not borrow the one the agent tools use.
+    pub engine: Option<crate::mcp_engine::Engine>,
     tools: Vec<Value>,
     categories: HashMap<String, String>,
 }
@@ -44,7 +49,7 @@ fn text_result(text: &str, is_error: bool) -> Value {
 
 impl<'a> McpServer<'a> {
     pub fn new(backend: &'a mut dyn Backend, allow: BTreeSet<String>, rules: Rules, agent: Option<AgentRunner<'a>>) -> Self {
-        Self { backend, allow, rules, agent, tools: Vec::new(), categories: HashMap::new() }
+        Self { backend, allow, rules, agent, engine: None, tools: Vec::new(), categories: HashMap::new() }
     }
 
     fn load_tools(&mut self) -> Result<(), String> {
@@ -84,10 +89,22 @@ impl<'a> McpServer<'a> {
                 "annotations": {"readOnlyHint": !(self.allow.contains("edit") || self.allow.contains("command")), "destructiveHint": self.allow.contains("edit") || self.allow.contains("command"), "openWorldHint": self.allow.contains("network")},
             }));
         }
+        if self.engine.is_some() {
+            list.extend(crate::mcp_engine::tool_list());
+        }
         Ok(json!({"tools": list}))
     }
 
     pub fn call_tool(&mut self, name: &str, args: &Value) -> Value {
+        if crate::mcp_engine::READ_TOOLS.contains(&name) || matches!(name, "fllm_install" | "fllm_load" | "fllm_unload" | "fllm_stop") {
+            return match self.engine.as_mut() {
+                Some(engine) => match engine.call(name, args) {
+                    Ok(text) => text_result(&text, false),
+                    Err(e) => text_result(&e, true),
+                },
+                None => text_result(&format!("'{name}' needs the engine tools, which this server was not started with (--allow-engine)"), true),
+            };
+        }
         if name == "fllm_agent" {
             let Some(task) = args["task"].as_str().filter(|t| !t.trim().is_empty()) else { return text_result("the argument 'task' is missing", true) };
             let steps = args["max_steps"].as_u64().unwrap_or(30).clamp(1, 100) as usize;
@@ -119,9 +136,29 @@ impl<'a> McpServer<'a> {
         }
     }
 
-    /// One incoming message; `None` for notifications (no answer).
+    /// Records a cancelled request id in the engine tools' cancel set (the benchmark child
+    /// polls it). Without engine tools there is nothing to cancel.
+    fn note_cancelled(&mut self, request_id: i64) {
+        if let Some(engine) = self.engine.as_mut() {
+            engine.cancelled.lock().unwrap_or_else(|e| e.into_inner()).insert(request_id);
+        }
+    }
+
+    /// One incoming message; `None` for notifications (no answer). A
+    /// `notifications/cancelled` names the request id for the engine tools' cancel set;
+    /// it needs no answer.
     pub fn handle(&mut self, request: &Value) -> Option<Value> {
+        if request["method"] == "notifications/cancelled" {
+            self.note_cancelled(request["params"]["requestId"].as_i64().unwrap_or(-1));
+            return None;
+        }
         let id = request.get("id")?.clone();
+        // the running call, for the benchmark child's cancel watch
+        if request["method"] == "tools/call" {
+            if let Some(engine) = self.engine.as_mut() {
+                *engine.current.lock().unwrap_or_else(|e| e.into_inner()) = id.as_i64().unwrap_or(-1);
+            }
+        }
         let method = request["method"].as_str().unwrap_or("");
         Some(match method {
             "initialize" => {
@@ -147,24 +184,128 @@ impl<'a> McpServer<'a> {
 }
 
 /// Reads lines from `input` and writes the answers to `output` until the input ends.
-pub fn serve(server: &mut McpServer, input: &mut dyn BufRead, output: &mut dyn Write) -> std::io::Result<()> {
-    let mut line = String::new();
-    while input.read_line(&mut line)? > 0 {
-        let text = line.trim().to_owned();
-        line.clear();
+///
+/// The lines are read on a helper thread. While a tool call runs (`handle` is busy), a
+/// second thread drains that channel: a `notifications/cancelled` for the running call is
+/// recorded in the engine tools' cancel set at once (the benchmark child polls it and ends
+/// its group), a client that leaves (the channel disconnects) records the running id as
+/// cancelled, and every other line read ahead waits for the next loop iteration. A cancel
+/// therefore ends a long child job promptly instead of after it finishes.
+pub fn serve<R: BufRead + Send + 'static>(server: &mut McpServer, input: R, output: &mut dyn Write) -> std::io::Result<()> {
+    use std::sync::mpsc;
+    let (tx, rx) = mpsc::sync_channel::<String>(2);
+    let rx = std::sync::Arc::new(std::sync::Mutex::new(rx));
+    let mut input = input;
+    let reader = std::thread::spawn(move || {
+        let mut line = String::new();
+        while input.read_line(&mut line).unwrap_or(0) > 0 {
+            if tx.send(line.clone()).is_err() {
+                break;
+            }
+            line.clear();
+        }
+    });
+    // lines read ahead while a call ran; they are handled before the channel is read again
+    let mut ahead: Vec<String> = Vec::new();
+    loop {
+        let text = if !ahead.is_empty() {
+            ahead.remove(0)
+        } else {
+            match rx.lock().unwrap_or_else(|e| e.into_inner()).recv() {
+                Ok(line) => line,
+                Err(_) => break,
+            }
+        };
+        let text = text.trim().to_owned();
         if text.is_empty() {
             continue;
         }
+        // While this call runs, a watcher thread drains the channel: a
+        // `notifications/cancelled` for the running call lands in the engine tools' cancel
+        // set at once (the benchmark child polls it), and a disconnect (the client left)
+        // cancels the running call the same way. Lines read ahead wait in `ahead`.
+        let (stop_tx, stop_rx) = mpsc::channel::<()>();
+        let watch_rx = rx.clone();
+        let engine = server.engine.as_ref().map(|e| (e.cancelled.clone(), e.current.clone()));
+        let watcher = std::thread::spawn(move || {
+            let mut pending: Vec<String> = Vec::new();
+            let mut left = false;
+            loop {
+                let received = watch_rx.lock().unwrap_or_else(|e| e.into_inner()).recv_timeout(std::time::Duration::from_millis(25));
+                match received {
+                    Ok(line) => {
+                        // a cancel for the running call lands in the set at once: the child
+                        // polls it while the call is still running
+                        if let Some((cancelled, _current)) = &engine {
+                            if let Ok(request) = serde_json::from_str::<Value>(line.trim()) {
+                                let items: Vec<&Value> = match &request {
+                                    Value::Array(items) => items.iter().collect(),
+                                    other => vec![other],
+                                };
+                                for r in items {
+                                    if r["method"] == "notifications/cancelled" {
+                                        if let Some(rid) = r["params"]["requestId"].as_i64() {
+                                            cancelled.lock().unwrap_or_else(|e| e.into_inner()).insert(rid);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        pending.push(line);
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        left = true;
+                        break;
+                    }
+                }
+                if stop_rx.try_recv().is_ok() {
+                    break;
+                }
+            }
+            if left {
+                if let Some((cancelled, current)) = &engine {
+                    let rid = *current.lock().unwrap_or_else(|e| e.into_inner());
+                    if rid >= 0 {
+                        cancelled.lock().unwrap_or_else(|e| e.into_inner()).insert(rid);
+                    }
+                }
+            }
+            (pending, left)
+        });
         let reply = match serde_json::from_str::<Value>(&text) {
             Ok(request) if request.is_array() => Some(json!(request.as_array().into_iter().flatten().filter_map(|r| server.handle(r)).collect::<Vec<_>>())),
             Ok(request) => server.handle(&request),
             Err(_) => Some(rpc_error(&Value::Null, -32700, "parse error")),
         };
+        let _ = stop_tx.send(());
+        let (lines, left) = watcher.join().unwrap_or_default();
+        // cancels read ahead are applied now (the set is also read by the running child,
+        // which is what makes the cancel prompt; this application covers the case where
+        // the child already ended)
+        for line in &lines {
+            if let Ok(request) = serde_json::from_str::<Value>(line.trim()) {
+                let items: Vec<&Value> = match &request {
+                    Value::Array(items) => items.iter().collect(),
+                    other => vec![other],
+                };
+                for r in items {
+                    if r["method"] == "notifications/cancelled" {
+                        server.note_cancelled(r["params"]["requestId"].as_i64().unwrap_or(-1));
+                    }
+                }
+            }
+        }
+        ahead.extend(lines);
         if let Some(reply) = reply {
             writeln!(output, "{reply}")?;
             output.flush()?;
         }
+        if left && ahead.is_empty() {
+            break;
+        }
     }
+    let _ = reader.join();
     Ok(())
 }
 
@@ -178,6 +319,7 @@ pub fn run(args: &[String]) -> Result<i32, String> {
     let mut url = "http://127.0.0.1:8000".to_owned();
     let mut key = std::env::var("FLLM_API_KEY").ok().filter(|k| !k.is_empty());
     let mut no_agent = false;
+    let mut allow_engine = false;
     let mut i = 0;
     while i < args.len() {
         let next = |i: &mut usize| -> Result<String, String> {
@@ -201,6 +343,7 @@ pub fn run(args: &[String]) -> Result<i32, String> {
                 allow.insert("memory".into());
             }
             "--yes" | "-y" => allow.extend(["edit", "command", "network", "memory"].map(str::to_owned)),
+            "--allow-engine" => allow_engine = true,
             "--no-agent" => no_agent = true,
             other => return Err(format!("unknown mcp-server option: {other}")),
         }
@@ -213,7 +356,7 @@ pub fn run(args: &[String]) -> Result<i32, String> {
     http.set_folder(&folder_text)?;
 
     // the agent tool: a second connection, so the loop does not borrow the one the plain tools use
-    let mut agent_http = agent_cli::HttpBackend::new(&url, key)?;
+    let mut agent_http = agent_cli::HttpBackend::new(&url, key.clone())?;
     let (allow_for_agent, rules_for_agent, folder_for_agent) = (allow.clone(), rules.clone(), folder_text.clone());
     let mut run_agent = move |task: &str, steps: usize| -> Result<String, String> {
         let (model, context) = agent_http.model_info()?;
@@ -225,9 +368,14 @@ pub fn run(args: &[String]) -> Result<i32, String> {
     };
     let agent: Option<AgentRunner> = if no_agent { None } else { Some(&mut run_agent) };
     let mut server = McpServer::new(&mut http, allow, rules, agent);
-    let stdin = std::io::stdin();
+    if allow_engine {
+        // a third connection for the engine tools (the agent tool above keeps its own)
+        let engine_http = agent_cli::HttpBackend::new(&url, key.clone())?;
+        server.engine = Some(crate::mcp_engine::Engine::new(engine_http, url.clone()));
+    }
+    let stdin = std::io::BufReader::new(std::io::stdin());
     let stdout = std::io::stdout();
-    serve(&mut server, &mut stdin.lock(), &mut stdout.lock()).map_err(|e| e.to_string())?;
+    serve(&mut server, stdin, &mut stdout.lock()).map_err(|e| e.to_string())?;
     Ok(0)
 }
 
@@ -304,7 +452,7 @@ mod tests {
         let mut server = McpServer::new(&mut fake, BTreeSet::from(["read".to_owned()]), Rules::default(), None);
         let input = "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"ping\"}\nnot json\n\n{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n[{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"ping\"}]\n";
         let mut out = Vec::new();
-        serve(&mut server, &mut input.as_bytes(), &mut out).unwrap();
+        serve(&mut server, input.as_bytes(), &mut out).unwrap();
         let lines: Vec<Value> = String::from_utf8(out).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
         assert_eq!(lines.len(), 3);
         assert_eq!(lines[0]["id"], 7);

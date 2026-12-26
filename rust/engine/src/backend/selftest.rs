@@ -8483,6 +8483,8 @@ broken line
     /// every device too. The groups here are the cheap ones.
     #[test]
     fn the_checks_hold_for_the_cpu_backend_moe_layers() {
+        // other tests change the expert layout of the CPU backend (`PROBE_MODE`) under this lock
+        let _g = crate::gpu_expert_cache::test_lock();
         let cpu = CpuBackend::new();
         let filter = Filter::parse(Some("moe"), Some("q4_k")).unwrap();
         let mut t = Tester::new(&cpu, &filter, "exact");
@@ -8540,6 +8542,8 @@ mod extra_group_tests {
     /// A backend without a fast pass meets the sampling, host and moe groups in its only pass; one with a fast pass does not meet them twice.
     #[test]
     fn extra_groups_run_where_no_fast_pass_follows() {
+        // other tests change the expert layout of the CPU backend (`PROBE_MODE`) under this lock
+        let _g = crate::gpu_expert_cache::test_lock();
         let cpu = CpuBackend::new();
         let filter = Filter::parse(Some("sampling,host,moe"), None).unwrap();
         let mut single = Tester::new(&cpu, &filter, "exact");
@@ -8566,6 +8570,8 @@ mod extra_group_tests {
     /// the f64 reference, the random weights and the shapes of the checks are right before they are run on a GPU.
     #[test]
     fn block_wise_fp8_checks_pass_on_the_cpu_backend() {
+        // other tests change the expert layout of the CPU backend (`PROBE_MODE`) under this lock
+        let _g = crate::gpu_expert_cache::test_lock();
         let cpu = CpuBackend::new();
         let filter = Filter::parse(Some("linear,moe"), Some("fp8b")).unwrap();
         let mut t = Tester::new(&cpu, &filter, "exact");
