@@ -238,6 +238,18 @@ impl<'a> IncrementalPieceDecoder<'a> {
                 return Ok(String::new());
             }
             self.prefix_done = true;
+            // The chunk that completed the prefix also carried the first
+            // transcript characters (e.g. `<asr_text>Concord` as one
+            // token's text) or the whole prefix flush: emit only what
+            // follows the marker, never the marker itself.
+            let (_, text) = parse_output(&self.raw_shown, self.forced.as_deref());
+            let text = text.trim_end_matches('\u{FFFD}');
+            if let Some(delta) = text.strip_prefix(self.visible.as_str()) {
+                let delta = delta.to_owned();
+                self.visible = text.to_owned();
+                return Ok(delta);
+            }
+            return Ok(String::new());
         }
         let (_, text) = parse_output(&self.raw_shown, self.forced.as_deref());
         let text = text.trim_end_matches('\u{FFFD}');

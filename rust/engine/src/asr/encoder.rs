@@ -257,45 +257,32 @@ fn conv_dims(w: &Tensor) -> Option<(usize, usize)> {
 
 fn load_conv(mapping: &MappedGguf, base: &str, out_ch: usize, in_ch: usize) -> Result<(Vec<f32>, Vec<f32>), String> {
     let w = Tensor::load(mapping, &format!("{base}.weight"))?;
-    // Two stored layouts, both read element by element (the converter's
-    // flattening and a raw mmproj do not agree on the flat order, so the
-    // shape decides the reading):
-    // - `[3, 3, in, out]` (a raw mmproj, GGUF order): element (kh, kw, ic, oc)
-    //   at `((kh*3 + kw)*in + ic)*out + oc`, written to checkpoint order
-    //   `[oc][ic][kh][kw]`.
-    // - `[in*9, out]` (this engine's converter): the checkpoint payload
-    //   `[oc][ic][kh][kw]` copied verbatim, flat index
-    //   `(oc*in + ic)*9 + kh*3 + kw`, which is already the im2col order.
+    // Both stored layouts carry the payload in checkpoint order
+    // `[oc][ic][kh][kw]`, which is the im2col order, so the data passes
+    // through unchanged in both cases:
+    // - `[in*9, out]` (this engine's converter): payload copied verbatim.
+    // - `[3, 3, in, out]` (a raw mmproj): GGUF dimensions are stored
+    //   innermost-first (ne = [kw, kh, in, out]), so the flat file index
+    //   of (oc, ic, kh, kw) is `((oc*in + ic)*3 + kh)*3 + kw` -- exactly
+    //   the checkpoint order. (An earlier reading that took the output
+    //   channel as the fastest axis permuted the kernel and transcribed
+    //   audio as the wrong language; the real ggml-org mmproj settles
+    //   this: its dims are [3, 3, in, out] with type F16.)
     let want = out_ch * in_ch * 9;
     if w.data.len() != want {
         return Err(format!("invalid conv size for {base}: {} elements, expected {want}", w.data.len()));
     }
-    let flat = if w.shape == [3, 3, in_ch, out_ch] {
-        // GGUF flat index: ((kh*3 + kw)*in_ch + ic)*out_ch + oc.
-        let mut f = vec![0.0f32; want];
-        for oc in 0..out_ch {
-            for ic in 0..in_ch {
-                for kh in 0..3 {
-                    for kw in 0..3 {
-                        let gguf_idx = ((kh * 3 + kw) * in_ch + ic) * out_ch + oc;
-                        f[((oc * in_ch + ic) * 3 + kh) * 3 + kw] = w.data[gguf_idx];
-                    }
-                }
-            }
-        }
-        f
-    } else if w.shape == [in_ch * 9, out_ch] {
-        // Converter layout `[rest, out]` with the checkpoint payload copied
-        // verbatim: flat index `(oc * in_ch + ic) * 9 + kh * 3 + kw` over
-        // `[out][in][kh][kw]`, which is already the order `conv2d_gelu`
-        // reads, so the data passes through unchanged.
+    let flat = if w.shape == [3, 3, in_ch, out_ch] || w.shape == [in_ch * 9, out_ch] {
         w.data.clone()
     } else {
         return Err(format!("invalid conv shape for {base}: {:?}, expected [3, 3, {in_ch}, {out_ch}] or [{}, {out_ch}]", w.shape, in_ch * 9));
     };
     let b = Tensor::load(mapping, &format!("{base}.bias"))?;
-    if b.shape != [out_ch] {
-        return Err(format!("invalid conv bias shape for {base}"));
+    // The converter stores `[out]`; the real mmproj stores `[1, 1, out]`
+    // (verified on ggml-org/Qwen3-ASR-0.6B-GGUF). Only the element count
+    // and order matter.
+    if b.data.len() != out_ch {
+        return Err(format!("invalid conv bias size for {base}: {} elements, expected {out_ch}", b.data.len()));
     }
     Ok((flat, b.data))
 }
@@ -315,14 +302,12 @@ struct TowerParts {
 
 fn make_conv(weight: Vec<f32>, bias: Vec<f32>, out_ch: usize, in_ch: usize) -> Result<Conv3x3, String> {
     let cols = in_ch * 9;
-    // `Linear::from_parts` expects the GGUF matrix shape [cols, rows] with
-    // the payload in row-major `[rows][cols]` order, which is exactly the
-    // im2col `[out][in*9]` order `load_conv` produces.
-    // The payload `Linear` reads row by row (both the packed float
-    // kernels and the scalar path) is [rows][cols] row-major: output row
-    // o is weight[o*cols..(o+1)*cols]. The im2col matrix is already in
-    // that order, so the payload passes through unchanged; the tensor
-    // shape [cols, rows] is the GGUF declaration of the same matrix.
+    // `weight` is the im2col matrix [out][in*9]: output row o is the
+    // kernel of output channel o, read by `Linear` (fast float kernels
+    // and scalar fallback alike) as payload row o. The tensor shape
+    // [cols, rows] is the GGUF declaration of that same matrix. (Measured:
+    // fast path, scalar path and a hand dot all agree on this order;
+    // transposing the payload transposes every kernel.)
     let tensor = Tensor { shape: vec![cols, out_ch], data: weight };
     let mut proj = Linear::from_parts(tensor, out_ch, cols, Some(bias))?;
     proj.enable_fast_cpu();
@@ -429,8 +414,12 @@ impl Qwen3AsrEncoder {
         let u = |key: &str| -> Result<usize, String> {
             meta.get(key).and_then(Value::as_u64).map(|n| n as usize).filter(|&n| n > 0).ok_or_else(|| format!("mmproj has no usable {key}"))
         };
-        if meta.get("clip.projector_type").and_then(Value::as_str) != Some("qwen3a") {
-            return Err(format!("not a Qwen3-ASR mmproj file: clip.projector_type is {:?}, expected \"qwen3a\"", meta.get("clip.projector_type")));
+        // The real ggml-org mmproj stores `clip.audio.projector_type =
+        // "qwen3a"` (verified on the file); accept `clip.projector_type`
+        // too so a file written either way loads.
+        let projector_type = meta.get("clip.audio.projector_type").or_else(|| meta.get("clip.projector_type"));
+        if projector_type.and_then(Value::as_str) != Some("qwen3a") {
+            return Err(format!("not a Qwen3-ASR mmproj file: clip.audio.projector_type is {:?}, expected \"qwen3a\"", projector_type));
         }
         // downsample_hidden is the conv output channel count of the file and
         // max_source_positions is the stored position table length; both are
@@ -815,7 +804,17 @@ fn windows_attention_into(out: &mut [f32], q: &[f32], k: &[f32], v: &[f32], hidd
                     kh[j * dim..(j + 1) * dim].copy_from_slice(&k[(start + j) * hidden + off..(start + j) * hidden + off + dim]);
                     vh[j * dim..(j + 1) * dim].copy_from_slice(&v[(start + j) * hidden + off..(start + j) * hidden + off + dim]);
                 }
-                let mut scores = crate::cpu_float::matmul_serial(&qh, &kh, len, dim, len);
+                // scores = qh [len, dim] x kh^T [dim, len]: transpose kh
+                // into [dim, len] rows for the [m,k]x[k,n] kernel. (The
+                // pre-parallel code did this transpose; dropping it
+                // computed qh * kh as if kh were already transposed.)
+                let mut kh_t = vec![0.0f32; dim * len];
+                for r in 0..len {
+                    for c in 0..dim {
+                        kh_t[c * len + r] = kh[r * dim + c];
+                    }
+                }
+                let mut scores = crate::cpu_float::matmul_serial(&qh, &kh_t, len, dim, len);
                 for s in &mut scores {
                     *s *= scale;
                 }
@@ -958,6 +957,45 @@ mod tests {
                     let want = crate::compute::gelu(sum);
                     let have = got[0][oc * of * ot + fy * ot + ty];
                     assert!((have - want).abs() < 1e-5, "oc {oc} fy {fy} ty {ty}: {have} vs {want}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn windows_attention_matches_the_scalar_reference() {
+        // Two windows, two heads, hand-checked against the definition:
+        // softmax(qh kh^T / sqrt(dim)) vh per head and window.
+        let (hidden, heads) = (4usize, 2usize);
+        let dim = hidden / heads;
+        let total = 6usize;
+        let q: Vec<f32> = (0..total * hidden).map(|i| ((i * 7 % 11) as f32 - 5.0) * 0.13).collect();
+        let k: Vec<f32> = (0..total * hidden).map(|i| ((i * 5 % 9) as f32 - 4.0) * 0.17).collect();
+        let v: Vec<f32> = (0..total * hidden).map(|i| ((i * 3 % 7) as f32 - 3.0) * 0.19).collect();
+        let spans = [(0usize, 4usize), (4, 2)];
+        let mut out = vec![0.0f32; total * hidden];
+        windows_attention_into(&mut out, &q, &k, &v, hidden, heads, &spans);
+        let scale = (dim as f32).sqrt().recip();
+        for &(start, len) in &spans {
+            for h in 0..heads {
+                let off = h * dim;
+                for i in 0..len {
+                    let mut scores = vec![0.0f32; len];
+                    for j in 0..len {
+                        let mut s = 0.0f32;
+                        for d in 0..dim {
+                            s += q[(start + i) * hidden + off + d] * k[(start + j) * hidden + off + d];
+                        }
+                        scores[j] = s * scale;
+                    }
+                    let max = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                    let exps: Vec<f32> = scores.iter().map(|s| (s - max).exp()).collect();
+                    let sum: f32 = exps.iter().sum();
+                    for d in 0..dim {
+                        let want: f32 = (0..len).map(|j| exps[j] / sum * v[(start + j) * hidden + off + d]).sum();
+                        let have = out[(start + i) * hidden + off + d];
+                        assert!((have - want).abs() < 1e-5, "start {start} head {h} row {i} d {d}: {have} vs {want}");
+                    }
                 }
             }
         }

@@ -872,11 +872,19 @@ fn has_asr_checkpoint_marker(snapshot: &std::path::Path) -> bool {
         || v.get("thinker_config").and_then(|t| t.get("model_type")).and_then(Value::as_str) == Some("qwen3_asr")
 }
 
-/// The `clip.projector_type` metadata of an mmproj GGUF file, for the serve
-/// tower choice (`qwen3a` selects the Qwen3-ASR audio tower).
+/// The `clip.projector_type` metadata of an mmproj GGUF file (for audio
+/// towers: `clip.audio.projector_type`), for the serve tower choice
+/// (`qwen3a` selects the Qwen3-ASR audio tower).
 pub fn mmproj_projector_type(path: &str) -> Option<String> {
     let mapping = fllm_gguf_probe::MappedGguf::open(path).ok()?;
-    mapping.index().metadata.get("clip.projector_type").and_then(Value::as_str).map(str::to_owned)
+    let meta = &mapping.index().metadata;
+    // Vision mmproj files store `clip.projector_type`; the Qwen3-ASR mmproj
+    // of ggml-org stores `clip.audio.projector_type` next to
+    // `clip.has_audio_encoder`. Both name the same slot.
+    meta.get("clip.projector_type")
+        .or_else(|| meta.get("clip.audio.projector_type"))
+        .and_then(Value::as_str)
+        .map(str::to_owned)
 }
 
 pub(crate) fn resolve_with_session(

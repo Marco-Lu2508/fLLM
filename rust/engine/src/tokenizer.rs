@@ -1627,9 +1627,10 @@ impl<'a> TokenStream<'a> {
     pub fn push(&mut self, id: u32) -> Result<String, String> {
         self.ids.push(id);
         if let Some((_, literal)) = self.keep.iter().find(|(marker, _)| *marker == id) {
-            // Flush the held tail, then the literal; both are emitted.
-            let tail = self.decode_window()?;
-            let tail = tail.trim_end_matches('\u{FFFD}').to_owned();
+            // Flush the held text BEFORE the marker (the window must not
+            // re-emit the marker itself), then the literal.
+            let before = &self.ids[self.checkpoint..self.ids.len() - 1];
+            let tail = self.bundle.decode(before, true)?.trim_end_matches('\u{FFFD}').to_owned();
             self.emitted.push_str(&tail);
             self.emitted.push_str(literal);
             self.checkpoint = self.ids.len();
