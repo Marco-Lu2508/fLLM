@@ -108,3 +108,7 @@ path = "src/bin/serve.rs"
 [[bin]]
 name = "fllm-router"
 path = "src/bin/router.rs"
+
+[[bin]]
+name = "bench-asr"
+path = "src/bin/bench_asr.rs"

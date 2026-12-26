@@ -392,7 +392,9 @@ pub fn transcribe_decoded(tower: &Qwen3AsrEncoder, tokenizer: &TokenizerBundle, 
         return Err("the audio file holds no samples".into());
     }
     let forced: Option<String> = forced_language(options).map(str::to_owned);
+    let vad_timer = crate::asr::profile::span("vad");
     let segments: Vec<Segment> = segment(&audio.samples, &SegmentConfig::default())?;
+    drop(vad_timer);
     let mut pieces: Vec<Piece> = Vec::new();
     let mut prompt_tokens = 0usize;
     let mut audio_tokens = 0usize;
@@ -419,7 +421,9 @@ pub fn transcribe_decoded(tower: &Qwen3AsrEncoder, tokenizer: &TokenizerBundle, 
         audio_tokens += embeddings.len() / tower.cfg.output_dim;
         let this_budget = if budget_left == 0 { usize::MAX } else { budget_left.max(1) };
         let sampling = sampling_for(options);
+        let gen_timer = crate::asr::profile::span("tokens");
         let (ids, logprobs) = gen.generate(&prompt, media, this_budget, sampling, cancel)?;
+        drop(gen_timer);
         completion_tokens += ids.len();
         let raw = decode_output(tokenizer, &ids).map_err(|e| format!("decoding the transcript: {e}"))?;
         let (lang, text) = parse_output(&raw, forced.as_deref());

@@ -129,8 +129,8 @@ Speech recognition runs on Qwen3-ASR (`Qwen/Qwen3-ASR-0.6B`, and the 1.7B size w
   attend inside 104-position windows, and `ln_post` with the `proj1 -> gelu -> proj2` projector
   maps to the decoder hidden size. Sizes come from the checkpoint `audio_config`, so both model
   sizes share the code. Weights load from the `v.hf.*` tensors of a converted file or from a
-  llama.cpp mmproj (`clip.projector_type == "qwen3a"`, token ids resolved from the model's own
-  vocabulary). The text decoder is the ordinary Qwen3 path; the Rust `Linear`/`LayerNorm`
+  llama.cpp mmproj (`clip.audio.projector_type == "qwen3a"` in the ggml-org file, token ids
+  resolved from the model's own vocabulary). The text decoder is the ordinary Qwen3 path; the Rust `Linear`/`LayerNorm`
   kernels run the tower on CPU, and with `--features rust-gpu` its projections can move to the
   card through the same `Backend` operations the vision towers use.
 - Containers decode to the tower's 16 kHz mono input in pure Rust (`rust/engine/src/asr/decode.rs`):
@@ -149,7 +149,9 @@ Speech recognition runs on Qwen3-ASR (`Qwen/Qwen3-ASR-0.6B`, and the 1.7B size w
   the system context.
 - `POST /v1/audio/transcriptions` accepts a multipart `file` (plus the historic JSON base64 and
   raw-body forms), `response_format` `json|text|srt|vtt|verbose_json`, `stream=true` events in
-  the OpenAI shape (`transcript.text.delta`, ending `transcript.text.done` then `[DONE]`),
+  the OpenAI shape (`transcript.text.delta`, ending `transcript.text.done` then `[DONE]`;
+  pieces are prepared at most one ahead and decoded token by token, and a drain sends an
+  error event instead of a cut done event),
   `language`, `prompt`, `temperature` and a token budget clamped to the context; streaming with
   other response formats is a clear 400. The model emits no timestamps of its own, so
   `srt`/`vtt`/`verbose_json` segment times are the VAD cut boundaries, segment ids are
@@ -157,7 +159,12 @@ Speech recognition runs on Qwen3-ASR (`Qwen/Qwen3-ASR-0.6B`, and the 1.7B size w
   `compression_ratio`/`no_speech_prob` are null rather than invented; `timestamp_granularities`
   asking for `word` is a clear 400. Files are capped at 25 MiB; an empty file, a broken
   container and sound with no speech are 400s. A client that leaves stops the work (the cancel
-  flag is set on drop and checked between chunks, layers and tokens). A model without the tower
+  flag is a per-request parameter checked between chunks, convolutions, layers and tokens,
+  and the generation wait selects on it from the first moment, queue wait included). Usage
+  follows the current OpenAI reference (`{"type":"tokens","input_tokens","output_tokens",
+  "total_tokens","input_token_details":{"audio_tokens","text_tokens"}}`), and streamed
+  `logprobs` appear only with `include[]=logprobs`, then only for that delta's own tokens.
+  A model without the tower
   answers 501 naming the missing tower. `POST /v1/audio/translations` answers 501: Qwen3-ASR is
   not trained to translate (measured 2026-12-26 on ten German clips with the language forced to English: four come out in English, six stay in German -- the model transcribes, it does not translate reliably), so the route
   does not promise a translation it cannot give.
@@ -199,19 +206,33 @@ quantized). The tower weights are 186 M parameters (746 MB at F32), read once pe
 recording, not per token, so the tower stays compute-bound while decoding is
 read-bound.
 
-Measured on this machine (release build, 8 threads, the converted F32 file,
-35 English clips from LibriSpeech test-clean totalling 242 s of audio and
-35 German slices totalling 251 s): the server took 703 s for the English set
-(RTF 2.90) and 801 s for the German set (RTF 3.19), against transformers
-(bf16, 8 torch threads, same clips) at 429 s (RTF 1.77) and 409 s (RTF 1.63).
-So the measured RTF sat about 50 times above the corrected floor: the tower's
-convolutions and attention were scalar loops, and the per-layer projections
-kept the plain F32 path instead of the packed float kernels. The speed work in
-this branch (batched im2col convolutions through the packed float GEMM, the
-fast CPU linear path for tower weights, joined QKV, vector GELU and window
-attention as matrix products, positions precomputed once) brings the tower
-close to the floor; the stage table and the RTF numbers at 1, 4 and 8 threads
-are measured with the final build.
+Stage times (release `bench-asr`, mmproj Q8_0 tower, scripted decoder, best of
+three runs; milliseconds per clip). The full HTTP path adds the decoder
+prefill and token generation, which the alternating measurement below
+covers end to end.
+
+| threads | clip | wall (s) | RTF | vad | mel | conv1 | conv2 | conv3 | conv_out | attention | mlp |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| 1 | 3 s | 1.50 | 0.50 | 112 | 65 | 19 | 56 | 15 | 2 | 66 | 53 |
+| 1 | 10 s | 2.30 | 0.23 | 379 | 217 | 72 | 187 | 49 | 6 | 104 | 170 |
+| 1 | 25 s | 4.02 | 0.16 | 968 | 541 | 222 | 458 | 123 | 17 | 213 | 331 |
+| 4 | 3 s | 1.45 | 0.48 | 112 | 65 | 19 | 58 | 13 | 2 | 29 | 40 |
+| 4 | 10 s | 2.24 | 0.22 | 378 | 218 | 71 | 193 | 43 | 6 | 98 | 123 |
+| 4 | 25 s | 4.09 | 0.16 | 1114 | 555 | 164 | 498 | 107 | 18 | 233 | 310 |
+| 8 | 3 s | 1.32 | 0.44 | 112 | 63 | 26 | 46 | 10 | 2 | 18 | 30 |
+| 8 | 10 s | 2.02 | 0.20 | 367 | 210 | 89 | 152 | 32 | 4 | 56 | 87 |
+| 8 | 25 s | 3.73 | 0.15 | 973 | 541 | 158 | 417 | 95 | 16 | 167 | 256 |
+
+The tower work (convs, attention, mlp, conv_out, projector) is about
+0.65 s of the 10 s clip at 8 threads; VAD (0.37 s) and mel (0.21 s) run
+single-threaded in the frontend and dominate the short-clip numbers.
+An earlier measurement of the full server on the converted F32 file
+(35 English clips from LibriSpeech test-clean totalling 242 s and 35
+German slices totalling 251 s, 8 threads) took 703 s (RTF 2.90) and
+801 s (RTF 3.19) against transformers (bf16, 8 torch threads) at 429 s
+(RTF 1.77) and 409 s (RTF 1.63) on another day; those values are
+superseded by the same-run alternating measurement in the report of
+this change.
 Text agreement with the reference on the same clips: English word agreement
 0.996 (34 of 35 transcripts identical), German 0.967 (18 of 35 identical,
 the rest differing in single words); WER against the dataset references is
