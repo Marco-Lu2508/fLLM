@@ -344,24 +344,36 @@ impl Generator for WorkerGenerator {
             format!("could not start transcription (HTTP {status}, prompt {} tokens, max_tokens {max_tokens}, context {})", prompt.len(), self.state.max_context)
         })?;
         // GenerationRx is async; drive it through a blocking bridge: poll on
-        // a current-thread runtime owned by this call. The wait selects on
-        // the cancel flag's Notify as well as on the receiver, so a client
-        // that leaves while the request waits in the queue or in prefill
-        // (no token has arrived yet) still stops the work at once: dropping
-        // the receiver ends the worker generation through its closed
-        // channel. Log-probabilities stay `None` for tokens the runtime did
-        // not report; no NaN placeholders are invented.
-        let notify = std::sync::Arc::new(tokio::sync::Notify::new());
-        let watcher_flag = notify.clone();
+        // a current-thread runtime owned by this call. The wait selects on a
+        // watch flag as well as on the receiver, so a client that leaves
+        // while the request waits in the queue or in prefill (no token has
+        // arrived yet) still stops the work at once: dropping the receiver
+        // ends the worker generation through its closed channel.
+        // A `watch` channel carries state, not an edge: a cancel that lands
+        // before the wait begins is still seen (with `Notify`, a
+        // `notify_waiters` that ran before any waiter registered would be
+        // lost and the bridge would wait forever). Log-probabilities stay
+        // `None` for tokens the runtime did not report; no NaN
+        // placeholders are invented.
+        let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
         let cancel_ptr = cancel as *const AtomicBool as usize;
+        let done = std::sync::Arc::new(AtomicBool::new(false));
+        let watcher_done = done.clone();
         let watcher = std::thread::Builder::new()
             .name("asr-cancel-watch".to_string())
             .spawn(move || {
                 let flag = unsafe { &*(cancel_ptr as *const AtomicBool) };
-                while !flag.load(Ordering::Relaxed) {
+                loop {
+                    if flag.load(Ordering::Relaxed) {
+                        let _ = stop_tx.send(true);
+                        return;
+                    }
+                    if watcher_done.load(Ordering::Relaxed) {
+                        let _ = stop_tx.send(true);
+                        return;
+                    }
                     std::thread::sleep(std::time::Duration::from_millis(2));
                 }
-                watcher_flag.notify_waiters();
             })
             .ok();
         let mut timer = Some(crate::asr::profile::span("prefill"));
@@ -374,14 +386,9 @@ impl Generator for WorkerGenerator {
                 if cancel.load(Ordering::Relaxed) {
                     return Err("cancelled".into());
                 }
-                let notified = notify.notified();
-                tokio::pin!(notified);
-                // Arm the notification before polling, so a cancel that
-                // lands between polls is not lost.
-                let _ = &notified;
                 let message = tokio::select! {
                     biased;
-                    _ = &mut notified => None,
+                    _ = stop_rx.changed() => None,
                     m = rx.recv() => m,
                 };
                 match message {
@@ -392,6 +399,8 @@ impl Generator for WorkerGenerator {
                             drop(span);
                         }
                         ids.push(event.token_id);
+                        // Log-probabilities stay `None` for tokens the
+                        // runtime did not report; no NaN placeholders.
                         logprobs.push(event.logprobs.as_ref().map(|lp| lp.logprob as f32));
                         if event.finished || event.request_finished {
                             break;
@@ -399,15 +408,23 @@ impl Generator for WorkerGenerator {
                     }
                     Some(Err(e)) => return Err(e),
                     None => {
+                        // The watch fired: either a cancel, or the done
+                        // signal after a normal finish. The loop top
+                        // re-checks the flag; `stop_rx` already holds the
+                        // value, so no wake-up can be lost.
                         if cancel.load(Ordering::Relaxed) {
                             return Err("cancelled".into());
                         }
-                        break;
+                        if *stop_rx.borrow() {
+                            break;
+                        }
+                        continue;
                     }
                 }
             }
             Ok((ids, logprobs))
         });
+        done.store(true, Ordering::Relaxed);
         if let Some(handle) = watcher {
             let _ = handle.join();
         }
@@ -652,7 +669,7 @@ fn state_has_speech(result: &TranscriptResult) -> bool {
 /// most two pieces' embeddings are alive at once. Dropping the stream (a
 /// client that leaves) sets the cancel flag through the guard; the
 /// encode checks it between chunks and layers, and the token loop
-/// selects on the flag through a watcher Notify. When the server drains,
+/// selects on the flag through a watcher watch flag. When the server drains,
 /// the loop sends an error event instead of a done event with half the
 /// text: a cut transcript must not look complete.
 async fn stream_response(state: Arc<AppState>, tower: Arc<Qwen3AsrEncoder>, audio: crate::asr::decode::DecodedAudio, options: TranscribeOptions, format: String, _model_name: String, include_logprobs: bool) -> Response {
@@ -665,7 +682,7 @@ async fn stream_response(state: Arc<AppState>, tower: Arc<Qwen3AsrEncoder>, audi
     };
     let guard = CancelGuard::new();
     let cancel = guard.flag();
-    let notify = Arc::new(tokio::sync::Notify::new());
+    let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<Option<(usize, StreamJob)>, String>>(1);
     {
         let tower = tower.clone();
@@ -715,7 +732,7 @@ async fn stream_response(state: Arc<AppState>, tower: Arc<Qwen3AsrEncoder>, audi
             let _ = tx.blocking_send(Ok(None));
         });
     }
-    let watch_notify = notify.clone();
+    let watch_stop = stop_tx;
     let watch_cancel = cancel.clone();
     let watch_state = state.clone();
     let stream_state = state.clone();
@@ -770,12 +787,9 @@ async fn stream_response(state: Arc<AppState>, tower: Arc<Qwen3AsrEncoder>, audi
             let mut piece_done = false;
             let timer = crate::asr::profile::span("tokens");
             'tokens: loop {
-                let notified = notify.notified();
-                tokio::pin!(notified);
-                let _ = &notified;
                 let message = tokio::select! {
                     biased;
-                    _ = &mut notified => None,
+                    _ = stop_rx.changed() => None,
                     m = rx_gen.recv() => m,
                 };
                 let Some(message) = message else {
@@ -880,17 +894,20 @@ async fn stream_response(state: Arc<AppState>, tower: Arc<Qwen3AsrEncoder>, audi
         yield Ok::<Event, Infallible>(Event::default().data(done.to_string()));
         yield Ok::<Event, Infallible>(Event::default().data("[DONE]"));
     };
-    // Watcher: copies cancel/drain into the Notify so the token loop
-    // wakes at once instead of polling. It lives until the stream ends.
+    // Watcher: copies cancel/drain into the watch flag so the token loop
+    // wakes at once instead of polling. It lives until the stream ends
+    // (it exits as soon as the guard flag is set, which the stream drop
+    // does) and the flag is sticky state, so a drain that lands before
+    // the token loop waits is still seen.
     let _watcher = std::thread::Builder::new().name("asr-stream-watch".to_string()).spawn(move || {
         while !watch_cancel.load(Ordering::Relaxed) {
             if watch_state.draining.load(Ordering::Relaxed) {
-                watch_notify.notify_waiters();
+                let _ = watch_stop.send(true);
                 return;
             }
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
-        watch_notify.notify_waiters();
+        let _ = watch_stop.send(true);
     }).ok();
     Sse::new(body).into_response()
 }
@@ -972,5 +989,45 @@ mod render_tests {
         assert_eq!(j["logprobs"], json!([{"token": "x", "logprob": -0.5, "bytes": [120]}, {"token": "x", "logprob": -1.0, "bytes": [120]}]));
         let j2: Value = serde_json::from_str(&body_text(render(&r, "json", "m", false)).await).unwrap();
         assert!(j2.get("logprobs").is_none(), "logprobs only when included: {j2}");
+    }
+}
+
+#[cfg(test)]
+mod cancel_watch_tests {
+    /// The cancel bridge must see a flag that was set before the wait
+    /// began: the watcher is started, the flag is set immediately, and
+    /// only then does the select wait on the watch channel. With an
+    /// edge-triggered `Notify` the early `notify_waiters` would be lost
+    /// and this select would hang; the watch channel holds the state.
+    /// The receiver is a channel that never produces, standing in for a
+    /// worker still in its queue.
+    #[tokio::test]
+    async fn cancel_set_before_the_wait_is_not_lost() {
+        let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
+        let watcher_flag = flag.clone();
+        let watcher = std::thread::Builder::new()
+            .name("asr-cancel-watch-test".to_string())
+            .spawn(move || {
+                while !watcher_flag.load(std::sync::atomic::Ordering::Relaxed) {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                let _ = stop_tx.send(true);
+            })
+            .unwrap();
+        // Set the flag before anyone waits.
+        flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        let (_tx, mut rx) = tokio::sync::mpsc::channel::<i64>(1);
+        let message = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::select! {
+                biased;
+                _ = stop_rx.changed() => None,
+                m = rx.recv() => m,
+            }
+        })
+        .await;
+        assert!(matches!(message, Ok(None)), "wait must wake on the pre-set cancel, got {message:?}");
+        assert!(stop_rx.borrow().clone(), "watch value must hold the cancel state");
+        watcher.join().unwrap();
     }
 }
