@@ -12,6 +12,9 @@ Covers, with the stock `openai` package (no fakes on the client side):
   session must still accept tools and answer),
 - cancel (response.cancel ends the turn as `cancelled`),
 - two sessions at once (independent conversations),
+- browser subprotocol key form (`openai-insecure-api-key.<key>` with a
+  raw `websockets` client, plus the wrong-key refusal),
+- `response.create` overrides, `response.done` output and usage,
 - every server event validates against the client's pydantic union.
 
 Audio out is only exercised when the server has a voice registered; the
@@ -154,6 +157,72 @@ async def main() -> int:
                 check("audio session follows protocol", False, f"kinds={kinds}")
         except AssertionError as exc:
             check("audio session follows protocol", False, str(exc)[:120])
+
+    # --- response.create overrides + done output/usage ---------------------
+    async with client.realtime.connect(model=model) as conn:
+        await conn.session.update(session={
+            "type": "realtime", "model": model,
+            "output_modalities": ["text"], "max_output_tokens": 64,
+        })
+        await collect(conn, "session.updated")
+        await conn.conversation.item.create(
+            item={"id": "o1", "type": "message", "role": "user",
+                  "content": [{"type": "input_text", "text": "Say hello."}]}
+        )
+        await conn.response.create(response={
+            "instructions": "Answer in at most five words.",
+            "output_modalities": ["text"], "max_output_tokens": 16,
+        })
+        events = await collect(conn, "response.done")
+        done = events[-1].response
+        check("response.create override turn completes (or length-cuts)",
+              done.status in ("completed", "incomplete"), f"status={done.status}")
+        check("response.done carries output items", bool(done.output),
+              f"output={len(done.output) if done.output else 0}")
+        usage = done.usage
+        check("response.done carries usage",
+              bool(usage and usage.input_tokens and usage.output_tokens is not None),
+              f"usage={usage}")
+        check("response.done usage totals add up",
+              bool(usage and usage.total_tokens == usage.input_tokens + usage.output_tokens),
+              f"usage={usage}")
+
+    # --- bad session value is an error event, not silence ------------------
+    async with client.realtime.connect(model=model) as conn:
+        await conn.session.update(session={
+            "type": "realtime", "model": model, "temperature": "hot",
+        })
+        events = await collect(conn, "error", timeout=15.0)
+        check("temperature=hot answers with an error event", bool(events), f"events={[e.type for e in events]}")
+
+    # --- browser subprotocol key form (raw websockets) ---------------------
+    try:
+        import websockets
+    except ImportError:
+        check("browser subprotocol form (websockets available)", False, "websockets package missing")
+    else:
+        ws_base = BASE.replace("http://", "ws://").replace("https://", "wss://")
+        url = f"{ws_base}/realtime?model={model}"
+        # Right key in the subprotocol connects and gets `realtime` back.
+        from websockets.protocol import Subprotocol as WsSubprotocol
+        protos = [WsSubprotocol("realtime"), WsSubprotocol(f"openai-insecure-api-key.{API_KEY}")]
+        try:
+            async with websockets.connect(url, subprotocols=protos) as raw:
+                selected = raw.subprotocol
+                check("browser subprotocol key connects", selected is not None and str(selected) == "realtime",
+                      f"selected={selected!r}")
+                first = await asyncio.wait_for(raw.recv(), timeout=15.0)
+                check("browser session.created arrives", '"session.created"' in first, first[:80])
+        except Exception as exc:  # noqa: BLE001
+            check("browser subprotocol key connects", False, str(exc)[:160])
+        # Wrong key is refused.
+        bad = [WsSubprotocol("realtime"), WsSubprotocol("openai-insecure-api-key.wrong-key-xyz")]
+        try:
+            async with websockets.connect(url, subprotocols=bad) as raw:
+                await asyncio.wait_for(raw.recv(), timeout=5.0)
+            check("wrong subprotocol key refused", False, "connected unexpectedly")
+        except Exception:
+            check("wrong subprotocol key refused", True)
 
     print()
     if FAILURES:

@@ -21,7 +21,7 @@ impl SpeechToText for Stt {
 }
 struct Llm(Arc<Mutex<Rec>>);
 impl LanguageModel for Llm {
-    fn start(&mut self, job: JobId, _h: &[ConversationItem], _c: &CancelToken) -> fllm_audio::Result<()> {
+    fn start(&mut self, job: JobId, _h: &[ConversationItem], _o: Option<&ResponseOverrides>, _c: &CancelToken) -> fllm_audio::Result<()> {
         self.0.lock().unwrap().llm_jobs.push(job);
         Ok(())
     }
@@ -100,6 +100,24 @@ fn main() {
         audio_end_ms: 100
     }));
     emit!(s.handle_client_event(ClientEvent::ConversationItemDelete { item_id: "msg_x".into() }));
+    // Text-only turn (output_text delta/done) on a text session.
+    {
+        let rec2 = Arc::new(Mutex::new(Rec::default()));
+        let mut st = RealtimeSession::new(
+            Stt(rec2.clone()),
+            Llm(rec2.clone()),
+            Tts(rec2.clone()),
+            SessionConfig { output_modalities: vec!["text".into()], speculative_turns: false, ..Default::default() },
+        );
+        emit!(st.handle_client_event(ClientEvent::ConversationItemCreate {
+            item: ConversationItem::message("u1", "user", vec![ItemContent::InputText { text: "hello".into() }])
+        }));
+        emit!(st.handle_client_event(ClientEvent::ResponseCreate { response: None }));
+        let job = rec2.lock().unwrap().llm_jobs.last().copied().unwrap();
+        emit!(st.deliver_llm_chunk(job, LlmChunk::Text("hi there".into())));
+        emit!(st.deliver_finished(job));
+        emit!(st.handle_client_event(ClientEvent::ConversationItemRetrieve { item_id: "u1".into() }));
+    }
     // Error event via bad audio append.
     emit!(s.handle_client_event(ClientEvent::InputAudioAppend { audio: "!!!not-base64!!!".into() }));
     for line in out {

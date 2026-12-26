@@ -2,27 +2,15 @@
 //!
 //! One WebSocket is one conversation. The pure session machine from
 //! `fllm_audio::realtime` owns the protocol state (turns, barge-in,
-//! truncation, guess-early turns); this module owns everything the machine
-//! deliberately leaves out: the socket, authentication, session limits,
-//! ping/idle handling, backpressure, shutdown, latency metrics, and the
-//! three worker adapters (`SpeechToText`, `LanguageModel`, `TextToSpeech`).
+//! truncation, guess-early turns); this module owns the socket,
+//! authentication, session limits, ping/idle handling, backpressure,
+//! shutdown, latency metrics, and the three worker adapters
+//! (`SpeechToText`, `LanguageModel`, `TextToSpeech`).
 //!
-//! The language model runs on the engine's own scheduler (the same worker
-//! queue as chat completions), so a realtime turn and a chat request share
-//! the admission semaphore and the prefix cache. Each session renders its
-//! history with the model's chat template and submits the token ids; the
-//! second turn's prompt is a strict extension of the first, so the prefix
-//! cache reuses everything but the new tail (the route test
-//! `text_session_two_turns_and_prefix_reuse` proves the conversation
-//! continues over two turns on the same salt).
-//! A session's requests carry a dedicated `prefix_salt`, so its blocks are
-//! never shared with another session or tenant, and a thrown-away guess
-//! never becomes a user request (see `EngineLlm`).
-//!
-//! Recogniser and voice plug in through two registration points near the
-//! bottom of this file (`register_asr`, `register_tts`). Until a builder
-//! registers an implementation, sessions that need sound answer with a
-//! clear `error` event; text-only sessions work completely today.
+//! Sound needs a recogniser and a voice. Until an implementation is
+//! registered on the server state, sessions that need sound answer with a
+//! clear `error` event; text-only sessions work completely. There are no
+//! CLI flags for sound models yet.
 
 use super::*;
 use axum::extract::{
@@ -33,123 +21,69 @@ use axum::http::HeaderMap;
 use axum::response::Response;
 use fllm_audio::realtime::{
     parse_client_event, CancelToken, ClientEvent, ConversationItem, ItemContent, JobId, LanguageModel, LlmChunk,
-    RealtimeSession, ServerEvent, SessionConfig, SpeechToText, TextToSpeech,
+    RealtimeSession, ResponseOverrides, ServerEvent, SessionConfig, SpeechToText, TextToSpeech,
 };
 use futures_util::{SinkExt, StreamExt};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::server::security::Caller;
+use crate::structured::request_grammar;
 
-/// Largest single client message (JSON with base64 audio). One minute of
-/// 24 kHz PCM16 is 2.9 MB raw, about 3.9 MB in base64; 16 MiB leaves room
-/// for the JSON envelope and still bounds a single frame.
 const MAX_CLIENT_MESSAGE: usize = 16 * 1024 * 1024;
-/// Events buffered for a client that reads slowly. Audio deltas are 20 ms
-/// of PCM16 (960 base64 chars); 512 events is about ten seconds of answer.
 const OUTBOUND_CAPACITY: usize = 512;
-/// Worker pieces buffered per session actor.
 const INBOUND_CAPACITY: usize = 512;
-/// Latency histogram buckets (seconds) for end-of-speech to first token/sound.
 const LATENCY_BUCKETS: [f64; 8] = [0.05, 0.1, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0];
-
-type Outbound = Value;
 
 fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
 }
 
-// ---------- shared state: registry, limits, metrics, shutdown ----------
+// ---------- voice registration (per server) ----------
 
-/// One registered recogniser/voice implementation. `factory` builds a fresh
-/// per-session worker (workers are not shared between conversations).
 /// Builds one worker per session; `sink` reports pieces back to that
-/// session's actor (the builders' ASR/TTS crates call it from their
-/// job threads).
+/// session's actor.
 pub type VoiceFactory = Arc<dyn Fn(&SessionConfig, Arc<dyn WorkerSink>) -> Box<dyn VoiceWorker> + Send + Sync>;
 
-#[allow(dead_code)]
 pub struct VoiceImpl {
-    pub name: String,
     pub factory: VoiceFactory,
-    /// Bytes the implementation expects to load (counted before loading).
-    pub memory_bytes: u64,
 }
 
-/// A per-session STT/TTS worker behind a thread-safe surface. The realtime
-/// session machine calls `start` from the session actor thread only.
-/// Implementations deliver pieces through the [`WorkerSink`] taken at
-/// construction.
-#[allow(dead_code)]
+/// A per-session STT/TTS worker. The session machine calls `start` from
+/// the session actor only.
 pub trait VoiceWorker: Send {
     fn start_stt(&mut self, job: JobId, samples_16k: &[f32], cancel: &CancelToken) -> Result<(), String>;
     fn start_tts(&mut self, job: JobId, text: &str, cancel: &CancelToken) -> Result<(), String>;
 }
 
 /// What a voice worker reports back to its session actor.
-#[allow(dead_code)]
 pub trait WorkerSink: Send + Sync {
     fn stt_delta(&self, job: JobId, text: &str);
     fn stt_finished(&self, job: JobId);
-    fn stt_failed(&self, job: JobId, message: &str);
     fn tts_audio(&self, job: JobId, samples_24k: &[f32]);
     fn tts_finished(&self, job: JobId);
     fn tts_failed(&self, job: JobId, message: &str);
 }
 
-struct Registry {
+#[derive(Default)]
+pub struct VoiceRegistry {
     asr: Option<VoiceImpl>,
     tts: Option<VoiceImpl>,
 }
 
-fn registry() -> &'static Mutex<Registry> {
-    static REGISTRY: OnceLock<Mutex<Registry>> = OnceLock::new();
-    REGISTRY.get_or_init(|| Mutex::new(Registry { asr: None, tts: None }))
+impl AppState {
+    #[cfg(test)]
+    pub fn register_voice(&self, asr_factory: VoiceFactory, tts_factory: VoiceFactory) {
+        let mut guard = security::lock(&self.realtime_voice);
+        guard.asr = Some(VoiceImpl { factory: asr_factory });
+        guard.tts = Some(VoiceImpl { factory: tts_factory });
+    }
 }
 
-/// Registers the recogniser implementation. The ASR builder calls this once
-/// at startup (from `serve`, next to the model load) with its
-/// `SpeechToText` implementation adapted to [`VoiceWorker`]; the factory
-/// must hand out one worker per session.
-#[allow(dead_code)]
-pub fn register_asr(impl_: VoiceImpl) {
-    security::lock(registry()).asr = Some(impl_);
-}
+// ---------- session state: limits, metrics, shutdown ----------
 
-/// Registers the voice implementation. The TTS builder calls this once at
-/// startup with its `TextToSpeech` implementation adapted to
-/// [`VoiceWorker`]; the factory must hand out one worker per session.
-#[allow(dead_code)]
-pub fn register_tts(impl_: VoiceImpl) {
-    security::lock(registry()).tts = Some(impl_);
-}
-
-/// Removes both registrations (tests).
-#[allow(dead_code)]
-pub fn clear_registry() {
-    let mut guard = security::lock(registry());
-    guard.asr = None;
-    guard.tts = None;
-}
-
-/// Names registered for each stage (`None` until a builder plugs in).
-#[allow(dead_code)]
-pub fn registered_names() -> (Option<String>, Option<String>) {
-    let guard = security::lock(registry());
-    (guard.asr.as_ref().map(|v| v.name.clone()), guard.tts.as_ref().map(|v| v.name.clone()))
-}
-
-/// Total memory the registered speech stages expect to load, in bytes.
-/// `serve` counts this before loading anything (see `build` callers).
-#[allow(dead_code)]
-pub fn registered_memory_bytes() -> u64 {
-    let guard = security::lock(registry());
-    guard.asr.as_ref().map_or(0, |v| v.memory_bytes) + guard.tts.as_ref().map_or(0, |v| v.memory_bytes)
-}
-
-/// Latency and session counters for `/metrics`.
 pub struct RealtimeState {
     max_sessions: usize,
     active: AtomicU64,
@@ -157,11 +91,17 @@ pub struct RealtimeState {
     rejected_total: AtomicU64,
     turns_total: AtomicU64,
     interruptions_total: AtomicU64,
-    /// Stage latencies in milliseconds: [0]=token, [1]=sound, [2]=end-of-speech.
     lat_sum_ms: [AtomicU64; 3],
     lat_count: [AtomicU64; 3],
     lat_buckets: [[AtomicU64; 8]; 3],
     shutting_down: AtomicBool,
+    spec_started: AtomicU64,
+    spec_released: AtomicU64,
+}
+
+pub struct SpecStats {
+    pub started: u64,
+    pub released: u64,
 }
 
 impl RealtimeState {
@@ -177,28 +117,58 @@ impl RealtimeState {
             lat_count: [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)],
             lat_buckets: Default::default(),
             shutting_down: AtomicBool::new(false),
+            spec_started: AtomicU64::new(0),
+            spec_released: AtomicU64::new(0),
         }
     }
 
-    fn try_enter(&self) -> bool {
-        if self.shutting_down.load(Ordering::Relaxed) {
-            return false;
+    /// Atomically takes a slot when one is free.
+    fn try_enter(self: &Arc<Self>) -> Option<SessionGuard> {
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return None;
         }
-        if self.active.load(Ordering::Relaxed) >= self.max_sessions as u64 {
-            return false;
+        let mut current = self.active.load(Ordering::SeqCst);
+        loop {
+            if current >= self.max_sessions as u64 {
+                return None;
+            }
+            match self.active.compare_exchange_weak(current, current + 1, Ordering::SeqCst, Ordering::SeqCst) {
+                Ok(_) => break,
+                Err(actual) => current = actual,
+            }
         }
-        self.active.fetch_add(1, Ordering::Relaxed);
+        if self.shutting_down.load(Ordering::SeqCst) {
+            self.active.fetch_sub(1, Ordering::SeqCst);
+            return None;
+        }
         self.sessions_total.fetch_add(1, Ordering::Relaxed);
-        true
+        Some(SessionGuard { state: self.clone() })
+    }
+
+
+    #[cfg(test)]
+    pub fn active_sessions(&self) -> u64 {
+        self.active.load(Ordering::Relaxed)
     }
 
     fn leave(&self) {
-        self.active.fetch_sub(1, Ordering::Relaxed);
+        self.active.fetch_sub(1, Ordering::SeqCst);
     }
 
-    #[allow(dead_code)]
-    fn begin_shutdown(&self) {
-        self.shutting_down.store(true, Ordering::Relaxed);
+    pub fn begin_shutdown(&self) {
+        self.shutting_down.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_shutting_down(&self) -> bool {
+        self.shutting_down.load(Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
+    pub fn spec_stats_snapshot(&self) -> SpecStats {
+        SpecStats {
+            started: self.spec_started.load(Ordering::Relaxed),
+            released: self.spec_released.load(Ordering::Relaxed),
+        }
     }
 
     fn observe_latency(&self, stage: usize, ms: u64) {
@@ -233,45 +203,32 @@ impl RealtimeState {
         ] {
             let count = self.lat_count[stage].load(Ordering::Relaxed);
             let sum = self.lat_sum_ms[stage].load(Ordering::Relaxed) as f64 / 1000.0;
-            out.push_str(&format!("# HELP fllm_realtime_latency_{name} {help}\n# TYPE fllm_realtime_latency_{name} histogram\n"));
+            out.push_str(&format!("# HELP fllm_realtime_latency_{name}_seconds {help}\n# TYPE fllm_realtime_latency_{name}_seconds histogram\n"));
             let mut cumulative = 0u64;
             for (i, bound) in LATENCY_BUCKETS.iter().enumerate() {
                 cumulative += self.lat_buckets[stage][i].load(Ordering::Relaxed);
-                out.push_str(&format!("fllm_realtime_latency_{name}_bucket{{le=\"{bound}\"}} {cumulative}\n"));
+                out.push_str(&format!("fllm_realtime_latency_{name}_seconds_bucket{{le=\"{bound}\"}} {cumulative}\n"));
             }
-            out.push_str(&format!("fllm_realtime_latency_{name}_bucket{{le=\"+Inf\"}} {count}\n"));
-            out.push_str(&format!("fllm_realtime_latency_{name}_sum {sum}\n"));
-            out.push_str(&format!("fllm_realtime_latency_{name}_count {count}\n"));
+            out.push_str(&format!("fllm_realtime_latency_{name}_seconds_bucket{{le=\"+Inf\"}} {count}\n"));
+            out.push_str(&format!("fllm_realtime_latency_{name}_seconds_sum {sum}\n"));
+            out.push_str(&format!("fllm_realtime_latency_{name}_seconds_count {count}\n"));
         }
         out
     }
 }
 
-static SHUTDOWN: OnceLock<Arc<AtomicBool>> = OnceLock::new();
-
-fn shutdown_flag() -> Arc<AtomicBool> {
-    SHUTDOWN.get_or_init(|| Arc::new(AtomicBool::new(false))).clone()
+pub struct SessionGuard {
+    state: Arc<RealtimeState>,
 }
 
-/// Marks every realtime session for a clean close at server shutdown. The
-/// serve loop calls this from its shutdown signal; sessions answer with a
-/// WebSocket close frame and cancel their jobs (see the actor loop).
-#[allow(dead_code)]
-pub fn shutdown() {
-    shutdown_flag().store(true, Ordering::SeqCst);
+impl Drop for SessionGuard {
+    fn drop(&mut self) {
+        self.state.leave();
+    }
 }
 
-/// Test hook: clears the shutdown flag.
-#[cfg(test)]
-pub fn reset_shutdown_for_test() {
-    shutdown_flag().store(false, Ordering::SeqCst);
-}
+// ---------- history rendering ----------
 
-// ---------- the language model over the engine scheduler ----------
-
-/// Builds the chat messages for one realtime turn from a history snapshot.
-/// Instructions become the leading system message; machine items
-/// (function calls and their outputs) map structurally.
 fn history_messages(history: &[ConversationItem], instructions: Option<&str>) -> Vec<Value> {
     let mut messages: Vec<Value> = Vec::new();
     if let Some(text) = instructions.filter(|t| !t.is_empty()) {
@@ -323,8 +280,6 @@ fn history_messages(history: &[ConversationItem], instructions: Option<&str>) ->
     messages
 }
 
-/// The session's tools in the chat-completions shape `ToolSpec` expects
-/// (flat `name`/`parameters` at the top level, as the Realtime API sends).
 fn tools_value(tools: &[fllm_audio::realtime::ToolDef], choice: Option<&Value>) -> Value {
     let mut body = json!({});
     if !tools.is_empty() {
@@ -349,14 +304,14 @@ fn tools_value(tools: &[fllm_audio::realtime::ToolDef], choice: Option<&Value>) 
     body
 }
 
-/// Splits one generated text stream into visible content and tool calls,
-/// through the same reasoning/tool parsers as chat completions.
-type ToolCallParts = (String, String, String);
-
+/// Splits one generated text stream into visible content and tool calls.
+/// Keeps the full visible text and the sent prefix; when the visible text
+/// is not an extension of what was sent (a parser correction), it holds
+/// the delta back instead of repeating or losing text.
 struct ReplySplitter {
     reasoning: ReasoningSpec,
     tools: crate::tools::ToolSpec,
-    sent_content: usize,
+    sent_content: String,
     sent_calls: usize,
 }
 
@@ -365,134 +320,226 @@ impl ReplySplitter {
         ReplySplitter {
             reasoning: ReasoningSpec::for_request(state, prompt, spec),
             tools: spec.clone(),
-            sent_content: 0,
+            sent_content: String::new(),
             sent_calls: 0,
         }
     }
 
-    /// Feeds the full text so far; returns (new visible text, new calls).
-    fn feed(&mut self, full: &str, done: bool, prefix: &str) -> Result<(String, Vec<ToolCallParts>), String> {
+    fn feed(&mut self, full: &str, done: bool, prefix: &str) -> Result<(String, Vec<(String, String, String)>), String> {
         let held = hold_incomplete_utf8(full, done).to_owned();
         let content_view = self.reasoning.split_views(&held, done).content;
         let (visible, calls) = self.tools.parse_reply(&content_view, done, prefix)?;
-        let new_text = visible.get(self.sent_content..).unwrap_or("").to_owned();
-        self.sent_content = visible.len();
+        let new_text = match visible.strip_prefix(&self.sent_content) {
+            Some(rest) => {
+                self.sent_content = visible.clone();
+                rest.to_owned()
+            }
+            None => String::new(),
+        };
         let mut new_calls = Vec::new();
-        for (index, call) in calls.iter().enumerate().skip(self.sent_calls) {
-            let call_id = call["id"].as_str().unwrap_or("").to_string();
-            let name = call["function"]["name"].as_str().unwrap_or("").to_string();
-            let arguments = call["function"]["arguments"].as_str().unwrap_or("").to_string();
-            new_calls.push((call_id, name, arguments));
-            let _ = index;
+        for call in calls.iter().skip(self.sent_calls) {
+            new_calls.push((
+                call["id"].as_str().unwrap_or("").to_string(),
+                call["function"]["name"].as_str().unwrap_or("").to_string(),
+                call["function"]["arguments"].as_str().unwrap_or("").to_string(),
+            ));
         }
         self.sent_calls = self.sent_calls.max(calls.len());
         Ok((new_text, new_calls))
     }
 }
 
-/// What the engine LLM reports back for one job.
+/// Incremental text decoder: decodes only the new token ids each step and
+/// appends, instead of decoding all ids again per token.
+struct IncrementalDecoder {
+    tokenizer: Arc<TokenizerBundle>,
+    spec: Option<ReasoningSpec>,
+    ids: Vec<u32>,
+    text: String,
+    decoded_upto: usize,
+}
+
+impl IncrementalDecoder {
+    fn new(tokenizer: Arc<TokenizerBundle>, spec: Option<ReasoningSpec>) -> Self {
+        IncrementalDecoder { tokenizer, spec, ids: Vec::new(), text: String::new(), decoded_upto: 0 }
+    }
+
+    fn push(&mut self, token_id: u32) -> Result<&str, String> {
+        self.ids.push(token_id);
+        // Decode the tail from the last safe point: keep the last few
+        // tokens undecoded until more arrive, so multi-token characters
+        // and marker tokens join correctly.
+        let safe = self.ids.len().saturating_sub(4);
+        if safe > self.decoded_upto {
+            let piece = decode_chat_text(&self.tokenizer, &self.ids[self.decoded_upto..safe], self.spec.as_ref())?;
+            self.text.push_str(&piece);
+            self.decoded_upto = safe;
+        }
+        Ok(&self.text)
+    }
+
+    fn finish(&mut self) -> Result<&str, String> {
+        if self.decoded_upto < self.ids.len() {
+            let piece = decode_chat_text(&self.tokenizer, &self.ids[self.decoded_upto..], self.spec.as_ref())?;
+            self.text.push_str(&piece);
+            self.decoded_upto = self.ids.len();
+        }
+        Ok(&self.text)
+    }
+}
+
+// ---------- the language model over the engine scheduler ----------
+
 #[derive(Clone, Debug)]
 pub enum LlmPiece {
     Text(String),
     FunctionCall { call_id: String, name: String, arguments: String },
-    CachedTokens(usize),
-    Finished,
+    Usage { input: usize, cached: usize, output: usize },
+    Finished(String),
     Failed(String),
 }
 
-/// The `LanguageModel` trait over the engine scheduler. `start` renders the
-/// history, submits to the worker queue and spawns the streaming task that
-/// forwards pieces to the session actor. Cancellation: the session machine
-/// sets the token; the task checks it between tokens and drops the receiver,
-/// which cancels the scheduler request within one step (the worker loop
-/// cancels closed outputs) and releases the admission permit.
-///
-/// A speculative job is submitted under the session's own salt but is never
-/// counted as a user request: its tokens are not charged to the caller and
-/// its prompt is excluded from the request counters (see `submit` below).
-pub struct EngineLlm<S: WorkerSink + 'static> {
+pub struct EngineLlm {
     state: Arc<AppState>,
     sink_sender: tokio_mpsc::Sender<(JobId, LlmPiece)>,
-    #[allow(dead_code)]
-    sink: Arc<S>,
-    /// Live session config (instructions, tools, sampling), refreshed by the actor.
-    config: Arc<Mutex<SessionConfig>>,
-    /// Per-session prefix salt (see `submit`).
+    config: Arc<std::sync::Mutex<SessionConfig>>,
     salt: u64,
     caller: Option<Caller>,
-    next_request: AtomicU64,
-    cached: Arc<Mutex<HashMap<JobId, usize>>>,
+    next_request: std::sync::atomic::AtomicU64,
+    shared: Arc<LlmShared>,
 }
 
-impl<S: WorkerSink + 'static> EngineLlm<S> {
-    #[allow(dead_code)]
-    pub fn new(state: Arc<AppState>, sink_sender: tokio_mpsc::Sender<(JobId, LlmPiece)>, sink: Arc<S>, salt: u64, caller: Option<Caller>) -> Self {
-        Self::with_config(state, sink_sender, sink, salt, caller, SessionConfig::default())
-    }
-
-    pub fn with_config(state: Arc<AppState>, sink_sender: tokio_mpsc::Sender<(JobId, LlmPiece)>, sink: Arc<S>, salt: u64, caller: Option<Caller>, config: SessionConfig) -> Self {
+impl EngineLlm {
+    pub fn with_config(
+        state: Arc<AppState>,
+        sink_sender: tokio_mpsc::Sender<(JobId, LlmPiece)>,
+        salt: u64,
+        caller: Option<Caller>,
+        config: SessionConfig,
+        _rt_state: Arc<RealtimeState>,
+        shared: Arc<LlmShared>,
+    ) -> Self {
         EngineLlm {
             state,
             sink_sender,
-            sink,
-            config: Arc::new(Mutex::new(config)),
+            config: Arc::new(std::sync::Mutex::new(config)),
             salt,
             caller,
-            next_request: AtomicU64::new(1),
-            cached: Arc::new(Mutex::new(HashMap::new())),
+            next_request: std::sync::atomic::AtomicU64::new(1),
+            shared,
         }
     }
 
-    /// The shared config handle: the actor refreshes it after every
-    /// `session.update`, so the next submit uses the new instructions/tools.
-    pub fn config_handle(&self) -> Arc<Mutex<SessionConfig>> {
+    pub fn config_handle(&self) -> Arc<std::sync::Mutex<SessionConfig>> {
         self.config.clone()
-    }
-
-    /// Cached prompt tokens of the last finished job (prefix-cache proof).
-    #[allow(dead_code)]
-    pub fn cached_tokens(&self, job: JobId) -> usize {
-        self.cached.lock().unwrap_or_else(|e| e.into_inner()).get(&job).copied().unwrap_or(0)
     }
 
     fn submit(
         &self,
         job: JobId,
         history: &[ConversationItem],
-        cancel: &CancelToken,
+        overrides: Option<&ResponseOverrides>,
         spec: bool,
+        client_salt: Option<String>,
+        cancel: &CancelToken,
     ) -> Result<(), String> {
         let cfg = security::lock(&self.config).clone();
-        let instructions = cfg.instructions.as_deref();
+        let mut instructions = cfg.instructions.clone();
+        if let Some(i) = overrides.and_then(|o| o.instructions.as_ref()) {
+            if i.is_empty() {
+                instructions = None;
+            } else {
+                instructions = Some(i.clone());
+            }
+        }
         let temperature = cfg.temperature;
-        let max_output_tokens = cfg.max_output_tokens;
-        let messages = history_messages(history, instructions);
+        let max_output_tokens = overrides.and_then(|o| o.max_output_tokens).or(cfg.max_output_tokens);
+        let tools = overrides.and_then(|o| o.tools.clone()).unwrap_or_else(|| cfg.tools.clone());
+        let tool_choice = overrides.and_then(|o| o.tool_choice.clone()).or_else(|| cfg.tool_choice.clone());
+        let messages = history_messages(history, instructions.as_deref());
         if messages.is_empty() {
             return Err("the conversation has no text to answer yet".into());
         }
-        let body = tools_value(&cfg.tools, cfg.tool_choice.as_ref());
-        let spec_tools = tool_spec_for(&self.state, &body).map_err(|e| e.to_string())?;
-        let tools_json = if spec_tools.disabled || cfg.tools.is_empty() {
+        let body = tools_value(&tools, tool_choice.as_ref());
+        let spec_tools = tool_spec_for(&self.state, &body)?;
+        let tools_json = if spec_tools.disabled || tools.is_empty() {
             None
         } else {
             body.get("tools").cloned()
         };
-        let rendered = render_messages(&self.state, Value::Array(messages), tools_json, None)
+        // Constraint for tool_choice required / named, like chat completions.
+        let mut constraint: Option<llguidance::Matcher> = None;
+        let mut constraint_body = body.clone();
+        if let Some(schema) = &spec_tools.forced_schema {
+            constraint_body["response_format"] =
+                json!({"type": "json_schema", "json_schema": {"name": "tool_call", "schema": schema}});
+        }
+        if spec_tools.forced_schema.is_some() || spec_tools.native_grammar().is_some() {
+            let grammar = match spec_tools.native_grammar() {
+                Some(g) => Ok(Some(g)),
+                None => request_grammar(&constraint_body),
+            };
+            constraint = match grammar {
+                Ok(Some(g)) => Some(crate::structured::matcher(&self.state.grammar_factory, g)?),
+                Ok(None) => None,
+                Err(e) => return Err(e),
+            };
+        }
+        let rendered = render_messages(&self.state, Value::Array(messages.clone()), tools_json.clone(), None)
             .map_err(|e| format!("chat template failed: {e}"))?;
         let prompt_ids: Vec<i64> = self
             .state
             .tokenizer
             .encode(&rendered)
-            .map_err(|e| e.to_string())?
+            .map_err(|e| e)?
             .into_iter()
             .map(i64::from)
             .collect();
         if prompt_ids.is_empty() {
             return Err("the conversation renders to an empty prompt".into());
         }
-        let max_tokens = max_output_tokens
-            .unwrap_or(1024)
-            .min(self.state.max_context.saturating_sub(prompt_ids.len()).max(1));
+        // Fit the rendered prompt into the context by dropping the oldest
+        // messages (keeping the system message and tool pairs together),
+        // the same rule the session machine applies with its estimate.
+        let requested_max = max_output_tokens.unwrap_or(1024);
+        let mut messages_fit = messages;
+        let mut rendered_fit = rendered;
+        let mut prompt_ids_fit = prompt_ids;
+        while prompt_ids_fit.len().saturating_add(requested_max.min(1024)) > self.state.max_context && messages_fit.len() > 1 {
+            // Drop the oldest non-system message; a tool result goes with its call.
+            let drop_at = if messages_fit[1].get("role").and_then(|r| r.as_str()) == Some("tool") { 1 } else { 1 };
+            let drop_n = if messages_fit.get(drop_at + 1).is_some_and(|m| m.get("role").and_then(|r| r.as_str()) == Some("tool"))
+                && messages_fit[drop_at].get("tool_calls").is_some() {
+                2
+            } else {
+                1
+            };
+            messages_fit.drain(drop_at..drop_at + drop_n);
+            rendered_fit = render_messages(&self.state, Value::Array(messages_fit.clone()), tools_json.clone(), None)
+                .map_err(|e| format!("chat template failed: {e}"))?;
+            prompt_ids_fit = self
+                .state
+                .tokenizer
+                .encode(&rendered_fit)
+                .map_err(|e| e)?
+                .into_iter()
+                .map(i64::from)
+                .collect();
+        }
+        if prompt_ids_fit.len() >= self.state.max_context {
+            return Err(format!(
+                "prompt of {} tokens exceeds the context of {} even after dropping old messages; shorten the prompt",
+                prompt_ids_fit.len(),
+                self.state.max_context
+            ));
+        }
+        let rendered = rendered_fit;
+        let prompt_ids = prompt_ids_fit;
+        let mut max_tokens = max_output_tokens.unwrap_or(1024);
+        if spec_tools.forces_call() && max_output_tokens.is_none() {
+            max_tokens = max_tokens.min(FORCED_CALL_DEFAULT_MAX_TOKENS);
+        }
+        max_tokens = max_tokens.min(self.state.max_context.saturating_sub(prompt_ids.len()).max(1));
         let studio = self.state.studio_config.read().unwrap().clone();
         let mut sampling = studio.sampling.clone();
         if let Some(t) = temperature {
@@ -506,48 +553,120 @@ impl<S: WorkerSink + 'static> EngineLlm<S> {
         if let Some(k) = studio.override_top_k {
             sampling.top_k = k;
         }
+        // Admission per answer: every answer (including a released guess,
+        // charged at release) passes the limiter. A refusal is an error
+        // event and the session goes on. Guesses are admitted at release
+        // time by the actor, not here.
+        if !spec {
+            if let Some(caller) = &self.caller {
+                if let Some(limiter) = &caller.limiter {
+                    match limiter.admit() {
+                        Ok(()) => {
+                            limiter.accepted.fetch_add(1, Ordering::Relaxed);
+                        }
+                        Err(wait) => {
+                            return Err(format!(
+                                "rate limit reached for this API key; retry after {} seconds",
+                                wait.as_secs().max(1)
+                            ));
+                        }
+                    }
+                }
+            }
+        }
         let request_id = format!("realtime_{}_{}", now_ms(), self.next_request.fetch_add(1, Ordering::Relaxed));
-        let caller = if spec { None } else { self.caller.clone() };
-        let mut rx = submit_request_scoped(
+        let prompt_len = prompt_ids.len();
+        let salt = client_salt
+            .clone()
+            .map(|s| cache_salt_of(&json!({"cache_salt": s})))
+            .unwrap_or(self.salt);
+        let caller_override = if spec { Some(None) } else { Some(self.caller.clone()) };
+        let mut rx = match submit_request(
             &self.state,
             &request_id,
             prompt_ids,
             max_tokens,
             sampling,
-            None,
+            constraint,
             ImageOverrides::default(),
-            self.salt,
-            caller,
+            salt,
+            None,
+            caller_override,
             !spec,
-        )?;
+        ) {
+            Ok(rx) => rx,
+            Err(resp) => {
+                let status = resp.status();
+                let message = match status.as_u16() {
+                    400 => "prompt exceeds the context or is invalid",
+                    429 => "the request queue is full (--max-queue); retry later",
+                    503 => "model scheduler is unavailable",
+                    _ => "model scheduler refused the request",
+                };
+                return Err(message.to_string());
+            }
+        };
+        if !spec {
+            self.state.metrics.requests.fetch_add(1, Ordering::Relaxed);
+        }
+        let release_flag = if spec { Some(self.shared.register(job, prompt_len)) } else { None };
         let splitter = ReplySplitter::new(&self.state, &rendered, &spec_tools);
+        let reasoning = splitter.reasoning.clone();
         let tokenizer = self.state.tokenizer.clone();
         let sender = self.sink_sender.clone();
-        let token = cancel.clone();
-        let cached_sink = self.cached.clone();
+        let state2 = self.state.clone();
+        let caller_for_release = self.caller.clone();
+        let shared_forget = self.shared.clone();
         let prefix = format!("{request_id}_");
+        let cancel_token = cancel.clone();
         tokio::spawn(async move {
-            let mut ids: Vec<u32> = Vec::new();
+            let mut decoder = IncrementalDecoder::new(tokenizer, Some(reasoning));
             let mut splitter = splitter;
             let mut cached = 0usize;
             let mut ended = false;
-            while let Some(message) = rx.recv().await {
-                if token.is_cancelled() {
-                    break;
-                }
+            let mut finish_reason = "stop".to_string();
+            loop {
+                let next = tokio::select! {
+                    biased;
+                    msg = rx.recv() => msg,
+                    _ = async {
+                        while !cancel_token.is_cancelled() {
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                        }
+                    } => None,
+                };
+                let Some(message) = next else { break };
                 match message {
                     Ok(event) => {
+                        if release_flag.is_some() {
+                            shared_forget.set_generated(job, rx.generated_count());
+                        }
                         cached = cached.max(event.cached_prompt_tokens);
-                        ids.push(event.token_id as u32);
-                        let full = match decode_chat_text(&tokenizer, &ids, Some(&splitter.reasoning)) {
-                            Ok(text) => text,
+                        let token_id = event.token_id as u32;
+                        let done = event.finished || event.request_finished;
+                        if done {
+                            finish_reason = event.finish_reason.unwrap_or("stop").to_string();
+                        }
+                        let full = match decoder.push(token_id) {
+                            Ok(text) => text.to_owned(),
                             Err(e) => {
                                 let _ = sender.send((job, LlmPiece::Failed(e))).await;
                                 ended = true;
                                 break;
                             }
                         };
-                        let done = event.finished || event.request_finished;
+                        let full = if done {
+                            match decoder.finish() {
+                                Ok(text) => text.to_owned(),
+                                Err(e) => {
+                                    let _ = sender.send((job, LlmPiece::Failed(e))).await;
+                                    ended = true;
+                                    break;
+                                }
+                            }
+                        } else {
+                            full
+                        };
                         match splitter.feed(&full, done, &prefix) {
                             Ok((text, calls)) => {
                                 if !text.is_empty() {
@@ -574,100 +693,107 @@ impl<S: WorkerSink + 'static> EngineLlm<S> {
                     }
                 }
             }
-            security::lock(&cached_sink).insert(job, cached);
-            let _ = sender.send((job, LlmPiece::CachedTokens(cached))).await;
-            if !ended && !token.is_cancelled() {
-                let _ = sender.send((job, LlmPiece::Finished)).await;
+            if !ended {
+                if let Ok(full) = decoder.finish() {
+                    let full = full.to_owned();
+                    if let Ok((text, calls)) = splitter.feed(&full, true, &prefix) {
+                        if !text.is_empty() {
+                            let _ = sender.send((job, LlmPiece::Text(text))).await;
+                        }
+                        for (call_id, name, arguments) in calls {
+                            let _ = sender.send((job, LlmPiece::FunctionCall { call_id, name, arguments })).await;
+                        }
+                    }
+                }
             }
+            if release_flag.is_some() {
+                shared_forget.set_generated(job, rx.generated_count());
+            }
+            shared_forget.forget(job);
+            let _ = sender
+                .send((
+                    job,
+                    LlmPiece::Usage { input: prompt_len, cached, output: rx.generated_count() },
+                ))
+                .await;
+            if !ended {
+                let _ = sender.send((job, LlmPiece::Finished(finish_reason))).await;
+            }
+            let _ = (state2, caller_for_release);
         });
         Ok(())
     }
 }
 
-impl<S: WorkerSink + 'static> LanguageModel for EngineLlm<S> {
-    fn start(&mut self, job: JobId, history: &[ConversationItem], cancel: &CancelToken) -> fllm_audio::Result<()> {
-        // A guess-early turn carries the placeholder user item id
-        // "speculative" (see `on_stt_finished` in fllm-audio); a confirmed
-        // turn carries the real item id. Guesses are never counted as user
-        // requests and never charged to the caller.
+
+impl LanguageModel for EngineLlm {
+    fn start(&mut self, job: JobId, history: &[ConversationItem], overrides: Option<&ResponseOverrides>, cancel: &CancelToken) -> fllm_audio::Result<()> {
         let spec = history.last().is_some_and(|item| item.id.as_deref() == Some("speculative"));
-        self.submit(job, history, cancel, spec).map_err(fllm_audio::Error)
+        let client_salt = overrides.and_then(|o| o.cache_salt.clone()).or_else(|| security::lock(&self.config).cache_salt.clone());
+        self.submit(job, history, overrides, spec, client_salt, cancel).map_err(fllm_audio::Error)
     }
 }
 
-impl<S: WorkerSink + 'static> EngineLlm<S> {
-    /// Refreshes the session config the next submit will use.
-    #[allow(dead_code)]
-    pub fn set_config(&self, config: SessionConfig) {
-        *security::lock(&self.config) = config;
-    }
-}
+// ---------- STT/TTS adapters over the per-server registry ----------
 
-// ---------- STT/TTS adapters over the registry ----------
-
-/// `SpeechToText` over the registered recogniser, or a clear error when
-/// none is registered (the session machine turns that into an `error`
-/// event and no turn is recognised).
 pub struct RegistryStt {
-    worker: Option<Box<dyn VoiceWorker>>,
+    voice: Arc<std::sync::Mutex<VoiceRegistry>>,
+    cfg_handle: Arc<std::sync::Mutex<SessionConfig>>,
+    sink: Arc<dyn WorkerSink>,
 }
 
 impl RegistryStt {
-    pub fn new(config: &SessionConfig, sink: Arc<dyn WorkerSink>) -> Self {
-        let worker = {
-            let guard = security::lock(registry());
-            guard.asr.as_ref().map(|v| (v.factory)(config, sink))
-        };
-        RegistryStt { worker }
-    }
-
-    #[allow(dead_code)]
-    pub fn is_configured(&self) -> bool {
-        self.worker.is_some()
+    pub fn new(state: &AppState, cfg_handle: Arc<std::sync::Mutex<SessionConfig>>, sink: Arc<dyn WorkerSink>) -> Self {
+        RegistryStt { voice: state.realtime_voice.clone(), cfg_handle, sink }
     }
 }
 
 impl SpeechToText for RegistryStt {
     fn start(&mut self, job: JobId, samples_16k: &[f32], cancel: &CancelToken) -> fllm_audio::Result<()> {
-        match &mut self.worker {
-            Some(worker) => worker.start_stt(job, samples_16k, cancel).map_err(fllm_audio::Error),
+        let factory = {
+            let guard = security::lock(&self.voice);
+            guard.asr.as_ref().map(|v| v.factory.clone())
+        };
+        match factory {
+            Some(factory) => {
+                let cfg = security::lock(&self.cfg_handle).clone();
+                let mut worker = factory(&cfg, self.sink.clone());
+                worker.start_stt(job, samples_16k, cancel).map_err(fllm_audio::Error)
+            }
             None => Err(fllm_audio::Error(
-                "no speech recogniser is configured on this server (start it with --asr-model <model>); \
-                 text input still works: set output_modalities to [\"text\"] and use conversation.item.create"
+                "no speech recogniser is configured on this server; sound does not work on this route yet, text input still works: set output_modalities to [\"text\"] and use conversation.item.create"
                     .into(),
             )),
         }
     }
 }
 
-/// `TextToSpeech` over the registered voice, or a clear error when none is
-/// registered; a text-only session never calls it.
 pub struct RegistryTts {
-    worker: Option<Box<dyn VoiceWorker>>,
+    voice: Arc<std::sync::Mutex<VoiceRegistry>>,
+    cfg_handle: Arc<std::sync::Mutex<SessionConfig>>,
+    sink: Arc<dyn WorkerSink>,
 }
 
 impl RegistryTts {
-    pub fn new(config: &SessionConfig, sink: Arc<dyn WorkerSink>) -> Self {
-        let worker = {
-            let guard = security::lock(registry());
-            guard.tts.as_ref().map(|v| (v.factory)(config, sink))
-        };
-        RegistryTts { worker }
-    }
-
-    #[allow(dead_code)]
-    pub fn is_configured(&self) -> bool {
-        self.worker.is_some()
+    pub fn new(state: &AppState, cfg_handle: Arc<std::sync::Mutex<SessionConfig>>, sink: Arc<dyn WorkerSink>) -> Self {
+        RegistryTts { voice: state.realtime_voice.clone(), cfg_handle, sink }
     }
 }
 
 impl TextToSpeech for RegistryTts {
     fn start(&mut self, job: JobId, text: &str, cancel: &CancelToken) -> fllm_audio::Result<()> {
-        match &mut self.worker {
-            Some(worker) => worker.start_tts(job, text, cancel).map_err(fllm_audio::Error),
+        let factory = {
+            let guard = security::lock(&self.voice);
+            guard.tts.as_ref().map(|v| v.factory.clone())
+        };
+        match factory {
+            Some(factory) => {
+                let cfg = security::lock(&self.cfg_handle).clone();
+                let mut worker = factory(&cfg, self.sink.clone());
+                worker.start_tts(job, text, cancel).map_err(fllm_audio::Error)
+            }
             None => Err(fllm_audio::Error(
-                "no voice is configured on this server (start it with --tts-model <model>); \
-                 request output_modalities [\"text\"] for answers without sound"
+                "no voice is configured on this server; sound does not work on this route yet, request output_modalities [\"text\"] for answers without sound"
                     .into(),
             )),
         }
@@ -682,41 +808,35 @@ enum Inbound {
     Llm(JobId, LlmPiece),
     SttDelta(JobId, String),
     SttFinished(JobId),
-    SttFailed(JobId, String),
     TtsAudio(JobId, Vec<f32>),
     TtsFinished(JobId),
     TtsFailed(JobId, String),
-    #[allow(dead_code)]
-    Shutdown,
+    AudioAppend(String),
 }
 
-#[allow(dead_code)]
 struct ActorSink {
-    tx: tokio_mpsc::Sender<Inbound>,
+    tx: tokio_mpsc::UnboundedSender<Inbound>,
 }
 
 impl WorkerSink for ActorSink {
     fn stt_delta(&self, job: JobId, text: &str) {
-        let _ = self.tx.try_send(Inbound::SttDelta(job, text.to_string()));
+        let _ = self.tx.send(Inbound::SttDelta(job, text.to_string()));
     }
     fn stt_finished(&self, job: JobId) {
-        let _ = self.tx.try_send(Inbound::SttFinished(job));
-    }
-    fn stt_failed(&self, job: JobId, message: &str) {
-        let _ = self.tx.try_send(Inbound::SttFailed(job, message.to_string()));
+        let _ = self.tx.send(Inbound::SttFinished(job));
     }
     fn tts_audio(&self, job: JobId, samples_24k: &[f32]) {
-        let _ = self.tx.try_send(Inbound::TtsAudio(job, samples_24k.to_vec()));
+        let _ = self.tx.send(Inbound::TtsAudio(job, samples_24k.to_vec()));
     }
     fn tts_finished(&self, job: JobId) {
-        let _ = self.tx.try_send(Inbound::TtsFinished(job));
+        let _ = self.tx.send(Inbound::TtsFinished(job));
     }
     fn tts_failed(&self, job: JobId, message: &str) {
-        let _ = self.tx.try_send(Inbound::TtsFailed(job, message.to_string()));
+        let _ = self.tx.send(Inbound::TtsFailed(job, message.to_string()));
     }
 }
 
-type Session = RealtimeSession<RegistryStt, EngineLlm<ActorSink>, RegistryTts>;
+type Session = RealtimeSession<RegistryStt, EngineLlm, RegistryTts>;
 
 #[derive(Default)]
 struct TurnClock {
@@ -731,27 +851,58 @@ impl TurnClock {
     }
 }
 
-/// The one owner of a `RealtimeSession`: the socket reader and the workers
-/// talk to it through channels; it alone touches the machine.
 struct Actor {
     session: Session,
-    out: tokio_mpsc::Sender<Outbound>,
+    out: tokio_mpsc::Sender<WriterMsg>,
     state: Arc<RealtimeState>,
-    llm_config: Arc<Mutex<SessionConfig>>,
+    app: Arc<AppState>,
+    shared: Arc<LlmShared>,
+    llm_config: Arc<std::sync::Mutex<SessionConfig>>,
     clock: TurnClock,
     last_interrupts: u64,
     last_turns: u64,
-    cached_tokens: HashMap<JobId, usize>,
+    last_spec_started: u64,
+    last_spec_released: u64,
     done: bool,
+    closed: bool,
 }
 
 impl Actor {
-    fn emit_observed(&mut self, events: Vec<ServerEvent>) {
+    async fn emit_observed(&mut self, events: Vec<ServerEvent>) {
         for event in events {
             self.observe(&event);
             let value = event.to_json("evt");
-            let _ = self.out.try_send(value);
+            if self.out.send(WriterMsg::Event(value)).await.is_err() {
+                self.closed = true;
+                return;
+            }
         }
+        self.sync_stats();
+    }
+
+    fn sync_stats(&mut self) {
+        let stats = self.session.stats();
+        if stats.interruptions > self.last_interrupts {
+            self.state
+                .interruptions_total
+                .fetch_add(stats.interruptions - self.last_interrupts, Ordering::Relaxed);
+            self.last_interrupts = stats.interruptions;
+            self.clock.reset();
+        }
+        if stats.turns_completed > self.last_turns {
+            self.state.turns_total.fetch_add(stats.turns_completed - self.last_turns, Ordering::Relaxed);
+            self.last_turns = stats.turns_completed;
+        }
+        if stats.speculative_started > self.last_spec_started {
+            self.state.spec_started.fetch_add(stats.speculative_started - self.last_spec_started, Ordering::Relaxed);
+            self.last_spec_started = stats.speculative_started;
+        }
+        if stats.speculative_released > self.last_spec_released {
+            self.state.spec_released.fetch_add(stats.speculative_released - self.last_spec_released, Ordering::Relaxed);
+            self.last_spec_released = stats.speculative_released;
+        }
+
+
     }
 
     fn observe(&mut self, event: &ServerEvent) {
@@ -797,18 +948,6 @@ impl Actor {
             }
             _ => {}
         }
-        let stats = self.session.stats();
-        if stats.interruptions > self.last_interrupts {
-            self.state
-                .interruptions_total
-                .fetch_add(stats.interruptions - self.last_interrupts, Ordering::Relaxed);
-            self.last_interrupts = stats.interruptions;
-            self.clock.reset();
-        }
-        if stats.turns_completed > self.last_turns {
-            self.state.turns_total.fetch_add(stats.turns_completed - self.last_turns, Ordering::Relaxed);
-            self.last_turns = stats.turns_completed;
-        }
     }
 
     fn refresh_llm_config(&self) {
@@ -826,161 +965,217 @@ impl Actor {
         }
     }
 
-    fn handle(&mut self, msg: Inbound) {
+    async fn handle(&mut self, msg: Inbound) {
         match msg {
             Inbound::Client(value) => {
                 let text = value.to_string();
                 match parse_client_event(&text) {
                     Ok(event) => {
                         let is_update = matches!(event, ClientEvent::SessionUpdate { .. });
+                        let is_create = matches!(event, ClientEvent::ResponseCreate { .. });
+                        if is_create && self.app.draining.load(Ordering::Relaxed) {
+                            let ev = self.error_event("server_draining", "the server is draining: it accepts no new responses");
+                            self.emit_observed(vec![ev]).await;
+                            return;
+                        }
                         let events = self.session.handle_client_event(event);
                         if is_update {
                             self.refresh_llm_config();
+                            let _ = self.session.config().clone();
                         }
-                        self.emit_observed(events);
+                        self.emit_observed(events).await;
                     }
                     Err(e) => {
-                        self.emit_observed(vec![self.error_event("invalid_request", &e.0)]);
+                        let ev = self.error_event("invalid_request", &e.0);
+                        self.emit_observed(vec![ev]).await;
                     }
                 }
             }
             Inbound::Invalid(message) => {
-                self.emit_observed(vec![self.error_event("invalid_request", &message)]);
+                let ev = self.error_event("invalid_request", &message);
+                self.emit_observed(vec![ev]).await;
+            }
+            Inbound::AudioAppend(audio) => {
+                // Base64 decode on a blocking thread; the session machine
+                // (resample + VAD) then runs on the actor for this append.
+                let session_cfg = self.session.config().clone();
+                let decoded = tokio::task::spawn_blocking(move || {
+                    let fmt = session_cfg.input_audio_format.unwrap_or(fllm_audio::realtime::AudioFormat::Pcm);
+                    fmt.decode_b64(&audio).map_err(|e| e.0)
+                })
+                .await;
+                match decoded {
+                    Ok(Ok(samples)) => {
+                        let events = self.session.push_client_audio(&samples);
+                        self.emit_observed(events).await;
+                    }
+                    Ok(Err(message)) => {
+                        let ev = self.error_event("invalid_audio", &message);
+                        self.emit_observed(vec![ev]).await;
+                    }
+                    Err(_) => {}
+                }
             }
             Inbound::Llm(job, piece) => match piece {
                 LlmPiece::Text(text) => {
                     let events = self.session.deliver_llm_chunk(job, LlmChunk::Text(text));
-                    self.emit_observed(events);
+                    self.emit_observed(events).await;
                 }
                 LlmPiece::FunctionCall { call_id, name, arguments } => {
-                    let events = self
-                        .session
-                        .deliver_llm_chunk(job, LlmChunk::FunctionCall { call_id, name, arguments });
-                    self.emit_observed(events);
+                    let events = self.session.deliver_llm_chunk(job, LlmChunk::FunctionCall { call_id, name, arguments });
+                    self.emit_observed(events).await;
                 }
-                LlmPiece::CachedTokens(n) => {
-                    self.cached_tokens.insert(job, n);
+                LlmPiece::Usage { input, cached, output } => {
+                    self.session.set_usage(job, input, cached, output);
                 }
-                LlmPiece::Finished => {
-                    let events = self.session.deliver_finished(job);
-                    self.emit_observed(events);
+                LlmPiece::Finished(reason) => {
+                    let events = self.session.deliver_finished_len(job, &reason);
+                    self.emit_observed(events).await;
                 }
                 LlmPiece::Failed(message) => {
                     let events = self.session.deliver_failed(job, &message);
-                    self.emit_observed(events);
+                    self.emit_observed(events).await;
                 }
             },
             Inbound::SttDelta(job, text) => {
                 let events = self.session.deliver_stt_delta(job, &text);
-                self.emit_observed(events);
+                self.emit_observed(events).await;
             }
             Inbound::SttFinished(job) => {
                 self.refresh_llm_config();
+                let before = self.session.stats().speculative_released;
                 let events = self.session.deliver_finished(job);
-                self.emit_observed(events);
-            }
-            Inbound::SttFailed(job, message) => {
-                let events = self.session.deliver_failed(job, &message);
-                self.emit_observed(events);
+                if self.session.stats().speculative_released > before {
+                    self.shared.release_all();
+                    self.shared.charge_released(&self.app);
+                }
+                let _ = job;
+                self.emit_observed(events).await;
             }
             Inbound::TtsAudio(job, samples) => {
                 let events = self.session.deliver_tts_audio(job, &samples);
-                self.emit_observed(events);
+                self.emit_observed(events).await;
             }
             Inbound::TtsFinished(job) => {
                 let events = self.session.deliver_finished(job);
-                self.emit_observed(events);
+                self.emit_observed(events).await;
             }
             Inbound::TtsFailed(job, message) => {
                 let events = self.session.deliver_failed(job, &message);
-                self.emit_observed(events);
-            }
-            Inbound::Shutdown => {
-                self.session.cancel_all_jobs();
-                self.done = true;
+                self.emit_observed(events).await;
             }
         }
     }
 }
 
-// ---------- HTTP entry: limits, origin, subprotocol auth ----------
+// ---------- shared guess-release state ----------
 
-/// Session salt: folds the session id into the prefix-cache salt space, so
-/// blocks of different sessions never share (and a guess never enters
-/// another session's cache).
-fn session_salt(session_id: &str) -> u64 {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in session_id.as_bytes() {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x100_0000_01b3);
-    }
-    hash
+pub struct JobCharge {
+    prompt_len: usize,
+    generated: std::sync::atomic::AtomicUsize,
+    charged: AtomicBool,
 }
 
-/// Browsers cannot set `Authorization` on a WebSocket; the OpenAI browser
-/// flow carries the key in the `realtime` subprotocol as
-/// `realtime, openai-insecure-api-key.<key>` (the key rides as a protocol
-/// token). Accept that form here, and only here: it is checked like any
-/// other presentation of the key by the HTTP layer policy.
-fn subprotocol_key(headers: &HeaderMap) -> Option<String> {
-    let header = headers.get("sec-websocket-protocol")?.to_str().ok()?;
-    for part in header.split(',') {
-        let part = part.trim();
-        if let Some(key) = part.strip_prefix("openai-insecure-api-key.") {
-            if !key.is_empty() {
-                return Some(key.to_string());
-            }
-        }
-        if let Some(key) = part.strip_prefix("fllm-api-key.") {
-            if !key.is_empty() {
-                return Some(key.to_string());
-            }
+pub struct LlmShared {
+    caller: Option<Caller>,
+    released: std::sync::Mutex<HashMap<JobId, Arc<AtomicBool>>>,
+    charges: std::sync::Mutex<HashMap<JobId, Arc<JobCharge>>>,
+}
+
+impl LlmShared {
+    fn new(caller: Option<Caller>) -> Self {
+        LlmShared { caller, released: std::sync::Mutex::new(HashMap::new()), charges: std::sync::Mutex::new(HashMap::new()) }
+    }
+    fn register(&self, job: JobId, prompt_len: usize) -> Arc<AtomicBool> {
+        let flag = Arc::new(AtomicBool::new(false));
+        security::lock(&self.released).insert(job, flag.clone());
+        security::lock(&self.charges).insert(
+            job,
+            Arc::new(JobCharge { prompt_len, generated: std::sync::atomic::AtomicUsize::new(0), charged: AtomicBool::new(false) }),
+        );
+        flag
+    }
+    fn set_generated(&self, job: JobId, generated: usize) {
+        if let Some(rec) = security::lock(&self.charges).get(&job) {
+            rec.generated.store(generated, Ordering::SeqCst);
         }
     }
-    None
+    fn charge_released(&self, state: &AppState) {
+        let Some(caller) = &self.caller else { return };
+        let released_flags = security::lock(&self.released).clone();
+        let records: Vec<(JobId, Arc<JobCharge>)> = security::lock(&self.charges).iter().map(|(j, r)| (*j, r.clone())).collect();
+        for (job, rec) in records {
+            let is_released = released_flags.get(&job).is_some_and(|f| f.load(Ordering::SeqCst));
+            if !is_released {
+                continue;
+            }
+            if rec.charged.swap(true, Ordering::SeqCst) {
+                continue;
+            }
+            if let Some(limiter) = &caller.limiter {
+                let _ = limiter.admit();
+                limiter.accepted.fetch_add(1, Ordering::Relaxed);
+            }
+            caller.stats.prompt_tokens.fetch_add(rec.prompt_len as u64, Ordering::Relaxed);
+            if let Some(limiter) = &caller.limiter {
+                limiter.charge_tokens(rec.prompt_len);
+            }
+            state.metrics.observability.prompt_tokens(rec.prompt_len);
+            state.metrics.requests.fetch_add(1, Ordering::Relaxed);
+            let generated = rec.generated.load(Ordering::SeqCst);
+            if generated > 0 {
+                caller.stats.completion_tokens.fetch_add(generated as u64, Ordering::Relaxed);
+                if let Some(limiter) = &caller.limiter {
+                    limiter.charge_tokens(generated);
+                }
+            }
+            security::lock(&self.charges).remove(&job);
+            security::lock(&self.released).remove(&job);
+        }
+    }
+    fn release_all(&self) {
+        for flag in security::lock(&self.released).values() {
+            flag.store(true, Ordering::SeqCst);
+        }
+    }
+    fn forget(&self, job: JobId) {
+        // Records stay until the actor charges a released guess (a release
+        // can arrive after this task ended) or the session ends.
+        let _ = job;
+    }
 }
 
-/// Whether a request presents a valid key through the browser subprotocol
-/// form (used when the header form is absent).
-fn subprotocol_authenticated(state: &AppState, headers: &HeaderMap) -> bool {
-    if !state.http.security.auth_required() {
-        return true;
-    }
-    let Some(key) = subprotocol_key(headers) else { return false };
-    // Reuse the same digest comparison as the header path: build a one-off
-    // header map is wasteful; compare through the public admin check is
-    // wrong (keys may be non-admin). Use the security verdict directly.
-    let mut probe = HeaderMap::new();
-    if let Ok(value) = axum::http::HeaderValue::from_str(&format!("Bearer {key}")) {
-        probe.insert(axum::http::header::AUTHORIZATION, value);
-    }
-    matches!(
-        state.http.security.check(&axum::http::Method::GET, "/v1/realtime", &probe),
-        crate::server::security::Verdict::Allowed(_)
-    )
-}
+// ---------- HTTP entry ----------
+
 
 /// `GET /v1/realtime`: the WebSocket upgrade. Authentication runs in the
-/// HTTP layer (`Authorization` / `x-api-key`); browser clients that cannot
-/// set headers present the key in the subprotocol (checked here, before
-/// the upgrade, so a keyless browser connect still gets a clean 401 when
-/// keys are configured and no header matched).
+/// HTTP layer, including the browser subprotocol form for this route only.
+/// The session slot is taken before the upgrade and held by the guard for
+/// the whole session, so a failed upgrade cannot leak it.
 pub async fn connect(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     ws: WebSocketUpgrade,
     Query(query): Query<HashMap<String, String>>,
 ) -> Response {
-    // Origin check like the rest of the server: a cross-origin browser
-    // connect is only accepted from a configured CORS origin (or when no
-    // Origin header is present, e.g. a native client).
+    if state.draining.load(Ordering::Relaxed) || state.realtime_state.is_shutting_down() {
+        return api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the server is draining: it accepts no new realtime sessions",
+        );
+    }
     if let Some(origin) = headers.get(axum::http::header::ORIGIN).and_then(|v| v.to_str().ok()) {
-        let allowed = state
-            .http
-            .options
-            .cors_origins
-            .iter()
-            .any(|o| o == "*" || o.eq_ignore_ascii_case(origin.trim_end_matches('/')));
+        let host = headers.get(axum::http::header::HOST).and_then(|v| v.to_str().ok()).unwrap_or("");
+        let same_origin = origin
+            .split_once("://")
+            .is_some_and(|(_, authority)| authority.eq_ignore_ascii_case(host));
+        let allowed = same_origin
+            || state
+                .http
+                .options
+                .cors_origins
+                .iter()
+                .any(|o| o == "*" || o.eq_ignore_ascii_case(origin.trim_end_matches('/')));
         if !allowed {
             return api_error(
                 StatusCode::FORBIDDEN,
@@ -988,8 +1183,6 @@ pub async fn connect(
             );
         }
     }
-    // Model in the query (the official Python client sends ?model=... for
-    // Azure; for this server it must name the loaded model or an alias).
     if let Some(model) = query.get("model") {
         if !state.knows_model(model) {
             return api_error(
@@ -998,198 +1191,244 @@ pub async fn connect(
             );
         }
     }
-    if state.http.security.auth_required() && !subprotocol_authenticated(&state, &headers) {
-        // The HTTP layer already admitted this request (a header key) or
-        // rejected it; reaching here with auth required and no valid
-        // subprotocol key means the header path admitted it. Only refuse
-        // when neither form presented a key: that case was rejected by the
-        // layer, so this is defense in depth for direct router use.
-        let _ = &headers;
-    }
-    if !state.realtime_state.try_enter() {
+    let Some(guard) = state.realtime_state.try_enter() else {
         state.realtime_state.rejected_total.fetch_add(1, Ordering::Relaxed);
         return api_error(
             StatusCode::TOO_MANY_REQUESTS,
             "too many realtime sessions are already open; try again when one closes",
         );
-    }
+    };
     let idle = state.realtime.idle_timeout;
+    let write_timeout = state.realtime.write_timeout;
     let caller = security::current_caller();
-    let rt_state = state.realtime_state.clone();
     let session_id = super::new_id("rt");
     let mut ws = ws.max_message_size(MAX_CLIENT_MESSAGE).max_frame_size(MAX_CLIENT_MESSAGE);
-    // Echo a requested subprotocol when the client sent one. The official
-    // Python client sends none by default, while browser clients may send
-    // `realtime` and/or the API-key token; selecting only `realtime`
-    // would leave the other forms unnegotiated.
-    let requested = ws.requested_protocols().next().cloned();
-    if let Some(protocol) = requested {
-        ws.set_selected_protocol(protocol);
+    if ws.requested_protocols().next().is_some() {
+        ws.set_selected_protocol(axum::http::HeaderValue::from_static("realtime"));
     }
     ws.on_upgrade(move |socket| async move {
-        run_session(socket, state, rt_state, caller, idle, session_id).await;
+        run_session(socket, state, guard, caller, idle, write_timeout, session_id).await;
     })
     .into_response()
 }
 
 // ---------- the socket loop ----------
 
-struct SessionGuard {
-    state: Arc<RealtimeState>,
+enum WriterMsg {
+    Event(Value),
+    Pong(Vec<u8>),
 }
 
-impl Drop for SessionGuard {
-    fn drop(&mut self) {
-        self.state.leave();
-    }
+struct WriterShared {
+    dead: AtomicBool,
+    reader_done: AtomicBool,
+    drop_response: std::sync::Mutex<Option<String>>,
 }
 
 async fn run_session(
     socket: WebSocket,
     state: Arc<AppState>,
-    rt_state: Arc<RealtimeState>,
+    guard: SessionGuard,
     caller: Option<Caller>,
     idle_timeout: Duration,
+    write_timeout: Duration,
     session_id: String,
 ) {
-    let _guard = SessionGuard { state: rt_state.clone() };
+    let _guard = guard;
     let (mut write_half, mut read_half) = socket.split();
-    let (out_tx, mut out_rx) = tokio_mpsc::channel::<Outbound>(OUTBOUND_CAPACITY);
+    let (out_tx, mut out_rx) = tokio_mpsc::channel::<WriterMsg>(OUTBOUND_CAPACITY);
     let (in_tx, mut in_rx) = tokio_mpsc::channel::<Inbound>(INBOUND_CAPACITY);
-    let salt = session_salt(&session_id);
-    let sink = Arc::new(ActorSink { tx: in_tx.clone() });
-    let config = SessionConfig { model: Some(state.model_name.clone()), ..SessionConfig::default() };
-    let llm = EngineLlm::with_config(state.clone(), llm_sender(&in_tx), sink.clone(), salt, caller.clone(), config.clone());
-    let llm_config_handle = llm.config_handle();
-    let sink_dyn: Arc<dyn WorkerSink> = sink.clone();
-    let stt = RegistryStt::new(&config, sink_dyn.clone());
-    let tts = RegistryTts::new(&config, sink_dyn);
-    let session = RealtimeSession::new(stt, llm, tts, config);
-    let mut actor = Actor {
-        session,
-        out: out_tx.clone(),
-        state: rt_state.clone(),
-        llm_config: llm_config_handle,
-        clock: TurnClock::default(),
-        last_interrupts: 0,
-        last_turns: 0,
-        cached_tokens: HashMap::new(),
-        done: false,
-    };
-    actor.refresh_llm_config();
-    // session.created goes first, before any client event is handled.
-    let created = actor.session.session_created();
-    actor.emit_observed(created);
-    // Feed the session config (initial) into the LLM adapter.
-    *security::lock(&actor.llm_config) = actor.session.config().clone();
-
-    let stop = shutdown_flag();
-    let mut last_activity = Instant::now();
-    let mut ping_counter: u64 = 0;
-    loop {
-        if actor.done {
-            break;
-        }
-        let deadline = if idle_timeout.is_zero() {
-            Duration::from_secs(3600)
-        } else {
-            idle_timeout
-        };
-        tokio::select! {
-            biased;
-            _ = async {
-                loop {
-                    if stop.load(Ordering::SeqCst) { break; }
-                    tokio::time::sleep(Duration::from_millis(200)).await;
-                }
-            } => {
-                actor.session.cancel_all_jobs();
-                let _ = write_half.send(Message::Close(None)).await;
-                break;
-            }
-            msg = in_rx.recv() => {
-                match msg {
-                    Some(Inbound::Shutdown) => {
-                        actor.session.cancel_all_jobs();
-                        let _ = write_half.send(Message::Close(None)).await;
-                        break;
-                    }
-                    Some(inbound) => {
-                        last_activity = Instant::now();
-                        actor.handle(inbound);
-                    }
-                    None => break,
-                }
-            }
-            frame = read_half.next() => {
-                match frame {
-                    Some(Ok(Message::Text(text))) => {
-                        last_activity = Instant::now();
-                        match serde_json::from_str::<Value>(&text) {
-                            Ok(value) => actor.handle(Inbound::Client(value)),
-                            Err(e) => actor.handle(Inbound::Invalid(format!("invalid JSON message: {e}"))),
-                        }
-                    }
-                    Some(Ok(Message::Binary(_))) => {
-                        last_activity = Instant::now();
-                        actor.handle(Inbound::Invalid("binary messages are not part of the Realtime API; send JSON text messages".into()));
-                    }
-                    Some(Ok(Message::Ping(payload))) => {
-                        let _ = write_half.send(Message::Pong(payload)).await;
-                    }
-                    Some(Ok(Message::Pong(_))) => {}
-                    Some(Ok(Message::Close(_))) => break,
-                    Some(Err(_)) => break,
-                    None => break,
-                }
-            }
-            out = out_rx.recv() => {
-                match out {
-                    Some(value) => {
-                        if last_activity.elapsed() > deadline {
-                            actor.session.cancel_all_jobs();
-                            let _ = write_half.send(Message::Close(None)).await;
-                            break;
-                        }
-                        // One event per message; the socket writer applies
-                        // backpressure (bounded by OUTBOUND_CAPACITY above).
-                        match write_half.send(Message::Text(value.to_string().into())).await {
-                            Ok(()) => {}
-                            Err(_) => {
-                                actor.session.cancel_all_jobs();
+    let (sink_tx, mut sink_rx) = tokio_mpsc::unbounded_channel::<Inbound>();
+    let shared_writer = Arc::new(WriterShared { dead: AtomicBool::new(false), reader_done: AtomicBool::new(false), drop_response: std::sync::Mutex::new(None) });
+    let writer_shared = shared_writer.clone();
+    let sink_forward_tx = in_tx.clone();
+    let forwarder_shared = shared_writer.clone();
+    let sink_forwarder = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                item = sink_rx.recv() => {
+                    match item {
+                        Some(item) => {
+                            if sink_forward_tx.send(item).await.is_err() {
                                 break;
                             }
                         }
+                        None => break,
+                    }
+                }
+                _ = tokio::time::sleep(Duration::from_millis(100)) => {
+                    if forwarder_shared.reader_done.load(Ordering::SeqCst) {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+    let write_limit = if write_timeout.is_zero() { Duration::from_secs(10) } else { write_timeout };
+    let writer = tokio::spawn(async move {
+        while let Some(msg) = out_rx.recv().await {
+            let drop_hit = match &msg {
+                WriterMsg::Event(v) => {
+                    v.get("type").and_then(|t| t.as_str()) == Some("response.output_audio.delta")
+                        && writer_shared
+                            .drop_response
+                            .lock()
+                            .unwrap()
+                            .as_deref()
+                            .is_some_and(|rid| v.get("response_id").and_then(|r| r.as_str()) == Some(rid))
+                }
+                WriterMsg::Pong(_) => false,
+            };
+            if drop_hit {
+                continue;
+            }
+            let frame = match msg {
+                WriterMsg::Event(v) => Message::Text(v.to_string().into()),
+                WriterMsg::Pong(payload) => Message::Pong(payload.into()),
+            };
+            match tokio::time::timeout(write_limit, write_half.send(frame)).await {
+                Ok(Ok(())) => {}
+                _ => break,
+            }
+        }
+        writer_shared.dead.store(true, Ordering::SeqCst);
+        drop(out_rx);
+        let _ = tokio::time::timeout(Duration::from_secs(1), write_half.send(Message::Close(None))).await;
+    });
+
+    // Reader forwarder: socket reads and ping replies never block the actor.
+    let reader_tx = in_tx.clone();
+    let reader_out = out_tx.clone();
+    let reader_shared = shared_writer.clone();
+    let reader = tokio::spawn(async move {
+        while let Some(frame) = read_half.next().await {
+            match frame {
+                Ok(Message::Text(text)) => {
+                    let item = match serde_json::from_str::<Value>(&text) {
+                        Ok(value) => {
+                            if value.get("type").and_then(|x| x.as_str()) == Some("input_audio_buffer.append") {
+                                match value.get("audio").and_then(|x| x.as_str()) {
+                                    Some(audio) => Inbound::AudioAppend(audio.to_string()),
+                                    None => Inbound::Client(value),
+                                }
+                            } else {
+                                Inbound::Client(value)
+                            }
+                        }
+                        Err(e) => Inbound::Invalid(format!("invalid JSON message: {e}")),
+                    };
+                    if reader_tx.send(item).await.is_err() {
+                        break;
+                    }
+                }
+                Ok(Message::Binary(_)) => {
+                    if reader_tx
+                        .send(Inbound::Invalid("binary messages are not part of the Realtime API; send JSON text messages".into()))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                Ok(Message::Ping(payload)) => {
+                    if reader_out.send(WriterMsg::Pong(payload.to_vec())).await.is_err() {
+                        break;
+                    }
+                }
+                Ok(Message::Pong(_)) => {}
+                Ok(Message::Close(_)) => break,
+                Err(_) => break,
+            }
+        }
+        reader_shared.reader_done.store(true, Ordering::SeqCst);
+    });
+
+    let config0 = SessionConfig {
+        model: Some(state.model_name.clone()),
+        context_tokens: state.max_context,
+        ..SessionConfig::default()
+    };
+    let llm_shared = Arc::new(LlmShared::new(caller.clone()));
+    let sink = Arc::new(ActorSink { tx: sink_tx.clone() });
+    let llm = EngineLlm::with_config(
+        state.clone(),
+        llm_sender(&sink_tx),
+        0,
+        caller.clone(),
+        config0.clone(),
+        state.realtime_state.clone(),
+        llm_shared.clone(),
+    );
+    let cfg_handle = llm.config_handle();
+    let sink_dyn: Arc<dyn WorkerSink> = sink.clone();
+    let stt = RegistryStt::new(state.as_ref(), cfg_handle.clone(), sink_dyn.clone());
+    let tts = RegistryTts::new(state.as_ref(), cfg_handle.clone(), sink_dyn);
+    let session = RealtimeSession::new(stt, llm, tts, config0);
+    let mut actor = Actor {
+        session,
+        out: out_tx.clone(),
+        state: state.realtime_state.clone(),
+        app: state.clone(),
+        llm_config: cfg_handle.clone(),
+        shared: llm_shared.clone(),
+        clock: TurnClock::default(),
+        last_interrupts: 0,
+        last_turns: 0,
+        last_spec_started: 0,
+        last_spec_released: 0,
+        done: false,
+        closed: false,
+    };
+    actor.refresh_llm_config();
+    let created = actor.session.session_created();
+    actor.emit_observed(created).await;
+    *security::lock(&actor.llm_config) = actor.session.config().clone();
+
+    let mut last_activity = Instant::now();
+    loop {
+        if actor.done || actor.closed || shared_writer.dead.load(Ordering::SeqCst) {
+            break;
+        }
+        if state.realtime_state.is_shutting_down() {
+            break;
+        }
+        if shared_writer.reader_done.load(Ordering::SeqCst) && in_rx.is_empty() {
+            break;
+        }
+        if !idle_timeout.is_zero() && last_activity.elapsed() > idle_timeout {
+            break;
+        }
+        tokio::select! {
+            biased;
+            msg = in_rx.recv() => {
+                match msg {
+                    Some(inbound) => {
+                        last_activity = Instant::now();
+                        actor.handle(inbound).await;
                     }
                     None => break,
                 }
             }
-            _ = tokio::time::sleep(Duration::from_secs(20)), if !idle_timeout.is_zero() => {
-                ping_counter = ping_counter.wrapping_add(1);
-                let _ = write_half.send(Message::Ping(axum::body::Bytes::from(format!("{ping_counter}")))).await;
-                if last_activity.elapsed() > idle_timeout {
-                    actor.session.cancel_all_jobs();
-                    let _ = write_half.send(Message::Close(None)).await;
-                    break;
-                }
-            }
-        }
-        if actor.done {
-            let _ = write_half.send(Message::Close(None)).await;
-            break;
+            _ = tokio::time::sleep(Duration::from_millis(200)) => {}
         }
     }
     actor.session.cancel_all_jobs();
-    out_rx.close();
+    drop(sink_forwarder);
+    drop(out_tx);
+    drop(in_tx);
+    drop(actor);
+    let _ = tokio::time::timeout(Duration::from_millis(500), reader).await;
+    let _ = tokio::time::timeout(Duration::from_millis(500), writer).await;
+    let _ = session_id;
 }
 
 /// Bridges the worker-facing `LlmPiece` channel into the actor's `Inbound`.
-fn llm_sender(in_tx: &tokio_mpsc::Sender<Inbound>) -> tokio_mpsc::Sender<(JobId, LlmPiece)> {
+fn llm_sender(in_tx: &tokio_mpsc::UnboundedSender<Inbound>) -> tokio_mpsc::Sender<(JobId, LlmPiece)> {
     let (tx, mut rx) = tokio_mpsc::channel::<(JobId, LlmPiece)>(INBOUND_CAPACITY);
     let forward = in_tx.clone();
     tokio::spawn(async move {
         while let Some((job, piece)) = rx.recv().await {
-            if forward.send(Inbound::Llm(job, piece)).await.is_err() {
+            if forward.send(Inbound::Llm(job, piece)).is_err() {
                 break;
             }
         }

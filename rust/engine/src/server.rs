@@ -13,6 +13,9 @@ use axum::{
     Json, Router,
 };
 mod api;
+
+/// Realtime voice plug-in surface for future recogniser/voice implementations.
+pub use api::realtime::{SpecStats, VoiceFactory, VoiceImpl, VoiceRegistry, VoiceWorker, WorkerSink};
 mod cache_gate;
 pub mod decision;
 pub(crate) mod errors;
@@ -143,10 +146,12 @@ struct AppState {
     /// The model has recurrent layers: only then are the share/boundary checkpoint hints computed (they are useless otherwise,
     /// and computing them re-renders and re-tokenizes the whole history per chat request).
     stateful: bool,
-    /// Realtime voice settings (`--asr-model`, `--tts-model`, session limits).
+    /// Realtime session limits; see `api::realtime`.
     realtime: RealtimeOptions,
     /// Live realtime sessions and their latency/interruption counters; see `api::realtime`.
     pub(in crate::server) realtime_state: Arc<api::realtime::RealtimeState>,
+    /// Registered recogniser/voice implementations for this server.
+    pub(in crate::server) realtime_voice: Arc<std::sync::Mutex<api::realtime::VoiceRegistry>>,
 }
 
 /// One row per requested position of every prompt, and the number of tokens the prompts shared.
@@ -288,6 +293,8 @@ struct GenerationRx {
     _permit: tokio::sync::OwnedSemaphorePermit,
     /// Token budget and counters of the calling API key / HTTP request.
     caller: Option<security::Caller>,
+    /// Generated tokens seen through `recv`.
+    generated: usize,
 }
 impl GenerationRx {
     async fn recv(&mut self) -> Option<Result<crate::runtime::TokenEvent, String>> {
@@ -295,6 +302,7 @@ impl GenerationRx {
             Some(event) => {
                 if let Ok(token) = &event {
                     self.observation.token();
+                    self.generated += 1;
                     if let Some(caller) = &self.caller {
                         caller.stats.completion_tokens.fetch_add(1, Ordering::Relaxed);
                         if let Some(limiter) = &caller.limiter {
@@ -310,6 +318,11 @@ impl GenerationRx {
             None => security::lock(&self.error).take().map(Err),
         }
     }
+
+    fn generated_count(&self) -> usize {
+        self.generated
+    }
+
 }
 
 /// Budget forcing for `thinking_budget`: the state of a request whose reasoning block is cut after a number of tokens.
@@ -477,14 +490,18 @@ pub struct ServerConfig {
     pub realtime: RealtimeOptions,
 }
 
-/// Settings of the `/v1/realtime` route. The recogniser and voice names come from `--asr-model` /
-/// `--tts-model`; their implementations plug in at [`api::realtime::register_asr`] / `register_tts`.
-#[derive(Clone, Debug, Default)]
+/// Settings of the `/v1/realtime` route.
+#[derive(Clone, Debug)]
 pub struct RealtimeOptions {
-    pub asr_model: Option<String>,
-    pub tts_model: Option<String>,
     pub max_sessions: usize,
     pub idle_timeout: std::time::Duration,
+    pub write_timeout: std::time::Duration,
+}
+
+impl Default for RealtimeOptions {
+    fn default() -> Self {
+        RealtimeOptions { max_sessions: 8, idle_timeout: std::time::Duration::from_secs(300), write_timeout: std::time::Duration::from_secs(10) }
+    }
 }
 
 /// Temperature of an OpenAI-style request that sets none and whose model ships no `generation_config.json` sampling
@@ -646,6 +663,7 @@ fn build(runtime: &InferenceRuntime, tokenizer: TokenizerBundle, config: ServerC
         stateful: runtime.model.is_stateful(),
         realtime: config.realtime.clone(),
         realtime_state: Arc::new(api::realtime::RealtimeState::new(config.realtime.max_sessions)),
+        realtime_voice: Arc::new(std::sync::Mutex::new(api::realtime::VoiceRegistry::default())),
     });
     let upload_limit = api::batches::max_upload_bytes();
     // the provider list follows the model FastFlowLM runs on an AMD NPU
@@ -887,6 +905,7 @@ pub fn serve(
     runtime.set_jump_forward(jump_forward);
     let ready = state.ready.clone();
     let context = state.http.clone();
+    let rt_state = state.realtime_state.clone();
     api::studio_ops::spawn_idle_unload(state.metrics.clone());
     let scheduler_state = Arc::downgrade(&state);
     // the router owns the last sender of the worker channel; the worker must see it disconnect to stop
@@ -924,7 +943,7 @@ pub fn serve(
                 ready.store(true, Ordering::Relaxed);
                 api::schedule::start(scheduler_state, tokio::runtime::Handle::current());
                 // the router (and with it the sender of the worker channel) lives until the last connection is gone
-                http::serve(listener, router, context, ready.clone(), shutdown_signal(shutdown_rx)).await
+                http::serve(listener, router, context, ready.clone(), shutdown_signal(shutdown_rx, rt_state)).await
             })
         })
         .map_err(|e| format!("cannot start HTTP thread: {e}"))?;
@@ -968,7 +987,7 @@ fn listen_address(host: &str, port: u16) -> Result<SocketAddr, String> {
 }
 
 /// Completes on the first SIGINT/SIGTERM (or when the worker has stopped); a second SIGINT ends the process at once.
-async fn shutdown_signal(mut shutdown: tokio::sync::oneshot::Receiver<()>) {
+async fn shutdown_signal(mut shutdown: tokio::sync::oneshot::Receiver<()>, rt_state: Arc<api::realtime::RealtimeState>) {
     #[cfg(unix)]
     {
         let mut terminate =
@@ -1001,7 +1020,7 @@ async fn shutdown_signal(mut shutdown: tokio::sync::oneshot::Receiver<()>) {
         _ = tokio::signal::ctrl_c() => {},
     }
     api::mcp::shutdown();
-    api::realtime::shutdown();
+    rt_state.begin_shutdown();
     api::agent_browser::shutdown().await;
     crate::backend::npu::flm::shutdown();
     tracing::info!("shutdown requested; finishing requests in flight (press Ctrl-C again to stop immediately)");
@@ -1834,6 +1853,8 @@ async fn health_generate(State(state): State<Arc<AppState>>) -> Response {
         ImageOverrides::default(),
         0,
         None,
+        None,
+        true,
     ) {
         Ok(rx) => rx,
         Err(response) => return response,
@@ -3538,6 +3559,8 @@ async fn openai_generate_pp(
                 images,
                 cache_salt_of(&body),
                 beam,
+                None,
+                true,
             ) {
                 Ok(rx) => rx,
                 Err(response) => return response,
@@ -4746,7 +4769,7 @@ fn submit_constrained(
     images: ImageOverrides,
     prefix_salt: u64,
 ) -> Result<GenerationRx, Response> {
-    submit_request(state, request_id, prompt, max_tokens, sampling, constraint, images, prefix_salt, None)
+    submit_request(state, request_id, prompt, max_tokens, sampling, constraint, images, prefix_salt, None, None, true)
 }
 
 /// `submit_constrained`, or a beam search when `beam` is given.
@@ -4761,6 +4784,8 @@ fn submit_request(
     images: ImageOverrides,
     prefix_salt: u64,
     beam: Option<crate::beam::BeamParams>,
+    caller_override: Option<Option<security::Caller>>,
+    count_request: bool,
 ) -> Result<GenerationRx, Response> {
     if prompt.is_empty() {
         return Err(api_error(
@@ -4785,7 +4810,11 @@ fn submit_request(
         .clone()
         .try_acquire_owned()
         .map_err(|_| queue_full(state))?;
-    let caller = security::current_caller();
+    let caller = match &caller_override {
+        Some(Some(c)) => Some(c.clone()),
+        Some(None) => None,
+        None => security::current_caller(),
+    };
     if let Some(caller) = &caller {
         // prompt tokens count against --rate-limit's token budget when the request is admitted, generated ones as they appear
         caller.stats.prompt_tokens.fetch_add(prompt.len() as u64, Ordering::Relaxed);
@@ -4793,7 +4822,9 @@ fn submit_request(
             limiter.charge_tokens(prompt.len());
         }
     }
-    state.metrics.observability.prompt_tokens(prompt.len());
+    if count_request {
+        state.metrics.observability.prompt_tokens(prompt.len());
+    }
     if let Some(caller) = &caller {
         tracing::debug!(request_id = %caller.request_id, engine_request = request_id, prompt_tokens = prompt.len(), max_tokens, "request admitted");
     }
@@ -4831,86 +4862,7 @@ fn submit_request(
         error,
         _permit: permit,
         caller,
-    })
-}
-
-/// Like [`submit_request`] with an explicit caller and request counting.
-/// Realtime turns pass their session caller so prompt/completion tokens are
-/// charged; a speculative (guess-early) turn passes `None` and
-/// `count_request = false`, so a thrown-away guess never shows up as a user
-/// request in metrics.
-#[allow(clippy::too_many_arguments)]
-fn submit_request_scoped(
-    state: &AppState,
-    request_id: &str,
-    prompt: Vec<i64>,
-    max_tokens: usize,
-    sampling: crate::sampling::SamplingParams,
-    constraint: Option<llguidance::Matcher>,
-    images: ImageOverrides,
-    prefix_salt: u64,
-    caller: Option<security::Caller>,
-    count_request: bool,
-) -> Result<GenerationRx, String> {
-    if prompt.is_empty() {
-        return Err("prompt must encode to at least one token".into());
-    }
-    if prompt.len().saturating_add(max_tokens) > state.max_context {
-        return Err(format!(
-            "prompt of {} tokens plus {} output tokens exceeds the context of {}",
-            prompt.len(),
-            max_tokens,
-            state.max_context
-        ));
-    }
-    if prompt.iter().any(|id| *id < 0 || (*id as usize) >= state.tokenizer.vocab_size()) {
-        return Err("prompt token IDs are outside the model vocabulary".into());
-    }
-    let permit = state
-        .admission
-        .clone()
-        .try_acquire_owned()
-        .map_err(|_| "the request queue is full (--max-queue); retry later".to_string())?;
-    if let Some(caller) = &caller {
-        caller.stats.prompt_tokens.fetch_add(prompt.len() as u64, Ordering::Relaxed);
-        if let Some(limiter) = &caller.limiter {
-            limiter.charge_tokens(prompt.len());
-        }
-    }
-    if count_request {
-        state.metrics.observability.prompt_tokens(prompt.len());
-    }
-    let (tx, rx) = tokio_mpsc::channel(256);
-    let observation = state.metrics.observability.generation();
-    let error = Arc::new(std::sync::Mutex::new(None));
-    state.metrics.observability.queue();
-    state
-        .worker
-        .send(WorkerCommand::Submit {
-            request_id: request_id.into(),
-            prompt,
-            max_tokens,
-            prefix_salt,
-            sampling: Box::new(sampling),
-            constraint: constraint.map(Box::new),
-            images: Box::new(images),
-            beam: None,
-            output: GenerationTx {
-                inner: tx,
-                error: error.clone(),
-                submitted: Instant::now(),
-            },
-        })
-        .map_err(|_| {
-            state.metrics.observability.dequeue();
-            "model scheduler is unavailable".to_string()
-        })?;
-    Ok(GenerationRx {
-        observation,
-        inner: rx,
-        error,
-        _permit: permit,
-        caller,
+        generated: 0,
     })
 }
 
@@ -5103,6 +5055,7 @@ mod chat_template_tests {
             observation: Arc::new(crate::metrics::Metrics::new()).generation(),
             _permit: permit,
             caller: None,
+            generated: 0,
         };
         assert!(sender.send(Err("first".into())).is_ok());
         assert!(sender.send(Err("second".into())).is_ok());

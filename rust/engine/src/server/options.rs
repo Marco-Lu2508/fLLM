@@ -72,14 +72,12 @@ pub struct HttpOptions {
     pub server_overrides: BTreeMap<String, String>,
     /// Where the keys made on the Studio page are kept (hashed), so they survive a restart; `None`: they live in memory only.
     pub key_store: Option<PathBuf>,
-    /// Speech-to-text model for the realtime route (`--asr-model`); `None`: no recogniser is registered yet.
-    pub asr_model: Option<String>,
-    /// Text-to-speech model for the realtime route (`--tts-model`); `None`: no voice is registered yet.
-    pub tts_model: Option<String>,
     /// Simultaneous realtime sessions (`--realtime-max-sessions`, default 8).
     pub realtime_max_sessions: usize,
     /// Idle time after which a realtime session closes (`--realtime-idle-timeout`, default 300 s, 0 = unlimited).
     pub realtime_idle_timeout: Duration,
+    /// Time one socket send may block before the session closes (`--realtime-write-timeout`, default 10 s).
+    pub realtime_write_timeout: Duration,
 }
 
 impl Default for HttpOptions {
@@ -111,10 +109,9 @@ impl Default for HttpOptions {
             config_path: None,
             server_overrides: BTreeMap::new(),
             key_store: None,
-            asr_model: None,
-            tts_model: None,
             realtime_max_sessions: 8,
             realtime_idle_timeout: Duration::from_secs(300),
+            realtime_write_timeout: Duration::from_secs(10),
         }
     }
 }
@@ -128,7 +125,7 @@ pub const USAGE: &str = "\
              [--allow-remote-images] [--max-queue N] [--model-alias NAME]... [--max-loaded-models N]
              [--model-memory-budget SIZE] [--metrics-style fllm|vllm|both] [--log-level LEVEL]
              [--log-format text|json] [--access-log]
-             [--asr-model MODEL] [--tts-model MODEL] [--realtime-max-sessions N] [--realtime-idle-timeout S]
+             [--realtime-max-sessions N] [--realtime-idle-timeout S] [--realtime-write-timeout S]
        environment: FLLM_CONFIG, FLLM_API_KEY (comma separated keys; used only when no --api-key/--api-key-file is given), RUST_LOG";
 
 fn duration(flag: &str, raw: &str) -> Result<Duration, String> {
@@ -562,8 +559,9 @@ impl HttpOptions {
                 }
             }
             "--log-level" => self.log_level = Some(value(index)?),
-            "--asr-model" => self.asr_model = Some(value(index)?),
-            "--tts-model" => self.tts_model = Some(value(index)?),
+            "--realtime-write-timeout" => {
+                self.realtime_write_timeout = duration(&flag, &value(index)?)?;
+            }
             "--realtime-max-sessions" => {
                 self.realtime_max_sessions = value(index)?
                     .parse()
