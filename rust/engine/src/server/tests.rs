@@ -4344,6 +4344,108 @@ mod realtime_tests {
         server.shutdown().await.unwrap();
     }
 
+
+    /// Reads messages until a Close frame; returns (code, reason).
+    async fn next_close(ws: &mut Ws, timeout: Duration) -> Option<(u16, String)> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() { return None; }
+            match tokio::time::timeout(left, ws.next()).await {
+                Ok(Some(Ok(msg))) => match msg {
+                    tokio_tungstenite::tungstenite::Message::Close(frame) => {
+                        return Some(frame.map_or((1000, String::new()), |f| (f.code.into(), f.reason.to_string())));
+                    }
+                    tokio_tungstenite::tungstenite::Message::Ping(p) => {
+                        let _ = ws.send(tokio_tungstenite::tungstenite::Message::Pong(p)).await;
+                    }
+                    _ => continue,
+                },
+                _ => return None,
+            }
+        }
+    }
+
+    /// Idle limit with a silent client: the client receives a Close frame
+    /// naming the idle limit, and the socket closes.
+    #[tokio::test]
+    async fn idle_limit_sends_close_with_reason_and_closes_socket() {
+        let _serial = serial().lock().await;
+        let mut settings = Settings { ctx: 512, ..Default::default() };
+        settings.realtime = super::RealtimeOptions { max_sessions: 8, idle_timeout: Duration::from_millis(300), write_timeout: Duration::from_secs(5) };
+        let h = start(settings);
+        let server = listen(&h).await;
+        let (mut ws, _) = connect_ws(server.address, &[]).await.expect("connect");
+        let _created = next_event(&mut ws, Duration::from_secs(5)).await;
+        let close = next_close(&mut ws, Duration::from_secs(10)).await;
+        let (code, reason) = close.expect("idle limit must send a Close frame");
+        eprintln!("idle close code {code} reason {reason:?}");
+        assert_eq!(code, 1001, "going away, got {code} {reason:?}");
+        assert!(reason.contains("idle"), "reason must name the idle limit: {reason:?}");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut ended = false;
+        while Instant::now() < deadline && !ended {
+            match tokio::time::timeout(Duration::from_secs(1), ws.next()).await {
+                Ok(None) | Ok(Some(Err(_))) => ended = true,
+                Ok(Some(Ok(tokio_tungstenite::tungstenite::Message::Close(_)))) => ended = true,
+                _ => {}
+            }
+        }
+        assert!(ended, "socket must close after the idle Close frame");
+        assert_eq!(h.state.realtime_state.active_sessions(), 0, "session slot freed");
+        server.shutdown().await.unwrap();
+    }
+
+    /// Repeated idle-ended sessions leave no slots behind.
+    #[tokio::test]
+    async fn repeated_idle_sessions_leave_nothing_behind() {
+        let _serial = serial().lock().await;
+        let mut settings = Settings { ctx: 512, ..Default::default() };
+        settings.realtime = super::RealtimeOptions { max_sessions: 2, idle_timeout: Duration::from_millis(300), write_timeout: Duration::from_secs(5) };
+        let h = start(settings);
+        let server = listen(&h).await;
+        for _round in 0..20 {
+            let (mut ws, _) = connect_ws(server.address, &[]).await.expect("connect");
+            let _created = next_event(&mut ws, Duration::from_secs(5)).await;
+            let close = next_close(&mut ws, Duration::from_secs(10)).await;
+            assert!(close.is_some(), "every idle session must end with a Close frame");
+            drop(ws);
+        }
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while h.state.realtime_state.active_sessions() != 0 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(h.state.realtime_state.active_sessions(), 0, "no session slot may remain after 20 idle sessions");
+        let (mut ws, _) = connect_ws(server.address, &[]).await.expect("fresh connect after idle sessions");
+        assert_eq!(next_event(&mut ws, Duration::from_secs(5)).await["type"], "session.created");
+        let _ = ws.send(tokio_tungstenite::tungstenite::Message::Close(None)).await;
+        server.shutdown().await.unwrap();
+    }
+
+    /// Server ending in the middle of an answer: the session ends promptly
+    /// and the client sees the reason.
+    #[tokio::test]
+    async fn server_ending_mid_answer_closes_with_reason_promptly() {
+        let _serial = serial().lock().await;
+        let h = start(Settings { ctx: 512, ..Default::default() });
+        let server = listen(&h).await;
+        let (mut ws, _) = connect_ws(server.address, &[]).await.expect("connect");
+        let _created = next_event(&mut ws, Duration::from_secs(5)).await;
+        session_update(&mut ws, json!({"type": "realtime", "model": "tiny", "output_modalities": ["text"], "max_output_tokens": 256})).await;
+        send_json(&mut ws, json!({"type": "conversation.item.create", "item": {"id": "m1", "type": "message", "role": "user", "content": [{"type": "input_text", "text": "Say hello."}]}})).await;
+        send_json(&mut ws, json!({"type": "response.create"})).await;
+        let _ = collect_until(&mut ws, "response.created", Duration::from_secs(30)).await;
+        let started = Instant::now();
+        h.state.realtime_state.begin_shutdown();
+        let close = next_close(&mut ws, Duration::from_secs(10)).await;
+        let elapsed = started.elapsed();
+        let (_code, reason) = close.expect("server ending must send a Close frame mid-answer");
+        eprintln!("ending close reason {reason:?} after {elapsed:?}");
+        assert!(elapsed < Duration::from_secs(5), "session took {elapsed:?} to end");
+        assert!(reason.contains("server"), "reason must name the server ending: {reason:?}");
+        server.shutdown().await.unwrap();
+    }
+
     /// The joined splitter deltas equal the chat route's final visible
     /// text for the finished reply (the chat route trims the content
     /// view of the reasoning split, then parses tools from it), even when

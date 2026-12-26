@@ -1308,6 +1308,8 @@ struct OutboundQueue {
     audio_samples: std::sync::Mutex<HashMap<String, usize>>,
     notify: tokio::sync::Notify,
     closed: AtomicBool,
+    /// (code, reason) for the Close frame the writer sends at the end.
+    close_reason: std::sync::Mutex<Option<(u16, String)>>,
 }
 
 impl OutboundQueue {
@@ -1317,6 +1319,7 @@ impl OutboundQueue {
             audio_samples: std::sync::Mutex::new(HashMap::new()),
             notify: tokio::sync::Notify::new(),
             closed: AtomicBool::new(false),
+            close_reason: std::sync::Mutex::new(None),
         }
     }
 
@@ -1366,8 +1369,22 @@ impl OutboundQueue {
     }
 
     fn close(&self) {
+        self.close_with(1000, "session ended");
+    }
+
+    fn close_with(&self, code: u16, reason: &str) {
+        {
+            let mut slot = security::lock(&self.close_reason);
+            if slot.is_none() {
+                *slot = Some((code, reason.to_string()));
+            }
+        }
         self.closed.store(true, Ordering::SeqCst);
         self.notify.notify_waiters();
+    }
+
+    fn close_frame(&self) -> Option<(u16, String)> {
+        security::lock(&self.close_reason).clone()
     }
 }
 
@@ -1387,6 +1404,8 @@ fn audio_delta_samples(value: &Value) -> usize {
 struct WriterShared {
     dead: AtomicBool,
     reader_done: AtomicBool,
+    /// Set when a client message exceeds the size limit.
+    too_large: AtomicBool,
 }
 
 async fn run_session(
@@ -1408,7 +1427,7 @@ async fn run_session(
     let (client_tx, mut client_rx) = tokio_mpsc::channel::<Inbound>(INBOUND_CAPACITY);
     let (worker_tx, mut worker_rx) = tokio_mpsc::channel::<Inbound>(WORKER_CAPACITY);
     let (sink_tx, mut sink_rx) = tokio_mpsc::unbounded_channel::<Inbound>();
-    let shared_writer = Arc::new(WriterShared { dead: AtomicBool::new(false), reader_done: AtomicBool::new(false) });
+    let shared_writer = Arc::new(WriterShared { dead: AtomicBool::new(false), reader_done: AtomicBool::new(false), too_large: AtomicBool::new(false) });
     let writer_shared = shared_writer.clone();
     let sink_forward_tx = worker_tx.clone();
     let sink_forwarder = tokio::spawn(async move {
@@ -1450,7 +1469,11 @@ async fn run_session(
             }
         }
         writer_shared.dead.store(true, Ordering::SeqCst);
-        let _ = tokio::time::timeout(Duration::from_secs(1), write_half.send(Message::Close(None))).await;
+        let (code, reason) = writer_out.close_frame().unwrap_or((1000, "session ended".to_string()));
+        let frame = axum::extract::ws::CloseFrame { code, reason: reason.into() };
+        let _ = tokio::time::timeout(Duration::from_secs(1), write_half.send(Message::Close(Some(frame)))).await;
+        // Closing the write half ends the TCP connection for the peer.
+        let _ = write_half.close().await;
     });
 
     // Reader forwarder: socket reads never block the actor.
@@ -1497,7 +1520,10 @@ async fn run_session(
                 }
                 Ok(Message::Pong(_)) => {}
                 Ok(Message::Close(_)) => break,
-                Err(_) => break,
+                Err(_) => {
+                    reader_shared.too_large.store(true, Ordering::SeqCst);
+                    break;
+                }
             }
         }
         reader_shared.reader_done.store(true, Ordering::SeqCst);
@@ -1545,17 +1571,23 @@ async fn run_session(
     *security::lock(&actor.llm_config) = actor.session.config().clone();
 
     let mut last_activity = Instant::now();
+    let mut end_reason: Option<(u16, String)> = None;
     loop {
         if actor.done || actor.closed || shared_writer.dead.load(Ordering::SeqCst) {
             break;
         }
         if state.realtime_state.is_shutting_down() {
+            end_reason = Some((1001, "server is ending".to_string()));
             break;
         }
         if shared_writer.reader_done.load(Ordering::SeqCst) && client_rx.is_empty() && worker_rx.is_empty() {
+            if shared_writer.too_large.load(Ordering::SeqCst) {
+                end_reason = Some((1009, "message too large".to_string()));
+            }
             break;
         }
         if !idle_timeout.is_zero() && last_activity.elapsed() > idle_timeout {
+            end_reason = Some((1001, "idle timeout".to_string()));
             break;
         }
         tokio::select! {
@@ -1594,13 +1626,31 @@ async fn run_session(
         }
     }
     actor.session.cancel_all_jobs();
-    outbound.close();
+    if shared_writer.dead.load(Ordering::SeqCst) && end_reason.is_none() {
+        end_reason = Some((1013, "client too slow".to_string()));
+    }
+    match &end_reason {
+        Some((code, reason)) => outbound.close_with(*code, reason),
+        None => outbound.close(),
+    }
     drop(sink_forwarder);
     drop(client_tx);
     drop(worker_tx);
     drop(actor);
-    let _ = tokio::time::timeout(Duration::from_millis(500), reader).await;
-    let _ = tokio::time::timeout(Duration::from_millis(500), writer).await;
+    // Abort the reader: a silent client must not keep it (and with it
+    // the TCP connection) alive after the session ended. The writer is
+    // given a short grace to send its queued events and the Close frame,
+    // then aborted if the client does not read.
+    reader.abort();
+    let _ = reader.await;
+    let mut writer = writer;
+    match tokio::time::timeout(Duration::from_secs(2), &mut writer).await {
+        Ok(_) => {}
+        Err(_) => {
+            writer.abort();
+            let _ = writer.await;
+        }
+    }
     let _ = session_id;
 }
 
