@@ -714,6 +714,14 @@ impl Qwen3AsrEncoder {
         if out.iter().any(|v| !v.is_finite()) {
             return Err("non-finite qwen3_asr projection".into());
         }
+        // Embedding dump for parity checks against a reference tower
+        // (FLLM_ASR_EMB_DUMP=/path/file.bin): raw f32 rows, one file per run.
+        if let Ok(path) = std::env::var("FLLM_ASR_EMB_DUMP") {
+            if !path.is_empty() {
+                let bytes: Vec<u8> = out.iter().flat_map(|v| v.to_le_bytes()).collect();
+                let _ = std::fs::write(&path, bytes);
+            }
+        }
         Ok(out)
     }
 
