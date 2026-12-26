@@ -62,7 +62,7 @@ fn usage(error: &str) -> ! {
     if !error.is_empty() {
         eprintln!("{error}");
     }
-    eprintln!("usage: fllm-rs [serve] --model MODEL [--quant TYPE] [--outtype preserve|f16|f32] [--device auto|cpu|cuda|hip|metal|vulkan|dx12|sycl|npu|tpu|BACKEND:N|DEV,DEV,...] [--gpu-memory-utilization 0.90] [--gpu-layers auto|N] [--strict-device] [--expert-cache-mb auto|SIZE|off] [--kv-cache-type TYPE | --kv-cache-dtype TYPE] [--cache-type-k TYPE] [--cache-type-v TYPE] [--speculative off|ngram|draft|dspine|dflash|mtp|medusa|eagle|eagle3|suffix|N] [--speculative-lookup N] [--speculative-window W] [--pin-cores N] [--pool-cores LIST] [--aux-cpus LIST] [--table-io auto|cached|direct|ram] [--expert-io auto|faults|direct|sequential] [--warm-start] [--speculative-model PATH_OR_HF] [--num-speculative-tokens N] [--host 127.0.0.1] [--port 8000] [--ctx auto|N] [--max-seqs 16] [--max-batched-tokens 512] [--threads auto|N] [--tensor-parallel N|auto | --tensor-parallel-size N | -tp N] [--tensor-split 3,1] [--pipeline-parallel-size N | -pp N] [--expert-parallel] [--devices 0,1,..] [--distributed-backend nccl|p2p|local] [--nnodes N --node-rank R --master-addr HOST --master-port P] [--api-key KEY] [--model-name NAME[,ALIAS...]] [--tool-parser auto|ID] [--reasoning-parser auto|ID] [--no-repack] [--no-jump-forward] [--temp T] [--top-p P] [--top-k K]");
+    eprintln!("usage: fllm-rs [serve] --model MODEL [--quant TYPE] [--outtype preserve|f16|f32] [--device auto|cpu|cuda|hip|metal|vulkan|dx12|sycl|npu|tpu|BACKEND:N|DEV,DEV,...] [--gpu-memory-utilization 0.90] [--gpu-layers auto|N] [--strict-device] [--expert-cache-mb auto|SIZE|off] [--gpu-expert-cache auto|SIZE|off] [--kv-cache-type TYPE | --kv-cache-dtype TYPE] [--cache-type-k TYPE] [--cache-type-v TYPE] [--speculative off|ngram|draft|dspine|dflash|mtp|medusa|eagle|eagle3|suffix|N] [--speculative-lookup N] [--speculative-window W] [--pin-cores N] [--pool-cores LIST] [--aux-cpus LIST] [--table-io auto|cached|direct|ram] [--expert-io auto|faults|direct|sequential] [--warm-start] [--speculative-model PATH_OR_HF] [--num-speculative-tokens N] [--host 127.0.0.1] [--port 8000] [--ctx auto|N] [--max-seqs 16] [--max-batched-tokens 512] [--threads auto|N] [--tensor-parallel N|auto | --tensor-parallel-size N | -tp N] [--tensor-split 3,1] [--pipeline-parallel-size N | -pp N] [--expert-parallel] [--devices 0,1,..] [--distributed-backend nccl|p2p|local] [--nnodes N --node-rank R --master-addr HOST --master-port P] [--api-key KEY] [--model-name NAME[,ALIAS...]] [--tool-parser auto|ID] [--reasoning-parser auto|ID] [--no-repack] [--no-jump-forward] [--temp T] [--top-p P] [--top-k K]");
     eprintln!("       --multi-step N (alias --num-scheduler-steps): up to N decode rounds per scheduler round while the batch does not change; off by default, CPU backend only until verified elsewhere");
     eprintln!("       --device A,B,C (two or more devices of any backends, the CPU too): the model is split over them by layers in proportion to their free memory and speed (`fllm-rs devices --split MODEL --device A,B,C` shows the plan); --tensor-parallel N|auto groups N same-backend devices per stage, --tensor-split 3,1 sets the shares");
     eprintln!("       --device: BACKEND:N counts the devices of that backend from 0 (vulkan:1 = second Vulkan device; `fllm-rs devices` prints the value to use); auto = best GPU (CUDA > ROCm > Metal > Vulkan > DX12 > SYCL), else CPU");
@@ -882,6 +882,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 let mut options = fllm_engine::expert_cache::options();
                 options.budget = budget;
                 fllm_engine::expert_cache::configure(options);
+            }
+            "--gpu-expert-cache" => {
+                // the hot-expert slot pool on the device (docs/moe-streaming.md): auto (the planner's
+                // leftover VRAM becomes slots), off (the whole-layer split as before), or an explicit
+                // size such as 30% or 4G; the environment variable FLLM_GPU_EXPERT_CACHE says the same
+                let flag = args[i].clone();
+                let switch = fllm_engine::gpu_expert_cache::parse_switch(&value(&args, &mut i, &flag)).unwrap_or_else(|e| usage(&e));
+                fllm_engine::gpu_expert_cache::configure(switch);
             }
             "--generation-config" => {
                 generation_source = fllm_engine::server::gencfg::Source::parse(&value(&args, &mut i, "--generation-config"))
@@ -1714,30 +1722,82 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         );
                         model.set_pool_blocks(plan.kv_block_count);
                     }
-                    if plan.offload_layers < plan.total_layers {
-                        tracing::info!(
-                            "{} of {} layers fit on the device completely; the feed-forward weights of the other {} stay in host memory",
-                            plan.offload_layers,
-                            plan.total_layers,
-                            plan.total_layers - plan.offload_layers
-                        );
-                        if fllm_engine::placement::strict() {
+                    // An explicit slot size or percent is obeyed even when the model fits
+                    // completely (for example --gpu-expert-cache 25%). A slotted
+                    // layer reads only the pool, so an explicit sub-total size on a fitting
+                    // model runs the experts outside the pool on the processor beside the
+                    // device, exactly as on a model that does not fit; the log line below
+                    // says so. `auto` never takes this path on a fitting model.
+                    if plan.uses_slots || plan.offload_layers < plan.total_layers {
+                        if plan.uses_slots && fllm_engine::placement::strict() {
                             return Err(fllm_engine::placement::strict_error(&format!(
-                                "the model does not fit into the memory of {}: the feed-forward blocks of {} of {} layers would run on the CPU",
+                                "the model does not fit into the memory of {}: {} of {} routed experts would run on the CPU beside the GPU slot pool (use --gpu-expert-cache off for the whole-layer split, or unset --strict-device)",
                                 d.name,
-                                plan.total_layers - plan.offload_layers,
-                                plan.total_layers
+                                plan.expert_total.saturating_sub(plan.expert_slots),
+                                plan.expert_total
                             ))
                             .into());
                         }
-                        tracing::warn!(
-                            "GPU {} ({}): the model does not fit into its free memory ({} MiB planned): the feed-forward blocks of {} of {} layers will run on the CPU. Close other programs that use GPU memory, use a smaller quantization or --ctx, or a GPU with more memory",
-                            d.name,
-                            selected_backend,
-                            device_free >> 20,
-                            plan.total_layers - plan.offload_layers,
-                            plan.total_layers
-                        );
+                        if !plan.uses_slots && fllm_engine::gpu_expert_cache::switch() != fllm_engine::gpu_expert_cache::Switch::Off && !fllm_engine::backend::memory::slot_plan_supported_for(d.name.split(':').next().unwrap_or("")) {
+                            tracing::info!(
+                                "GPU expert cache off: backend {} does not implement the slot operations (masked sort, hole pointer tables, pool-entry writes); the whole-layer split runs instead",
+                                d.name
+                            );
+                        }
+                        if plan.uses_slots {
+                            // The slot pool replaces the whole-layer cut: attention, norms, routers,
+                            // shared experts, the head and the KV of every layer are on the device, and
+                            // the experts that have no slot run on the processor beside the device work.
+                            tracing::info!(
+                                "GPU expert cache: {} slots ({:.0} % of {} routed experts, {:.2} GiB) across {} layers; {:.2} GiB of experts stay in host memory (the processor computes the ones without a slot beside the device); adaptation {}; CUDA graphs off while a slot pool exists",
+                                plan.expert_slots,
+                                plan.expert_share * 100.0,
+                                plan.expert_total,
+                                plan.expert_slot_bytes as f64 / (1u64 << 30) as f64,
+                                plan.total_layers,
+                                plan.host_expert_bytes as f64 / (1u64 << 30) as f64,
+                                if fllm_engine::gpu_expert_cache::adapt_enabled() { "on" } else { "off (fixed set)" }
+                            );
+                            if plan.offload_layers >= plan.total_layers {
+                                tracing::info!(
+                                    "GPU expert cache: the model fits on the device completely, but the explicit --gpu-expert-cache size was taken: only {} of {} experts have a slot and the rest run on the processor beside the device (use --gpu-expert-cache auto or off to keep every expert on the card)",
+                                    plan.expert_slots,
+                                    plan.expert_total
+                                );
+                            }
+                            fllm_engine::rust_decoder::set_gpu_expert_slots(plan.total_layers, plan.expert_slots);
+                            #[cfg(feature = "cuda")]
+                            fllm_engine::backend::cuda::set_pin_model_bytes(plan.estimated_model_bytes);
+                        } else {
+                            if plan.offload_layers >= plan.total_layers
+                                && fllm_engine::gpu_expert_cache::switch() == fllm_engine::gpu_expert_cache::Switch::Off
+                            {
+                                tracing::info!("GPU expert cache off: --gpu-expert-cache off (the whole model is on the device; /metrics has no fllm_gpu_expert_cache_* lines)");
+                            }
+                            tracing::info!(
+                                "{} of {} layers fit on the device completely; the feed-forward weights of the other {} stay in host memory",
+                                plan.offload_layers,
+                                plan.total_layers,
+                                plan.total_layers - plan.offload_layers
+                            );
+                            if fllm_engine::placement::strict() {
+                                return Err(fllm_engine::placement::strict_error(&format!(
+                                    "the model does not fit into the memory of {}: the feed-forward blocks of {} of {} layers would run on the CPU",
+                                    d.name,
+                                    plan.total_layers - plan.offload_layers,
+                                    plan.total_layers
+                                ))
+                                .into());
+                            }
+                            tracing::warn!(
+                                "GPU {} ({}): the model does not fit into its free memory ({} MiB planned): the feed-forward blocks of {} of {} layers will run on the CPU. Close other programs that use GPU memory, use a smaller quantization or --ctx, or a GPU with more memory",
+                                d.name,
+                                selected_backend,
+                                device_free >> 20,
+                                plan.total_layers - plan.offload_layers,
+                                plan.total_layers
+                            );
+                        }
                         fllm_engine::rust_decoder::set_ffn_host_from(plan.total_layers, plan.offload_layers);
                     }
                     single_device_plan = Some(plan);

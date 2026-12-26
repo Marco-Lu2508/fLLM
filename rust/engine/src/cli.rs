@@ -70,6 +70,10 @@ pub fn dispatch(args: &[String]) -> Result<bool, String> {
             crate::ppl::run(&args[1..])?;
             Ok(true)
         }
+        "slot-check" => {
+            crate::slot_check::run(&args[1..])?;
+            Ok(true)
+        }
         "formats" => {
             formats(&args[1..])?;
             Ok(true)

@@ -503,6 +503,7 @@ fllm_spec_speedup_estimate {:.6}",
             );
         }
         crate::expert_cache::render_metrics(&mut out);
+        crate::gpu_expert_cache::render_metrics(&mut out);
         // The CPU placement of this process: the layout the workers run on, how many there are, and whether they
         // are pinned to cores. Values are escaped for the label syntax; the layout name is short and contains no
         // quotes after the escaping below. The worker count is the real thread count even when unpinned; the

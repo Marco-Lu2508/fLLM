@@ -190,7 +190,7 @@ fn device_layer(dec: &RustDecoder, backend: &CpuBackend, shared: bool, shared_ga
             latent: None,
         }),
     };
-    DeviceMoe { experts: experts.into_iter().map(Some).collect(), shared: shared.then(|| expert(&moe.experts[1])), fast: Some(fast) }
+    DeviceMoe { experts: experts.into_iter().map(Some).collect(), shared: shared.then(|| expert(&moe.experts[1])), fast: Some(fast), slots: None }
 }
 
 /// The layer for `rows` tokens on a stream with activations of type `act`.

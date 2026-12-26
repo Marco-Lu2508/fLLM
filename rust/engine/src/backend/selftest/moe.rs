@@ -174,6 +174,25 @@ impl Tester<'_> {
             let r = self.moe_align_check(pairs, experts, offset, local, block);
             self.record("moe align", &format!("{pairs} pairs {local}/{experts} experts @{offset} tile {block}"), r);
         }
+        // the hot-expert slot pool (docs/moe-streaming.md): per-expert tables with holes. The
+        // grouped kernels read `table[expert]` with a null entry for a missing expert (their rows
+        // stay zero), and the masked sort drops the missing pairs. Checked here against the f64
+        // layer reference with the hole tables the decoder builds (`moe grouped (holes)`), plus the
+        // masked sort itself (`moe align (masked)`).
+        for (pairs, experts, slots, block) in [
+            (512usize, 64usize, 16usize, 16usize),
+            (4096, 256, 64, 64),
+            (128, 8, 3, 16),
+        ] {
+            let r = self.moe_align_masked_check(pairs, experts, slots, block);
+            self.record("moe align (masked)", &format!("{pairs} pairs {slots}/{experts} experts tile {block}"), r);
+        }
+        for kind in self.kinds(&[12u32, 8]) {
+            for (experts, resident, tokens, k) in [(8usize, 3usize, 6usize, 2usize), (16, 5, 24, 4)] {
+                let r = self.moe_grouped_holes_check(kind, experts, resident, tokens, k);
+                self.record(&format!("moe grouped (holes) {}", format_name(kind)), &format!("{resident}/{experts} experts {tokens} tokens k{k}"), r);
+            }
+        }
         // the grouped GEMM: every format of the kernel, both tiles, with bias; K-quants need widths of 256
         let mode_swiglu = MoeGlu { mode: 0, alpha: 0.0, limit: 0.0 };
         for kind in self.kinds(&[1u32, 30, 2, 3, 6, 7, 8, 12, 13, 14, 20, 39, 42, 0x8000_0010, 0x8000_0011, 0x8000_0012, 0x8000_0018, 0x8000_0019, 0x8000_001A, 0x8000_0021]) {
@@ -540,6 +559,176 @@ impl Tester<'_> {
         Ok(Outcome { device: 0.0, cpu: 0.0, tol: 0.0, cpu_tol: 1.0, ms })
     }
 
+    /// The masked sort of the hot-expert pool: pairs of missing experts are dropped, the rest
+    /// grouped by expert (the expert number indexes the tables), padding exactly as `moe_align`.
+    fn moe_align_masked_check(&mut self, pairs: usize, experts: usize, slots: usize, block: usize) -> Result<Outcome, BackendError> {
+        let mut perm: Vec<usize> = (0..experts).collect();
+        for i in (1..perm.len()).rev() {
+            let j = (self.rng.next() % (i as u64 + 1)) as usize;
+            perm.swap(i, j);
+        }
+        let mut mask = vec![false; experts];
+        for &e in &perm[..slots] {
+            mask[e] = true;
+        }
+        let ids: Vec<i32> = (0..pairs).map(|_| (self.rng.next() % experts as u64) as i32).collect();
+        let (sb, bb, pb) = moe_sort_bytes(pairs, experts, block);
+        let mut stream = self.device.create_stream()?;
+        let mut sort = MoeSort { sorted: self.alloc(sb)?, block_expert: self.alloc(bb)?, post: self.alloc(pb)?, pairs, block, max_blocks: bb / 4 };
+        let mut ms = 0.0;
+        timed(&mut ms, stream.as_mut(), |st| st.moe_align_masked_host(&ids, &mask, &mut sort))?;
+        let sorted = get_i32(stream.as_mut(), &sort.sorted, sb / 4)?;
+        let block_expert = get_i32(stream.as_mut(), &sort.block_expert, bb / 4)?;
+        let post = get_i32(stream.as_mut(), &sort.post, 1)?[0] as usize;
+        let mut reference: Vec<Vec<usize>> = vec![Vec::new(); experts];
+        for (p, &id) in ids.iter().enumerate() {
+            if mask[id as usize] {
+                reference[id as usize].push(p);
+            }
+        }
+        let want_post: usize = reference.iter().map(|v| v.len().div_ceil(block) * block).sum();
+        let fail = |msg: String| Err(BackendError::DriverError(format!("moe_align_masked: {msg}")));
+        if post != want_post {
+            return fail(format!("padded length {post}, expected {want_post}"));
+        }
+        let mut found: Vec<Vec<usize>> = vec![Vec::new(); experts];
+        for bidx in 0..bb / 4 {
+            let e = block_expert[bidx];
+            if bidx * block >= post {
+                if e != -1 {
+                    return fail(format!("unused block {bidx} names expert {e}"));
+                }
+                continue;
+            }
+            if e < 0 || e as usize >= experts || !mask[e as usize] {
+                return fail(format!("block {bidx} has expert {e} (missing or out of range)"));
+            }
+            for &p in &sorted[bidx * block..(bidx + 1) * block] {
+                if p as usize == pairs {
+                    continue;
+                }
+                if p < 0 || p as usize > pairs || ids[p as usize] != e {
+                    return fail(format!("block {bidx} (expert {e}) holds pair {p}, which routes elsewhere"));
+                }
+                found[e as usize].push(p as usize);
+            }
+        }
+        for (e, (have, want)) in found.iter_mut().zip(&reference).enumerate() {
+            have.sort_unstable();
+            if have != want {
+                return fail(format!("expert {e} got {} pairs, expected {}", have.len(), want.len()));
+            }
+        }
+        Ok(Outcome { device: 0.0, cpu: 0.0, tol: 0.0, cpu_tol: 1.0, ms })
+    }
+
+    /// The grouped product through per-expert tables with holes (the hot-expert pool): missing
+    /// experts are null entries, their pairs contribute zero rows, resident pairs match f64.
+    fn moe_grouped_holes_check(&mut self, kind: u32, experts: usize, resident: usize, tokens: usize, k: usize) -> Result<Outcome, BackendError> {
+        let quant = QuantType::from_gguf_type_id(kind);
+        let (rows, cols, block) = (130usize, 512usize, 16usize);
+        let pairs = tokens * k;
+        let mut raws: Vec<Vec<Vec<u8>>> = Vec::new();
+        let mut dense: Vec<Vec<Vec<f32>>> = Vec::new();
+        let mut biases: Vec<Vec<Vec<f32>>> = Vec::new();
+        for _proj in 0..2 {
+            let (mut r, mut d, mut b) = (Vec::new(), Vec::new(), Vec::new());
+            for _e in 0..experts {
+                let raw = random_kind(&mut self.rng, kind, rows, cols);
+                d.push(crate::compute::dequantize(&raw, kind, rows * cols).map_err(BackendError::DriverError)?);
+                r.push(raw);
+                b.push(self.rng.vector(rows, 1.0));
+            }
+            raws.push(r);
+            dense.push(d);
+            biases.push(b);
+        }
+        let mut weights: Vec<Vec<crate::backend::DeviceWeight>> = Vec::new();
+        for proj in 0..2 {
+            let mut list = Vec::new();
+            for e in 0..experts {
+                list.push(self.device.upload_expert_weight("selftest", &raws[proj][e], quant, rows, cols, Some(biases[proj][e].as_slice()))?);
+            }
+            weights.push(list);
+        }
+        let is_resident = |e: usize| e < resident;
+        let tables: Vec<DeviceBuffer> = (0..2).map(|proj| {
+            let entries: Vec<Option<&crate::backend::DeviceWeight>> = (0..experts).map(|e| if is_resident(e) { Some(&weights[proj][e]) } else { None }).collect();
+            self.device.upload_pointer_table_opt(&entries)
+        }).collect::<Result<_, _>>()?;
+        let bias_tables: Vec<DeviceBuffer> = (0..2).map(|proj| {
+            let entries: Vec<Option<&crate::backend::DeviceWeight>> = (0..experts).map(|e| if is_resident(e) { Some(&weights[proj][e]) } else { None }).collect();
+            self.device.upload_bias_table_opt(&entries)
+        }).collect::<Result<_, _>>()?;
+        let ids = self.route_ids(tokens, k, experts);
+        let x = self.rng.vector(tokens * cols, 1.0);
+        let mut mask = vec![false; experts];
+        mask[..resident].fill(true);
+        let mut stream = self.device.create_stream()?;
+        let xb = put(self.device, stream.as_mut(), &x)?;
+        let mut idb = self.alloc(pairs * 4)?;
+        stream.upload(&mut idb, &i32_bytes(&ids))?;
+        let (sb, bb, pb) = moe_sort_bytes(pairs, experts, block);
+        let mut sort = MoeSort { sorted: self.alloc(sb)?, block_expert: self.alloc(bb)?, post: self.alloc(pb)?, pairs, block, max_blocks: bb / 4 };
+        stream.moe_align_masked_host(&ids, &mask, &mut sort)?;
+        let mut out = self.alloc(pairs * rows * 4)?;
+        // The output rows start as garbage the check overwrites by expecting zeros for holes:
+        // fill with a sentinel through a zeroed buffer pre-filled by the grouped kernel's caller
+        // contract (the decoder zeroes `y` before the grouped run); here we zero via the stream.
+        stream.zero_buffer(&mut out)?;
+        let glu = MoeGlu { mode: 0, alpha: 0.0, limit: 0.0 };
+        let mut ms = 0.0;
+        timed(&mut ms, stream.as_mut(), |st| {
+            st.moe_grouped_linear(MoeGrouped {
+                out: &mut out,
+                x: &xb,
+                table: &tables[0],
+                table_up: Some(&tables[1]),
+                bias: Some(&bias_tables[0]),
+                bias_up: Some(&bias_tables[1]),
+                w_scales: None,
+                input_weights: None,
+                sort: &sort,
+                quant_type: weights[0][0].quant_type,
+                rows,
+                cols,
+                x_div: k,
+                glu: Some(glu),
+            })
+        })?;
+        let have = get(stream.as_mut(), &out, pairs * rows)?;
+        let (mut got, mut want, mut scale) = (Vec::new(), Vec::new(), Vec::new());
+        for p in 0..pairs {
+            let e = ids[p] as usize;
+            for r in 0..rows {
+                got.push(have[p * rows + r]);
+                if !is_resident(e) {
+                    want.push(0.0);
+                    scale.push(1.0);
+                    continue;
+                }
+                let xv = &x[(p / k) * cols..(p / k + 1) * cols];
+                let prod = |proj: usize| -> (f64, f64) {
+                    let w = &dense[proj][e][r * cols..(r + 1) * cols];
+                    let bv = f64::from(biases[proj][e][r]);
+                    let (mut sum, mut mag) = (bv, bv.abs());
+                    for (&a, &b) in xv.iter().zip(w) {
+                        let term = f64::from(a) * f64::from(b);
+                        sum += term;
+                        mag += term.abs();
+                    }
+                    (sum, mag)
+                };
+                let (gv, gm) = prod(0);
+                let (uv, um) = prod(1);
+                let (lg, lu) = glu_lipschitz(gv, uv, glu, gm, um, Self::FAST_TOL);
+                want.push(glu_reference(gv, uv, glu));
+                scale.push(lg * gm + lu * um + glu_reference(gv, uv, glu).abs() * 4.9e-4);
+            }
+        }
+        Ok(Outcome { device: worst(&got, &want, &scale), cpu: 0.0, tol: Self::FAST_TOL, cpu_tol: 1.0, ms })
+    }
+
     /// One grouped product (optionally the fused gate/up with the activation) against f64 for `sample` pairs (all of them with
     /// `usize::MAX`). `rows` x `cols` is the shape of one expert matrix.
     #[allow(clippy::too_many_arguments)]
@@ -902,8 +1091,18 @@ impl Tester<'_> {
         }
         let mut dev: Vec<Vec<crate::backend::DeviceWeight>> = vec![Vec::new(); 3];
         for (p, &(rows, cols)) in projections.iter().enumerate() {
-            for bytes in &raw[p] {
-                dev[p].push(self.device.upload_weight("selftest", bytes, quant, rows, cols, None)?);
+            for (e, bytes) in raw[p].iter().enumerate() {
+                // Routed experts upload the way the decoder uploads them
+                // (`upload_expert_weight`): Q8_0 then stays raw blocks for the grouped
+                // kernels, instead of the dense Marlin words (`0x80000028`) `upload_weight`
+                // produces, which every `moe layer q8_0` case skipped on CUDA. The shared
+                // expert (past the routed ones) keeps the dense upload, as in the decoder.
+                let w = if e < experts {
+                    self.device.upload_expert_weight("selftest", bytes, quant, rows, cols, None)?
+                } else {
+                    self.device.upload_weight("selftest", bytes, quant, rows, cols, None)?
+                };
+                dev[p].push(w);
             }
         }
         let routed: Vec<Vec<&crate::backend::DeviceWeight>> = dev.iter().map(|l| l[..experts].iter().collect()).collect();

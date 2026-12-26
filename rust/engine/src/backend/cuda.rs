@@ -120,6 +120,7 @@ extern "C" {
     fn fllm_cuda_stream_create(dev: c_int) -> *mut RawStream;
     fn fllm_cuda_stream_destroy(st: *mut RawStream);
     fn fllm_cuda_stream_sync(st: *mut RawStream) -> c_int;
+    fn fllm_cuda_device_sync(dev: c_int) -> c_int;
     fn fllm_cuda_stream_wait_stream(waiter: *mut RawStream, target: *mut RawStream) -> c_int;
     fn fllm_cuda_stream_native(st: *mut RawStream) -> *mut c_void;
     fn fllm_cuda_upload(st: *mut RawStream, dst: *mut c_void, src: *const c_void, bytes: usize) -> c_int;
@@ -436,7 +437,9 @@ extern "C" {
     fn fllm_cuda_moe_combine(st: *mut RawStream, out: *mut f32, y: *const f32, w: *const f32, tokens: c_int, k: c_int, hidden: c_int) -> c_int;
     fn fllm_cuda_swiglu_oai(st: *mut RawStream, gate: *const f32, up: *const f32, out: *mut f32, count: usize, alpha: f32, limit: f32) -> c_int;
     fn fllm_cuda_moe_linear_scaled(st: *mut RawStream, tab: *const *const c_void, btab: *const *const c_void, w_scales: *const f32, kind: c_int, ids: *const i32, x: *const f32, y: *mut f32, rows: c_int, cols: c_int, slots: c_int, xdiv: c_int, act_dt: c_int) -> c_int;
+    #[allow(dead_code)]
     fn fllm_cuda_moe_marlin_expert_bytes(rows: c_int, cols: c_int, group: c_int) -> usize;
+    #[allow(dead_code)]
     fn fllm_cuda_moe_marlin_pack(dev: c_int, raw_arena: *const c_void, raw_stride: usize, dst_arena: *mut c_void, dst_stride: usize, experts: c_int, rows: c_int, cols: c_int, group: c_int) -> c_int;
     fn fllm_cuda_moe_linear_glu_scaled(st: *mut RawStream, wtab_gate: *const *const c_void, wtab_up: *const *const c_void, btab_gate: *const *const c_void, btab_up: *const *const c_void, w_scales: *const f32, kind: c_int, ids: *const i32, x: *const f32, y: *mut f32, rows: c_int, cols: c_int, slots: c_int, xdiv: c_int, glu_mode: c_int, alpha: f32, limit: f32, act_dt: c_int) -> c_int;
     fn fllm_cuda_set_exact(on: c_int) -> c_int;
@@ -1683,6 +1686,67 @@ fn last_error() -> String {
         .into_owned()
 }
 
+/// The byte budget for page-locked host memory of one stream (docs/moe-streaming.md): pinning keeps
+/// every range it locks until the stream dies, so without a bound a model larger than RAM ends up
+/// locking more than the machine has and the page cache loses every other page. `FLLM_PIN_BUDGET_MB`
+/// sizes it (0 disables pinning); the default is a quarter of host memory, at most 2 GiB.
+/// Bytes of the model whose tensors pinning may touch (set by the server from its memory plan;
+/// `u64::MAX` until then, which keeps the bounded default below).
+static PIN_MODEL_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+
+/// Record the byte size of the model this process streams (the memory plan's estimate), so the
+/// pin budget can follow the model: everything when it fits into the free RAM, a bounded part else.
+pub fn set_pin_model_bytes(bytes: u64) {
+    PIN_MODEL_BYTES.store(bytes, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn pin_budget_bytes() -> usize {
+    // Not cached as a whole: the model size arrives with the memory plan after the backend exists,
+    // and the budget must follow it. The environment part is read once.
+    static NO_PIN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static EXPLICIT: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    if *NO_PIN.get_or_init(|| std::env::var_os("FLLM_NO_HOST_PIN").is_some()) {
+        return 0;
+    }
+    let explicit = *EXPLICIT.get_or_init(|| std::env::var("FLLM_PIN_BUDGET_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()));
+    let model = PIN_MODEL_BYTES.load(std::sync::atomic::Ordering::Relaxed);
+    crate::backend::memory::pin_budget_for(model, host_free_bytes(), explicit) as usize
+}
+
+fn host_free_bytes() -> u64 {
+    if let Ok(text) = std::fs::read_to_string("/proc/meminfo") {
+        for line in text.lines() {
+            if let Some(rest) = line.strip_prefix("MemAvailable:") {
+                let kb: u64 = rest.trim().trim_end_matches(" kB").parse().unwrap_or(0);
+                if kb > 0 {
+                    return kb.saturating_mul(1024);
+                }
+            }
+        }
+    }
+    host_total_bytes() as u64 / 2
+}
+
+fn host_total_bytes() -> usize {
+    // /proc/meminfo on Linux; elsewhere the budget stays at the 2 GiB cap (pinning is an optimisation).
+    if let Ok(text) = std::fs::read_to_string("/proc/meminfo") {
+        for line in text.lines() {
+            if let Some(rest) = line.strip_prefix("MemTotal:") {
+                let kb: usize = rest
+                    .trim()
+                    .trim_end_matches(" kB")
+                    .trim()
+                    .parse()
+                    .unwrap_or(0);
+                if kb > 0 {
+                    return kb.saturating_mul(1024);
+                }
+            }
+        }
+    }
+    8 << 30
+}
+
 #[track_caller]
 fn check(code: c_int) -> Result<(), BackendError> {
     if code == 0 {
@@ -2416,6 +2480,502 @@ impl CudaBackend {
     }
 }
 
+/// Device facts an expert host conversion reads without a device call (compute capability, ROCm
+/// build, FP4 tensor cores, activation type and the Marlin switches). Split out of `CudaBackend`
+/// so the conversion functions are plain Rust and testable without a card.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct CudaExpertFacts {
+    pub cc: u32,
+    pub rocm: bool,
+    pub fp4: bool,
+    pub bf16_act: bool,
+    pub marlin_q4k: bool,
+    pub marlin_q8: bool,
+    pub exact: bool,
+    pub bf16_as_f16: bool,
+}
+
+impl CudaExpertFacts {
+    fn of(backend: &CudaBackend) -> Self {
+        Self {
+            cc: backend.cc,
+            rocm: backend.rocm,
+            fp4: backend.fp4,
+            bf16_act: backend.act() == ActDtype::Bf16,
+            marlin_q4k: is_marlin_q4k_enabled(),
+            marlin_q8: !std::env::var("FLLM_Q8_0_MARLIN").is_ok_and(|v| v.trim() == "0") && !is_exact_math() && hopper_fp8::int8_gemm_mode() != 1,
+            exact: is_exact_math(),
+            bf16_as_f16: !std::env::var("FLLM_BF16_AS_F16").is_ok_and(|v| v.trim() == "0"),
+        }
+    }
+}
+
+/// The outcome of the host part of an expert upload: the device type, the device bytes, any
+/// extra bytes (a permutation or an FP32 scale table), and the tensor scale the device weight
+/// carries. Whether the upload needs a repack step on the device is part of the typed result
+/// (`ExpertHostPart::NeedsRepack`), never of an error message.
+#[derive(Clone, Debug)]
+pub(crate) struct CudaExpertHostPart {
+    pub quant_type: QuantType,
+    pub bytes: Vec<u8>,
+    pub extra: Option<Vec<u8>>,
+    pub scale: f32,
+    pub perm_bytes: Option<Vec<u8>>,
+}
+
+/// Typed result of the host part: converted bytes, or a format whose upload needs a repack
+/// kernel on the device (a Marlin shadow). A promotion refuses the second; the first upload
+/// runs the repack in stream order.
+#[derive(Clone, Debug)]
+pub(crate) enum ExpertHostPart {
+    Converted(Box<CudaExpertHostPart>),
+    NeedsRepack,
+}
+
+fn expert_shape_err(name: &str, raw_len: usize, rows: usize, cols: usize, quant_type: QuantType) -> BackendError {
+    invalid(format!("{name}: {raw_len} bytes are not {rows} x {cols} {quant_type:?}"))
+}
+
+/// Whether the grouped MoE Marlin packing of Q4Z experts is switched off (`FLLM_MOE_MARLIN`),
+/// read the same way by the arena upload and by the host conversion.
+pub(crate) fn marlin_q4z_disabled() -> bool {
+    matches!(std::env::var("FLLM_MOE_MARLIN").ok().as_deref(), Some("0" | "off" | "false" | "no"))
+}
+
+/// Total bytes of one Q4Z expert in Marlin words layout (`cuda/moe_marlin.cu` `mm_offsets`).
+pub(crate) fn q4z_marlin_bytes_host(rows: usize, cols: usize, group: usize) -> usize {
+    let align256 = |v: usize| v.div_ceil(256) * 256;
+    let b_bytes = cols * rows / 2;
+    let groups = cols / group;
+    let s_off = b_bytes;
+    let z_off = s_off + align256(groups * rows * 2);
+    z_off + align256(groups * (rows / 8) * 4)
+}
+
+/// Pack one Q4Z expert on the host into the Marlin words layout the grouped kernels read
+/// (`cuda/moe_marlin.cu`: `moe_q4z_to_marlin_b_kernel` and `moe_q4z_to_marlin_sz_kernel`).
+/// Requires `rows % 64 == 0`, `cols % 128 == 0`, `group` in {32, 64, 128}.
+pub(crate) fn q4z_marlin_pack_host(raw: &[u8], rows: usize, cols: usize, group: usize) -> Vec<u8> {
+    use rayon::prelude::*;
+    let block = group / 2 + 3;
+    let row_bytes = (cols / group) * block;
+    let align256 = |v: usize| v.div_ceil(256) * 256;
+    let total = q4z_marlin_bytes_host(rows, cols, group);
+    let mut out = vec![0u8; total];
+    let b_bytes = cols * rows / 2;
+    let groups = cols / group;
+    let s_off = b_bytes;
+    let z_off = s_off + align256(groups * rows * 2);
+    let nib = |row: usize, k: usize| -> u32 {
+        let blk = k / group;
+        let off = k % group;
+        let b = raw[row * row_bytes + blk * block + (off >> 1)];
+        if off & 1 != 0 { (b >> 4) as u32 } else { (b & 15) as u32 }
+    };
+    let n_tiles = rows / 64;
+    // B plane: uint4 words at ((kt * n_tiles + nt) * 32 + lane), lane = threadIdx.x of the kernel.
+    out[..b_bytes].par_chunks_mut(16).enumerate().for_each(|(word_idx, dst)| {
+        let lane = word_idx % 32;
+        let within = word_idx / 32;
+        let nt = within % n_tiles;
+        let kt = within / n_tiles;
+        let k0 = kt * 16 + (lane & 3) * 2;
+        let mut words = [0u32; 4];
+        for (w, slot) in words.iter_mut().enumerate() {
+            let c = nt * 64 + w * 16 + (lane >> 2);
+            *slot = nib(c, k0)
+                | (nib(c, k0 + 8) << 4)
+                | (nib(c + 8, k0) << 8)
+                | (nib(c + 8, k0 + 8) << 12)
+                | (nib(c, k0 + 1) << 16)
+                | (nib(c, k0 + 9) << 20)
+                | (nib(c + 8, k0 + 1) << 24)
+                | (nib(c + 8, k0 + 9) << 28);
+        }
+        for (i, wd) in words.iter().enumerate() {
+            dst[i * 4..i * 4 + 4].copy_from_slice(&wd.to_le_bytes());
+        }
+    });
+    // Scales plane: one run of 64 values per tile, all tiles of a group behind each other.
+    out[s_off..s_off + groups * rows * 2].par_chunks_mut(128).enumerate().for_each(|(run, dst)| {
+        let (g, nt) = (run / n_tiles, run % n_tiles);
+        for (idx, value) in dst.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+            let row = nt * 64 + (idx >> 3) + 8 * (idx & 7);
+            let src = row * row_bytes + g * block + group / 2;
+            value.copy_from_slice(&raw[src..src + 2]);
+        }
+    });
+    // Zeros plane: one run of 8 words per tile, in the order of the scales; a word holds the zero points of 8 rows.
+    const INTERLEAVE: [usize; 8] = [0, 2, 4, 6, 1, 3, 5, 7];
+    out[z_off..z_off + groups * (rows / 8) * 4].par_chunks_mut(32).enumerate().for_each(|(run, dst)| {
+        let (g, nt) = (run / n_tiles, run % n_tiles);
+        for (idx, value) in dst.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let mut word = 0u32;
+            for (i, &inter) in INTERLEAVE.iter().enumerate() {
+                let row = nt * 64 + idx + 8 * inter;
+                word |= u32::from(raw[row * row_bytes + g * block + group / 2 + 2] & 15) << (4 * i);
+            }
+            *value = word.to_le_bytes();
+        }
+    });
+    out
+}
+
+/// The host part of the CUDA expert upload, mirroring `upload_expert_weight` branch for branch
+/// (54f3650): file bytes, type, shape and scale -> device bytes and device type, with no device call except
+/// the plain shape queries (`fllm_cuda_q4z_supported` and friends are host predicates over the
+/// shape and the device's compute capability). First upload and promotion both use this part, so
+/// they cannot differ. Where the upload needs a repack kernel on the device the result is
+/// `NeedsRepack` and the caller decides: the first upload runs the repack, a promotion refuses
+/// the shadow and the layer stays unslotted.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn cuda_expert_host_part(
+    facts: &CudaExpertFacts,
+    name: &str,
+    raw_bytes: &[u8],
+    quant_type: QuantType,
+    rows: usize,
+    cols: usize,
+    bias: Option<&[f32]>,
+    _scale: f32,
+    _input_scale: f32,
+) -> Result<ExpertHostPart, BackendError> {
+    let kind = quant_type.to_gguf_type_id();
+    let ok = |bytes: Vec<u8>, device_type: QuantType| -> Result<ExpertHostPart, BackendError> {
+        Ok(ExpertHostPart::Converted(Box::new(CudaExpertHostPart { quant_type: device_type, bytes, extra: None, scale: 1.0, perm_bytes: None })))
+    };
+    let refuse = |_why: &str| -> Result<ExpertHostPart, BackendError> { Ok(ExpertHostPart::NeedsRepack) };
+    if let Some(b) = bias {
+        if b.len() != rows {
+            return Err(invalid(format!("{name}: bias has {} values for {rows} rows", b.len())));
+        }
+    }
+    // BF16 on a GPU below sm_80 is stored as FP16 (same size).
+    if quant_type == QuantType::BF16 && !facts.rocm && facts.cc < 80 && facts.bf16_as_f16 && raw_bytes.len() == rows * cols * 2 {
+        return ok(super::bf16_bytes_as_f16(raw_bytes), QuantType::F16);
+    }
+    // FP8B: the tensor as stored, except the HIP build and the unaligned case expand to F16.
+    if fllm_gguf_probe::fp8b_type(kind) {
+        if facts.rocm {
+            let values = crate::compute::dequantize(raw_bytes, kind, rows * cols).map_err(|e| BackendError::UnsupportedOperation(format!("{name}: {e}")))?;
+            return ok(values.iter().flat_map(|&v| half::f16::from_f32(v).to_bits().to_le_bytes()).collect(), QuantType::F16);
+        }
+        let layout = fllm_gguf_probe::Fp8bLayout::parse(kind, raw_bytes).map_err(|e| invalid(format!("{name}: {e}")))?;
+        if layout.slabs != 1 || layout.rows != rows || layout.cols != cols {
+            return Err(invalid(format!(
+                "{name}: the FP8B tensor holds {} matrices of {} x {}, a single {rows} x {cols} matrix was expected",
+                layout.slabs, layout.rows, layout.cols
+            )));
+        }
+        if !(rows * cols).is_multiple_of(4) {
+            let values = crate::compute::dequantize(raw_bytes, kind, rows * cols).map_err(|e| BackendError::UnsupportedOperation(format!("{name}: {e}")))?;
+            return ok(values.iter().flat_map(|&v| half::f16::from_f32(v).to_bits().to_le_bytes()).collect(), QuantType::F16);
+        }
+        return ok(raw_bytes.to_vec(), quant_type);
+    }
+    // FP8M: W8A8 on sm_89+ (raw bytes plus FP32 row scales in the extra buffer), the Marlin
+    // repack where the kernel takes the shape, block FP8 otherwise, Q5_K or F32 where nothing fits.
+    if quant_type == QuantType::Fp8Marlin {
+        let qbytes = rows * cols;
+        if raw_bytes.len() != qbytes + rows * 2 {
+            return Err(expert_shape_err(name, raw_bytes.len(), rows, cols, quant_type));
+        }
+        let w8a8 = !facts.rocm
+            && facts.cc >= 89
+            && !facts.exact
+            && rows > 0
+            && cols > 0
+            && cols.is_multiple_of(128)
+            && std::env::var("FLLM_FP8_GEMM").map_or(true, |v| v.trim() != "0");
+        if w8a8 {
+            let scale_raw = &raw_bytes[qbytes..];
+            let scales: Vec<u8> = scale_raw.as_chunks::<2>().0.iter().flat_map(|c| half::f16::from_le_bytes(*c).to_f32().to_le_bytes()).collect();
+            return Ok(ExpertHostPart::Converted(Box::new(CudaExpertHostPart { quant_type: QuantType::Fp8Marlin, bytes: raw_bytes.to_vec(), extra: Some(scales), scale: 1.0, perm_bytes: None })));
+        }
+        let marlin_ok = !facts.rocm && facts.cc >= 75 && cols.is_multiple_of(128) && rows.is_multiple_of(128);
+        if marlin_ok {
+            return refuse("FP8M (Marlin W8A16)");
+        }
+        if !facts.rocm {
+            if let Some((block_kind, block_bytes)) = crate::cpu_fp8::fp8m_as_fp8b(raw_bytes, rows, cols) {
+                return ok(block_bytes, QuantType::from_gguf_type_id(block_kind));
+            }
+        }
+        // AMD, or too wide for a tile: requantized or expanded by the last branches of this function
+    }
+    // Q8_0 expert path (old `upload_expert_weight`, 54f3650): every shape with cols % 32 == 0
+    // outside ROCm goes through `upload_q8_0_raw` (the padded device layout), whatever the shape;
+    // the Marlin branch of `upload_weight` is dense-only and never taken for an expert.
+    if quant_type == QuantType::Q8_0 && !facts.rocm && cols.is_multiple_of(32) {
+        if raw_bytes.len() != rows * (cols / 32) * 34 {
+            return Err(expert_shape_err(name, raw_bytes.len(), rows, cols, quant_type));
+        }
+        return ok({ let mut v = q8_0_device_layout(raw_bytes, rows, cols); v.resize(v.len().max(1).div_ceil(256) * 256, 0); v }, QuantType::Q8_0);
+    }
+    // 8-bit GPTQ (Q8Z, not permuted): the old expert path kept the raw blocks for every shape
+    // with cols % group == 0 outside ROCm (`upload_expert_weight` at 54f3650, raw_only arm);
+    // the Marlin branch of `upload_weight` is dense-only. Permuted Q8ZP needs the repack.
+    if let Some(group) = quant_type.q8z_group() {
+        let q8z_len = rows * (cols / group) * (group + 3);
+        if quant_type.is_q8zp() {
+            if raw_bytes.len() != q8z_len + cols * 4 {
+                return Err(invalid(format!("{name}: {} bytes are not {rows} x {cols} {quant_type:?} (expected {})", raw_bytes.len(), q8z_len + cols * 4)));
+            }
+            return refuse("Q8ZP");
+        }
+        if raw_bytes.len() != q8z_len {
+            return Err(expert_shape_err(name, raw_bytes.len(), rows, cols, quant_type));
+        }
+        if !facts.rocm && cols.is_multiple_of(group) {
+            let stride = raw_bytes.len().max(1).div_ceil(256) * 256;
+            let mut padded = vec![0u8; stride];
+            padded[..raw_bytes.len()].copy_from_slice(raw_bytes);
+            return ok(padded, quant_type);
+        }
+        let values = crate::compute::dequantize(raw_bytes, kind, rows * cols).map_err(|e| BackendError::UnsupportedOperation(format!("{name}: {e}")))?;
+        return ok(values.iter().flat_map(|&v| half::f16::from_f32(v).to_bits().to_le_bytes()).collect(), QuantType::F16);
+    }
+    // 4-bit AWQ/GPTQ (Q4Z): the old expert path (`upload_expert_weight` at 54f3650) keeps the
+    // raw blocks only where the grouped GEMM runs them (`moe_grouped_supported`); otherwise the
+    // dense `upload_weight` branch runs the Marlin repack, which a promotion cannot do, so the
+    // host part refuses it and the first upload takes the old way. The permuted Q4ZP always needs the repack.
+    if let Some(group) = quant_type.q4z_group() {
+        if quant_type.is_q4zp() || quant_type == QuantType::Nvfp4Marlin {
+            return refuse("Q4ZP / NVFP4 Marlin words as a file type");
+        }
+        let q4z_bytes = rows * (cols / group) * (group / 2 + 3);
+        if raw_bytes.len() != q4z_bytes {
+            return Err(expert_shape_err(name, raw_bytes.len(), rows, cols, quant_type));
+        }
+        let grouped_ok = !facts.rocm && facts.cc >= 75 && moe::grouped_supported(facts.cc, quant_type, cols, 16);
+        if grouped_ok {
+            if facts.cc >= 75 && rows.is_multiple_of(64) && cols.is_multiple_of(128) && cols.is_multiple_of(group) && matches!(group, 32 | 64 | 128) && !marlin_q4z_disabled() {
+                let mut bytes = q4z_marlin_pack_host(raw_bytes, rows, cols, group);
+                bytes.resize(bytes.len().max(1).div_ceil(256) * 256, 0);
+                let device_type = match group {
+                    32 => QuantType::Other(0x8000_0110),
+                    64 => QuantType::Other(0x8000_0111),
+                    _ => QuantType::Other(0x8000_0112),
+                };
+                return Ok(ExpertHostPart::Converted(Box::new(CudaExpertHostPart { quant_type: device_type, bytes, extra: None, scale: 1.0, perm_bytes: None })));
+            }
+            let stride = raw_bytes.len().max(1).div_ceil(256) * 256;
+            let mut padded = vec![0u8; stride];
+            padded[..raw_bytes.len()].copy_from_slice(raw_bytes);
+            return Ok(ExpertHostPart::Converted(Box::new(CudaExpertHostPart { quant_type, bytes: padded, extra: None, scale: 1.0, perm_bytes: None })));
+        }
+        return refuse("Q4Z Marlin");
+    }
+    // NVFP4: the first upload folds the tensor scale into the device weight (`upload_weight_scaled`
+    // at 54f3650 passes 1.0 here for an expert, and the scale tables carry the scale too), while a
+    // promotion would convert with the tensor scale and scale twice; without FP4 tensor cores the
+    // old way expands through `upload_weight`, which the host part does not mirror. Refused for the
+    // cache; the first upload takes the old way.
+    if quant_type == QuantType::NvFp4 {
+        // The arena packs NVFP4 raw; a first upload folds the tensor scale without FP4 cores
+        // (F16 expansion) or through the Marlin words kernel, so no single host layout matches
+        // every upload. Refused for slots; the layer stays unslotted.
+        return refuse("NVFP4 (tensor scale)");
+    }
+    // MLX affine: three planes on the device, refused where the shape does not fit.
+    if let Some(m) = quant_type.mlx_affine() {
+        // no native MLX kernels on AMD, as in `upload_weight`: the decoder expands the weights before the upload
+        if facts.rocm || !super::mlx::device_shape_ok(m, rows, cols) {
+            return Err(BackendError::UnsupportedQuant(quant_type));
+        }
+        let bytes = super::mlx::device_planes(raw_bytes, m, rows, cols).map_err(|e| invalid(format!("{name}: {e}")))?;
+        return ok(bytes, quant_type);
+    }
+    // IQ4_NL / IQ4_XS run as IQ4_NL blocks in the legacy device layout; MXFP4 through the same grid.
+    if (kind == 20 && cols.is_multiple_of(32)) || (kind == 23 && cols.is_multiple_of(256)) {
+        let blocks = rows * cols / 32;
+        let nl = if kind == 20 { raw_bytes.to_vec() } else { iq4_xs_to_nl(raw_bytes, rows * cols / 256) };
+        if nl.len() != blocks * 18 {
+            return Err(invalid(format!("{name}: {} bytes are not {rows} x {cols} {quant_type:?}", raw_bytes.len())));
+        }
+        return ok({ let mut v = legacy_device_layout(&nl, rows, cols, 2); v.resize(v.len().max(1).div_ceil(256) * 256, 0); v }, QuantType::IQ4_NL);
+    }
+    if kind == 39 && cols.is_multiple_of(32) {
+        if raw_bytes.len() != rows * (cols / 32) * 17 {
+            return Err(invalid(format!("{name}: {} bytes are not {rows} x {cols} MXFP4", raw_bytes.len())));
+        }
+        return ok({ let mut v = legacy_device_layout(&mxfp4_to_nl(raw_bytes), rows, cols, 2); v.resize(v.len().max(1).div_ceil(256) * 256, 0); v }, QuantType::Mxfp4);
+    }
+    if matches!(quant_type, QuantType::Exl2 | QuantType::Exl3) && facts.cc >= 60 && !facts.rocm {
+        crate::cpu_exl::validate(raw_bytes, kind, rows, cols).map_err(|e| invalid(format!("{name}: {e}")))?;
+        return ok(raw_bytes.to_vec(), quant_type);
+    }
+    if NATIVE_KINDS.contains(&kind) || (kind == 40 && facts.fp4) || quant_type.is_bnb() {
+        let (block, width) = (quant_type.block_size(), quant_type.block_bytes());
+        if block == 0 || !cols.is_multiple_of(block) || raw_bytes.len() != rows * (cols / block) * width {
+            return Err(invalid(format!("{name}: {} bytes are not {rows} x {cols} {quant_type:?}", raw_bytes.len())));
+        }
+        if kind == 14 {
+            let blocks = raw_bytes.len() / 210;
+            let mut padded = vec![0u8; blocks * 224];
+            for b in 0..blocks {
+                padded[b * 224..b * 224 + 210].copy_from_slice(&raw_bytes[b * 210..(b + 1) * 210]);
+            }
+            padded.resize(padded.len().max(1).div_ceil(256) * 256, 0);
+            return ok(padded, quant_type);
+        }
+        if matches!(kind, 2 | 3 | 6 | 7) && cols.is_multiple_of(32) {
+            return ok({ let mut v = legacy_device_layout(raw_bytes, rows, cols, kind); v.resize(v.len().max(1).div_ceil(256) * 256, 0); v }, quant_type);
+        }
+        if kind == 8 && cols.is_multiple_of(32) {
+            return ok({ let mut v = q8_0_device_layout(raw_bytes, rows, cols); v.resize(v.len().max(1).div_ceil(256) * 256, 0); v }, quant_type);
+        }
+        if kind == 12 {
+            // The slot holds the raw blocks only: the grouped and decode kernels of a slotted layer
+            // read them, and the prompt Marlin shadow is a dense-only extra the slot path never
+            // reads. Staging the shadow would only waste host time and uploads.
+            let stride = raw_bytes.len().max(1).div_ceil(256) * 256;
+            let mut padded = vec![0u8; stride];
+            padded[..raw_bytes.len()].copy_from_slice(raw_bytes);
+            return ok(padded, quant_type);
+        }
+        {
+            let stride = raw_bytes.len().max(1).div_ceil(256) * 256;
+            let mut padded = vec![0u8; stride];
+            padded[..raw_bytes.len()].copy_from_slice(raw_bytes);
+            return ok(padded, quant_type);
+        }
+    }
+    // The terminal branches of old `upload_weight` (54f3650): requantize to Q5_K where cols is a
+    // multiple of 256, else expand to F32. NVFP4 never reaches here (refused above).
+    if cols.is_multiple_of(256) {
+        use rayon::prelude::*;
+        let values = crate::compute::dequantize(raw_bytes, kind, rows * cols).map_err(|e| BackendError::UnsupportedOperation(format!("{name}: {e}")))?;
+        let row_bytes = cols / 256 * 176;
+        let mut out = vec![0u8; rows * row_bytes];
+        out.par_chunks_mut(row_bytes).zip(values.par_chunks(cols)).for_each(|(dst, src)| {
+            let mut row = Vec::with_capacity(row_bytes);
+            fllm_checkpoint::quantize_row(fllm_checkpoint::QType::Q5K, src, &mut row);
+            dst.copy_from_slice(&row);
+        });
+        return ok(out, QuantType::Q5_K);
+    }
+    let values = crate::compute::dequantize(raw_bytes, kind, rows * cols).map_err(|e| BackendError::UnsupportedOperation(format!("{name}: {e}")))?;
+    Ok(ExpertHostPart::Converted(Box::new(CudaExpertHostPart {
+        quant_type: QuantType::F32,
+        bytes: values.iter().flat_map(|v| v.to_le_bytes()).collect(),
+        extra: None,
+        scale: 1.0,
+        perm_bytes: None,
+    })))
+}
+
+/// Exact device bytes of [`cuda_expert_host_part`] for every format that needs no repack kernel,
+/// from the shape alone. `None` for a format the host part refuses (the planner then applies the
+/// same refusal at load).
+pub(crate) fn cuda_expert_device_bytes(facts: &CudaExpertFacts, quant_type: QuantType, rows: usize, cols: usize) -> Option<u64> {
+    let kind = quant_type.to_gguf_type_id();
+    match quant_type {
+        QuantType::F32 => Some((rows as u64).saturating_mul(cols as u64).saturating_mul(4)),
+        QuantType::F16 | QuantType::BF16 => { let raw = (rows as u64).saturating_mul(cols as u64).saturating_mul(2); Some(raw.max(1).div_ceil(256).saturating_mul(256)) }
+        QuantType::Q4_K => {
+            let raw = (rows as u64).saturating_mul(cols.div_ceil(256) as u64).saturating_mul(144);
+            Some(raw.max(1).div_ceil(256).saturating_mul(256))
+        }
+        QuantType::Q8_0 => {
+            // Old expert path: raw padded layout for every cols % 32 == 0 shape outside ROCm.
+            if !facts.rocm && cols.is_multiple_of(32) {
+                let raw = (rows as u64).saturating_mul((cols.div_ceil(256) * 8) as u64).saturating_mul(34);
+                Some(raw.max(1).div_ceil(256).saturating_mul(256))
+            } else {
+                Some(super::default_device_weight_bytes(quant_type, rows, cols))
+            }
+        }
+        QuantType::Q6_K if cols.is_multiple_of(256) => { let raw = (rows as u64).saturating_mul((cols / 256) as u64).saturating_mul(224); Some(raw.max(1).div_ceil(256).saturating_mul(256)) }
+        QuantType::Q4_0 | QuantType::Q4_1 | QuantType::Q5_0 | QuantType::Q5_1 if cols.is_multiple_of(32) => {
+            let raw = (rows as u64).saturating_mul((cols.div_ceil(256) * 8) as u64).saturating_mul(quant_type.block_bytes() as u64);
+            Some(raw.max(1).div_ceil(256).saturating_mul(256))
+        }
+        QuantType::IQ4_NL if cols.is_multiple_of(32) => { let raw = (rows as u64).saturating_mul((cols.div_ceil(256) * 8) as u64).saturating_mul(18); Some(raw.max(1).div_ceil(256).saturating_mul(256)) }
+        QuantType::IQ4_XS if cols.is_multiple_of(256) => { let raw = (rows as u64).saturating_mul((cols.div_ceil(256) * 8) as u64).saturating_mul(18); Some(raw.max(1).div_ceil(256).saturating_mul(256)) }
+        QuantType::Mxfp4 if cols.is_multiple_of(32) => { let raw = (rows as u64).saturating_mul((cols.div_ceil(256) * 8) as u64).saturating_mul(18); Some(raw.max(1).div_ceil(256).saturating_mul(256)) }
+        QuantType::NvFp4 => None,
+        QuantType::Fp8Marlin => {
+            if !facts.rocm && facts.cc >= 89 && !facts.exact && cols.is_multiple_of(128) && rows > 0 {
+                Some((rows as u64).saturating_mul(cols as u64).saturating_add((rows as u64).saturating_mul(2)))
+            } else if !facts.rocm && facts.cc >= 75 && cols.is_multiple_of(128) && rows.is_multiple_of(128) {
+                None
+            } else if let Some(layout) = fllm_gguf_probe::fp8b_type_id(1, cols.next_power_of_two())
+                .filter(|_| !facts.rocm)
+                .and_then(|id| fllm_gguf_probe::Fp8bLayout::new(id, cols, rows, 1))
+            {
+                // `fp8m_as_fp8b`: codes, one FP32 scale per row and the trailer
+                Some(layout.total_len() as u64)
+            } else if cols.is_multiple_of(256) {
+                Some((rows as u64).saturating_mul((cols / 256) as u64).saturating_mul(176))
+            } else {
+                Some((rows as u64).saturating_mul(cols as u64).saturating_mul(4))
+            }
+        }
+        _ => {
+            if let Some(group) = quant_type.q8z_group() {
+                if quant_type.is_q8zp() {
+                    // Permuted Q8ZP needs the repack (dense `upload_weight` branch).
+                    return None;
+                }
+                // Non-permuted Q8Z experts keep the raw blocks for every cols % group == 0 shape.
+                if facts.rocm {
+                    Some((rows as u64).saturating_mul(cols as u64).saturating_mul(2))
+                } else if cols.is_multiple_of(group) {
+                    let raw = (rows as u64).saturating_mul((cols / group) as u64).saturating_mul((group + 3) as u64);
+                    Some(raw.max(1).div_ceil(256).saturating_mul(256))
+                } else {
+                    Some((rows as u64).saturating_mul(cols as u64).saturating_mul(2))
+                }
+            } else if let Some(group) = quant_type.q4z_group() {
+                if quant_type == QuantType::Nvfp4Marlin || quant_type.is_q4zp() {
+                    return None;
+                }
+                let grouped_ok = !facts.rocm && facts.cc >= 75 && moe::grouped_supported(facts.cc, quant_type, cols, 16);
+                if grouped_ok {
+                    if facts.cc >= 75 && rows.is_multiple_of(64) && cols.is_multiple_of(128) && cols.is_multiple_of(group) && matches!(group, 32 | 64 | 128) && !marlin_q4z_disabled() {
+                        let m = q4z_marlin_bytes_host(rows, cols, group) as u64;
+                        Some(m.max(1).div_ceil(256).saturating_mul(256))
+                    } else {
+                        let raw = (rows as u64).saturating_mul((cols / group) as u64).saturating_mul((group / 2 + 3) as u64);
+                        Some(raw.max(1).div_ceil(256).saturating_mul(256))
+                    }
+                } else {
+                    // Dense Q4Z experts take the Marlin repack on the old way; refused for slots.
+                    None
+                }
+            } else if quant_type.mlx_affine().is_some() {
+                let m = quant_type.mlx_affine().unwrap();
+                if !facts.rocm && super::mlx::device_shape_ok(m, rows, cols) {
+                    Some(super::mlx::planes(m, rows, cols).total as u64)
+                } else {
+                    None
+                }
+            } else if fllm_gguf_probe::fp8b_type(kind) {
+                if facts.rocm || !(rows * cols).is_multiple_of(4) {
+                    Some((rows as u64).saturating_mul(cols as u64).saturating_mul(2))
+                } else {
+                    // codes, scales and trailer as in the file
+                    fllm_gguf_probe::Fp8bLayout::new(kind, cols, rows, 1).map(|layout| layout.total_len() as u64)
+                }
+            } else if NATIVE_KINDS.contains(&kind) {
+                // The arena slice is the 256-aligned stride of the converted bytes.
+                let base = match kind {
+                    14 if cols.is_multiple_of(256) => (rows as u64).saturating_mul((cols / 256) as u64).saturating_mul(224),
+                    8 if cols.is_multiple_of(32) && !facts.rocm => (rows as u64).saturating_mul((cols.div_ceil(256) * 8) as u64).saturating_mul(34),
+                    2 | 3 | 6 | 7 if cols.is_multiple_of(32) => (rows as u64).saturating_mul((cols.div_ceil(256) * 8) as u64).saturating_mul(quant_type.block_bytes() as u64),
+                    _ => super::default_device_weight_bytes(quant_type, rows, cols),
+                };
+                Some(base.max(1).div_ceil(256).saturating_mul(256))
+            } else if cols.is_multiple_of(256) {
+                Some((rows as u64).saturating_mul((cols / 256) as u64).saturating_mul(176))
+            } else {
+                Some((rows as u64).saturating_mul(cols as u64).saturating_mul(4))
+            }
+        }
+    }
+}
+
 /// Size of one of the two pinned buffers of an upload, and of the pieces that the threads fill (a multiple of every element size).
 const STAGING_BYTES: usize = 16 << 20;
 const STAGING_PIECE: usize = 1 << 20;
@@ -2575,7 +3135,8 @@ impl Backend for CudaBackend {
         let marlin_q8 = !std::env::var("FLLM_Q8_0_MARLIN").is_ok_and(|v| v.trim() == "0")
             && !is_exact_math()
             && hopper_fp8::int8_gemm_mode() != 1;
-        super::cuda_device_weight_bytes(
+        let expert = cuda_expert_device_bytes(&CudaExpertFacts::of(self), quant_type, rows, cols);
+        let dense = super::cuda_device_weight_bytes(
             quant_type,
             rows,
             cols,
@@ -2584,7 +3145,11 @@ impl Backend for CudaBackend {
             self.act() == ActDtype::Bf16,
             is_marlin_q4k_enabled(),
             marlin_q8,
-        )
+        );
+        // A slot holds the expert conversion's bytes; the dense layout (with its Marlin
+        // shadow) is a different upload that slots never take, so it must not inflate the
+        // slot size. Only a format the conversion refuses falls back to the dense bound.
+        expert.unwrap_or(dense)
     }
     fn device_linear_weight_bytes(&self, quant_type: QuantType, rows: usize, cols: usize) -> u64 {
         if self.keeps_blocks(quant_type, rows, cols) {
@@ -2970,6 +3535,36 @@ impl Backend for CudaBackend {
         self.upload_weight(name, &bytes, QuantType::F16, rows, cols, bias)
     }
 
+    fn expert_device_part(
+        &self,
+        name: &str,
+        raw_bytes: &[u8],
+        quant_type: QuantType,
+        rows: usize,
+        cols: usize,
+        bias: Option<&[f32]>,
+        scale: f32,
+        input_scale: f32,
+    ) -> Result<crate::backend::ExpertDevicePart, BackendError> {
+        let facts = CudaExpertFacts::of(self);
+        match cuda_expert_host_part(&facts, name, raw_bytes, quant_type, rows, cols, bias, scale, input_scale)? {
+            ExpertHostPart::Converted(part) => {
+                let bytes = part.bytes;
+                let mut extra = part.extra;
+                if let Some(perm) = part.perm_bytes {
+                    match &mut extra {
+                        Some(e) => e.extend_from_slice(&perm),
+                        None => extra = Some(perm),
+                    }
+                }
+                Ok((part.quant_type, bytes, extra))
+            }
+            ExpertHostPart::NeedsRepack => Err(BackendError::UnsupportedOperation(format!(
+                "{name}: {quant_type:?} needs a repack step on the device; the hot-expert cache refuses it for now"
+            ))),
+        }
+    }
+
     fn upload_expert_weight(
         &self,
         name: &str,
@@ -2979,46 +3574,42 @@ impl Backend for CudaBackend {
         cols: usize,
         bias: Option<&[f32]>,
     ) -> Result<DeviceWeight, BackendError> {
-        if let Some((group, row_bytes, raw_only)) = quant_type
-            .q4z_group()
-            .filter(|_| !quant_type.is_q4zp())
-            .map(|g| (g, (cols / g) * (g / 2 + 3), false))
-            .or_else(|| quant_type.q8z_group().filter(|_| !quant_type.is_q8zp()).map(|g| (g, (cols / g) * (g + 3), true)))
-        {
-            if (raw_only && !self.rocm && cols.is_multiple_of(group)) || (!raw_only && self.moe_grouped_supported(quant_type, cols, 16)) {
-                if raw_bytes.len() != rows * row_bytes {
-                    return Err(invalid(format!("{name}: {} bytes are not {rows} x {cols} {quant_type:?}", raw_bytes.len())));
-                }
-                let buffer = self.alloc(raw_bytes.len())?;
-                self.upload_sync(&buffer, raw_bytes)?;
-                let bias = match bias {
-                    Some(b) if b.len() != rows => {
-                        return Err(invalid(format!("{name}: bias has {} values for {rows} rows", b.len())))
-                    }
-                    Some(b) => {
-                        let buf = self.alloc(b.len() * 4)?;
-                        let raw: Vec<u8> = b.iter().flat_map(|v| v.to_le_bytes()).collect();
-                        self.upload_sync(&buf, &raw)?;
+        let facts = CudaExpertFacts::of(self);
+        match cuda_expert_host_part(&facts, name, raw_bytes, quant_type, rows, cols, bias, 1.0, 0.0) {
+            Ok(ExpertHostPart::Converted(part)) => {
+                let buffer = self.alloc(part.bytes.len().max(4))?;
+                self.upload_sync(&buffer, &part.bytes)?;
+                let bias_buf = bias.map(|b| self.upload_floats(b)).transpose()?;
+                let perm = match (&part.perm_bytes, &part.extra) {
+                    (Some(p), _) => {
+                        let buf = self.alloc(p.len().max(4))?;
+                        self.upload_sync(&buf, p)?;
                         Some(buf)
                     }
-                    None => None,
+                    (None, Some(e)) => {
+                        let buf = self.alloc(e.len().max(4))?;
+                        self.upload_sync(&buf, e)?;
+                        Some(buf)
+                    }
+                    (None, None) => None,
                 };
-                return Ok(DeviceWeight {
+                Ok(DeviceWeight {
                     name: name.to_string(),
                     buffer,
-                    quant_type,
+                    quant_type: part.quant_type,
                     rows,
                     cols,
-                    bias,
-                    scale: 1.0,
-                    perm: None,
-                });
+                    bias: bias_buf,
+                    scale: part.scale,
+                    perm,
+                })
             }
+            // A format the host part refuses takes the old way through the dense upload, whose
+            // repack kernels run in stream order here; a promotion refuses it (the layer is
+            // unslotted), so first upload and promotion can never differ in bytes.
+            Ok(ExpertHostPart::NeedsRepack) => self.upload_weight(name, raw_bytes, quant_type, rows, cols, bias),
+            Err(e) => Err(e),
         }
-        if quant_type == QuantType::Q8_0 && !self.rocm && cols.is_multiple_of(32) {
-            return self.upload_q8_0_raw(name, raw_bytes, rows, cols, bias);
-        }
-        self.upload_weight(name, raw_bytes, quant_type, rows, cols, bias)
     }
 
     fn upload_embedding_weight(
@@ -3164,38 +3755,29 @@ impl Backend for CudaBackend {
                 && cols.is_multiple_of(128)
                 && cols.is_multiple_of(group)
                 && matches!(group, 32 | 64 | 128)
-                && !matches!(std::env::var("FLLM_MOE_MARLIN").ok().as_deref(), Some("0" | "off" | "false" | "no"));
+                && !marlin_q4z_disabled();
             if use_marlin {
-                let mstride = unsafe { fllm_cuda_moe_marlin_expert_bytes(to_c(rows, "rows")?, to_c(cols, "cols")?, to_c(group, "group")?) };
-                let marlin_arena = self.alloc((experts.len() * mstride).max(1))?;
-                {
-                    let staging = self.alloc(packed.len().max(1))?;
-                    self.upload_sync(&staging, &packed)?;
-                    check(unsafe {
-                        fllm_cuda_moe_marlin_pack(
-                            self.device,
-                            dev_ptr(&staging)?.cast(),
-                            stride,
-                            dev_ptr(&marlin_arena)?.cast(),
-                            mstride,
-                            to_c(experts.len(), "experts")?,
-                            to_c(rows, "rows")?,
-                            to_c(cols, "cols")?,
-                            to_c(group, "group")?,
-                        )
-                    })?;
+                // Packed on the host by the same function the promotion stages with: the arena
+                // and a slot hold identical bytes, and no device repack pass is needed.
+                let mstride = q4z_marlin_bytes_host(rows, cols, group);
+                let aligned = mstride.max(1).div_ceil(256) * 256;
+                let mut marlin_packed = vec![0u8; experts.len() * aligned];
+                for (idx, (bytes, _)) in experts.iter().enumerate() {
+                    marlin_packed[idx * aligned..idx * aligned + mstride].copy_from_slice(&q4z_marlin_pack_host(bytes, rows, cols, group));
                 }
+                let marlin_arena = self.alloc(marlin_packed.len().max(1))?;
+                self.upload_sync(&marlin_arena, &marlin_packed)?;
                 let mq = match group {
                     32 => QuantType::Other(0x8000_0110),
                     64 => QuantType::Other(0x8000_0111),
                     128 => QuantType::Other(0x8000_0112),
                     _ => unreachable!(),
                 };
-                (marlin_arena, mstride, mstride, mq)
+                (marlin_arena, aligned, aligned, mq)
             } else {
                 let arena = self.alloc(packed.len().max(1))?;
                 self.upload_sync(&arena, &packed)?;
-                (arena, stride, raw_len, quant_type)
+                (arena, stride, stride, quant_type)
             }
         } else if matches!(kind, 0 | 1 | 2 | 3 | 6 | 7 | 8 | 10..=14 | 16..=22 | 29 | 30 | 39 | 40 | 42)
             && !(kind == 30 && self.cc < 80)
@@ -3246,7 +3828,7 @@ impl Backend for CudaBackend {
             }
             let arena = self.alloc(packed.len().max(1))?;
             self.upload_sync(&arena, &packed)?;
-            (arena, stride, dev_len, quant_type)
+            (arena, stride, stride, quant_type)
         } else {
             return Ok(None);
         };
@@ -3289,6 +3871,10 @@ impl Backend for CudaBackend {
 
     fn moe_device_available(&self) -> bool {
         !self.rocm && self.cc >= 75 && moe::moe_enabled()
+    }
+
+    fn moe_slot_ops_supported(&self) -> bool {
+        self.moe_device_available()
     }
 
     fn moe_linear_supported(&self, quant_type: QuantType, cols: usize) -> bool {
@@ -3336,6 +3922,58 @@ impl Backend for CudaBackend {
         let buf = self.alloc(table.len().max(8))?;
         self.upload_sync(&buf, &table)?;
         Ok(buf)
+    }
+
+    fn upload_pointer_table_opt(&self, entries: &[Option<&DeviceWeight>]) -> Result<DeviceBuffer, BackendError> {
+        let mut table = Vec::with_capacity(entries.len() * 8);
+        for w in entries {
+            let ptr = match w {
+                Some(w) => dev_ptr(&w.buffer)? as usize as u64,
+                None => 0,
+            };
+            table.extend_from_slice(&ptr.to_le_bytes());
+        }
+        let buf = self.alloc(table.len().max(8))?;
+        self.upload_sync(&buf, &table)?;
+        Ok(buf)
+    }
+
+    fn upload_bias_table_opt(&self, entries: &[Option<&DeviceWeight>]) -> Result<DeviceBuffer, BackendError> {
+        let mut table = Vec::with_capacity(entries.len() * 8);
+        for w in entries {
+            let ptr = match w {
+                Some(w) => {
+                    let bias = w.bias.as_ref().ok_or_else(|| invalid("upload_bias_table_opt: weight without a bias"))?;
+                    dev_ptr(bias)? as usize as u64
+                }
+                None => 0,
+            };
+            table.extend_from_slice(&ptr.to_le_bytes());
+        }
+        let buf = self.alloc(table.len().max(8))?;
+        self.upload_sync(&buf, &table)?;
+        Ok(buf)
+    }
+
+    fn write_pool_entry(&self, table: &DeviceBuffer, index: usize, buffer: Option<&DeviceBuffer>) -> Result<(), BackendError> {
+        let value: u64 = match buffer {
+            Some(b) => dev_ptr(b)? as usize as u64,
+            None => 0,
+        };
+        self.write_table_entries(table, index * 8, &value.to_le_bytes())
+    }
+
+    fn write_table_entries(&self, dst: &DeviceBuffer, offset: usize, bytes: &[u8]) -> Result<(), BackendError> {
+        if offset.checked_add(bytes.len()).is_none_or(|end| end > dst.size) {
+            return Err(invalid("write_table_entries: past the end of the table"));
+        }
+        // SAFETY: `offset` and `bytes` stay inside `dst` (checked above).
+        let base = unsafe { dev_ptr(dst)?.add(offset) };
+        check(unsafe { fllm_cuda_h2d_sync(self.device, base.cast(), bytes.as_ptr().cast(), bytes.len()) })
+    }
+
+    fn device_sync(&self) -> Result<(), BackendError> {
+        check(unsafe { fllm_cuda_device_sync(self.device) })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3497,6 +4135,20 @@ impl CudaStream {
         if self.pin_failed || raw.is_empty() {
             return;
         }
+        // Bound the locked memory by the budget (docs/moe-streaming.md): pinning used to keep every
+        // range it ever locked until the stream died, which on a model larger than RAM pinned more
+        // host memory than the machine has and forced the mapping out of the page cache. Past the
+        // budget copies run from pageable memory (about half the speed, but the model keeps
+        // streaming from the SSD). `FLLM_PIN_BUDGET_MB` sizes the budget; 0 disables pinning.
+        let budget_bytes = pin_budget_bytes();
+        if budget_bytes == 0 {
+            return;
+        }
+        let pinned_total0: usize = self.pinned.iter().map(|(&s, &e)| e.saturating_sub(s)).sum();
+        if pinned_total0 >= budget_bytes {
+            return;
+        }
+        let mut pinned_total = pinned_total0;
         const PAGE: usize = 4096;
         let (start, end) = (raw.as_ptr() as usize, raw.as_ptr() as usize + raw.len());
         // Model tensors (megabytes of a read-only file mapping) are rounded outwards so that one range covers the whole tensor. A
@@ -3525,6 +4177,10 @@ impl CudaStream {
             pieces.push((cur, b));
         }
         for (s, e) in pieces {
+            if pinned_total + (e - s) > budget_bytes {
+                // Past the budget: leave the rest pageable (the copies still work, slower).
+                break;
+            }
             // SAFETY: the range lies inside the caller's live mapping (page-rounded outwards, never unmapped while the
             // model is loaded).
             if unsafe { fllm_cuda_host_register(self.device, s as *mut c_void, e - s) } != 0 {
@@ -3532,6 +4188,7 @@ impl CudaStream {
                 return;
             }
             self.pinned.insert(s, e);
+            pinned_total += e - s;
         }
     }
 
@@ -4810,6 +5467,10 @@ impl Stream for CudaStream {
 
     fn moe_align(&mut self, ids: &DeviceBuffer, sort: &mut MoeSort, expert_offset: usize, num_local: usize) -> Result<(), BackendError> {
         moe::align(self.raw, ids, sort, expert_offset, num_local)
+    }
+
+    fn moe_align_masked_host(&mut self, ids_h: &[i32], resident_mask: &[bool], sort: &mut MoeSort) -> Result<(), BackendError> {
+        moe::align_masked_host(self, ids_h, resident_mask, sort)
     }
 
     fn moe_grouped_linear(&mut self, call: MoeGrouped<'_>) -> Result<(), BackendError> {
@@ -10244,5 +10905,540 @@ mod nvfp4_layout_tests {
         assert!(hip_ssm_enabled_for_env(Some("1"), None));
         assert!(!hip_ssm_enabled_for_env(Some("1"), Some("1")));
         assert!(!hip_ssm_enabled_for_env(None, Some("1")));
+    }
+}
+
+#[cfg(test)]
+mod cuda_expert_conversion_tests {
+    use super::*;
+
+    fn facts(cc: u32) -> CudaExpertFacts {
+        CudaExpertFacts { cc, rocm: false, fp4: false, bf16_act: false, marlin_q4k: true, marlin_q8: true, exact: false, bf16_as_f16: true }
+    }
+
+    fn bytes(n: usize) -> Vec<u8> {
+        (0..n).map(|i| (i.wrapping_mul(37).wrapping_add(11) >> 3) as u8).collect()
+    }
+
+    fn converted(r: Result<ExpertHostPart, BackendError>) -> CudaExpertHostPart {
+        match r.unwrap() {
+            ExpertHostPart::Converted(c) => *c,
+            ExpertHostPart::NeedsRepack => panic!("host part refused (needs a repack)"),
+        }
+    }
+
+    fn file_len(kind: QuantType, rows: usize, cols: usize) -> usize {
+        let (block, width) = (kind.block_size(), kind.block_bytes());
+        rows * (cols / block) * width
+    }
+
+    #[test]
+    fn slot_bytes_are_exact_for_fp8_and_amd_takes_no_mlx_weights() {
+        for (rows, cols) in [(1024usize, 2048usize), (256, 512), (128, 128), (100, 256), (16, 64)] {
+            let mut raw = bytes(rows * cols);
+            raw.extend((0..rows).flat_map(|_| half::f16::from_f32(0.5).to_le_bytes()));
+            for cc in [70u32, 75, 80, 89] {
+                let f = facts(cc);
+                match cuda_expert_host_part(&f, "fp8m", &raw, QuantType::Fp8Marlin, rows, cols, None, 1.0, 0.0).unwrap() {
+                    ExpertHostPart::Converted(c) => {
+                        assert_eq!(cuda_expert_device_bytes(&f, QuantType::Fp8Marlin, rows, cols), Some(c.bytes.len() as u64), "FP8M {rows}x{cols} cc{cc}")
+                    }
+                    ExpertHostPart::NeedsRepack => assert_eq!(cuda_expert_device_bytes(&f, QuantType::Fp8Marlin, rows, cols), None),
+                }
+                let (id, block) = crate::cpu_fp8::fp8m_as_fp8b(&raw, rows, cols).unwrap();
+                let kind = QuantType::from_gguf_type_id(id);
+                let c = converted(cuda_expert_host_part(&f, "fp8b", &block, kind, rows, cols, None, 1.0, 0.0));
+                assert_eq!(cuda_expert_device_bytes(&f, kind, rows, cols), Some(c.bytes.len() as u64), "FP8B {rows}x{cols} cc{cc}");
+            }
+        }
+        let amd = CudaExpertFacts { rocm: true, ..facts(0) };
+        for (rows, cols, kind) in [(256usize, 512usize, QuantType::Q5_K), (16, 64, QuantType::F32)] {
+            let mut raw = bytes(rows * cols);
+            raw.extend((0..rows).flat_map(|_| half::f16::from_f32(0.5).to_le_bytes()));
+            let c = converted(cuda_expert_host_part(&amd, "fp8m", &raw, QuantType::Fp8Marlin, rows, cols, None, 1.0, 0.0));
+            assert_eq!((c.quant_type, cuda_expert_device_bytes(&amd, QuantType::Fp8Marlin, rows, cols)), (kind, Some(c.bytes.len() as u64)));
+        }
+        for kind in QuantType::mlx_affine_common() {
+            let raw = bytes(file_len(kind, 256, 512));
+            assert!(cuda_expert_host_part(&amd, "mlx", &raw, kind, 256, 512, None, 1.0, 0.0).is_err(), "{kind:?}");
+            assert_eq!(cuda_expert_device_bytes(&amd, kind, 256, 512), None, "{kind:?}");
+        }
+    }
+
+    /// For every format and shape: the slot size function (`cuda_expert_device_bytes`, also the
+    /// `device_weight_bytes` maximum) is at least the converted size from the host part, or the
+    /// host part refuses the format (then the planner must refuse it too, which the `None`
+    /// comparison asserts). This is the proof that a slot can never be too small.
+    #[test]
+    fn slot_bytes_cover_the_converted_size_for_every_format() {
+        let shapes = [(16usize, 256usize), (64, 512), (128, 256), (256, 512), (33, 768)];
+        let kinds = [
+            QuantType::F32,
+            QuantType::F16,
+            QuantType::BF16,
+            QuantType::Q4_0,
+            QuantType::Q4_1,
+            QuantType::Q5_0,
+            QuantType::Q5_1,
+            QuantType::Q8_0,
+            QuantType::Q2_K,
+            QuantType::Q3_K,
+            QuantType::Q4_K,
+            QuantType::Q5_K,
+            QuantType::Q6_K,
+            QuantType::IQ4_NL,
+            QuantType::IQ4_XS,
+            QuantType::Mxfp4,
+            QuantType::NvFp4,
+            QuantType::Q2_0,
+            QuantType::Tq1_0,
+            QuantType::Tq2_0,
+        ];
+        for cc in [70u32, 75, 80, 89, 100] {
+            for &kind in &kinds {
+                for &(rows, cols) in &shapes {
+                    if kind.block_size() == 0 || !cols.is_multiple_of(kind.block_size()) {
+                        continue;
+                    }
+                    let raw = bytes(file_len(kind, rows, cols));
+                    let part = cuda_expert_host_part(&facts(cc), "probe", &raw, kind, rows, cols, None, 1.0, 0.0);
+                    let estimate = cuda_expert_device_bytes(&facts(cc), kind, rows, cols);
+                    let part = part.map(|host| match host { ExpertHostPart::Converted(c) => Some(c), ExpertHostPart::NeedsRepack => None });
+                    match (part, estimate) {
+                        (Ok(Some(part)), Some(estimate)) => {
+                            assert!(
+                                (part.bytes.len() as u64) <= estimate,
+                                "{kind:?} {rows}x{cols} cc{cc}: converted {} bytes exceed the slot estimate {estimate}",
+                                part.bytes.len()
+                            );
+                            assert!(
+                                estimate >= file_len(kind, rows, cols) as u64,
+                                "{kind:?} {rows}x{cols} cc{cc}: slot estimate {estimate} below the file size"
+                            );
+                        }
+                        (Ok(None), None) => {}
+                        (Err(_), None) => {}
+                        (Ok(Some(part)), None) => panic!("{kind:?} {rows}x{cols} cc{cc}: converts to {} bytes but the slot estimate refuses it", part.bytes.len()),
+                        (Ok(None), Some(estimate)) => panic!("{kind:?} {rows}x{cols} cc{cc}: refused for a repack but the slot estimate is {estimate}"),
+                        (Err(e), Some(estimate)) => panic!("{kind:?} {rows}x{cols} cc{cc}: refused ({e}) but the slot estimate is {estimate}"),
+                    }
+                }
+            }
+        }
+    }
+
+    /// Experts of ordinary models have sizes that are multiples of 128. Before the common host part, `upload_expert_weight` kept Q8_0 and
+    /// Q8Z experts as raw blocks for the grouped kernels, whatever the shape.
+    #[test]
+    fn q8_experts_of_real_shapes_stay_raw() {
+        for cc in [75u32, 80, 89] {
+            for (rows, cols) in [(1024usize, 2048usize), (2048, 1024), (768, 2048)] {
+                let raw = bytes(file_len(QuantType::Q8_0, rows, cols));
+                let part = converted(cuda_expert_host_part(&facts(cc), "q8", &raw, QuantType::Q8_0, rows, cols, None, 1.0, 0.0));
+                assert_eq!((part.quant_type, part.bytes == q8_0_device_layout(&raw, rows, cols)), (QuantType::Q8_0, true));
+            }
+        }
+    }
+
+    /// The Marlin-shadow formats are refused by the host part (a promotion cannot run their
+    /// repack kernel), and the slot estimate refuses them with them. Q8_0 and non-permuted Q8Z
+    /// experts are NOT refused: the old expert path kept their raw blocks for every shape.
+    #[test]
+    fn marlin_shadow_formats_are_refused_for_promotions() {
+        // Q4ZP and NVFP4 are refused (the old code never stored their raw blocks for experts).
+        for kind in [QuantType::Q4ZP128, QuantType::NvFp4] {
+            let raw = bytes(file_len(kind, 256, 512));
+            match cuda_expert_host_part(&facts(80), "probe", &raw, kind, 256, 512, None, 1.0, 0.0).unwrap() {
+                ExpertHostPart::NeedsRepack => {}
+                other => panic!("{kind:?} must refuse for a repack, got {other:?}"),
+            }
+            assert_eq!(cuda_expert_device_bytes(&facts(80), kind, 256, 512), None, "{kind:?}");
+        }
+        // FP8M Marlin on sm_80 (no W8A8): refused.
+        let raw = bytes(256 * 256 + 256 * 2);
+        match cuda_expert_host_part(&facts(80), "probe", &raw, QuantType::Fp8Marlin, 256, 256, None, 1.0, 0.0)
+            .unwrap()
+        {
+            ExpertHostPart::NeedsRepack => {}
+            other => panic!("FP8M on sm_80 must refuse for a repack, got {other:?}"),
+        }
+        assert_eq!(cuda_expert_device_bytes(&facts(80), QuantType::Fp8Marlin, 256, 256), None);
+        // FP8M W8A8 on sm_89: raw bytes plus the FP32 scale table as extra.
+        let part = converted(cuda_expert_host_part(&facts(89), "probe", &raw, QuantType::Fp8Marlin, 256, 256, None, 1.0, 0.0));
+        assert_eq!(part.bytes, raw);
+        assert_eq!(part.extra.as_ref().unwrap().len(), 256 * 4);
+    }
+
+    /// Pins the device type and bytes the OLD expert upload (54f3650 `upload_expert_weight` +
+    /// `upload_weight`) produced, branch by branch, for real shapes at cc 70/75/80/89 and ROCm.
+    /// Compared against: BF16-as-F16 in `upload_weight`; FP8B via `hopper_fp8::upload_fp8_block`;
+    /// FP8M W8A8/block/F32 in `upload_weight`; Q8_0 raw via `upload_q8_0_raw`; Q8Z raw arm of
+    /// `upload_expert_weight`; Q4Z grouped arm of `upload_expert_weight` (Q4ZP refused);
+    /// NVFP4 refused (tensor scale in `upload_weight_scaled`); MLX planes; IQ4_NL/IQ4_XS/MXFP4
+    /// legacy layouts; EXL packed; NATIVE_KINDS raw with Q6_K padding, legacy kinds 2/3/6/7,
+    /// Q8_0 device layout and the Q4_K host dual; terminal Q5_K requantize / F32 expansion.
+    #[test]
+    fn old_expert_upload_is_pinned_for_every_format() {
+        let shapes = [(256usize, 512usize), (128, 256), (1024, 2048)];
+        let mut pin = |kind: QuantType, rows: usize, cols: usize, f: &CudaExpertFacts, expect: &Expect| {
+            let raw = bytes(file_len(kind, rows, cols));
+            let got = cuda_expert_host_part(f, "pin", &raw, kind, rows, cols, None, 1.0, 0.0).unwrap();
+            match (got, expect) {
+                (ExpertHostPart::NeedsRepack, Expect::Repack) => {}
+                (ExpertHostPart::Converted(c), Expect::Converted(dt, make)) => {
+                    assert_eq!(c.quant_type, *dt, "{kind:?} {rows}x{cols} cc{} rocm={}", f.cc, f.rocm);
+                    assert_eq!(c.bytes, make(&raw, rows, cols), "{kind:?} {rows}x{cols} bytes");
+                }
+                (g, e) => panic!("{kind:?} {rows}x{cols} cc{} rocm={}: got {g:?}, expected {e:?}", f.cc, f.rocm),
+            }
+        };
+        #[derive(Debug)]
+        enum Expect {
+            Repack,
+            Converted(QuantType, fn(&[u8], usize, usize) -> Vec<u8>),
+        }
+        let raw_of = |b: &[u8], _: usize, _: usize| b.to_vec();
+        fn bf16_as_f16(b: &[u8], _: usize, _: usize) -> Vec<u8> {
+            super::super::bf16_bytes_as_f16(b)
+        }
+        fn q6k_padded(b: &[u8], rows: usize, cols: usize) -> Vec<u8> {
+            let blocks = rows * (cols / 256);
+            let mut out = vec![0u8; blocks * 224];
+            for i in 0..blocks {
+                out[i * 224..i * 224 + 210].copy_from_slice(&b[i * 210..(i + 1) * 210]);
+            }
+            out
+        }
+        for cc in [70u32, 75, 80, 89] {
+            let f = &facts(cc);
+            for &(rows, cols) in &shapes {
+                // BF16 (upload_weight BF16 branch): F16 below sm_80, BF16 at/above.
+                {
+                    let expect = if cc < 80 {
+                        &Expect::Converted(QuantType::F16, bf16_as_f16)
+                    } else {
+                        &Expect::Converted(QuantType::BF16, raw_of)
+                    };
+                    pin(QuantType::BF16, rows, cols, f, expect);
+                }
+                // F16, F32: raw (NATIVE_KINDS / default).
+                pin(QuantType::F16, rows, cols, f, &Expect::Converted(QuantType::F16, raw_of));
+                pin(QuantType::F32, rows, cols, f, &Expect::Converted(QuantType::F32, raw_of));
+                // Q8_0 expert: upload_q8_0_raw for every shape (never the Marlin branch).
+                pin(QuantType::Q8_0, rows, cols, f, &Expect::Converted(QuantType::Q8_0, q8_0_device_layout));
+                // Q6_K: 210 -> 224 padding in the NATIVE_KINDS arm.
+                pin(QuantType::Q6_K, rows, cols, f, &Expect::Converted(QuantType::Q6_K, q6k_padded));
+                // Q5_K: native raw. Q2_K/Q3_K/IQ3_S: no decoder -> Q5_K requantize at cols%256==0.
+                pin(QuantType::Q5_K, rows, cols, f, &Expect::Converted(QuantType::Q5_K, raw_of));
+                // NVFP4: refused (tensor scale).
+                pin(QuantType::NvFp4, rows, cols, f, &Expect::Repack);
+                // Q4ZP128: refused (permuted Q4ZP needs the repack; grouped_kind 0x8000_0010..=12
+                // covers the non-permuted Q4Z32/64/128 only, while 0x8000_0018..=1A are Q8Z32/64/128).
+                pin(QuantType::Q4ZP128, rows, cols, f, &Expect::Repack);
+            }
+        }
+        // ROCm facts: Q8_0 falls to the default native arm (device layout), BF16 stays BF16.
+        let rocm = &CudaExpertFacts { rocm: true, ..facts(75) };
+        for &(rows, cols) in &shapes {
+            pin(QuantType::BF16, rows, cols, rocm, &Expect::Converted(QuantType::BF16, raw_of));
+            pin(QuantType::Q8_0, rows, cols, rocm, &Expect::Converted(QuantType::Q8_0, q8_0_device_layout));
+        }
+        // Q6_K padding and legacy layouts, checked byte-for-byte.
+        for &(rows, cols) in &shapes {
+            let f = facts(80);
+            let raw = bytes(file_len(QuantType::Q6_K, rows, cols));
+            let c = converted(cuda_expert_host_part(&f, "pin", &raw, QuantType::Q6_K, rows, cols, None, 1.0, 0.0));
+            assert_eq!(c.bytes.len(), rows * (cols / 256) * 224);
+            for kind in [QuantType::Q4_0, QuantType::Q4_1, QuantType::Q5_0, QuantType::Q5_1] {
+                let raw = bytes(file_len(kind, rows, cols));
+                let c = converted(cuda_expert_host_part(&f, "pin", &raw, kind, rows, cols, None, 1.0, 0.0));
+                assert_eq!(c.quant_type, kind);
+                assert_eq!(c.bytes, legacy_device_layout(&raw, rows, cols, kind.to_gguf_type_id()), "{kind:?}");
+            }
+        }
+    }
+
+    /// The packing of Q4Z experts on the host against the loops of the two packing kernels in `cuda/moe_marlin.cu`, written
+    /// out one thread after the other: the kernels that read this layout were built for that order.
+    #[test]
+    fn the_host_packs_q4z_experts_like_the_kernels_of_the_card() {
+        for group in [32usize, 64, 128] {
+            for (rows, cols) in [(64usize, 128usize), (64, 384), (128, 256), (192, 128), (256, 512), (1408, 384)] {
+                let block = group / 2 + 3;
+                let (row_bytes, groups) = (cols / group * block, cols / group);
+                let mut seed = 0x9E37_79B9u32 ^ (rows * cols + group) as u32;
+                let raw: Vec<u8> = (0..rows * row_bytes)
+                    .map(|_| {
+                        seed ^= seed << 13;
+                        seed ^= seed >> 17;
+                        seed ^= seed << 5;
+                        (seed >> 24) as u8
+                    })
+                    .collect();
+                let nib = |row: usize, k: usize| {
+                    let b = raw[row * row_bytes + k / group * block + (k % group) / 2];
+                    u32::from(if k % 2 == 1 { b >> 4 } else { b & 15 })
+                };
+                let mut want = vec![0u8; q4z_marlin_bytes_host(rows, cols, group)];
+                let s_off = rows * cols / 2;
+                let z_off = s_off + (groups * rows * 2).div_ceil(256) * 256;
+                let n_tiles = rows / 64;
+                for nt in 0..n_tiles {
+                    for kt in 0..cols / 16 {
+                        for lane in 0..32 {
+                            let k0 = kt * 16 + (lane & 3) * 2;
+                            for w in 0..4 {
+                                let c = nt * 64 + w * 16 + (lane >> 2);
+                                let places = [(c, k0), (c, k0 + 8), (c + 8, k0), (c + 8, k0 + 8), (c, k0 + 1), (c, k0 + 9), (c + 8, k0 + 1), (c + 8, k0 + 9)];
+                                let word = places.iter().enumerate().fold(0u32, |v, (n, (row, k))| v | nib(*row, *k) << (4 * n));
+                                let at = ((kt * n_tiles + nt) * 32 + lane) * 16 + w * 4;
+                                want[at..at + 4].copy_from_slice(&word.to_le_bytes());
+                            }
+                        }
+                    }
+                    for g in 0..groups {
+                        for idx in 0..64 {
+                            let from = (nt * 64 + (idx >> 3) + 8 * (idx & 7)) * row_bytes + g * block + group / 2;
+                            let at = s_off + (g * rows + nt * 64 + idx) * 2;
+                            want[at..at + 2].copy_from_slice(&raw[from..from + 2]);
+                        }
+                        for idx in 0..8 {
+                            let word = [0usize, 2, 4, 6, 1, 3, 5, 7].iter().enumerate().fold(0u32, |v, (i, inter)| {
+                                v | u32::from(raw[(nt * 64 + idx + 8 * inter) * row_bytes + g * block + group / 2 + 2] & 15) << (4 * i)
+                            });
+                            let at = z_off + (g * (rows / 8) + nt * 8 + idx) * 4;
+                            want[at..at + 4].copy_from_slice(&word.to_le_bytes());
+                        }
+                    }
+                }
+                let got = q4z_marlin_pack_host(&raw, rows, cols, group);
+                assert_eq!(got.len(), want.len());
+                let differ = got.iter().zip(&want).position(|(a, b)| a != b);
+                assert_eq!(differ, None, "group {group}, {rows} x {cols}: scales begin at {s_off}, zero points at {z_off}");
+            }
+        }
+    }
+
+    /// A slot must hold exactly what a first upload stores, for every format, shape and compute
+    /// capability. The arena upload (`upload_expert_projection`) and the host conversion the
+    /// promotion stages (`cuda_expert_host_part`) are compared in-process: the arena slice the
+    /// upload builds (stride, length, type, packed bytes) against the conversion result, and
+    /// the slot estimate (`cuda_expert_device_bytes`) against both. Where the arena would pack
+    /// by a device kernel the host cannot mirror, the conversion must refuse and the estimate
+    /// must be `None`, so the layer is left unslotted at load.
+    #[test]
+    fn a_slot_holds_what_a_first_upload_stores() {
+        fn arena_expect(cc: u32, rocm: bool, kind: QuantType, rows: usize, cols: usize, raw: &[u8]) -> Option<(QuantType, Vec<u8>)> {
+            // Mirrors the layout rules of `upload_expert_projection`: grouped formats only.
+            let grouped = !rocm && cc >= 75 && moe::grouped_supported(cc, kind, cols, 16);
+            if !grouped {
+                return None;
+            }
+            let kid = kind.to_gguf_type_id();
+            if let Some((group, is_q8z)) = kind.q4z_group().filter(|_| !kind.is_q4zp()).map(|g| (g, false)).or_else(|| kind.q8z_group().filter(|_| !kind.is_q8zp()).map(|g| (g, true))) {
+                if is_q8z {
+                    let raw_len = rows * (cols / group) * (group + 3);
+                    if raw.len() != raw_len {
+                        return None;
+                    }
+                    let stride = raw_len.max(1).div_ceil(256) * 256;
+                    let mut padded = vec![0u8; stride];
+                    padded[..raw_len].copy_from_slice(raw);
+                    return Some((kind, padded));
+                }
+                let use_marlin = rows.is_multiple_of(64) && cols.is_multiple_of(128) && cols.is_multiple_of(group) && matches!(group, 32 | 64 | 128) && !marlin_q4z_disabled();
+                if use_marlin {
+                    let mut packed = q4z_marlin_pack_host(raw, rows, cols, group);
+                    packed.resize(packed.len().max(1).div_ceil(256) * 256, 0);
+                    let mq = match group {
+                        32 => QuantType::Other(0x8000_0110),
+                        64 => QuantType::Other(0x8000_0111),
+                        _ => QuantType::Other(0x8000_0112),
+                    };
+                    return Some((mq, packed));
+                }
+                let raw_len = rows * (cols / group) * (group / 2 + 3);
+                let stride = raw_len.max(1).div_ceil(256) * 256;
+                let mut padded = vec![0u8; stride];
+                padded[..raw_len].copy_from_slice(raw);
+                return Some((kind, padded));
+            }
+            if matches!(kid, 0 | 1 | 2 | 3 | 6 | 7 | 8 | 10..=14 | 16..=22 | 29 | 30 | 39 | 42) && !(kid == 30 && cc < 80) {
+                let (block, width) = (kind.block_size(), kind.block_bytes());
+                if !cols.is_multiple_of(block) {
+                    return None;
+                }
+                let raw_len = rows * (cols / block) * width;
+                if raw.len() != raw_len {
+                    return None;
+                }
+                let dev: Vec<u8> = if kid == 14 {
+                    let blocks = raw_len / 210;
+                    let mut padded = vec![0u8; blocks * 224];
+                    for b in 0..blocks {
+                        padded[b * 224..b * 224 + 210].copy_from_slice(&raw[b * 210..(b + 1) * 210]);
+                    }
+                    padded
+                } else if kid == 8 {
+                    q8_0_device_layout(raw, rows, cols)
+                } else if matches!(kid, 2 | 3 | 6 | 7) {
+                    legacy_device_layout(raw, rows, cols, kid)
+                } else if kid == 20 {
+                    legacy_device_layout(raw, rows, cols, 2)
+                } else if kid == 39 {
+                    legacy_device_layout(&mxfp4_to_nl(raw), rows, cols, 2)
+                } else {
+                    raw.to_vec()
+                };
+                let stride = dev.len().max(1).div_ceil(256) * 256;
+                let mut padded = vec![0u8; stride];
+                padded[..dev.len()].copy_from_slice(&dev);
+                return Some((kind, padded));
+            }
+            None
+        }
+        let mut kinds: Vec<QuantType> = vec![
+            QuantType::F32, QuantType::F16, QuantType::BF16, QuantType::Q4_0, QuantType::Q4_1, QuantType::Q5_0, QuantType::Q5_1, QuantType::Q8_0,
+            QuantType::Q2_K, QuantType::Q3_K, QuantType::Q4_K, QuantType::Q5_K, QuantType::Q6_K, QuantType::IQ4_NL, QuantType::IQ4_XS, QuantType::Tq1_0, QuantType::Tq2_0,
+            QuantType::Q2_0, QuantType::Mxfp4, QuantType::NvFp4, QuantType::Q4Z32, QuantType::Q4Z64, QuantType::Q4Z128, QuantType::Q4ZP32, QuantType::Q4ZP64,
+            QuantType::Q4ZP128, QuantType::Nf4B64, QuantType::Nf4B128, QuantType::Fp4B64, QuantType::Fp4B128, QuantType::Int8Row, QuantType::Fp8E4m3, QuantType::Fp8E5m2,
+            QuantType::Fp8Marlin, QuantType::Fp8Block,
+        ];
+        kinds.extend(QuantType::q8z_common());
+        kinds.extend(QuantType::mlx_affine_common());
+        let shapes = [(1024usize, 2048usize), (2048, 1024), (256, 512), (128, 256), (128, 128), (64, 256), (96, 768), (100, 256), (33, 320), (16, 64), (7, 96)];
+        let mut bad: Vec<String> = Vec::new();
+        let mut covered = std::collections::BTreeMap::new();
+        for (cc, rocm, fp4) in [(75u32, false, false), (80, false, false), (86, false, false), (89, false, false), (120, false, true), (0, true, false)] {
+            for bf16_act in [false, true] {
+                let _ = bf16_act;
+                let mut f = facts(cc);
+                f.rocm = rocm;
+                f.fp4 = fp4;
+                f.bf16_act = bf16_act;
+                set_marlin_q4k_enabled(true);
+                for &kind in &kinds {
+                    for &(rows, cols) in &shapes {
+                        if !cols.is_multiple_of(kind.block_size()) {
+                            continue;
+                        }
+                        let mut len = rows * (cols / kind.block_size()) * kind.block_bytes();
+                        if kind.is_q4zp() || kind.is_q8zp() {
+                            len += cols * 4;
+                        }
+                        if kind == QuantType::Fp8Marlin {
+                            len = rows * cols + rows * 2;
+                        }
+                        let mut x = 0x9e37_79b9u32 ^ (rows * 31 + cols) as u32;
+                        let mut raw: Vec<u8> = (0..len).map(|_| { x ^= x << 13; x ^= x >> 17; x ^= x << 5; (x >> 9) as u8 }).collect();
+                        if kind.is_q4zp() || kind.is_q8zp() {
+                            for c in 0..cols {
+                                let at = len - cols * 4 + c * 4;
+                                raw[at..at + 4].copy_from_slice(&((cols - 1 - c) as u32).to_le_bytes());
+                            }
+                        }
+                        let mut kind = kind;
+                        if kind == QuantType::Fp8Block {
+                            raw = (0..rows * cols + rows * 2).map(|i| if i < rows * cols { raw[i % raw.len()] } else { [0x00u8, 0x3c][(i - rows * cols) % 2] }).collect();
+                            let Some((id, bytes)) = crate::cpu_fp8::fp8m_as_fp8b(&raw, rows, cols) else { continue };
+                            raw = bytes;
+                            kind = QuantType::from_gguf_type_id(id);
+                        }
+                        let at = format!("{kind:?} {rows}x{cols} cc{cc} rocm {rocm} bf16 {bf16_act}");
+                        let part = cuda_expert_host_part(&f, "w", &raw, kind, rows, cols, None, 1.0, 0.0);
+                        let slot_bytes = cuda_expert_device_bytes(&f, kind, rows, cols);
+                        let arena = arena_expect(cc, rocm, kind, rows, cols, &raw);
+                        match (part, arena) {
+                            (Ok(ExpertHostPart::Converted(c)), Some((atyp, abytes))) => {
+                                if c.quant_type != atyp || c.bytes != abytes {
+                                    bad.push(format!("{at}: promotion {:?} {} B, arena {atyp:?} {} B", c.quant_type, c.bytes.len(), abytes.len()));
+                                    continue;
+                                }
+                                match slot_bytes {
+                                    Some(s) if s as usize == c.bytes.len() => {}
+                                    other => bad.push(format!("{at}: slot estimate {other:?} for {} promotion bytes", c.bytes.len())),
+                                }
+                                covered.entry(format!("{kind:?}")).or_insert_with(Vec::new).push(format!("cc{cc} {rows}x{cols} -> {:?} {} B", c.quant_type, c.bytes.len()));
+                            }
+                            (Ok(ExpertHostPart::Converted(_)), None) => {
+                                // No grouped arena: the per-expert upload layout is the host part itself.
+                                match slot_bytes {
+                                    Some(s) => covered.entry(format!("{kind:?}")).or_insert_with(Vec::new).push(format!("cc{cc} {rows}x{cols} (per-expert) {} B est {s}", 0)),
+                                    None => bad.push(format!("{at}: converts but the slot estimate refuses it")),
+                                }
+                            }
+                            (Ok(ExpertHostPart::NeedsRepack), Some(_)) => bad.push(format!("{at}: arena packs it but the host conversion refuses it")),
+                            (Ok(ExpertHostPart::NeedsRepack), None) => {
+                                if slot_bytes.is_some() {
+                                    bad.push(format!("{at}: refused for promotion but the slot estimate claims {:?}", slot_bytes));
+                                }
+                            }
+                            (Err(_), Some(_)) => bad.push(format!("{at}: arena packs it but the host conversion errors")),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+        for (k, v) in &covered {
+            let first = v.first().cloned().unwrap_or_default();
+            println!("slot {k}: {} cases, first {first}", v.len());
+        }
+        let mut by = std::collections::BTreeMap::<String, (usize, String)>::new();
+        for l in &bad {
+            let k = l.split(' ').next().unwrap().to_owned();
+            let e = by.entry(k).or_insert((0, l.clone()));
+            e.0 += 1;
+        }
+        for (k, (n, first)) in &by {
+            println!("DIFF {k} x{n}: {first}");
+        }
+        assert!(bad.is_empty(), "{} slot differences", bad.len());
+    }
+
+    /// BF16 below sm_80 becomes FP16 (the T4 case), Q6_K pads 210 to 224, the legacy formats take
+    /// the padded device layout, IQ4_XS becomes IQ4_NL blocks, and a dual Q4_K carries its shadow.
+    #[test]
+    fn the_host_part_converts_each_format() {
+        // BF16 as FP16 below sm_80, kept above.
+        let raw = bytes(64 * 256 * 2);
+        let part = converted(cuda_expert_host_part(&facts(75), "probe", &raw, QuantType::BF16, 64, 256, None, 1.0, 0.0));
+        assert_eq!(part.quant_type, QuantType::F16);
+        assert_eq!(part.bytes, super::super::bf16_bytes_as_f16(&raw));
+        let part = converted(cuda_expert_host_part(&facts(80), "probe", &raw, QuantType::BF16, 64, 256, None, 1.0, 0.0));
+        assert_eq!(part.quant_type, QuantType::BF16);
+        assert_eq!(part.bytes, raw);
+        // Q6_K padding.
+        let raw = bytes(file_len(QuantType::Q6_K, 16, 256));
+        let part = converted(cuda_expert_host_part(&facts(80), "probe", &raw, QuantType::Q6_K, 16, 256, None, 1.0, 0.0));
+        assert_eq!(part.bytes.len(), 16 * 224);
+        assert_eq!(&part.bytes[..210], &raw[..210]);
+        assert!(part.bytes[210..224].iter().all(|&b| b == 0));
+        // Legacy padded layouts.
+        for kind in [QuantType::Q4_0, QuantType::Q4_1, QuantType::Q5_0, QuantType::Q5_1] {
+            let raw = bytes(file_len(kind, 16, 256));
+            let part = converted(cuda_expert_host_part(&facts(80), "probe", &raw, kind, 16, 256, None, 1.0, 0.0));
+            let want = legacy_device_layout(&raw, 16, 256, kind.to_gguf_type_id());
+            assert_eq!(&part.bytes[..want.len()], &want[..], "{kind:?}");
+        }
+        // IQ4_XS: 136-byte super-blocks become eight 18-byte IQ4_NL blocks.
+        let raw = bytes(file_len(QuantType::IQ4_XS, 16, 256));
+        let part = converted(cuda_expert_host_part(&facts(80), "probe", &raw, QuantType::IQ4_XS, 16, 256, None, 1.0, 0.0));
+        assert_eq!(part.quant_type, QuantType::IQ4_NL);
+        assert_eq!(part.bytes.len(), 16 * padded_blocks(256) * 18);
+        // Q4_K slot layout on a Marlin shape: the raw blocks only (the dense Marlin shadow is
+        // a prompt-only extra outside slots), padded to the arena stride.
+        let raw = bytes(file_len(QuantType::Q4_K, 256, 512));
+        let part = converted(cuda_expert_host_part(&facts(80), "probe", &raw, QuantType::Q4_K, 256, 512, None, 1.0, 0.0));
+        assert_eq!(part.quant_type, QuantType::Q4_K);
+        assert_eq!(&part.bytes[..raw.len()], &raw[..]);
+        assert!(part.bytes[raw.len()..].iter().all(|&b| b == 0), "slot tail is zero padding");
+        // NVFP4 is refused for the cache (the tensor scale would be folded twice).
+        let raw = bytes(file_len(QuantType::NvFp4, 16, 256));
+        match cuda_expert_host_part(&facts(80), "probe", &raw, QuantType::NvFp4, 16, 256, None, 2.0, 0.0).unwrap() {
+            ExpertHostPart::NeedsRepack => {}
+            other => panic!("NVFP4 must refuse for a repack, got {other:?}"),
+        }
+        assert_eq!(cuda_expert_device_bytes(&facts(80), QuantType::NvFp4, 16, 256), None);
     }
 }

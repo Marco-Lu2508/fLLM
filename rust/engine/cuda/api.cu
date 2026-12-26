@@ -1961,6 +1961,16 @@ int fllm_cuda_moe_align(FllmStream *st, const int32_t *ids, int32_t *sorted, int
     PREP(st);
     return fllm_moe_align_launch(st->s, ids, sorted, block_expert, num_post, pairs, expert_offset, num_local, block);
 }
+int fllm_cuda_moe_align_masked(FllmStream *st, const int32_t *ids, const signed char *mask, int32_t *sorted, int32_t *block_expert,
+                             int32_t *num_post, int pairs, int num_local, int block) {
+    PREP(st);
+    return fllm_moe_align_masked_launch(st->s, ids, mask, sorted, block_expert, num_post, pairs, num_local, block);
+}
+int fllm_cuda_device_sync(int dev) {
+    if (cudaSetDevice(dev) != cudaSuccess) return fllm_set_error("device sync: cudaSetDevice failed");
+    if (cudaDeviceSynchronize() != cudaSuccess) return fllm_set_error("device sync: cudaDeviceSynchronize failed");
+    return 0;
+}
 int fllm_cuda_moe_grouped_supported(int kind, int cols, int block) {
 #if !defined(__HIPCC__)
     const uint32_t uk = (uint32_t)kind;

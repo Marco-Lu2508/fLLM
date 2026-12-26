@@ -140,6 +140,8 @@ int fllm_moe_route2_launch(cudaStream_t s, const float *logits, const float *bia
                            int sigmoid, int normalize, float scale, float eps, int groups, int groups_used, int top2);
 int fllm_moe_align_launch(cudaStream_t s, const int32_t *ids, int32_t *sorted, int32_t *block_expert, int32_t *num_post, int pairs,
                           int expert_offset, int num_local, int block);
+int fllm_moe_align_masked_launch(cudaStream_t s, const int32_t *ids, const signed char *mask, int32_t *sorted,
+                                   int32_t *block_expert, int32_t *num_post, int pairs, int num_local, int block);
 int fllm_moe_grouped_supported(uint32_t kind, int cols, int block);
 int fllm_moe_grouped_launch(cudaStream_t s, uint32_t kind, int glu, const void *const *wtab, const void *const *wtab2, const void *const *btab,
                             const void *const *btab2, const float *w_scales, const float *X, const float *pw, float *Y, const int32_t *sorted,

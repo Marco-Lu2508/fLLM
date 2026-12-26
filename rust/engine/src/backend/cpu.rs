@@ -300,12 +300,165 @@ impl Backend for CpuBackend {
         moe::buffer_table(self, &buffers)
     }
 
+    fn moe_device_available(&self) -> bool {
+        // The CPU backend stands in for the card in the tests: with `FLLM_CPU_MOE_GROUPED=1` (and
+        // only `1`; `0` counts as off) the decoder takes exactly the grouped device path (routing
+        // on the device, grouped kernels, per-expert tables), so the slot split is exercised
+        // against the host reference. Off by default the CPU backend keeps its earlier behaviour
+        // (no device MoE operations).
+        std::env::var_os("FLLM_CPU_MOE_GROUPED").is_some_and(|v| v == "1")
+    }
+
+    fn moe_slot_ops_supported(&self) -> bool {
+        self.moe_device_available()
+    }
+
+    fn moe_grouped_supported(&self, _quant_type: QuantType, _cols: usize, _block: usize) -> bool {
+        true
+    }
+
+    fn moe_linear_supported(&self, _quant_type: QuantType, _cols: usize) -> bool {
+        true
+    }
+
+    fn upload_pointer_table_opt(&self, entries: &[Option<&DeviceWeight>]) -> Result<DeviceBuffer, BackendError> {
+        let buffers: Vec<Option<&DeviceBuffer>> = entries.iter().map(|w| w.map(|x| &x.buffer)).collect();
+        moe::buffer_table_opt(self, &buffers)
+    }
+
+    fn upload_bias_table_opt(&self, entries: &[Option<&DeviceWeight>]) -> Result<DeviceBuffer, BackendError> {
+        let mut buffers: Vec<Option<&DeviceBuffer>> = Vec::with_capacity(entries.len());
+        for w in entries {
+            buffers.push(match w {
+                Some(x) => Some(x.bias.as_ref().ok_or_else(|| invalid("upload_bias_table_opt: weight without a bias"))?),
+                None => None,
+            });
+        }
+        moe::buffer_table_opt(self, &buffers)
+    }
+
+    fn write_pool_entry(&self, table: &DeviceBuffer, index: usize, buffer: Option<&DeviceBuffer>) -> Result<(), BackendError> {
+        let (id, offset) = match buffer {
+            Some(b) => {
+                // Keep the handle reachable through the registry, like `buffer_table_opt` does.
+                if let Ok(mut map) = moe::registry_lock() {
+                    map.insert(b.id, Arc::downgrade(&b.handle));
+                }
+                (b.id, b.offset as u64)
+            }
+            None => (0, 0),
+        };
+        self.write_table_entry16(table, index, id, offset)
+    }
+
+    fn write_table_entry16(&self, dst: &DeviceBuffer, index: usize, id: u64, offset: u64) -> Result<(), BackendError> {
+        with_buffer_slice_mut(dst, |d| {
+            let at = index * 16;
+            let end = at + 16;
+            if end > d.len() {
+                return Err(invalid("write_table_entry16: past the end of the table"));
+            }
+            d[at..at + 8].copy_from_slice(&id.to_le_bytes());
+            d[at + 8..end].copy_from_slice(&offset.to_le_bytes());
+            Ok(())
+        })?
+    }
+
+    fn write_table_entries(&self, dst: &DeviceBuffer, offset: usize, bytes: &[u8]) -> Result<(), BackendError> {
+        with_buffer_slice_mut(dst, |d| {
+            let end = offset.checked_add(bytes.len()).ok_or_else(|| invalid("write_table_entries: overflow"))?;
+            if end > d.len() {
+                return Err(invalid("write_table_entries: past the end of the table"));
+            }
+            d[offset..end].copy_from_slice(bytes);
+            Ok(())
+        })?
+    }
+
+    fn device_sync(&self) -> Result<(), BackendError> {
+        Ok(())
+    }
+
     fn upload_bias_table(&self, weights: &[&DeviceWeight]) -> Result<DeviceBuffer, BackendError> {
         let buffers: Vec<&DeviceBuffer> = weights
             .iter()
             .map(|w| w.bias.as_ref().ok_or_else(|| invalid("upload_bias_table: weight without a bias")))
             .collect::<Result<_, _>>()?;
         moe::buffer_table(self, &buffers)
+    }
+
+    #[cfg(test)]
+    fn expert_device_part(
+        &self,
+        _name: &str,
+        raw_bytes: &[u8],
+        quant_type: QuantType,
+        rows: usize,
+        _cols: usize,
+        _bias: Option<&[f32]>,
+        _scale: f32,
+        _input_scale: f32,
+    ) -> Result<crate::backend::ExpertDevicePart, BackendError> {
+        #[cfg(test)]
+        PROBE_CONVERSIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        match PROBE_MODE.load(std::sync::atomic::Ordering::Relaxed) {
+            PROBE_F16_AS_BF16 if quant_type == QuantType::F16 => {
+                let other: Vec<u8> = raw_bytes
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .flat_map(|b| half::bf16::from_f32(half::f16::from_le_bytes([b[0], b[1]]).to_f32()).to_le_bytes())
+                    .collect();
+                Ok((QuantType::BF16, other, None))
+            }
+            PROBE_F16_AS_F32 if quant_type == QuantType::F16 => {
+                let other: Vec<u8> = raw_bytes
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .flat_map(|b| half::f16::from_le_bytes([b[0], b[1]]).to_f32().to_le_bytes())
+                    .collect();
+                Ok((QuantType::F32, other, None))
+            }
+            PROBE_Q8_0_GROWS if quant_type == QuantType::Q8_0 => {
+                let mut other = raw_bytes.to_vec();
+                other.resize(raw_bytes.len() + rows, 0);
+                Ok((QuantType::Q8_0, other, None))
+            }
+            _ => Ok((quant_type, raw_bytes.to_vec(), None)),
+        }
+    }
+
+    #[cfg(test)]
+    fn upload_expert_device_part(
+        &self,
+        stream: &mut dyn crate::backend::Stream,
+        dst: &mut crate::backend::DeviceBuffer,
+        device_bytes: &[u8],
+        extra: Option<&mut crate::backend::DeviceBuffer>,
+        extra_bytes: Option<&[u8]>,
+    ) -> Result<(), crate::backend::BackendError> {
+        probe_upload_expert_device_part(stream, dst, device_bytes, extra, extra_bytes)
+    }
+
+    #[cfg(test)]
+    fn upload_expert_weight(
+        &self,
+        name: &str,
+        raw_bytes: &[u8],
+        quant_type: QuantType,
+        rows: usize,
+        cols: usize,
+        bias: Option<&[f32]>,
+    ) -> Result<DeviceWeight, BackendError> {
+        // a device layout of the same size that differs from the file layout (a T4 stores
+        // BF16 files as FP16; here the other way round). The host part is `expert_device_part`
+        // above; the upload goes through it so both paths share the conversion.
+        if PROBE_MODE.load(std::sync::atomic::Ordering::Relaxed) != PROBE_OFF {
+            let (device_type, bytes, _) = self.expert_device_part(name, raw_bytes, quant_type, rows, cols, bias, 1.0, 0.0)?;
+            return self.upload_weight(name, &bytes, device_type, rows, cols, bias);
+        }
+        self.upload_weight(name, raw_bytes, quant_type, rows, cols, bias)
     }
 
     fn upload_weight(
@@ -2252,6 +2405,37 @@ fn attention_paged(
         moe::align(ids, sort, expert_offset, num_local)
     }
 
+    fn moe_align_masked_host(&mut self, ids_h: &[i32], resident_mask: &[bool], sort: &mut MoeSort) -> Result<(), BackendError> {
+        moe::align_masked_host(ids_h, resident_mask, sort)
+    }
+
+    fn moe_combine(
+        &mut self,
+        out: &mut DeviceBuffer,
+        y: &DeviceBuffer,
+        weights: &DeviceBuffer,
+        tokens: usize,
+        k: usize,
+        hidden: usize,
+    ) -> Result<(), BackendError> {
+        if out.size < tokens * hidden * 4 || y.size < tokens * k * hidden * 4 || weights.size < tokens * k * 4 {
+            return Err(invalid("moe_combine: buffers too small"));
+        }
+        let yv = read_f32(y)?;
+        let wv = read_f32(weights)?;
+        let mut o = vec![0.0f32; tokens * hidden];
+        for t in 0..tokens {
+            for h in 0..hidden {
+                let mut acc = 0.0f32;
+                for j in 0..k {
+                    acc += wv[t * k + j] * yv[(t * k + j) * hidden + h];
+                }
+                o[t * hidden + h] = acc;
+            }
+        }
+        write_f32(out, &o, "moe_combine")
+    }
+
     fn moe_grouped_linear(&mut self, call: MoeGrouped<'_>) -> Result<(), BackendError> {
         moe::grouped(call)
     }
@@ -2767,3 +2951,57 @@ fn attention_paged(
         write_f32(x, &y, "sigmoid_gate_mul")
     }
 }
+
+// Probe device layouts for the hot-expert promotion tests: the mode the next
+// `upload_expert_weight` behaves with. Tests hold the decoder test lock while a mode is set.
+#[cfg(test)]
+pub(crate) const PROBE_OFF: u8 = 0;
+#[cfg(test)]
+pub(crate) const PROBE_F16_AS_BF16: u8 = 1;
+#[cfg(test)]
+pub(crate) const PROBE_F16_AS_F32: u8 = 2;
+#[cfg(test)]
+pub(crate) const PROBE_Q8_0_GROWS: u8 = 3;
+#[cfg(test)]
+pub(crate) static PROBE_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(PROBE_OFF);
+/// Fail the Nth `upload_expert_device_part` call (1-based; 0 disables). The
+/// promotion test sets it after decoding warmup so the second (up) or third (down) upload of
+/// the next promotion fails mid-apply, with the new gate already in the slot.
+#[cfg(test)]
+pub(crate) static PROBE_FAIL_UPLOAD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(test)]
+pub(crate) static PROBE_UPLOAD_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(test)]
+pub(crate) fn probe_upload_expert_device_part(
+    stream: &mut dyn crate::backend::Stream,
+    dst: &mut crate::backend::DeviceBuffer,
+    device_bytes: &[u8],
+    extra: Option<&mut crate::backend::DeviceBuffer>,
+    extra_bytes: Option<&[u8]>,
+) -> Result<(), BackendError> {
+    let call = PROBE_UPLOAD_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    let fail_at = PROBE_FAIL_UPLOAD.load(std::sync::atomic::Ordering::Relaxed);
+    if fail_at != 0 && call == fail_at {
+        return Err(BackendError::DriverError(format!("probe: injected failure at promotion upload {call}")));
+    }
+    // The trait default copy (size checks, then the stream upload), without recursing here.
+    if extra_bytes.is_some_and(|b| !b.is_empty()) && extra.is_none() {
+        return Err(BackendError::UnsupportedOperation("expert upload keeps an extra buffer the slot does not have".into()));
+    }
+    if device_bytes.len() > dst.size {
+        return Err(BackendError::InvalidShape(format!("expert device bytes ({} bytes) do not fit its slot ({} bytes)", device_bytes.len(), dst.size)));
+    }
+    if let Some(extra_buf) = extra {
+        let extra_bytes = extra_bytes.unwrap_or(&[]);
+        if extra_bytes.len() > extra_buf.size {
+            return Err(BackendError::InvalidShape(format!("expert extra bytes ({} bytes) do not fit their slot ({} bytes)", extra_bytes.len(), extra_buf.size)));
+        }
+        let mut extra_view = extra_buf.clone();
+        stream.upload(&mut extra_view, extra_bytes)?;
+    }
+    stream.upload(dst, device_bytes)
+}
+/// Number of host conversions the probe backend performed (load-cost counting test).
+#[cfg(test)]
+pub(crate) static PROBE_CONVERSIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);

@@ -246,7 +246,9 @@ not a repeated benchmark or an AMD/multi-GPU result.
   A mixture-of-experts model larger than the machine's memory starts at once (the GGUF is mapped) and reads the experts it routes to
   from the file; `--expert-cache-mb auto|SIZE|off` sets the host memory for experts, the log reports the speed class, `/metrics` and the
   Studio footer show hit ratio and bytes read per token. Run with OLMoE-1B-7B (4.2 GB) under 1 to 6 GiB limits on Linux and with a 1 GiB
-  budget on Windows; the pinned hot set on the GPU is not done ([docs/moe-streaming.md](docs/moe-streaming.md)). Queued SSD reads for cold experts and lookup-table rows (`--table-io`, `--expert-io`, `--warm-start`; docs/direct-reads.md) are opt-in by default (tables choose automatically and keep the page cache when they fit), fall back to buffered reads where the file system refuses them.
+  budget on Windows; `--gpu-expert-cache auto|SIZE|off` keeps the hottest experts in GPU slots across all layers when the model does not fit
+  as whole layers and computes the others on the processor beside them ([docs/moe-streaming.md](docs/moe-streaming.md)).
+  Promotions are price-gated (measured staging and host-miss prices, at most a quarter of the token time). Measured on a Tesla T4: Qwen3-30B-A3B in Q8_0 (32.5 GB) 14.0 tok/s with the cache and 9.0 without. OLMoE-1B-7B with a quarter of its experts in slots, compared with a fixed set (medians of three alternating pairs): BF16 20.9 and 20.0, Q8_0 24.0 and 21.5, Q4_K_M 34.9 and 31.5. The cache is for models that do not fit into graphics memory: OLMoE fits and runs 2 to 6 times faster whole on the card. Queued SSD reads for cold experts and lookup-table rows (`--table-io`, `--expert-io`, `--warm-start`; docs/direct-reads.md) are opt-in.
 - **Scheduling.** Continuous batching, chunked prefill, prefix cache (hybrid and state-space models
   switch off prefix sharing), beam search (`use_beam_search`, CPU backend), `--multi-step N`
   (several decode rounds per scheduler round, off by default and CPU only until it is verified elsewhere) and
