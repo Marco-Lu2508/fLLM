@@ -87,6 +87,30 @@ pub(crate) fn exp_shifted(scores: &mut [f32], maximum: f32) -> f32 {
     scores.iter().sum()
 }
 
+/// Exact-erf GELU (the `compute::gelu` formula) over a slice, vectorised
+/// where the CPU has AVX2/FMA or NEON. Scalar tail uses the same formula.
+pub(crate) fn gelu(values: &mut [f32]) {
+    #[cfg(target_arch = "x86_64")]
+    if crate::cpu_kernels::isa() != "scalar" {
+        // SAFETY: `isa()` confirmed AVX2/FMA.
+        unsafe {
+            x86::gelu(values);
+        }
+        return;
+    }
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    if crate::cpu_kernels::neon() {
+        // SAFETY: NEON was detected.
+        unsafe {
+            neon::gelu(values);
+        }
+        return;
+    }
+    for v in values.iter_mut() {
+        *v = crate::compute::gelu(*v);
+    }
+}
+
 #[cfg(target_arch = "x86_64")]
 mod x86 {
     use std::arch::x86_64::*;
@@ -214,6 +238,36 @@ mod x86 {
         let nan = _mm512_cmp_ps_mask::<_CMP_UNORD_Q>(v, v);
         _mm512_mask_blend_ps(nan, y, v)
     }
+    #[target_feature(enable = "avx2,fma")]
+    pub(super) unsafe fn gelu(values: &mut [f32]) {
+        // GELU(x) = 0.5*x*(1+erf(z)), z = x/sqrt(2), erf via the same
+        // Abramowitz-Stegun polynomial as `compute::gelu`, vectorised.
+        let end = values.len() / 8 * 8;
+        let inv_sqrt2 = _mm256_set1_ps(std::f32::consts::FRAC_1_SQRT_2);
+        let one = _mm256_set1_ps(1.0);
+        let half = _mm256_set1_ps(0.5);
+        for j in (0..end).step_by(8) {
+            let x = _mm256_loadu_ps(values.as_ptr().add(j));
+            let z = _mm256_mul_ps(x, inv_sqrt2);
+            let a = _mm256_andnot_ps(_mm256_set1_ps(-0.0), z);
+            let t = _mm256_div_ps(one, _mm256_add_ps(one, _mm256_mul_ps(_mm256_set1_ps(0.3275911), a)));
+            // p = ((((1.0614054*t - 1.4531521)*t + 1.4214138)*t - 0.28449672)*t + 0.2548296)*t
+            let mut p = _mm256_fmadd_ps(_mm256_set1_ps(1.0614054), t, _mm256_set1_ps(-1.4531521));
+            p = _mm256_fmadd_ps(p, t, _mm256_set1_ps(1.4214138));
+            p = _mm256_fmadd_ps(p, t, _mm256_set1_ps(-0.28449672));
+            p = _mm256_fmadd_ps(p, t, _mm256_set1_ps(0.2548296));
+            p = _mm256_mul_ps(p, t);
+            let e = exp(_mm256_xor_ps(_mm256_set1_ps(-0.0), _mm256_mul_ps(a, a)));
+            let erf_abs = _mm256_sub_ps(one, _mm256_mul_ps(p, e));
+            // The sign of `z` on the magnitude of the error function.
+            let erf = _mm256_or_ps(erf_abs, _mm256_and_ps(_mm256_set1_ps(-0.0), z));
+            let y = _mm256_mul_ps(half, _mm256_mul_ps(x, _mm256_add_ps(one, erf)));
+            _mm256_storeu_ps(values.as_mut_ptr().add(j), y);
+        }
+        for v in &mut values[end..] {
+            *v = crate::compute::gelu(*v);
+        }
+    }
     /// The final partial vector runs masked, so short score rows avoid the scalar tail.
     #[target_feature(enable = "avx512f,avx2,fma")]
     pub(super) unsafe fn exp_shifted512(scores: &mut [f32], maximum: f32) -> f32 {
@@ -292,6 +346,33 @@ mod neon {
         }
         for v in &mut values[end..] {
             *v = 1.0 / (1.0 + (-*v).exp());
+        }
+    }
+    #[target_feature(enable = "neon")]
+    pub(super) unsafe fn gelu(values: &mut [f32]) {
+        let end = values.len() / 4 * 4;
+        let inv_sqrt2 = vdupq_n_f32(std::f32::consts::FRAC_1_SQRT_2);
+        let one = vdupq_n_f32(1.0);
+        let half = vdupq_n_f32(0.5);
+        for j in (0..end).step_by(4) {
+            let x = vld1q_f32(values.as_ptr().add(j));
+            let z = vmulq_f32(x, inv_sqrt2);
+            let a = vabsq_f32(z);
+            let t = vdivq_f32(one, vaddq_f32(one, vmulq_f32(vdupq_n_f32(0.3275911), a)));
+            let mut p = vfmaq_f32(vdupq_n_f32(-1.4531521), vdupq_n_f32(1.0614054), t);
+            p = vfmaq_f32(vdupq_n_f32(1.4214138), p, t);
+            p = vfmaq_f32(vdupq_n_f32(-0.28449672), p, t);
+            p = vfmaq_f32(vdupq_n_f32(0.2548296), p, t);
+            p = vmulq_f32(p, t);
+            let e = exp(vmulq_f32(vdupq_n_f32(-1.0), vmulq_f32(a, a)));
+            let erf_abs = vsubq_f32(one, vmulq_f32(p, e));
+            let neg = vbslq_f32(vcltq_f32(z, vdupq_n_f32(0.0)), vdupq_n_f32(-1.0), one);
+            let erf = vmulq_f32(erf_abs, neg);
+            let y = vmulq_f32(half, vmulq_f32(x, vaddq_f32(one, erf)));
+            vst1q_f32(values.as_mut_ptr().add(j), y);
+        }
+        for v in &mut values[end..] {
+            *v = crate::compute::gelu(*v);
         }
     }
     #[target_feature(enable = "neon")]

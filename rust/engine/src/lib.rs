@@ -82,6 +82,7 @@ pub(crate) mod kv_blocks;
 pub mod kv_transfer;
 pub mod speculative;
 pub mod encoder;
+pub mod extraction;
 pub mod encoder_decoder;
 pub mod encoder_heads;
 pub mod encoder_lora;
