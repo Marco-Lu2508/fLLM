@@ -140,13 +140,6 @@ pub fn decode_audio(bytes: &[u8]) -> Result<DecodedAudio, String> {
     decode_audio_inner(bytes, None, false, None)
 }
 
-/// [`decode_audio`] with the caller's raw-PCM declaration as a boolean
-/// (16 kHz mono little-endian, the historic default).
-pub fn decode_audio_as(bytes: &[u8], raw_pcm: bool) -> Result<DecodedAudio, String> {
-    let declared = raw_pcm.then_some(RawPcmFormat { rate: SAMPLE_RATE, channels: 1, big_endian: false });
-    decode_audio_inner(bytes, declared, raw_pcm, None)
-}
-
 /// [`decode_audio`] with the caller's declared content type: when it names
 /// raw PCM, the bytes are read in that format (rate, channels, byte order);
 /// a malformed declaration is an error naming the parameter.
@@ -609,7 +602,7 @@ mod tests {
         // The same even-length bytes decode only on an explicit declaration.
         let pcm: Vec<u8> = (0..4000u16).flat_map(|i| ((i % 7) as i16 - 3).to_le_bytes()).collect();
         assert!(matches!(decode_audio(&pcm).unwrap_err().as_str(), e if e.contains("unsupported audio format")));
-        let declared = decode_audio_as(&pcm, true).unwrap();
+        let declared = decode_audio_as_typed(&pcm, Some("audio/pcm")).unwrap();
         assert_eq!(declared.format, "raw pcm16");
         assert!(!declared.samples.is_empty());
         assert!(content_type_is_raw_pcm("audio/pcm"));

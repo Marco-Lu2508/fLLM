@@ -574,26 +574,15 @@ fn render(result: &TranscriptResult, format: &str, model: &str, include_logprobs
     }
 }
 
-/// One transcription request, run to completion or streamed. The
-/// `translate` flag only selects the route: the translations route
-/// answers 501 before any work (Qwen3-ASR transcribes in the spoken
-/// language; there is no translation mode to switch on).
-async fn run(state: Arc<AppState>, headers: HeaderMap, body: bytes::Bytes, translate: bool) -> Response {
+/// One transcription request, run to completion or streamed.
+async fn run(state: Arc<AppState>, headers: HeaderMap, body: bytes::Bytes) -> Response {
     if let Some(refusal) = state.draining_response() {
         return refusal;
-    }
-    if translate {
-        // Qwen3-ASR is not trained to translate: forced to English on ten
-        // German clips it answers in English only four times (see
-        // docs/vision-audio.md), so this route must
-        // not return a transcription dressed as a translation.
-        return api_error(StatusCode::NOT_IMPLEMENTED, "translation is not supported: Qwen3-ASR transcribes in the spoken language and is not trained to translate to English; use /v1/audio/transcriptions");
     }
     let req = match read_request(&headers, &body) {
         Ok(r) => r,
         Err(e) => return *e,
     };
-    let _ = translate;
     let options = match validate(&req) {
         Ok(o) => o,
         Err(e) => return *e,
@@ -835,12 +824,10 @@ async fn stream_response(state: Arc<AppState>, tower: Arc<Qwen3AsrEncoder>, audi
                         ev["logprobs"] = json!([entry]);
                     }
                     yield Ok::<Event, Infallible>(Event::default().data(ev.to_string()));
-                } else if include_logprobs {
-                    if let Some(l) = &event.logprobs {
-                        let bytes = crate::asr::transcribe::token_bytes(&stream_state.tokenizer, event.token_id);
-                        all_logprobs.push(json!({"token": String::from_utf8_lossy(&bytes).into_owned(), "logprob": l.logprob, "bytes": bytes}));
-                    }
                 }
+                // Tokens whose delta is still held (language prefix or an
+                // incomplete code point) contribute no logprobs entry:
+                // only this delta's own tokens are reported.
                 if event.finished || event.request_finished {
                     piece_done = true;
                     break 'tokens;
@@ -914,11 +901,16 @@ async fn stream_response(state: Arc<AppState>, tower: Arc<Qwen3AsrEncoder>, audi
 }
 
 pub async fn transcriptions(State(state): State<Arc<AppState>>, headers: HeaderMap, body: bytes::Bytes) -> Response {
-    run(state, headers, body, false).await
+    run(state, headers, body).await
 }
 
-pub async fn translations(State(state): State<Arc<AppState>>, headers: HeaderMap, body: bytes::Bytes) -> Response {
-    run(state, headers, body, true).await
+pub async fn translations(State(state): State<Arc<AppState>>) -> Response {
+    // Qwen3-ASR is not trained to translate: forced to English on ten
+    // German clips it answers in English only four times (see
+    // docs/vision-audio.md), so this route must not return a
+    // transcription dressed as a translation.
+    let _ = state;
+    api_error(StatusCode::NOT_IMPLEMENTED, "translation is not supported: Qwen3-ASR transcribes in the spoken language and is not trained to translate to English; use /v1/audio/transcriptions")
 }
 
 #[cfg(test)]
