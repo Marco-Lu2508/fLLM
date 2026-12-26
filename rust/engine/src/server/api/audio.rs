@@ -546,7 +546,7 @@ fn render(result: &TranscriptResult, format: &str, model: &str, include_logprobs
             });
             if include_logprobs {
                 body["logprobs"] = Value::Array(
-                    result.pieces.iter().filter(|p| p.has_speech).flat_map(|p| p.logprobs.iter().enumerate().map(|(i, lp)| json!({"token": "", "logprob": lp, "bytes": p.logprob_bytes.get(i).cloned().unwrap_or_default()}))).collect(),
+                    result.pieces.iter().filter(|p| p.has_speech).flat_map(|p| p.logprobs.iter().enumerate().map(|(i, lp)| { let bytes = p.logprob_bytes.get(i).cloned().unwrap_or_default(); json!({"token": String::from_utf8_lossy(&bytes).into_owned(), "logprob": lp, "bytes": bytes}) })).collect(),
                 );
             }
             if result.truncated {
@@ -901,4 +901,76 @@ pub async fn transcriptions(State(state): State<Arc<AppState>>, headers: HeaderM
 
 pub async fn translations(State(state): State<Arc<AppState>>, headers: HeaderMap, body: bytes::Bytes) -> Response {
     run(state, headers, body, true).await
+}
+
+#[cfg(test)]
+mod render_tests {
+    use super::*;
+    use crate::asr::transcribe::Piece;
+
+    fn piece(text: &str, start: f32, end: f32, logprob: Option<f32>) -> Piece {
+        Piece {
+            text: text.into(),
+            language: "German".into(),
+            start_seconds: start,
+            end_seconds: end,
+            has_speech: !text.is_empty(),
+            avg_logprob: logprob,
+            logprobs: logprob.map(|v| vec![Some(f64::from(v))]).unwrap_or_default(),
+            logprob_bytes: logprob.map(|_| vec![b"x".to_vec()]).unwrap_or_default(),
+            truncated: false,
+        }
+    }
+
+    fn transcript(pieces: Vec<Piece>) -> TranscriptResult {
+        TranscriptResult {
+            text: pieces.iter().map(|p| p.text.as_str()).collect::<Vec<_>>().join(" "),
+            language: "German".into(),
+            pieces,
+            audio_tokens: 10,
+            skipped_packets: 2,
+            truncated: false,
+            duration_seconds: 4.0,
+            prompt_tokens: 20,
+            completion_tokens: 5,
+        }
+    }
+
+    async fn body_text(resp: Response) -> String {
+        String::from_utf8_lossy(&axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap()).into_owned()
+    }
+
+    #[tokio::test]
+    async fn srt_and_vtt_cues_are_exact_and_numbered() {
+        // Deterministic content (scripted pieces built like a scripted
+        // Generator would return): cue timestamps, part numbering and
+        // text are checked literally. An empty piece produces no cue.
+        let r = transcript(vec![
+            piece("Hallo Welt.", 0.0, 1.5, Some(-0.5)),
+            piece("", 1.5, 2.0, None),
+            piece("Zweite Zeile.", 2.0, 3.25, Some(-1.0)),
+        ]);
+        let srt = body_text(render(&r, "srt", "m", false)).await;
+        assert_eq!(srt, "1\n00:00:00,000 --> 00:00:01,500\nHallo Welt.\n\n2\n00:00:02,000 --> 00:00:03,250\nZweite Zeile.\n\n", "srt: {srt}");
+        let vtt = body_text(render(&r, "vtt", "m", false)).await;
+        assert_eq!(vtt, "WEBVTT\n\n00:00:00.000 --> 00:00:01.500\nHallo Welt.\n\n00:00:02.000 --> 00:00:03.250\nZweite Zeile.\n\n", "vtt: {vtt}");
+    }
+
+    #[tokio::test]
+    async fn verbose_json_usage_and_logprobs_shapes() {
+        // Usage follows the OpenAI tokens shape; verbose_json carries the
+        // real segment mean and the skipped-packet count; include=
+        // logprobs carries the pieces' own token entries.
+        let r = transcript(vec![piece("Hallo Welt.", 0.0, 1.5, Some(-0.5)), piece("Zweite Zeile.", 2.0, 3.25, Some(-1.0))]);
+        let v: Value = serde_json::from_str(&body_text(render(&r, "verbose_json", "m", false)).await).unwrap();
+        assert_eq!(v["usage"], json!({"type": "tokens", "input_tokens": 20, "output_tokens": 5, "total_tokens": 25, "input_token_details": {"audio_tokens": 10, "text_tokens": 10}}));
+        assert_eq!(v["skipped_packets"], json!(2));
+        assert_eq!(v["segments"][0]["avg_logprob"], json!(-0.5));
+        assert_eq!(v["segments"][1]["avg_logprob"], json!(-1.0));
+        let j: Value = serde_json::from_str(&body_text(render(&r, "json", "m", true)).await).unwrap();
+        assert_eq!(j["usage"]["type"], json!("tokens"));
+        assert_eq!(j["logprobs"], json!([{"token": "x", "logprob": -0.5, "bytes": [120]}, {"token": "x", "logprob": -1.0, "bytes": [120]}]));
+        let j2: Value = serde_json::from_str(&body_text(render(&r, "json", "m", false)).await).unwrap();
+        assert!(j2.get("logprobs").is_none(), "logprobs only when included: {j2}");
+    }
 }
