@@ -4,7 +4,9 @@
 //! patches to one language-model embedding.
 //!
 //! The weights are read from the `v.hf.*` tensors the converter copies out of the checkpoint (see
-//! `fllm_checkpoint::vision_plan`) in their Hugging Face layout.
+//! `fllm_checkpoint::vision_plan`) in their Hugging Face layout, or from a llama.cpp mmproj file
+//! in clip layout (`v.blk.N.*`, `mm.0`/`mm.2`): `from_clip` maps the clip tensors to the fields
+//! of this encoder, so both sources run through the one arithmetic here.
 use super::mrope::{qwen_positions, MediaSpan, MropePositions};
 use super::preprocess::{self, MediaLimits};
 use super::{EncodedMedia, MediaKind, MultimodalEncoder};
@@ -16,7 +18,7 @@ use serde_json::Value;
 const PREFIX: &str = "v.hf.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Act {
+pub enum Act {
     QuickGelu,
     Gelu,
     GeluTanh,
@@ -35,7 +37,7 @@ impl Act {
             other => return Err(format!("unsupported vision activation {other:?}")),
         })
     }
-    fn apply(self, x: f32) -> f32 {
+    pub fn apply(self, x: f32) -> f32 {
         match self {
             Self::QuickGelu => x / (1.0 + (-1.702 * x).exp()),
             Self::Gelu => compute::gelu(x),
@@ -44,6 +46,15 @@ impl Act {
             }
             Self::Silu => x / (1.0 + (-x).exp()),
             Self::Relu => x.max(0.0),
+        }
+    }
+    /// The same activation over a whole buffer, with the vector GELUs where the activation
+    /// is one of them; every other activation keeps the scalar form above.
+    pub fn apply_in_place(self, values: &mut [f32]) {
+        match self {
+            Self::Gelu => crate::compute::gelu_exact_in_place(values),
+            Self::GeluTanh => crate::compute::gelu_tanh_in_place(values),
+            _ => values.par_iter_mut().for_each(|v| *v = self.apply(*v)),
         }
     }
 }
@@ -70,7 +81,7 @@ pub struct QwenVlConfig {
     pub window_size: usize,
     pub fullatt: Vec<usize>,
     pub theta: f32,
-    act: Act,
+    pub act: Act,
     pub mean: [f32; 3],
     pub std: [f32; 3],
     pub min_pixels: usize,
@@ -210,13 +221,13 @@ impl QwenVlConfig {
     }
 }
 
-enum VisionNorm {
+pub(crate) enum VisionNorm {
     Layer(LayerNorm),
     Rms { weight: Vec<f32>, eps: f32 },
 }
 
 impl VisionNorm {
-    fn load(mapping: &MappedGguf, base: &str, dim: usize, rms: bool) -> Result<Self, String> {
+    pub(crate) fn load(mapping: &MappedGguf, base: &str, dim: usize, rms: bool) -> Result<Self, String> {
         if rms {
             let weight = Tensor::load(mapping, &format!("{base}.weight"))?;
             if weight.shape != [dim] {
@@ -243,25 +254,25 @@ impl VisionNorm {
     }
 }
 
-enum Mlp {
+pub(crate) enum Mlp {
     Plain { fc1: Linear, fc2: Linear },
     Gated { gate: Linear, up: Linear, down: Linear },
 }
 
-struct Block {
-    norm1: VisionNorm,
-    norm2: VisionNorm,
-    qkv: Linear,
-    proj: Linear,
-    mlp: Mlp,
+pub(crate) struct Block {
+    pub(crate) norm1: VisionNorm,
+    pub(crate) norm2: VisionNorm,
+    pub(crate) qkv: Linear,
+    pub(crate) proj: Linear,
+    pub(crate) mlp: Mlp,
 }
 
 /// Patch merger: a norm over each token (or over each merged group when the weight is `merge^2`
 /// times wider), then `merge x merge` consecutive rows are read as one row of the two-layer MLP.
-struct Merger {
-    norm: VisionNorm,
-    fc1: Linear,
-    fc2: Linear,
+pub(crate) struct Merger {
+    pub(crate) norm: VisionNorm,
+    pub(crate) fc1: Linear,
+    pub(crate) fc2: Linear,
 }
 
 impl Merger {
@@ -278,10 +289,13 @@ impl Merger {
     }
 
     fn forward(&self, rows: &[f32]) -> Result<Vec<f32>, String> {
+        // the vector form of the exact GELU (`compute::gelu`): same values, lane by lane
         let mut x = rows.to_vec();
         self.norm.apply(&mut x);
+        // clip layout (post_shuffle): norm per token above, then the MLP reads the flat
+        // stream grouped by merge unit, which is exactly the row view fc1 sees here
         let mut y = self.fc1.forward(&x)?;
-        y.par_iter_mut().for_each(|v| *v = compute::gelu(*v));
+        crate::compute::gelu_exact_in_place(&mut y);
         self.fc2.forward(&y)
     }
 }
@@ -303,6 +317,9 @@ pub struct QwenVlEncoder {
     deepstack: Vec<(usize, Merger)>,
     pool: rayon::ThreadPool,
     family: &'static str,
+    /// Stage taps set by `set_stage_tap` (diagnostics only): the hidden state after the
+    /// patch embedding and after each block, in order.
+    stage_tap: std::sync::Mutex<Option<Vec<Vec<f32>>>>,
 }
 
 impl QwenVlEncoder {
@@ -390,13 +407,51 @@ impl QwenVlEncoder {
         } else {
             "qwen2_vl"
         };
-        let mut encoder = Self { cfg, patch_embed, pos_embed, blocks, merger, deepstack, pool, family };
+        let mut encoder = Self { cfg, patch_embed, pos_embed, blocks, merger, deepstack, pool, family, stage_tap: std::sync::Mutex::new(None) };
         encoder.set_device(device)?;
         Ok(encoder)
     }
 
     pub fn config(&self) -> &QwenVlConfig {
         &self.cfg
+    }
+
+    /// Starts collecting the stage taps of the next tower run (diagnostics: which stage
+    /// first differs from a reference run).
+    pub fn set_stage_tap(&self) {
+        *self.stage_tap.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Vec::new());
+    }
+
+    /// The collected stage taps: after the patch embedding (with the position table added
+    /// for Qwen3-VL), then after each block.
+    pub fn take_stage_tap(&self) -> Vec<Vec<f32>> {
+        self.stage_tap.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take().unwrap_or_default()
+    }
+
+    fn note_stage(&self, x: &[f32]) {
+        if let Ok(mut guard) = self.stage_tap.lock() {
+            if let Some(stages) = guard.as_mut() {
+                stages.push(x.to_vec());
+            }
+        }
+    }
+
+    /// Builds the tower from a llama.cpp mmproj file in clip layout (`qwen3vl_merger`):
+    /// the clip tensor names and shapes map to the fields of this encoder, and everything
+    /// after that is the arithmetic above. `image_token_id`/`video_token_id` are the
+    /// placeholder ids of the language model (the mmproj file does not store them).
+    pub fn from_clip(mapping: &MappedGguf, image_token_id: i64, video_token_id: Option<i64>, threads: usize, device: &str) -> Result<Self, String> {
+        super::mmproj_qwen::from_clip(mapping, image_token_id, video_token_id, threads, device, |cfg, patch_embed, pos_embed, blocks, merger| {
+            let cpu_threads = if !crate::encoder::helper_model_uses_gpu(device) && threads <= 1 {
+                std::thread::available_parallelism().map_or(threads, usize::from).min(16)
+            } else {
+                threads
+            };
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(cpu_threads.clamp(1, 256)).build().map_err(|e| e.to_string())?;
+            let mut encoder = Self { cfg, patch_embed, pos_embed, blocks, merger, deepstack: Vec::new(), pool, family: "qwen35_vl", stage_tap: std::sync::Mutex::new(None) };
+            encoder.set_device(device)?;
+            Ok(encoder)
+        })
     }
 
     fn set_device(&mut self, device: &str) -> Result<(), String> {
@@ -524,6 +579,7 @@ impl QwenVlEncoder {
             if cfg.v3 {
                 compute::add(&mut x, &self.interpolated_positions(grid));
             }
+            self.note_stage(&x);
             let (mut cos, mut sin) = self.rotary(grid);
             let frames: Vec<(usize, usize)> = (0..t).map(|i| (i * gh * gw, gh * gw)).collect();
             let (order, window_segments) = if cfg.v25 {
@@ -563,7 +619,7 @@ impl QwenVlEncoder {
                 let hidden = match &block.mlp {
                     Mlp::Plain { fc1, fc2 } => {
                         let mut h = fc1.forward(&normed)?;
-                        h.par_iter_mut().for_each(|v| *v = cfg.act.apply(*v));
+                        cfg.act.apply_in_place(&mut h);
                         fc2.forward(&h)?
                     }
                     Mlp::Gated { gate, up, down } => {
@@ -574,6 +630,7 @@ impl QwenVlEncoder {
                     }
                 };
                 compute::add(&mut x, &hidden);
+                self.note_stage(&x);
                 if let Some((_, merger)) = self.deepstack.iter().find(|(block, _)| *block == i) {
                     features.push(to_rows(&merger.forward(&x)?, cfg.out_dim));
                 }
@@ -689,7 +746,12 @@ fn rotate(x: &mut [f32], heads: usize, head_dim: usize, cos: &[f32], sin: &[f32]
     });
 }
 
-/// Bidirectional attention inside each `(start, len)` segment of rows.
+/// Bidirectional attention inside each `(start, len)` segment of rows, blocked: one tile of
+/// query rows against one tile of key rows at a time (the scores of a tile are a small
+/// matrix product over the head dimension), the exponential through the vector form in
+/// `cpu_elementwise` (`exp_shifted`), and the value sum as a blocked product with the
+/// probabilities. The arithmetic per element is the same as the pair loop it replaces;
+/// only the order of the additions inside one dot product can differ.
 fn segment_attention(q: &[f32], k: &[f32], v: &[f32], heads: usize, head_dim: usize, segments: &[(usize, usize)]) -> Vec<f32> {
     let dim = heads * head_dim;
     let rows = q.len() / dim;
@@ -701,34 +763,118 @@ fn segment_attention(q: &[f32], k: &[f32], v: &[f32], heads: usize, head_dim: us
     }
     let scale = (head_dim as f32).sqrt().recip();
     let mut out = vec![0.0f32; q.len()];
-    out.par_chunks_mut(dim).enumerate().for_each(|(i, row)| {
-        let (start, len) = segment_of[i];
-        let mut scores = vec![0.0f32; len];
-        for h in 0..heads {
-            let offset = h * head_dim;
-            let query = &q[i * dim + offset..i * dim + offset + head_dim];
-            for (j, s) in scores.iter_mut().enumerate() {
-                let key = &k[(start + j) * dim + offset..(start + j) * dim + offset + head_dim];
-                *s = compute::dot(query, key) * scale;
+    const TILE: usize = 32;
+    // one task per (segment, head, query tile): tasks write disjoint head slices of disjoint
+    // rows, so the shared output buffer needs no lock
+    let tasks: Vec<(usize, usize, usize, usize)> = {
+        let mut list = Vec::new();
+        for &(start, len) in segments {
+            for h in 0..heads {
+                let mut at = 0;
+                while at < len {
+                    let take = TILE.min(len - at);
+                    list.push((start, len, h, at));
+                    at += take;
+                }
             }
-            let max = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-            let mut sum = 0.0;
-            for s in &mut scores {
-                *s = (*s - max).exp();
-                sum += *s;
+        }
+        list
+    };
+    let out_ptr = &SharedMut(out.as_mut_ptr());
+    tasks.par_iter().for_each(|&(start, len, h, at)| {
+        let offset = h * head_dim;
+        let take = TILE.min(len - at);
+        // scores of this tile against every key of the segment: take x len, through the
+        // blocked float kernels (one call over the tile, not one dot per pair)
+        let mut scores = vec![0.0f32; take * len];
+        {
+            let k_tile = &k[start * dim..(start + len) * dim];
+            let q_tile = &q[(start + at) * dim..(start + at + take) * dim];
+            scores = crate::cpu_elementwise::scores_blocked(q_tile, k_tile, dim, head_dim, take, offset, len, scale);
+        }
+        // Probabilities per query row, then the value product for the whole tile
+        // through the blocked kernel: activations are the gathered V rows (len rows of
+        // head_dim), weights are the probability rows (take rows of len), the result is
+        // take rows of head_dim written into this task's out slices.
+        let v_gathered: Vec<f32> = {
+            let mut g = Vec::with_capacity(len * head_dim);
+            for j in 0..len {
+                g.extend_from_slice(&v[(start + j) * dim + offset..(start + j) * dim + offset + head_dim]);
             }
-            let target = &mut row[offset..offset + head_dim];
-            for (j, s) in scores.iter().enumerate() {
-                let weight = *s / sum;
-                let value = &v[(start + j) * dim + offset..(start + j) * dim + offset + head_dim];
-                for (t, x) in target.iter_mut().zip(value) {
-                    *t += weight * x;
+            g
+        };
+        let mut probs_all = vec![0.0f32; take * len];
+        for i in 0..take {
+            let row = &mut scores[i * len..(i + 1) * len];
+            let max = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let sum = crate::cpu_elementwise::exp_shifted(row, max);
+            let inv = 1.0 / sum;
+            for (j, w) in row.iter().enumerate() {
+                probs_all[i * len + j] = w * inv;
+            }
+        }
+        let tile_out = {
+            // activations = probability rows (take rows of len), weights = gathered V
+            // rows (len rows of head_dim): out[token][d] = sum_j P[token][j] * V[j][d].
+            // SAFETY: both buffers are f32; kind 0 reads the weights as f32 rows. The
+            // kernel wants (rows, cols) = (head_dim, len) with V transposed in memory:
+            // weights are V held column-major, which is exactly the gathered row layout
+            // read as [d][j] when the activations are the probability rows.
+            let v_t: Vec<f32> = {
+                let mut t = vec![0.0f32; len * head_dim];
+                for j in 0..len {
+                    for d in 0..head_dim {
+                        t[d * len + j] = v_gathered[j * head_dim + d];
+                    }
+                }
+                t
+            };
+            let v_bytes = unsafe { std::slice::from_raw_parts(v_t.as_ptr().cast::<u8>(), v_t.len() * 4) };
+            match crate::cpu_float::linear(v_bytes, 0, &probs_all, head_dim, len, None) {
+                Some(v) => v,
+                None => {
+                    let mut fb = vec![0.0f32; take * head_dim];
+                    for i in 0..take {
+                        for j in 0..len {
+                            let w = probs_all[i * len + j];
+                            if w == 0.0 { continue; }
+                            for d in 0..head_dim {
+                                fb[i * head_dim + d] += w * v_gathered[j * head_dim + d];
+                            }
+                        }
+                    }
+                    fb
+                }
+            }
+        };
+        if tile_out.len() == take * head_dim {
+            for i in 0..take {
+                // SAFETY: this task owns rows start+at..start+at+take of head h only.
+                let target = unsafe { std::slice::from_raw_parts_mut(out_ptr.0.add((start + at + i) * dim + offset), head_dim) };
+                target.copy_from_slice(&tile_out[i * head_dim..(i + 1) * head_dim]);
+            }
+        } else {
+            for i in 0..take {
+                // SAFETY: this task owns rows start+at..start+at+take of head h only.
+                let target = unsafe { std::slice::from_raw_parts_mut(out_ptr.0.add((start + at + i) * dim + offset), head_dim) };
+                for t in target.iter_mut() { *t = 0.0; }
+                for (j, &w) in probs_all[i * len..(i + 1) * len].iter().enumerate() {
+                    if w == 0.0 { continue; }
+                    let value = &v_gathered[j * head_dim..(j + 1) * head_dim];
+                    for (t, x) in target.iter_mut().zip(value) { *t += w * x; }
                 }
             }
         }
     });
     out
 }
+
+/// A raw output pointer shared between the attention tasks (disjoint writes, as above).
+#[derive(Clone, Copy)]
+struct SharedMut(*mut f32);
+// SAFETY: every task writes only elements no other task touches (documented at each use).
+unsafe impl Send for SharedMut {}
+unsafe impl Sync for SharedMut {}
 
 impl MultimodalEncoder for QwenVlEncoder {
     fn family(&self) -> &'static str {

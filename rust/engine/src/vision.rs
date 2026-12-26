@@ -117,7 +117,7 @@ pub fn load_from_model(
 /// Loads a llama.cpp mmproj file (`--mmproj FILE`) next to a text model.
 ///
 /// A `qwen3vl_merger` projector (the Qwen3.5 / Qwen3.6 / Flash-Next tower in clip layout)
-/// goes to [`mmproj_qwen::MmprojQwenEncoder`]; the SigLIP/Idefics3 projector keeps the
+/// goes to [`qwen_vl::QwenVlEncoder::from_clip`]; the SigLIP/Idefics3 projector keeps the
 /// existing `VisionEncoder` path. The mmproj file is never loaded as the text model: callers
 /// pass its path explicitly (`--mmproj`) or find it with [`find_mmproj_beside`].
 pub fn load_mmproj(
@@ -130,15 +130,23 @@ pub fn load_mmproj(
     let mapping = MappedGguf::open(path).map_err(|e| e.to_string())?;
     let meta = &mapping.index().metadata;
     match meta.get("clip.projector_type").and_then(Value::as_str) {
-        Some("qwen3vl_merger") => Ok(std::sync::Arc::new(mmproj_qwen::MmprojQwenEncoder::from_mapping(
+        Some("qwen3vl_merger") => Ok(std::sync::Arc::new(qwen_vl::QwenVlEncoder::from_clip(
             &mapping,
             image_token_id,
             video_token_id,
             threads,
             device,
         )?)),
-        _ => Ok(std::sync::Arc::new(VisionEncoder::load(path, threads, device)?)),
+        Some("idefics3") => Ok(std::sync::Arc::new(VisionEncoder::load(path, threads, device)?)),
+        other => Err(format!(
+            "mmproj projector {other:?} is not supported (this engine loads qwen3vl_merger and idefics3 projectors)"
+        )),
     }
+}
+
+/// Whether an mmproj file with this projector type can be loaded at all.
+pub fn projector_supported(projector: Option<&str>) -> bool {
+    matches!(projector, Some("qwen3vl_merger" | "idefics3"))
 }
 
 /// `true` when `path` names a llama.cpp mmproj file (name contains `mmproj`), so folder
@@ -148,9 +156,12 @@ pub fn is_mmproj_name(name: &str) -> bool {
 }
 
 /// Finds the mmproj file beside a text model GGUF: a sibling whose name contains `mmproj`
-/// and ends in `.gguf`. When several qualify, the one whose `clip.vision.projection_dim`
-/// equals `projection_dim` wins; with no match (or still several) `None` is returned and the
-/// caller names the choice instead of guessing. An explicit `--mmproj` always wins over this
+/// and ends in `.gguf`, whose projector this engine supports and whose
+/// `clip.vision.projection_dim` equals `projection_dim`. A supported file with the wrong
+/// width, an unsupported projector, a damaged file and a second matching file are all
+/// reported as a warning and give `None`: the automatic search never ends a start, and a
+/// text model keeps working beside an unrelated mmproj (the usual folder layout). Only an
+/// explicit `--mmproj` may end the start. An explicit `--mmproj` always wins over this
 /// search (the caller checks it first).
 pub fn find_mmproj_beside(model_path: &std::path::Path, projection_dim: usize) -> Option<std::path::PathBuf> {
     let dir = model_path.parent()?;
@@ -168,19 +179,35 @@ pub fn find_mmproj_beside(model_path: &std::path::Path, projection_dim: usize) -
             }
         }
     }
-    let matching: Vec<std::path::PathBuf> = candidates
-        .iter()
-        .filter(|p| {
-            MappedGguf::open(p.to_str().unwrap_or_default())
-                .map(|m| m.index().metadata.get("clip.vision.projection_dim").and_then(Value::as_u64) == Some(projection_dim as u64))
-                .unwrap_or(false)
-        })
-        .cloned()
-        .collect();
+    candidates.sort();
+    let mut matching: Vec<std::path::PathBuf> = Vec::new();
+    for path in &candidates {
+        let shown = path.display();
+        match MappedGguf::open(path.to_str().unwrap_or_default()) {
+            Ok(mapping) => {
+                let meta = &mapping.index().metadata;
+                let projector = meta.get("clip.projector_type").and_then(Value::as_str);
+                if !projector_supported(projector) {
+                    eprintln!("[fllm-rs] warning: ignoring mmproj {shown}: projector {projector:?} is not supported by this engine; the model starts without pictures");
+                    continue;
+                }
+                match meta.get("clip.vision.projection_dim").and_then(Value::as_u64) {
+                    Some(dim) if dim == projection_dim as u64 => matching.push(path.clone()),
+                    Some(dim) => eprintln!("[fllm-rs] warning: ignoring mmproj {shown}: its projection width {dim} does not match this model ({projection_dim}); the model starts without pictures"),
+                    None => eprintln!("[fllm-rs] warning: ignoring mmproj {shown}: it has no projection width; the model starts without pictures"),
+                }
+            }
+            Err(error) => eprintln!("[fllm-rs] warning: ignoring mmproj {shown}: it cannot be read ({error}); the model starts without pictures"),
+        }
+    }
     match matching.as_slice() {
         [only] => Some(only.clone()),
-        [] if candidates.len() == 1 => candidates.into_iter().next(),
-        _ => None,
+        [] => None,
+        many => {
+            let names: Vec<String> = many.iter().map(|p| p.display().to_string()).collect();
+            eprintln!("[fllm-rs] warning: several mmproj files beside the model match its width ({}); none was taken, the model starts without pictures (name one with --mmproj)", names.join(", "));
+            None
+        }
     }
 }
 
@@ -497,6 +524,23 @@ impl MultimodalEncoder for VisionEncoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fllm_checkpoint::gguf::{write_to, Meta, OutTensor};
+
+    fn test_gguf(dir: &std::path::Path, name: &str, meta: Vec<(String, Meta)>) -> std::path::PathBuf {
+        let path = dir.join(name);
+        let mut file = std::fs::File::create(&path).unwrap();
+        write_to(&mut file, &meta, &[] as &[OutTensor]).unwrap();
+        path
+    }
+
+    fn mmproj_meta(projector: &str, width: u64) -> Vec<(String, Meta)> {
+        vec![
+            ("general.architecture".into(), Meta::Str("clip".into())),
+            ("clip.projector_type".into(), Meta::Str(projector.into())),
+            ("clip.vision.projection_dim".into(), Meta::U32(width as u32)),
+        ]
+    }
+
     #[test]
     fn shuffle_preserves_patch_channel_order() {
         let x = (0..16).map(|n| n as f32).collect::<Vec<_>>();
@@ -505,5 +549,33 @@ mod tests {
             vec![0., 1., 4., 5., 2., 3., 6., 7., 8., 9., 12., 13., 10., 11., 14., 15.]
         );
         assert!(pixel_shuffle(&x, 4, 1, 3).is_err());
+    }
+
+    /// The automatic search takes only a supported projector with the right width: an
+    /// unrelated mmproj, a damaged one and two matching files all give `None` (the model
+    /// starts without pictures), one matching file is taken.
+    #[test]
+    fn find_mmproj_beside_takes_only_a_matching_supported_file() {
+        let dir = std::env::temp_dir().join(format!("fllm-mmproj-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let model = dir.join("model.gguf");
+        std::fs::write(&model, b"GGUF").unwrap();
+        // an unrelated projector (Gemma 3 shape) beside the model
+        test_gguf(&dir, "mmproj-gemma.gguf", mmproj_meta("siglip", 768));
+        assert_eq!(find_mmproj_beside(&model, 768), None, "an unsupported projector is not taken");
+        // a supported projector with the wrong width
+        test_gguf(&dir, "mmproj-F16.gguf", mmproj_meta("qwen3vl_merger", 1024));
+        assert_eq!(find_mmproj_beside(&model, 768), None, "the wrong width is not taken");
+        // a damaged file (not a GGUF at all)
+        std::fs::write(dir.join("mmproj-broken.gguf"), b"not a gguf").unwrap();
+        assert_eq!(find_mmproj_beside(&model, 768), None, "a damaged mmproj is not taken");
+        // the matching file
+        let good = test_gguf(&dir, "mmproj-good.gguf", mmproj_meta("qwen3vl_merger", 768));
+        assert_eq!(find_mmproj_beside(&model, 768), Some(good), "one matching file is taken");
+        // a second matching file: ambiguous, take none
+        test_gguf(&dir, "mmproj-other.gguf", mmproj_meta("qwen3vl_merger", 768));
+        assert_eq!(find_mmproj_beside(&model, 768), None, "two matching files are ambiguous");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

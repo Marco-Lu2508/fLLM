@@ -155,9 +155,11 @@ enum WorkerCommand {
         max_tokens: usize,
         /// `cache_salt` of the request: 0 when it does not ask for isolation.
         prefix_salt: u64,
-        /// Content hash of the pictures of the request (0 for text-only): only prompts with
-        /// the same pictures may share prefix blocks and state checkpoints.
-        media_hash: u64,
+        /// Content hash of the pictures of the request and where each item starts
+        /// (`None` for text-only): only prompts with the same pictures may share prefix
+        /// blocks and state checkpoints from the picture on.
+        media_hash: Option<u64>,
+        media_items: Vec<(usize, u64)>,
         sampling: Box<crate::sampling::SamplingParams>,
         constraint: Option<Box<llguidance::Matcher>>,
         images: Box<ImageOverrides>,
@@ -1358,6 +1360,7 @@ fn accept_command(
             max_tokens,
             prefix_salt,
             media_hash,
+            media_items,
             sampling,
             constraint,
             images,
@@ -1373,7 +1376,7 @@ fn accept_command(
                 };
                 // the salt has to be on the sequence before the first admission computes its prefix chain
                 runtime.set_request_prefix_salt(&request_id, prefix_salt);
-                runtime.set_request_media_hash(&request_id, media_hash);
+                runtime.set_request_media_hash(&request_id, media_hash, &media_items);
                 let attached = runtime
                     .attach_media(sequence_id, *images)
                     .and_then(|()| match constraint {
@@ -3457,6 +3460,9 @@ async fn openai_generate_pp(
     let mut coal_lead: Option<crate::cache::coalescer::Leader> = None;
     // only a *budgeted* reasoning request changes the text; the parser alone is part of the model identity
     let reasoning_budgeted = reasoning.as_ref().is_some_and(|spec| spec.budget.is_some());
+    // a request with media never takes part in the output cache or the coalescer: its key
+    // would be the placeholder tokens alone, and two different pictures of the same size
+    // share those. (The hash now rides in MediaInputs for the prefix cache only.)
     let cache_eligible = n == 1 && best_of == 1 && images.is_empty() && !reasoning_budgeted;
     // a streamed request is answered from the cache too: the stored tokens are replayed through the stream code below
     let replay = if stream && cache_eligible && !logprobs_requested { cache_gate::replay(&state, &body, &prompt) } else { None };
@@ -3808,8 +3814,9 @@ async fn openai_generate_pp(
         if let Some(slot) = choice_states.first().and_then(|c| c.id_slot) {
             payload["id_slot"] = json!(slot);
         }
-        // remember the answer for an identical, deterministic request
-        if !reasoning_budgeted {
+        // remember the answer for an identical, deterministic request (a media request is
+        // never stored: its tokens alone would not name the picture)
+        if !reasoning_budgeted && cache_eligible {
             let text: String = choice_states.iter().map(|c| c.filter.text()).collect();
             let tokens: Vec<u32> = choice_states.iter().flat_map(|c| c.ids.iter().copied()).collect();
             let finish = choice_states.first().map(|c| c.reason).unwrap_or("stop");
@@ -4815,6 +4822,7 @@ fn submit_request(
             max_tokens,
             prefix_salt,
             media_hash: images.media_hash,
+            media_items: images.media_item_hashes.clone(),
             sampling: Box::new(sampling),
             constraint: constraint.map(Box::new),
             images: Box::new(images),

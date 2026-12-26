@@ -123,11 +123,12 @@ fn collect(messages: &[Value]) -> Result<(Vec<Value>, Vec<MediaRequest>), String
 }
 
 /// Decodes and encodes the requested media on blocking threads. At most `vision_admission`
-/// requests run at the same time; others wait. Also returns the content hash of the resolved
-/// requests (`media_hash_of`): the same pictures always give the same hash.
-async fn encode(state: &AppState, requests: Vec<MediaRequest>) -> Result<(Vec<EncodedMedia>, u64), String> {
+/// requests run at the same time; others wait. The hash of the pictures is computed from the
+/// embeddings themselves in `place_media` (`vision::media_hash`), never from the URLs: a
+/// remote URL whose content changes hashes by what it now holds.
+async fn encode(state: &AppState, requests: Vec<MediaRequest>) -> Result<Vec<EncodedMedia>, String> {
     if requests.is_empty() {
-        return Ok((Vec::new(), 0));
+        return Ok(Vec::new());
     }
     let encoder = state.vision.clone().ok_or("this server has no vision model loaded")?;
     for request in &requests {
@@ -137,7 +138,6 @@ async fn encode(state: &AppState, requests: Vec<MediaRequest>) -> Result<(Vec<En
     }
     // http(s) URLs are downloaded here (only with --allow-remote-images, SSRF-checked); the encoder only reads data URLs
     let requests = resolve_remote(state, requests).await?;
-    let hash = media_hash_of(&requests);
     let permit = state
         .vision_admission
         .clone()
@@ -150,7 +150,7 @@ async fn encode(state: &AppState, requests: Vec<MediaRequest>) -> Result<(Vec<En
     })
     .await
     .map_err(|_| "image encoder worker failed")??;
-    Ok((encoded, hash))
+    Ok(encoded)
 }
 
 /// Replaces every URL of the requests by a data URL (`remote_image::resolve_all` refuses private addresses and, unless
@@ -205,42 +205,9 @@ fn encode_one(encoder: &dyn MultimodalEncoder, request: &MediaRequest) -> Result
     }
 }
 
-/// Content hash of the media requests of one prompt, in prompt order: for every item its
-/// resolved URLs and (for clips) the frame rate, hashed per frame so no scratch copy is
-/// needed. URLs are hashed only after the remote resolution turned them into data URLs, so
-/// the hash names the picture content, not where it was fetched from. The scheduler mixes
-/// this hash into the prefix chain root (`scheduler::media_chain_root`), so cached blocks
-/// and state checkpoints of a picture are reused only by prompts that carry the same
-/// pictures.
-pub(super) fn media_hash_of(requests: &[MediaRequest]) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    "media-v1".hash(&mut hasher);
-    requests.len().hash(&mut hasher);
-    for request in requests {
-        match request {
-            MediaRequest::Image { url } => {
-                0u8.hash(&mut hasher);
-                url.len().hash(&mut hasher);
-                url.hash(&mut hasher);
-            }
-            MediaRequest::Video { urls, fps } => {
-                2u8.hash(&mut hasher);
-                fps.to_bits().hash(&mut hasher);
-                urls.len().hash(&mut hasher);
-                for url in urls {
-                    url.len().hash(&mut hasher);
-                    url.hash(&mut hasher);
-                }
-            }
-        }
-    }
-    hasher.finish()
-}
-
 /// Encodes one image for `/v1/images/embeddings`.
 pub(super) async fn encode_single_image(state: &AppState, url: &str) -> Result<Vec<Vec<f32>>, String> {
-    let (mut encoded, _) = encode(state, vec![MediaRequest::Image { url: url.to_owned() }]).await?;
+    let mut encoded = encode(state, vec![MediaRequest::Image { url: url.to_owned() }]).await?;
     Ok(encoded.remove(0).embeddings)
 }
 
@@ -255,7 +222,7 @@ pub(super) async fn prepare_media_chat(
     let rendered = chat_environment()
         .render_str(&state.chat_template, json!({"messages":normalized,"add_generation_prompt":true}))
         .map_err(|e| format!("vision chat template failed: {e}"))?;
-    let (media, hash) = encode(state, requests).await?;
+    let media = encode(state, requests).await?;
     let tokenize = |text: &str| -> Result<Vec<i64>, String> {
         Ok(state.tokenizer.encode(text)?.into_iter().map(i64::from).collect())
     };
@@ -270,9 +237,7 @@ pub(super) async fn prepare_media_chat(
     if built.ids.len() >= state.max_context {
         return Err("image prompt exceeds model context".into());
     }
-    let mut inputs = built.inputs;
-    inputs.media_hash = hash;
-    Ok((built.prompt, built.ids, inputs))
+    Ok((built.prompt, built.ids, built.inputs))
 }
 
 #[cfg(test)]
