@@ -650,7 +650,7 @@ mod tests {
             let n = tokens.len();
             let mut types = vec![1u32; n];
             types[0] = 2; // unknown
-            for b in 1..=256 { types[b] = 6; } // byte pieces
+            types[1..=256].fill(6); // byte pieces
             types[n - 1] = 3; // control (kept marker)
             let mut meta = serde_json::Map::new();
             meta.insert("tokenizer.ggml.tokens".into(), serde_json::json!(tokens));
@@ -696,7 +696,7 @@ mod tests {
         let streamed = format!("Ende.{}Naechster Satz.", if needs_space('.', 'N') { " " } else { "" });
         assert_eq!(streamed, joined);
         let joined = join_pieces(&[piece("\u{4f60}\u{597d}"), piece("\u{4e16}\u{754c}")]);
-        let streamed = format!("\u{4f60}\u{597d}\u{4e16}\u{754c}");
+        let streamed = "\u{4f60}\u{597d}\u{4e16}\u{754c}".to_string();
         assert_eq!(streamed, joined);
         assert!(!needs_space('\u{4f60}', '\u{4e16}'));
         assert!(needs_space('.', 'N'));
