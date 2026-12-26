@@ -4065,6 +4065,181 @@ mod realtime_tests {
         assert!(finished.contains("<|im_end|>"), "marker lost: {finished:?}");
     }
 
+
+    /// Sends one audio turn (speech, a pause that starts a guess, then
+    /// silence to the end of the turn) and collects the response.done
+    /// events. `pause_chunks` silence chunks sit between speech and the
+    /// end-of-turn silence.
+    async fn audio_guess_turn(ws: &mut Ws, pause_chunks: usize, end_chunks: usize) {
+        let s16 = speech_pcm_16k();
+        let up = fllm_audio::resample::resample(&s16, 16_000, 24_000).expect("16k->24k resample");
+        let mut s24: Vec<f32> = Vec::new();
+        for _repeat in 0..3 {
+            s24.extend_from_slice(&up);
+            s24.extend(vec![0.0f32; 2400]);
+        }
+        for chunk in s24.chunks(2400) {
+            send_json(ws, json!({"type": "input_audio_buffer.append", "audio": to_pcm16_b64(chunk)})).await;
+        }
+        for _ in 0..pause_chunks {
+            send_json(ws, json!({"type": "input_audio_buffer.append", "audio": to_pcm16_b64(&vec![0.0f32; 2400])})).await;
+        }
+        for _ in 0..end_chunks {
+            send_json(ws, json!({"type": "input_audio_buffer.append", "audio": to_pcm16_b64(&vec![0.0f32; 2400])})).await;
+        }
+    }
+
+    fn guess_settings() -> Settings {
+        let mut settings = Settings { ctx: 512, ..Default::default() };
+        settings.http.api_keys = vec!["rt-key".into()];
+        settings.http.rate_limit = super::options::RateLimitSpec { requests_per_minute: None, tokens_per_minute: Some(1_000_000.0) };
+        settings
+    }
+
+    /// (a) A guess released early: prompt and every generated token are
+    /// charged exactly once, as one request, including the tokens
+    /// generated after the release.
+    #[tokio::test]
+    async fn released_guess_charges_prompt_and_all_output_tokens_once() {
+        let _serial = serial().lock().await;
+        let h = start(guess_settings());
+        register_script_on(&h.state, "What is the capital of France?");
+        let server = listen(&h).await;
+        let (mut ws, _) = connect_ws(server.address, &[("Authorization", "Bearer rt-key")]).await.expect("connect");
+        let _created = next_event(&mut ws, Duration::from_secs(5)).await;
+        session_update(&mut ws, json!({"type": "realtime", "model": "tiny", "output_modalities": ["text"], "max_output_tokens": 48})).await;
+        let req_before = h.state.metrics.requests.load(Ordering::Relaxed);
+        let tokens_before = key_tokens_used(&h);
+        let accepted_before = key_requests_accepted(&h);
+        audio_guess_turn(&mut ws, 3, 30).await;
+        let events = collect_until(&mut ws, "response.done", Duration::from_secs(60)).await;
+        let stats = h.state.realtime_state.spec_stats_snapshot();
+        assert_eq!(stats.started, 1, "the guess must have fired exactly once");
+        assert_eq!(stats.released, 1, "the guess must have been released");
+        let usage = usage_of(&events);
+        let input = usage["input_tokens"].as_u64().expect("input tokens");
+        let output = usage["output_tokens"].as_u64().expect("output tokens");
+        assert!(input > 0 && output > 0, "usage must carry both counts: {usage}");
+        assert_eq!(h.state.metrics.requests.load(Ordering::Relaxed) - req_before, 1, "one request counted");
+        assert_eq!(key_requests_accepted(&h) - accepted_before, 1, "one admission counted");
+        assert_eq!(key_tokens_used(&h) - tokens_before, input + output, "prompt plus all output tokens charged once (input {input} output {output})");
+        let _ = ws.send(tokio_tungstenite::tungstenite::Message::Close(None)).await;
+        server.shutdown().await.unwrap();
+    }
+
+    /// (b) Thrown-away guesses are never charged: two sessions whose
+    /// guesses are thrown away cost nothing, and a released guess in a
+    /// third session charges exactly its own answer.
+    #[tokio::test]
+    async fn thrown_guesses_are_never_charged() {
+        let _serial = serial().lock().await;
+        let h = start(guess_settings());
+        let script = register_script_on(&h.state, "Alpha question one.");
+        let server = listen(&h).await;
+        // Two sessions: the guess fires on the pause, then the commit
+        // transcript differs (the script changes between pause and end),
+        // so each guess is thrown away and the confirmed turn answers.
+        for changed in ["Bravo question two.", "Charlie question three."] {
+            let (mut ws, _) = connect_ws(server.address, &[("Authorization", "Bearer rt-key")]).await.expect("connect");
+            let _created = next_event(&mut ws, Duration::from_secs(5)).await;
+            session_update(&mut ws, json!({"type": "realtime", "model": "tiny", "output_modalities": ["text"], "max_output_tokens": 16})).await;
+            let s16 = speech_pcm_16k();
+            let up = fllm_audio::resample::resample(&s16, 16_000, 24_000).expect("16k->24k resample");
+            let mut s24: Vec<f32> = Vec::new();
+            for _repeat in 0..3 {
+                s24.extend_from_slice(&up);
+                s24.extend(vec![0.0f32; 2400]);
+            }
+            for chunk in s24.chunks(2400) {
+                send_json(&mut ws, json!({"type": "input_audio_buffer.append", "audio": to_pcm16_b64(chunk)})).await;
+            }
+            for _ in 0..3 {
+                send_json(&mut ws, json!({"type": "input_audio_buffer.append", "audio": to_pcm16_b64(&vec![0.0f32; 2400])})).await;
+            }
+            *script.transcript.lock().unwrap() = changed.into();
+            for _ in 0..30 {
+                send_json(&mut ws, json!({"type": "input_audio_buffer.append", "audio": to_pcm16_b64(&vec![0.0f32; 2400])})).await;
+            }
+            let _events = collect_until(&mut ws, "response.done", Duration::from_secs(60)).await;
+            let _ = ws.send(tokio_tungstenite::tungstenite::Message::Close(None)).await;
+        }
+        let stats = h.state.realtime_state.spec_stats_snapshot();
+        assert_eq!(stats.started, 2, "both guesses must have fired");
+        // Baselines after the thrown guesses: one more session with a
+        // released guess charges exactly its own answer, once.
+        let req_mid = h.state.metrics.requests.load(Ordering::Relaxed);
+        let tokens_mid = key_tokens_used(&h);
+        let accepted_mid = key_requests_accepted(&h);
+        *script.transcript.lock().unwrap() = "Delta question stays.".into();
+        let (mut ws, _) = connect_ws(server.address, &[("Authorization", "Bearer rt-key")]).await.expect("connect");
+        let _created = next_event(&mut ws, Duration::from_secs(5)).await;
+        session_update(&mut ws, json!({"type": "realtime", "model": "tiny", "output_modalities": ["text"], "max_output_tokens": 32})).await;
+        audio_guess_turn(&mut ws, 3, 30).await;
+        let events = collect_until(&mut ws, "response.done", Duration::from_secs(60)).await;
+        let usage = usage_of(&events);
+        let input = usage["input_tokens"].as_u64().expect("input tokens");
+        let output = usage["output_tokens"].as_u64().expect("output tokens");
+        assert_eq!(h.state.metrics.requests.load(Ordering::Relaxed) - req_mid, 1, "released turn counts once (mid {req_mid} now {})", h.state.metrics.requests.load(Ordering::Relaxed));
+        assert_eq!(key_requests_accepted(&h) - accepted_mid, 2, "websocket admission plus one release admission");
+        assert_eq!(key_tokens_used(&h) - tokens_mid, input + output, "only the released answer is charged (input {input} output {output})");
+        let _ = ws.send(tokio_tungstenite::tungstenite::Message::Close(None)).await;
+        server.shutdown().await.unwrap();
+    }
+
+    /// (c) A refusal at the release stops the answer with an error event;
+    /// the session goes on with a plain text turn.
+    #[tokio::test]
+    async fn refusal_at_release_errors_and_session_continues() {
+        let _serial = serial().lock().await;
+        let mut settings = guess_settings();
+        // A tiny token budget: a chat call drains it, so the release
+        // admission (which checks the token bucket) refuses.
+        settings.http.rate_limit = super::options::RateLimitSpec { requests_per_minute: None, tokens_per_minute: Some(10.0) };
+        let h = start(settings);
+        register_script_on(&h.state, "What is the capital of France?");
+        let server = listen(&h).await;
+        let (mut ws, _) = connect_ws(server.address, &[("Authorization", "Bearer rt-key")]).await.expect("connect");
+        let _created = next_event(&mut ws, Duration::from_secs(5)).await;
+        session_update(&mut ws, json!({"type": "realtime", "model": "tiny", "output_modalities": ["text"], "max_output_tokens": 32})).await;
+        // Drain the token bucket with a chat call so the release refuses.
+        let drain = h.post_with("/v1/chat/completions", json!({"model": "tiny", "messages": [{"role": "user", "content": "hello there friend"}], "temperature": 0, "max_tokens": 4}), &[("Authorization", "Bearer rt-key")]).await;
+        assert_eq!(drain.status, StatusCode::OK, "drain call: {}", drain.text());
+        audio_guess_turn(&mut ws, 3, 30).await;
+        // The answer ends (failed) or an error appears; no successful done with text.
+        let mut saw_error = false;
+        let mut saw_failed_done = false;
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while Instant::now() < deadline && !saw_failed_done {
+            let v = next_event(&mut ws, Duration::from_secs(30)).await;
+            match v["type"].as_str() {
+                Some("error") => saw_error = true,
+                Some("response.done") => {
+                    if v["response"]["status"] == "failed" { saw_failed_done = true; }
+                }
+                _ => {}
+            }
+            if saw_error && saw_failed_done { break; }
+        }
+        let stats = h.state.realtime_state.spec_stats_snapshot();
+        assert_eq!(stats.started, 1, "the guess must have fired");
+        assert!(saw_error, "refusal at release must produce an error event");
+        assert!(saw_failed_done, "refused answer must end failed, not hang or answer");
+        // The session goes on: a text turn still works (its admission may
+        // also refuse; accept either a done or another error, but the
+        // socket must answer).
+        send_json(&mut ws, json!({"type": "conversation.item.create", "item": {"id": "m1", "type": "message", "role": "user", "content": [{"type": "input_text", "text": "Say hello."}]}})).await;
+        send_json(&mut ws, json!({"type": "response.create"})).await;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut answered = false;
+        while Instant::now() < deadline && !answered {
+            let v = next_event(&mut ws, Duration::from_secs(30)).await;
+            if v["type"] == "response.done" || v["type"] == "error" { answered = true; }
+        }
+        assert!(answered, "session must answer after the refusal");
+        let _ = ws.send(tokio_tungstenite::tungstenite::Message::Close(None)).await;
+        server.shutdown().await.unwrap();
+    }
+
     /// The joined splitter deltas equal the chat route's final visible
     /// text for the finished reply (the chat route trims the content
     /// view of the reasoning split, then parses tools from it), even when

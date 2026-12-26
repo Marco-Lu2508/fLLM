@@ -292,7 +292,9 @@ struct GenerationRx {
     error: Arc<std::sync::Mutex<Option<String>>>,
     _permit: tokio::sync::OwnedSemaphorePermit,
     /// Token budget and counters of the calling API key / HTTP request.
-    caller: Option<security::Caller>,
+    /// Behind a cell so a realtime guess release can attach the caller to
+    /// the already running job (its later tokens then charge as usual).
+    caller: std::sync::Arc<std::sync::Mutex<Option<security::Caller>>>,
     /// Generated tokens seen through `recv`.
     generated: usize,
 }
@@ -303,7 +305,8 @@ impl GenerationRx {
                 if let Ok(token) = &event {
                     self.observation.token();
                     self.generated += 1;
-                    if let Some(caller) = &self.caller {
+                    let caller = security::lock(&self.caller).clone();
+                    if let Some(caller) = &caller {
                         caller.stats.completion_tokens.fetch_add(1, Ordering::Relaxed);
                         if let Some(limiter) = &caller.limiter {
                             limiter.charge_tokens(1);
@@ -4885,7 +4888,7 @@ fn submit_request(
         inner: rx,
         error,
         _permit: permit,
-        caller,
+        caller: std::sync::Arc::new(std::sync::Mutex::new(caller)),
         generated: 0,
     })
 }
@@ -5078,7 +5081,7 @@ mod chat_template_tests {
             error,
             observation: Arc::new(crate::metrics::Metrics::new()).generation(),
             _permit: permit,
-            caller: None,
+            caller: std::sync::Arc::new(std::sync::Mutex::new(None)),
             generated: 0,
         };
         assert!(sender.send(Err("first".into())).is_ok());

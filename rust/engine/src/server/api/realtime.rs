@@ -607,6 +607,9 @@ impl EngineLlm {
             .clone()
             .map(|s| cache_salt_of(&json!({"cache_salt": s})))
             .unwrap_or(self.salt);
+        // A guess runs without a caller; its cell is filled at release so
+        // the tokens after the release charge like any other request.
+        let guess_cell = if spec { Some(self.shared.register(job, prompt_len)) } else { None };
         let caller_override = if spec { Some(None) } else { Some(self.caller.clone()) };
         let mut rx = match submit_request(
             &self.state,
@@ -636,7 +639,12 @@ impl EngineLlm {
         if !spec {
             self.state.metrics.requests.fetch_add(1, Ordering::Relaxed);
         }
-        let release_flag = if spec { Some(self.shared.register(job, prompt_len)) } else { None };
+        if let Some(cell) = &guess_cell {
+            // Share the cell with the receiver: filling it at release is
+            // enough for later tokens to charge.
+            rx.caller = cell.clone();
+        }
+        let release_flag = guess_cell.is_some();
         let splitter = ReplySplitter::new(&self.state, &rendered, &spec_tools);
         let reasoning = splitter.reasoning.clone();
         let tokenizer = self.state.tokenizer.clone();
@@ -665,7 +673,7 @@ impl EngineLlm {
                 let Some(message) = next else { break };
                 match message {
                     Ok(event) => {
-                        if release_flag.is_some() {
+                        if release_flag {
                             shared_forget.set_generated(job, rx.generated_count());
                         }
                         cached = cached.max(event.cached_prompt_tokens);
@@ -733,10 +741,11 @@ impl EngineLlm {
                     }
                 }
             }
-            if release_flag.is_some() {
+            if release_flag {
                 shared_forget.set_generated(job, rx.generated_count());
             }
-            shared_forget.forget(job);
+            // The charge record stays until the release or throw decision:
+            // generation can end before the confirmed transcript arrives.
             let _ = sender
                 .send((
                     job,
@@ -1034,6 +1043,9 @@ impl Actor {
                 match decoded {
                     Ok(Ok(samples)) => {
                         let events = self.session.push_client_audio(&samples);
+                        if let Some(thrown) = self.session.thrown_guess_job.take() {
+                            self.shared.forget(thrown);
+                        }
                         self.emit_observed(events).await;
                     }
                     Ok(Err(message)) => {
@@ -1071,12 +1083,26 @@ impl Actor {
             Inbound::SttFinished(job) => {
                 self.refresh_llm_config();
                 let before = self.session.stats().speculative_released;
-                let events = self.session.deliver_finished(job);
-                if self.session.stats().speculative_released > before {
-                    self.shared.release_all();
-                    self.shared.charge_released(&self.app);
+                if let Some(thrown) = self.session.thrown_guess_job.take() {
+                    self.shared.forget(thrown);
                 }
-                let _ = job;
+                let events = self.session.deliver_finished(job);
+                if let Some(thrown) = self.session.thrown_guess_job.take() {
+                    self.shared.forget(thrown);
+                }
+                if self.session.stats().speculative_released > before {
+                    if let Some(released) = self.session.released_job {
+                        if let Err(message) = self.shared.charge_release(&self.app, released) {
+                            // Refusal at the release: stop the answer with an
+                            // error event; the session goes on.
+                            let ev = self.error_event("rate_limit_exceeded", &message);
+                            let failed = self.session.deliver_failed(released, &message);
+                            self.emit_observed(vec![ev]).await;
+                            self.emit_observed(failed).await;
+                            return;
+                        }
+                    }
+                }
                 self.emit_observed(events).await;
             }
             Inbound::TtsAudio(job, samples) => {
@@ -1100,76 +1126,86 @@ impl Actor {
 pub struct JobCharge {
     prompt_len: usize,
     generated: std::sync::atomic::AtomicUsize,
-    charged: AtomicBool,
+    /// Caller slot of the running job: a release attaches the session
+    /// caller here, so tokens generated after the release charge as for
+    /// any request.
+    caller_cell: Arc<std::sync::Mutex<Option<Caller>>>,
 }
 
 pub struct LlmShared {
     caller: Option<Caller>,
-    released: std::sync::Mutex<HashMap<JobId, Arc<AtomicBool>>>,
     charges: std::sync::Mutex<HashMap<JobId, Arc<JobCharge>>>,
 }
 
 impl LlmShared {
     fn new(caller: Option<Caller>) -> Self {
-        LlmShared { caller, released: std::sync::Mutex::new(HashMap::new()), charges: std::sync::Mutex::new(HashMap::new()) }
+        LlmShared { caller, charges: std::sync::Mutex::new(HashMap::new()) }
     }
-    fn register(&self, job: JobId, prompt_len: usize) -> Arc<AtomicBool> {
-        let flag = Arc::new(AtomicBool::new(false));
-        security::lock(&self.released).insert(job, flag.clone());
+
+    fn register(&self, job: JobId, prompt_len: usize) -> Arc<std::sync::Mutex<Option<Caller>>> {
+        let cell = Arc::new(std::sync::Mutex::new(None));
         security::lock(&self.charges).insert(
             job,
-            Arc::new(JobCharge { prompt_len, generated: std::sync::atomic::AtomicUsize::new(0), charged: AtomicBool::new(false) }),
+            Arc::new(JobCharge {
+                prompt_len,
+                generated: std::sync::atomic::AtomicUsize::new(0),
+                caller_cell: cell.clone(),
+            }),
         );
-        flag
+        cell
     }
+
     fn set_generated(&self, job: JobId, generated: usize) {
         if let Some(rec) = security::lock(&self.charges).get(&job) {
             rec.generated.store(generated, Ordering::SeqCst);
         }
     }
-    fn charge_released(&self, state: &AppState) {
-        let Some(caller) = &self.caller else { return };
-        let released_flags = security::lock(&self.released).clone();
-        let records: Vec<(JobId, Arc<JobCharge>)> = security::lock(&self.charges).iter().map(|(j, r)| (*j, r.clone())).collect();
-        for (job, rec) in records {
-            let is_released = released_flags.get(&job).is_some_and(|f| f.load(Ordering::SeqCst));
-            if !is_released {
-                continue;
+
+    /// Charges the one released job: admission first (a refusal charges
+    /// nothing and is reported), then prompt and generated-so-far. The
+    /// caller is attached to the job's cell before this returns, so the
+    /// rest of its tokens charge through `GenerationRx`.
+    fn charge_release(&self, state: &AppState, job: JobId) -> Result<(), String> {
+        let Some(caller) = &self.caller else { return Ok(()) };
+        let rec = match security::lock(&self.charges).remove(&job) {
+            Some(rec) => rec,
+            None => return Ok(()),
+        };
+        if let Some(limiter) = &caller.limiter {
+            if let Err(wait) = limiter.admit() {
+                // Put the record back so nothing is charged for a refused
+                // guess; the caller stops the answer with an error event.
+                security::lock(&self.charges).insert(job, rec);
+                return Err(format!(
+                    "rate limit reached for this API key; retry after {} seconds",
+                    wait.as_secs().max(1)
+                ));
             }
-            if rec.charged.swap(true, Ordering::SeqCst) {
-                continue;
-            }
-            if let Some(limiter) = &caller.limiter {
-                let _ = limiter.admit();
-                limiter.accepted.fetch_add(1, Ordering::Relaxed);
-            }
-            caller.stats.prompt_tokens.fetch_add(rec.prompt_len as u64, Ordering::Relaxed);
-            if let Some(limiter) = &caller.limiter {
-                limiter.charge_tokens(rec.prompt_len);
-            }
-            state.metrics.observability.prompt_tokens(rec.prompt_len);
-            state.metrics.requests.fetch_add(1, Ordering::Relaxed);
-            let generated = rec.generated.load(Ordering::SeqCst);
-            if generated > 0 {
-                caller.stats.completion_tokens.fetch_add(generated as u64, Ordering::Relaxed);
-                if let Some(limiter) = &caller.limiter {
-                    limiter.charge_tokens(generated);
-                }
-            }
-            security::lock(&self.charges).remove(&job);
-            security::lock(&self.released).remove(&job);
+            limiter.accepted.fetch_add(1, Ordering::Relaxed);
         }
-    }
-    fn release_all(&self) {
-        for flag in security::lock(&self.released).values() {
-            flag.store(true, Ordering::SeqCst);
+        *security::lock(&rec.caller_cell) = Some(caller.clone());
+        caller.stats.prompt_tokens.fetch_add(rec.prompt_len as u64, Ordering::Relaxed);
+        if let Some(limiter) = &caller.limiter {
+            limiter.charge_tokens(rec.prompt_len);
         }
+        state.metrics.observability.prompt_tokens(rec.prompt_len);
+        state.metrics.requests.fetch_add(1, Ordering::Relaxed);
+        let generated = rec.generated.load(Ordering::SeqCst);
+        if generated > 0 {
+            caller.stats.completion_tokens.fetch_add(generated as u64, Ordering::Relaxed);
+            if let Some(limiter) = &caller.limiter {
+                limiter.charge_tokens(generated);
+            }
+        }
+        Ok(())
     }
+
+    /// Drops the record of a guess that ended (thrown away or finished):
+    /// it will never be charged, and the maps do not grow.
     fn forget(&self, job: JobId) {
-        // Records stay until the actor charges a released guess (a release
-        // can arrive after this task ended) or the session ends.
-        let _ = job;
+        security::lock(&self.charges).remove(&job);
     }
+
 }
 
 // ---------- HTTP entry ----------

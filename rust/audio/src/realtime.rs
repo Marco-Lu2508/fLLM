@@ -1372,6 +1372,12 @@ pub struct RealtimeSession<S: SpeechToText, L: LanguageModel, T: TextToSpeech> {
     response_in_conversation: bool,
     /// Input items of the running `conversation: "none"` answer (its context).
     response_input: Vec<ConversationItem>,
+    /// Speculative LLM job released by the last confirmed transcript, if
+    /// any. The caller reads this after delivering the commit STT finish.
+    pub released_job: Option<JobId>,
+    /// Speculative LLM job thrown away by the last cancellation. The
+    /// caller drops its charge record for this job.
+    pub thrown_guess_job: Option<JobId>,
     /// Cached and input token counts of the running answer, reported by the worker.
     response_length_cut: bool,
     response_usage_in: usize,
@@ -1449,6 +1455,8 @@ impl<S: SpeechToText, L: LanguageModel, T: TextToSpeech> RealtimeSession<S, L, T
             response_overrides: None,
             response_in_conversation: true,
             response_input: Vec::new(),
+            released_job: None,
+            thrown_guess_job: None,
             response_length_cut: false,
             response_usage_in: 0,
             response_usage_cached: 0,
@@ -2022,6 +2030,7 @@ impl<S: SpeechToText, L: LanguageModel, T: TextToSpeech> RealtimeSession<S, L, T
 
     fn cancel_speculation(&mut self) {
         if self.phase == Phase::Speculating {
+            self.thrown_guess_job = self.jobs.iter().find(|(_, j)| j.spec && j.kind == JobKind::Llm).map(|(id, _)| *id);
             self.cancel_jobs_where(|j| j.spec);
             self.reset_text_pipeline();
             self.gate_open = true;
@@ -2138,6 +2147,7 @@ impl<S: SpeechToText, L: LanguageModel, T: TextToSpeech> RealtimeSession<S, L, T
         }
         if self.phase == Phase::Speculating {
             if transcript == self.spec_key {
+                self.released_job = self.jobs.iter().find(|(_, j)| j.spec && j.kind == JobKind::Llm).map(|(id, _)| *id);
                 self.stats.speculative_released += 1;
                 self.phase = Phase::Responding;
                 self.gate_open = true;
