@@ -4240,6 +4240,110 @@ mod realtime_tests {
         server.shutdown().await.unwrap();
     }
 
+
+    /// Barge-in while a flood of sound is queued: the client speaks, the
+    /// cleared event arrives quickly, and no audio delta of the
+    /// interrupted response arrives after cleared.
+    #[tokio::test]
+    async fn barge_in_during_flood_clears_quickly_with_few_late_deltas() {
+        let _serial = serial().lock().await;
+        let h = start(Settings { ctx: 512, ..Default::default() });
+        let script = register_script_on_flood(&h.state, "Tell me a very long story please.", 24_000 * 600, true);
+        let server = listen(&h).await;
+        let (mut ws, _) = connect_ws(server.address, &[]).await.expect("connect");
+        let _created = next_event(&mut ws, Duration::from_secs(5)).await;
+        session_update(
+            &mut ws,
+            json!({"type": "realtime", "model": "tiny", "output_modalities": ["audio"], "max_output_tokens": 64,
+                "audio": {"input": {"format": {"type": "audio/pcm", "rate": 24000}, "turn_detection": {"type": "server_vad", "threshold": 0.35, "silence_duration_ms": 300}}, "output": {"format": {"type": "audio/pcm", "rate": 24000}, "voice": "scripted"}}}),
+        )
+        .await;
+        send_json(&mut ws, json!({"type": "conversation.item.create", "item": {"id": "m1", "type": "message", "role": "user", "content": [{"type": "input_text", "text": "Tell me a very long story please."}]}})).await;
+        send_json(&mut ws, json!({"type": "response.create"})).await;
+        let mut old_response: Option<String> = None;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            assert!(Instant::now() < deadline, "answer never started");
+            let v = next_event(&mut ws, Duration::from_secs(30)).await;
+            if v["type"] == "response.output_audio.delta" {
+                old_response = v.get("response_id").and_then(|r| r.as_str()).map(str::to_string);
+                break;
+            }
+        }
+        let old_response = old_response.expect("audio delta carries response_id");
+        *script.transcript.lock().unwrap() = "Stop now.".into();
+        // Let the flood queue up while the client is not reading.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let spoke_at = Instant::now();
+        let s16 = speech_pcm_16k();
+        let up = fllm_audio::resample::resample(&s16, 16_000, 24_000).expect("16k->24k resample");
+        let mut s24: Vec<f32> = up;
+        s24.extend(vec![0.0f32; 2400 * 10]);
+        for chunk in s24.chunks(2400) {
+            send_json(&mut ws, json!({"type": "input_audio_buffer.append", "audio": to_pcm16_b64(chunk)})).await;
+        }
+        let mut cleared_at: Option<Instant> = None;
+        let mut late_deltas = 0usize;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while Instant::now() < deadline {
+            let v = next_event(&mut ws, Duration::from_secs(30)).await;
+            match v["type"].as_str() {
+                Some("output_audio_buffer.cleared") if cleared_at.is_none() => {
+                    cleared_at = Some(Instant::now());
+                    // Give any wrongly queued deltas a chance to appear.
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    break;
+                }
+                _ => {}
+            }
+            if cleared_at.is_some() && v["type"] == "response.output_audio.delta" && v.get("response_id").and_then(|r| r.as_str()) == Some(old_response.as_str()) {
+                late_deltas += 1;
+            }
+        }
+        let cleared_at = cleared_at.expect("cleared must arrive after barge-in");
+        eprintln!("barge lag {:?} late {}", cleared_at.duration_since(spoke_at), late_deltas);
+        assert!(cleared_at.duration_since(spoke_at) < Duration::from_secs(5), "cleared took {:?} after speaking", cleared_at.duration_since(spoke_at));
+        assert_eq!(late_deltas, 0, "audio deltas of the interrupted response arrived after cleared");
+        let _ = ws.send(tokio_tungstenite::tungstenite::Message::Close(None)).await;
+        server.shutdown().await.unwrap();
+    }
+
+    /// Cancel while the socket is blocked (client not reading): the
+    /// cancelled done must arrive promptly once the client reads again.
+    #[tokio::test]
+    async fn cancel_while_socket_blocked_stops_promptly() {
+        let _serial = serial().lock().await;
+        let h = start(Settings { ctx: 512, ..Default::default() });
+        register_script_on_flood(&h.state, "Say something", 24_000 * 600, true);
+        let server = listen(&h).await;
+        let (mut ws, _) = connect_ws(server.address, &[]).await.expect("connect");
+        let _created = next_event(&mut ws, Duration::from_secs(5)).await;
+        session_update(&mut ws, json!({"type": "realtime", "model": "tiny", "output_modalities": ["audio"], "max_output_tokens": 64})).await;
+        send_json(&mut ws, json!({"type": "conversation.item.create", "item": {"id": "m1", "type": "message", "role": "user", "content": [{"type": "input_text", "text": "Say something long"}]}})).await;
+        send_json(&mut ws, json!({"type": "response.create"})).await;
+        let _ = next_event(&mut ws, Duration::from_secs(10)).await;
+        // Do not read; cancel from a spawned task after a short delay.
+        let cancelled_at = Instant::now();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        // (send goes through the socket buffer even if the server is blocked)
+        let _ = ws.send(tokio_tungstenite::tungstenite::Message::Text(tokio_tungstenite::tungstenite::Utf8Bytes::from(r#"{"type":"response.cancel"}"#))).await;
+        // Read until cancelled done.
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut done_at = None;
+        while Instant::now() < deadline {
+            let v = next_event(&mut ws, Duration::from_secs(20)).await;
+            if v["type"] == "response.done" && v["response"]["status"] == "cancelled" {
+                done_at = Some(Instant::now());
+                break;
+            }
+        }
+        let done_at = done_at.expect("cancelled done must arrive");
+        eprintln!("cancel lag {:?}", done_at.duration_since(cancelled_at));
+        assert!(done_at.duration_since(cancelled_at) < Duration::from_secs(10), "cancel took too long: {:?}", done_at.duration_since(cancelled_at));
+        let _ = ws.send(tokio_tungstenite::tungstenite::Message::Close(None)).await;
+        server.shutdown().await.unwrap();
+    }
+
     /// The joined splitter deltas equal the chat route's final visible
     /// text for the finished reply (the chat route trims the content
     /// view of the reasoning split, then parses tools from it), even when

@@ -1790,6 +1790,20 @@ impl<S: SpeechToText, L: LanguageModel, T: TextToSpeech> RealtimeSession<S, L, T
 
     /// Finalizes the playing assistant item into history with only the
     /// heard part (text and audio cut at the heard position).
+    /// Removes audio of the playing item that was queued but never sent
+    /// (purged on interruption): the sent/heard accounting then matches
+    /// what the client actually received.
+    pub fn note_audio_purged(&mut self, response_id: &str, samples: usize) {
+        if let Some(p) = &mut self.playing {
+            if p.response_id == response_id && samples > 0 {
+                let drop = samples.min(p.sent_samples);
+                p.sent_samples -= drop;
+                let keep = p.audio_samples.len().saturating_sub(drop);
+                p.audio_samples.truncate(keep);
+            }
+        }
+    }
+
     fn finish_playing_item(&mut self, _natural: bool) {
         let Some(p) = self.playing.take() else { return };
         let rate = p.format.sample_rate();

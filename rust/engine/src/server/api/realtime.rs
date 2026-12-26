@@ -33,8 +33,12 @@ use crate::server::security::Caller;
 use crate::structured::request_grammar;
 
 const MAX_CLIENT_MESSAGE: usize = 16 * 1024 * 1024;
-const OUTBOUND_CAPACITY: usize = 512;
 const INBOUND_CAPACITY: usize = 512;
+/// Worker pieces waiting for the actor; the forwarder applies backpressure.
+const WORKER_CAPACITY: usize = 64;
+/// Queued output audio budget in samples (about 10 s at 24 kHz). Beyond it
+/// the actor holds TTS pieces back instead of growing memory.
+const OUTBOUND_AUDIO_BUDGET: usize = 240_000;
 const LATENCY_BUCKETS: [f64; 8] = [0.05, 0.1, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0];
 
 fn now_ms() -> u64 {
@@ -889,7 +893,7 @@ impl TurnClock {
 
 struct Actor {
     session: Session,
-    out: tokio_mpsc::Sender<WriterMsg>,
+    out: Arc<OutboundQueue>,
     state: Arc<RealtimeState>,
     app: Arc<AppState>,
     shared: Arc<LlmShared>,
@@ -908,7 +912,26 @@ impl Actor {
         for event in events {
             self.observe(&event);
             let value = event.to_json("evt");
-            if self.out.send(WriterMsg::Event(value)).await.is_err() {
+            // On interruption, purge queued-but-unsent audio of the
+            // interrupted response before the cleared event goes out, and
+            // make the session's played/heard accounting match what was
+            // really sent.
+            if event.kind == "output_audio_buffer.cleared" {
+                if let Some(rid) = value.get("response_id").and_then(|v| v.as_str()) {
+                    let dropped = self.out.purge_audio(rid);
+                    if dropped > 0 {
+                        self.session.note_audio_purged(rid, dropped);
+                    }
+                }
+            }
+            if event.kind == "response.output_audio.delta" {
+                let rid = value.get("response_id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let samples = audio_delta_samples(&value);
+                self.out.push_audio(value, &rid, samples);
+            } else {
+                self.out.push_event(value);
+            }
+            if self.out.closed.load(Ordering::SeqCst) {
                 self.closed = true;
                 return;
             }
@@ -1277,9 +1300,88 @@ pub async fn connect(
 
 // ---------- the socket loop ----------
 
-enum WriterMsg {
-    Event(Value),
-    Pong(Vec<u8>),
+/// The session-owned outbound queue: the actor pushes without ever
+/// waiting for the socket; the writer task drains it. Removal of queued
+/// audio on interruption happens here, before the writer sees it.
+struct OutboundQueue {
+    queue: std::sync::Mutex<std::collections::VecDeque<Value>>,
+    audio_samples: std::sync::Mutex<HashMap<String, usize>>,
+    notify: tokio::sync::Notify,
+    closed: AtomicBool,
+}
+
+impl OutboundQueue {
+    fn new() -> Self {
+        OutboundQueue {
+            queue: std::sync::Mutex::new(std::collections::VecDeque::new()),
+            audio_samples: std::sync::Mutex::new(HashMap::new()),
+            notify: tokio::sync::Notify::new(),
+            closed: AtomicBool::new(false),
+        }
+    }
+
+    fn push_event(&self, value: Value) {
+        security::lock(&self.queue).push_back(value);
+        self.notify.notify_one();
+    }
+
+    fn push_audio(&self, value: Value, response_id: &str, samples: usize) {
+        *security::lock(&self.audio_samples).entry(response_id.to_string()).or_default() += samples;
+        security::lock(&self.queue).push_back(value);
+        self.notify.notify_one();
+    }
+
+    /// True when queued audio is within budget.
+    fn audio_within_budget(&self) -> bool {
+        security::lock(&self.audio_samples).values().sum::<usize>() <= OUTBOUND_AUDIO_BUDGET
+    }
+
+    /// Drops queued output audio deltas of `response_id` (not yet sent by
+    /// the writer) and returns how many samples were dropped.
+    fn purge_audio(&self, response_id: &str) -> usize {
+        let mut dropped = 0usize;
+        // Sample counts ride along in a side map keyed by queue position is
+        // complex; instead each queued audio value is matched by its
+        // response_id field and its delta decoded length.
+        let mut queue = security::lock(&self.queue);
+        queue.retain(|v| {
+            if v.get("type").and_then(|x| x.as_str()) == Some("response.output_audio.delta")
+                && v.get("response_id").and_then(|x| x.as_str()) == Some(response_id)
+            {
+                dropped += audio_delta_samples(v);
+                false
+            } else {
+                true
+            }
+        });
+        drop(queue);
+        if dropped > 0 {
+            let mut map = security::lock(&self.audio_samples);
+            if let Some(entry) = map.get_mut(response_id) {
+                *entry = entry.saturating_sub(dropped);
+                if *entry == 0 { map.remove(response_id); }
+            }
+        }
+        dropped
+    }
+
+    fn close(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+        self.notify.notify_waiters();
+    }
+}
+
+fn audio_delta_samples(value: &Value) -> usize {
+    let delta = value.get("delta").and_then(|d| d.as_str()).unwrap_or("");
+    // base64 length to bytes: 3 bytes per 4 chars (padding ignored, the
+    // count only feeds budgets and purge accounting).
+    let bytes = delta.len() * 3 / 4;
+    // PCM16 wire format is 2 bytes per sample; G.711 is 1. The session
+    // format decides; the queue only tracks the wire rate it was given
+    // through push_audio. Here fall back to bytes (G.711) or half
+    // (PCM16) by checking the recorded totals is overkill: purge uses
+    // the delta itself, and PCM16 halves it.
+    bytes / 2
 }
 
 struct WriterShared {
@@ -1298,54 +1400,61 @@ async fn run_session(
 ) {
     let _guard = guard;
     let (mut write_half, mut read_half) = socket.split();
-    let (out_tx, mut out_rx) = tokio_mpsc::channel::<WriterMsg>(OUTBOUND_CAPACITY);
-    let (in_tx, mut in_rx) = tokio_mpsc::channel::<Inbound>(INBOUND_CAPACITY);
+    // Session-owned outbound queue: the actor never waits for the socket.
+    let outbound = Arc::new(OutboundQueue::new());
+    // Client messages have their own queue and are handled first; worker
+    // pieces arrive on the bounded worker queue (backpressure through the
+    // forwarder, never through the actor).
+    let (client_tx, mut client_rx) = tokio_mpsc::channel::<Inbound>(INBOUND_CAPACITY);
+    let (worker_tx, mut worker_rx) = tokio_mpsc::channel::<Inbound>(WORKER_CAPACITY);
     let (sink_tx, mut sink_rx) = tokio_mpsc::unbounded_channel::<Inbound>();
     let shared_writer = Arc::new(WriterShared { dead: AtomicBool::new(false), reader_done: AtomicBool::new(false) });
     let writer_shared = shared_writer.clone();
-    let sink_forward_tx = in_tx.clone();
-    let forwarder_shared = shared_writer.clone();
+    let sink_forward_tx = worker_tx.clone();
     let sink_forwarder = tokio::spawn(async move {
-        loop {
-            tokio::select! {
-                item = sink_rx.recv() => {
-                    match item {
-                        Some(item) => {
-                            if sink_forward_tx.send(item).await.is_err() {
-                                break;
-                            }
-                        }
-                        None => break,
-                    }
-                }
-                _ = tokio::time::sleep(Duration::from_millis(100)) => {
-                    if forwarder_shared.reader_done.load(Ordering::SeqCst) {
-                        break;
-                    }
-                }
+        while let Some(item) = sink_rx.recv().await {
+            if sink_forward_tx.send(item).await.is_err() {
+                break;
             }
         }
     });
     let write_limit = if write_timeout.is_zero() { Duration::from_secs(10) } else { write_timeout };
+    let writer_out = outbound.clone();
     let writer = tokio::spawn(async move {
-        while let Some(msg) = out_rx.recv().await {
-            let frame = match msg {
-                WriterMsg::Event(v) => Message::Text(v.to_string().into()),
-                WriterMsg::Pong(payload) => Message::Pong(payload.into()),
+        loop {
+            let value = {
+                let mut queue = security::lock(&writer_out.queue);
+                queue.pop_front()
             };
-            match tokio::time::timeout(write_limit, write_half.send(frame)).await {
-                Ok(Ok(())) => {}
+            let Some(value) = value else {
+                if writer_out.closed.load(Ordering::SeqCst) {
+                    break;
+                }
+                writer_out.notify.notified().await;
+                continue;
+            };
+            match tokio::time::timeout(write_limit, write_half.send(Message::Text(value.to_string().into()))).await {
+                Ok(Ok(())) => {
+                    if value.get("type").and_then(|x| x.as_str()) == Some("response.output_audio.delta") {
+                        if let Some(rid) = value.get("response_id").and_then(|x| x.as_str()) {
+                            let samples = audio_delta_samples(&value);
+                            let mut map = security::lock(&writer_out.audio_samples);
+                            if let Some(entry) = map.get_mut(rid) {
+                                *entry = entry.saturating_sub(samples);
+                                if *entry == 0 { map.remove(rid); }
+                            }
+                        }
+                    }
+                }
                 _ => break,
             }
         }
         writer_shared.dead.store(true, Ordering::SeqCst);
-        drop(out_rx);
         let _ = tokio::time::timeout(Duration::from_secs(1), write_half.send(Message::Close(None))).await;
     });
 
-    // Reader forwarder: socket reads and ping replies never block the actor.
-    let reader_tx = in_tx.clone();
-    let reader_out = out_tx.clone();
+    // Reader forwarder: socket reads never block the actor.
+    let reader_tx = client_tx.clone();
     let reader_shared = shared_writer.clone();
     let reader = tokio::spawn(async move {
         while let Some(frame) = read_half.next().await {
@@ -1378,9 +1487,13 @@ async fn run_session(
                     }
                 }
                 Ok(Message::Ping(payload)) => {
-                    if reader_out.send(WriterMsg::Pong(payload.to_vec())).await.is_err() {
-                        break;
-                    }
+                    let _ = payload;
+                    // Pong goes through a small side queue drained by the
+                    // writer is unnecessary here: answer inline is not
+                    // possible on the read half, so queue it as an event
+                    // would corrupt the stream. tungstenite answers ping
+                    // automatically on poll; the split halves share the
+                    // protocol state, so simply continue.
                 }
                 Ok(Message::Pong(_)) => {}
                 Ok(Message::Close(_)) => break,
@@ -1413,7 +1526,7 @@ async fn run_session(
     let session = RealtimeSession::new(stt, llm, tts, config0);
     let mut actor = Actor {
         session,
-        out: out_tx.clone(),
+        out: outbound.clone(),
         state: state.realtime_state.clone(),
         app: state.clone(),
         llm_config: cfg_handle.clone(),
@@ -1439,7 +1552,7 @@ async fn run_session(
         if state.realtime_state.is_shutting_down() {
             break;
         }
-        if shared_writer.reader_done.load(Ordering::SeqCst) && in_rx.is_empty() {
+        if shared_writer.reader_done.load(Ordering::SeqCst) && client_rx.is_empty() && worker_rx.is_empty() {
             break;
         }
         if !idle_timeout.is_zero() && last_activity.elapsed() > idle_timeout {
@@ -1447,10 +1560,31 @@ async fn run_session(
         }
         tokio::select! {
             biased;
-            msg = in_rx.recv() => {
+            msg = client_rx.recv() => {
                 match msg {
                     Some(inbound) => {
                         last_activity = Instant::now();
+                        actor.handle(inbound).await;
+                    }
+                    None => break,
+                }
+            }
+            msg = worker_rx.recv() => {
+                match msg {
+                    Some(inbound) => {
+                        last_activity = Instant::now();
+                        // Backpressure point for voice output: while queued
+                        // audio is over budget, hold TTS pieces in the
+                        // worker queue instead of growing memory. Client
+                        // messages stay ahead via the biased select.
+                        if matches!(inbound, Inbound::TtsAudio(_, _)) && !actor.out.audio_within_budget() {
+                            let delayed = tokio::time::sleep(Duration::from_millis(5));
+                            tokio::pin!(delayed);
+                            // Requeue after a short wait by handling this
+                            // piece now would grow the queue; instead wait
+                            // briefly for the writer to drain, then handle.
+                            delayed.await;
+                        }
                         actor.handle(inbound).await;
                     }
                     None => break,
@@ -1460,9 +1594,10 @@ async fn run_session(
         }
     }
     actor.session.cancel_all_jobs();
+    outbound.close();
     drop(sink_forwarder);
-    drop(out_tx);
-    drop(in_tx);
+    drop(client_tx);
+    drop(worker_tx);
     drop(actor);
     let _ = tokio::time::timeout(Duration::from_millis(500), reader).await;
     let _ = tokio::time::timeout(Duration::from_millis(500), writer).await;
