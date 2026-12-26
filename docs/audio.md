@@ -153,8 +153,13 @@ backpressure, clean close at server shutdown, and latency metrics
 histograms plus session/turn/interruption counters on `/metrics`).
 
 No event is dropped silently. Queues apply backpressure to the producers;
-a client that stops reading is closed once one send blocks longer than
+the actor never waits for the socket, client messages are handled ahead
+of worker output, and on interruption queued-but-unsent audio of the
+interrupted response is removed before `output_audio_buffer.cleared`.
+A client that stops reading is closed once one send blocks longer than
 `--realtime-write-timeout` (default 10 s) and its session slot frees.
+Sessions end with a Close frame naming the reason (idle timeout, server
+ending, client too slow, message too large).
 
 The language model runs on the engine's own scheduler: each turn renders
 the session history with the model's chat template and submits to the same
@@ -177,8 +182,9 @@ they are generated.
 
 A long conversation keeps working: when the rendered prompt would exceed
 the context, the oldest items are dropped (tool call and result together;
-`truncation: "disabled"` turns this off, `{"retention_ratio": r}` keeps
-the newest r of the budget). `response.done` carries the final output
+`truncation: "disabled"` makes an over-context prompt an error,
+`{"retention_ratio": r}` keeps the newest r of the budget). The stored
+history is trimmed to the items the model actually saw. `response.done` carries the final output
 items and token usage (with cached tokens). A cancelled answer ends
 `cancelled` (reason `client_cancelled` or `turn_detected`) and a length
 cut ends `incomplete` (reason `max_output_tokens`); both close their
@@ -200,10 +206,11 @@ cannot set `Authorization` on a WebSocket, so on `GET /v1/realtime` with
 an upgrade header the key may ride in the `Sec-WebSocket-Protocol` header
 as `openai-insecure-api-key.<key>` (the header form
 `Authorization: Bearer <key>` / `x-api-key` works as everywhere else).
-The server answers with the protocol `realtime`, never with the key form.
+The server answers with the protocol `realtime` only when the client
+offered it, never with the key form.
 Cross-origin browser connects need the origin in `--cors-origins`, like
 every other route; a page this server itself serves (Origin equal to
-Host) always works.
+Host, addressed by localhost or an IP) always works.
 
 ### Supported events and fields
 
@@ -217,7 +224,8 @@ the output format follows the session), `response.cancel`,
 `conversation.item.create`, `conversation.item.delete`,
 `conversation.item.truncate`, `conversation.item.retrieve`.
 Refused with an `error` event: `response.truncate` (not in the API) and
-any unknown event type.
+any unknown event type. Error events carry the causing client message's
+id in `error.event_id`.
 
 Session fields: `type`, `model`, `output_modalities`, `instructions`,
 `voice`, `audio` (input/output format, turn detection, transcription
