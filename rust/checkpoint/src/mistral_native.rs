@@ -107,6 +107,11 @@ pub(crate) fn config_from_params(params: &Value) -> Result<Value, String> {
         );
         rope.insert("beta_fast".into(), json!(float(yarn, "beta").unwrap_or(32.0)));
         rope.insert("beta_slow".into(), json!(float(yarn, "alpha").unwrap_or(1.0)));
+        // `apply_scale: false`: the rotation keeps magnitude 1, which transformers writes as equal scales
+        if let Some(scale) = yarn.get("apply_scale").and_then(Value::as_bool) {
+            rope.insert("mscale".into(), json!(1.0));
+            rope.insert("mscale_all_dim".into(), json!(if scale { 0.0 } else { 1.0 }));
+        }
         if let Some(scaling) = params.get("llama_4_scaling") {
             if let Some(beta) = float(scaling, "beta") {
                 rope.insert("llama_4_scaling_beta".into(), json!(beta));
@@ -251,6 +256,8 @@ mod tests {
         let cfg = config_from_params(&params).unwrap();
         assert_eq!(cfg["model_type"], "ministral3");
         assert_eq!(cfg["rope_parameters"]["rope_type"], "yarn");
+        assert_eq!(cfg["rope_parameters"]["mscale"], 1.0);
+        assert_eq!(cfg["rope_parameters"]["mscale_all_dim"], 1.0);
         assert_eq!(cfg["rope_parameters"]["llama_4_scaling_beta"], 0.1);
         assert_eq!(cfg["rope_parameters"]["beta_fast"], 32.0);
         assert_eq!(cfg["quantization_config"]["quant_method"], "fp8");

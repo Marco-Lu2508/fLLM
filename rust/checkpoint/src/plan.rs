@@ -1554,7 +1554,9 @@ impl Plan {
                     ));
                 }
                 if let Some(m) = flt(&global.raw, "mscale_all_dim") {
-                    f!("rope.scaling.yarn_log_multiplier", 0.1 * m);
+                    // llama.cpp stores 0.1 m for the DeepSeek family and m for Ministral 3
+                    let stored = if arch == "ministral3" { m } else { 0.1 * m };
+                    f!("rope.scaling.yarn_log_multiplier", stored);
                 }
                 // transformers' attention factor replaces ggml's built-in 1 + 0.1 ln(factor)
                 let magnitude = |m: f64| 0.1 * m * factor.ln() + 1.0;
