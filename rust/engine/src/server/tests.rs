@@ -3558,7 +3558,7 @@ mod realtime_tests {
                     let d = v["delta"].as_str().unwrap_or("");
                     assert!(!d.is_empty(), "empty audio delta");
                     total_bytes += d.len() * 3 / 4;
-                    if deltas % 50 == 0 {
+                    if deltas.is_multiple_of(50) {
                         tokio::time::sleep(Duration::from_millis(2)).await;
                     }
                 }

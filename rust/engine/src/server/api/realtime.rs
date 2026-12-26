@@ -308,6 +308,8 @@ fn tools_value(tools: &[fllm_audio::realtime::ToolDef], choice: Option<&Value>) 
 /// Keeps the full visible text and the sent prefix; when the visible text
 /// is not an extension of what was sent (a parser correction), it holds
 /// the delta back instead of repeating or losing text.
+type ToolCallParts = (String, String, String);
+
 struct ReplySplitter {
     reasoning: ReasoningSpec,
     tools: crate::tools::ToolSpec,
@@ -325,7 +327,7 @@ impl ReplySplitter {
         }
     }
 
-    fn feed(&mut self, full: &str, done: bool, prefix: &str) -> Result<(String, Vec<(String, String, String)>), String> {
+    fn feed(&mut self, full: &str, done: bool, prefix: &str) -> Result<(String, Vec<ToolCallParts>), String> {
         let held = hold_incomplete_utf8(full, done).to_owned();
         let content_view = self.reasoning.split_views(&held, done).content;
         let (visible, calls) = self.tools.parse_reply(&content_view, done, prefix)?;
@@ -490,8 +492,7 @@ impl EngineLlm {
         let prompt_ids: Vec<i64> = self
             .state
             .tokenizer
-            .encode(&rendered)
-            .map_err(|e| e)?
+            .encode(&rendered)?
             .into_iter()
             .map(i64::from)
             .collect();
@@ -507,7 +508,7 @@ impl EngineLlm {
         let mut prompt_ids_fit = prompt_ids;
         while prompt_ids_fit.len().saturating_add(requested_max.min(1024)) > self.state.max_context && messages_fit.len() > 1 {
             // Drop the oldest non-system message; a tool result goes with its call.
-            let drop_at = if messages_fit[1].get("role").and_then(|r| r.as_str()) == Some("tool") { 1 } else { 1 };
+            let drop_at = 1usize;
             let drop_n = if messages_fit.get(drop_at + 1).is_some_and(|m| m.get("role").and_then(|r| r.as_str()) == Some("tool"))
                 && messages_fit[drop_at].get("tool_calls").is_some() {
                 2
@@ -520,8 +521,7 @@ impl EngineLlm {
             prompt_ids_fit = self
                 .state
                 .tokenizer
-                .encode(&rendered_fit)
-                .map_err(|e| e)?
+                .encode(&rendered_fit)?
                 .into_iter()
                 .map(i64::from)
                 .collect();
