@@ -288,8 +288,10 @@ fn validate(req: &Request, translate: bool) -> Result<TranscribeOptions, Box<Res
 struct WorkerGenerator {
     state: Arc<AppState>,
     request_prefix: String,
-    counter: std::sync::atomic::AtomicU64,
 }
+
+/// Process-wide counter so request ids never collide between requests.
+static ASR_REQUEST_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 impl WorkerGenerator {
     fn submit(&self, prompt: &[i64], media: MediaInputs, max_tokens: usize, sampling: SamplingParams) -> Result<GenerationRx, Box<Response>> {
@@ -308,7 +310,7 @@ impl WorkerGenerator {
                 Some("file"),
             )));
         }
-        let n = self.counter.fetch_add(1, Ordering::Relaxed);
+        let n = ASR_REQUEST_COUNTER.fetch_add(1, Ordering::Relaxed);
         let request_id = format!("{}-{n}", self.request_prefix);
         submit_request(&self.state, &request_id, prompt.to_vec(), max_tokens, sampling, None, media, 0, None).map_err(Box::new)
     }
@@ -524,7 +526,7 @@ async fn run(state: Arc<AppState>, headers: HeaderMap, body: bytes::Bytes, trans
     // look at it and stop instead of computing for nobody.
     let guard = CancelGuard::new();
     let cancel = guard.flag();
-    let gen = WorkerGenerator { state: state.clone(), request_prefix: "asr".into(), counter: Default::default() };
+    let gen = WorkerGenerator { state: state.clone(), request_prefix: "asr".into() };
     let state_tok = state.tokenizer.clone();
     let result = tokio::task::spawn_blocking(move || crate::asr::transcribe::transcribe_decoded(&tower, &state_tok, &gen, &audio, &options, &cancel)).await;
     match result {
@@ -618,7 +620,7 @@ async fn stream_response(state: Arc<AppState>, tower: Arc<Qwen3AsrEncoder>, audi
         for job in jobs {
             let (prompt, media) = (job.prompt, job.media);
             total_prompt += prompt.len();
-            let gen = WorkerGenerator { state: state.clone(), request_prefix: "asr-stream".into(), counter: Default::default() };
+            let gen = WorkerGenerator { state: state.clone(), request_prefix: "asr-stream".into() };
             let mut rx = match gen.submit(&prompt, media, options.max_tokens.max(1), sampling_for(&options)) {
                 Ok(rx) => rx,
                 Err(resp) => {
