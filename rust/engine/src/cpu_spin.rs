@@ -56,6 +56,16 @@ thread_local! {
 
 fn worker(shared: &Shared, index: usize) {
     IN_POOL.set(true);
+    // Fix this worker to its core of the chosen layout, when the process runs pinned. The caller thread of a job
+    // works on rayon threads of the decode pool, which the pool builder pinned the same way, so the whole pool
+    // (spin workers included) sits on the layout's cores. A failed pin keeps the previous affinity, as in Strata.
+    if let Some(cpu) = crate::cpu_placement::core_for(index + 1) {
+        if !crate::cpu_topology::pin_current_thread(cpu) {
+            eprintln!("fllm spin pool: worker {index} could not be pinned to core {cpu}, previous affinity kept");
+        }
+    }
+    #[cfg(target_os = "macos")]
+    crate::cpu_topology::macos_qos_hint();
     let mut seen = 0;
     loop {
         let mut since = Instant::now();
@@ -319,5 +329,83 @@ mod tests {
                 }
             }
         });
+    }
+    #[test]
+    fn spin_workers_run_on_the_layout_cores() {
+        use std::collections::BTreeMap;
+        // Linux only: the allowed cores are read back from /proc/self/task/*/status.
+        #[cfg(not(target_os = "linux"))]
+        return;
+        #[cfg(target_os = "linux")]
+        {
+            // hold the placement lock: no other test changes the globals while this one reads them back
+            let _guard = crate::cpu_placement::placement_lock();
+            let threads = 3.min(std::thread::available_parallelism().map_or(1, |n| n.get()));
+            if threads < 2 {
+                return;
+            }
+            let allowed = crate::cpu_topology::allowed_logical();
+            if allowed.len() < threads {
+                return;
+            }
+            let cores: Vec<usize> = allowed.iter().take(threads).copied().collect();
+            crate::cpu_placement::record(crate::cpu_placement::Placement {
+                layout: "test".to_owned(),
+                cores: cores.clone(),
+                source: "policy",
+            });
+            // pinned_pool pins its rayon workers to cores[i]; the spin workers pin to cores[i+1] at spawn
+            // (see `worker`), so after a job every layout core must show a pinned worker in /proc.
+            let pool = crate::cpu_threads::pinned_pool(threads, &cores).unwrap();
+            pool.install(|| {
+                let done = std::sync::atomic::AtomicUsize::new(0);
+                let mut accepted = false;
+                for _ in 0..500 {
+                    accepted = super::run(&|| {
+                        for _ in 0..2000 {
+                            std::hint::spin_loop();
+                        }
+                        done.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    });
+                    if accepted {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                assert!(accepted, "the spin pool did not take the job");
+                assert!(done.load(std::sync::atomic::Ordering::Relaxed) >= 1, "the spin job never ran");
+            });
+            // a new pool returns before its threads have started and pinned themselves: wait until each one has run something
+            pool.broadcast(|_| ());
+            // read every pool thread's Cpus_allowed_list back from /proc/self/task/*/status: every layout
+            // core must hold a pinned worker (other pools of this test process may pin the same cores too,
+            // so a core seen twice is another pool's worker; the running-server list in docs is the per-pool
+            // proof). A single pinned thread proves nothing, hence the full-set equality.
+            let mut seen: BTreeMap<usize, usize> = BTreeMap::new();
+            if let Ok(entries) = std::fs::read_dir("/proc/self/task") {
+                for entry in entries.flatten() {
+                    if let Ok(status) = std::fs::read_to_string(entry.path().join("status")) {
+                        for line in status.lines() {
+                            if let Some(list) = line.strip_prefix("Cpus_allowed_list:") {
+                                let parsed = crate::cpu_topology::parse_cpu_list(list.trim());
+                                if parsed.len() == 1 && cores.contains(&parsed[0]) {
+                                    *seen.entry(parsed[0]).or_default() += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            crate::cpu_placement::record(crate::cpu_placement::Placement {
+                layout: "none".to_owned(),
+                cores: Vec::new(),
+                source: "none",
+            });
+            assert_eq!(
+                seen.keys().copied().collect::<Vec<_>>(),
+                cores,
+                "every layout core must hold a pinned worker: seen {seen:?}"
+            );
+        }
     }
 }

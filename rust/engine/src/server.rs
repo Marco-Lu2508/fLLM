@@ -853,11 +853,20 @@ fn build(runtime: &InferenceRuntime, tokenizer: TokenizerBundle, config: ServerC
     Ok(Built { state, router, worker_rx, metrics: server_metrics, jump_forward })
 }
 
+/// How many workers the HTTP runtime gets: `None` keeps the tokio default (one per processor) when no aux set
+/// was recorded; with an aux set, at most as many workers as the set has processors (at least one). The aux set
+/// having no processors recorded yet is the `None` case.
+pub(crate) fn http_worker_threads(aux: Option<&[usize]>) -> Option<usize> {
+    aux.map(|cores| cores.len().clamp(1, usize::MAX))
+}
+
 pub fn serve(
     mut runtime: InferenceRuntime,
     tokenizer: TokenizerBundle,
     config: ServerConfig,
 ) -> Result<(), String> {
+    // this thread drives the step work loop below, so it never takes the aux set: its share of a step
+    // would compute on an aux core. Only the HTTP runtime thread (spawned below) takes it.
     let address = listen_address(&config.host, config.port)?;
     let tls = config.http.tls_cert.is_some();
     let started = std::time::Instant::now();
@@ -882,9 +891,19 @@ pub fn serve(
     let http_thread = thread::Builder::new()
         .name("fllm-http-runtime".into())
         .spawn(move || {
-            let http_runtime = tokio::runtime::Builder::new_multi_thread()
-                .enable_all()
-                .build()
+            // this thread is not a CPU worker: keep it on the aux set. The tokio workers below inherit
+            // the affinity of the thread that creates them at spawn (this one), so they start on the aux
+            // set as well and are listed with it in the thread test.
+            crate::cpu_placement::pin_aux_thread();
+            // Without an aux set the runtime keeps the tokio default (one worker per processor, as on main):
+            // tokenising and media work run on these threads, so two for everybody would throttle a card with
+            // many parallel prompts. With an aux set, at most as many workers as the set has processors.
+            let mut builder = tokio::runtime::Builder::new_multi_thread();
+            builder.enable_all();
+            if let Some(workers) = http_worker_threads(crate::cpu_placement::aux_cpus().as_deref()) {
+                builder.worker_threads(workers);
+            }
+            let http_runtime = builder.build()
                 .map_err(|e| format!("cannot start HTTP runtime: {e}"))?;
             http_runtime.block_on(async move {
                 // a server that replaces the one running before (model change in the Studio) waits until the old one has let go of the port
@@ -914,7 +933,10 @@ pub fn serve(
         .map_err(|e| format!("cannot start HTTP thread: {e}"))?;
 
     // Keep the native OpenMP model path on the process main thread. Profiling
-    // showed the same model call was 2.5-3x slower from a secondary thread.
+    // showed the same model call was 2.5-3x slower from a secondary thread. This thread drives the step
+    // (it calls into the worker pools), so it must never sit on an aux core either: it is a worker for the
+    // step, and the pool builder pins its own threads. Pinning it to aux would put the step's own share on
+    // an aux core, so only the HTTP side above takes the aux set.
     let worker_result = run_worker_loop(runtime, worker_rx, metrics);
     let _ = shutdown_tx.send(());
     let http_result = http_thread

@@ -22,6 +22,7 @@ Rust crate licences are checked by `cargo deny` (`deny.toml`, workflow `supply-c
 | Upstream | Licence | Text in `licenses/` | Nature of use |
 | --- | --- | --- | --- |
 | ggml / llama.cpp (ggml authors) | MIT | `ggml-MIT.txt` | layout facts / constants, tables adapted into Rust and generated for CUDA |
+| Strata engine (Niko1221 and contributors) | MIT | `strata-MIT.txt` | design reference (direct-reader ticket shape, residency probe threshold) for `rust/engine/src/direct_read.rs` and `table_read.rs`; no source text copied |
 | Strata (Niko1221 and contributors) | MIT | `strata-MIT.txt` | adapted (`rust/engine/src/speculative.rs`: the draft policy's choice rule, match-length buckets, probability buckets and probe/stale rules re-implemented in Rust from `draft_policy.hpp/.cpp`; no source text copied) |
 | vLLM | Apache-2.0 | `vLLM-Apache-2.0.txt` | copied (Marlin), adapted (HIP skinny GEMM, NVFP4 configuration), design reference |
 | Marlin (IST-DASLab, Elias Frantar; Neural Magic changes inside vLLM) | Apache-2.0 | `MARLIN-Apache-2.0.txt` | adapted (Q4_K kernel), copied through vLLM |
@@ -29,6 +30,7 @@ Rust crate licences are checked by `cargo deny` (`deny.toml`, workflow `supply-c
 | CUTLASS (NVIDIA) | BSD-3-Clause | `CUTLASS-BSD-3-Clause.txt` | header-only dependency (not copied), adapted collective builders |
 | MLX (Apple) | MIT | `MLX-MIT.txt` | design reference with notice kept in three `.metal` files |
 | ExLlamaV3 (turboderp) | MIT | `ExLlamaV3-MIT.txt` | layout facts / codebook constants |
+| Strata engine (Niko1221 and contributors) | MIT | not copied | design reference: the CPU pool placement and quota rules behind `docs/cpu-placement.md` were read and re-implemented in Rust; no source text was taken |
 | rocWMMA (AMD) | MIT | `rocWMMA-MIT.txt` | header library from the ROCm install (not copied) |
 | OpenXLA PJRT / XLA | Apache-2.0 | `OpenXLA-Apache-2.0.txt` | layout facts / constants transcribed to Rust |
 | OpenVINO (Intel) | Apache-2.0 | `OpenVINO-Apache-2.0.txt` | C API signatures redeclared, library loaded at run time |

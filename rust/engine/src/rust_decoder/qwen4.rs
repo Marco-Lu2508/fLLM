@@ -667,9 +667,10 @@ impl RustDecoder {
         // the hashed embedding rows of every token
         let row_ids = self.q4_ple_ids(model, qc, i, ple, ids, tables, lengths, true)?;
         let mut embeddings = vec![0.0f32; rows * qc.ple_embed];
-        for (slot, &id) in row_ids.iter().enumerate() {
-            let row = ple.embedding.row(id as usize)?;
-            embeddings[slot * head_dim..(slot + 1) * head_dim].copy_from_slice(&row);
+        // one deep queue for every row of this token's chunk when the table is read directly
+        let gathered = ple.embedding.rows(&row_ids.iter().map(|&id| id as usize).collect::<Vec<_>>())?;
+        for (slot, row) in gathered.iter().enumerate() {
+            embeddings[slot * head_dim..(slot + 1) * head_dim].copy_from_slice(row);
         }
         let mut store = model.seqs.lock().map_err(|_| "state lock poisoned")?;
         let key = group_rms(&ple.key.forward(&embeddings)?, &ple.norm_key, hidden, cfg.eps);
