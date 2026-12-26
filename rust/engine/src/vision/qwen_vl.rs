@@ -176,9 +176,20 @@ impl QwenVlConfig {
                 .map_or(default, |n| n as usize)
         };
         let video_pre = config.get("video_preprocessor").unwrap_or(&Value::Null);
+        // Bounds from the preprocessor config when present; the defaults are those of
+        // each generation's processor (Qwen2-VL 3136/1003520, Qwen2.5-VL 4096/12845056,
+        // Qwen3-VL and Qwen3.5 65536/16777216; video: 4096/25165824 for Qwen3-VL,
+        // else the image bounds).
+        let (default_min, default_max, default_video_min, default_video_max) = if v3 {
+            (65536, 16_777_216, 4096, 25_165_824)
+        } else if v25 {
+            (4096, 12_845_056, 4096, 12_845_056)
+        } else {
+            (3136, 1_003_520, 3136, 1_003_520)
+        };
         let (min_pixels, max_pixels) = (
-            pixel_bound(pre, "min_pixels", "shortest_edge", 56 * 56),
-            pixel_bound(pre, "max_pixels", "longest_edge", 28 * 28 * 1280),
+            pixel_bound(pre, "min_pixels", "shortest_edge", default_min),
+            pixel_bound(pre, "max_pixels", "longest_edge", default_max),
         );
         Ok(Self {
             dim,
@@ -205,8 +216,8 @@ impl QwenVlConfig {
             std: triple(pre.get("image_std"), [0.268_629_54, 0.261_302_6, 0.275_777_1])?,
             min_pixels,
             max_pixels,
-            video_min_pixels: pixel_bound(video_pre, "min_pixels", "shortest_edge", min_pixels),
-            video_max_pixels: pixel_bound(video_pre, "max_pixels", "longest_edge", max_pixels),
+            video_min_pixels: pixel_bound(video_pre, "min_pixels", "shortest_edge", default_video_min),
+            video_max_pixels: pixel_bound(video_pre, "max_pixels", "longest_edge", default_video_max),
             image_token_id: tokens
                 .get("image_token_id")
                 .and_then(Value::as_i64)
@@ -972,6 +983,43 @@ mod tests {
         };
         json!({"vision": vision, "preprocessor": {"min_pixels": 3136, "max_pixels": 1003520},
                "tokens": {"image_token_id": 8, "video_token_id": 9}})
+    }
+
+    /// Prompt token counts of the mmproj (no metadata) and safetensors (no preprocessor
+    /// section) paths must both follow the Qwen3-VL bounds: tiny pictures are scaled up
+    /// to 256x256 (64 tokens), wide/tall keep their aspect, huge ones are capped by the
+    /// server limit. Token count = (h / (patch*merge)) * (w / (patch*merge)).
+    #[test]
+    fn pixel_bounds_match_the_qwen3vl_processor() {
+        let bounds = |min_pixels: usize, max_pixels: usize, limit: usize, h: usize, w: usize, patch: usize, merge: usize| {
+            let factor = patch * merge;
+            let max = max_pixels.min(limit).max(factor * factor);
+            let min = min_pixels.min(max);
+            let (rh, rw) = crate::vision::preprocess::smart_resize(h, w, factor, min, max).unwrap();
+            (rh / factor) * (rw / factor)
+        };
+        // mmproj path defaults (no clip.vision.image_*_pixels in the file)
+        let mm_min = 65536;
+        let mm_max = 16_777_216;
+        // safetensors path defaults for qwen35_vl without a preprocessor section
+        let cfg = QwenVlConfig::from_json(
+            "qwen35_vl",
+            &json!({"vision": {"depth": 1, "hidden_size": 32, "intermediate_size": 48, "num_heads": 2, "out_hidden_size": 64,
+                                "patch_size": 16, "spatial_merge_size": 2, "temporal_patch_size": 2, "num_position_embeddings": 2304,
+                                "hidden_act": "gelu_pytorch_tanh"},
+                    "tokens": {"image_token_id": 8}}),
+        )
+        .unwrap();
+        assert_eq!((cfg.min_pixels, cfg.max_pixels), (65536, 16_777_216));
+        assert_eq!((cfg.video_min_pixels, cfg.video_max_pixels), (4096, 25_165_824));
+        let server_limit = crate::vision::preprocess::MediaLimits::get().max_image_pixels;
+        for (h, w, want) in [(112, 112, 64), (64, 64, 64), (256, 256, 64), (200, 800, 150), (600, 200, 114)] {
+            assert_eq!(bounds(mm_min, mm_max, server_limit, h, w, 16, 2), want, "mmproj {h}x{w}");
+            assert_eq!(bounds(cfg.min_pixels, cfg.max_pixels, server_limit, h, w, cfg.patch, cfg.merge), want, "safetensors {h}x{w}");
+        }
+        // huge picture: the server limit (1003520) caps it on both paths
+        assert_eq!(bounds(mm_min, mm_max, server_limit, 3000, 4000, 16, 2), 972);
+        assert_eq!(bounds(cfg.min_pixels, cfg.max_pixels, server_limit, 3000, 4000, cfg.patch, cfg.merge), 972);
     }
 
     #[test]

@@ -73,6 +73,16 @@ pub(crate) fn from_clip<T>(
         Some(false) => Act::Gelu,
         _ => Act::GeluTanh,
     };
+    // Pixel bounds: the file's own `clip.vision.image_min/max_pixels` when present
+    // (llama.cpp converters write the preprocessor size there), else the Qwen3-VL
+    // processor defaults (shortest_edge 65536, longest_edge 16777216). Video bounds
+    // have no mmproj keys; the Qwen3-VL video processor defaults apply
+    // (shortest_edge 4096, longest_edge 25165824).
+    let meta_pixels = |key: &str| meta.get(key).and_then(Value::as_u64).map(|n| n as usize).filter(|&n| n > 0);
+    let (min_pixels, max_pixels) = (
+        meta_pixels("clip.vision.image_min_pixels").unwrap_or(65536),
+        meta_pixels("clip.vision.image_max_pixels").unwrap_or(16_777_216),
+    );
     // Split temporal patch embedding: `v.patch_embd.weight` holds slice 0 and
     // `v.patch_embd.weight.1` slice 1 of the Conv3d kernel [temporal][patch][patch][in][out]
     // flattened as [out, rest] in GGUF order [patch, patch, 3, out]. Concatenating the two
@@ -182,12 +192,13 @@ pub(crate) fn from_clip<T>(
         act,
         mean: meta_triple(meta, "clip.vision.image_mean").unwrap_or([0.5, 0.5, 0.5]),
         std: meta_triple(meta, "clip.vision.image_std").unwrap_or([0.5, 0.5, 0.5]),
-        // The mmproj file carries no pixel bounds; use the Qwen2-VL processor defaults
-        // (the server limit in `pixel_bounds` then applies on top).
-        min_pixels: 3136,
-        max_pixels: 1003520,
-        video_min_pixels: 3136,
-        video_max_pixels: 1003520,
+        // Pixel bounds from the file metadata or the Qwen3-VL processor defaults
+        // (see the metadata read above); the server limit in `pixel_bounds` applies
+        // on top.
+        min_pixels,
+        max_pixels,
+        video_min_pixels: 4096,
+        video_max_pixels: 25_165_824,
         image_token_id,
         video_token_id,
         tokens_per_second: 2.0,
