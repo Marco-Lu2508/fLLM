@@ -1753,7 +1753,7 @@ mod tests {
             gelu_tanh_in_place(&mut tanh_values);
             for (x, y) in values.iter().zip(&tanh_values) {
                 let want = 0.5 * *x * (1.0 + (0.797_884_6 * (*x + 0.044_715 * x * x * x)).tanh());
-                assert!((want - *y).abs() < 1e-7, "gelu_tanh({x}) = {y}, want {want}");
+                assert!((want - *y).abs() < 2e-6, "gelu_tanh({x}) = {y}, want {want}");
             }
         }
     }

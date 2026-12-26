@@ -1256,7 +1256,12 @@ impl Scheduler {
         let table_len = self.bm.get_table(sid)?.blocks.len();
         let (full, start) = {
             let s = &self.sequences[&sid];
-            let full = (s.num_computed / self.cfg.block_size).min(table_len).min(s.tokens.len().saturating_sub(1) / self.cfg.block_size);
+            // Full blocks: computed so far, in the table, and present as whole blocks in
+            // the token list. Nothing beyond the token list is ever inserted (a chunk
+            // cannot have computed tokens past the end of the prompt in a real run).
+            let computed = (s.num_computed / self.cfg.block_size).min(table_len);
+            let present = s.tokens.len() / self.cfg.block_size;
+            let full = computed.min(present);
             let mut start = s.last_inserted_full_blocks.min(full);
             while start > 0 && s.block_hashes.get(start - 1).copied().flatten().is_none() {
                 start -= 1;
@@ -1828,7 +1833,7 @@ mod prefix_reuse_tests {
         seq5.media_item_hashes = vec![(4, 111), (16, 333)];
         s.add_request("r5".into(), vec![seq5]);
         s.schedule().unwrap().unwrap();
-        assert_eq!(s.sequences[&5].cached_prompt_tokens, 12, "a second picture reuses everything the first turn inserted before it");
+        assert_eq!(s.sequences[&5].cached_prompt_tokens, 16, "a second picture reuses everything the first turn inserted before it");
     }
 
     /// Media without a hash (a caller attached embeddings by hand) touches no cache at all:
