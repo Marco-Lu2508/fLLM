@@ -4260,17 +4260,18 @@ mod realtime_tests {
         .await;
         send_json(&mut ws, json!({"type": "conversation.item.create", "item": {"id": "m1", "type": "message", "role": "user", "content": [{"type": "input_text", "text": "Tell me a very long story please."}]}})).await;
         send_json(&mut ws, json!({"type": "response.create"})).await;
-        let mut old_response: Option<String> = None;
+        let mut old_response = String::new();
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             assert!(Instant::now() < deadline, "answer never started");
             let v = next_event(&mut ws, Duration::from_secs(30)).await;
             if v["type"] == "response.output_audio.delta" {
-                old_response = v.get("response_id").and_then(|r| r.as_str()).map(str::to_string);
+                old_response = v.get("response_id").and_then(|r| r.as_str()).unwrap_or("").to_string();
                 break;
             }
         }
-        let old_response = old_response.expect("audio delta carries response_id");
+        let old_response = old_response.clone();
+        assert!(!old_response.is_empty(), "audio delta carries response_id");
         *script.transcript.lock().unwrap() = "Stop now.".into();
         // Let the flood queue up while the client is not reading.
         tokio::time::sleep(Duration::from_millis(300)).await;
@@ -4566,6 +4567,148 @@ mod realtime_tests {
             Arc::new(|_cfg, sink| Box::new(DyingVoice { sink }) as Box<dyn api::realtime::VoiceWorker>),
             Arc::new(|_cfg, sink| Box::new(DyingVoice { sink }) as Box<dyn api::realtime::VoiceWorker>),
         );
+    }
+
+
+    fn fc_item(call_id: &str, name: &str) -> fllm_audio::realtime::ConversationItem {
+        fllm_audio::realtime::ConversationItem {
+            id: Some(format!("fc_{call_id}")),
+            kind: "function_call".into(),
+            role: None,
+            content: Vec::new(),
+            call_id: Some(call_id.into()),
+            name: Some(name.into()),
+            arguments: Some("{}".into()),
+            output: None,
+            object: "realtime.item".into(),
+            status: Some("completed".into()),
+        }
+    }
+
+    fn fco_item(call_id: &str) -> fllm_audio::realtime::ConversationItem {
+        fllm_audio::realtime::ConversationItem {
+            id: Some(format!("fco_{call_id}")),
+            kind: "function_call_output".into(),
+            role: None,
+            content: Vec::new(),
+            call_id: Some(call_id.into()),
+            name: None,
+            arguments: None,
+            output: Some("sunny".into()),
+            object: "realtime.item".into(),
+            status: Some("completed".into()),
+        }
+    }
+
+    /// Several function calls of one answer render as ONE assistant
+    /// message with several tool_calls (the chat route shape).
+    #[test]
+    fn grouped_tool_calls_render_as_one_assistant_message() {
+        let history = vec![
+            fllm_audio::realtime::ConversationItem::message("u1", "user", vec![fllm_audio::realtime::ItemContent::InputText { text: "weather please".into() }]),
+            fc_item("c1", "weather"),
+            fc_item("c2", "time"),
+            fco_item("c1"),
+            fco_item("c2"),
+        ];
+        let messages = api::realtime::history_messages_for_test(&history, None);
+        let assistant = messages.iter().find(|m| m.get("tool_calls").is_some()).expect("assistant tool_calls message");
+        assert_eq!(assistant["role"], "assistant");
+        let calls = assistant["tool_calls"].as_array().expect("tool_calls array");
+        assert_eq!(calls.len(), 2, "both calls in one message: {messages:?}");
+        assert_eq!(calls[0]["id"], "c1");
+        assert_eq!(calls[1]["id"], "c2");
+        let tools: Vec<&str> = messages.iter().filter(|m| m["role"] == "tool").map(|m| m["tool_call_id"].as_str().unwrap()).collect();
+        assert_eq!(tools, vec!["c1", "c2"]);
+    }
+
+    /// Dropping exchanges keeps tool pairs together: no output without
+    /// its call, whichever end is dropped.
+    #[test]
+    fn dropping_exchanges_never_splits_tool_pairs() {
+        let mut messages = vec![
+            json!({"role": "user", "content": "first"}),
+            json!({"role": "assistant", "content": "", "tool_calls": [{"id": "c1"}, {"id": "c2"}]}),
+            json!({"role": "tool", "tool_call_id": "c1", "content": "a"}),
+            json!({"role": "tool", "tool_call_id": "c2", "content": "b"}),
+            json!({"role": "user", "content": "last"}),
+        ];
+        // Fit only the last message: all older exchanges go together.
+        api::realtime::drop_oldest_exchanges_for_test(&mut messages, |suffix| suffix.len() <= 1);
+        assert_eq!(messages.len(), 1, "{messages:?}");
+        assert_eq!(messages[0]["content"], "last");
+        // Every remaining tool output has its call in the same suffix.
+        let mut messages = vec![
+            json!({"role": "system", "content": "sys"}),
+            json!({"role": "assistant", "content": "", "tool_calls": [{"id": "c1"}]}),
+            json!({"role": "tool", "tool_call_id": "c1", "content": "a"}),
+            json!({"role": "user", "content": "u2"}),
+        ];
+        api::realtime::drop_oldest_exchanges_for_test(&mut messages, |suffix| suffix.iter().filter(|m| m["role"] == "tool").count() == 0);
+        for m in &messages {
+            if m["role"] == "tool" {
+                assert!(messages.iter().any(|a| a.get("tool_calls").is_some()), "tool output without call: {messages:?}");
+            }
+        }
+        assert_eq!(messages[0]["role"], "system", "system kept: {messages:?}");
+    }
+
+    /// Without instructions the oldest user message is dropped (no
+    /// assumed system message at index 0): a long text turn over a small
+    /// context keeps answering and the newest exchange survives.
+    #[tokio::test]
+    async fn truncation_without_instructions_drops_oldest_user() {
+        let _serial = serial().lock().await;
+        let mut settings = Settings { ctx: 256, ..Default::default() };
+        settings.realtime = super::RealtimeOptions { max_sessions: 8, idle_timeout: Duration::from_secs(300), write_timeout: Duration::from_secs(5) };
+        let h = start(settings);
+        let server = listen(&h).await;
+        let (mut ws, _) = connect_ws(server.address, &[]).await.expect("connect");
+        let _created = next_event(&mut ws, Duration::from_secs(5)).await;
+        // No instructions at all.
+        session_update(&mut ws, json!({"type": "realtime", "model": "tiny", "output_modalities": ["text"], "max_output_tokens": 16})).await;
+        for i in 0..5 {
+            let (answer, events) = text_turn(&mut ws, &format!("m{i}"), &"Tell me a long story about the sea and ships and storms. ".repeat(3)).await;
+            assert!(["completed", "incomplete"].contains(&events.last().unwrap()["response"]["status"].as_str().unwrap_or("")), "turn {i}: {}", events.last().unwrap());
+            assert!(!answer.is_empty(), "turn {i} empty");
+        }
+        let _ = ws.send(tokio_tungstenite::tungstenite::Message::Close(None)).await;
+        server.shutdown().await.unwrap();
+    }
+
+    /// truncation "disabled": an over-context prompt is an error event,
+    /// and the session goes on.
+    #[tokio::test]
+    async fn truncation_disabled_is_an_error() {
+        let _serial = serial().lock().await;
+        let mut settings = Settings { ctx: 256, ..Default::default() };
+        settings.realtime = super::RealtimeOptions { max_sessions: 8, idle_timeout: Duration::from_secs(300), write_timeout: Duration::from_secs(5) };
+        let h = start(settings);
+        let server = listen(&h).await;
+        let (mut ws, _) = connect_ws(server.address, &[]).await.expect("connect");
+        let _created = next_event(&mut ws, Duration::from_secs(5)).await;
+        session_update(
+            &mut ws,
+            json!({"type": "realtime", "model": "tiny", "output_modalities": ["text"], "max_output_tokens": 16, "truncation": "disabled"}),
+        )
+        .await;
+        send_json(&mut ws, json!({"type": "conversation.item.create", "item": {"id": "m1", "type": "message", "role": "user", "content": [{"type": "input_text", "text": "word ".repeat(400)}]}})).await;
+        send_json(&mut ws, json!({"type": "response.create"})).await;
+        let mut saw_error = false;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while Instant::now() < deadline && !saw_error {
+            let v = next_event(&mut ws, Duration::from_secs(30)).await;
+            if v["type"] == "error" {
+                saw_error = true;
+                assert!(v["error"]["message"].as_str().unwrap_or("").contains("disabled"), "error must name disabled truncation: {v}");
+            }
+            if v["type"] == "response.done" && v["response"]["status"] == "completed" {
+                break;
+            }
+        }
+        assert!(saw_error, "disabled truncation must error on an over-context prompt");
+        let _ = ws.send(tokio_tungstenite::tungstenite::Message::Close(None)).await;
+        server.shutdown().await.unwrap();
     }
 
     /// The joined splitter deltas equal the chat route's final visible

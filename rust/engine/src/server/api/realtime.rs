@@ -234,26 +234,39 @@ impl Drop for SessionGuard {
 
 // ---------- history rendering ----------
 
+pub(crate) fn history_messages_for_test(history: &[ConversationItem], instructions: Option<&str>) -> Vec<Value> {
+    history_messages(history, instructions)
+}
+
 fn history_messages(history: &[ConversationItem], instructions: Option<&str>) -> Vec<Value> {
     let mut messages: Vec<Value> = Vec::new();
     if let Some(text) = instructions.filter(|t| !t.is_empty()) {
         messages.push(json!({"role": "system", "content": text}));
     }
-    for item in history {
+    let mut i = 0usize;
+    while i < history.len() {
+        let item = &history[i];
         match item.kind.as_str() {
             "function_call" => {
-                messages.push(json!({
-                    "role": "assistant",
-                    "content": "",
-                    "tool_calls": [{
-                        "id": item.call_id.clone().unwrap_or_default(),
+                // Several calls of one answer render as ONE assistant
+                // message with several tool_calls, as the chat route gets it.
+                let mut calls = Vec::new();
+                let mut j = i;
+                while j < history.len() && history[j].kind == "function_call" {
+                    let call = &history[j];
+                    calls.push(json!({
+                        "id": call.call_id.clone().unwrap_or_default(),
                         "type": "function",
                         "function": {
-                            "name": item.name.clone().unwrap_or_default(),
-                            "arguments": item.arguments.clone().unwrap_or_default(),
+                            "name": call.name.clone().unwrap_or_default(),
+                            "arguments": call.arguments.clone().unwrap_or_default(),
                         },
-                    }],
-                }));
+                    }));
+                    j += 1;
+                }
+                messages.push(json!({"role": "assistant", "content": "", "tool_calls": calls}));
+                i = j;
+                continue;
             }
             "function_call_output" => {
                 messages.push(json!({
@@ -276,13 +289,100 @@ fn history_messages(history: &[ConversationItem], instructions: Option<&str>) ->
                     }
                 }
                 if text.is_empty() {
+                    i += 1;
                     continue;
                 }
                 messages.push(json!({"role": role, "content": text}));
             }
         }
+        i += 1;
     }
     messages
+}
+
+/// Drops whole exchanges from the front of `messages` until `fits` holds
+/// for the remaining suffix. An exchange is a run starting at a non-tool,
+/// non-system message and including its following tool results; an
+/// assistant message with tool_calls and all its tool outputs always
+/// leave together, so no output is ever left without its call. The
+/// system message (index 0, when present) is never dropped. Returns the
+/// number of messages dropped.
+/// Number of history items behind each rendered message (for mapping a
+/// dropped message span back to history items). Grouped function calls
+/// count as one span of several items; empty-text items produce no
+/// message and are counted into the following message's span.
+fn message_item_spans(history: &[ConversationItem], has_system: bool) -> Vec<usize> {
+    let _ = has_system;
+    let mut spans = Vec::new();
+    let mut pending = 0usize;
+    let mut i = 0usize;
+    while i < history.len() {
+        let item = &history[i];
+        if item.kind == "function_call" {
+            let mut n = pending + 1;
+            pending = 0;
+            i += 1;
+            while i < history.len() && history[i].kind == "function_call" {
+                n += 1;
+                i += 1;
+            }
+            spans.push(n);
+            continue;
+        }
+        if item.kind == "function_call_output" {
+            spans.push(pending + 1);
+            pending = 0;
+            i += 1;
+            continue;
+        }
+        // message item: text empty items are skipped by history_messages
+        let mut text = String::new();
+        for part in &item.content {
+            match part {
+                ItemContent::InputText { text: t } | ItemContent::OutputText { text: t } => text.push_str(t),
+                ItemContent::InputAudio { transcript, .. } | ItemContent::OutputAudio { transcript, .. } => {
+                    if let Some(t) = transcript {
+                        text.push_str(t);
+                    }
+                }
+            }
+        }
+        if text.is_empty() {
+            pending += 1;
+            i += 1;
+            continue;
+        }
+        spans.push(pending + 1);
+        pending = 0;
+        i += 1;
+    }
+    if pending > 0 {
+        if let Some(last) = spans.last_mut() {
+            *last += pending;
+        } else {
+            spans.push(pending);
+        }
+    }
+    spans
+}
+
+pub(crate) fn drop_oldest_exchanges_for_test<F: Fn(&[Value]) -> bool>(messages: &mut Vec<Value>, fits: F) {
+    drop_oldest_exchanges(messages, fits)
+}
+
+fn drop_oldest_exchanges<F: Fn(&[Value]) -> bool>(messages: &mut Vec<Value>, fits: F) {
+    let start = usize::from(messages.first().is_some_and(|m| m.get("role").and_then(|r| r.as_str()) == Some("system")));
+    while messages.len() > start + 1 {
+        if fits(&messages[start..]) {
+            return;
+        }
+        // Drop one exchange: messages[start] plus any tool results after it.
+        let mut end = start + 1;
+        while end < messages.len() && messages[end].get("role").and_then(|r| r.as_str()) == Some("tool") {
+            end += 1;
+        }
+        messages.drain(start..end);
+    }
 }
 
 fn tools_value(tools: &[fllm_audio::realtime::ToolDef], choice: Option<&Value>) -> Value {
@@ -428,7 +528,7 @@ impl IncrementalDecoder {
 pub enum LlmPiece {
     Text(String),
     FunctionCall { call_id: String, name: String, arguments: String },
-    Usage { input: usize, cached: usize, output: usize },
+    Usage { input: usize, cached: usize, output: usize, kept_from: usize },
     Finished(String),
     Failed(String),
 }
@@ -490,7 +590,7 @@ impl EngineLlm {
         let max_output_tokens = overrides.and_then(|o| o.max_output_tokens).or(cfg.max_output_tokens);
         let tools = overrides.and_then(|o| o.tools.clone()).unwrap_or_else(|| cfg.tools.clone());
         let tool_choice = overrides.and_then(|o| o.tool_choice.clone()).or_else(|| cfg.tool_choice.clone());
-        let messages = history_messages(history, instructions.as_deref());
+        let mut messages = history_messages(history, instructions.as_deref());
         if messages.is_empty() {
             return Err("the conversation has no text to answer yet".into());
         }
@@ -519,54 +619,121 @@ impl EngineLlm {
                 Err(e) => return Err(e),
             };
         }
-        let rendered = render_messages(&self.state, Value::Array(messages.clone()), tools_json.clone(), None)
-            .map_err(|e| format!("chat template failed: {e}"))?;
-        let prompt_ids: Vec<i64> = self
-            .state
-            .tokenizer
-            .encode(&rendered)?
-            .into_iter()
-            .map(i64::from)
-            .collect();
+        // One exact truncation with real token counts. Render and
+        // tokenise once; while the prompt exceeds the budget (context
+        // minus the reserved output, tightened by the retention ratio),
+        // drop whole oldest exchanges. Bulk drops use per-exchange
+        // token estimates from one tokenisation of each exchange text,
+        // then exact renders confirm the fit, so a long history needs
+        // only a few renders. The system message is kept; an assistant
+        // tool-call message and its tool outputs leave together.
+        let requested_max = max_output_tokens.unwrap_or(1024);
+        let reserve = requested_max.min(1024);
+        let budget = self.state.max_context.saturating_sub(reserve);
+        let disabled = cfg.truncation_ratio.is_some_and(|r| r.is_nan());
+        let ratio: f64 = cfg.truncation_ratio.unwrap_or(1.0).clamp(0.0, 1.0);
+        let target = (((budget as f64) * ratio).floor() as usize).max(1);
+        let render = |msgs: &[Value]| -> Result<(String, Vec<i64>), String> {
+            let rendered = render_messages(&self.state, Value::Array(msgs.to_vec()), tools_json.clone(), None)
+                .map_err(|e| format!("chat template failed: {e}"))?;
+            let ids: Vec<i64> = self.state.tokenizer.encode(&rendered)?.into_iter().map(i64::from).collect();
+            Ok((rendered, ids))
+        };
+        let (mut rendered, mut prompt_ids) = render(&messages)?;
         if prompt_ids.is_empty() {
             return Err("the conversation renders to an empty prompt".into());
         }
-        // Fit the rendered prompt into the context by dropping the oldest
-        // messages (keeping the system message and tool pairs together),
-        // the same rule the session machine applies with its estimate.
-        let requested_max = max_output_tokens.unwrap_or(1024);
-        let mut messages_fit = messages;
-        let mut rendered_fit = rendered;
-        let mut prompt_ids_fit = prompt_ids;
-        while prompt_ids_fit.len().saturating_add(requested_max.min(1024)) > self.state.max_context && messages_fit.len() > 1 {
-            // Drop the oldest non-system message; a tool result goes with its call.
-            let drop_at = 1usize;
-            let drop_n = if messages_fit.get(drop_at + 1).is_some_and(|m| m.get("role").and_then(|r| r.as_str()) == Some("tool"))
-                && messages_fit[drop_at].get("tool_calls").is_some() {
-                2
-            } else {
-                1
+        // Index in the submitted history of the first kept item; reported
+        // back through the usage piece so the stored history matches.
+        let mut kept_from_item = 0usize;
+        if prompt_ids.len() > budget {
+            if disabled {
+                return Err(format!(
+                    "prompt of {} tokens exceeds the context of {} with truncation disabled; shorten the prompt or enable truncation",
+                    prompt_ids.len(),
+                    self.state.max_context
+                ));
+            }
+            let has_system = messages.first().is_some_and(|m| m.get("role").and_then(|r| r.as_str()) == Some("system"));
+            // Per-message token estimates (one encode per message text) to
+            // choose bulk drops without rendering per drop.
+            let message_cost = |m: &Value| -> usize {
+                let text = match m.get("content").and_then(|c| c.as_str()) {
+                    Some(t) => t.to_string(),
+                    None => m.to_string(),
+                };
+                self.state.tokenizer.encode(&text).map_or(1, |ids| ids.len().max(1))
             };
-            messages_fit.drain(drop_at..drop_at + drop_n);
-            rendered_fit = render_messages(&self.state, Value::Array(messages_fit.clone()), tools_json.clone(), None)
-                .map_err(|e| format!("chat template failed: {e}"))?;
-            prompt_ids_fit = self
-                .state
-                .tokenizer
-                .encode(&rendered_fit)?
-                .into_iter()
-                .map(i64::from)
-                .collect();
+            let mut work: Vec<Value> = messages.clone();
+            let msg_start = usize::from(has_system);
+            // History index of work[0] (excluding system): items map 1:1
+            // except grouped calls; track by counting dropped items through
+            // the exchange structure on the original history below instead.
+            let mut dropped_items = 0usize;
+            // Rebuild the item-span of each message.
+            let spans = message_item_spans(history, has_system);
+            while prompt_ids.len() > target {
+                // Estimate the cost of the oldest exchange and drop it if
+                // that can plausibly reach the target; otherwise drop in
+                // bulk until the estimate fits, then render exactly.
+                let mut estimated = 0usize;
+                let mut drop_end = msg_start;
+                if work.len() <= msg_start + 1 {
+                    break;
+                }
+                // Find the oldest exchange span [msg_start, exch_end).
+                let mut exch_end = msg_start + 1;
+                while exch_end < work.len() && work[exch_end].get("role").and_then(|r| r.as_str()) == Some("tool") {
+                    exch_end += 1;
+                }
+                for m in &work[msg_start..] {
+                    estimated += message_cost(m);
+                }
+                let overhead = prompt_ids.len().saturating_sub(estimated);
+                // Drop exchanges until the estimate (plus overhead share)
+                // fits the target, at least one exchange.
+                let mut acc = estimated;
+                while drop_end < work.len() && acc > target.saturating_sub(overhead) {
+                    let mut e = drop_end + 1;
+                    if drop_end == msg_start {
+                        e = exch_end;
+                    } else {
+                        while e < work.len() && work[e].get("role").and_then(|r| r.as_str()) == Some("tool") {
+                            e += 1;
+                        }
+                    }
+                    for m in &work[drop_end..e] {
+                        acc = acc.saturating_sub(message_cost(m));
+                    }
+                    drop_end = e;
+                    if drop_end >= work.len() {
+                        break;
+                    }
+                }
+                if drop_end == msg_start {
+                    drop_end = exch_end;
+                }
+                if drop_end >= work.len() {
+                    break;
+                }
+                    // Count dropped history items in this span.
+                let span_count: usize = spans.iter().skip(msg_start).take(drop_end - msg_start).sum();
+                dropped_items += span_count;
+                work.drain(msg_start..drop_end);
+                let (r, ids) = render(&work)?;
+                rendered = r;
+                prompt_ids = ids;
+            }
+            kept_from_item = dropped_items;
+            let _ = &work;
         }
-        if prompt_ids_fit.len() >= self.state.max_context {
+        if prompt_ids.len() >= self.state.max_context {
             return Err(format!(
                 "prompt of {} tokens exceeds the context of {} even after dropping old messages; shorten the prompt",
-                prompt_ids_fit.len(),
+                prompt_ids.len(),
                 self.state.max_context
             ));
         }
-        let rendered = rendered_fit;
-        let prompt_ids = prompt_ids_fit;
         let mut max_tokens = max_output_tokens.unwrap_or(1024);
         if spec_tools.forces_call() && max_output_tokens.is_none() {
             max_tokens = max_tokens.min(FORCED_CALL_DEFAULT_MAX_TOKENS);
@@ -659,6 +826,7 @@ impl EngineLlm {
         let shared_forget = self.shared.clone();
         let prefix = format!("{request_id}_");
         let cancel_token = cancel.clone();
+        let kept_from_item = kept_from_item;
         tokio::spawn(async move {
             let mut decoder = IncrementalDecoder::new(tokenizer, Some(reasoning));
             let mut splitter = splitter;
@@ -754,7 +922,7 @@ impl EngineLlm {
             let _ = sender
                 .send((
                     job,
-                    LlmPiece::Usage { input: prompt_len, cached, output: rx.generated_count() },
+                    LlmPiece::Usage { input: prompt_len, cached, output: rx.generated_count(), kept_from: kept_from_item },
                 ))
                 .await;
             if !ended {
@@ -1165,8 +1333,11 @@ impl Actor {
                     let events = self.session.deliver_llm_chunk(job, LlmChunk::FunctionCall { call_id, name, arguments });
                     self.emit_observed(events).await;
                 }
-                LlmPiece::Usage { input, cached, output } => {
+                LlmPiece::Usage { input, cached, output, kept_from } => {
                     self.session.set_usage(job, input, cached, output);
+                    if kept_from > 0 {
+                        self.session.note_truncation(kept_from);
+                    }
                 }
                 LlmPiece::Finished(reason) => {
                     let events = self.session.deliver_finished_len(job, &reason);

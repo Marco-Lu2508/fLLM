@@ -2223,7 +2223,7 @@ impl<S: SpeechToText, L: LanguageModel, T: TextToSpeech> RealtimeSession<S, L, T
             true => self.history.clone(),
             false => self.response_input.clone(),
         };
-        let history = self.truncate_for_context(history);
+        let history = history;
         self.response_estimated_in = history.iter().map(estimate_item_tokens).sum::<usize>()
             + self.config.instructions.as_ref().map_or(0, |s| estimate_text_tokens(s))
             + self.response_overrides.as_ref().and_then(|o| o.instructions.as_ref()).map_or(0, |s| estimate_text_tokens(s));
@@ -2301,42 +2301,17 @@ impl<S: SpeechToText, L: LanguageModel, T: TextToSpeech> RealtimeSession<S, L, T
         resp
     }
 
-    /// Drops the oldest items until the estimated prompt size fits the
-    /// context (keeping tool call/result pairs together). Returns the
-    /// history to send; the stored history is trimmed the same way.
-    fn truncate_for_context(&mut self, history: Vec<ConversationItem>) -> Vec<ConversationItem> {
-        let cap = self.config.context_tokens;
-        if cap == 0 || self.config.truncation_ratio.is_some_and(|r| r.is_nan()) {
-            return history;
+    /// The engine truncates with exact token counts; the stored history
+    /// drops the same oldest items (`kept_from` indexes the history the
+    /// engine received). Only the stored conversation history is trimmed:
+    /// a `conversation: "none"` input is not stored.
+    pub fn note_truncation(&mut self, kept_from: usize) {
+        if kept_from == 0 || !self.response_in_conversation || !self.response_input.is_empty() {
+            return;
         }
-        let max_out = self.response_overrides.as_ref().and_then(|o| o.max_output_tokens).or(self.config.max_output_tokens).unwrap_or(1024);
-        let budget = cap.saturating_sub(max_out.min(cap / 4 + 1024));
-        let ratio = self.config.truncation_ratio.unwrap_or(0.5).clamp(0.0, 1.0);
-        let target = ((budget as f64) * ratio.max(0.05)) as usize;
-        let mut items = history;
-        let est = |items: &[ConversationItem]| items.iter().map(estimate_item_tokens).sum::<usize>() + self.config.instructions.as_ref().map_or(0, |s| estimate_text_tokens(s)) + 128;
-        if est(&items) <= budget {
-            return items;
+        if kept_from < self.history.len() {
+            self.history.drain(..kept_from);
         }
-        // Drop oldest first; a function_call and its output leave together.
-        while items.len() > 1 && est(&items) > target {
-            let drop_output = items[1].kind == "function_call_output" && items[0].kind == "function_call";
-            items.drain(..if drop_output { 2.min(items.len()) } else { 1 });
-        }
-        if !self.response_in_conversation {
-            return items;
-        }
-        // Keep the stored history in step (the dropped items stay dropped).
-        if items.len() < self.history.len() {
-            let keep_from = if items.is_empty() { self.history.len() } else { self.history.len() - items.len().min(self.history.len()) };
-            let _ = keep_from;
-            // Only trim when the input was the stored history.
-            if self.response_input.is_empty() {
-                let kept_ids: Vec<Option<String>> = items.iter().map(|i| i.id.clone()).collect();
-                self.history.retain(|h| kept_ids.contains(&h.id));
-            }
-        }
-        items
     }
 
     pub fn set_usage(&mut self, job: JobId, input: usize, cached: usize, output: usize) {
