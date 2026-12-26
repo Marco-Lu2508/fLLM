@@ -16,6 +16,7 @@ target/
 !rust/engine/tests/fixtures/asr-parity/*.gguf
 !rust/engine/tests/fixtures/asr-parity/*.bin
 *.bin
+!rust/engine/tests/fixtures/asr-parity/*.bin
 *.pt
 *.pth
 __pycache__/
