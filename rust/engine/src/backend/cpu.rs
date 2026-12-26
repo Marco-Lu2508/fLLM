@@ -619,8 +619,8 @@ fn attention_scalar(
     let group = heads / p.num_kv_heads;
     let mut out = vec![0.0f32; lengths.len() * heads * dv];
     let mut scores = Vec::new();
-    for (r, &n) in lengths.iter().enumerate() {
-        let n = n as usize;
+    for (r, &len) in lengths.iter().enumerate() {
+        let n = (len as usize).max(1);
         let start = match (p.chunk, p.window) {
             (Some(c), _) => (n - 1) / c * c,
             (None, Some(w)) => n.saturating_sub(w),
@@ -2561,6 +2561,40 @@ fn attention_paged(
             }
         }
         write_f32(out, &out_data, "moe_expert_gemm")
+    }
+
+    fn argmax_prob_rows(&mut self, logits: &DeviceBuffer, rows: usize, vocab: usize) -> Result<Vec<(i32, f32)>, BackendError> {
+        if rows == 0 || vocab == 0 {
+            return Err(invalid("argmax_prob_rows: empty input"));
+        }
+        let data = read_f32(logits)?;
+        if data.len() < rows * vocab {
+            return Err(invalid("argmax_prob_rows: the logits buffer is smaller than rows x vocab"));
+        }
+        use rayon::prelude::*;
+        let out: Vec<(i32, f32)> = data
+            .par_chunks_exact(vocab)
+            .take(rows)
+            .map(|row| {
+                let mut best = 0usize;
+                let mut peak = f32::NEG_INFINITY;
+                for (i, &v) in row.iter().enumerate() {
+                    if v > peak {
+                        peak = v;
+                        best = i;
+                    }
+                }
+                // Plain softmax of the maximum in f32, summed in row order: the same value the
+                // host sampler computes for its confidence.
+                let mut sum = 0.0f32;
+                for &v in row {
+                    sum += (v - peak).exp();
+                }
+                let prob = if sum > 0.0 && sum.is_finite() { 1.0 / sum } else { 0.0 };
+                (best as i32, prob)
+            })
+            .collect();
+        Ok(out)
     }
 
     fn sample_rows(&mut self, logits: &DeviceBuffer, vocab: usize, batch: &SampleBatch) -> Result<SampleOutput, BackendError> {

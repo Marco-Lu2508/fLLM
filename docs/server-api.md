@@ -10,6 +10,18 @@ routes are specified in [api-compat.md](api-compat.md). Field names and defaults
 - Getting started with curl: [getting-started.md](getting-started.md)
 - Server flags and environment variables: [configuration.md](configuration.md)
 
+Block diffusion models (Nemotron-Labs-Diffusion, SDAR; DiffusionGemma is refused at load with its reason) are
+served on the same routes with no extra flag. Request fields: `diffusion_mode` (`autoregressive`, `diffusion`,
+`self_speculation`; Nemotron only, and `autoregressive` is refused for SDAR), `diffusion_max_passes` (at least 1;
+0 is refused), `diffusion_threshold`. Start options `--diffusion-mode`, `--diffusion-max-passes`,
+`--diffusion-threshold` are the defaults under the request fields. The reply `timings`
+object then carries `diffusion_passes`, `diffusion_committed_tokens` and `diffusion_tokens_per_pass`; streaming
+sends finished blocks as they commit. Grammar and forced tools, logprobs (including the route spellings
+`return_logprob`, `n_probs` and top-logprobs), tools, draft models, beam search, `n > 1` and `best_of`, and (in
+diffusion modes) penalties, mirostat and DRY are refused with the reason naming the field; image input is
+refused. Top-k and top-p are honoured per position. A request that exceeds its `timeout` answers 408. See
+[diffusion-language-models.md](diffusion-language-models.md) for the full field table.
+
 ## Route overview
 
 Decoder server (`serve --model …gguf`):

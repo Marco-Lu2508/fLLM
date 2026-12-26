@@ -1100,6 +1100,8 @@ struct Batch {
     tables: Vec<i64>,
     /// (slot, sequence, position) of every cached position.
     cached: Vec<(usize, usize, usize)>,
+    /// Visible length per row for `attention_block` cases (empty for paged cases).
+    visible: Vec<i64>,
 }
 
 impl<'a> Tester<'a> {
@@ -1771,6 +1773,8 @@ impl<'a> Tester<'a> {
         for (rows, vocab) in [(1usize, 151_936usize), (7, 128_256), (32, 151_936), (3, 1000), (5, 7)] {
             let r = self.argmax(rows, vocab);
             self.record("argmax", &format!("{rows} rows x {vocab}"), r);
+            let r = self.argmax_prob(rows, vocab);
+            self.record("argmax_prob", &format!("{rows} rows x {vocab}"), r);
         }
         for (rows, vocab) in [(6usize, 1000usize), (5, 32_003), (3, 151_936)] {
             let r = self.sample_controls(rows, vocab);
@@ -5609,6 +5613,38 @@ impl<'a> Tester<'a> {
         Ok(Outcome { device: if wrong == 0 && got.len() == want.len() { 0.0 } else { f64::INFINITY }, cpu: 0.0, tol: 0.0, cpu_tol: 1.0, ms })
     }
 
+    /// Greedy choice with its plain-softmax probability against an f64 softmax. Every row has its
+    /// maximum twice (the first index wins); the height of the maximum differs per row, so the
+    /// probabilities cover small and large values. Every fourth row holds a NaN, which never wins
+    /// and makes the probability 0.
+    fn argmax_prob(&mut self, rows: usize, vocab: usize) -> Result<Outcome, BackendError> {
+        let mut logits = self.rng.vector(rows * vocab, 4.0);
+        let mut want: Vec<(i32, f64)> = Vec::with_capacity(rows);
+        for (r, row) in logits.chunks_exact_mut(vocab).enumerate() {
+            let peak = 4.5f32 + (vocab as f32).ln() * (r % 3) as f32 / 2.0;
+            let first = (vocab / 3 + r) % (vocab - 1);
+            row[first] = peak;
+            row[vocab - 1] = peak;
+            if r % 4 == 3 {
+                row[if first == 0 { 1 } else { 0 }] = f32::NAN;
+                want.push((first as i32, 0.0));
+            } else {
+                want.push((first as i32, 1.0 / row.iter().map(|&v| f64::from(v - peak).exp()).sum::<f64>()));
+            }
+        }
+        let mut stream = self.device.create_stream()?;
+        let buf = put(self.device, stream.as_mut(), &logits)?;
+        let start = Instant::now();
+        let got = stream.argmax_prob_rows(&buf, rows, vocab)?;
+        let ms = start.elapsed().as_secs_f64() * 1e3;
+        if got.len() != rows || got.iter().zip(&want).any(|(g, w)| g.0 != w.0 || !g.1.is_finite()) {
+            return Ok(Outcome { device: f64::INFINITY, cpu: 0.0, tol: 0.0, cpu_tol: 1.0, ms });
+        }
+        // relative error of the probability: the commit rule compares it with a threshold
+        let worst = got.iter().zip(&want).map(|(g, w)| (f64::from(g.1) - w.1).abs() / w.1.max(1e-12)).fold(0.0, f64::max);
+        Ok(Outcome { device: worst, cpu: 0.0, tol: 1e-4, cpu_tol: 1.0, ms })
+    }
+
     fn embedding(&mut self, kind: u32, rows: usize, cols: usize) -> Result<Outcome, BackendError> {
         self.claim = Some(kind);
         let weights = random_kind(&mut self.rng, kind, rows, cols);
@@ -6067,6 +6103,7 @@ impl<'a> Tester<'a> {
         let mut lengths = Vec::new();
         let mut tables = Vec::new();
         let mut cached = Vec::new();
+        let mut visible = Vec::new();
         for (s, &n) in case.sequences.iter().enumerate() {
             let mut table = vec![-1i64; case.stride];
             for (i, entry) in table.iter_mut().take(n.div_ceil(case.block_size)).enumerate() {
@@ -6079,16 +6116,45 @@ impl<'a> Tester<'a> {
                     p,
                 ));
             }
-            // Prefill rows: the last `case.prefill` positions of the sequence, causally.
-            for len in n + 1 - case.prefill.min(n)..=n {
-                lengths.push(len as i64);
-                tables.extend_from_slice(&table);
+            match &case.visible {
+                None => {
+                    // Prefill rows: the last `case.prefill` positions of the sequence, causally.
+                    for len in n + 1 - case.prefill.min(n)..=n {
+                        lengths.push(len as i64);
+                        tables.extend_from_slice(&table);
+                    }
+                }
+                Some(Visible::Shared(shared)) => {
+                    // Rows at the sequence end whose causal lengths still rise, but whose visible
+                    // length is the shared block end (a diffusion block / an image span).
+                    for len in n + 1 - case.prefill.min(n)..=n {
+                        lengths.push(len as i64);
+                        tables.extend_from_slice(&table);
+                        visible.push((*shared).min(n) as i64);
+                    }
+                }
+                Some(Visible::Joined { first, second_end }) => {
+                    // Two blocks of this sequence in one call (the SDAR joined store shape):
+                    // `prefill` rows attending `first`, then `prefill` rows attending `second_end`.
+                    let rows = case.prefill.min(n);
+                    for i in 0..rows {
+                        lengths.push((n - rows + 1 + i) as i64);
+                        tables.extend_from_slice(&table);
+                        visible.push((*first).min(n) as i64);
+                    }
+                    for i in 0..rows {
+                        lengths.push((n - rows + 1 + i) as i64);
+                        tables.extend_from_slice(&table);
+                        visible.push((*second_end).min(n) as i64);
+                    }
+                }
             }
         }
         Batch {
             lengths,
             tables,
             cached,
+            visible,
         }
     }
 
@@ -6198,7 +6264,7 @@ impl<'a> Tester<'a> {
             && group <= 16;
         let sp = f64::from(params.scale);
         for r in 0..rows {
-            let n = batch.lengths[r] as usize;
+            let n = batch.visible.get(r).copied().unwrap_or(batch.lengths[r]) as usize;
             let start = match (params.chunk, params.window) {
                 (Some(c), _) => (n - 1) / c * c,
                 (None, Some(w)) => n.saturating_sub(w),
@@ -6313,15 +6379,28 @@ impl<'a> Tester<'a> {
                 stream.begin_step();
             }
             let run = timed(ms, stream, |s| {
-                s.attention_paged(
-                    &mut out,
-                    &qb,
-                    &cache,
-                    &batch.tables,
-                    &batch.lengths,
-                    layer,
-                    &params,
-                )
+                if batch.visible.is_empty() {
+                    s.attention_paged(
+                        &mut out,
+                        &qb,
+                        &cache,
+                        &batch.tables,
+                        &batch.lengths,
+                        layer,
+                        &params,
+                    )
+                } else {
+                    s.attention_block(
+                        &mut out,
+                        &qb,
+                        &cache,
+                        &batch.tables,
+                        &batch.lengths,
+                        &batch.visible,
+                        layer,
+                        &params,
+                    )
+                }
             });
             if case.step {
                 stream.end_step();
@@ -6338,6 +6417,16 @@ impl<'a> Tester<'a> {
             ms,
         })
     }
+}
+
+/// Visible-length shape of an [`AttnCase`] (see `Stream::attention_block`).
+#[derive(Clone)]
+enum Visible {
+    /// Every row of every sequence attends the first `n` keys (one diffusion block / image span).
+    Shared(usize),
+    /// Two blocks of one sequence in one call: the first block's rows attend the shared length,
+    /// the second (joined store) block's rows attend their own ends.
+    Joined { first: usize, second_end: usize },
 }
 
 /// One paged-attention configuration.
@@ -6365,6 +6454,11 @@ struct AttnCase {
     shared_blocks: usize,
     /// Run the call inside a forward pass (`begin_step`), as the decoder does: the library then caches the block tables and groups the rows once.
     step: bool,
+    /// Visible-length rows (see `Stream::attention_block`): when set, rows run through
+    /// `attention_block` with these lengths instead of `attention_paged` with the causal ones.
+    /// `Shared(n)` gives every row of a sequence the same visible length `n`; `Joined` runs two
+    /// blocks of one sequence in a single call (the SDAR joined store pass shape).
+    visible: Option<Visible>,
 }
 
 impl AttnCase {
@@ -6388,6 +6482,7 @@ impl AttnCase {
             scale: None,
             shared_blocks: 0,
             step: false,
+            visible: None,
         }
     }
 
@@ -6407,6 +6502,12 @@ impl AttnCase {
         );
         if self.block_size != 16 {
             s += &format!(" bs{}", self.block_size);
+        }
+        if let Some(Visible::Shared(n)) = &self.visible {
+            s += &format!(" vis{n}");
+        }
+        if matches!(self.visible, Some(Visible::Joined { .. })) {
+            s += " vis-joined";
         }
         if let Some(w) = self.window {
             s += &format!(" win{w}");
@@ -6527,6 +6628,24 @@ fn attention_cases() -> Vec<AttnCase> {
         cases.push(AttnCase {
             dv: 32,
             ..AttnCase::new(kind, 64, &[33, 9])
+        });
+        // Visible lengths through attention_block: rows of one sequence share one visible length
+        // (a diffusion block, and the Gemma 3 / PaliGemma image span backwards), plus a joined
+        // two-block call. Every backend runs these against the CPU and the f64 reference.
+        cases.push(AttnCase {
+            prefill: 4,
+            visible: Some(Visible::Shared(64)),
+            ..AttnCase::new(kind, 64, &[64])
+        });
+        cases.push(AttnCase {
+            prefill: 4,
+            visible: Some(Visible::Shared(40)),
+            ..AttnCase::new(kind, 128, &[100, 55])
+        });
+        cases.push(AttnCase {
+            prefill: 4,
+            visible: Some(Visible::Joined { first: 64, second_end: 68 }),
+            ..AttnCase::new(kind, 64, &[68])
         });
     }
     // Wider than the WGSL kernel: host fallback.

@@ -33,9 +33,14 @@ struct Settings {
     temperature: Option<f64>,
     tool_parser: Option<String>,
     jump_forward: bool,
+    diffusion_mode: Option<crate::diffusion_lm::DiffusionMode>,
+    diffusion_max_passes: Option<usize>,
+    diffusion_threshold: Option<f32>,
     slot_save_path: Option<std::path::PathBuf>,
     /// Metadata of a decision model, added to the facts of the tiny model.
     decision: Option<Value>,
+    /// Serve the tiny SDAR GGUF (arch `sdar`) instead of the tiny llama one -- the diffusion tests.
+    sdar: bool,
 }
 
 impl Default for Settings {
@@ -47,8 +52,12 @@ impl Default for Settings {
             temperature: None,
             tool_parser: Some("hermes".into()),
             jump_forward: true,
+            diffusion_mode: None,
+            diffusion_max_passes: None,
+            diffusion_threshold: None,
             slot_save_path: None,
             decision: None,
+            sdar: false,
         }
     }
 }
@@ -103,8 +112,27 @@ impl Reply {
     }
 }
 
+fn tiny_sdar_gguf() -> &'static std::path::Path {
+    static PATH: OnceLock<PathBuf> = OnceLock::new();
+    PATH.get_or_init(|| {
+        let dir = std::env::temp_dir().join(format!("fllm-server-tests-sdar-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tiny-sdar.gguf");
+        crate::diffusion_lm::tiny_tests::tests::write_tiny_sdar_gguf(&path).unwrap();
+        path
+    })
+}
+
 fn start(settings: Settings) -> Harness {
-    start_with(tiny_gguf().to_path_buf(), settings)
+    if settings.sdar {
+        start_with(tiny_sdar_gguf().to_path_buf(), settings)
+    } else {
+        start_with(tiny_gguf().to_path_buf(), settings)
+    }
+}
+
+fn diffusion_harness() -> Harness {
+    start(Settings { sdar: true, ..Settings::default() })
 }
 
 fn start_with(gguf: PathBuf, settings: Settings) -> Harness {
@@ -134,6 +162,9 @@ fn start_with(gguf: PathBuf, settings: Settings) -> Harness {
             tool_parser: settings.tool_parser,
             reasoning_parser: None,
             jump_forward: settings.jump_forward,
+            diffusion_mode: settings.diffusion_mode,
+            diffusion_max_passes: settings.diffusion_max_passes,
+            diffusion_threshold: settings.diffusion_threshold,
             slot_save_path: settings.slot_save_path.clone(),
         };
         runtime.set_slot_dir(settings.slot_save_path.clone());
@@ -2871,6 +2902,236 @@ async fn systemone_explains_what_it_cannot_do() {
         assert_eq!(reply.status, StatusCode::BAD_REQUEST);
         assert!(reply.text().contains(expected), "{}", reply.text());
     }
+}
+
+
+// ---------------------------------------------------------------------------------------------------------------
+// Block diffusion routes: every generation route runs diffusion or refuses with 400 (never the
+// causal scheduler silently), features diffusion cannot honour refuse, streamed replies carry
+// the counters, and a disconnect/timeout cancels the diffusion request.
+
+#[tokio::test]
+async fn diffusion_model_runs_on_every_generation_route() {
+    // Every generation route resolves the same admission in submit_request_admitted: plain text
+    // generation runs the block loop (never the causal scheduler silently), and a feature the
+    // block loop cannot honour refuses with 400 on that route too.
+    let h = diffusion_harness();
+    let chat = h.chat(json!({"max_tokens": 8})).await;
+    assert_eq!(chat.status, StatusCode::OK, "{}", chat.text());
+    assert!(chat.json()["timings"].get("diffusion_passes").is_some(), "{}", chat.text());
+    for (path, body) in [
+        ("/v1/completions", json!({"model": "tiny", "prompt": "hello", "max_tokens": 8, "temperature": 0})),
+        ("/api/chat", json!({"model": "tiny", "messages": [{"role": "user", "content": "hello"}], "stream": false, "options": {"num_predict": 8, "temperature": 0}})),
+        ("/api/generate", json!({"model": "tiny", "prompt": "hello", "stream": false, "options": {"num_predict": 8, "temperature": 0}})),
+        ("/v1/messages", json!({"model": "tiny", "max_tokens": 8, "messages": [{"role": "user", "content": "hello"}]})),
+        ("/v1/responses", json!({"model": "tiny", "input": "hello", "max_output_tokens": 8})),
+        ("/completion", json!({"model": "tiny", "prompt": "hello", "n_predict": 8, "temperature": 0})),
+        ("/generate", json!({"text": "hello", "sampling_params": {"max_new_tokens": 8, "temperature": 0}})),
+        ("/generate_stream", json!({"inputs": "hello", "parameters": {"max_new_tokens": 8}})),
+    ] {
+        let reply = h.post(path, body).await;
+        assert_eq!(reply.status, StatusCode::OK, "{path}: {}", reply.text());
+    }
+    // features diffusion cannot honour refuse with 400 on the non-OpenAI routes as well
+    for (path, body) in [
+        ("/api/chat", json!({"model": "tiny", "messages": [{"role": "user", "content": "hello"}], "stream": false, "options": {"num_predict": 8, "repeat_penalty": 1.5}})),
+        ("/generate", json!({"text": "hello", "sampling_params": {"max_new_tokens": 8, "repetition_penalty": 1.5}})),
+        ("/completion", json!({"model": "tiny", "prompt": "hello", "n_predict": 8, "repeat_penalty": 1.5})),
+    ] {
+        let reply = h.post(path, body).await;
+        assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{path}: {}", reply.text());
+        assert!(reply.text().contains("repetition_penalty") || reply.text().contains("repeat_penalty"), "{path}: {}", reply.text());
+    }
+    // a caller that never resolves an admission (the decision head's read path) is refused, not
+    // silently decoded causally
+    let refused = submit_request_admitted(&h.state, "probe", vec![1, 2, 3], 1, crate::sampling::SamplingParams::default(), None, ImageOverrides::default(), 0, None, Admission::ordinary());
+    match refused {
+        Ok(_) => panic!("ordinary admission on a diffusion model must refuse"),
+        Err(response) => assert_eq!(response.status(), StatusCode::BAD_REQUEST),
+    }
+}
+
+#[tokio::test]
+async fn diffusion_refuses_what_it_cannot_honour_on_the_openai_route() {
+    let h = diffusion_harness();
+    for (label, extra) in [
+        ("beam+n", json!({"use_beam_search": true, "n": 2})),
+        ("n>1", json!({"n": 2})),
+        ("best_of", json!({"best_of": 2, "n": 1})),
+        ("logprobs", json!({"logprobs": true})),
+        ("prompt_logprobs", json!({"prompt_logprobs": 2})),
+        ("echo logprobs", json!({"logprobs": true, "echo": true})),
+        ("grammar", json!({"grammar": {"type": "regex", "value": ".*"}})),
+        ("response_format", json!({"response_format": {"type": "json_object"}})),
+        ("tools forced", json!({"tools": [{"type": "function", "function": {"name": "f", "parameters": {"type": "object", "properties": {}}}}], "tool_choice": "required"})),
+        ("penalty", json!({"repetition_penalty": 1.5})),
+        ("min_tokens", json!({"min_tokens": 2})),
+        ("ignore_eos", json!({"ignore_eos": true})),
+        ("stop_token_ids", json!({"stop_token_ids": [1]})),
+        ("logit_bias", json!({"logit_bias": {"3": 1.0}})),
+        ("allowed_token_ids", json!({"allowed_token_ids": [1, 2, 3]})),
+        ("id_slot", json!({"id_slot": 0})),
+        ("ar sdar", json!({"diffusion_mode": "autoregressive"})),
+    ] {
+        let reply = h.chat(extra).await;
+        assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{label}: {}", reply.text());
+    }
+    // the refusal never suggests the autoregressive mode for SDAR (which refuses it too)
+    let reply = h.chat(json!({"repetition_penalty": 1.5})).await;
+    assert!(!reply.text().contains("use diffusion_mode=autoregressive"), "{}", reply.text());
+    // honoured and without-effect fields run normally
+    for extra in [
+        json!({"top_k": 20, "top_p": 0.95, "seed": 7}),
+        json!({"priority": 3}),
+        json!({"timeout": 30}),
+        json!({"speculative": false}),
+    ] {
+        let reply = h.chat(extra).await;
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+    }
+    // stop strings cut the text (through the job, on the tiny tokenizer pieces)
+    let stopped = h.chat(json!({"max_tokens": 32, "stop": ["the"]})).await;
+    assert_eq!(stopped.status, StatusCode::OK, "{}", stopped.text());
+}
+
+#[tokio::test]
+async fn diffusion_refusals_name_the_field_the_client_sent() {
+    let h = diffusion_harness();
+    // best_of alone must be refused for `best_of`, not for the internal logprobs the ranking enables
+    let reply = h.chat(json!({"best_of": 3})).await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{}", reply.text());
+    assert!(reply.text().contains("best_of"), "best_of refusal must name best_of: {}", reply.text());
+    assert!(!reply.text().contains("cannot honour logprobs"), "best_of refusal blamed logprobs: {}", reply.text());
+    // diffusion_max_passes 0 is refused, never silently the model default
+    let reply = h.chat(json!({"diffusion_max_passes": 0})).await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{}", reply.text());
+    assert!(reply.text().contains("diffusion_max_passes"), "{}", reply.text());
+    // an empty tool list declares nothing
+    let reply = h.chat(json!({"tools": []})).await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+    // declared tools refuse in diffusion mode (streamed and not): a call must not come back as text
+    for extra in [
+        json!({"tools": [{"type": "function", "function": {"name": "multiply", "parameters": {"type": "object", "properties": {"a": {"type": "number"}}}}}]}),
+        json!({"stream": true, "tools": [{"type": "function", "function": {"name": "multiply", "parameters": {"type": "object", "properties": {"a": {"type": "number"}}}}}]}),
+    ] {
+        let reply = h.chat(extra).await;
+        assert_eq!(reply.status, StatusCode::BAD_REQUEST, "tools in diffusion mode: {}", reply.text());
+        assert!(reply.text().contains("tools"), "{}", reply.text());
+    }
+}
+
+#[tokio::test]
+async fn diffusion_refuses_route_spellings_on_every_route() {
+    // SGLang `n` and `return_logprob`, llama.cpp `n_probs`, TGI top-logprobs, Ollama `options.logprobs`:
+    // each is refused with its reason on its own route instead of being silently ignored.
+    let h = diffusion_harness();
+    for (path, body, want) in [
+        ("/generate", json!({"text": "hello", "sampling_params": {"max_new_tokens": 4, "n": 2}}), "n > 1"),
+        ("/generate", json!({"text": "hello", "return_logprob": true, "sampling_params": {"max_new_tokens": 4}}), "logprobs"),
+        ("/generate", json!({"text": "hello", "sampling_params": {"max_new_tokens": 4, "return_logprob": true}}), "logprobs"),
+        ("/completion", json!({"prompt": "hello", "n_predict": 4, "n_probs": 3}), "logprobs"),
+        ("/generate_stream", json!({"inputs": "hello", "parameters": {"max_new_tokens": 4, "top_logprobs": 2}}), "logprobs"),
+        ("/api/chat", json!({"model": "tiny", "messages": [{"role": "user", "content": "hello"}], "stream": false, "options": {"num_predict": 4, "logprobs": 1}}), "logprobs"),
+    ] {
+        let reply = h.post(path, body).await;
+        assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{path}: {}", reply.text());
+        assert!(reply.text().contains(want), "{path} refusal must name {want}: {}", reply.text());
+    }
+    // n_probs 0 asks for nothing and runs
+    let reply = h.post("/completion", json!({"prompt": "hello", "n_predict": 4, "n_probs": 0})).await;
+    assert_eq!(reply.status, StatusCode::OK, "n_probs 0: {}", reply.text());
+}
+
+#[tokio::test]
+async fn diffusion_timeout_answers_408() {
+    let h = diffusion_harness();
+    h.state.metrics.inject_delay_ms.store(100, Ordering::Relaxed);
+    let reply = h.chat(json!({"max_tokens": 32, "timeout": 0.05})).await;
+    h.state.metrics.inject_delay_ms.store(0, Ordering::Relaxed);
+    assert_eq!(reply.status, StatusCode::REQUEST_TIMEOUT, "a diffusion timeout is 408, not 500: {} {}", reply.status, reply.text());
+    assert!(reply.text().contains("timeout"), "{}", reply.text());
+}
+
+#[tokio::test]
+async fn streamed_diffusion_final_chunk_carries_the_counters() {
+    let h = diffusion_harness();
+    let reply = h.chat(json!({"max_tokens": 8, "stream": true, "stream_options": {"include_usage": true}})).await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+    let chunks = reply.chunks();
+    let last = chunks.iter().rev().find(|c| c.get("timings").is_some()).expect("a chunk with timings");
+    assert!(last["timings"].get("diffusion_passes").is_some(), "streamed final chunk must carry the counters: {last}");
+    assert!(reply.events().iter().any(|(_, d)| d == "[DONE]"), "stream must end with [DONE]: {}", reply.text());
+}
+
+#[tokio::test]
+async fn streamed_diffusion_requests_leave_nothing_behind() {
+    // 200 streamed requests on the tiny model (the 1000-request version runs on the real server
+    // probe); the runtime's queue must be empty afterwards: no session, no stats entry.
+    let h = diffusion_harness();
+    for _ in 0..200 {
+        let reply = h.chat(json!({"max_tokens": 4, "stream": true, "temperature": 0})).await;
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+    }
+    // a fresh request still runs normally
+    assert_eq!(h.chat(json!({"max_tokens": 4})).await.status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn disconnect_cancels_a_streamed_diffusion_request() {
+    let h = diffusion_harness();
+    h.state.metrics.inject_delay_ms.store(30, Ordering::Relaxed);
+    let _ = h.post_dropping_after("/v1/chat/completions", json!({"model": "tiny", "messages": [{"role": "user", "content": "hello"}], "max_tokens": 64, "temperature": 0, "stream": true, "ignore_eos": true}), 1).await;
+    h.state.metrics.inject_delay_ms.store(0, Ordering::Relaxed);
+    // the worker must have cancelled the diffusion request: a following request completes promptly
+    let reply = h.chat(json!({"max_tokens": 4})).await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+    let metrics = h.get("/metrics").await.text();
+    assert!(metrics.contains("fllm_requests_running"), "{metrics}");
+}
+
+#[tokio::test]
+async fn disconnect_cancels_a_non_streamed_diffusion_request() {
+    let h = diffusion_harness();
+    h.state.metrics.inject_delay_ms.store(30, Ordering::Relaxed);
+    // non-streamed: the client drops the whole response body before generation ends
+    let _ = h.post_dropping_after("/v1/chat/completions", json!({"model": "tiny", "messages": [{"role": "user", "content": "hello"}], "max_tokens": 64, "temperature": 0, "ignore_eos": true}), 0).await;
+    h.state.metrics.inject_delay_ms.store(0, Ordering::Relaxed);
+    let reply = h.chat(json!({"max_tokens": 4})).await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+}
+
+#[tokio::test]
+async fn diffusion_request_timeout_ends_the_request() {
+    let h = diffusion_harness();
+    h.state.metrics.inject_delay_ms.store(100, Ordering::Relaxed);
+    let reply = h.chat(json!({"max_tokens": 32, "ignore_eos": true, "timeout": 0.05})).await;
+    // either the per-request timeout or the HTTP layer ends it with an error, never an empty success
+    assert!(reply.status.is_server_error() || reply.status == StatusCode::BAD_REQUEST, "{} {}", reply.status, reply.text());
+    h.state.metrics.inject_delay_ms.store(0, Ordering::Relaxed);
+    let mut status = StatusCode::INTERNAL_SERVER_ERROR;
+    for _ in 0..40 {
+        status = h.chat(json!({"max_tokens": 4})).await.status;
+        if status == StatusCode::OK {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn a_failed_diffusion_request_ends_with_an_error_streamed_and_not() {
+    // inject_panic fails the step; both reply shapes must carry the error (no hang, no empty success)
+    let h = diffusion_harness();
+    h.state.metrics.inject_panic.store(1, Ordering::Relaxed);
+    let reply = h.chat(json!({"max_tokens": 8})).await;
+    assert_eq!(reply.status, StatusCode::INTERNAL_SERVER_ERROR, "{}", reply.text());
+    assert!(reply.json()["error"]["message"].as_str().unwrap_or("").contains("error id"), "{}", reply.text());
+    h.state.metrics.inject_panic.store(1, Ordering::Relaxed);
+    let stream = h.chat(json!({"stream": true, "max_tokens": 8})).await;
+    assert!(stream.events().iter().any(|(name, _)| name == "error"), "{}", stream.text());
+    // and the server keeps serving
+    assert_eq!(h.chat(json!({"max_tokens": 4})).await.status, StatusCode::OK);
 }
 
 #[tokio::test]

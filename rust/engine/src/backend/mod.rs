@@ -1793,6 +1793,14 @@ pub trait Stream: Send {
         Err(BackendError::UnsupportedOperation("argmax_rows".into()))
     }
 
+    /// Greedy choice with its plain-softmax probability: for each of `rows` rows of `vocab` f32 logits, the index of the
+    /// largest value (first index on a tie, NaN never wins) and that value softmaxed over the row, 0 when the row holds
+    /// a NaN. The f32 sum is reduced in the order of the backend, so the probability can differ in the last bits
+    /// between backends. Backends without it return `UnsupportedOperation` and the caller downloads the logits instead.
+    fn argmax_prob_rows(&mut self, _logits: &DeviceBuffer, _rows: usize, _vocab: usize) -> Result<Vec<(i32, f32)>, BackendError> {
+        Err(BackendError::UnsupportedOperation("argmax_prob_rows".into()))
+    }
+
     /// The whole sampler on the device for `batch.rows.len()` rows of `vocab` f32 logits (see `SampleRowParams`). The logits buffer is
     /// left unchanged. Backends without it return `UnsupportedOperation` (`BackendCapabilities::sample_on_device` says which).
     fn sample_rows(&mut self, _logits: &DeviceBuffer, _vocab: usize, _batch: &SampleBatch) -> Result<SampleOutput, BackendError> {
@@ -3969,6 +3977,38 @@ pub trait Stream: Send {
         layer_idx: usize,
         params: &AttentionParams,
     ) -> Result<(), BackendError>;
+
+    /// Attention with a visible length per row: row `r` reads the first `visible_lengths[r]` key
+    /// positions of its sequence through block table row `r` (`visible_lengths[r] > lengths[r]`
+    /// inside a diffusion block, `<= lengths[r]` for image tokens, which attend backwards only).
+    /// `attention_paged` needs only a key count per row, so the default runs it with the visible
+    /// lengths; that covers every backend whose paged planners take any lengths (CPU, CUDA, Vulkan,
+    /// Metal, wgpu, SYCL). ALiBi refuses instead: its offset depends on the row's own position
+    /// (`lengths[r] - 1`), which the visible count alone cannot express.
+    #[allow(clippy::too_many_arguments)]
+    fn attention_block(
+        &mut self,
+        out: &mut DeviceBuffer,
+        q: &DeviceBuffer,
+        kv: &DeviceKvCache,
+        block_tables: &[i64],
+        _lengths: &[i64],
+        visible_lengths: &[i64],
+        layer_idx: usize,
+        params: &AttentionParams,
+    ) -> Result<(), BackendError> {
+        if params.alibi_slopes.is_some() {
+            return Err(BackendError::UnsupportedOperation(
+                "visible-length attention with ALiBi is not implemented: the ALiBi offset depends on the row position, not only on the number of visible keys".into(),
+            ));
+        }
+        if visible_lengths.len() != _lengths.len() {
+            return Err(BackendError::InvalidShape(
+                "visible-length attention: visible lengths must match the rows".into(),
+            ));
+        }
+        self.attention_paged(out, q, kv, block_tables, visible_lengths, layer_idx, params)
+    }
 
     /// Store row `r` of `k` (`kv_heads x head_dim` f32) and `v` (`kv_heads x value_dim` f32)
     /// into cache slot `slots[r]` of layer `layer_idx`, encoded as the cache's `kv_kind`.

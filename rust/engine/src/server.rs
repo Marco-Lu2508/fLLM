@@ -140,6 +140,15 @@ struct AppState {
     pub(in crate::server) video_cache: Arc<std::sync::Mutex<crate::video_gen::VideoEngineCache>>,
     /// Live per-step progress and cancel handle for `/v1/videos/generations`.
     pub(in crate::server) video_job: Arc<api::media::VideoJobTracker>,
+    /// Block-diffusion settings of the loaded model (None: ordinary causal model).
+    diffusion: Option<crate::diffusion_lm::DiffusionConfig>,
+    /// Block-diffusion stop-string decoder over this state's tokenizer, built on first use: the
+    /// tokenizer is parsed once at startup, so a diffusion request never rebuilds it.
+    diffusion_stop_decode: std::sync::OnceLock<std::sync::Arc<dyn crate::diffusion_lm::generate::StopDecode>>,
+    /// Block-diffusion start defaults (`--diffusion-mode` and friends).
+    diffusion_mode: Option<crate::diffusion_lm::DiffusionMode>,
+    diffusion_max_passes: Option<usize>,
+    diffusion_threshold: Option<f32>,
     /// Directory of slot save/restore/erase (`--slot-save-path`), shared with the runtime.
     slot_save_path: Option<std::path::PathBuf>,
     /// The model has recurrent layers: only then are the share/boundary checkpoint hints computed (they are useless otherwise,
@@ -164,6 +173,21 @@ enum WorkerCommand {
         images: Box<ImageOverrides>,
         /// Set for a beam search (`use_beam_search`): the request is run by `submit_beam` instead of the sampler.
         beam: Option<Box<crate::beam::BeamParams>>,
+        output: GenerationTx,
+    },
+    /// A block-diffusion request (diffusion mode only; autoregressive requests take the ordinary Submit path).
+    SubmitDiffusion {
+        request_id: String,
+        prompt: Vec<i64>,
+        max_tokens: usize,
+        sampling: Box<crate::sampling::SamplingParams>,
+        stop_strings: Vec<String>,
+        /// The state's cached stop-string decoder (only set when `stop_strings` is non-empty).
+        stop_decode: Option<std::sync::Arc<dyn crate::diffusion_lm::generate::StopDecode>>,
+        req: Box<crate::diffusion_lm::DiffusionRequest>,
+        features: Vec<(bool, String)>,
+        /// `cache_salt` of the request (0: none), for the prefix-cache chain.
+        prefix_salt: u64,
         output: GenerationTx,
     },
     Embed {
@@ -303,6 +327,10 @@ impl GenerationRx {
                     }
                     if token.request_finished {
                         self.observation.finish(token.finish_reason.unwrap_or("stop"));
+                        if let Some(stats) = &token.diffusion_stats {
+                            self.observation.diffusion_passes = stats.passes;
+                            self.observation.diffusion_committed = stats.committed_tokens;
+                        }
                     }
                 }
                 Some(event)
@@ -443,6 +471,8 @@ impl ReasoningRx {
                         finish_reason: None,
                         logprobs: None,
                         request_finished: false,
+                        diffusion_stats: None,
+                        timed_out: false,
                         ..event.clone()
                     });
                 }
@@ -471,6 +501,11 @@ pub struct ServerConfig {
     pub reasoning_parser: Option<String>,
     /// Jump-forward decoding of grammar-constrained requests (`--no-jump-forward`, `FLLM_JUMP_FORWARD=off`).
     pub jump_forward: bool,
+    /// Block-diffusion start defaults (`--diffusion-mode`, `--diffusion-max-passes`, `--diffusion-threshold`):
+    /// a request field wins over them, the model defaults win over both being absent.
+    pub diffusion_mode: Option<crate::diffusion_lm::DiffusionMode>,
+    pub diffusion_max_passes: Option<usize>,
+    pub diffusion_threshold: Option<f32>,
     /// Directory of `POST /slots/{id}` save/restore/erase (`--slot-save-path`); `None`: the actions answer that they are off.
     pub slot_save_path: Option<std::path::PathBuf>,
 }
@@ -505,6 +540,7 @@ fn build(runtime: &InferenceRuntime, tokenizer: TokenizerBundle, config: ServerC
     let tool_chat_template = normalize_chat_template(runtime.model.tool_chat_template());
     let max_context = runtime.model.max_context();
     let model_arch = runtime.model.model_arch().to_owned();
+    let diffusion_cfg = runtime.diffusion_config().cloned();
     let hidden_size = runtime.model.hidden_size();
     let max_sequences = runtime.model.max_sequences();
     let queue = config.http.max_queue.unwrap_or(8 * max_sequences);
@@ -631,6 +667,11 @@ fn build(runtime: &InferenceRuntime, tokenizer: TokenizerBundle, config: ServerC
             crate::video_gen::VideoEngineCache::from_runtime_backend(runtime.accelerator_backend()),
         )),
         video_job: Arc::new(api::media::VideoJobTracker::default()),
+        diffusion: diffusion_cfg,
+        diffusion_stop_decode: std::sync::OnceLock::new(),
+        diffusion_mode: config.diffusion_mode,
+        diffusion_max_passes: config.diffusion_max_passes,
+        diffusion_threshold: config.diffusion_threshold,
         slot_save_path: config.slot_save_path.clone(),
         stateful: runtime.model.is_stateful(),
         telemetry_sampler: crate::live_telemetry::sampler(),
@@ -1079,6 +1120,8 @@ fn run_worker_loop(
                 let _ = output.send(Err("the request exceeded its timeout".to_owned()));
             }
         }
+        // Diffusion timeouts already rode their `timed_out` finish events to the reply path (408);
+        // their outputs were removed by the step loop above, so nothing remains to send here.
         if runtime.active_requests() == 0 {
             // wake once a second while idle so that /ready can tell an idle worker from a stuck one
             match rx.recv_timeout(std::time::Duration::from_secs(1)) {
@@ -1227,6 +1270,12 @@ fn run_worker_loop(
                         let _ = output.send(Err(error));
                     }
                 }
+                // a diffusion request that failed mid-round: it gets its own error, the others keep running
+                for (request_id, error) in runtime.take_diffusion_failures() {
+                    if let Some(output) = outputs.remove(&request_id) {
+                        let _ = output.send(Err(error));
+                    }
+                }
                 // finished beam searches hand out their hypotheses as fast as the output channel takes them
                 let mut waiting_for_room = false;
                 for request_id in runtime.beam_outbox_requests() {
@@ -1277,6 +1326,42 @@ fn run_worker_loop(
         }
     }
     Ok(())
+}
+
+/// Admit one diffusion request on the worker thread: build its request settings from the full sampling
+/// parameters (temperature, top-k, top-p, seed, timeout), refuse what diffusion cannot honour, and record
+/// the stop strings (with the state's cached stop decoder) on the job so generation cuts text there.
+/// `n > 1` is refused here with its reason (the diffusion loop generates one choice).
+#[allow(clippy::too_many_arguments)]
+fn submit_diffusion_now(
+    runtime: &mut InferenceRuntime,
+    stop_decode: &std::sync::Arc<dyn crate::diffusion_lm::generate::StopDecode>,
+    request_id: String,
+    prompt: Vec<i64>,
+    max_tokens: usize,
+    sampling: &crate::sampling::SamplingParams,
+    stop_strings: Vec<String>,
+    req: &crate::diffusion_lm::DiffusionRequest,
+    features: &[(bool, &str)],
+    prefix_salt: u64,
+) -> Result<i64, String> {
+    if sampling.choices > 1 {
+        return Err(match runtime.diffusion_config().map(|c| c.family) {
+            Some("nemotron") => "n > 1 is not supported in diffusion mode (one choice per request); use n=1 or diffusion_mode=autoregressive".to_string(),
+            _ => "n > 1 is not supported in diffusion mode (one choice per request); use n=1".to_string(),
+        });
+    }
+    let mut req = *req;
+    req.top_k = sampling.top_k;
+    req.top_p = sampling.top_p as f32;
+    let sid = runtime.submit_diffusion(request_id, prompt, max_tokens, sampling.temperature as f32, sampling.seed, sampling.timeout_secs, &req, features, prefix_salt)?;
+    if let Some(sessions) = runtime.diffusion.as_mut() {
+        if let Some(session) = sessions.queue.iter_mut().find(|s| s.job.sid == sid) {
+            session.job.stop_strings = stop_strings;
+            session.job.stop_tokenizer = Some(std::sync::Arc::clone(stop_decode));
+        }
+    }
+    Ok(sid)
 }
 
 fn accept_command(
@@ -1357,6 +1442,40 @@ fn accept_command(
             let result = catch_unwind(AssertUnwindSafe(|| runtime.pin_prefix(&tokens, pin)))
                 .unwrap_or_else(|payload| Err(record_panic(metrics, "pinning a prefix", payload.as_ref())));
             let _ = output.send(result);
+        }
+        WorkerCommand::SubmitDiffusion {
+            request_id,
+            prompt,
+            max_tokens,
+            sampling,
+            stop_strings,
+            stop_decode,
+            req,
+            features,
+            prefix_salt,
+            output,
+        } => {
+            metrics.observability.queue_time(output.submitted.elapsed().as_secs_f64());
+            let admitted = catch_unwind(AssertUnwindSafe(|| -> Result<(), String> {
+                let features: Vec<(bool, &str)> = features.iter().map(|(on, name)| (*on, name.as_str())).collect();
+                // Without stop strings no decoder is attached (apply_stop_strings returns early anyway).
+                let fallback: std::sync::Arc<dyn crate::diffusion_lm::generate::StopDecode> =
+                    stop_decode.unwrap_or_else(|| std::sync::Arc::new(crate::diffusion_lm::runtime_hook::NoStopDecode));
+                submit_diffusion_now(runtime, &fallback, request_id.clone(), prompt, max_tokens, &sampling, stop_strings, &req, &features, prefix_salt)
+                    .map(|_| ())
+            }));
+            match admitted {
+                Ok(Ok(())) => {
+                    outputs.insert(request_id, output);
+                }
+                Ok(Err(error)) => {
+                    let _ = output.send(Err(error));
+                }
+                Err(payload) => {
+                    let message = record_panic(metrics, "starting a diffusion request", payload.as_ref());
+                    let _ = output.send(Err(message));
+                }
+            }
         }
         WorkerCommand::Submit {
             request_id,
@@ -1835,7 +1954,29 @@ async fn health_generate(State(state): State<Arc<AppState>>) -> Response {
     let started = Instant::now();
     let seq = state.next_request.fetch_add(1, Ordering::Relaxed);
     let req_id = format!("health-{seq}");
-    let mut rx = match submit_request(
+    // A diffusion model answers its one-token probe through the diffusion loop (the route it
+    // documents); an ordinary model through the scheduler. Either path proves the worker runs.
+    let probe = if let Some(cfg) = state.diffusion.as_ref() {
+        let mut req = crate::diffusion_lm::DiffusionRequest::default();
+        if req.mode.is_none() {
+            req.mode = state.diffusion_mode;
+        }
+        if req.max_passes.is_none() {
+            req.max_passes = state.diffusion_max_passes;
+        }
+        if req.threshold.is_none() {
+            req.threshold = state.diffusion_threshold;
+        }
+        let (mode, _, _) = req.resolved(cfg);
+        if mode == crate::diffusion_lm::DiffusionMode::Autoregressive {
+            Admission::ordinary()
+        } else {
+            Admission { diffusion: Some((req, Vec::new())), stop_strings: Vec::new(), autoregressive: false }
+        }
+    } else {
+        Admission::ordinary()
+    };
+    let mut rx = match submit_request_admitted(
         &state,
         &req_id,
         prompt,
@@ -1845,6 +1986,7 @@ async fn health_generate(State(state): State<Arc<AppState>>) -> Response {
         ImageOverrides::default(),
         0,
         None,
+        probe,
     ) {
         Ok(rx) => rx,
         Err(response) => return response,
@@ -3273,6 +3415,228 @@ fn truncate_prompt(
     Ok(true)
 }
 
+/// Diffusion settings of a request: `diffusion_mode`, `diffusion_max_passes`, `diffusion_threshold`.
+fn diffusion_request_of(body: &Value) -> Result<crate::diffusion_lm::DiffusionRequest, String> {
+    let mut req = crate::diffusion_lm::DiffusionRequest::default();
+    if let Some(v) = body.get("diffusion_mode") {
+        let name = v.as_str().ok_or("diffusion_mode must be a string")?;
+        req.mode = Some(
+            crate::diffusion_lm::DiffusionMode::parse(name)
+                .ok_or_else(|| format!("diffusion_mode {name:?} must be autoregressive, diffusion or self_speculation"))?,
+        );
+    }
+    if let Some(v) = body.get("diffusion_max_passes") {
+        // 0 is refused, not a silent "model default": a pass count of zero cannot denoise anything.
+        let passes = v.as_u64().filter(|n| *n >= 1).ok_or("diffusion_max_passes must be a positive integer (at least 1)")? as usize;
+        req.max_passes = Some(passes);
+    }
+    if let Some(v) = body.get("diffusion_threshold") {
+        req.threshold = Some(v.as_f64().ok_or("diffusion_threshold must be a number")? as f32);
+    }
+    Ok(req)
+}
+
+/// Resolve the diffusion admission of one request from its body (the request fields win over the
+/// start defaults). `None` for an ordinary model. Callers on every generation route use this so the
+/// decision is made identically everywhere; `submit_request_admitted` then runs or refuses it.
+fn resolve_diffusion_admission(
+    state: &AppState,
+    body: &Value,
+    sampling: &crate::sampling::SamplingParams,
+    stop_strings: &[String],
+    has_constraint: bool,
+    has_images: bool,
+    beam: bool,
+) -> Result<Option<Admission>, String> {
+    let Some(cfg) = state.diffusion.as_ref() else {
+        return Ok(None);
+    };
+    if has_images {
+        return Err(cfg.refuses_images().to_string());
+    }
+    let mut req = diffusion_request_of(body)?;
+    if req.mode.is_none() {
+        req.mode = state.diffusion_mode;
+    }
+    if req.max_passes.is_none() {
+        req.max_passes = state.diffusion_max_passes;
+    }
+    if req.threshold.is_none() {
+        req.threshold = state.diffusion_threshold;
+    }
+    crate::diffusion_lm::generate::refuse_unsupported(cfg, &req, &[])?;
+    let (mode, _, _) = req.resolved(cfg);
+    if mode == crate::diffusion_lm::DiffusionMode::Autoregressive {
+        return Ok(Some(Admission { diffusion: None, stop_strings: Vec::new(), autoregressive: true }));
+    }
+    let features = diffusion_features(body, sampling, mode, has_constraint, has_images, beam);
+    if let Some((_, name)) = features.iter().find(|(on, _)| *on) {
+        return Err(diffusion_refusal(cfg, name));
+    }
+    Ok(Some(Admission { diffusion: Some((req, features)), stop_strings: stop_strings.to_vec(), autoregressive: false }))
+}
+
+/// Capabilities a diffusion request asked for that block diffusion cannot honour, as (asked, name)
+/// pairs for the runtime refusal. This is the complete list of what the ordinary path would have
+/// read for this request, marked by what diffusion does with it:
+///
+/// refused (the block loop cannot honour them): grammar constraints and forced tool calls,
+/// logprobs (including `prompt_logprobs` and `echo` with logprobs), a draft model, beam search
+/// and `best_of`, penalties and DRY/mirostat/min-p/typical-p (they need a per-token history the
+/// block loop does not keep), logit bias, allowed/bad token lists, `min_tokens`, `ignore_eos`,
+/// stop token ids (the job stops on eos and stop strings only), a slot hint, the decision-head
+/// read tokens, and image input (checked by the caller).
+///
+/// honoured: temperature, top-k, top-p (per position, see `sampler::filtered_probs`), seed,
+/// `stop` strings (cut in the job), `max_tokens`, stream, usage, `cache_salt` (prefix-cache chain).
+///
+/// without effect on the text (presentation or admission only): `priority`, `timeout` (enforced
+/// like the scheduler deadlines), `speculative`, `logprobs_processed` (meaningless
+/// without logprobs), `echo` without logprobs (the echo text is prepended by the reply path).
+fn diffusion_features(body: &Value, sampling: &crate::sampling::SamplingParams, mode: crate::diffusion_lm::DiffusionMode, has_constraint: bool, has_images: bool, beam: bool) -> Vec<(bool, String)> {
+    let grammar = has_constraint
+        || body.get("response_format").is_some_and(|v| !v.is_null() && v["type"] != "text");
+    let diffusion = mode != crate::diffusion_lm::DiffusionMode::Autoregressive;
+    let prompt_logprobs = body.get("prompt_logprobs").is_some_and(|v| !v.is_null())
+        || matches!(body.get("echo_prompt"), Some(v) if !v.is_null() && v.as_bool() != Some(false));
+    let echo_with_logprobs = sampling.logprobs.is_some()
+        && body.get("echo").and_then(Value::as_bool).unwrap_or(false);
+    // Any declared tools refuse in diffusion mode: the block loop has no tool-call parser, so a call
+    // would come back as ordinary content text (what the probe saw). Tool calls already ride the
+    // ordinary path on Nemotron-autoregressive (the grammar feature above covers forced calls there).
+    // An empty list declares nothing; several clients always send one.
+    let tools = ["tools", "functions"].iter().any(|key| body.get(*key).is_some_and(|v| !v.is_null() && v.as_array().is_none_or(|list| !list.is_empty())));
+    // `n` and `best_of` from the request body itself: `sampling.choices` is set from `best_of` on the
+    // OpenAI path, but other routes never read those fields into SamplingParams, so the body is the
+    // only place that sees them everywhere. The refusal names the field the client sent (a `best_of`
+    // request must not be told the problem is `logprobs`, which only the internal ranking enables).
+    let n_body = body.get("n").and_then(Value::as_u64).unwrap_or(1);
+    let best_of_body = body.get("best_of").and_then(Value::as_u64).unwrap_or(1);
+    let choices_from_body = if body.get("best_of").is_some() && best_of_body > 1 {
+        "best_of".to_string()
+    } else if n_body > 1 || sampling.choices > 1 {
+        "n".to_string()
+    } else {
+        String::new()
+    };
+    // Route spellings of logprobs that never reach SamplingParams.logprobs: SGLang `return_logprob`,
+    // TGI `details` with top-logprobs, llama.cpp `n_probs`. Each is refused here instead of silently
+    // answered without log probabilities; the OpenAI route already refuses `logprobs` itself.
+    let route_logprobs = body.get("return_logprob").and_then(Value::as_bool).unwrap_or(false)
+        || body.get("return_logprobs").and_then(Value::as_bool).unwrap_or(false)
+        || body.get("n_probs").and_then(Value::as_i64).is_some_and(|n| n > 0)
+        || body.get("logprobs").is_some_and(|v| !v.is_null() && v != &Value::Bool(false));
+    vec![
+        (grammar, "grammar-constrained output".into()),
+        (!choices_from_body.is_empty(), format!("{choices_from_body} > 1 (one choice per request in diffusion mode)")),
+        (sampling.logprobs.is_some() || route_logprobs, "logprobs".into()),
+        (prompt_logprobs, "prompt_logprobs".into()),
+        (echo_with_logprobs, "echo with logprobs".into()),
+        (tools, "tools (tool calls come back as ordinary content text in diffusion mode)".into()),
+        (body.get("draft_model").is_some_and(|v| !v.is_null()), "a draft model".into()),
+        (beam, "beam search (use_beam_search)".into()),
+        (diffusion && sampling.repetition_penalty != 1.0, "repetition_penalty".into()),
+        (diffusion && sampling.presence_penalty != 0.0, "presence_penalty".into()),
+        (diffusion && sampling.frequency_penalty != 0.0, "frequency_penalty".into()),
+        (diffusion && sampling.mirostat != 0, "mirostat sampling".into()),
+        (diffusion && sampling.dry_multiplier != 0.0, "DRY sampling".into()),
+        (diffusion && (sampling.min_p > 0.0 || sampling.typical_p < 1.0), "min_p/typical_p sampling".into()),
+        (diffusion && !sampling.logit_bias.is_empty(), "logit_bias".into()),
+        (diffusion && !sampling.allowed_token_ids.is_empty(), "allowed_token_ids".into()),
+        (diffusion && !sampling.bad_word_ids.is_empty(), "bad_words".into()),
+        (diffusion && sampling.min_tokens > 0, "min_tokens".into()),
+        (diffusion && sampling.ignore_eos, "ignore_eos".into()),
+        (diffusion && !sampling.stop_token_ids.is_empty(), "stop_token_ids".into()),
+        (diffusion && sampling.slot_hint.is_some(), "id_slot".into()),
+        (diffusion && !sampling.read_tokens.is_empty(), "decision-head read tokens".into()),
+        (has_images, "image input".into()),
+    ]
+}
+
+/// The refusal sentence for a diffusion feature, naming the mode that could honour it when one exists.
+pub(crate) fn diffusion_refusal(cfg: &crate::diffusion_lm::DiffusionConfig, name: &str) -> String {
+    if cfg.family == "nemotron" {
+        format!("block diffusion ({}) cannot honour {name}; use diffusion_mode=autoregressive or drop the setting", cfg.family)
+    } else {
+        format!("block diffusion ({}) cannot honour {name}; drop the setting", cfg.family)
+    }
+}
+
+
+
+/// Submit a diffusion request to the worker; the reply path is the ordinary OpenAI one (streaming sends the
+/// finished blocks as they commit).
+#[allow(clippy::too_many_arguments, clippy::result_large_err)]
+fn submit_diffusion_request(
+    state: &AppState,
+    request_id: &str,
+    prompt: Vec<i64>,
+    max_tokens: usize,
+    sampling: &crate::sampling::SamplingParams,
+    stop_strings: Vec<String>,
+    req: &crate::diffusion_lm::DiffusionRequest,
+    features: &[(bool, String)],
+    prefix_salt: u64,
+) -> Result<GenerationRx, Response> {
+    if prompt.is_empty() {
+        return Err(api_error(StatusCode::BAD_REQUEST, "prompt must encode to at least one token"));
+    }
+    if prompt.len().saturating_add(max_tokens) > state.max_context {
+        return Err(context_length_error(state.max_context, prompt.len(), max_tokens));
+    }
+    if prompt.iter().any(|id| *id < 0 || (*id as usize) >= state.tokenizer.vocab_size()) {
+        return Err(api_error(StatusCode::BAD_REQUEST, "prompt token IDs are outside the model vocabulary"));
+    }
+    // The stop decoder wraps the state's tokenizer (parsed once at startup) and is built lazily,
+    // only for requests that carry stop strings.
+    let stop_decode = if stop_strings.iter().any(|w| !w.is_empty()) {
+        Some(state.diffusion_stop_decode.get_or_init(|| {
+            std::sync::Arc::new(crate::diffusion_lm::runtime_hook::RuntimeStopDecode::new(state.tokenizer.clone()))
+                as std::sync::Arc<dyn crate::diffusion_lm::generate::StopDecode>
+        }).clone())
+    } else {
+        None
+    };
+    let permit = state
+        .admission
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| queue_full(state))?;
+    let (tx, rx) = tokio_mpsc::channel(256);
+    let observation = state.metrics.observability.generation();
+    let error = Arc::new(std::sync::Mutex::new(None));
+    state.metrics.observability.queue();
+    state
+        .worker
+        .send(WorkerCommand::SubmitDiffusion {
+            request_id: request_id.into(),
+            prompt,
+            max_tokens,
+            sampling: Box::new(sampling.clone()),
+            stop_strings,
+            stop_decode,
+            req: Box::new(*req),
+            features: features.to_vec(),
+            prefix_salt,
+            output: GenerationTx {
+                inner: tx,
+                error: error.clone(),
+                submitted: Instant::now(),
+            },
+        })
+        .map_err(|_| {
+            state.metrics.observability.dequeue();
+            api_error(StatusCode::SERVICE_UNAVAILABLE, "model worker unavailable")
+        })?;
+    Ok(GenerationRx {
+        observation,
+        inner: rx,
+        error,
+        _permit: permit,
+        caller: security::current_caller(),
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn openai_generate(
     state: Arc<AppState>,
@@ -3664,11 +4028,28 @@ async fn openai_generate_pp(
         }
         params
     });
+    // Block-diffusion models: resolve the diffusion admission here (the one place that owns the
+    // request body), then hand it to submit_request_admitted, which decides the path. Image input
+    // is refused for every diffusion family in fLLM. The feature refusal is named here as well as
+    // in submit_request_admitted, so the 400 lands before any admission permit is spent.
+    let diffusion_admission = match resolve_diffusion_admission(&state, &body, &sampling, &stop_strings, constraint.is_some(), !images.is_empty(), beam.is_some()) {
+        Ok(Some(admission)) => {
+            if let Some(cfg) = state.diffusion.as_ref() {
+                let refused = admission.diffusion.as_ref().and_then(|(_, features)| features.iter().find(|(on, _)| *on).map(|(_, name)| name.clone()));
+                if let Some(name) = refused {
+                    return api_error(StatusCode::BAD_REQUEST, &diffusion_refusal(cfg, &name));
+                }
+            }
+            admission
+        }
+        Ok(None) => Admission::ordinary(),
+        Err(error) => return api_error(StatusCode::BAD_REQUEST, &error),
+    };
     let replayed = replay.is_some();
     let mut rx = match replay {
         Some(events) => ReasoningRx::replayed(events),
         None => {
-            let rx = match submit_request(
+            let rx = match submit_request_admitted(
                 &state,
                 &request_id,
                 prompt.clone(),
@@ -3678,6 +4059,7 @@ async fn openai_generate_pp(
                 images,
                 cache_salt_of(&body),
                 beam,
+                diffusion_admission,
             ) {
                 Ok(rx) => rx,
                 Err(response) => return response,
@@ -3715,6 +4097,39 @@ async fn openai_generate_pp(
             while let Some(message) = rx.recv().await {
                 match message {
                     Ok(event) => {
+                        // The tokenless finish event of an empty failed/finished diffusion request:
+                        // an error ends the stream with an error event, a clean finish ends it below
+                        // through the finished branch (nothing to decode for token -1).
+                        if event.token_id < 0 {
+                            if event.timed_out {
+                                yield Ok::<Event, Infallible>(Event::default().event("error").data(json!({"error":json!({"message":"the request exceeded its timeout","type":"invalid_request_error","code":"request_timeout"})}).to_string()));
+                                return;
+                            }
+                            if event.finish_reason == Some("error") {
+                                yield Ok::<Event, Infallible>(Event::default().event("error").data(json!({"error":"the diffusion request failed during generation"}).to_string()));
+                                return;
+                            }
+                            if event.request_finished {
+                                // fall through with an empty decode: mark finished via a synthetic path
+                                let choice_index = event.choice_index;
+                                if choice_index < choice_states.len() {
+                                    choice_states[choice_index].done = true;
+                                    choice_states[choice_index].reason = event.finish_reason.unwrap_or("stop");
+                                }
+                                if choice_states.iter().all(|c| c.done) {
+                                    if include_usage {
+                                        let completion = choice_states.iter().map(|c| c.ids.len()).sum();
+                                        let cached = choice_states.iter().map(|c| c.cached_tokens).max().unwrap_or(0);
+                                        let reasoning_count = choice_states.iter().map(|c| c.reasoning_tokens).sum();
+                                        let usage_chunk = json!({"id":request_id,"object":if is_chat {"chat.completion.chunk"} else {"text_completion"},"created":created,"model":model,"choices":[],"usage":openai_usage(prompt.len(), completion, cached, reasoning_count)});
+                                        yield Ok::<Event, Infallible>(Event::default().data(usage_chunk.to_string()));
+                                    }
+                                    yield Ok::<Event, Infallible>(Event::default().data("[DONE]"));
+                                    return;
+                                }
+                            }
+                            continue;
+                        }
                         let choice_index = event.choice_index;
                         if choice_index >= choice_states.len() {
                             yield Ok::<Event, Infallible>(Event::default().event("error").data(json!({"error":"invalid runtime choice index"}).to_string())); return;
@@ -3789,7 +4204,15 @@ async fn openai_generate_pp(
                             } else {
                                 json!({"index":choice_index,"text":"","finish_reason":reason,"logprobs":null})
                             };
-                            let final_obj = json!({"id":request_id,"object":if is_chat {"chat.completion.chunk"} else {"text_completion"},"created":created,"model":model,"service_tier":service_tier,"choices":[choice],"usage":u,"timings":rx.timings(prompt.len())});
+                            let mut timings = rx.timings(prompt.len());
+                            if let Some(stats) = &event.diffusion_stats {
+                                if crate::diffusion_lm::generate::trace_enabled() && !stats.trace.is_empty() {
+                                    if let Some(obj) = timings.as_object_mut() {
+                                        obj.insert("diffusion_trace".into(), Value::Array(stats.trace.iter().map(|(pass, toks, confs)| json!([pass, toks, confs])).collect()));
+                                    }
+                                }
+                            }
+                            let final_obj = json!({"id":request_id,"object":if is_chat {"chat.completion.chunk"} else {"text_completion"},"created":created,"model":model,"service_tier":service_tier,"choices":[choice],"usage":u,"timings":timings});
                             yield Ok::<Event, Infallible>(Event::default().data(final_obj.to_string()));
                             current.done = true;
                             current.reason = reason;
@@ -3826,11 +4249,36 @@ async fn openai_generate_pp(
         let mut choice_states = (0..if use_beam_search { n } else { best_of })
             .map(|_| OpenaiChoice::new(&stop_strings))
             .collect::<Vec<_>>();
+        let mut diffusion_trace: Option<Value> = None;
         while let Some(message) = rx.recv().await {
             let event = match message {
                 Ok(event) => event,
                 Err(error) => return generation_error(&error),
             };
+            if event.token_id < 0 {
+                // A finished-or-failed diffusion request that produced no token (see emit_chunk):
+                // its finish event ends the reply instead of a fabricated token 0.
+                if event.timed_out {
+                    return generation_error("the request exceeded its timeout");
+                }
+                if event.finish_reason == Some("error") {
+                    return generation_error("the diffusion request failed during generation");
+                }
+                if event.request_finished {
+                    if let Some(stats) = &event.diffusion_stats {
+                        if crate::diffusion_lm::generate::trace_enabled() && !stats.trace.is_empty() {
+                            diffusion_trace = Some(Value::Array(stats.trace.iter().map(|(pass, toks, confs)| json!([pass, toks, confs])).collect()));
+                        }
+                    }
+                    break;
+                }
+                continue;
+            }
+            if let Some(stats) = &event.diffusion_stats {
+                if crate::diffusion_lm::generate::trace_enabled() && !stats.trace.is_empty() {
+                    diffusion_trace = Some(Value::Array(stats.trace.iter().map(|(pass, toks, confs)| json!([pass, toks, confs])).collect()));
+                }
+            }
             let Some(current) = choice_states.get_mut(event.choice_index) else {
                 return api_error(
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -3936,8 +4384,16 @@ async fn openai_generate_pp(
             }
             choices.push(choice);
         }
+        // The diffusion counters rode the finish event into the observation (GenerationRx::recv);
+        // the trace, when recorded, joins them here.
+        let mut timings_value = rx.timings(prompt.len());
+        if let Some(trace) = diffusion_trace {
+            if let Some(obj) = timings_value.as_object_mut() {
+                obj.insert("diffusion_trace".into(), trace);
+            }
+        }
         let mut payload = json!({"id":request_id,"object":if is_chat {"chat.completion"} else {"text_completion"},"created":created,"model":model,"service_tier":service_tier,"choices":choices,
-            "usage":openai_usage(prompt.len(), completion, cached, reasoning_count),"timings":rx.timings(prompt.len())});
+            "usage":openai_usage(prompt.len(), completion, cached, reasoning_count),"timings":timings_value});
         // the slot is named only when the request held one (beam hypotheses and cache replays held none)
         if let Some(slot) = choice_states.first().and_then(|c| c.id_slot) {
             payload["id_slot"] = json!(slot);
@@ -4239,18 +4695,40 @@ async fn sglang_generate(
     };
     let id = state.next_request.fetch_add(1, Ordering::Relaxed);
     let request_id = format!("req_{id:016x}");
-    let mut rx = match submit_constrained(
+    let constraint = match request_constraint(&state, &body) {
+        Ok(c) => c,
+        Err(e) => return api_error(StatusCode::BAD_REQUEST, &e),
+    };
+    // SGLang spells the refused wishes inside `sampling_params` (`n`, `return_logprob`) and at the
+    // top level (`return_logprob`): fold them into the body the admission reads, so the refusal
+    // names the field instead of answering one text without log probabilities.
+    let mut admission_body = body.clone();
+    if admission_body.get("n").is_none() {
+        if let Some(n) = sampling_params.get("n") {
+            admission_body["n"] = n.clone();
+        }
+    }
+    if admission_body.get("return_logprob").is_none() {
+        if let Some(v) = sampling_params.get("return_logprob").or_else(|| sampling_params.get("return_logprobs")) {
+            admission_body["return_logprob"] = v.clone();
+        }
+    }
+    let admission = match resolve_diffusion_admission(&state, &admission_body, &sampling, &stop, constraint.is_some(), false, false) {
+        Ok(Some(admission)) => admission,
+        Ok(None) => Admission::ordinary(),
+        Err(error) => return api_error(StatusCode::BAD_REQUEST, &error),
+    };
+    let mut rx = match submit_request_admitted(
         &state,
         &request_id,
         prompt_ids.clone(),
         max_tokens,
         sampling,
-        match request_constraint(&state, &body) {
-            Ok(c) => c,
-            Err(e) => return api_error(StatusCode::BAD_REQUEST, &e),
-        },
+        constraint,
         ImageOverrides::default(),
         cache_salt_of(&body),
+        None,
+        admission,
     ) {
         Ok(rx) => rx,
         Err(response) => return response,
@@ -4262,6 +4740,20 @@ async fn sglang_generate(
     while let Some(message) = rx.recv().await {
         match message {
             Ok(event) => {
+                if event.token_id < 0 {
+                    // tokenless finish of an empty diffusion request: nothing to decode
+                    if event.timed_out {
+                        return api_error(StatusCode::REQUEST_TIMEOUT, "the request exceeded its timeout");
+                    }
+                    if event.finished {
+                        finish_reason = event.finish_reason.unwrap_or("stop");
+                        if finish_reason == "error" {
+                            return api_error(StatusCode::INTERNAL_SERVER_ERROR, "the diffusion request failed during generation");
+                        }
+                        break;
+                    }
+                    continue;
+                }
                 ids.push(event.token_id as u32);
                 state
                     .metrics
@@ -4590,18 +5082,38 @@ async fn ollama_generate_inner(
         out.insert("done_reason".into(), json!("length"));
         return Json(Value::Object(out)).into_response();
     }
-    let mut rx = match submit_constrained(
+    let constraint = match request_constraint(&state, &body) {
+        Ok(c) => c,
+        Err(e) => return api::ollama_extra::error(StatusCode::BAD_REQUEST, &e),
+    };
+    // Ollama carries the sampling fields under `options`: fold the refused spellings (`logprobs`,
+    // `num_predict` stays a token budget, never a choice count) into the admission body.
+    let mut admission_body = body.clone();
+    if let Some(opts) = body.get("options").and_then(Value::as_object) {
+        for key in ["logprobs", "n", "best_of", "timeout", "seed"] {
+            if admission_body.get(key).is_none() {
+                if let Some(v) = opts.get(key) {
+                    admission_body[key] = v.clone();
+                }
+            }
+        }
+    }
+    let admission = match resolve_diffusion_admission(&state, &admission_body, &sampling, &stop_strings, constraint.is_some(), !images.is_empty(), false) {
+        Ok(Some(admission)) => admission,
+        Ok(None) => Admission::ordinary(),
+        Err(error) => return api::ollama_extra::error(StatusCode::BAD_REQUEST, &error),
+    };
+    let mut rx = match submit_request_admitted(
         &state,
         &request_id,
         prompt.clone(),
         max_tokens,
         sampling,
-        match request_constraint(&state, &body) {
-            Ok(c) => c,
-            Err(e) => return api::ollama_extra::error(StatusCode::BAD_REQUEST, &e),
-        },
+        constraint,
         images,
         cache_salt_of(&body),
+        None,
+        admission,
     ) {
         Ok(rx) => rx,
         Err(response) => return api::ollama_extra::error_from(response).await,
@@ -4618,6 +5130,23 @@ async fn ollama_generate_inner(
             while let Some(message) = rx.recv().await {
                 match message {
                     Ok(event) => {
+                        if event.token_id < 0 {
+                            if event.timed_out {
+                                yield Ok::<Bytes, Infallible>(Bytes::from(format!("{}\n", json!({"error":"the request exceeded its timeout"}))));
+                                return;
+                            }
+                            if event.finished {
+                                let reason = event.finish_reason.unwrap_or("stop");
+                                let done_obj = if is_chat {
+                                    json!({"model":model,"created_at":iso_now(),"message":{"role":"assistant","content":""},"done":true,"total_duration":started.elapsed().as_nanos() as u64,"load_duration":0,"prompt_eval_count":prompt.len(),"eval_count":ids.len(),"done_reason":reason})
+                                } else {
+                                    json!({"model":model,"created_at":iso_now(),"response":"","done":true,"total_duration":started.elapsed().as_nanos() as u64,"load_duration":0,"prompt_eval_count":prompt.len(),"eval_count":ids.len(),"done_reason":reason})
+                                };
+                                yield Ok::<Bytes, Infallible>(Bytes::from(format!("{}\n", done_obj)));
+                                return;
+                            }
+                            continue;
+                        }
                         ids.push(event.token_id as u32);
                         state2.metrics.generated_tokens.fetch_add(1, Ordering::Relaxed);
                         let full = match state2.tokenizer.decode_keeping(&ids, &tool_keep) {
@@ -4678,6 +5207,16 @@ async fn ollama_generate_inner(
         while let Some(message) = rx.recv().await {
             match message {
                 Ok(event) => {
+                    if event.token_id < 0 {
+                        if event.timed_out {
+                            return api::ollama_extra::error(StatusCode::REQUEST_TIMEOUT, "the request exceeded its timeout");
+                        }
+                        if event.finished {
+                            reason = event.finish_reason.unwrap_or("stop");
+                            break;
+                        }
+                        continue;
+                    }
                     ids.push(event.token_id as u32);
                     state
                         .metrics
@@ -4889,7 +5428,6 @@ fn submit_constrained(
     submit_request(state, request_id, prompt, max_tokens, sampling, constraint, images, prefix_salt, None)
 }
 
-/// `submit_constrained`, or a beam search when `beam` is given.
 #[allow(clippy::result_large_err, clippy::too_many_arguments)]
 fn submit_request(
     state: &AppState,
@@ -4901,6 +5439,56 @@ fn submit_request(
     images: ImageOverrides,
     prefix_salt: u64,
     beam: Option<crate::beam::BeamParams>,
+) -> Result<GenerationRx, Response> {
+    submit_request_admitted(state, request_id, prompt, max_tokens, sampling, constraint, images, prefix_salt, beam, Admission::ordinary())
+}
+
+/// What admitted a request into this function: which Submit command it becomes is decided here,
+/// in one place, so no route can bypass the diffusion check.
+struct Admission {
+    /// Diffusion request resolved by the caller (`None` for ordinary and Nemotron-autoregressive requests).
+    diffusion: Option<(crate::diffusion_lm::DiffusionRequest, Vec<(bool, String)>)>,
+    /// Stop strings for the diffusion job (the ordinary path carries them in the reply filter).
+    stop_strings: Vec<String>,
+    /// The caller explicitly resolved `diffusion_mode=autoregressive` for a Nemotron model (only
+    /// the OpenAI path can); such a request takes the ordinary scheduler path by design.
+    autoregressive: bool,
+}
+
+impl Admission {
+    fn ordinary() -> Self {
+        Admission { diffusion: None, stop_strings: Vec::new(), autoregressive: false }
+    }
+}
+
+/// `submit_constrained`, or a beam search when `beam` is given. This is the one place every
+/// generation route passes through (OpenAI chat/completions, Anthropic, Responses, Ollama,
+/// SGLang/TGI, llama.cpp completion/infill via the completions handler, batches via the chat
+/// handler, the decision head, the thinking-budget continuation and the health probe), so the
+/// diffusion decision lives here:
+///
+/// * a diffusion model in diffusion mode goes to `WorkerCommand::SubmitDiffusion` (refusing, with
+///   400, everything the block loop cannot honour: grammar/logprobs/beam/best-of/penalties/...);
+/// * a diffusion model in autoregressive mode (Nemotron only; SDAR is refused by validation)
+///   takes the ordinary scheduler path like any causal model;
+/// * anything else takes the ordinary path unchanged.
+///
+/// The `diffusion` admission is resolved by the caller that owns the request body (it alone can
+/// read `diffusion_mode` and the fields above); callers without a body pass `Admission::ordinary()`
+/// and a diffusion model then refuses them with 400 instead of silently running causal decoding
+/// the docs forbid for it (the health probe excepted: it asks for one token and accepts either path).
+#[allow(clippy::result_large_err, clippy::too_many_arguments)]
+fn submit_request_admitted(
+    state: &AppState,
+    request_id: &str,
+    prompt: Vec<i64>,
+    max_tokens: usize,
+    sampling: crate::sampling::SamplingParams,
+    constraint: Option<llguidance::Matcher>,
+    images: ImageOverrides,
+    prefix_salt: u64,
+    beam: Option<crate::beam::BeamParams>,
+    admission: Admission,
 ) -> Result<GenerationRx, Response> {
     if prompt.is_empty() {
         return Err(api_error(
@@ -4919,6 +5507,33 @@ fn submit_request(
             StatusCode::BAD_REQUEST,
             "prompt token IDs are outside the model vocabulary",
         ));
+    }
+    if let Some(cfg) = state.diffusion.as_ref() {
+        match &admission.diffusion {
+            Some((req, features)) => {
+                if let Err(error) = crate::diffusion_lm::generate::refuse_unsupported(cfg, req, &features.iter().map(|(on, name)| (*on, name.as_str())).collect::<Vec<_>>()) {
+                    return Err(api_error(StatusCode::BAD_REQUEST, &error));
+                }
+                if let Some((_, name)) = features.iter().find(|(on, _)| *on) {
+                    return Err(api_error(StatusCode::BAD_REQUEST, &diffusion_refusal(cfg, name)));
+                }
+                return submit_diffusion_request(state, request_id, prompt, max_tokens, &sampling, admission.stop_strings, req, features, prefix_salt);
+            }
+            None if !admission.autoregressive => {
+                // No diffusion request was resolved for this call and none was explicitly
+                // autoregressive: a route that cannot express diffusion must refuse a diffusion
+                // model with 400 instead of silently running the causal one-token scheduler
+                // (forbidden for SDAR, and not what Nemotron diffusion mode asks for).
+                return Err(api_error(
+                    StatusCode::BAD_REQUEST,
+                    "this route cannot run block diffusion for this model; use /v1/chat/completions or /v1/completions (for Nemotron only, diffusion_mode=autoregressive takes the ordinary path)",
+                ));
+            }
+            None => {
+                // Explicit Nemotron-autoregressive: validation above (in the OpenAI path) refused
+                // AR for every other family; run the ordinary path below.
+            }
+        }
     }
     let permit = state
         .admission
@@ -4975,12 +5590,15 @@ fn submit_request(
 }
 
 /// An error the engine reported for a request it accepted: beam-search refusals are the client's to fix (400) or a matter of
-/// waiting (503); anything else is ours.
+/// waiting (503); anything else is ours. A request that exceeded its own `timeout` is 408, like every
+/// other timeout in this server (the scheduler's deadline answers the same way through its finish event).
 fn generation_error(message: &str) -> Response {
     let status = if message.starts_with(crate::beam::REFUSED) {
         StatusCode::BAD_REQUEST
     } else if message.starts_with(crate::beam::BUSY) {
         StatusCode::SERVICE_UNAVAILABLE
+    } else if message.contains("exceeded its timeout") {
+        StatusCode::REQUEST_TIMEOUT
     } else {
         StatusCode::INTERNAL_SERVER_ERROR
     };

@@ -275,6 +275,7 @@ extern "C" {
     fn fllm_cuda_q8z_supported(rows: c_int, cols: c_int, group: c_int) -> c_int;
     fn fllm_cuda_fp8_marlin_supported(rows: c_int, cols: c_int) -> c_int;
     fn fllm_cuda_argmax(st: *mut RawStream, logits: *const f32, rows: c_int, vocab: c_int, host_out: *mut i32) -> c_int;
+    fn fllm_cuda_argmax_prob(st: *mut RawStream, logits: *const f32, rows: c_int, vocab: c_int, host_ids: *mut i32, host_probs: *mut f32) -> c_int;
     #[allow(clippy::too_many_arguments)]
     fn fllm_cuda_sample(
         st: *mut RawStream,
@@ -6338,6 +6339,27 @@ impl Stream for CudaStream {
         // SAFETY: sizes checked above; `ids` has room for `rows` ints and the call returns after the copy completed.
         check(unsafe { fllm_cuda_argmax(self.raw, dev_ptr(logits)?.cast(), to_c(rows, "rows")?, to_c(vocab, "vocab")?, ids.as_mut_ptr()) })?;
         Ok(ids)
+    }
+
+    fn argmax_prob_rows(&mut self, logits: &DeviceBuffer, rows: usize, vocab: usize) -> Result<Vec<(i32, f32)>, BackendError> {
+        if rows == 0 || vocab == 0 || logits.size < rows * vocab * 4 {
+            return Err(invalid("argmax_prob_rows input smaller than rows x vocab"));
+        }
+        let mut ids = vec![0i32; rows];
+        let mut probs = vec![0.0f32; rows];
+        // SAFETY: sizes checked above; both outputs have room for `rows` values and the call
+        // returns after the copies completed.
+        check(unsafe {
+            fllm_cuda_argmax_prob(
+                self.raw,
+                dev_ptr(logits)?.cast(),
+                to_c(rows, "rows")?,
+                to_c(vocab, "vocab")?,
+                ids.as_mut_ptr(),
+                probs.as_mut_ptr(),
+            )
+        })?;
+        Ok(ids.into_iter().zip(probs).collect())
     }
 
     fn sample_rows(&mut self, logits: &DeviceBuffer, vocab: usize, batch: &SampleBatch) -> Result<SampleOutput, BackendError> {

@@ -397,6 +397,8 @@ struct FllmStream {
     int sms = 0;
     int *argmax_out = nullptr;  // device ids of the last argmax (rows x int)
     size_t argmax_cap = 0;
+    float *argmax_prob_out = nullptr;  // probabilities (cap x float), then ids (cap x int) of the last argmax_prob
+    size_t argmax_prob_cap = 0;
     void *sample_scratch = nullptr;  // parameters, lists and results of the last sample call, and the work copy of the logits
     size_t sample_cap = 0;
     // Results of argmax / sample launches that the host collects later (fllm_cuda_argmax_async, fllm_cuda_sample_async): two slots in pinned memory, each with
@@ -509,6 +511,7 @@ void fllm_cuda_stream_destroy(FllmStream *st) {
     cudaFree(st->q4z_ws);
             st->epoch++;
     cudaFree(st->argmax_out);
+    cudaFree(st->argmax_prob_out);
     cudaFree(st->l1_out);
     for (void *p : st->act_tmp) cudaFree(p);
     cudaFree(st->act_check);
@@ -1503,6 +1506,28 @@ int fllm_cuda_argmax(FllmStream *st, const float *logits, int rows, int vocab, i
     if (int e = fllm_argmax_launch(st->s, logits, rows, vocab, st->argmax_out)) return e;
     CHECK(cudaMemcpyAsync(host_out, st->argmax_out, (size_t)rows * sizeof(int), cudaMemcpyDeviceToHost, st->s), "argmax download");
     CHECK(cudaStreamSynchronize(st->s), "argmax sync");
+    return 0;
+}
+// The index of the largest logit of each row with its plain-softmax probability, copied to
+// `host_ids` (rows ints) and `host_probs` (rows floats): greedy diffusion passes without moving
+// the logits. The device buffer has its own size and is kept between calls.
+int fllm_cuda_argmax_prob(FllmStream *st, const float *logits, int rows, int vocab, int *host_ids, float *host_probs) {
+    PREP(st);
+    if (rows <= 0 || vocab <= 0) return fllm_set_error("argmax_prob: empty input");
+    if ((size_t)rows > st->argmax_prob_cap) {
+        const size_t cap = (size_t)rows * 2 > 1024 ? (size_t)rows * 2 : 1024;
+        CHECK(cudaStreamSynchronize(st->s), "cudaStreamSynchronize");
+        cudaFree(st->argmax_prob_out);
+        st->argmax_prob_out = nullptr;
+        st->argmax_prob_cap = 0;
+        CHECK(cudaMalloc(&st->argmax_prob_out, cap * (sizeof(float) + sizeof(int))), "cudaMalloc(argmax_prob)");
+        st->argmax_prob_cap = cap;
+    }
+    int *ids = reinterpret_cast<int *>(st->argmax_prob_out + st->argmax_prob_cap);
+    if (int e = fllm_argmax_prob_launch(st->s, logits, rows, vocab, ids, st->argmax_prob_out)) return e;
+    CHECK(cudaMemcpyAsync(host_ids, ids, (size_t)rows * sizeof(int), cudaMemcpyDeviceToHost, st->s), "argmax_prob ids download");
+    CHECK(cudaMemcpyAsync(host_probs, st->argmax_prob_out, (size_t)rows * sizeof(float), cudaMemcpyDeviceToHost, st->s), "argmax_prob probs download");
+    CHECK(cudaStreamSynchronize(st->s), "argmax_prob sync");
     return 0;
 }
 // Sampling a batch of rows on the device (sampling.cu). `params` is `rows` FllmSampleRow structs on the host; the lists are host arrays

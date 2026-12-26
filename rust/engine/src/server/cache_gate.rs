@@ -14,7 +14,7 @@ use std::time::Duration;
 
 /// The sampling parameters that change the text. Everything else in the body is either checked separately or is a
 /// presentation detail.
-const SAMPLING_KEYS: [&str; 15] = [
+const SAMPLING_KEYS: [&str; 18] = [
     "temperature",
     "top_p",
     "top_k",
@@ -31,6 +31,9 @@ const SAMPLING_KEYS: [&str; 15] = [
     "seed",
     "n",
     "best_of",
+    "diffusion_mode",
+    "diffusion_max_passes",
+    "diffusion_threshold",
 ];
 
 /// Reads the cache configuration from the environment.
@@ -250,6 +253,8 @@ pub(crate) fn replay(state: &AppState, body: &Value, prompt: &[i64]) -> Option<V
                 id_slot: None,
                 choice_index: 0,
                 request_finished: index == last,
+                diffusion_stats: None,
+                timed_out: false,
             })
             .collect(),
     )

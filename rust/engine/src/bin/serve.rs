@@ -62,7 +62,7 @@ fn usage(error: &str) -> ! {
     if !error.is_empty() {
         eprintln!("{error}");
     }
-    eprintln!("usage: fllm-rs [serve] --model MODEL [--quant TYPE] [--outtype preserve|f16|f32] [--device auto|cpu|cuda|hip|metal|vulkan|dx12|sycl|npu|tpu|BACKEND:N|DEV,DEV,...] [--gpu-memory-utilization 0.90] [--gpu-layers auto|N] [--strict-device] [--expert-cache-mb auto|SIZE|off] [--gpu-expert-cache auto|SIZE|off] [--kv-cache-type TYPE | --kv-cache-dtype TYPE] [--cache-type-k TYPE] [--cache-type-v TYPE] [--speculative off|ngram|draft|dspine|dflash|mtp|medusa|eagle|eagle3|suffix|N] [--speculative-lookup N] [--speculative-window W] [--pin-cores N] [--pool-cores LIST] [--aux-cpus LIST] [--table-io auto|cached|direct|ram] [--expert-io auto|faults|direct|sequential] [--warm-start] [--speculative-model PATH_OR_HF] [--num-speculative-tokens N] [--host 127.0.0.1] [--port 8000] [--ctx auto|N] [--max-seqs 16] [--max-batched-tokens 512] [--threads auto|N] [--tensor-parallel N|auto | --tensor-parallel-size N | -tp N] [--tensor-split 3,1] [--pipeline-parallel-size N | -pp N] [--expert-parallel] [--devices 0,1,..] [--distributed-backend nccl|p2p|local] [--nnodes N --node-rank R --master-addr HOST --master-port P] [--api-key KEY] [--model-name NAME[,ALIAS...]] [--tool-parser auto|ID] [--reasoning-parser auto|ID] [--no-repack] [--no-jump-forward] [--temp T] [--top-p P] [--top-k K]");
+    eprintln!("usage: fllm-rs [serve] --model MODEL [--quant TYPE] [--outtype preserve|f16|f32] [--device auto|cpu|cuda|hip|metal|vulkan|dx12|sycl|npu|tpu|BACKEND:N|DEV,DEV,...] [--gpu-memory-utilization 0.90] [--gpu-layers auto|N] [--strict-device] [--expert-cache-mb auto|SIZE|off] [--gpu-expert-cache auto|SIZE|off] [--kv-cache-type TYPE | --kv-cache-dtype TYPE] [--cache-type-k TYPE] [--cache-type-v TYPE] [--speculative off|ngram|draft|dspine|dflash|mtp|medusa|eagle|eagle3|suffix|N] [--speculative-lookup N] [--speculative-window W] [--pin-cores N] [--pool-cores LIST] [--aux-cpus LIST] [--table-io auto|cached|direct|ram] [--expert-io auto|faults|direct|sequential] [--warm-start] [--speculative-model PATH_OR_HF] [--num-speculative-tokens N] [--host 127.0.0.1] [--port 8000] [--ctx auto|N] [--max-seqs 16] [--max-batched-tokens 512] [--threads auto|N] [--tensor-parallel N|auto | --tensor-parallel-size N | -tp N] [--tensor-split 3,1] [--pipeline-parallel-size N | -pp N] [--expert-parallel] [--devices 0,1,..] [--distributed-backend nccl|p2p|local] [--nnodes N --node-rank R --master-addr HOST --master-port P] [--api-key KEY] [--model-name NAME[,ALIAS...]] [--tool-parser auto|ID] [--reasoning-parser auto|ID] [--no-repack] [--no-jump-forward] [--diffusion-mode autoregressive|diffusion|self_speculation] [--diffusion-max-passes N] [--diffusion-threshold F] [--temp T] [--top-p P] [--top-k K]");
     eprintln!("       --multi-step N (alias --num-scheduler-steps): up to N decode rounds per scheduler round while the batch does not change; off by default, CPU backend only until verified elsewhere");
     eprintln!("       --device A,B,C (two or more devices of any backends, the CPU too): the model is split over them by layers in proportion to their free memory and speed (`fllm-rs devices --split MODEL --device A,B,C` shows the plan); --tensor-parallel N|auto groups N same-backend devices per stage, --tensor-split 3,1 sets the shares");
     eprintln!("       --device: BACKEND:N counts the devices of that backend from 0 (vulkan:1 = second Vulkan device; `fllm-rs devices` prints the value to use); auto = best GPU (CUDA > ROCm > Metal > Vulkan > DX12 > SYCL), else CPU");
@@ -599,6 +599,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut http = fllm_engine::server::options::HttpOptions::default();
     let mut generation_source = fllm_engine::server::gencfg::Source::Auto;
     let mut jump_forward = fllm_engine::structured::jump_forward_default();
+    let mut diffusion_mode: Option<fllm_engine::diffusion_lm::DiffusionMode> = None;
+    let mut diffusion_max_passes: Option<usize> = None;
+    let mut diffusion_threshold: Option<f32> = None;
     let mut slot_save_path: Option<std::path::PathBuf> = None;
     let mut default_temperature: Option<f64> = None;
     let mut default_top_p: Option<f64> = None;
@@ -896,6 +899,22 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
             "--no-generation-config" => generation_source = fllm_engine::server::gencfg::Source::Vllm,
             "--no-repack" => fllm_engine::cpu_kernels::set_repack(false),
+            "--diffusion-mode" => {
+                let name = value(&args, &mut i, "--diffusion-mode");
+                diffusion_mode = Some(fllm_engine::diffusion_lm::DiffusionMode::parse(&name).unwrap_or_else(|| {
+                    usage(&format!("unknown --diffusion-mode {name} (available: autoregressive, diffusion, self_speculation)"))
+                }));
+            }
+            "--diffusion-max-passes" => {
+                let passes: usize = value(&args, &mut i, "--diffusion-max-passes").parse().unwrap_or_else(|_| usage("invalid --diffusion-max-passes"));
+                if passes == 0 {
+                    usage("--diffusion-max-passes must be at least 1");
+                }
+                diffusion_max_passes = Some(passes);
+            }
+            "--diffusion-threshold" => {
+                diffusion_threshold = Some(value(&args, &mut i, "--diffusion-threshold").parse().unwrap_or_else(|_| usage("invalid --diffusion-threshold")));
+            }
             "--no-jump-forward" => jump_forward = false,
             "--jump-forward" => jump_forward = true,
             "--slot-save-path" => {
@@ -1258,6 +1277,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 tool_parser: None,
                 reasoning_parser: None,
                 jump_forward: false,
+                diffusion_mode: None,
+                diffusion_max_passes: None,
+                diffusion_threshold: None,
                 slot_save_path: slot_save_path.clone(),
             },
         )
@@ -2068,6 +2090,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         runtime.vision = Some(std::sync::Arc::new(vision));
     }
     let context_note = if context != requested_context { format!("{context_origin}; lowered from {requested_context} to fit the device memory") } else { context_origin };
+    // A block pass may not end inside a block: refuse a batch budget below one joined block at
+    // start instead of letting every pass run oversize or splitting the block (the budget rule).
+    if let Some(cfg) = runtime.diffusion_config() {
+        fllm_engine::diffusion_lm::generate::check_batched_budget(cfg, max_batched_tokens)?;
+    }
     tracing::info!(
         "model={} context={} ({}) max_sequences={} max_batched_tokens={} threads={}",
         inferred_name, context, context_note, max_sequences, max_batched_tokens, threads
@@ -2106,6 +2133,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             tool_parser,
             reasoning_parser,
             jump_forward,
+            diffusion_mode,
+            diffusion_max_passes,
+            diffusion_threshold,
             slot_save_path: slot_save_path.clone(),
         },
     )?;

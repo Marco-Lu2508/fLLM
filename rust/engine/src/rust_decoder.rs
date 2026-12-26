@@ -1873,6 +1873,14 @@ enum GraphMode<'a> {
 static GREEDY_IDS_REQUEST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static GREEDY_IDS: std::sync::Mutex<Option<Vec<i32>>> = std::sync::Mutex::new(None);
 
+thread_local! {
+    /// Set by the diffusion loop right before a greedy pass: the next head projection of this thread then returns the argmax id and its
+    /// plain-softmax probability per requested row (`take_argmax_probs`) instead of `rows x vocab` logits. A backend without the operation
+    /// leaves the slot empty and the pass returns its logits.
+    static ARGMAX_PROB_REQUEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static ARGMAX_PROBS: std::cell::RefCell<Option<Vec<(i32, f32)>>> = const { std::cell::RefCell::new(None) };
+}
+
 /// The rows of the next forward pass that the device should sample (`FLLM_DEVICE_SAMPLING`, on by default on CUDA, see docs/speculative-decoding.md), and the
 /// result. Like the greedy ids they travel through statics because the decoder is shared by the runtime and the draft engines.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -7756,6 +7764,12 @@ impl RustDecoder {
     ) -> Result<Vec<f32>, String> {
         use crate::backend::{AttentionParams, RopeParams};
         let rows = ids.len();
+        // Visible lengths as i64, built once for this pass: the CUDA library caches host length
+        // arrays by their address during a step, so a fresh vector per layer defeats that cache.
+        let vis_i64: Option<Vec<i64>> = self
+            .row_visible_lengths()
+            .filter(|v| v.len() == rows && v.iter().zip(lengths).any(|(&a, &b)| a != b as usize))
+            .map(|v| v.iter().map(|&n| n as i64).collect());
         let cfg = &self.cfg;
         let hidden = cfg.hidden;
         let mtp = usize::from(self.mtp.is_some());
@@ -8778,6 +8792,12 @@ impl RustDecoder {
                         scratch.recycle(sel);
                     } else if let (Some(dd), Some(dc)) = (&dev_layer.doge, cfg.doge.as_ref()) {
                         stream.doge_attention(&mut attn_buf, &q_buf, dev_kv, tables, lengths, read_layer, &attn_params, &dd.dt, dc.keep).map_err(err)?;
+                    } else if let Some(vis) = vis_i64.as_deref() {
+                        // Block-diffusion pass (and prefix-LM style masks): a row attends `vis[r]`
+                        // positions, which may exceed its own length inside the current block.
+                        stream
+                            .attention_block(&mut attn_buf, &q_buf, dev_kv, tables, lengths, vis, read_layer, &attn_params)
+                            .map_err(err)?;
                     } else {
                         stream
                             .attention_paged(&mut attn_buf, &q_buf, dev_kv, tables, lengths, read_layer, &attn_params)
@@ -9715,6 +9735,32 @@ impl RustDecoder {
                 scratch.recycle(x_buf);
                 scratch.recycle(final_normed);
                 return Ok(Vec::new());
+            }
+        }
+        if self.par.is_none() && ARGMAX_PROB_REQUEST.replace(false) {
+            // The probability is taken on the transformed logits (after scale/cap), exactly as the
+            // host confidence is taken on the returned logits.
+            match stream.argmax_prob_rows(&head_out, selected, cfg.vocab) {
+                Ok(choices) => {
+                    ARGMAX_PROBS.set(Some(choices));
+                    scratch.recycle(head_out);
+                    if let Some(picked) = picked {
+                        scratch.recycle(picked);
+                    }
+                    scratch.recycle(x_buf);
+                    scratch.recycle(final_normed);
+                    return Ok(Vec::new());
+                }
+                Err(crate::backend::BackendError::UnsupportedOperation(_)) => {}
+                Err(e) => {
+                    scratch.recycle(head_out);
+                    if let Some(picked) = picked {
+                        scratch.recycle(picked);
+                    }
+                    scratch.recycle(x_buf);
+                    scratch.recycle(final_normed);
+                    return Err(e.to_string());
+                }
             }
         }
         let mut logits = vec![0.0f32; selected * head_rows];
@@ -13225,6 +13271,20 @@ impl RustDecoder {
         GREEDY_IDS_REQUEST.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// Ask the next forward pass for the greedy id and its plain-softmax probability per requested
+    /// row instead of the logits (see `ARGMAX_PROB_REQUEST`).
+    pub(crate) fn request_argmax_probs() {
+        ARGMAX_PROBS.set(None);
+        ARGMAX_PROB_REQUEST.set(true);
+    }
+
+    /// The result of the last argmax-probability forward pass, if the backend produced it; clears
+    /// the request in any case.
+    pub(crate) fn take_argmax_probs() -> Option<Vec<(i32, f32)>> {
+        ARGMAX_PROB_REQUEST.set(false);
+        ARGMAX_PROBS.take()
+    }
+
     /// Whole-block operations on the accelerator's KV pools (`kv_blocks`): `None` when the model runs on the host.
     pub(crate) fn device_kv_copy(&self, src: usize, dst: usize) -> Option<Result<(), String>> {
         if self.par.is_some() {
@@ -14098,6 +14158,9 @@ impl RustDecoder {
                     dump_layer("q", i, q);
                     dump_layer("k", i, k);
                     dump_layer("v", i, v);
+                    // Tiled attention takes a visible length per row (block diffusion): every row of a block
+                    // shares it, so the tile grouping stays exact. Rows whose visible length equals their
+                    // causal length are unaffected.
                     let tiled = cfg.alibi_slopes.is_none()
                         && layer.doge.is_none()
                         && layer.chunk.is_none()
@@ -14105,8 +14168,7 @@ impl RustDecoder {
                         && cfg.attention_softcap.is_none()
                         && dk == dv
                         && dsa_rows.is_none()
-                        && matches!(self.kv_kind, 1 | 2)
-                        && self.row_visible_lengths().is_none();
+                        && matches!(self.kv_kind, 1 | 2);
                     let attn = if tiled {
                         let key_cache = crate::cpu_attention::Cache {
                             data: &key[key_region.0..key_region.0 + self.kvl.key_words[crate::kv_geometry::KvPoolLayout::owner(cfg, kv_layer)]],
@@ -14119,6 +14181,7 @@ impl RustDecoder {
                             data: &value[value_region.0..value_region.0 + self.kvl.value_words[crate::kv_geometry::KvPoolLayout::owner(cfg, kv_layer)]],
                             ..key_cache
                         };
+                        let vis_owned = self.row_visible_lengths();
                         crate::cpu_attention::attention_with(
                             q.as_slice(),
                             key_cache,
@@ -14128,7 +14191,11 @@ impl RustDecoder {
                             heads,
                             self.block_size,
                             self.stride,
-                            &crate::cpu_attention::Options { scale: cfg.layer_attention_scale(i), window: layer.window },
+                            &crate::cpu_attention::Options {
+                                scale: cfg.layer_attention_scale(i),
+                                window: layer.window,
+                                visible: vis_owned.as_deref().filter(|v| v.len() == rows),
+                            },
                         )
                     } else {
                         None

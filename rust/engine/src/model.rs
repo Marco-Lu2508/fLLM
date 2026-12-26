@@ -141,6 +141,9 @@ const SUPPORTED_ARCHITECTURES: &[&str] = &[
     "xlstm",
     "dspine",
     "dflash",
+    "nemotron_labs_diffusion",
+    "sdar",
+    "sdar_moe",
 ];
 
 /// llama.cpp architecture names for layouts this program implements under its own name. Only names whose metadata keys
@@ -183,6 +186,17 @@ fn renamed_architecture(mapping: MappedGguf) -> Result<MappedGguf, String> {
     if matches!(arch, "qwen4exp" | "qwen4moe" | "qwen4") {
         // Qwen4 / Qwen3.8-Flash-Next as llama.cpp writes it: other metadata keys and tensor names than fLLM's own files
         return crate::qwen4_gguf::view(mapping);
+    }
+    if arch == "dream" {
+        // Nemotron-Labs-Diffusion as llama.cpp writes it (its `dream` arch): a Ministral3 backbone,
+        // the diffusion loop supplies the block mask (see nemotron_gguf.rs)
+        return crate::nemotron_gguf::view(mapping);
+    }
+    if arch == "diffusion-gemma" || arch == "diffusion_gemma" {
+        // DiffusionGemma needs separate encoder and decoder towers, self-conditioning between
+        // passes and two layer-output scales; a single causal stack would run part of its weights
+        // ignored, so the file is refused at load instead of loading and refusing every request.
+        return Err("diffusion-gemma is refused: it needs separate encoder and decoder towers, self-conditioning between passes and two layer-output scales (enc_layer_output_scale for the encoder pass, layer_output_scale for the canvas pass), which the single causal graph cannot express; a model that runs with part of its weights ignored must not be offered".to_string());
     }
     if arch == "glm5-next" {
         // GLM-5-Next / GLM-5.3-Flash: KDA + MLA + DSA + Sinkhorn HC + clamped-SwiGLU MoE (`kimi-linear` view)

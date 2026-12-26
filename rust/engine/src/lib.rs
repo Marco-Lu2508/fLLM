@@ -39,6 +39,8 @@ pub mod bench_kernel;
 pub mod comm;
 pub mod compute;
 pub mod config;
+pub mod diffusion_lm;
+pub(crate) mod nemotron_gguf;
 pub mod cpu_arm;
 pub mod cpu_attention;
 mod cpu_bnb;

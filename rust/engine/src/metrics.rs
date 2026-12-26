@@ -336,6 +336,8 @@ impl Metrics {
             last: None,
             finished: false,
             tokens: 0,
+            diffusion_passes: 0,
+            diffusion_committed: 0,
         }
     }
     pub fn embedding(self: &Arc<Self>) -> Embedding {
@@ -541,6 +543,9 @@ pub struct Generation {
     last: Option<Instant>,
     finished: bool,
     tokens: usize,
+    /// Block-diffusion counters (passes, committed tokens), set by the diffusion path.
+    pub diffusion_passes: usize,
+    pub diffusion_committed: usize,
 }
 impl Generation {
     pub fn token(&mut self) {
@@ -578,7 +583,13 @@ impl Generation {
             )
             .as_secs_f64();
         let decode_secs = self.first.map_or(0.0, |t| t.elapsed().as_secs_f64());
-        serde_json::json!({"prompt_n":prompt,"prompt_ms":prompt_secs * 1000.0,"prompt_per_second":if prompt_secs > 0.0 { prompt as f64 / prompt_secs } else { 0.0 },"predicted_n":self.tokens,"predicted_ms":decode_secs * 1000.0,"predicted_per_second":if decode_secs > 0.0 { self.tokens.saturating_sub(1) as f64 / decode_secs } else { 0.0 }})
+        let mut timings = serde_json::json!({"prompt_n":prompt,"prompt_ms":prompt_secs * 1000.0,"prompt_per_second":if prompt_secs > 0.0 { prompt as f64 / prompt_secs } else { 0.0 },"predicted_n":self.tokens,"predicted_ms":decode_secs * 1000.0,"predicted_per_second":if decode_secs > 0.0 { self.tokens.saturating_sub(1) as f64 / decode_secs } else { 0.0 }});
+        if self.diffusion_passes > 0 {
+            timings["diffusion_passes"] = serde_json::json!(self.diffusion_passes);
+            timings["diffusion_committed_tokens"] = serde_json::json!(self.diffusion_committed);
+            timings["diffusion_tokens_per_pass"] = serde_json::json!(self.diffusion_committed as f64 / self.diffusion_passes.max(1) as f64);
+        }
+        timings
     }
 }
 impl Drop for Generation {

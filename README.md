@@ -11,6 +11,7 @@ APIs from one port. Backends: the CPU (AVX2, AVX-512, NEON), CUDA, native Vulkan
 (Vulkan, Metal, DirectX 12), plus SYCL, Intel NPU and TPU paths in various states. It also has a terminal chat
 (`fllm-rs run`), a headless coding agent and a Telegram / Matrix gateway, encoder and embedding models, and image input
 (SigLIP/Idefics3 projectors, Qwen-VL).
+Block diffusion models (Nemotron-Labs-Diffusion, SDAR) fill a whole block of tokens in a few parallel passes instead of one token per pass (DiffusionGemma is refused at load with its reason); on a CPU at the reference threshold they are slower than one token per pass (294 tokens in 301 reference passes), see [docs/diffusion-language-models.md](docs/diffusion-language-models.md).
 
 The Rust workspace (`rust/engine`, `rust/checkpoint`, `rust/gguf-probe`) has no llama.cpp or GGML
 dependency. The only non-Rust sources are the GPU kernels (CUDA, HIP, Metal, SYCL, shaders), which are
