@@ -2919,6 +2919,32 @@ mod realtime_tests {
         Ok((ws, protocols))
     }
 
+    /// Sends a bare WebSocket upgrade handshake offering one subprotocol
+    /// and returns the response head (proves what the server selected).
+    async fn raw_ws_handshake(address: SocketAddr, protocol: &str) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut stream = tokio::net::TcpStream::connect(address).await.expect("tcp connect");
+        let request = format!(
+            "GET /v1/realtime HTTP/1.1\r\nHost: {address}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: {protocol}\r\n\r\n"
+        );
+        stream.write_all(request.as_bytes()).await.expect("write handshake");
+        let mut buf = vec![0u8; 4096];
+        let mut read = String::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            match tokio::time::timeout(Duration::from_secs(1), stream.read(&mut buf)).await {
+                Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
+                Ok(Ok(n)) => {
+                    read.push_str(&String::from_utf8_lossy(&buf[..n]));
+                    if read.contains("\r\n\r\n") {
+                        break;
+                    }
+                }
+            }
+        }
+        read
+    }
+
     async fn next_event(ws: &mut Ws, timeout: Duration) -> Value {
         let deadline = Instant::now() + timeout;
         loop {
@@ -4769,6 +4795,46 @@ mod realtime_tests {
         assert_eq!(reply.status, StatusCode::OK);
         let (max_audio, max_total) = h.state.realtime_state.poll_stats();
         eprintln!("actor poll max: audio {max_audio:?} any {max_total:?}");
+        let _ = ws.send(tokio_tungstenite::tungstenite::Message::Close(None)).await;
+        server.shutdown().await.unwrap();
+    }
+
+
+    /// The server answers the realtime subprotocol only when offered;
+    /// a client offering an unrelated protocol gets none.
+    #[tokio::test]
+    async fn subprotocol_answered_only_when_offered() {
+        let _serial = serial().lock().await;
+        let h = start(Settings::default());
+        let server = listen(&h).await;
+        let (_ws, protocols) = connect_ws(server.address, &[("Sec-WebSocket-Protocol", "realtime")]).await.expect("realtime offered connects");
+        assert_eq!(protocols, vec!["realtime".to_string()], "offered realtime answered: {protocols:?}");
+        // The tungstenite client refuses a handshake where the server
+        // selects no subprotocol, so check the raw 101 response instead:
+        // it must not contain a Sec-WebSocket-Protocol header.
+        let raw = raw_ws_handshake(server.address, "superchat").await;
+        assert!(!raw.to_lowercase().contains("sec-websocket-protocol"), "unrelated offered protocol must get no answer: {raw:?}");
+        let raw_realtime = raw_ws_handshake(server.address, "realtime").await;
+        assert!(raw_realtime.to_lowercase().contains("sec-websocket-protocol: realtime"), "offered realtime must be answered: {raw_realtime:?}");
+        let (_ws3, protocols3) = connect_ws(server.address, &[]).await.expect("no protocol connects");
+        assert!(protocols3.is_empty(), "no offered protocol must get no answer: {protocols3:?}");
+        server.shutdown().await.unwrap();
+    }
+
+    /// An error caused by a client message carries that message's
+    /// event_id in error.event_id, also for messages refused before the
+    /// session machine.
+    #[tokio::test]
+    async fn error_event_carries_causing_event_id() {
+        let _serial = serial().lock().await;
+        let h = start(Settings::default());
+        let server = listen(&h).await;
+        let (mut ws, _) = connect_ws(server.address, &[]).await.expect("connect");
+        let _created = next_event(&mut ws, Duration::from_secs(5)).await;
+        send_json(&mut ws, json!({"type": "session.update", "event_id": "evt_client_42", "session": {"type": "realtime", "temperature": "hot"}})).await;
+        let v = next_event(&mut ws, Duration::from_secs(5)).await;
+        assert_eq!(v["type"], "error", "{v}");
+        assert_eq!(v["error"]["event_id"], "evt_client_42", "error must carry the causing event_id: {v}");
         let _ = ws.send(tokio_tungstenite::tungstenite::Message::Close(None)).await;
         server.shutdown().await.unwrap();
     }

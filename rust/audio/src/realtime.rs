@@ -1423,6 +1423,9 @@ pub struct RealtimeSession<S: SpeechToText, L: LanguageModel, T: TextToSpeech> {
     /// Speculative LLM job thrown away by the last cancellation. The
     /// caller drops its charge record for this job.
     pub thrown_guess_job: Option<JobId>,
+    /// event_id of the client message currently being handled; error
+    /// events carry it as error.event_id.
+    pub current_client_event_id: String,
     /// Cached and input token counts of the running answer, reported by the worker.
     response_length_cut: bool,
     response_usage_in: usize,
@@ -1502,6 +1505,7 @@ impl<S: SpeechToText, L: LanguageModel, T: TextToSpeech> RealtimeSession<S, L, T
             response_input: Vec::new(),
             released_job: None,
             thrown_guess_job: None,
+            current_client_event_id: String::new(),
             response_length_cut: false,
             response_usage_in: 0,
             response_usage_cached: 0,
@@ -1583,7 +1587,7 @@ impl<S: SpeechToText, L: LanguageModel, T: TextToSpeech> RealtimeSession<S, L, T
             "error",
             vec![(
                 "error",
-                serde_json::json!({"type": "invalid_request_error", "code": code, "message": message, "param": null}),
+                serde_json::json!({"type": "invalid_request_error", "code": code, "message": message, "param": null, "event_id": self.current_client_event_id}),
             )],
         )
     }

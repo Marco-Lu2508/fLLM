@@ -338,8 +338,7 @@ fn history_messages(history: &[ConversationItem], instructions: Option<&str>) ->
 /// dropped message span back to history items). Grouped function calls
 /// count as one span of several items; empty-text items produce no
 /// message and are counted into the following message's span.
-fn message_item_spans(history: &[ConversationItem], has_system: bool) -> Vec<usize> {
-    let _ = has_system;
+fn message_item_spans(history: &[ConversationItem]) -> Vec<usize> {
     let mut spans = Vec::new();
     let mut pending = 0usize;
     let mut i = 0usize;
@@ -577,7 +576,6 @@ impl EngineLlm {
         salt: u64,
         caller: Option<Caller>,
         config: SessionConfig,
-        _rt_state: Arc<RealtimeState>,
         shared: Arc<LlmShared>,
     ) -> Self {
         EngineLlm {
@@ -698,7 +696,7 @@ impl EngineLlm {
             // the exchange structure on the original history below instead.
             let mut dropped_items = 0usize;
             // Rebuild the item-span of each message.
-            let spans = message_item_spans(history, has_system);
+            let spans = message_item_spans(history);
             while prompt_ids.len() > target {
                 // Estimate the cost of the oldest exchange and drop it if
                 // that can plausibly reach the target; otherwise drop in
@@ -752,7 +750,6 @@ impl EngineLlm {
                 prompt_ids = ids;
             }
             kept_from_item = dropped_items;
-            let _ = &work;
         }
         if prompt_ids.len() >= self.state.max_context {
             return Err(format!(
@@ -848,8 +845,6 @@ impl EngineLlm {
         let reasoning = splitter.reasoning.clone();
         let tokenizer = self.state.tokenizer.clone();
         let sender = self.sink_sender.clone();
-        let state2 = self.state.clone();
-        let caller_for_release = self.caller.clone();
         let shared_forget = self.shared.clone();
         let prefix = format!("{request_id}_");
         let cancel_token = cancel.clone();
@@ -956,7 +951,6 @@ impl EngineLlm {
             if !ended {
                 let _ = sender.send((job, LlmPiece::Finished(finish_reason))).await;
             }
-            let _ = (state2, caller_for_release);
         });
         Ok(())
     }
@@ -1337,11 +1331,15 @@ impl Actor {
     }
 
     fn error_event(&self, code: &str, message: &str) -> ServerEvent {
+        self.error_event_for(code, message, "")
+    }
+
+    fn error_event_for(&self, code: &str, message: &str, caused_by: &str) -> ServerEvent {
         ServerEvent {
             kind: "error",
             fields: vec![(
                 "error".to_string(),
-                json!({"type": "invalid_request_error", "code": code, "message": message, "param": null}),
+                json!({"type": "invalid_request_error", "code": code, "message": message, "param": null, "event_id": caused_by}),
             )],
             event_id: String::new(),
         }
@@ -1357,25 +1355,27 @@ impl Actor {
     async fn handle_inner(&mut self, msg: Inbound) {
         match msg {
             Inbound::Client(value) => {
+                let caused_by = value.get("event_id").and_then(|v| v.as_str()).unwrap_or("").to_string();
                 let text = value.to_string();
                 match parse_client_event(&text) {
                     Ok(event) => {
                         let is_update = matches!(event, ClientEvent::SessionUpdate { .. });
                         let is_create = matches!(event, ClientEvent::ResponseCreate { .. });
                         if is_create && self.app.draining.load(Ordering::Relaxed) {
-                            let ev = self.error_event("server_draining", "the server is draining: it accepts no new responses");
+                            let ev = self.error_event_for("server_draining", "the server is draining: it accepts no new responses", &caused_by);
                             self.emit_observed(vec![ev]).await;
                             return;
                         }
+                        self.session_mut().current_client_event_id = caused_by.clone();
                         let events = self.session_mut().handle_client_event(event);
+                        self.session_mut().current_client_event_id.clear();
                         if is_update {
                             self.refresh_llm_config();
-                            let _ = self.session_ref().config().clone();
                         }
                         self.emit_observed(events).await;
                     }
                     Err(e) => {
-                        let ev = self.error_event("invalid_request", &e.0);
+                        let ev = self.error_event_for("invalid_request", &e.0, &caused_by);
                         self.emit_observed(vec![ev]).await;
                     }
                 }
@@ -1585,6 +1585,7 @@ pub async fn connect(
     headers: HeaderMap,
     ws: WebSocketUpgrade,
     Query(query): Query<HashMap<String, String>>,
+    peer: Option<axum::Extension<crate::server::http::ClientAddr>>,
 ) -> Response {
     if state.draining.load(Ordering::Relaxed) || state.realtime_state.is_shutting_down() {
         return api_error(
@@ -1592,12 +1593,22 @@ pub async fn connect(
             "the server is draining: it accepts no new realtime sessions",
         );
     }
+    // Same origin rule as the other routes (http.rs): the page of this
+    // very server is allowed when the server is addressed by localhost
+    // or an IP address (a DNS-rebinding name is not); any other origin
+    // must be listed in --cors-origins, like every other route.
     if let Some(origin) = headers.get(axum::http::header::ORIGIN).and_then(|v| v.to_str().ok()) {
         let host = headers.get(axum::http::header::HOST).and_then(|v| v.to_str().ok()).unwrap_or("");
         let same_origin = origin
             .split_once("://")
             .is_some_and(|(_, authority)| authority.eq_ignore_ascii_case(host));
-        let allowed = same_origin
+        let host_name = match host.strip_prefix('[') {
+            Some(rest) => rest.split(']').next().unwrap_or_default(),
+            None => host.rsplit_once(':').map_or(host, |(name, _)| name),
+        };
+        let local_name = host_name.eq_ignore_ascii_case("localhost") || host_name.parse::<std::net::IpAddr>().is_ok();
+        let loopback = peer.as_ref().is_some_and(|axum::Extension(crate::server::http::ClientAddr(addr))| addr.ip().to_canonical().is_loopback());
+        let allowed = (same_origin && local_name && (loopback || peer.is_none()))
             || state
                 .http
                 .options
@@ -1629,13 +1640,16 @@ pub async fn connect(
     let idle = state.realtime.idle_timeout;
     let write_timeout = state.realtime.write_timeout;
     let caller = security::current_caller();
-    let session_id = super::new_id("rt");
     let mut ws = ws.max_message_size(MAX_CLIENT_MESSAGE).max_frame_size(MAX_CLIENT_MESSAGE);
-    if ws.requested_protocols().next().is_some() {
+    // Answer with the realtime subprotocol only when the client offered
+    // it (a browser refuses the connection otherwise). The key form
+    // (`openai-insecure-api-key.<key>`) counts as offering it.
+    let offered: Vec<String> = ws.requested_protocols().filter_map(|p| p.to_str().ok().map(str::to_string)).collect();
+    if offered.iter().any(|p| p == "realtime" || p.starts_with("openai-insecure-api-key.")) {
         ws.set_selected_protocol(axum::http::HeaderValue::from_static("realtime"));
     }
     ws.on_upgrade(move |socket| async move {
-        run_session(socket, state, guard, caller, idle, write_timeout, session_id).await;
+        run_session(socket, state, guard, caller, idle, write_timeout).await;
     })
     .into_response()
 }
@@ -1757,7 +1771,6 @@ async fn run_session(
     caller: Option<Caller>,
     idle_timeout: Duration,
     write_timeout: Duration,
-    session_id: String,
 ) {
     let _guard = guard;
     let (mut write_half, mut read_half) = socket.split();
@@ -1884,7 +1897,6 @@ async fn run_session(
         0,
         caller.clone(),
         config0.clone(),
-        state.realtime_state.clone(),
         llm_shared.clone(),
     );
     let cfg_handle = llm.config_handle();
@@ -1998,7 +2010,6 @@ async fn run_session(
             let _ = writer.await;
         }
     }
-    let _ = session_id;
 }
 
 /// Bridges the worker-facing `LlmPiece` channel into the actor's `Inbound`.
