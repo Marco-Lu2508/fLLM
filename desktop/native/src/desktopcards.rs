@@ -271,7 +271,10 @@ impl DesktopPane {
             DkMsg::KeepVersion => {
                 if let Some(install) = self.install_dir() {
                     if crate::selfupdate::pending(&install).is_some() {
-                        let _ = crate::selfupdate::commit(&install);
+                        if let Err(e) = crate::selfupdate::commit(&install) {
+                            self.update = crate::updates::State::Failed(e);
+                            return Task::none();
+                        }
                     }
                 }
                 self.pending = None;
