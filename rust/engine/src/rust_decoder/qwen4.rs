@@ -385,6 +385,11 @@ impl Qwen4Model {
         Ok(())
     }
 
+    /// Per-layer: carries a token indexer (for the KV-resident qualifier).
+    pub(super) fn indexer_layers(&self) -> Vec<bool> {
+        self.layers.iter().map(|l| l.indexer.is_some()).collect()
+    }
+
     /// Forgets what a finished sequence kept.
     pub(super) fn forget(&self, first: i64) {
         if let Ok(mut store) = self.seqs.lock() {
@@ -859,6 +864,15 @@ impl RustDecoder {
             mtp: None,
             q4_mtp: None,
             expert_cache: None,
+            gpu_experts: std::sync::Mutex::new(None),
+            gpu_expert_model: String::new(),
+            gpu_expert_saved: std::sync::Mutex::new(None),
+            gpu_policy_pos: std::sync::Mutex::new(Vec::new()),
+            gpu_stage: std::sync::Arc::new(StageShared::new()),
+            gpu_stager: std::sync::Mutex::new(None),
+            gpu_staged_bytes: std::sync::atomic::AtomicU64::new(0),
+            gpu_last_layer: std::sync::Mutex::new(None),
+            gpu_round_started: std::sync::Mutex::new(None),
             profile: false,
             embedding: Embedding::load_named(model, "token_embd.weight")?,
             layers: vec![layer],
@@ -888,7 +902,11 @@ impl RustDecoder {
             backend_stream: None,
             backend_stream2: None,
             backend_weights: None,
+            expert_pool: std::sync::Mutex::new(None),
             backend_kv: None,
+            kv_resident_request: crate::kv_resident::KvResidentRequest::Off,
+            kv_resident_complete_fits: true,
+            kv_resident: std::sync::Mutex::new(None),
             backend_scratch: None,
             graphs: std::sync::Mutex::new(std::collections::HashMap::new()),
             graph_ok: std::sync::OnceLock::new(),

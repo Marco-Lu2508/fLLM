@@ -1411,6 +1411,11 @@ pub struct AttentionParams {
     pub chunk: Option<usize>,
     pub sinks: Option<Arc<Vec<f32>>>,
     pub alibi_slopes: Option<Arc<Vec<f32>>>,
+    /// Host-resident window mode only: blocks before the visible range may
+    /// hold -1 (non-resident). Kernels that honour `window`/`chunk` start
+    /// at the visible range and never read them; dense kernels validate
+    /// the full range. Set only by the resident decoder path.
+    pub prefix_unresident: bool,
 }
 
 impl AttentionParams {
@@ -1482,7 +1487,28 @@ impl AttentionParams {
             if n <= 0 || (n as usize).div_ceil(self.block_size) > self.stride {
                 return shape(format!("row {r}: length {n} does not fit its block table"));
             }
-            let blocks = &block_tables[r * self.stride..][..(n as usize).div_ceil(self.block_size)];
+            // Only the blocks this call reads need to be inside the pool,
+            // and only in window mode (`prefix_unresident`, set only by the
+            // host-resident decoder): sliding-window/chunked kernels start
+            // at the visible range and never read earlier blocks, which the
+            // resident remap marks -1. Every other caller validates the
+            // full visible range, so a stray -1 is an error as before.
+            // Kernels verified to start at the visible range: CPU scalar
+            // and tiled (`cpu_attention`), CUDA decode/prefill kernels
+            // (window/chunk arguments), Vulkan decode/prefill plans
+            // (`start_of`). Packed prefill and prefix-sharing paths run
+            // only through `attention_paged` with these params.
+            let start = if self.prefix_unresident {
+                match (self.chunk, self.window) {
+                    (Some(c), _) => (n as usize - 1) / c * c,
+                    (None, Some(w)) => (n as usize).saturating_sub(w),
+                    (None, None) => 0,
+                }
+            } else {
+                0
+            };
+            let first_block = start / self.block_size.max(1);
+            let blocks = &block_tables[r * self.stride..][first_block..(n as usize).div_ceil(self.block_size)];
             if blocks
                 .iter()
                 .any(|&b| b < 0 || b as usize >= kv.pool_blocks)
@@ -1793,6 +1819,14 @@ pub trait Stream: Send {
         Err(BackendError::UnsupportedOperation("argmax_rows".into()))
     }
 
+    /// Greedy choice with its plain-softmax probability: for each of `rows` rows of `vocab` f32 logits, the index of the
+    /// largest value (first index on a tie, NaN never wins) and that value softmaxed over the row, 0 when the row holds
+    /// a NaN. The f32 sum is reduced in the order of the backend, so the probability can differ in the last bits
+    /// between backends. Backends without it return `UnsupportedOperation` and the caller downloads the logits instead.
+    fn argmax_prob_rows(&mut self, _logits: &DeviceBuffer, _rows: usize, _vocab: usize) -> Result<Vec<(i32, f32)>, BackendError> {
+        Err(BackendError::UnsupportedOperation("argmax_prob_rows".into()))
+    }
+
     /// The whole sampler on the device for `batch.rows.len()` rows of `vocab` f32 logits (see `SampleRowParams`). The logits buffer is
     /// left unchanged. Backends without it return `UnsupportedOperation` (`BackendCapabilities::sample_on_device` says which).
     fn sample_rows(&mut self, _logits: &DeviceBuffer, _vocab: usize, _batch: &SampleBatch) -> Result<SampleOutput, BackendError> {
@@ -2007,6 +2041,23 @@ pub trait Stream: Send {
 
     /// Download data from device buffer to host slice, synchronizing.
     fn download(&mut self, dst: &mut [u8], src: &DeviceBuffer) -> Result<(), BackendError>;
+
+    /// Enqueue a download into host slot `slot` (0 or 1) and return at once: the copy runs
+    /// behind everything already on the stream, and [`Stream::download_collect`] waits for
+    /// its event and copies the bytes out. `dst` MUST be pinned host memory (the copy may
+    /// still be in flight when this returns). Backends without an asynchronous download
+    /// return `UnsupportedOperation`; callers that need a copy may fall back to `download`
+    /// (still counted as one synchronising transfer). The default keeps the old contract:
+    /// with no async path the copy simply happens now and `download_collect` finds nothing.
+    fn download_async(&mut self, _slot: usize, _dst: &mut [u8], _src: &DeviceBuffer) -> Result<(), BackendError> {
+        Err(BackendError::UnsupportedOperation("download_async".into()))
+    }
+
+    /// Wait for the asynchronous download enqueued in `slot` and copy its bytes into `dst`.
+    /// A slot with a finished (or never enqueued) download is a no-op success.
+    fn download_collect(&mut self, _slot: usize, _dst: &mut [u8]) -> Result<(), BackendError> {
+        Ok(())
+    }
 
     /// Copy buffer on device.
     fn copy_buffer(
@@ -2265,6 +2316,13 @@ pub trait Stream: Send {
         _num_local: usize,
     ) -> Result<(), BackendError> {
         Err(BackendError::UnsupportedOperation("moe_align".into()))
+    }
+
+    /// Resident-mask sort with the host ids already known (decode took ids down for the split):
+    /// builds the sort dropping the pairs of missing experts, so the grouped kernels run without
+    /// another pass. The default writes the same buffers `moe_align` writes.
+    fn moe_align_masked_host(&mut self, _ids_h: &[i32], _resident_mask: &[bool], _sort: &mut MoeSort) -> Result<(), BackendError> {
+        Err(BackendError::UnsupportedOperation("moe_align_masked_host".into()))
     }
 
     /// One product of all experts in one launch (see `MoeGrouped`).
@@ -3963,6 +4021,38 @@ pub trait Stream: Send {
         params: &AttentionParams,
     ) -> Result<(), BackendError>;
 
+    /// Attention with a visible length per row: row `r` reads the first `visible_lengths[r]` key
+    /// positions of its sequence through block table row `r` (`visible_lengths[r] > lengths[r]`
+    /// inside a diffusion block, `<= lengths[r]` for image tokens, which attend backwards only).
+    /// `attention_paged` needs only a key count per row, so the default runs it with the visible
+    /// lengths; that covers every backend whose paged planners take any lengths (CPU, CUDA, Vulkan,
+    /// Metal, wgpu, SYCL). ALiBi refuses instead: its offset depends on the row's own position
+    /// (`lengths[r] - 1`), which the visible count alone cannot express.
+    #[allow(clippy::too_many_arguments)]
+    fn attention_block(
+        &mut self,
+        out: &mut DeviceBuffer,
+        q: &DeviceBuffer,
+        kv: &DeviceKvCache,
+        block_tables: &[i64],
+        _lengths: &[i64],
+        visible_lengths: &[i64],
+        layer_idx: usize,
+        params: &AttentionParams,
+    ) -> Result<(), BackendError> {
+        if params.alibi_slopes.is_some() {
+            return Err(BackendError::UnsupportedOperation(
+                "visible-length attention with ALiBi is not implemented: the ALiBi offset depends on the row position, not only on the number of visible keys".into(),
+            ));
+        }
+        if visible_lengths.len() != _lengths.len() {
+            return Err(BackendError::InvalidShape(
+                "visible-length attention: visible lengths must match the rows".into(),
+            ));
+        }
+        self.attention_paged(out, q, kv, block_tables, visible_lengths, layer_idx, params)
+    }
+
     /// Store row `r` of `k` (`kv_heads x head_dim` f32) and `v` (`kv_heads x value_dim` f32)
     /// into cache slot `slots[r]` of layer `layer_idx`, encoded as the cache's `kv_kind`.
     /// Slots of one call must be distinct.
@@ -4079,10 +4169,19 @@ pub fn cuda_device_weight_bytes(
     }
 }
 
+/// The host part of one expert upload: device type, device bytes and any extra bytes.
+pub type ExpertDevicePart = (QuantType, Vec<u8>, Option<Vec<u8>>);
+
 /// Compute device abstraction representing a physical device or adapter.
 pub trait Backend: Send + Sync {
     /// Friendly name of this backend.
     fn name(&self) -> &str;
+
+    /// Whether the attention kernels start at the visible range of a sliding window or chunk and never read the
+    /// blocks before it. The window of `--kv-resident` needs that; it is stated only where it was checked.
+    fn reads_visible_blocks_only(&self) -> bool {
+        false
+    }
 
     /// Unique index of this device.
     fn device_id(&self) -> usize;
@@ -4196,6 +4295,68 @@ pub trait Backend: Send + Sync {
         self.upload_weight(name, raw_bytes, quant_type, rows, cols, bias)
     }
 
+    /// The host part of one expert upload: the device bytes and device type a first upload of
+    /// these file bytes keeps, computed without any device call, plus an optional extra buffer
+    /// (a permutation or a scale table the upload keeps beside the weight bytes). The hot-expert
+    /// promotion stages exactly this part on the staging thread and copies the bytes into the
+    /// slot, so a promoted expert cannot differ from a resident one. The default is the identity
+    /// (the file bytes are the device bytes), which is what a backend without a conversion does.
+    #[allow(clippy::too_many_arguments)]
+    fn expert_device_part(
+        &self,
+        _name: &str,
+        raw_bytes: &[u8],
+        quant_type: QuantType,
+        _rows: usize,
+        _cols: usize,
+        _bias: Option<&[f32]>,
+        _scale: f32,
+        _input_scale: f32,
+    ) -> Result<ExpertDevicePart, BackendError> {
+        Ok((quant_type, raw_bytes.to_vec(), None))
+    }
+
+    /// Device bytes of one promotion upload through a stream: copies `device_bytes` into `dst`
+    /// (and `extra_bytes` into `extra` when a slot has an extra buffer), in stream order. A
+    /// format whose upload needs a step on the device (a Marlin repack) keeps the default:
+    /// [`Self::expert_device_part`] refuses it for promotions and the decoder leaves that format
+    /// unslotted. Backends whose device step only reshapes bytes already queued in stream order
+    /// override this.
+    fn upload_expert_device_part(
+        &self,
+        _stream: &mut dyn Stream,
+        dst: &mut DeviceBuffer,
+        device_bytes: &[u8],
+        extra: Option<&mut DeviceBuffer>,
+        extra_bytes: Option<&[u8]>,
+    ) -> Result<(), BackendError> {
+        if extra_bytes.is_some_and(|b| !b.is_empty()) && extra.is_none() {
+            return Err(BackendError::UnsupportedOperation(
+                "expert upload keeps an extra buffer the slot does not have".into(),
+            ));
+        }
+        if device_bytes.len() > dst.size {
+            return Err(BackendError::InvalidShape(format!(
+                "expert device bytes ({} bytes) do not fit its slot ({} bytes)",
+                device_bytes.len(),
+                dst.size
+            )));
+        }
+        if let Some(extra_buf) = extra {
+            let extra_bytes = extra_bytes.unwrap_or(&[]);
+            if extra_bytes.len() > extra_buf.size {
+                return Err(BackendError::InvalidShape(format!(
+                    "expert extra bytes ({} bytes) do not fit their slot ({} bytes)",
+                    extra_bytes.len(),
+                    extra_buf.size
+                )));
+            }
+            let mut extra_view = extra_buf.clone();
+            _stream.upload(&mut extra_view, extra_bytes)?;
+        }
+        _stream.upload(dst, device_bytes)
+    }
+
     /// Upload an embedding table that `Stream::embedding_lookup` indexes by row. Defaults to `upload_weight`; backends that repack linear weights
     /// into tiled tensor-core layouts override this so embedding rows keep their native row-major layout.
     fn upload_embedding_weight(
@@ -4229,6 +4390,15 @@ pub trait Backend: Send + Sync {
         false
     }
 
+    /// Whether every operation the hot-expert slot path calls is implemented by this backend
+    /// (`moe_route_ex`, `moe_align_masked_host`, `moe_grouped_linear`, `moe_combine_ex`,
+    /// `moe_gate_scale`, `upload_pointer_table_opt`, `upload_bias_table_opt`, `write_pool_entry`,
+    /// `write_table_entries`, `allocate_buffer`, `upload_weight`/`upload_expert_weight`):
+    /// the slot plan is off with a message where this is false, never a failure at the first token.
+    fn moe_slot_ops_supported(&self) -> bool {
+        false
+    }
+
     /// Whether `Stream::moe_linear` (the small-batch per-expert decode kernel) supports `quant_type` weights with `cols` inputs.
     fn moe_linear_supported(&self, _quant_type: QuantType, _cols: usize) -> bool {
         true
@@ -4259,6 +4429,46 @@ pub trait Backend: Send + Sync {
     /// Like [`Backend::upload_pointer_table`] for the device bias vectors of `weights` (all must have one).
     fn upload_bias_table(&self, _weights: &[&DeviceWeight]) -> Result<DeviceBuffer, BackendError> {
         Err(BackendError::UnsupportedOperation("upload_bias_table".into()))
+    }
+
+    /// Pointer/bias tables with holes: one entry per expert of the layer, `None` where the expert is
+    /// not resident (a null pointer on the card, a zero entry on the CPU backend). The grouped and
+    /// decode kernels skip a null entry (their output row is zero); the default refuses so a backend
+    /// without the hole semantics never runs a partial layer through a packed table.
+    fn upload_pointer_table_opt(&self, _entries: &[Option<&DeviceWeight>]) -> Result<DeviceBuffer, BackendError> {
+        Err(BackendError::UnsupportedOperation("upload_pointer_table_opt".into()))
+    }
+
+    /// Bias twin of [`Backend::upload_pointer_table_opt`] (all present entries must have a bias).
+    fn upload_bias_table_opt(&self, _entries: &[Option<&DeviceWeight>]) -> Result<DeviceBuffer, BackendError> {
+        Err(BackendError::UnsupportedOperation("upload_bias_table_opt".into()))
+    }
+
+    /// The device address of a buffer allocation (for pointer tables). Backends whose tables hold
+    /// handles instead of addresses (the CPU backend) override this to encode the handle.
+    fn device_address(&self, _buffer: &DeviceBuffer) -> u64 {
+        0
+    }
+
+    /// Write one pointer-table entry (the buffer of a resident expert, or a hole when `None`):
+    /// address-table backends write the device address (8 bytes), handle-table backends write
+    /// (id, offset) (16 bytes). The hot-expert pool uses it after a promotion.
+    fn write_pool_entry(&self, _table: &DeviceBuffer, _index: usize, _buffer: Option<&DeviceBuffer>) -> Result<(), BackendError> {
+        Err(BackendError::UnsupportedOperation("write_pool_entry".into()))
+    }
+
+    fn write_table_entry16(&self, _dst: &DeviceBuffer, _index: usize, _id: u64, _offset: u64) -> Result<(), BackendError> {
+        Err(BackendError::UnsupportedOperation("write_table_entry16".into()))
+    }
+
+    fn write_table_entries(&self, _dst: &DeviceBuffer, _offset: usize, _bytes: &[u8]) -> Result<(), BackendError> {
+        Err(BackendError::UnsupportedOperation("write_table_entries".into()))
+    }
+
+    /// Synchronize the whole device (all streams of this backend). The hot-expert pool uses it
+    /// before a promotion overwrites a slot: queued work that reads the victim must be done.
+    fn device_sync(&self) -> Result<(), BackendError> {
+        Ok(())
     }
 
     /// Allocate resident Paged KV cache blocks on device.
@@ -4385,6 +4595,33 @@ pub(crate) fn bf16_bytes_as_f16(raw: &[u8]) -> Vec<u8> {
 /// [`bf16_bytes_as_f16`] for one piece on the current thread.
 #[cfg(any(feature = "cuda", test))]
 pub(crate) fn bf16_piece_as_f16(raw: &[u8], out: &mut [u8]) {
+    // AVX2 vector path (8 values at a time): BF16 -> F32 is a 16-bit shift, then the hardware
+    // F32 -> F16 conversion with saturation. The result is not the nearest for every value:
+    // the table path rounds to nearest, the hardware converter rounds to nearest even, which
+    // is the same rounding `half::f16::from_f32` uses, so the two agree on every input except
+    // values past 65504, where the table clamps to +-65504 and the hardware converter returns
+    // infinity. Weights of language models are far inside that range, and `bf16_bytes_as_f16`
+    // is only used for them, but the equivalence is kept exact here: the vector path handles a
+    // value whose magnitude exceeds 65504 through the table. NaN payloads are preserved by the
+    // table; the hardware converter quiets them, which the table path here also does through
+    // the same fallback for the top exponent range. The scalar loop below is the fallback on
+    // hosts without AVX2 (and the tail of the vector loop).
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("f16c") {
+            // SAFETY: the feature check above; the slices cover whole u16 pairs.
+            unsafe { bf16_piece_as_f16_avx2(raw, out) };
+            return;
+        }
+    }
+    bf16_piece_as_f16_scalar(raw, out);
+}
+
+/// The table conversion of [`bf16_piece_as_f16`]: one table entry per possible value, round to
+/// nearest, saturating at +-65504. Used on hosts without the vector converter and for the
+/// values the vector path hands back (magnitudes past the FP16 range, and the tail).
+#[cfg(any(feature = "cuda", test))]
+pub(crate) fn bf16_piece_as_f16_scalar(raw: &[u8], out: &mut [u8]) {
     static TABLE: std::sync::LazyLock<Vec<[u8; 2]>> = std::sync::LazyLock::new(|| {
         (0..=u16::MAX)
             .map(|bits| {
@@ -4396,6 +4633,55 @@ pub(crate) fn bf16_piece_as_f16(raw: &[u8], out: &mut [u8]) {
     let table: &[[u8; 2]] = &TABLE;
     for (o, r) in out.as_chunks_mut::<2>().0.iter_mut().zip(raw.as_chunks::<2>().0) {
         *o = table[usize::from(u16::from_le_bytes(*r))];
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", any(feature = "cuda", test)))]
+#[target_feature(enable = "avx2,f16c")]
+unsafe fn bf16_piece_as_f16_avx2(raw: &[u8], out: &mut [u8]) {
+    use std::arch::x86_64::*;
+    let n = out.len() / 2;
+    let mut i = 0usize;
+    // 16 values per iteration: low/high 128-bit loads, widened to F32 (a 16-bit shift), then
+    // the hardware F32 -> F16 conversion. Values past 65504 or NaN saturate/quiet through the
+    // hardware converter, so they are detected afterwards (infinite result from a finite or
+    // NaN input) and redone through the table.
+    while i + 16 <= n {
+        let mut redo = [false; 16];
+        for half in 0..2 {
+            let base = i + half * 8;
+            // SAFETY: 16 pairs remain in both slices, so each half load/store is in bounds.
+            let lo = unsafe { _mm_loadu_si128(raw.as_ptr().add(base * 2).cast()) };
+            let widened = _mm256_cvtepu16_epi32(lo);
+            let f32v = _mm256_castsi256_ps(_mm256_slli_epi32(widened, 16));
+            let conv = _mm256_cvtps_ph(f32v, 0);
+            unsafe { _mm_storeu_si128(out.as_mut_ptr().add(base * 2).cast(), conv) };
+            // A value needs the table iff |v| > 65504 or v is NaN (the hardware converter
+            // saturates the first to infinity and quiets the second).
+            let huge = _mm256_cmp_ps(_mm256_and_ps(f32v, _mm256_castsi256_ps(_mm256_set1_epi32(0x7fff_ffff))), _mm256_set1_ps(65504.0), _CMP_GT_OQ);
+            let nan = _mm256_cmp_ps(f32v, f32v, _CMP_UNORD_Q);
+            let bad = _mm256_movemask_ps(_mm256_or_ps(huge, nan));
+            for lane in 0..8 {
+                if bad & (1 << lane) != 0 {
+                    redo[half * 8 + lane] = true;
+                }
+            }
+        }
+        for (k, &r) in redo.iter().enumerate() {
+            if r {
+                let idx = i + k;
+                // SAFETY: idx names a pair inside both slices.
+                let src = unsafe { std::ptr::read_unaligned(raw.as_ptr().add(idx * 2).cast::<[u8; 2]>()) };
+                let dst = unsafe { out.as_mut_ptr().add(idx * 2).cast::<[u8; 2]>() };
+                let v = half::bf16::from_le_bytes(src).to_f32().clamp(-65504.0, 65504.0);
+                // SAFETY: the destination pair is inside `out`.
+                unsafe { std::ptr::write(dst, half::f16::from_f32(v).to_le_bytes()) };
+            }
+        }
+        i += 16;
+    }
+    if i < n {
+        bf16_piece_as_f16_scalar(&raw[i * 2..], &mut out[i * 2..]);
     }
 }
 

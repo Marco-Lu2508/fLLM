@@ -16,7 +16,7 @@ impl Cpu {
     pub fn new() -> Self {
         Self {
             backend: CpuBackend::new(),
-            stream: CpuStream,
+            stream: CpuStream::default(),
         }
     }
 }

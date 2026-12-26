@@ -219,6 +219,8 @@ fn family_for(model_type: &str) -> Option<(Family, &'static str)> {
         "solar_open" => (Family::Qwen, "glm4moe"),
         "jais2" => (Family::Llama, "jais2"),
         "nemotron" => (Family::Llama, "nemotron"),
+        "sdar" => (Family::Qwen, "sdar"),
+        "sdar_moe" => (Family::Qwen, "sdar_moe"),
         "internlm2" => (Family::Llama, "internlm2"),
         "cwm" => (Family::Llama, "cwm"),
         "hy_v3" => (Family::Llama, "hy_v3"),
@@ -1021,6 +1023,12 @@ impl Plan {
         if let Some(plan) = crate::classic::plan_for(&raw, cfg)? {
             return Ok(plan);
         }
+        if raw == "nemotron_labs_diffusion" {
+            return crate::diffusion_lm::plan_nemotron(cfg);
+        }
+        if raw == "diffusion_gemma" {
+            return crate::diffusion_lm::plan_diffusion_gemma(cfg);
+        }
         if matches!(raw.as_str(), "gemma4" | "gemma4_text") {
             return crate::gemma::plan(cfg);
         }
@@ -1091,6 +1099,7 @@ impl Plan {
                         | "qwen3_5_moe_text"
                         | "cohere2_moe"
                         | "xverse_moe"
+                        | "sdar_moe"
                         | "solar_open"
                         | "hy_v3"
                         | "exaone_moe"
@@ -1416,6 +1425,12 @@ impl Plan {
             if let Some(scale) = flt(cfg, "global_attention_scale") {
                 f!("attention.global_scale", scale);
             }
+        }
+        if matches!(arch, "sdar" | "sdar_moe") {
+            // SDAR mask token: the published tokenizer's <|MASK|> is 151669; configs may carry their own.
+            let mask = num(cfg, "mask_token_id").unwrap_or(151669);
+            meta.push(("sdar.mask_token_id".into(), Meta::U32(mask as u32)));
+            meta.push(("diffusion.mask_token_id".into(), Meta::U32(mask as u32)));
         }
         if matches!(arch, "hunyuan-dense" | "hunyuan-moe") {
             meta.push((
@@ -2914,6 +2929,9 @@ impl Plan {
         };
         if self.arch == "gemma4" {
             return crate::gemma::map(self, n);
+        }
+        if matches!(self.arch.as_str(), "nemotron_labs_diffusion" | "diffusion-gemma" | "diffusion_gemma") {
+            return crate::diffusion_lm::map(self, n);
         }
         if self.arch == "gemma3n" {
             return crate::gemma3n::map(self, n);

@@ -7,7 +7,7 @@ use std::path::Path;
 pub const DOCTOR_HELP: &str = "usage: fllm-rs doctor [--url http://127.0.0.1:8000] [--api-key KEY] [--folder DIR]
 Checks what the coding agent needs: the server and its model, the tool list, the command sandbox, git, the Studio folder, the
 permission settings, skills and the terminal programs (bubblewrap, docker, ssh). Exit code 1 when a check fails.
-`fllm-rs doctor --gpu` checks the graphics cards instead: does the GPU do the work, or does the CPU?";
+`fllm-rs doctor --gpu` checks the graphics cards instead: does the GPU do the work, or does the CPU?\n`fllm-rs doctor --bundle [--out PATH]` writes one diagnostics text file (versions, devices, configuration, doctor output, last log lines) with keys, tokens and home paths removed; --print shows it instead of writing.";
 
 pub const INSIGHTS_HELP: &str = "usage: fllm-rs insights [--days N] [--profile NAME] [--json]
 What the headless agent did in the last N days (default 30), from the sessions in the Studio folder: runs, steps, tool calls by
@@ -80,6 +80,10 @@ pub fn doctor(args: &[String]) -> Result<i32, String> {
         println!();
         println!("{}", crate::gpu_check::HELP);
         return Ok(0);
+    }
+    // `doctor --bundle`: one redacted text file for a bug report (see diagnostics.rs).
+    if args.iter().any(|a| a == "--bundle") {
+        return crate::diagnostics::run_bundle(args);
     }
     // `doctor --gpu`: one line per GPU, does it do the work or does the CPU
     if args.iter().any(|a| a == "--gpu") {

@@ -397,6 +397,8 @@ struct FllmStream {
     int sms = 0;
     int *argmax_out = nullptr;  // device ids of the last argmax (rows x int)
     size_t argmax_cap = 0;
+    float *argmax_prob_out = nullptr;  // probabilities (cap x float), then ids (cap x int) of the last argmax_prob
+    size_t argmax_prob_cap = 0;
     void *sample_scratch = nullptr;  // parameters, lists and results of the last sample call, and the work copy of the logits
     size_t sample_cap = 0;
     // Results of argmax / sample launches that the host collects later (fllm_cuda_argmax_async, fllm_cuda_sample_async): two slots in pinned memory, each with
@@ -410,6 +412,15 @@ struct FllmStream {
         cudaEvent_t ev = nullptr;
         bool pending = false;
     } aout[2];
+    // Asynchronous downloads into pinned slots (fllm_cuda_download_async): each slot owns
+    // one pinned buffer and one event, so a copy can be in flight while the host keeps
+    // computing and is collected later with fllm_cuda_download_wait.
+    struct AsyncDl {
+        void *host = nullptr;
+        size_t cap = 0;
+        cudaEvent_t ev = nullptr;
+        bool pending = false;
+    } adl[2];
     const int *last_ids_dev = nullptr;  // device ids of the last argmax / sample launch: the input of fllm_cuda_embed_gather
     // CUDA graphs of whole decode steps (see fllm_cuda_graph_begin): the one being captured, and a counter that is bumped whenever a
     // scratch buffer a captured kernel may point to is freed (a graph captured before that is stale)
@@ -509,6 +520,7 @@ void fllm_cuda_stream_destroy(FllmStream *st) {
     cudaFree(st->q4z_ws);
             st->epoch++;
     cudaFree(st->argmax_out);
+    cudaFree(st->argmax_prob_out);
     cudaFree(st->l1_out);
     for (void *p : st->act_tmp) cudaFree(p);
     cudaFree(st->act_check);
@@ -519,6 +531,10 @@ void fllm_cuda_stream_destroy(FllmStream *st) {
         cudaFreeHost(o.top_ids);
         cudaFreeHost(o.top_lp);
         if (o.ev) cudaEventDestroy(o.ev);
+    }
+    for (auto &d : st->adl) {
+        cudaFreeHost(d.host);
+        if (d.ev) cudaEventDestroy(d.ev);
     }
     for (auto *g : st->graphs) {
         if (g) {
@@ -705,6 +721,42 @@ int fllm_cuda_download(FllmStream *st, void *dst, const void *src, size_t bytes)
 int fllm_cuda_copy(FllmStream *st, void *dst, const void *src, size_t bytes) {
     PREP(st);
     CHECK(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToDevice, st->s), "copy");
+    return 0;
+}
+
+// Enqueue a download into the pinned buffer of slot `slot` (0 or 1) and return at once;
+// the event records when the copy is done. fllm_cuda_download_wait collects it into the
+// caller's buffer. A slot still pending is an error.
+int fllm_cuda_download_async(FllmStream *st, int slot, const void *src, size_t bytes) {
+    PREP(st);
+    if (slot < 0 || slot > 1) return fllm_set_error("download_async: slot %d out of range (0 or 1)", slot);
+    FllmStream::AsyncDl &d = st->adl[slot];
+    if (d.pending) return fllm_set_error("download_async: slot %d is still pending", slot);
+    if (bytes > d.cap) {
+        CHECK(cudaStreamSynchronize(st->s), "cudaStreamSynchronize");
+        cudaFreeHost(d.host);
+        d.host = nullptr;
+        d.cap = 0;
+        CHECK(cudaHostAlloc(&d.host, bytes > 0 ? bytes : 1, cudaHostAllocDefault), "cudaHostAlloc(download_async)");
+        d.cap = bytes;
+    }
+    if (!d.ev) CHECK(cudaEventCreateWithFlags(&d.ev, cudaEventDisableTiming), "cudaEventCreate(download_async)");
+    CHECK(cudaMemcpyAsync(d.host, src, bytes, cudaMemcpyDeviceToHost, st->s), "download_async");
+    CHECK(cudaEventRecord(d.ev, st->s), "cudaEventRecord(download_async)");
+    d.pending = true;
+    return 0;
+}
+
+// Wait for the asynchronous download of `slot` and copy its bytes into `dst`. A finished
+// (or never enqueued) slot is a no-op success.
+int fllm_cuda_download_wait(FllmStream *st, int slot, void *dst, size_t bytes) {
+    if (slot < 0 || slot > 1) return fllm_set_error("download_wait: slot %d out of range (0 or 1)", slot);
+    FllmStream::AsyncDl &d = st->adl[slot];
+    if (!d.pending) return 0;
+    CHECK(cudaEventSynchronize(d.ev), "download_wait");
+    d.pending = false;
+    if (bytes > d.cap) return fllm_set_error("download_wait: %zu bytes into a %zu byte slot", bytes, d.cap);
+    if (dst && dst != d.host) memcpy(dst, d.host, bytes);
     return 0;
 }
 
@@ -1505,6 +1557,28 @@ int fllm_cuda_argmax(FllmStream *st, const float *logits, int rows, int vocab, i
     CHECK(cudaStreamSynchronize(st->s), "argmax sync");
     return 0;
 }
+// The index of the largest logit of each row with its plain-softmax probability, copied to
+// `host_ids` (rows ints) and `host_probs` (rows floats): greedy diffusion passes without moving
+// the logits. The device buffer has its own size and is kept between calls.
+int fllm_cuda_argmax_prob(FllmStream *st, const float *logits, int rows, int vocab, int *host_ids, float *host_probs) {
+    PREP(st);
+    if (rows <= 0 || vocab <= 0) return fllm_set_error("argmax_prob: empty input");
+    if ((size_t)rows > st->argmax_prob_cap) {
+        const size_t cap = (size_t)rows * 2 > 1024 ? (size_t)rows * 2 : 1024;
+        CHECK(cudaStreamSynchronize(st->s), "cudaStreamSynchronize");
+        cudaFree(st->argmax_prob_out);
+        st->argmax_prob_out = nullptr;
+        st->argmax_prob_cap = 0;
+        CHECK(cudaMalloc(&st->argmax_prob_out, cap * (sizeof(float) + sizeof(int))), "cudaMalloc(argmax_prob)");
+        st->argmax_prob_cap = cap;
+    }
+    int *ids = reinterpret_cast<int *>(st->argmax_prob_out + st->argmax_prob_cap);
+    if (int e = fllm_argmax_prob_launch(st->s, logits, rows, vocab, ids, st->argmax_prob_out)) return e;
+    CHECK(cudaMemcpyAsync(host_ids, ids, (size_t)rows * sizeof(int), cudaMemcpyDeviceToHost, st->s), "argmax_prob ids download");
+    CHECK(cudaMemcpyAsync(host_probs, st->argmax_prob_out, (size_t)rows * sizeof(float), cudaMemcpyDeviceToHost, st->s), "argmax_prob probs download");
+    CHECK(cudaStreamSynchronize(st->s), "argmax_prob sync");
+    return 0;
+}
 // Sampling a batch of rows on the device (sampling.cu). `params` is `rows` FllmSampleRow structs on the host; the lists are host arrays
 // that the call uploads. The logits stay unchanged: the kernel works on a copy, a few rows at a time (at most 64 MiB of work space).
 // Results are copied back.
@@ -1960,6 +2034,16 @@ int fllm_cuda_moe_align(FllmStream *st, const int32_t *ids, int32_t *sorted, int
                         int expert_offset, int num_local, int block) {
     PREP(st);
     return fllm_moe_align_launch(st->s, ids, sorted, block_expert, num_post, pairs, expert_offset, num_local, block);
+}
+int fllm_cuda_moe_align_masked(FllmStream *st, const int32_t *ids, const signed char *mask, int32_t *sorted, int32_t *block_expert,
+                             int32_t *num_post, int pairs, int num_local, int block) {
+    PREP(st);
+    return fllm_moe_align_masked_launch(st->s, ids, mask, sorted, block_expert, num_post, pairs, num_local, block);
+}
+int fllm_cuda_device_sync(int dev) {
+    if (cudaSetDevice(dev) != cudaSuccess) return fllm_set_error("device sync: cudaSetDevice failed");
+    if (cudaDeviceSynchronize() != cudaSuccess) return fllm_set_error("device sync: cudaDeviceSynchronize failed");
+    return 0;
 }
 int fllm_cuda_moe_grouped_supported(int kind, int cols, int block) {
 #if !defined(__HIPCC__)

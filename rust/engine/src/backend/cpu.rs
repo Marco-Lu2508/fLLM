@@ -264,6 +264,10 @@ impl CpuBackend {
 }
 
 impl Backend for CpuBackend {
+    fn reads_visible_blocks_only(&self) -> bool {
+        true
+    }
+
     fn name(&self) -> &str {
         "CPU"
     }
@@ -277,7 +281,7 @@ impl Backend for CpuBackend {
     }
 
     fn create_stream(&self) -> Result<Box<dyn Stream>, BackendError> {
-        Ok(Box::new(CpuStream))
+        Ok(Box::new(CpuStream::default()))
     }
 
     fn allocate_buffer(&self, size: usize) -> Result<DeviceBuffer, BackendError> {
@@ -300,12 +304,165 @@ impl Backend for CpuBackend {
         moe::buffer_table(self, &buffers)
     }
 
+    fn moe_device_available(&self) -> bool {
+        // The CPU backend stands in for the card in the tests: with `FLLM_CPU_MOE_GROUPED=1` (and
+        // only `1`; `0` counts as off) the decoder takes exactly the grouped device path (routing
+        // on the device, grouped kernels, per-expert tables), so the slot split is exercised
+        // against the host reference. Off by default the CPU backend keeps its earlier behaviour
+        // (no device MoE operations).
+        std::env::var_os("FLLM_CPU_MOE_GROUPED").is_some_and(|v| v == "1")
+    }
+
+    fn moe_slot_ops_supported(&self) -> bool {
+        self.moe_device_available()
+    }
+
+    fn moe_grouped_supported(&self, _quant_type: QuantType, _cols: usize, _block: usize) -> bool {
+        true
+    }
+
+    fn moe_linear_supported(&self, _quant_type: QuantType, _cols: usize) -> bool {
+        true
+    }
+
+    fn upload_pointer_table_opt(&self, entries: &[Option<&DeviceWeight>]) -> Result<DeviceBuffer, BackendError> {
+        let buffers: Vec<Option<&DeviceBuffer>> = entries.iter().map(|w| w.map(|x| &x.buffer)).collect();
+        moe::buffer_table_opt(self, &buffers)
+    }
+
+    fn upload_bias_table_opt(&self, entries: &[Option<&DeviceWeight>]) -> Result<DeviceBuffer, BackendError> {
+        let mut buffers: Vec<Option<&DeviceBuffer>> = Vec::with_capacity(entries.len());
+        for w in entries {
+            buffers.push(match w {
+                Some(x) => Some(x.bias.as_ref().ok_or_else(|| invalid("upload_bias_table_opt: weight without a bias"))?),
+                None => None,
+            });
+        }
+        moe::buffer_table_opt(self, &buffers)
+    }
+
+    fn write_pool_entry(&self, table: &DeviceBuffer, index: usize, buffer: Option<&DeviceBuffer>) -> Result<(), BackendError> {
+        let (id, offset) = match buffer {
+            Some(b) => {
+                // Keep the handle reachable through the registry, like `buffer_table_opt` does.
+                if let Ok(mut map) = moe::registry_lock() {
+                    map.insert(b.id, Arc::downgrade(&b.handle));
+                }
+                (b.id, b.offset as u64)
+            }
+            None => (0, 0),
+        };
+        self.write_table_entry16(table, index, id, offset)
+    }
+
+    fn write_table_entry16(&self, dst: &DeviceBuffer, index: usize, id: u64, offset: u64) -> Result<(), BackendError> {
+        with_buffer_slice_mut(dst, |d| {
+            let at = index * 16;
+            let end = at + 16;
+            if end > d.len() {
+                return Err(invalid("write_table_entry16: past the end of the table"));
+            }
+            d[at..at + 8].copy_from_slice(&id.to_le_bytes());
+            d[at + 8..end].copy_from_slice(&offset.to_le_bytes());
+            Ok(())
+        })?
+    }
+
+    fn write_table_entries(&self, dst: &DeviceBuffer, offset: usize, bytes: &[u8]) -> Result<(), BackendError> {
+        with_buffer_slice_mut(dst, |d| {
+            let end = offset.checked_add(bytes.len()).ok_or_else(|| invalid("write_table_entries: overflow"))?;
+            if end > d.len() {
+                return Err(invalid("write_table_entries: past the end of the table"));
+            }
+            d[offset..end].copy_from_slice(bytes);
+            Ok(())
+        })?
+    }
+
+    fn device_sync(&self) -> Result<(), BackendError> {
+        Ok(())
+    }
+
     fn upload_bias_table(&self, weights: &[&DeviceWeight]) -> Result<DeviceBuffer, BackendError> {
         let buffers: Vec<&DeviceBuffer> = weights
             .iter()
             .map(|w| w.bias.as_ref().ok_or_else(|| invalid("upload_bias_table: weight without a bias")))
             .collect::<Result<_, _>>()?;
         moe::buffer_table(self, &buffers)
+    }
+
+    #[cfg(test)]
+    fn expert_device_part(
+        &self,
+        _name: &str,
+        raw_bytes: &[u8],
+        quant_type: QuantType,
+        rows: usize,
+        _cols: usize,
+        _bias: Option<&[f32]>,
+        _scale: f32,
+        _input_scale: f32,
+    ) -> Result<crate::backend::ExpertDevicePart, BackendError> {
+        #[cfg(test)]
+        PROBE_CONVERSIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        match PROBE_MODE.load(std::sync::atomic::Ordering::Relaxed) {
+            PROBE_F16_AS_BF16 if quant_type == QuantType::F16 => {
+                let other: Vec<u8> = raw_bytes
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .flat_map(|b| half::bf16::from_f32(half::f16::from_le_bytes([b[0], b[1]]).to_f32()).to_le_bytes())
+                    .collect();
+                Ok((QuantType::BF16, other, None))
+            }
+            PROBE_F16_AS_F32 if quant_type == QuantType::F16 => {
+                let other: Vec<u8> = raw_bytes
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .flat_map(|b| half::f16::from_le_bytes([b[0], b[1]]).to_f32().to_le_bytes())
+                    .collect();
+                Ok((QuantType::F32, other, None))
+            }
+            PROBE_Q8_0_GROWS if quant_type == QuantType::Q8_0 => {
+                let mut other = raw_bytes.to_vec();
+                other.resize(raw_bytes.len() + rows, 0);
+                Ok((QuantType::Q8_0, other, None))
+            }
+            _ => Ok((quant_type, raw_bytes.to_vec(), None)),
+        }
+    }
+
+    #[cfg(test)]
+    fn upload_expert_device_part(
+        &self,
+        stream: &mut dyn crate::backend::Stream,
+        dst: &mut crate::backend::DeviceBuffer,
+        device_bytes: &[u8],
+        extra: Option<&mut crate::backend::DeviceBuffer>,
+        extra_bytes: Option<&[u8]>,
+    ) -> Result<(), crate::backend::BackendError> {
+        probe_upload_expert_device_part(stream, dst, device_bytes, extra, extra_bytes)
+    }
+
+    #[cfg(test)]
+    fn upload_expert_weight(
+        &self,
+        name: &str,
+        raw_bytes: &[u8],
+        quant_type: QuantType,
+        rows: usize,
+        cols: usize,
+        bias: Option<&[f32]>,
+    ) -> Result<DeviceWeight, BackendError> {
+        // a device layout of the same size that differs from the file layout (a T4 stores
+        // BF16 files as FP16; here the other way round). The host part is `expert_device_part`
+        // above; the upload goes through it so both paths share the conversion.
+        if PROBE_MODE.load(std::sync::atomic::Ordering::Relaxed) != PROBE_OFF {
+            let (device_type, bytes, _) = self.expert_device_part(name, raw_bytes, quant_type, rows, cols, bias, 1.0, 0.0)?;
+            return self.upload_weight(name, &bytes, device_type, rows, cols, bias);
+        }
+        self.upload_weight(name, raw_bytes, quant_type, rows, cols, bias)
     }
 
     fn upload_weight(
@@ -466,8 +623,8 @@ fn attention_scalar(
     let group = heads / p.num_kv_heads;
     let mut out = vec![0.0f32; lengths.len() * heads * dv];
     let mut scores = Vec::new();
-    for (r, &n) in lengths.iter().enumerate() {
-        let n = n as usize;
+    for (r, &len) in lengths.iter().enumerate() {
+        let n = (len as usize).max(1);
         let start = match (p.chunk, p.window) {
             (Some(c), _) => (n - 1) / c * c,
             (None, Some(w)) => n.saturating_sub(w),
@@ -520,9 +677,41 @@ fn attention_scalar(
 }
 
 /// Execution stream for host CPU.
-pub struct CpuStream;
+#[derive(Default)]
+pub struct CpuStream {
+    /// Bytes of the asynchronous downloads queued in slots 0 and 1, waiting
+    /// for `download_collect` (the stand-in copies at queue time, so the
+    /// host bytes are already final; the slot only tracks what is pending).
+    pub pending: [usize; 2],
+    /// Test builds: the block tables and lengths seen since `begin_step`, by address and length, with their contents.
+    #[cfg(test)]
+    step_arrays: Option<Vec<(usize, Vec<i64>)>>,
+}
+
+#[cfg(test)]
+impl CpuStream {
+    /// CUDA and HIP stage a host array once per `begin_step` and know it by its address and size: an array that is written again within a
+    /// step would be read in its old state there.
+    fn check_step_array(&mut self, array: &[i64]) {
+        let Some(seen) = self.step_arrays.as_mut() else { return };
+        match seen.iter().find(|(at, old)| *at == array.as_ptr() as usize && old.len() == array.len()) {
+            Some((_, old)) => assert!(old == array, "a block table changed within a step without a new begin_step"),
+            None => seen.push((array.as_ptr() as usize, array.to_vec())),
+        }
+    }
+}
 
 impl Stream for CpuStream {
+    #[cfg(test)]
+    fn begin_step(&mut self) {
+        self.step_arrays = Some(Vec::new());
+    }
+
+    #[cfg(test)]
+    fn end_step(&mut self) {
+        self.step_arrays = None;
+    }
+
     fn synchronize(&mut self) -> Result<(), BackendError> {
         Ok(())
     }
@@ -547,6 +736,33 @@ impl Stream for CpuStream {
             )));
         }
         with_buffer_slice(src, |s| dst.copy_from_slice(&s[..dst.len()]))
+    }
+
+    fn download_async(&mut self, slot: usize, dst: &mut [u8], src: &DeviceBuffer) -> Result<(), BackendError> {
+        if slot > 1 {
+            return Err(BackendError::BufferError(format!("download slot {slot} out of range (0 or 1)")));
+        }
+        if self.pending[slot] > 0 {
+            return Err(BackendError::BufferError(format!("download slot {slot} still pending")));
+        }
+        self.download(dst, src)?;
+        self.pending[slot] = dst.len();
+        Ok(())
+    }
+
+    fn download_collect(&mut self, slot: usize, dst: &mut [u8]) -> Result<(), BackendError> {
+        if slot > 1 {
+            return Err(BackendError::BufferError(format!("download slot {slot} out of range (0 or 1)")));
+        }
+        if dst.len() < self.pending[slot] {
+            return Err(BackendError::BufferError(format!(
+                "download collect of {} bytes into a {} byte buffer",
+                self.pending[slot],
+                dst.len()
+            )));
+        }
+        self.pending[slot] = 0;
+        Ok(())
     }
 
     fn copy_buffer(
@@ -2130,6 +2346,11 @@ fn attention_paged(
         layer_idx: usize,
         params: &AttentionParams,
     ) -> Result<(), BackendError> {
+        #[cfg(test)]
+        {
+            self.check_step_array(block_tables);
+            self.check_step_array(lengths);
+        }
         params.validate(kv, block_tables, lengths, layer_idx)?;
         let (dk, dv, heads) = (params.head_dim, params.value_dim, params.num_heads);
         let rows = lengths.len();
@@ -2199,6 +2420,234 @@ fn attention_paged(
         write_f32(out, &attn_out, "attention_paged")
     }
 
+    fn supports_dsa(&self, _params: &DsaParams, _key_dim: usize, _kv_kind: i32) -> bool {
+        true
+    }
+
+    /// CPU stand-in for `dsa.cu`: writes indexer keys to the store, scores
+    /// every visible position through the block table (slot =
+    /// table[p/block] * block + p%block, exactly as the kernel), and keeps
+    /// the best `topk` positions ascending (-1 padded). Pooled mode pools
+    /// per-channel softmax(gate+ape) over each pool first (as
+    /// `dsa_pool_scores_kernel`), then expands kept pools to tokens plus
+    /// the always-tail unfinished pool (as `dsa_expand_kernel`).
+    #[allow(clippy::too_many_arguments)]
+    fn dsa_select(
+        &mut self,
+        sel: &mut DeviceBuffer,
+        store: &mut DeviceBuffer,
+        q: &DeviceBuffer,
+        k: &DeviceBuffer,
+        gate: Option<&DeviceBuffer>,
+        ape: Option<&DeviceBuffer>,
+        w: &DeviceBuffer,
+        slots: &[usize],
+        block_tables: &[i64],
+        lengths: &[i64],
+        params: &DsaParams,
+    ) -> Result<(), BackendError> {
+        let rows = lengths.len();
+        let (dim, heads) = (params.dim, params.heads);
+        let width = params.store_width();
+        let slot_of = |r: usize, p: usize| -> usize {
+            block_tables[r * params.stride + p / params.block_size] as usize * params.block_size + p % params.block_size
+        };
+        let q_data = read_f32(q)?;
+        let k_data = read_f32(k)?;
+        let w_data = read_f32(w)?;
+        let gate_data: Vec<f32> = match gate {
+            Some(g) => read_f32(g)?,
+            None => Vec::new(),
+        };
+        let ape_data: Vec<f32> = match ape {
+            Some(a) => read_f32(a)?,
+            None => Vec::new(),
+        };
+        // Write new keys (and gate scores) into the store.
+        let mut store_data = read_f32(store)?;
+        for r in 0..rows {
+            let slot = slots[r];
+            for d in 0..dim {
+                store_data[slot * width + d] = k_data[r * dim + d];
+                if params.kpool > 1 {
+                    store_data[slot * width + dim + d] = gate_data[r * dim + d];
+                }
+            }
+        }
+        write_f32(store, &store_data, "dsa_select")?;
+        let sel_width = params.sel_width();
+        let mut out: Vec<i32> = vec![-1; rows * sel_width];
+        for r in 0..rows {
+            let n = lengths[r] as usize;
+            let qw = &q_data[r * heads * dim..(r + 1) * heads * dim];
+            let ws = &w_data[r * heads..(r + 1) * heads];
+            let list: Vec<u32> = if params.kpool > 1 {
+                let kpool = params.kpool;
+                let complete = n / kpool;
+                let mut scored: Vec<(f32, u32)> = (0..complete)
+                    .map(|pool| {
+                        let mut pooled = vec![0.0f32; dim];
+                        for c in 0..dim {
+                            let mut mx = f32::NEG_INFINITY;
+                            let mut lg = vec![0.0f32; kpool];
+                            for j in 0..kpool {
+                                let p = pool * kpool + j;
+                                let sl = slot_of(r, p);
+                                lg[j] = store_data[sl * width + dim + c] + ape_data[j * dim + c];
+                                if lg[j] > mx { mx = lg[j]; }
+                            }
+                            let ex: Vec<f32> = lg.iter().map(|&v| (v - mx).exp()).collect();
+                            let sum: f32 = ex.iter().sum();
+                            let acc: f32 = ex.iter().enumerate().map(|(j, &e)| {
+                                let sl = slot_of(r, pool * kpool + j);
+                                e / sum * store_data[sl * width + c]
+                            }).sum();
+                            pooled[c] = acc;
+                        }
+                        let mut score = 0.0f32;
+                        for h in 0..heads {
+                            let mut dot = 0.0f32;
+                            for d in 0..dim {
+                                dot += qw[h * dim + d] * pooled[d];
+                            }
+                            dot *= params.scale;
+                            if dot > 0.0 {
+                                score += dot * ws[h] * params.head_scale;
+                            }
+                        }
+                        (score, pool as u32)
+                    })
+                    .collect();
+                let keep = (params.topk / kpool).min(scored.len());
+                scored.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+                let mut pools: Vec<u32> = scored[..keep].iter().map(|s| s.1).collect();
+                pools.sort_unstable();
+                let mut v: Vec<u32> = pools.iter().flat_map(|&pool| (0..kpool as u32).map(move |j| pool * kpool as u32 + j)).collect();
+                if params.always_tail {
+                    v.extend((n - n % kpool) as u32..n as u32);
+                }
+                v.sort_unstable();
+                v
+            } else {
+                let mut scored: Vec<(f32, u32)> = (0..n)
+                    .map(|p| {
+                        let sl = slot_of(r, p);
+                        let key = &store_data[sl * width..sl * width + dim];
+                        let mut score = 0.0f32;
+                        for h in 0..heads {
+                            let mut dot = 0.0f32;
+                            for d in 0..dim {
+                                dot += qw[h * dim + d] * key[d];
+                            }
+                            dot *= params.scale;
+                            if dot > 0.0 {
+                                score += dot * ws[h] * params.head_scale;
+                            }
+                        }
+                        (score, p as u32)
+                    })
+                    .collect();
+                if n <= params.topk {
+                    scored.iter().map(|s| s.1).collect()
+                } else {
+                    scored.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+                    let mut best: Vec<u32> = scored[..params.topk].iter().map(|s| s.1).collect();
+                    best.sort_unstable();
+                    best
+                }
+            };
+            for (j, &pos) in list.iter().enumerate() {
+                if j < sel_width {
+                    out[r * sel_width + j] = pos as i32;
+                }
+            }
+        }
+        with_typed_mut::<i32, _>(sel, |dst| {
+            if dst.len() < out.len() {
+                return Err(invalid("dsa_select output too small"));
+            }
+            dst[..out.len()].copy_from_slice(&out);
+            Ok(())
+        })??;
+        Ok(())
+    }
+
+    /// CPU stand-in for `dsa_attn_kernel`: attention over the POSITIONS in
+    /// `sel`, translated through `block_tables` exactly as the kernel does
+    /// (slot = tables[row][p/block_size] * block_size + p%block_size), so a
+    /// remapped (window) table works with unchanged positions.
+    fn dsa_attention(
+        &mut self,
+        out: &mut DeviceBuffer,
+        q: &DeviceBuffer,
+        kv: &DeviceKvCache,
+        block_tables: &[i64],
+        layer_idx: usize,
+        sel: &DeviceBuffer,
+        topk: usize,
+        params: &AttentionParams,
+    ) -> Result<(), BackendError> {
+        #[cfg(test)]
+        self.check_step_array(block_tables);
+        let rows = sel.size / (topk.max(1) * 4);
+        #[allow(clippy::items_after_statements)]
+        let read_i32 = |buf: &DeviceBuffer| -> Result<Vec<i32>, BackendError> {
+            with_buffer_slice(buf, |b| b.as_chunks::<4>().0.iter().map(|c| i32::from_le_bytes(*c)).collect())
+        };
+        let ids = read_i32(sel)?;
+        let q_data = read_f32(q)?;
+        let key_words = with_typed_mut::<u16, _>(&kv.key_pool, |s| s.to_vec())?;
+        let value_words = with_typed_mut::<u16, _>(&kv.value_pool, |s| s.to_vec())?;
+        let (k_off, v_off) = (kv.layer_key_offset(layer_idx), kv.layer_value_offset(layer_idx));
+        let (words_k, words_v) = (kv.layer_key_words(layer_idx), kv.layer_value_words(layer_idx));
+        let key_layer = &key_words[k_off..k_off + words_k];
+        let value_layer = &value_words[v_off..v_off + words_v];
+        let key_cache = LayerCache::new(key_layer, kv, true);
+        let value_cache = LayerCache::new(value_layer, kv, false);
+        let (dk, dv, heads) = (params.head_dim, params.value_dim, params.num_heads);
+        let group = heads / params.num_kv_heads.max(1);
+        let mut attn_out = vec![0.0f32; rows * heads * dv];
+        for r in 0..rows {
+            let list = &ids[r * topk..(r + 1) * topk];
+            let positions: Vec<usize> = list.iter().filter(|&&p| p >= 0).map(|&p| p as usize).collect();
+            if positions.is_empty() {
+                continue;
+            }
+            let slots: Vec<usize> = positions
+                .iter()
+                .map(|&p| {
+                    block_tables[r * params.stride + p / params.block_size] as usize * params.block_size + p % params.block_size
+                })
+                .collect();
+            for h in 0..heads {
+                let kh = h / group;
+                let query = &q_data[(r * heads + h) * dk..(r * heads + h + 1) * dk];
+                let mut scores: Vec<f32> = slots
+                    .iter()
+                    .map(|&slot| {
+                        let s: f32 = query.iter().enumerate().map(|(d, &qv)| qv * key_cache.value(slot, kh * dk + d)).sum();
+                        s * params.scale
+                    })
+                    .collect();
+                let sink = params.sinks.as_ref().map(|s| s[h]);
+                let max = scores.iter().copied().fold(sink.unwrap_or(f32::NEG_INFINITY), f32::max);
+                let mut sum = sink.map_or(0.0, |s| (s - max).exp());
+                for s in &mut scores {
+                    *s = (*s - max).exp();
+                    sum += *s;
+                }
+                let head_out = &mut attn_out[(r * heads + h) * dv..(r * heads + h + 1) * dv];
+                for (i, &slot) in slots.iter().enumerate() {
+                    let wgt = scores[i] / sum;
+                    for (d, o) in head_out.iter_mut().enumerate() {
+                        *o += wgt * value_cache.value(slot, kh * dv + d);
+                    }
+                }
+            }
+        }
+        write_f32(out, &attn_out, "dsa_attention")
+    }
+
     fn kv_cache_write(
         &mut self,
         kv: &DeviceKvCache,
@@ -2250,6 +2699,37 @@ fn attention_paged(
 
     fn moe_align(&mut self, ids: &DeviceBuffer, sort: &mut MoeSort, expert_offset: usize, num_local: usize) -> Result<(), BackendError> {
         moe::align(ids, sort, expert_offset, num_local)
+    }
+
+    fn moe_align_masked_host(&mut self, ids_h: &[i32], resident_mask: &[bool], sort: &mut MoeSort) -> Result<(), BackendError> {
+        moe::align_masked_host(ids_h, resident_mask, sort)
+    }
+
+    fn moe_combine(
+        &mut self,
+        out: &mut DeviceBuffer,
+        y: &DeviceBuffer,
+        weights: &DeviceBuffer,
+        tokens: usize,
+        k: usize,
+        hidden: usize,
+    ) -> Result<(), BackendError> {
+        if out.size < tokens * hidden * 4 || y.size < tokens * k * hidden * 4 || weights.size < tokens * k * 4 {
+            return Err(invalid("moe_combine: buffers too small"));
+        }
+        let yv = read_f32(y)?;
+        let wv = read_f32(weights)?;
+        let mut o = vec![0.0f32; tokens * hidden];
+        for t in 0..tokens {
+            for h in 0..hidden {
+                let mut acc = 0.0f32;
+                for j in 0..k {
+                    acc += wv[t * k + j] * yv[(t * k + j) * hidden + h];
+                }
+                o[t * hidden + h] = acc;
+            }
+        }
+        write_f32(out, &o, "moe_combine")
     }
 
     fn moe_grouped_linear(&mut self, call: MoeGrouped<'_>) -> Result<(), BackendError> {
@@ -2377,6 +2857,40 @@ fn attention_paged(
             }
         }
         write_f32(out, &out_data, "moe_expert_gemm")
+    }
+
+    fn argmax_prob_rows(&mut self, logits: &DeviceBuffer, rows: usize, vocab: usize) -> Result<Vec<(i32, f32)>, BackendError> {
+        if rows == 0 || vocab == 0 {
+            return Err(invalid("argmax_prob_rows: empty input"));
+        }
+        let data = read_f32(logits)?;
+        if data.len() < rows * vocab {
+            return Err(invalid("argmax_prob_rows: the logits buffer is smaller than rows x vocab"));
+        }
+        use rayon::prelude::*;
+        let out: Vec<(i32, f32)> = data
+            .par_chunks_exact(vocab)
+            .take(rows)
+            .map(|row| {
+                let mut best = 0usize;
+                let mut peak = f32::NEG_INFINITY;
+                for (i, &v) in row.iter().enumerate() {
+                    if v > peak {
+                        peak = v;
+                        best = i;
+                    }
+                }
+                // Plain softmax of the maximum in f32, summed in row order: the same value the
+                // host sampler computes for its confidence.
+                let mut sum = 0.0f32;
+                for &v in row {
+                    sum += (v - peak).exp();
+                }
+                let prob = if sum > 0.0 && sum.is_finite() { 1.0 / sum } else { 0.0 };
+                (best as i32, prob)
+            })
+            .collect();
+        Ok(out)
     }
 
     fn sample_rows(&mut self, logits: &DeviceBuffer, vocab: usize, batch: &SampleBatch) -> Result<SampleOutput, BackendError> {
@@ -2767,3 +3281,57 @@ fn attention_paged(
         write_f32(x, &y, "sigmoid_gate_mul")
     }
 }
+
+// Probe device layouts for the hot-expert promotion tests: the mode the next
+// `upload_expert_weight` behaves with. Tests hold the decoder test lock while a mode is set.
+#[cfg(test)]
+pub(crate) const PROBE_OFF: u8 = 0;
+#[cfg(test)]
+pub(crate) const PROBE_F16_AS_BF16: u8 = 1;
+#[cfg(test)]
+pub(crate) const PROBE_F16_AS_F32: u8 = 2;
+#[cfg(test)]
+pub(crate) const PROBE_Q8_0_GROWS: u8 = 3;
+#[cfg(test)]
+pub(crate) static PROBE_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(PROBE_OFF);
+/// Fail the Nth `upload_expert_device_part` call (1-based; 0 disables). The
+/// promotion test sets it after decoding warmup so the second (up) or third (down) upload of
+/// the next promotion fails mid-apply, with the new gate already in the slot.
+#[cfg(test)]
+pub(crate) static PROBE_FAIL_UPLOAD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(test)]
+pub(crate) static PROBE_UPLOAD_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(test)]
+pub(crate) fn probe_upload_expert_device_part(
+    stream: &mut dyn crate::backend::Stream,
+    dst: &mut crate::backend::DeviceBuffer,
+    device_bytes: &[u8],
+    extra: Option<&mut crate::backend::DeviceBuffer>,
+    extra_bytes: Option<&[u8]>,
+) -> Result<(), BackendError> {
+    let call = PROBE_UPLOAD_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    let fail_at = PROBE_FAIL_UPLOAD.load(std::sync::atomic::Ordering::Relaxed);
+    if fail_at != 0 && call == fail_at {
+        return Err(BackendError::DriverError(format!("probe: injected failure at promotion upload {call}")));
+    }
+    // The trait default copy (size checks, then the stream upload), without recursing here.
+    if extra_bytes.is_some_and(|b| !b.is_empty()) && extra.is_none() {
+        return Err(BackendError::UnsupportedOperation("expert upload keeps an extra buffer the slot does not have".into()));
+    }
+    if device_bytes.len() > dst.size {
+        return Err(BackendError::InvalidShape(format!("expert device bytes ({} bytes) do not fit its slot ({} bytes)", device_bytes.len(), dst.size)));
+    }
+    if let Some(extra_buf) = extra {
+        let extra_bytes = extra_bytes.unwrap_or(&[]);
+        if extra_bytes.len() > extra_buf.size {
+            return Err(BackendError::InvalidShape(format!("expert extra bytes ({} bytes) do not fit their slot ({} bytes)", extra_bytes.len(), extra_buf.size)));
+        }
+        let mut extra_view = extra_buf.clone();
+        stream.upload(&mut extra_view, extra_bytes)?;
+    }
+    stream.upload(dst, device_bytes)
+}
+/// Number of host conversions the probe backend performed (load-cost counting test).
+#[cfg(test)]
+pub(crate) static PROBE_CONVERSIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);

@@ -324,7 +324,19 @@ pub fn plan_attention(
             )));
         }
         let need = (n as usize).div_ceil(bs);
-        if block_tables[r * params.stride..][..need]
+        // Window mode only: blocks before the visible range may be -1
+        // (see `AttentionParams::validate`); plans below start at
+        // `start_of` and never read them.
+        let visible_from = if params.prefix_unresident {
+            match (params.chunk, params.window) {
+                (Some(c), _) => ((n as usize - 1) / c * c) / bs.max(1),
+                (None, Some(w)) => (n as usize).saturating_sub(w) / bs.max(1),
+                (None, None) => 0,
+            }
+        } else {
+            0
+        };
+        if block_tables[r * params.stride + visible_from..][..need - visible_from]
             .iter()
             .any(|&b| b < 0 || b as usize >= kv.pool_blocks)
         {

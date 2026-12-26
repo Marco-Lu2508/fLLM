@@ -252,6 +252,7 @@ moe_marlin_tc_kernel(const uint8_t *const *__restrict__ wtab, const uint8_t *con
 
     size_t s_off, z_off, dummy_tot;
     mm_offsets(rows, cols, GROUP, s_off, z_off, dummy_tot);
+    if (!wtab[e] || (GLU && !wtab2[e])) return;
     const uint4 *Bg = reinterpret_cast<const uint4 *>(wtab[e]);
     const uint16_t *Sg = reinterpret_cast<const uint16_t *>(wtab[e] + s_off);
     const uint32_t *Zg = reinterpret_cast<const uint32_t *>(wtab[e] + z_off);
@@ -453,6 +454,7 @@ moe_marlin_gemv_kernel(const uint8_t *const *__restrict__ wtab, const uint8_t *c
     const int r = (lane & 3) * 2, c8 = lane >> 2;
     const int units = (cols >> 4) / U;
 
+    if (!wtab[e] || (GLU && !wtab2[e])) return;
     const uint4 *Bg = reinterpret_cast<const uint4 *>(wtab[e]);
     const uint16_t *Sg = reinterpret_cast<const uint16_t *>(wtab[e] + s_off);
     const uint32_t *Zg = reinterpret_cast<const uint32_t *>(wtab[e] + z_off);

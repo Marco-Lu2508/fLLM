@@ -8,7 +8,7 @@ use crate::{
 };
 #[cfg(target_endian = "big")]
 use half::f16;
-use fllm_gguf_probe::MappedGguf;
+use fllm_gguf_probe::{MappedGguf, TensorBytes};
 use rayon::prelude::*;
 use serde_json::Value;
 use std::sync::atomic::AtomicBool;
@@ -16,6 +16,7 @@ use std::sync::Arc;
 
 mod mla_latent;
 mod moe_device;
+mod hot_experts;
 #[cfg(test)]
 mod moe_narrow_tests;
 mod gemma;
@@ -50,7 +51,7 @@ struct MtpProjection {
     projection: Linear,
 }
 
-enum Ffn {
+pub(crate) enum Ffn {
     /// `down(act(gate(x)) * up(x))`
     Gated {
         gate: Linear,
@@ -65,11 +66,27 @@ enum Ffn {
     None,
 }
 
-struct Expert {
+pub(crate) struct Expert {
     /// `None` for plain up/down experts (Nemotron-H).
-    gate: Option<Linear>,
-    up: Linear,
-    down: Linear,
+    pub(crate) gate: Option<Linear>,
+    pub(crate) up: Linear,
+    pub(crate) down: Linear,
+}
+
+/// File bytes of one host expert (gate + up + down packed bytes, or the f32 rows when a
+/// projection is unpacked): the byte count the host miss price is measured over.
+fn expert_bytes_of(expert: &Expert) -> u64 {
+    let proj = |l: &Linear| -> u64 {
+        match l.packed_storage() {
+            Some((_, storage)) => storage.len() as u64,
+            None => (l.rows * l.cols * 4) as u64,
+        }
+    };
+    let mut total = proj(&expert.up) + proj(&expert.down);
+    if let Some(gate) = &expert.gate {
+        total += proj(gate);
+    }
+    total
 }
 
 /// A host-resident projection ready to be streamed to the device: format, raw bytes, rows, cols.
@@ -112,11 +129,11 @@ struct ValueMoe {
     used: usize,
 }
 
-struct Moe {
+pub(crate) struct Moe {
     router: Linear,
     /// Added to the router scores for the expert selection only (DeepSeek-V3).
     bias: Option<Vec<f32>>,
-    experts: Vec<Expert>,
+    pub(crate) experts: Vec<Expert>,
     /// Read-ahead, residency and statistics of the experts in the model file (`expert_cache.rs`); `None` when they are not file data.
     cache: Option<Arc<crate::expert_cache::LayerTable>>,
     /// Always-active expert, optionally scaled by `sigmoid(shared_gate . x)`.
@@ -698,7 +715,7 @@ struct DsaStore {
     selection: std::sync::Mutex<Vec<Option<Vec<u32>>>>,
 }
 
-struct Layer {
+pub(crate) struct Layer {
     attn: Attn,
     /// Sparse-attention indexer of an MLA layer.
     indexer: Option<Box<Indexer>>,
@@ -746,7 +763,7 @@ struct Layer {
     /// RMS norm over `act(gate) * up` in front of the down projection (BitNet).
     ffn_sub_norm: Option<Vec<f32>>,
     out: Linear,
-    ffn: Ffn,
+    pub(crate) ffn: Ffn,
     attn_norm: Option<Norm>,
     ffn_norm: Option<Norm>,
     post_attn_norm: Option<Norm>,
@@ -1025,6 +1042,36 @@ pub fn set_ffn_host_from(layers: usize, first: usize) {
     }
 }
 
+/// The slot count the planner computed for this decoder (`--gpu-expert-cache` resolved against the
+/// model), or `None` when no slot plan is in force. Set by the server from its memory plan
+/// (`set_ffn_host_from` carries the cut of the same plan); a percent or a byte size is resolved here,
+/// where the expert sizes of the loaded layers are known exactly.
+static GPU_EXPERT_SLOTS: std::sync::Mutex<Option<(usize, usize)>> = std::sync::Mutex::new(None);
+
+/// Forget the slot plan (a new model load).
+pub fn clear_gpu_expert_slots() {
+    if let Ok(mut slot) = GPU_EXPERT_SLOTS.lock() {
+        *slot = None;
+    }
+}
+
+/// Set the slot plan of the next device load: `(layers, slots)`, only applied to a decoder with
+/// exactly that many layers, like [`set_ffn_host_from`].
+pub fn set_gpu_expert_slots(layers: usize, slots: usize) {
+    if let Ok(mut slot) = GPU_EXPERT_SLOTS.lock() {
+        *slot = Some((layers, slots));
+    }
+}
+
+fn gpu_expert_slots(layers: usize) -> Option<usize> {
+    GPU_EXPERT_SLOTS
+        .lock()
+        .ok()
+        .and_then(|slot| *slot)
+        .filter(|(n, _)| *n == layers)
+        .map(|(_, slots)| slots)
+}
+
 /// One expert of a mixture-of-experts layer whose weights live on the device.
 pub struct DeviceExpert {
     pub gate: Option<crate::backend::DeviceWeight>,
@@ -1038,6 +1085,235 @@ pub struct DeviceMoe {
     pub shared: Option<DeviceExpert>,
     /// Router weights and per-projection pointer tables for the fused decode path (`moe_fast`).
     pub fast: Option<DeviceMoeFast>,
+    /// The hot-expert pool tables of this layer (docs/moe-streaming.md): `Some` when only a subset of
+    /// the experts is resident and the resident set can change while the model runs. The pointer tables
+    /// then hold one entry per expert of the layer, null where the expert is not resident; the resident
+    /// weights live in the model's `ExpertPool`.
+    pub slots: Option<LayerSlots>,
+}
+
+/// The pool tables of one routed layer (docs/moe-streaming.md section 7): one pointer-table entry per
+/// expert of the layer, indexed by the expert number, null where the expert is not resident. The grouped
+/// and decode kernels read `table[expert]` directly (no remap, no slot numbers in kernels): a null entry
+/// contributes a zero row and the sort drops the pair. The weights behind a resident entry live in the
+/// global slot pool (`ExpertPool`) at the slot the policy names; `slot_of[expert]` is that slot.
+pub struct LayerSlots {
+    /// Global pool slot of every expert of the layer (`None`: not resident).
+    pub slot_of: std::sync::Mutex<Vec<Option<usize>>>,
+    /// Pointer tables over the experts (gate, up, down), one entry per expert, null when missing.
+    pub tables: Option<(Option<crate::backend::DeviceBuffer>, crate::backend::DeviceBuffer, crate::backend::DeviceBuffer)>,
+    /// Bias tables over the experts (rebuilt for the two changed entries after a promotion).
+    pub bias_tables: (Option<crate::backend::DeviceBuffer>, Option<crate::backend::DeviceBuffer>, Option<crate::backend::DeviceBuffer>),
+    /// Per-expert scale tables over the experts (`None` when every scale is 1).
+    pub scale_tables: (Option<crate::backend::DeviceBuffer>, Option<crate::backend::DeviceBuffer>, Option<crate::backend::DeviceBuffer>),
+    /// Formats and widths of this layer's experts (the pool is sized from them).
+    pub kinds: [crate::backend::QuantType; 3],
+    pub ff: usize,
+    pub dp4a: bool,
+    /// Whether the device MoE operations serve this layer grouped (the resident part runs grouped).
+    pub grouped: bool,
+    /// Number of resident experts of this layer.
+    pub resident_count: usize,
+}
+
+/// One preallocated pool slot: the device buffers of one expert (gate, up, down; gate `None` for
+/// plain experts), each sized for the packed form once at load, plus the bias buffers when the
+/// class has them. A promotion uploads into these existing buffers (stream order) and rewrites two
+/// pointer-table entries; nothing is allocated or freed while tokens are generated. The pointer
+/// tables point at `gate`/`up`/`down` of the slot, so a resident entry never moves.
+pub struct PoolSlot {
+    pub gate: Option<crate::backend::DeviceBuffer>,
+    pub up: crate::backend::DeviceBuffer,
+    pub down: crate::backend::DeviceBuffer,
+    pub gate_bias: Option<crate::backend::DeviceBuffer>,
+    pub up_bias: Option<crate::backend::DeviceBuffer>,
+    pub down_bias: Option<crate::backend::DeviceBuffer>,
+    pub gate_extra: Option<crate::backend::DeviceBuffer>,
+    pub up_extra: Option<crate::backend::DeviceBuffer>,
+    pub down_extra: Option<crate::backend::DeviceBuffer>,
+    /// Bias row counts of the class (0 when the projection has no bias), for the upload sizes.
+    pub gate_rows: usize,
+    pub up_rows: usize,
+    pub down_rows: usize,
+}
+
+/// The device slot pool of the hot-expert cache: equal slots per size class (one class per distinct
+/// expert shape of the model), allocated once at load with the packed bytes of each projection
+/// (Marlin and the other upload layouts included: the initial upload measures the packed form, and
+/// the slot takes that size). A promotion copies into the victim's slot (in the victim's size
+/// class) and changes two pointer-table entries (plus the bias and scale entries); nothing is
+/// allocated or freed while tokens are generated, and the bytes on the card never exceed the plan.
+/// `slots[class][slot]` is the preallocated buffer set of that slot; `resident[slot]` (global) is
+/// its occupant in the policy numbering, mirrored here for the table rewrites.
+pub struct ExpertPool {
+    /// Preallocated device buffers per (size class, slot).
+    pub slots: Vec<Vec<PoolSlot>>,
+    /// Size class of every policy slot and the index inside the class.
+    pub slot_class: Vec<usize>,
+    pub slot_index: Vec<usize>,
+    /// Bytes of one slot of each class (gate+up+down device bytes, the class stride with padding).
+    pub class_bytes: Vec<u64>,
+    /// Total bytes the pool holds on the device (the plan's expert bytes, never exceeded).
+    pub total_bytes: u64,
+    /// Device kinds of every size class (gate, up, down of its first expert): a promotion may
+    /// only overwrite a slot of the same class, never a slot whose kinds differ (a Q4_K_M model
+    /// mixes Q4_K and Q5_K experts; their device bytes can coincide while their kinds do not).
+    pub class_kinds: Vec<[crate::backend::QuantType; 3]>,
+}
+
+impl ExpertPool {
+    /// The (class, index) of a global policy slot.
+    pub fn locate(&self, global: usize) -> Option<(usize, usize)> {
+        Some((self.slot_class.get(global).copied()?, self.slot_index.get(global).copied()?))
+    }
+
+    /// The preallocated buffers of a global slot.
+    pub fn get(&self, global: usize) -> Option<&PoolSlot> {
+        let (class, index) = self.locate(global)?;
+        self.slots.get(class).and_then(|c| c.get(index))
+    }
+}
+
+/// One packed source of an expert projection for the staging thread: its quant kind and the bytes
+/// in the file layout (`TensorBytes` is an `Arc` view into the mapping, so cloning it is cheap and
+/// reading it is what faults the pages in, on the helper thread).
+pub struct StageSource {
+    pub kind: u32,
+    pub bytes: TensorBytes,
+}
+
+/// Shapes of one expert projection for the staging conversion: `(rows, cols, bias rows, scale, input_scale)`.
+pub type StageProjShape = (usize, usize, usize, f32, f32);
+
+/// The three projections of one expert.
+pub type StageExpertShapes = [StageProjShape; 3];
+
+/// One staged projection: the device bytes a first upload keeps, its device type, the extra
+/// bytes (a permutation or an FP32 scale table) and the bias bytes, all produced on the staging
+/// thread by the backend's host conversion.
+pub struct StagePart {
+    pub quant_type: crate::backend::QuantType,
+    pub bytes: Vec<u8>,
+    pub extra: Option<Vec<u8>>,
+    pub bias_bytes: Option<Vec<u8>>,
+}
+
+/// Whether an `apply_one_promotion` failure already wrote bytes into the slot (the mixed
+/// expert case): the error carries the `emptied:` prefix the upload steps below add. Every
+/// other failure (bad kinds, shapes, missing buffers, a failed table rewrite after a full
+/// upload is still emptied by the caller through the same prefix on the rewrite) leaves the
+/// slot either untouched or mixed; the caller decides by this tag, never by parsing text
+/// elsewhere.
+fn apply_failure_emptied(reason: &str) -> bool {
+    reason.starts_with("emptied:")
+}
+
+/// The packed sources of one expert: (gate, up, down), gate `None` for plain experts.
+pub type StageExpertSources = (Option<StageSource>, StageSource, StageSource);
+
+/// State shared between the step thread and the staging helper thread.
+pub struct StageShared {
+    /// Expert identities to stage, in order (the promotions the policy named).
+    pub queue: std::sync::Mutex<std::collections::VecDeque<crate::gpu_expert_cache::Promotion>>,
+    pub notify: std::sync::Condvar,
+    /// Finished promotions waiting to be applied (drained by the step thread between steps).
+    pub done: std::sync::Mutex<Vec<StagedPromotion>>,
+    /// Staging failed (the identity has no sources, or the backend refused the conversion):
+    /// the step thread cancels these in the policy (victim and incoming expert unstaged again).
+    pub failed: std::sync::Mutex<Vec<crate::gpu_expert_cache::Promotion>>,
+    /// Shapes, biases and scales of every policy expert, for the staging conversion and the
+    /// device-kind check: per policy layer and expert, (gate, up, down) of
+    /// `(rows, cols, bias rows, scale, input_scale)`.
+    pub shapes: std::sync::Mutex<Vec<Vec<StageExpertShapes>>>,
+    /// Packed sources per policy (layer, expert): (gate, up, down), gate `None` for plain experts;
+    /// for an F32 projection `kind` is 0 and `bytes` hold the f32 rows little-endian.
+    pub sources: std::sync::Mutex<Vec<Vec<StageExpertSources>>>,
+    /// The backend whose host conversion the staging thread runs (set with the sources).
+    pub backend: std::sync::Mutex<Option<std::sync::Arc<dyn crate::backend::Backend>>>,
+    /// Slot-eligibility answers per (file kind, rows, cols), shared between the planner probe
+    /// (`moe_slots_ok`) and the pool installer: one conversion per distinct projection, not per
+    /// layer or per expert.
+    pub eligible: std::sync::Mutex<std::collections::HashMap<(crate::backend::QuantType, usize, usize), bool>>,
+    /// The shared policy (set with the sources), so the staging thread can report its measured
+    /// price to the price gate without the step thread's help.
+    pub policy: std::sync::Mutex<Option<std::sync::Arc<crate::gpu_expert_cache::Shared>>>,
+    pub stop: std::sync::atomic::AtomicBool,
+}
+
+impl StageShared {
+    fn new() -> Self {
+        Self {
+            queue: std::sync::Mutex::new(std::collections::VecDeque::new()),
+            notify: std::sync::Condvar::new(),
+            done: std::sync::Mutex::new(Vec::new()),
+            failed: std::sync::Mutex::new(Vec::new()),
+            shapes: std::sync::Mutex::new(Vec::new()),
+            sources: std::sync::Mutex::new(Vec::new()),
+            backend: std::sync::Mutex::new(None),
+            eligible: std::sync::Mutex::new(std::collections::HashMap::new()),
+            policy: std::sync::Mutex::new(None),
+            stop: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+}
+
+/// Read the file bytes of one staged expert on the helper thread and run the backend's host
+/// conversion over them: the device bytes, device type, extra bytes and bias bytes a first
+/// upload would keep. The conversion runs here, never on the step thread, in parallel pieces
+/// over the three projections. `None` when the identity is outside the sources (never staged)
+/// or the conversion refuses the format.
+fn stage_parts(shared: &StageShared, promo: crate::gpu_expert_cache::Promotion) -> Option<Vec<StagePart>> {
+    let backend = shared.backend.lock().unwrap_or_else(|e| e.into_inner()).clone()?;
+    let sources = shared.sources.lock().unwrap_or_else(|e| e.into_inner());
+    let shapes = shared.shapes.lock().unwrap_or_else(|e| e.into_inner());
+    let row = sources.get(promo.incoming.layer)?;
+    let (gate, up, down) = row.get(promo.incoming.expert)?;
+    let shape_row = shapes.get(promo.incoming.layer)?;
+    let proj_shapes = shape_row.get(promo.incoming.expert)?;
+    // Readahead the three tensors together: the conversion reads them sequentially, and a
+    // cold page costs a storage round trip per fault without it.
+    for source in [gate.as_ref(), Some(up), Some(down)].into_iter().flatten() {
+        if source.bytes.is_mapped() {
+            crate::expert_cache::will_need(source.bytes.as_ref());
+        }
+    }
+    let convert = |source: &StageSource, (rows, cols, _bias_rows, scale, input_scale): &(usize, usize, usize, f32, f32)| -> Option<StagePart> {
+        let kind = crate::backend::QuantType::from_gguf_type_id(source.kind);
+        // Bias bytes are not converted (they are f32 in every layout); the step thread uploads
+        // the host expert's bias into the slot, exactly what a first upload stores.
+        let (device_type, bytes, extra) = backend.expert_device_part("staged-expert", source.bytes.as_ref(), kind, *rows, *cols, None, *scale, *input_scale).ok()?;
+        Some(StagePart { quant_type: device_type, bytes, extra, bias_bytes: None })
+    };
+    // Convert the (up to) three projections in parallel pieces: each conversion is already
+    // rayon-parallel internally for the big formats, and running the small projections
+    // side by side overlaps their page faults with the large one's arithmetic.
+    use rayon::prelude::*;
+    let mut slots: Vec<Option<StagePart>> = vec![None, None, None];
+    type StageJob<'a> = (usize, &'a StageSource, &'a StageProjShape);
+    let jobs: Vec<StageJob<'_>> = {
+        let mut v = Vec::with_capacity(3);
+        if let Some(g) = gate {
+            v.push((0, g, &proj_shapes[0]));
+        }
+        v.push((1, up, &proj_shapes[1]));
+        v.push((2, down, &proj_shapes[2]));
+        v
+    };
+    let results: Vec<Option<StagePart>> = jobs.par_iter().map(|(_, source, shape)| convert(source, shape)).collect::<Vec<_>>();
+    for ((idx, _, _), part) in jobs.iter().zip(results) {
+        slots[*idx] = Some(part?);
+    }
+    let parts: Vec<StagePart> = slots.into_iter().flatten().collect();
+    Some(parts)
+}
+
+/// One staged promotion on its way from the helper thread to the step thread: the converted
+/// device parts of the incoming expert (gate, up, down; gate absent for plain experts). `bytes`
+/// is the total staged size, which bounds what one token may stage.
+pub struct StagedPromotion {
+    pub promo: crate::gpu_expert_cache::Promotion,
+    pub parts: Vec<StagePart>,
+    pub bytes: u64,
 }
 
 pub struct DeviceMoeFast {
@@ -1065,6 +1341,7 @@ pub struct DeviceMoeFast {
 }
 
 /// What the device MoE operations need besides the expert tables (see `rust_decoder/moe_device.rs`).
+#[derive(Clone)]
 pub struct DeviceMoeDevice {
     pub route: crate::backend::MoeRoute,
     /// Selection bias of the router (DeepSeek `e_score_correction_bias`).
@@ -1078,6 +1355,7 @@ pub struct DeviceMoeDevice {
 }
 
 /// `down` / `up` projections (hidden <-> latent width) and the optional RMS norm weights of the routed output in the latent space.
+#[derive(Clone)]
 pub struct DeviceLatent {
     pub down: crate::backend::DeviceWeight,
     pub up: crate::backend::DeviceWeight,
@@ -1595,6 +1873,14 @@ enum GraphMode<'a> {
 static GREEDY_IDS_REQUEST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static GREEDY_IDS: std::sync::Mutex<Option<Vec<i32>>> = std::sync::Mutex::new(None);
 
+thread_local! {
+    /// Set by the diffusion loop right before a greedy pass: the next head projection of this thread then returns the argmax id and its
+    /// plain-softmax probability per requested row (`take_argmax_probs`) instead of `rows x vocab` logits. A backend without the operation
+    /// leaves the slot empty and the pass returns its logits.
+    static ARGMAX_PROB_REQUEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static ARGMAX_PROBS: std::cell::RefCell<Option<Vec<(i32, f32)>>> = const { std::cell::RefCell::new(None) };
+}
+
 /// The rows of the next forward pass that the device should sample (`FLLM_DEVICE_SAMPLING`, on by default on CUDA, see docs/speculative-decoding.md), and the
 /// result. Like the greedy ids they travel through statics because the decoder is shared by the runtime and the draft engines.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -1800,6 +2086,24 @@ fn run_device_sample(stream: &mut dyn crate::backend::Stream, logits: &crate::ba
     }
 }
 
+/// Snapshot of the KV-resident window counters.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct KvResidentStats {
+    pub hits: u64,
+    pub misses: u64,
+    pub bytes_copied: u64,
+    pub evictions: u64,
+    pub calls: u64,
+    pub overflows: u64,
+    pub resident: usize,
+    pub window: usize,
+    /// Synchronising downloads/uploads of the write-back and miss copies.
+    pub sync_downloads: u64,
+    pub sync_uploads: u64,
+    /// Row-group splits of over-window unions in this decoder's lifetime.
+    pub row_group_splits: u64,
+}
+
 pub struct RustDecoder {
     mtp: Option<MtpProjection>,
     /// The hyper-connection NextN block loaded for MTP drafting (Qwen3.8-Flash-Next): when present,
@@ -1807,6 +2111,31 @@ pub struct RustDecoder {
     q4_mtp: Option<qwen4::Qwen4Mtp>,
     /// Owner of the expert cache tables of the MoE layers (keeps the read-ahead thread alive).
     expert_cache: Option<crate::expert_cache::ExpertCache>,
+    /// The hot-expert pool of the model (docs/moe-streaming.md): the policy (slots, counts, promotions)
+    /// shared with the metrics and the Studio status; `None` when the model has no routed layers on a
+    /// device, or the slot plan is off.
+    gpu_experts: std::sync::Mutex<Option<std::sync::Arc<crate::gpu_expert_cache::Shared>>>,
+    /// Identity of the model file for the saved profile (the arch and a fingerprint of its tensor index:
+    /// a `GgufModel` does not carry its path, and the profile must follow the file, not the process).
+    gpu_expert_model: String,
+    /// Last minute the saved profile was written (at most once a minute while running, and on drop).
+    gpu_expert_saved: std::sync::Mutex<Option<std::time::Instant>>,
+    /// Position of every layer in the hot-expert policy tables (its index in the eligible layers,
+    /// `usize::MAX` when the layer is not in the policy). Precomputed when the policy is built, so
+    /// routing never rescans all layers (`gpu_expert_policy_pos`).
+    gpu_policy_pos: std::sync::Mutex<Vec<usize>>,
+    /// State shared with the staging helper thread (work queue, finished list, failed list,
+    /// packed byte sources with their shapes and the backend, and the stop flag); see `StageShared`.
+    gpu_stage: std::sync::Arc<StageShared>,
+    /// The staging helper thread (reads and packs expert bytes off the step thread); `None`
+    /// until the first promotion is planned.
+    gpu_stager: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
+    /// Bytes handed to the helper thread but not yet applied (the per-token staging bound).
+    gpu_staged_bytes: std::sync::atomic::AtomicU64,
+    /// Last layer index seen by the step dispatch (the once-per-token adaptation marker).
+    gpu_last_layer: std::sync::Mutex<Option<i64>>,
+    /// Wall start of the token step in flight (the round-time report to the policy).
+    gpu_round_started: std::sync::Mutex<Option<std::time::Instant>>,
     cfg: ModelConfig,
     profile: bool,
     embedding: Embedding,
@@ -1848,7 +2177,21 @@ pub struct RustDecoder {
     backend_stream: Option<std::sync::Mutex<Box<dyn crate::backend::Stream>>>,
     backend_stream2: Option<std::sync::Mutex<Box<dyn crate::backend::Stream>>>,
     backend_weights: Option<Arc<DeviceModelWeights>>,
+    /// The hot-expert slot pool (docs/moe-streaming.md): the device weights of the resident experts,
+    /// behind the per-layer pointer tables. Interior mutability: promotions applied between steps
+    /// replace a slot's weights and rewrite two table entries under this lock (the lock is held only
+    /// for the table writes, never during a forward pass that reads the tables... the forward reads
+    /// the tables through `&self` borrows taken before the lock, and promotions never run during a
+    /// forward, so the pool is only written between steps).
+    expert_pool: std::sync::Mutex<Option<ExpertPool>>,
     backend_kv: Option<crate::backend::DeviceKvCache>,
+    /// KV-resident window (`--kv-resident`): set before `init_backend` attaches
+    /// a device; the host copy and map are built when the window pool is allocated.
+    kv_resident_request: crate::kv_resident::KvResidentRequest,
+    /// Complete-KV-fits-beside-weights verdict from the planner (`true` when
+    /// unknown: auto then stays off, which is the safe side).
+    kv_resident_complete_fits: bool,
+    kv_resident: std::sync::Mutex<Option<crate::kv_resident::KvResidentState>>,
     backend_scratch: Option<std::sync::Mutex<crate::backend::BufferPool>>,
     /// CUDA graphs of decode steps by padded batch size (see `try_graph_decode`).
     graphs: std::sync::Mutex<std::collections::HashMap<usize, DecodeGraph>>,
@@ -2321,6 +2664,43 @@ fn cast_i64_to_u8(slice: &[i64]) -> &[u8] {
 /// Batches of at least this many rows run on the larger prefill pool when there is one.
 const PREFILL_ROWS: usize = 8;
 
+impl Drop for RustDecoder {
+    fn drop(&mut self) {
+        // Stop the staging helper thread first (it only reads the mapping, which the decoder owns).
+        self.gpu_stage.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.gpu_stage.notify.notify_all();
+        if let Ok(mut slot) = self.gpu_stager.lock() {
+            if let Some(handle) = slot.take() {
+                let _ = handle.join();
+            }
+        }
+        // Write the saved profile on drop: the last minute of learning is not lost with the process
+        // (while running, `save_gpu_expert_profile` writes at most once a minute). Tests write into
+        // a folder of their own (`FLLM_GPU_EXPERT_PROFILE` or the scratch profile folder), never
+        // into the user's autotune cache.
+        if let Some(shared) = self.gpu_experts() {
+            if !shared.model_path.is_empty() {
+                if let Ok(policy) = shared.policy.lock() {
+                    let path = crate::gpu_expert_cache::profile_file_default(&shared.model_path);
+                    let _ = crate::gpu_expert_cache::save_profile(&path, &shared.model_path, &policy, &shared.layer_of_pos);
+                }
+            }
+            crate::gpu_expert_cache::unregister(&shared);
+        }
+    }
+}
+
+
+/// Rows `first..first + count` of an activation array with `width` values per row. A stream with FP16 or BF16 activations packs them into the
+/// first half of a buffer that is sized for FP32, so the position follows the stored type; the length stays the FP32 one that the operations check.
+fn act_rows(stream: &dyn crate::backend::Stream, buf: &crate::backend::DeviceBuffer, first: usize, count: usize, width: usize) -> Result<crate::backend::DeviceBuffer, String> {
+    buf.slice(first * width * stream.act_dtype().bytes(), count * width * 4).map_err(|e| e.to_string())
+}
+
+/// Sparse attention callback of `kv_resident_run_groups`:
+/// (stream, out, q, kv, remap tables, pool layer, selection, width, params).
+#[allow(clippy::type_complexity)]
+type KvSparseAttn = dyn Fn(&mut dyn crate::backend::Stream, &mut crate::backend::DeviceBuffer, &crate::backend::DeviceBuffer, &crate::backend::DeviceKvCache, &[i64], usize, &crate::backend::DeviceBuffer, usize, &crate::backend::AttentionParams) -> Result<(), String>;
 impl RustDecoder {
     /// The pool for a step of `rows` rows: single rows (decoding) use the decode pool.
     fn pool_for(&self, rows: usize) -> &rayon::ThreadPool {
@@ -2332,6 +2712,12 @@ impl RustDecoder {
 
     pub fn load(model: &GgufModel, device: &str) -> Result<Self, String> {
         Self::load_layers(model, device, None)
+    }
+
+    /// Load with the typed `--kv-resident` request set before any device
+    /// attaches (see `load_layers_ex_req`).
+    pub fn load_with_kv_resident(model: &GgufModel, device: &str, request: crate::kv_resident::KvResidentRequest, complete_fits: bool) -> Result<Self, String> {
+        Self::load_layers_ex_req(model, device, None, None, request, complete_fits)
     }
 
     /// One rank of a parallel group: only this rank's pipeline stage is loaded, and every projection is cut to this rank's share.
@@ -2454,6 +2840,20 @@ impl RustDecoder {
         device: &str,
         mtp_prefix: Option<&str>,
         par: Option<Arc<crate::parallel::ParCtx>>,
+    ) -> Result<Self, String> {
+        Self::load_layers_ex_req(model, device, mtp_prefix, par, crate::kv_resident::KvResidentRequest::Off, true)
+    }
+
+    /// As `load_layers_ex`, with the typed `--kv-resident` request set on
+    /// the decoder before `set_device` attaches a backend (the request
+    /// must arrive before `init_backend` allocates the KV pool).
+    fn load_layers_ex_req(
+        model: &GgufModel,
+        device: &str,
+        mtp_prefix: Option<&str>,
+        par: Option<Arc<crate::parallel::ParCtx>>,
+        kv_req: crate::kv_resident::KvResidentRequest,
+        kv_fits: bool,
     ) -> Result<Self, String> {
         if par.is_some() && mtp_prefix.is_some() {
             return Err("MTP speculative decoding is not available with tensor / pipeline parallelism".into());
@@ -3370,6 +3770,15 @@ impl RustDecoder {
             mtp,
             q4_mtp: None,
             expert_cache,
+            gpu_experts: std::sync::Mutex::new(None),
+            gpu_expert_model: String::new(),
+            gpu_expert_saved: std::sync::Mutex::new(None),
+            gpu_policy_pos: std::sync::Mutex::new(Vec::new()),
+            gpu_stage: std::sync::Arc::new(StageShared::new()),
+            gpu_stager: std::sync::Mutex::new(None),
+            gpu_staged_bytes: std::sync::atomic::AtomicU64::new(0),
+            gpu_last_layer: std::sync::Mutex::new(None),
+            gpu_round_started: std::sync::Mutex::new(None),
             profile: std::env::var_os("FLLM_RUST_PROFILE").is_some(),
             embedding,
             layers,
@@ -3432,7 +3841,11 @@ impl RustDecoder {
             backend_stream: None,
             backend_stream2: None,
             backend_weights: None,
+            expert_pool: std::sync::Mutex::new(None),
             backend_kv: None,
+            kv_resident_request: kv_req,
+            kv_resident_complete_fits: kv_fits,
+            kv_resident: std::sync::Mutex::new(None),
             backend_scratch: None,
             graphs: std::sync::Mutex::new(std::collections::HashMap::new()),
             graph_ok: std::sync::OnceLock::new(),
@@ -3478,7 +3891,10 @@ impl RustDecoder {
             q4_device: false,
             layer_tap: std::sync::Mutex::new(None),
         };
+        // --kv-resident is a typed option now (set_kv_resident before
+        // attach); no environment bridge remains.
         decoder.set_device(device)?;
+        decoder.gpu_expert_model = decoder.gpu_expert_identity(mapping);
         decoder.plan_expert_cache(mapping);
         Ok(decoder)
     }
@@ -3486,6 +3902,1417 @@ impl RustDecoder {
     /// The expert cache of a MoE model (statistics, plan); `None` for other models or with `--expert-cache-mb off`.
     pub fn expert_cache(&self) -> Option<&crate::expert_cache::ExpertCache> {
         self.expert_cache.as_ref()
+    }
+
+    /// The hot-expert policy of the model (docs/moe-streaming.md); `None` without routed layers on a device.
+    pub fn gpu_experts(&self) -> Option<std::sync::Arc<crate::gpu_expert_cache::Shared>> {
+        self.gpu_experts.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+
+    /// Identity of this model file for the saved profile: the architecture and a fingerprint of its
+    /// tensor index (names, shapes and file length). Two files of the same model share a profile; a
+    /// different quantization does not (its expert sizes differ, and the ranking is by expert number).
+    fn gpu_expert_identity(&self, mapping: &MappedGguf) -> String {
+        let index = mapping.index();
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut mix = |v: u64| {
+            hash ^= v.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        };
+        mix(index.file_len);
+        mix(index.tensors.len() as u64);
+        for t in &index.tensors {
+            mix(t.name.len() as u64);
+            for b in t.name.bytes() {
+                mix(u64::from(b));
+            }
+            mix(t.type_id as u64);
+            for &d in &t.dimensions {
+                mix(d);
+            }
+            mix(t.payload_len);
+        }
+        format!("{}:{:016x}", self.cfg.arch, hash)
+    }
+
+    /// Write the saved profile (at most once a minute while running, and on drop): the resident set
+    /// first, then the counted routing, as the small JSON of `gpu_expert_cache`.
+    pub fn save_gpu_expert_profile(&self) {
+        let Some(shared) = self.gpu_experts() else { return };
+        if shared.model_path.is_empty() {
+            return;
+        }
+        let now = std::time::Instant::now();
+        {
+            let mut last = self.gpu_expert_saved.lock().unwrap_or_else(|e| e.into_inner());
+            if last.is_some_and(|t| now.duration_since(t) < std::time::Duration::from_secs(60)) {
+                return;
+            }
+            *last = Some(now);
+        }
+        let policy = shared.policy.lock().unwrap_or_else(|e| e.into_inner());
+        let path = crate::gpu_expert_cache::profile_file_default(&shared.model_path);
+        let _ = crate::gpu_expert_cache::save_profile(&path, &shared.model_path, &policy, &shared.layer_of_pos);
+    }
+
+    /// The resident experts of one layer from the shared hot-expert policy, building the policy when
+    /// the first eligible layer is uploaded: the slot budget the planner computed, the expert sizes of
+    /// the loaded layers (the packed bytes of the three projections), the start set from the saved
+    /// profile of this model file when there is one (written at the end of a run), otherwise an even
+    /// fill that then learns. With adaptation off (`FLLM_GPU_EXPERT_CACHE_NO_ADAPT=1`) the set is
+    /// fixed from the start: the deterministic choice of docs/moe-streaming.md section 7.
+    fn gpu_expert_layer_slots(&self, layer: usize, moe: &Moe) -> Vec<usize> {
+        debug_assert_eq!(moe.experts.len(), moe.experts.len(), "policy layer {layer}");
+        if self.gpu_experts().is_none() {
+            use crate::gpu_expert_cache::{ExpertKey, Policy, Shared};
+            let all_layers: Vec<usize> = self
+                .layers
+                .iter()
+                .enumerate()
+                .filter_map(|(i, l)| match &l.ffn {
+                    Ffn::Moe(m) if self.moe_slots_ok(m, i) => Some(i),
+                    _ => None,
+                })
+                .collect();
+            // The planner's number is the slot count (one place decides; the decoder uses it as it
+            // stands, so plan and pool agree). An explicit percent or byte size was already resolved
+            // and checked against the free memory by the planner.
+            let total_slots = gpu_expert_slots(self.layers.len()).unwrap_or(0);
+            // Device bytes and kind profiles per expert: the sizes are the pool slot sizes
+            // (the host conversion's bytes through `device_weight_bytes`, exactly what
+            // `install_pool_slots` allocates), and the profiles are the device types the
+            // host conversion produces.
+            let backend_device_bytes = |dec: &RustDecoder, q: crate::backend::QuantType, rows: usize, cols: usize| -> u64 {
+                match dec.backend.as_ref() {
+                    Some(b) => b.device_weight_bytes(q, rows, cols),
+                    None => crate::backend::default_device_weight_bytes(q, rows, cols),
+                }
+            };
+            let device_kind = |l: &Linear| -> u32 {
+                match l.packed_weights() {
+                    // The profile names the device type, because the pool constraint is on
+                    // kinds. The conversion is only run for eligibility elsewhere; here the
+                    // file kind is the profile key, which is at least as fine (a BI16 file
+                    // converted to F16 shares the F16 device slot class kinds check, and
+                    // the file kinds of a mixed preset differ exactly where the device
+                    // kinds differ: Q4_K 12 vs Q6_K 14).
+                    Some((kind, _)) => kind,
+                    None => 0,
+                }
+            };
+            let sizes: Vec<Vec<u64>> = all_layers
+                .iter()
+                .map(|&i| {
+                    let Ffn::Moe(m) = &self.layers[i].ffn else { unreachable!() };
+                    m.experts
+                        .iter()
+                        .map(|e| {
+                            let proj = |l: &Linear| -> u64 {
+                                match l.packed_weights() {
+                                    Some((kind, b)) => backend_device_bytes(self, crate::backend::QuantType::from_gguf_type_id(kind), l.rows, l.cols).max(b.len() as u64),
+                                    None => (l.weight.data.len() as u64) * 4,
+                                }
+                            };
+                            let mut bytes = proj(&e.up) + proj(&e.down);
+                            if let Some(g) = &e.gate {
+                                bytes += proj(g);
+                            }
+                            bytes.max(1)
+                        })
+                        .collect()
+                })
+                .collect();
+            let kind_profiles: Vec<Vec<[u32; 3]>> = all_layers
+                .iter()
+                .map(|&i| {
+                    let Ffn::Moe(m) = &self.layers[i].ffn else { unreachable!() };
+                    m.experts
+                        .iter()
+                        .map(|e| [device_kind(e.gate.as_ref().unwrap_or(&e.up)), device_kind(&e.up), device_kind(&e.down)])
+                        .collect()
+                })
+                .collect();
+            let total: usize = sizes.iter().map(|row| row.len()).sum();
+            let adapt = crate::gpu_expert_cache::adapt_enabled();
+            let model_id = self.gpu_expert_model.clone();
+            let path = crate::gpu_expert_cache::profile_file_default(&model_id);
+            // The saved profile stores real layer numbers; translate them to policy positions here.
+            // A profile of another version or model loads as `None` and the slots fill evenly.
+            let initial = crate::gpu_expert_cache::load_profile(&path, &model_id, total_slots).map(|ranking| {
+                ranking
+                    .into_iter()
+                    .filter_map(|k| all_layers.iter().position(|&i| i == k.layer).map(|pos| ExpertKey { layer: pos, expert: k.expert }))
+                    .collect::<Vec<_>>()
+            });
+            let mut policy = Policy::with_kinds(
+                &all_layers
+                    .iter()
+                    .map(|&i| match &self.layers[i].ffn {
+                        Ffn::Moe(m) => m.experts.len(),
+                        _ => 0,
+                    })
+                    .collect::<Vec<_>>(),
+                &sizes,
+                total_slots,
+                initial.as_deref(),
+                adapt,
+                crate::gpu_expert_cache::decoder_policy_config(),
+                &kind_profiles,
+            );
+            if let Some(ranking) = &initial {
+                policy.seed_counts(ranking);
+            }
+            let expert_bytes_total: u64 = sizes.iter().flatten().sum();
+            let shared = std::sync::Arc::new(Shared {
+                policy: std::sync::Mutex::new(policy),
+                label: self.cfg.arch.clone(),
+                total_experts: total,
+                expert_bytes_total,
+                adapt,
+                deterministic: !adapt,
+                model_path: model_id,
+                layer_of_pos: all_layers.clone(),
+            });
+            crate::gpu_expert_cache::register(std::sync::Arc::clone(&shared));
+            self.set_gpu_experts(shared);
+            let mut pos_of = vec![usize::MAX; self.layers.len()];
+            for (pos, &i) in all_layers.iter().enumerate() {
+                pos_of[i] = pos;
+            }
+            if let Ok(mut slot) = self.gpu_policy_pos.lock() {
+                *slot = pos_of;
+            }
+            // Start the staging helper thread with the policy (it stages the bytes of planned
+            // promotions off the step thread; see `ensure_stager`).
+            *self.gpu_stage.sources.lock().unwrap_or_else(|e| e.into_inner()) = self.stage_sources();
+            *self.gpu_stage.shapes.lock().unwrap_or_else(|e| e.into_inner()) = self.stage_shapes();
+            if let Some(shared) = self.gpu_experts() {
+                *self.gpu_stage.policy.lock().unwrap_or_else(|e| e.into_inner()) = Some(shared);
+            }
+            self.ensure_stager();
+        }
+        let shared = self.gpu_experts().expect("gpu expert policy");
+        let Some(pos) = self.gpu_policy_pos_of(layer) else { return Vec::new() };
+        let policy = shared.policy.lock().unwrap_or_else(|e| e.into_inner());
+        policy.resident_experts(pos)
+    }
+
+    /// Start the staging helper thread once (with the first slotted layer): it pops promotions
+    /// from `gpu_stage.queue`, reads their file bytes from `gpu_stage.sources` and runs the
+    /// backend's host conversion (`Backend::expert_device_part`) on this thread, so the step
+    /// thread never converts and never faults mapping pages in. Converted parts go onto
+    /// `gpu_stage.done` for the step thread to copy into the slots between steps; a promotion
+    /// whose staging fails goes onto `gpu_stage.failed` and the step thread cancels it in the
+    /// policy, so victim and incoming expert are never left marked staged. The thread stops on drop.
+    fn ensure_stager(&self) {
+        let mut slot = self.gpu_stager.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.is_some() {
+            return;
+        }
+        let shared = std::sync::Arc::clone(&self.gpu_stage);
+        let handle = std::thread::Builder::new()
+            .name("fllm-expert-stage".to_string())
+            // The host conversion of a large expert recurses through rayon; a default 2 MiB
+            // stack overflowed in the review7 debug build.
+            .stack_size(16 << 20)
+            .spawn(move || {
+                loop {
+                    let promo = {
+                        let mut q = shared.queue.lock().unwrap_or_else(|e| e.into_inner());
+                        loop {
+                            if let Some(promo) = q.pop_front() {
+                                break Some(promo);
+                            }
+                            if shared.stop.load(std::sync::atomic::Ordering::Relaxed) {
+                                break None;
+                            }
+                            q = shared.notify.wait(q).unwrap_or_else(|e| e.into_inner());
+                        }
+                    };
+                    let Some(promo) = promo else { break };
+                    let started = std::time::Instant::now();
+                    let parts = stage_parts(&shared, promo);
+                    let Some(parts) = parts else {
+                        shared.failed.lock().unwrap_or_else(|e| e.into_inner()).push(promo);
+                        continue;
+                    };
+                    let bytes: u64 = parts.iter().map(|part| part.bytes.len() as u64).sum();
+                    let staged_s = started.elapsed().as_secs_f64();
+                    {
+                        let policy = shared.policy.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                        if let Some(shared) = policy {
+                            shared.policy.lock().unwrap_or_else(|e| e.into_inner()).note_staged(bytes, staged_s);
+                        }
+                    }
+                    eprintln!(
+                        "[fllm-rs] hot-expert promotion staged layer {} expert {} in {:.3} ms ({} device bytes)",
+                        promo.incoming.layer,
+                        promo.incoming.expert,
+                        staged_s * 1000.0,
+                        bytes
+                    );
+                    let mut done = shared.done.lock().unwrap_or_else(|e| e.into_inner());
+                    done.push(StagedPromotion { promo, parts, bytes });
+                }
+            });
+        if let Ok(handle) = handle {
+            *slot = Some(handle);
+        }
+    }
+
+    /// Shapes and scales of every policy expert for the staging conversion: per policy layer and
+    /// expert, (gate, up, down) of `(rows, cols, bias rows, scale, input_scale)`. A plain expert's
+    /// gate slot repeats its up shape (never read).
+    fn stage_shapes(&self) -> Vec<Vec<StageExpertShapes>> {
+        let Some(shared) = self.gpu_experts() else { return Vec::new() };
+        let shape = |l: &Linear| (l.rows, l.cols, l.bias.as_ref().map_or(0, |b| b.len()), l.scale, l.input_scale);
+        shared
+            .layer_of_pos
+            .iter()
+            .map(|&layer_idx| {
+                let Ffn::Moe(moe) = &self.layers[layer_idx].ffn else { return Vec::new() };
+                moe.experts
+                    .iter()
+                    .map(|e| {
+                        let up_shape = shape(&e.up);
+                        [
+                            e.gate.as_ref().map_or(up_shape, shape),
+                            up_shape,
+                            shape(&e.down),
+                        ]
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// The packed sources of every policy expert, for the staging thread: per policy layer and
+    /// expert, `(gate, up, down)` with the quant kind and the file-layout bytes (for an F32
+    /// projection, kind 0 with the f32 rows little-endian). Built once with the policy from the
+    /// host `Linear`s; `TensorBytes` clone is an `Arc` view, so this copies no weight bytes.
+    fn stage_sources(&self) -> Vec<Vec<StageExpertSources>> {
+        let Some(shared) = self.gpu_experts() else { return Vec::new() };
+        let source = |l: &Linear| -> StageSource {
+            match l.packed_weights() {
+                Some((kind, bytes)) => StageSource { kind, bytes: TensorBytes::from_vec(bytes.to_vec()) },
+                None => StageSource { kind: 0, bytes: TensorBytes::from_vec(cast_f32_to_u8(&l.weight.data).to_vec()) },
+            }
+        };
+        // Packed views share the mapping without copying: `packed_storage` hands the same Arc.
+        let source_lazy = |l: &Linear| -> StageSource {
+            match l.packed_storage() {
+                Some((kind, storage)) => StageSource { kind, bytes: storage.clone() },
+                None => source(l),
+            }
+        };
+        shared
+            .layer_of_pos
+            .iter()
+            .map(|&layer_idx| {
+                let Ffn::Moe(moe) = &self.layers[layer_idx].ffn else { return Vec::new() };
+                moe.experts
+                    .iter()
+                    .map(|e| (e.gate.as_ref().map(source_lazy), source_lazy(&e.up), source_lazy(&e.down)))
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// Store the shared policy (built by `gpu_expert_layer_slots` while the device weights upload).
+    fn set_gpu_experts(&self, shared: std::sync::Arc<crate::gpu_expert_cache::Shared>) {
+        *self.gpu_experts.lock().unwrap_or_else(|e| e.into_inner()) = Some(shared);
+    }
+
+    /// The position of `layer` in the hot-expert policy, or `None` when the layer has none.
+    fn gpu_policy_pos_of(&self, layer: usize) -> Option<usize> {
+        self.gpu_policy_pos.lock().unwrap_or_else(|e| e.into_inner()).get(layer).copied().filter(|&p| p != usize::MAX)
+    }
+
+    /// Resident experts of one layer from the policy (authoritative; used by the split reads so a
+    /// promotion applied between steps is seen immediately, with no stale per-layer copy).
+    fn slots_resident_from_policy(&self, layer_idx: usize, experts: usize) -> Vec<bool> {
+        let mut out = vec![false; experts];
+        if let (Some(shared), Some(pos)) = (self.gpu_experts(), self.gpu_policy_pos_of(layer_idx)) {
+            let policy = shared.policy.lock().unwrap_or_else(|e| e.into_inner());
+            for (e, cell) in out.iter_mut().enumerate() {
+                *cell = policy.slot_of(crate::gpu_expert_cache::ExpertKey { layer: pos, expert: e }) != crate::gpu_expert_cache::SlotOf::Missing;
+            }
+        }
+        out
+    }
+
+    /// The split forward of a slotted layer (docs/moe-streaming.md section 7).
+    ///
+    /// Decode (few rows): route on the device, fetch ids, weights and a miss flag in one small
+    /// download. When nothing is missing, nothing else is transferred and the whole layer runs
+    /// grouped on the device (the shared expert joins in `moe_device`'s combination, exactly once).
+    /// Otherwise fetch the hidden states, start the grouped kernels for the resident experts, compute
+    /// the missing ones on the processor at the same time, upload one sum and add. The shared expert
+    /// is added in exactly one place in every branch (the device combination when the resident part
+    /// ran through `moe_device`, the host sum when it ran there, with its gate `sigmoid(g . x)`).
+    ///
+    /// Prompts (many rows): only the missing experts are streamed over PCIe (`moe_on_device` restricted
+    /// to the missing set, the resident ones already counted through the pool tables).
+    ///
+    /// Pending promotions are applied at the start of the step (never during it): the helper thread
+    /// stages their bytes off the step thread, and the copy into the slot happens here in stream order.
+    #[allow(clippy::too_many_arguments)]
+    fn moe_slots_forward(
+        &self,
+        stream: &mut dyn crate::backend::Stream,
+        scratch: &mut crate::backend::BufferPool,
+        layer_idx: usize,
+        moe: &Moe,
+        dm: &DeviceMoe,
+        x: &crate::backend::DeviceBuffer,
+        rows: usize,
+    ) -> Result<Option<crate::backend::DeviceBuffer>, String> {
+        // The dispatch widened `x` to FP32 (the grouped kernels and the host downloads read
+        // FP32), so the whole slot forward runs with the stream in FP32 and the dispatch
+        // narrows the result afterwards. On a narrow stream the router GEMM and
+        // `moe_device` would read the FP32 buffer as 16-bit values (garbage output).
+        // Restored on every exit, error included.
+        let saved_act = stream.act_dtype();
+        if saved_act.is_narrow() {
+            stream.set_act_dtype(crate::backend::act_dtype::ActDtype::F32);
+        }
+        let out = self.moe_slots_forward_inner(stream, scratch, layer_idx, moe, dm, x, rows);
+        if saved_act.is_narrow() {
+            let _ = stream.set_act_dtype(saved_act);
+        }
+        out
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn moe_slots_forward_inner(
+        &self,
+        stream: &mut dyn crate::backend::Stream,
+        scratch: &mut crate::backend::BufferPool,
+        layer_idx: usize,
+        moe: &Moe,
+        dm: &DeviceMoe,
+        x: &crate::backend::DeviceBuffer,
+        rows: usize,
+    ) -> Result<Option<crate::backend::DeviceBuffer>, String> {
+        let _slots0 = dm.slots.as_ref().expect("one slotted layer");
+        let Some(_cfg) = self.cfg.moe.as_ref() else { return Ok(None) };
+        let hidden = self.cfg.hidden;
+        let err = |e: crate::backend::BackendError| e.to_string();
+        let policy_pos = self.gpu_policy_pos_of(layer_idx);
+        // Apply staged promotions first (between steps, in stream order). Only at the first
+        // MoE layer of the step: applying mid-step would change residency under later layers
+        // of the same token (the tables and the policy would disagree with the routing of
+        // this token), so the dispatch's round (once per token) gates this too.
+        let first_slotted = self.gpu_experts().and_then(|s| s.layer_of_pos.first().copied());
+        if first_slotted == Some(layer_idx) {
+            self.apply_staged_promotions(stream)?;
+        }
+        // The resident set of this step, from the policy (the device tables agree with it by
+        // construction: promotions update both before the next step reads either).
+        let resident_vec0 = self.slots_resident_from_policy(layer_idx, moe.experts.len());
+        let resident_of = |e: usize| -> bool { resident_vec0.get(e).copied().unwrap_or(false) };
+        let experts = moe.experts.len();
+        // --- decode: route on the device, one small download decides the split ---
+        let decode_rows = rows <= Self::host_stream_min_tokens();
+        let fast = dm.fast.as_ref();
+        let device_part = fast.and_then(|f| f.device.as_ref());
+        if decode_rows {
+            if let (Some(f), Some(dev)) = (fast, device_part) {
+                // Route on the device exactly like `moe_device_rows` does, then read ids+weights
+                // back in ONE download (their buffers are consecutive in one scratch allocation:
+                // ids first, weights right after, one copy on the device, one synchronising
+                // download). The hidden states are fetched only when something is missing.
+                let route = dev.route;
+                let zero = _cfg.zero_experts;
+                let mut logits = scratch.acquire(rows * experts * 4).map_err(err)?;
+                stream.quantized_linear(&mut logits, x, &f.router, f.router.bias.as_ref()).map_err(err)?;
+                let pairs = rows * _cfg.used;
+                let both = scratch.acquire(pairs * 8).map_err(err)?;
+                let mut ids = both.slice(0, pairs * 4).map_err(err)?;
+                let mut weights = both.slice(pairs * 4, pairs * 4).map_err(err)?;
+                stream.moe_route_ex(&logits, dev.bias.as_ref(), &mut ids, &mut weights, rows, experts, _cfg.used, &route).map_err(err)?;
+                scratch.recycle(logits);
+                if zero > 0 {
+                    // Zero experts return their input; fold them like `moe_device_rows` does. The
+                    // host split below sees the rewritten pairs (expert 0, weight 0) and resolves
+                    // the zero contribution from the hidden states, exactly once.
+                    let mut zs = scratch.acquire(rows * 4).map_err(err)?;
+                    stream.moe_zero_fold(&mut zs, &mut ids, &mut weights, rows, _cfg.used, experts, rows <= 4).map_err(err)?;
+                    scratch.recycle(zs);
+                }
+                let mut both_h = vec![0u8; pairs * 8];
+                stream.download(&mut both_h, &both).map_err(err)?;
+                let ids_h: Vec<i32> = both_h[..pairs * 4].as_chunks::<4>().0.iter().map(|c| i32::from_le_bytes(*c)).collect();
+                let w_h: Vec<f32> = both_h[pairs * 4..].as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect();
+                // Union + miss flag, policy counting.
+                let mut chosen_set: Vec<usize> = Vec::new();
+                let mut any_missing = false;
+                for &e in &ids_h {
+                    let e = e as usize;
+                    if e < experts && !chosen_set.contains(&e) {
+                        chosen_set.push(e);
+                        if !resident_of(e) {
+                            any_missing = true;
+                        }
+                    }
+                }
+                if let (Some(shared), Some(pos)) = (self.gpu_experts(), policy_pos) {
+                    let mut policy = shared.policy.lock().unwrap_or_else(|e| e.into_inner());
+                    policy.on_route(pos, &chosen_set);
+                }
+                if !any_missing {
+                    // Nothing else is transferred: the whole layer (with its shared expert, joined
+                    // once in the device combination) runs on the device. The ids/weights buffers
+                    // above hold the routing this chunk needs, but `moe_device` re-routes in its
+                    // own buffers (unchanged whole-layer behaviour); the download was the split
+                    // decision only.
+                    scratch.recycle(both);
+                    let out = self.slots_device_whole(stream, scratch, layer_idx, dm, x, rows)?;
+                    return Ok(out);
+                }
+                // Something is missing: fetch the hidden states (the third and last download of
+                // this layer, only on this branch), run the resident part grouped on the device
+                // from the ids/weights already on the card (`both`, no re-upload), and the
+                // missing ones on the processor at the same time.
+                let mut host_in = vec![0f32; rows * hidden];
+                stream.download(cast_f32_to_u8_mut(&mut host_in), x).map_err(err)?;
+                let ids_dev = both.slice(0, pairs * 4).map_err(err)?;
+                let weights_dev = both.slice(pairs * 4, pairs * 4).map_err(err)?;
+                let resident_out = self.moe_slots_grouped_rows(stream, scratch, layer_idx, dm, f, dev, x, rows, &ids_dev, &weights_dev, &ids_h, false)?;
+                // Only the parent buffer goes back to the pool (the slices are views of it;
+                // recycling them too would hand the same allocation out twice).
+                scratch.recycle(both);
+                // Missing part on the processor (all threads), from the mapping, in place.
+                let routed = self.routes_from_ids(experts, _cfg.used, &ids_h, &w_h);
+                let missing: Vec<usize> = chosen_set.iter().copied().filter(|&e| !resident_of(e)).collect();
+                let host_out = self.moe_slots_host(layer_idx, moe, &routed, &missing, &host_in, rows, true)?;
+                let mut acc = match resident_out {
+                    Some(b) => b,
+                    None => {
+                        let mut z = scratch.acquire(rows * hidden * 4).map_err(err)?;
+                        stream.zero_buffer(&mut z).map_err(err)?;
+                        z
+                    }
+                };
+                {
+                    let mut buf = scratch.acquire(rows * hidden * 4).map_err(err)?;
+                    stream.upload(&mut buf, cast_f32_to_u8(&host_out)).map_err(err)?;
+                    stream.residual_add(&mut acc, &buf, 1.0).map_err(err)?;
+                    scratch.recycle(buf);
+                }
+                if self.par.as_ref().is_some_and(|p| p.tp_size() > 1) {
+                    self.device_tp_reduce(stream, &mut acc, rows * hidden)?;
+                }
+                return Ok(Some(acc));
+            }
+            // No device routing for this layer: host routing (decode needs the hidden states here).
+            let mut host_in = vec![0f32; rows * hidden];
+            stream.download(cast_f32_to_u8_mut(&mut host_in), x).map_err(err)?;
+            return self.moe_slots_split_host(stream, scratch, layer_idx, moe, dm, x, &host_in, rows);
+        }
+        // --- prompt: fetch the hidden states once, split by residency ---
+        let mut host_in = vec![0f32; rows * hidden];
+        stream.download(cast_f32_to_u8_mut(&mut host_in), x).map_err(err)?;
+        self.moe_slots_split_host(stream, scratch, layer_idx, moe, dm, x, &host_in, rows)
+    }
+
+    /// The whole layer on the device through the pool tables (every chosen expert resident):
+    /// `moe_device` with the pool tables in place of the packed fast tables. The shared expert joins
+    /// in the combination there, exactly once.
+    #[allow(clippy::too_many_arguments)]
+    fn slots_device_whole(
+        &self,
+        stream: &mut dyn crate::backend::Stream,
+        scratch: &mut crate::backend::BufferPool,
+        layer_idx: usize,
+        dm: &DeviceMoe,
+        x: &crate::backend::DeviceBuffer,
+        rows: usize,
+    ) -> Result<Option<crate::backend::DeviceBuffer>, String> {
+        let Some(fast) = dm.fast.as_ref() else { return Ok(None) };
+        let Some(dev) = fast.device.as_ref() else { return Ok(None) };
+        // `moe_device` reads the slot tables when `dm.slots` is present (see `moe_device_rows`):
+        // one entry per expert, null when missing. With nothing missing the nulls are never indexed.
+        self.moe_device(stream, scratch, layer_idx, dm, fast, dev, x, rows, None)
+    }
+
+    /// Host-routing split used by prompts and by layers without device routing: route on the host
+    /// from `host_in`, run the resident experts on the device (grouped where the layer qualifies,
+    /// per-expert gated runs otherwise) and the missing ones on the processor (decode-size batches)
+    /// or streamed over PCIe (prompt batches, missing experts only). The shared expert is added
+    /// exactly once: in the host sum (with its gate) when a host/streamed part ran, in the device
+    /// combination when only the device part ran.
+    #[allow(clippy::too_many_arguments)]
+    fn moe_slots_split_host(
+        &self,
+        stream: &mut dyn crate::backend::Stream,
+        scratch: &mut crate::backend::BufferPool,
+        layer_idx: usize,
+        moe: &Moe,
+        dm: &DeviceMoe,
+        x: &crate::backend::DeviceBuffer,
+        host_in: &[f32],
+        rows: usize,
+    ) -> Result<Option<crate::backend::DeviceBuffer>, String> {
+        let slots = dm.slots.as_ref().expect("one slotted layer");
+        let hidden = self.cfg.hidden;
+        let err = |e: crate::backend::BackendError| e.to_string();
+        let mut routed = self.moe_route(moe, host_in)?;
+        self.par_filter_routes(&mut routed);
+        let chosen: Vec<usize> = routed.iter().enumerate().filter(|(_, a)| !a.is_empty()).map(|(e, _)| e).collect();
+        let policy_pos = self.gpu_policy_pos_of(layer_idx);
+        if let (Some(shared), Some(pos)) = (self.gpu_experts(), policy_pos) {
+            let mut policy = shared.policy.lock().unwrap_or_else(|e| e.into_inner());
+            policy.on_route(pos, &chosen);
+        }
+        let resident_vec = self.slots_resident_from_policy(layer_idx, moe.experts.len());
+        let resident_expert = |e: usize| resident_vec.get(e).copied().unwrap_or(false);
+        let any_missing = chosen.iter().any(|&e| !resident_expert(e));
+        let any_resident = chosen.iter().any(|&e| resident_expert(e));
+        let mut acc: Option<crate::backend::DeviceBuffer> = None;
+        let mut shared_included = false;
+        // The grouped resident run joins the shared expert in its combination (with its gate);
+        // the plain per-expert run does not. Only the grouped one may claim the single inclusion,
+        // otherwise the host sum (or `add_device_shared` below) would skip it and lose it, and the
+        // streamed part would add it a second time. The host sum therefore runs with
+        // `with_shared = !grouped_ran` below.
+        if any_resident {
+            acc = self.moe_slots_device(stream, scratch, layer_idx, moe, dm, x, rows, &routed)?;
+            shared_included = acc.is_some() && slots.grouped;
+        }
+        if any_missing {
+            if self.gpu_expert_cpu_wants(layer_idx, moe, rows, &chosen) {
+                let missing: Vec<usize> = chosen.iter().copied().filter(|&e| !resident_expert(e)).collect();
+                let host_out = self.moe_slots_host(layer_idx, moe, &routed, &missing, host_in, rows, !shared_included)?;
+                let mut buf = scratch.acquire(rows * hidden * 4).map_err(err)?;
+                stream.upload(&mut buf, cast_f32_to_u8(&host_out)).map_err(err)?;
+                match acc.as_mut() {
+                    Some(device_part) => {
+                        stream.residual_add(device_part, &buf, 1.0).map_err(err)?;
+                        scratch.recycle(buf);
+                    }
+                    None => acc = Some(buf),
+                }
+                if !shared_included {
+                    shared_included = true;
+                }
+            } else {
+                // Prompt batches: stream ONLY the missing experts over PCIe. Where the backend
+                // cannot stream this layer's formats (the CPU backend has no host-linear for the
+                // tiny F32 experts), the missing part runs on the processor instead -- same sum,
+                // only the placement differs. Never stream the resident ones again (that was the
+                // double count of the first version).
+                let missing_set: std::collections::BTreeSet<usize> = chosen.iter().copied().filter(|&e| !resident_expert(e)).collect();
+                let mut streamed = self.moe_on_device_missing(stream, scratch, layer_idx, moe, dm, x, host_in, rows, &missing_set, !shared_included)?;
+                if streamed.is_none() {
+                    let missing: Vec<usize> = missing_set.into_iter().collect();
+                    let host_out = self.moe_slots_host(layer_idx, moe, &routed, &missing, host_in, rows, !shared_included)?;
+                    let mut buf = scratch.acquire(rows * hidden * 4).map_err(err)?;
+                    stream.upload(&mut buf, cast_f32_to_u8(&host_out)).map_err(err)?;
+                    streamed = Some(buf);
+                }
+                shared_included = true;
+                match (acc.take(), streamed) {
+                    (Some(mut b), Some(missing_part)) => {
+                        stream.residual_add(&mut b, &missing_part, 1.0).map_err(err)?;
+                        scratch.recycle(missing_part);
+                        acc = Some(b);
+                    }
+                    (Some(b), None) => acc = Some(b),
+                    (None, some) => acc = some,
+                }
+            }
+        }
+        if !shared_included {
+            if let Some(buf) = acc.as_mut() {
+                self.add_device_shared(stream, scratch, layer_idx, moe, dm, buf, x, host_in, rows)?;
+            }
+        }
+        if self.par.as_ref().is_some_and(|p| p.tp_size() > 1) {
+            if let Some(buf) = acc.as_mut() {
+                self.device_tp_reduce(stream, buf, rows * hidden)?;
+            }
+        }
+        if acc.is_none() && dm.shared.is_none() {
+            let mut zero = scratch.acquire(rows * hidden * 4).map_err(err)?;
+            stream.zero_buffer(&mut zero).map_err(err)?;
+            return Ok(Some(zero));
+        }
+        // A layer with a shared expert but no routed contribution yet (nothing resident and nothing
+        // missing chosen): the shared expert alone is the output.
+        if acc.is_none() {
+            if dm.shared.is_some() {
+                let mut buf = scratch.acquire(rows * hidden * 4).map_err(err)?;
+                stream.zero_buffer(&mut buf).map_err(err)?;
+                self.add_device_shared(stream, scratch, layer_idx, moe, dm, &mut buf, x, host_in, rows)?;
+                return Ok(Some(buf));
+            }
+            let mut zero = scratch.acquire(rows * hidden * 4).map_err(err)?;
+            stream.zero_buffer(&mut zero).map_err(err)?;
+            return Ok(Some(zero));
+        }
+        Ok(acc)
+    }
+
+    /// The per-row scales `sigmoid(g . x)` of the shared expert's gate (Qwen2-MoE), computed on the
+    /// host from `host_in` (the caller already holds the hidden states there). `None` without a gate.
+    fn shared_gate_scales_host(&self, moe: &Moe, host_in: &[f32], rows: usize) -> Option<Vec<f32>> {
+        let (_, gate) = moe.shared.as_ref()?;
+        let g = gate.as_ref()?;
+        let hidden = self.cfg.hidden;
+        Some((0..rows).map(|t| {
+            let xt = &host_in[t * hidden..(t + 1) * hidden];
+            let dot: f32 = g.iter().zip(xt).map(|(a, b)| a * b).sum();
+            1.0 / (1.0 + (-dot).exp())
+        }).collect())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    /// Add the device shared expert to `acc` once, scaled by its gate (host scales, device sum via
+    /// a temporary scaled copy is avoided: the scales multiply the gated result on the host side of
+    /// the split by downloading is wrong for speed, so use the stream's channel scale when present
+    /// and fall back to a weighted residual add with the scales uploaded).
+    fn add_device_shared(
+        &self,
+        stream: &mut dyn crate::backend::Stream,
+        scratch: &mut crate::backend::BufferPool,
+        layer_idx: usize,
+        moe: &Moe,
+        dm: &DeviceMoe,
+        acc: &mut crate::backend::DeviceBuffer,
+        x: &crate::backend::DeviceBuffer,
+        host_in: &[f32],
+        rows: usize,
+    ) -> Result<(), String> {
+        let Some(shared) = dm.shared.as_ref() else { return Ok(()) };
+        let mode = self.dense_glu_mode(layer_idx).unwrap_or_else(|| self.device_glu_mode(layer_idx).expect("glu mode"));
+        let mode = if shared.gate.is_some() { mode } else { GluMode::Plain(act_code(self.cfg.activation)) };
+        let result = Self::gated_run(stream, scratch, mode, &ExpertSrc::Device(shared), x, rows)?;
+        let hidden = self.cfg.hidden;
+        let err = |e: crate::backend::BackendError| e.to_string();
+        match self.shared_gate_scales_host(moe, host_in, rows) {
+            Some(scales) => {
+                // Scale the shared result per row on the device (channel_scale over rows*hidden
+                // with per-element scales is not available; scatter with row weights is): use
+                // weighted residual add through a rows*hidden ones trick is unavailable, so scale
+                // by downloading is avoided by using `moe_combine_ex`'s gate path instead: combine
+                // a zero routed sum with the shared term. Simpler and exact: upload scales and use
+                // scatter_add_rows with identity indices (each row once).
+                let mut scaled = scratch.acquire(rows * hidden * 4).map_err(err)?;
+                stream.zero_buffer(&mut scaled).map_err(err)?;
+                let idx: Vec<i32> = (0..rows as i32).collect();
+                stream.scatter_add_rows(&mut scaled, &result, &idx, Some(&scales), hidden).map_err(err)?;
+                stream.residual_add(acc, &scaled, 1.0).map_err(err)?;
+                scratch.recycle(scaled);
+            }
+            None => stream.residual_add(acc, &result, 1.0).map_err(err)?,
+        }
+        scratch.recycle(result);
+        Ok(())
+    }
+
+    /// Route `ids`/`weights` from the device into the host `(expert -> (token, weight))` table.
+    fn routes_from_ids(&self, experts: usize, k: usize, ids_h: &[i32], w_h: &[f32]) -> Vec<Vec<(usize, f32)>> {
+        let mut routed: Vec<Vec<(usize, f32)>> = vec![Vec::new(); experts];
+        for (p, &e) in ids_h.iter().enumerate() {
+            let e = e as usize;
+            if e < experts {
+                routed[e].push((p / k.max(1), w_h.get(p).copied().unwrap_or(0.0)));
+            }
+        }
+        routed
+    }
+
+    /// Stream only the `missing` experts over PCIe for a prompt batch (the `moe_on_device` plan
+    /// restricted to the missing set, the shared expert included exactly when `with_shared`).
+    #[allow(clippy::too_many_arguments)]
+    fn moe_on_device_missing(
+        &self,
+        stream: &mut dyn crate::backend::Stream,
+        scratch: &mut crate::backend::BufferPool,
+        layer_idx: usize,
+        moe: &Moe,
+        dm: &DeviceMoe,
+        x: &crate::backend::DeviceBuffer,
+        host_in: &[f32],
+        rows: usize,
+        missing: &std::collections::BTreeSet<usize>,
+        with_shared: bool,
+    ) -> Result<Option<crate::backend::DeviceBuffer>, String> {
+        let Some(mode) = self.device_glu_mode(layer_idx) else { return Ok(None) };
+        let Some(cfg) = self.cfg.moe.as_ref() else { return Ok(None) };
+        let plain_act = act_code(self.cfg.activation);
+        let hidden = self.cfg.hidden;
+        let mut routed = self.moe_route(moe, host_in)?;
+        self.par_filter_routes(&mut routed);
+        let err = |e: crate::backend::BackendError| e.to_string();
+        let mut acc = scratch.acquire(rows * hidden * 4).map_err(err)?;
+        if stream.zero_buffer(&mut acc).is_err() {
+            scratch.recycle(acc);
+            return Ok(None);
+        }
+        for (n, expert) in moe.experts.iter().enumerate() {
+            if !missing.contains(&n) {
+                continue;
+            }
+            let assigned = &routed[n];
+            if assigned.is_empty() {
+                continue;
+            }
+            let Some(src) = Self::expert_src(stream, expert, None) else {
+                scratch.recycle(acc);
+                return Ok(None);
+            };
+            let idx: Vec<i32> = assigned.iter().map(|&(t, _)| t as i32).collect();
+            let weights: Vec<f32> = assigned.iter().map(|&(_, wt)| wt).collect();
+            let cnt = idx.len();
+            let direct = cnt == rows && !cfg.input_scaled && idx.iter().enumerate().all(|(i, &t)| t as usize == i);
+            let mut gathered = None;
+            if !direct {
+                let mut xe = scratch.acquire(cnt * hidden * 4).map_err(err)?;
+                stream.gather_rows(&mut xe, x, &idx, cfg.input_scaled.then_some(weights.as_slice()), hidden).map_err(err)?;
+                gathered = Some(xe);
+            }
+            let expert_mode = if expert.gate.is_some() { mode } else { GluMode::Plain(plain_act) };
+            let result = Self::gated_run(stream, scratch, expert_mode, &src, gathered.as_ref().unwrap_or(x), cnt)?;
+            stream.scatter_add_rows(&mut acc, &result, &idx, (!cfg.input_scaled).then_some(weights.as_slice()), hidden).map_err(err)?;
+            if let Some(xe) = gathered {
+                scratch.recycle(xe);
+            }
+            scratch.recycle(result);
+        }
+        if with_shared {
+            if let Some((e, gate_vec)) = &moe.shared {
+                let Some(src) = Self::expert_src(stream, e, dm.shared.as_ref()) else {
+                    scratch.recycle(acc);
+                    return Ok(None);
+                };
+                let sh_mode = if e.gate.is_some() { self.dense_glu_mode(layer_idx).unwrap_or(mode) } else { GluMode::Plain(plain_act) };
+                let result = Self::gated_run(stream, scratch, sh_mode, &src, x, rows)?;
+                let idx: Vec<i32> = (0..rows as i32).collect();
+                let scales: Option<Vec<f32>> = gate_vec.as_ref().map(|g| {
+                    (0..rows).map(|t| {
+                        let xt = &host_in[t * hidden..(t + 1) * hidden];
+                        let dot: f32 = g.iter().zip(xt).map(|(a, b)| a * b).sum();
+                        1.0 / (1.0 + (-dot).exp())
+                    }).collect()
+                });
+                stream.scatter_add_rows(&mut acc, &result, &idx, scales.as_deref(), hidden).map_err(err)?;
+                scratch.recycle(result);
+            }
+        }
+        if self.par.as_ref().is_some_and(|p| p.tp_size() > 1) {
+            self.device_tp_reduce(stream, &mut acc, rows * hidden)?;
+        }
+        Ok(Some(acc))
+    }
+
+    /// Grouped resident run from device ids/weights (the pool tables, one entry per expert):
+    /// sort dropping the missing pairs (their output rows stay zero, the host sum adds their part),
+    /// fused gate/up with the activation, down, combine. With `with_shared` the combination joins
+    /// the shared expert (with its gate); decode passes `false` because the host sum adds it once.
+    #[allow(clippy::too_many_arguments)]
+    fn moe_slots_grouped_rows(
+        &self,
+        stream: &mut dyn crate::backend::Stream,
+        scratch: &mut crate::backend::BufferPool,
+        layer_idx: usize,
+        dm: &DeviceMoe,
+        fast: &DeviceMoeFast,
+        dev: &DeviceMoeDevice,
+        x: &crate::backend::DeviceBuffer,
+        rows: usize,
+        ids: &crate::backend::DeviceBuffer,
+        weights: &crate::backend::DeviceBuffer,
+        ids_h: &[i32],
+        with_shared: bool,
+    ) -> Result<Option<crate::backend::DeviceBuffer>, String> {
+        // The narrow-stream rule (the Q8_0 garbage fix on main, `moe_narrow_tests`): the
+        // caller widened `x` to FP32 and the grouped kernels write FP32 (`act`/`y`/`out`
+        // are 4-byte buffers), so the grouped products, the shared-expert gate scale and
+        // the combination must run with the stream in FP32, not in the narrow type it
+        // arrived in. The type is restored on every exit, error included: the stream
+        // outlives this layer.
+        let saved_act = stream.act_dtype();
+        if saved_act.is_narrow() {
+            stream.set_act_dtype(crate::backend::act_dtype::ActDtype::F32);
+        }
+        let out = self.moe_slots_grouped_rows_inner(stream, scratch, layer_idx, dm, fast, dev, x, rows, ids, weights, ids_h, with_shared);
+        if saved_act.is_narrow() {
+            let _ = stream.set_act_dtype(saved_act);
+        }
+        out
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn moe_slots_grouped_rows_inner(
+        &self,
+        stream: &mut dyn crate::backend::Stream,
+        scratch: &mut crate::backend::BufferPool,
+        layer_idx: usize,
+        dm: &DeviceMoe,
+        fast: &DeviceMoeFast,
+        dev: &DeviceMoeDevice,
+        x: &crate::backend::DeviceBuffer,
+        rows: usize,
+        _ids: &crate::backend::DeviceBuffer,
+        weights: &crate::backend::DeviceBuffer,
+        ids_h: &[i32],
+        with_shared: bool,
+    ) -> Result<Option<crate::backend::DeviceBuffer>, String> {
+        let slots = dm.slots.as_ref().expect("one slotted layer");
+        let resident_mask: Vec<bool> = self.slots_resident_from_policy(layer_idx, dm.experts.len());
+        let Some(cfg) = self.cfg.moe.as_ref() else { return Ok(None) };
+        let Some(mode) = self.device_glu_mode(layer_idx) else { return Ok(None) };
+        if !slots.grouped {
+            return Ok(None);
+        }
+        let err = |e: crate::backend::BackendError| e.to_string();
+        let experts = dm.experts.len().max(1);
+        let k = cfg.used;
+        let hidden = self.cfg.hidden;
+        let ff = slots.ff;
+        let pairs = rows * k;
+        let block = crate::backend::moe::moe_block_for(pairs, experts);
+        let (sorted_b, blocks_b, post_b) = crate::backend::moe::moe_sort_bytes(pairs, experts, block);
+        let tables = slots.tables.as_ref().expect("grouped slotted layer has tables");
+        let (gate_tbl, up_tbl, down_tbl) = (tables.0.as_ref(), &tables.1, &tables.2);
+        let sort = crate::backend::MoeSort {
+            sorted: scratch.acquire(sorted_b).map_err(err)?,
+            block_expert: scratch.acquire(blocks_b).map_err(err)?,
+            post: scratch.acquire(post_b).map_err(err)?,
+            pairs,
+            block,
+            max_blocks: blocks_b / 4,
+        };
+        // Sort through the residency mask: the table with holes is the local expert set, so ids of
+        // missing experts are dropped by the sort itself (they are outside the resident set).
+        let mut sort = sort;
+        stream.moe_align_masked_host(ids_h, &resident_mask, &mut sort).map_err(err)?;
+        let mut act = scratch.acquire(pairs * ff * 4).map_err(err)?;
+        let mut y = scratch.acquire(pairs * hidden * 4).map_err(err)?;
+        stream.zero_buffer(&mut y).map_err(err)?;
+        let mut out = scratch.acquire(rows * hidden * 4).map_err(err)?;
+        let fuse = gate_tbl.is_some()
+            && fast.kinds[0] == fast.kinds[1]
+            && slots.bias_tables.0.is_some() == slots.bias_tables.1.is_some()
+            && fast.same_gate_up_scales
+            && matches!(mode, GluMode::Swiglu | GluMode::Geglu | GluMode::SwigluOai(..) | GluMode::Clamped(crate::backend::ClampedGlu::Situ(..)));
+        let glu = match mode {
+            GluMode::Swiglu => crate::backend::MoeGlu { mode: 0, alpha: 0.0, limit: 0.0 },
+            GluMode::Geglu => crate::backend::MoeGlu { mode: 1, alpha: 0.0, limit: 0.0 },
+            GluMode::SwigluOai(alpha, limit) => crate::backend::MoeGlu { mode: 2, alpha, limit },
+            GluMode::Clamped(crate::backend::ClampedGlu::Situ(alpha, limit)) => crate::backend::MoeGlu { mode: 3, alpha, limit },
+            _ => crate::backend::MoeGlu { mode: 0, alpha: 0.0, limit: 0.0 },
+        };
+        let mut temps: Vec<crate::backend::DeviceBuffer> = Vec::new();
+        if fuse {
+            stream
+                .moe_grouped_linear(crate::backend::MoeGrouped {
+                    out: &mut act,
+                    x,
+                    table: gate_tbl.expect("gate table"),
+                    table_up: Some(up_tbl),
+                    bias: slots.bias_tables.0.as_ref(),
+                    bias_up: slots.bias_tables.1.as_ref(),
+                    w_scales: slots.scale_tables.0.as_ref().or(slots.scale_tables.1.as_ref()),
+                    input_weights: cfg.input_scaled.then_some(weights),
+                    sort: &sort,
+                    quant_type: fast.kinds[0],
+                    rows: ff,
+                    cols: hidden,
+                    x_div: k,
+                    glu: Some(glu),
+                })
+                .map_err(err)?;
+        } else if let Some(gt) = gate_tbl {
+            let mut gate = scratch.acquire(pairs * ff * 4).map_err(err)?;
+            let mut up = scratch.acquire(pairs * ff * 4).map_err(err)?;
+            for (obuf, table, bias, scales, quant) in [
+                (&mut gate, gt, &slots.bias_tables.0, &slots.scale_tables.0, fast.kinds[0]),
+                (&mut up, up_tbl, &slots.bias_tables.1, &slots.scale_tables.1, fast.kinds[1]),
+            ] {
+                stream
+                    .moe_grouped_linear(crate::backend::MoeGrouped {
+                        out: obuf,
+                        x,
+                        table,
+                        table_up: None,
+                        bias: bias.as_ref(),
+                        bias_up: None,
+                        w_scales: scales.as_ref(),
+                        input_weights: cfg.input_scaled.then_some(weights),
+                        sort: &sort,
+                        quant_type: quant,
+                        rows: ff,
+                        cols: hidden,
+                        x_div: k,
+                        glu: None,
+                    })
+                    .map_err(err)?;
+            }
+            Self::device_glu(stream, mode, &mut act, &gate, &up)?;
+            temps.extend([gate, up]);
+        } else {
+            let mut up = scratch.acquire(pairs * ff * 4).map_err(err)?;
+            stream
+                .moe_grouped_linear(crate::backend::MoeGrouped {
+                    out: &mut up,
+                    x,
+                    table: up_tbl,
+                    table_up: None,
+                    bias: slots.bias_tables.1.as_ref(),
+                    bias_up: None,
+                    w_scales: slots.scale_tables.1.as_ref(),
+                    input_weights: cfg.input_scaled.then_some(weights),
+                    sort: &sort,
+                    quant_type: fast.kinds[1],
+                    rows: ff,
+                    cols: hidden,
+                    x_div: k,
+                    glu: None,
+                })
+                .map_err(err)?;
+            stream.activation(&mut act, &up, act_code(self.cfg.activation)).map_err(err)?;
+            temps.push(up);
+        }
+        stream
+            .moe_grouped_linear(crate::backend::MoeGrouped {
+                out: &mut y,
+                x: &act,
+                table: down_tbl,
+                table_up: None,
+                bias: slots.bias_tables.2.as_ref(),
+                bias_up: None,
+                w_scales: slots.scale_tables.2.as_ref(),
+                input_weights: None,
+                sort: &sort,
+                quant_type: fast.kinds[2],
+                rows: hidden,
+                cols: ff,
+                x_div: 1,
+                glu: None,
+            })
+            .map_err(err)?;
+        temps.extend([act, sort.sorted, sort.block_expert, sort.post]);
+        if with_shared {
+            match dm.shared.as_ref() {
+                Some(sh) => {
+                    let sh_mode = if sh.gate.is_some() {
+                        self.dense_glu_mode(layer_idx).unwrap_or(mode)
+                    } else {
+                        GluMode::Plain(act_code(self.cfg.activation))
+                    };
+                    let shared = Self::gated_run(stream, scratch, sh_mode, &ExpertSrc::Device(sh), x, rows)?;
+                    let mut gate_scale = None;
+                    if let Some(g) = dev.shared_gate.as_ref() {
+                        let mut sc = scratch.acquire(rows * 4).map_err(err)?;
+                        stream.moe_gate_scale(&mut sc, x, g, rows, hidden).map_err(err)?;
+                        gate_scale = Some(sc);
+                    }
+                    let gref = gate_scale.as_ref();
+                    stream
+                        .moe_combine_ex(&mut out, &y, (!cfg.input_scaled).then_some(weights), Some(&shared), gref, rows, k, hidden)
+                        .map_err(err)?;
+                    temps.push(shared);
+                    temps.extend(gate_scale);
+                }
+                None => {
+                    stream.moe_combine_ex(&mut out, &y, (!cfg.input_scaled).then_some(weights), None, None, rows, k, hidden).map_err(err)?;
+                }
+            }
+        } else {
+            stream.moe_combine_ex(&mut out, &y, (!cfg.input_scaled).then_some(weights), None, None, rows, k, hidden).map_err(err)?;
+        }
+        temps.push(y);
+        for b in temps {
+            scratch.recycle(b);
+        }
+        Ok(Some(out))
+    }
+
+    /// Whether the missing experts of this layer run on the processor (decode, and prompts below the
+    /// PCIe streaming threshold) instead of streaming over PCIe: the processor wins for the few rows
+    /// of decode, PCIe for the many rows of a prompt (`FLLM_HOST_STREAM_MIN`, the same threshold the
+    /// whole-layer path uses).
+    fn gpu_expert_cpu_wants(&self, _layer_idx: usize, _moe: &Moe, rows: usize, _chosen: &[usize]) -> bool {
+        rows < Self::host_stream_min_tokens()
+    }
+
+    /// Apply finished staged promotions between steps (the slot-check command drains the
+    /// staging thread after its decode).
+    pub fn apply_staged_for_check(&self, stream: &mut dyn crate::backend::Stream) -> Result<(), String> {
+        self.apply_staged_promotions(stream)
+    }
+
+    /// The expert pool guard for the slot-check command (read back after a decode).
+    pub fn expert_pool_for_check(&self) -> std::sync::MutexGuard<'_, Option<ExpertPool>> {
+        self.expert_pool.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The host layers for the slot-check command (the expert tensors it compares against).
+    pub(crate) fn layers_for_check(&self) -> &[Layer] {
+        &self.layers
+    }
+
+    /// Whether this dispatch position starts a new token step (the layer index wrapped or jumped
+    /// back): the once-per-token adaptation marker. Prompt chunks and decode steps both pass
+    /// layers in ascending order, so a non-increasing index means a new step.
+    fn gpu_token_boundary(&self, layer_idx: usize) -> bool {
+        let mut last = self.gpu_last_layer.lock().unwrap_or_else(|e| e.into_inner());
+        let boundary = last.is_some_and(|prev| (layer_idx as i64) <= prev);
+        *last = Some(layer_idx as i64);
+        drop(last);
+        if boundary {
+            // The step that just finished took this long; the new one starts now. The policy
+            // charges the finished step against its promotion share window in `plan_round`.
+            if let Ok(mut started) = self.gpu_round_started.lock() {
+                if let Some(prev) = started.replace(std::time::Instant::now()) {
+                    if let Some(shared) = self.gpu_experts() {
+                        let secs = prev.elapsed().as_secs_f64();
+                        shared.policy.lock().unwrap_or_else(|e| e.into_inner()).note_round_time(secs);
+                    }
+                }
+            }
+        }
+        boundary
+    }
+
+    /// The missing experts of a slotted layer on the processor, in place from the mapping: the rows
+    /// each token chose, combined with the router weights, exactly like `moe_forward` does for the
+    /// whole layer (the same kernels, per expert, over the union of the batch).
+    #[allow(clippy::too_many_arguments)]
+    /// `moe_slots_host` with the wall time of the missing-expert pass reported to the policy
+    /// price gate (bytes of the missing experts over the pass time). The work itself is
+    /// `moe_slots_host_inner`.
+    fn moe_slots_host(
+        &self,
+        layer_idx: usize,
+        moe: &Moe,
+        routed: &[Vec<(usize, f32)>],
+        missing: &[usize],
+        input: &[f32],
+        tokens: usize,
+        with_shared: bool,
+    ) -> Result<Vec<f32>, String> {
+        let started = std::time::Instant::now();
+        let out = self.moe_slots_host_inner(layer_idx, moe, routed, missing, input, tokens, with_shared);
+        if out.is_ok() && !missing.is_empty() {
+            if let Some(shared) = self.gpu_experts() {
+                let mut bytes = 0u64;
+                for &e in missing {
+                    if let Some(expert) = moe.experts.get(e) {
+                        bytes += expert_bytes_of(expert);
+                    }
+                }
+                if bytes > 0 {
+                    let host_secs = started.elapsed().as_secs_f64();
+                    let mut policy = shared.policy.lock().unwrap_or_else(|e| e.into_inner());
+                    policy.note_miss(bytes, host_secs);
+                }
+            }
+        }
+        out
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn moe_slots_host_inner(
+        &self,
+        layer_idx: usize,
+        moe: &Moe,
+        routed: &[Vec<(usize, f32)>],
+        missing: &[usize],
+        input: &[f32],
+        tokens: usize,
+        with_shared: bool,
+    ) -> Result<Vec<f32>, String> {
+        let cfg = self.cfg.moe.as_ref().ok_or("MoE layer without MoE configuration")?;
+        let hidden = self.cfg.hidden;
+        let mut out = vec![0.0f32; tokens * hidden];
+        let mut workspace = compute::ProjectionGroupWorkspace::default();
+        // Decode (one token, the hot path of the split): the fused expert queue of
+        // `moe_forward` -- all chosen missing experts of the token in one joined pass over the
+        // thread pool (`Linear::forward_experts`), instead of one expert at a time with all
+        // threads on a single row. Falls back to the per-expert loop when an expert does not
+        // qualify for the fused queue (plain experts, post-expert norms, input scaling).
+        let fused_ok = tokens == 1 && moe.latent.is_none() && moe.post_expert_norm.is_none() && !cfg.input_scaled;
+        if fused_ok {
+            let mut members: Vec<(&Linear, &Linear, &Linear)> = Vec::new();
+            let mut weights: Vec<f32> = Vec::new();
+            let mut qualifies = true;
+            for &expert_idx in missing {
+                let assigned = &routed[expert_idx];
+                let Some(&(_, weight)) = assigned.first() else { continue };
+                let expert = &moe.experts[expert_idx];
+                let Some(gate) = &expert.gate else { qualifies = false; break };
+                members.push((gate, &expert.up, &expert.down));
+                weights.push(weight);
+            }
+            if qualifies && !members.is_empty() {
+                let routed_clamp = cfg.routed_clamp(layer_idx);
+                let activate = |g: &mut [f32], u: &[f32]| self.gate_activation_clamped(g, u, false, routed_clamp);
+                if let Some(results) = Linear::forward_experts(&members, input, &activate, &mut workspace) {
+                    if results.iter().all(|r| r.len() == out.len()) {
+                        for (r, &w) in results.iter().zip(&weights) {
+                            for (d, v) in out.iter_mut().zip(r) {
+                                *d += w * v;
+                            }
+                        }
+                        if with_shared {
+                            if let Some((shared, gate)) = &moe.shared {
+                                let shared_clamp = cfg.shared_clamp(layer_idx);
+                                let result = self.expert_forward_clamped(shared, input, &mut workspace, shared_clamp)?;
+                                for tok in 0..tokens {
+                                    let scale = gate.as_ref().map_or(1.0, |g| {
+                                        let xt = &input[tok * hidden..(tok + 1) * hidden];
+                                        let dot: f32 = g.iter().zip(xt).map(|(a, b)| a * b).sum();
+                                        1.0 / (1.0 + (-dot).exp())
+                                    });
+                                    for (d, r) in out[tok * hidden..(tok + 1) * hidden].iter_mut().zip(&result[tok * hidden..(tok + 1) * hidden]) {
+                                        *d += scale * r;
+                                    }
+                                }
+                            }
+                        }
+                        return Ok(out);
+                    }
+                }
+            } else if qualifies && members.is_empty() && with_shared {
+                // Nothing missing chosen: fall through to the shared-only tail below.
+            }
+        }
+        let routed_clamp = cfg.routed_clamp(layer_idx);
+        let batched = tokens >= moe_batch_min_rows() && !crate::cpu_kernels::batch_invariant();
+        let mut results: Vec<Vec<f32>> = Vec::new();
+        let mut pending: Vec<Vec<(usize, usize, f32)>> = vec![Vec::new(); if batched { tokens } else { 0 }];
+        for &expert_idx in missing {
+            let expert = &moe.experts[expert_idx];
+            let assigned = &routed[expert_idx];
+            if assigned.is_empty() {
+                continue;
+            }
+            let mut gathered = vec![0.0f32; assigned.len() * hidden];
+            let fill = |(row, &(tok, w)): (&mut [f32], &(usize, f32))| {
+                let source = &input[tok * hidden..(tok + 1) * hidden];
+                if cfg.input_scaled {
+                    for (d, x) in row.iter_mut().zip(source) {
+                        *d = x * w;
+                    }
+                } else {
+                    row.copy_from_slice(source);
+                }
+            };
+            if assigned.len() >= 16 {
+                gathered.par_chunks_mut(hidden).zip(assigned.par_iter()).for_each(fill);
+            } else {
+                gathered.chunks_mut(hidden).zip(assigned.iter()).for_each(fill);
+            }
+            let mut result = self.expert_forward_clamped(expert, &gathered, &mut workspace, routed_clamp)?;
+            if let Some(norms) = &moe.post_expert_norm {
+                rms(&mut result, &norms[expert_idx * hidden..(expert_idx + 1) * hidden], self.cfg.eps);
+            }
+            if batched {
+                for (i, &(tok, w)) in assigned.iter().enumerate() {
+                    pending[tok].push((results.len(), i, if cfg.input_scaled { 1.0 } else { w }));
+                }
+                results.push(result);
+                continue;
+            }
+            for (i, &(tok, w)) in assigned.iter().enumerate() {
+                let w = if cfg.input_scaled { 1.0 } else { w };
+                let dst = &mut out[tok * hidden..(tok + 1) * hidden];
+                for (d, r) in dst.iter_mut().zip(&result[i * hidden..(i + 1) * hidden]) {
+                    *d += w * r;
+                }
+            }
+        }
+        if batched {
+            out.par_chunks_mut(hidden)
+                .zip(pending.par_iter())
+                .for_each(|(dst, parts)| {
+                    for &(e, i, w) in parts {
+                        for (d, r) in dst.iter_mut().zip(&results[e][i * hidden..(i + 1) * hidden]) {
+                            *d += w * r;
+                        }
+                    }
+                });
+        }
+        if with_shared {
+            if let Some((shared, gate)) = &moe.shared {
+                let shared_clamp = cfg.shared_clamp(layer_idx);
+                let result = self.expert_forward_clamped(shared, input, &mut workspace, shared_clamp)?;
+                for tok in 0..tokens {
+                    let scale = gate.as_ref().map_or(1.0, |g| {
+                        let xt = &input[tok * hidden..(tok + 1) * hidden];
+                        let dot: f32 = g.iter().zip(xt).map(|(a, b)| a * b).sum();
+                        1.0 / (1.0 + (-dot).exp())
+                    });
+                    for (d, r) in out[tok * hidden..(tok + 1) * hidden].iter_mut().zip(&result[tok * hidden..(tok + 1) * hidden]) {
+                        *d += scale * r;
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+    /// The resident part of a slotted layer on the device: grouped through the pool tables when
+    /// the layer qualifies (the common case), per-expert gated runs over the resident weights
+    /// otherwise. The shared expert joins in the combination of the grouped path; the plain path
+    /// leaves it to the caller (which adds it exactly once when no host part already did).
+    #[allow(clippy::too_many_arguments)]
+    fn moe_slots_device(
+        &self,
+        stream: &mut dyn crate::backend::Stream,
+        scratch: &mut crate::backend::BufferPool,
+        layer_idx: usize,
+        moe: &Moe,
+        dm: &DeviceMoe,
+        x: &crate::backend::DeviceBuffer,
+        rows: usize,
+        routed: &[Vec<(usize, f32)>],
+    ) -> Result<Option<crate::backend::DeviceBuffer>, String> {
+        let slots = dm.slots.as_ref().expect("one slotted layer");
+        if slots.grouped && dm.fast.as_ref().is_some_and(|f| f.device.is_some()) {
+            // ids/weights from the host routing, uploaded once and run through the pool tables
+            // (nulls dropped, their output rows stay zero for the caller's host sum).
+            let fast = dm.fast.as_ref().expect("grouped fast tables");
+            let dev = fast.device.as_ref().expect("grouped device part");
+            let cfg = self.cfg.moe.as_ref().ok_or("MoE layer without MoE configuration")?;
+            let err = |e: crate::backend::BackendError| e.to_string();
+            let mut ids_h: Vec<i32> = Vec::with_capacity(rows * cfg.used);
+            let mut w_h: Vec<f32> = Vec::with_capacity(rows * cfg.used);
+            let mut by_token: Vec<Vec<(i32, f32)>> = vec![Vec::new(); rows];
+            for (e, assigned) in routed.iter().enumerate() {
+                for &(tok, w) in assigned {
+                    by_token[tok].push((e as i32, w));
+                }
+            }
+            for (tok, row) in by_token.iter_mut().enumerate() {
+                row.sort_by_key(|&(e, _)| e);
+                for &(e, w) in row.iter() {
+                    ids_h.push(e);
+                    w_h.push(w);
+                }
+                while ids_h.len() < (tok + 1) * cfg.used {
+                    ids_h.push(0);
+                    w_h.push(0.0);
+                }
+            }
+            let pairs = ids_h.len();
+            let mut ids = scratch.acquire(pairs * 4).map_err(err)?;
+            let id_bytes: Vec<u8> = ids_h.iter().flat_map(|v| v.to_le_bytes()).collect();
+            stream.upload(&mut ids, &id_bytes).map_err(err)?;
+            let mut weights = scratch.acquire(pairs * 4).map_err(err)?;
+            stream.upload(&mut weights, cast_f32_to_u8(&w_h)).map_err(err)?;
+            let out = self.moe_slots_grouped_rows(stream, scratch, layer_idx, dm, fast, dev, x, rows, &ids, &weights, &ids_h, true);
+            scratch.recycle(ids);
+            scratch.recycle(weights);
+            return out;
+        }
+        self.moe_slots_device_plain(stream, scratch, layer_idx, moe, dm, x, rows, routed)
+    }
+
+    /// The resident part without grouped tables: one gated run per resident expert over the rows that
+    /// chose it (the `moe_on_device` plan restricted to the resident experts), accumulated on the
+    /// device. No shared expert here (the caller adds it exactly once).
+    #[allow(clippy::too_many_arguments)]
+    fn moe_slots_device_plain(
+        &self,
+        stream: &mut dyn crate::backend::Stream,
+        scratch: &mut crate::backend::BufferPool,
+        layer_idx: usize,
+        _moe: &Moe,
+        dm: &DeviceMoe,
+        x: &crate::backend::DeviceBuffer,
+        rows: usize,
+        routed: &[Vec<(usize, f32)>],
+    ) -> Result<Option<crate::backend::DeviceBuffer>, String> {
+        let slots = dm.slots.as_ref().expect("one slotted layer");
+        let Some(mode) = self.device_glu_mode(layer_idx) else { return Ok(None) };
+        let Some(cfg) = self.cfg.moe.as_ref() else { return Ok(None) };
+        let plain_act = act_code(self.cfg.activation);
+        let hidden = self.cfg.hidden;
+        let err = |e: crate::backend::BackendError| e.to_string();
+        let backend = self.backend.clone().ok_or("hot-expert plain run without a backend")?;
+        let pool = self.expert_pool.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(pool) = pool.as_ref() else { return Ok(None) };
+        let mut acc = scratch.acquire(rows * hidden * 4).map_err(err)?;
+        if stream.zero_buffer(&mut acc).is_err() {
+            scratch.recycle(acc);
+            return Ok(None);
+        }
+        let mut any = false;
+        for (n, assigned) in routed.iter().enumerate() {
+            if assigned.is_empty() {
+                continue;
+            }
+            let Some(slot) = slots.slot_of.lock().unwrap_or_else(|e| e.into_inner()).get(n).copied().flatten() else { continue };
+            let Some(dev) = pool.get(slot) else { continue };
+            any = true;
+            let idx: Vec<i32> = assigned.iter().map(|&(t, _)| t as i32).collect();
+            let weights: Vec<f32> = assigned.iter().map(|&(_, wt)| wt).collect();
+            let cnt = idx.len();
+            let direct = cnt == rows && !cfg.input_scaled && idx.iter().enumerate().all(|(i, &t)| t as usize == i);
+            let mut gathered = None;
+            if !direct {
+                let mut xe = scratch.acquire(cnt * hidden * 4).map_err(err)?;
+                stream.gather_rows(&mut xe, x, &idx, cfg.input_scaled.then_some(weights.as_slice()), hidden).map_err(err)?;
+                gathered = Some(xe);
+            }
+            let expert_mode = if dev.gate.is_some() { mode } else { GluMode::Plain(plain_act) };
+            // A view of the pool slot as a device expert (buffers shared, nothing allocated).
+            // The buffer view is cut to the weight's device size: the slot may be larger (it is
+            // sized for the biggest conversion), and a backend that sizes a weight by its buffer
+            // (the CPU backend) must read exactly the weight bytes.
+            let cut = |b: &crate::backend::DeviceBuffer, rows: usize, cols: usize, kind: crate::backend::QuantType| -> crate::backend::DeviceBuffer {
+                let want = (backend.device_weight_bytes(kind, rows, cols) as usize).min(b.size);
+                b.slice(0, want.max(1)).unwrap_or_else(|_| b.clone())
+            };
+            let view = DeviceExpert {
+                gate: dev.gate.as_ref().map(|b| crate::backend::DeviceWeight {
+                    name: format!("blk.{layer_idx}.pool{n}.gate"),
+                    buffer: cut(b, _moe.experts[n].gate.as_ref().map_or(slots.ff, |g| g.rows), _moe.experts[n].up.cols, slots.kinds[0]),
+                    quant_type: slots.kinds[0],
+                    rows: _moe.experts[n].gate.as_ref().map_or(slots.ff, |g| g.rows),
+                    cols: _moe.experts[n].up.cols,
+                    bias: dev.gate_bias.clone(),
+                    scale: _moe.experts[n].gate.as_ref().map_or(1.0, |g| g.scale),
+                    perm: dev.gate_extra.clone(),
+                }),
+                up: crate::backend::DeviceWeight {
+                    name: format!("blk.{layer_idx}.pool{n}.up"),
+                    buffer: cut(&dev.up, _moe.experts[n].up.rows, _moe.experts[n].up.cols, slots.kinds[1]),
+                    quant_type: slots.kinds[1],
+                    rows: _moe.experts[n].up.rows,
+                    cols: _moe.experts[n].up.cols,
+                    bias: dev.up_bias.clone(),
+                    scale: _moe.experts[n].up.scale,
+                    perm: dev.up_extra.clone(),
+                },
+                down: crate::backend::DeviceWeight {
+                    name: format!("blk.{layer_idx}.pool{n}.down"),
+                    buffer: cut(&dev.down, _moe.experts[n].down.rows, _moe.experts[n].down.cols, slots.kinds[2]),
+                    quant_type: slots.kinds[2],
+                    rows: _moe.experts[n].down.rows,
+                    cols: _moe.experts[n].down.cols,
+                    bias: dev.down_bias.clone(),
+                    scale: _moe.experts[n].down.scale,
+                    perm: dev.down_extra.clone(),
+                },
+            };
+            let result = Self::gated_run(stream, scratch, expert_mode, &ExpertSrc::Device(&view), gathered.as_ref().unwrap_or(x), cnt)?;
+            stream.scatter_add_rows(&mut acc, &result, &idx, (!cfg.input_scaled).then_some(weights.as_slice()), hidden).map_err(err)?;
+            if let Some(xe) = gathered {
+                scratch.recycle(xe);
+            }
+            scratch.recycle(result);
+        }
+        if !any {
+            scratch.recycle(acc);
+            return Ok(None);
+        }
+        Ok(Some(acc))
     }
 
     /// Fix the budget of the expert cache once it is known which MoE layers keep their experts in host memory, and report the plan.
@@ -4343,6 +6170,116 @@ impl RustDecoder {
         dtype
     }
 
+    /// Ask for host-resident KV (`--kv-resident`) before attaching a device.
+    pub fn set_kv_resident(&mut self, request: crate::kv_resident::KvResidentRequest) -> Result<(), String> {
+        if self.backend.is_some() || self.backend_stream.is_some() {
+            return Err("--kv-resident must be set before the decoder attaches a device (attach_accelerator calls init_backend inside load)".into());
+        }
+        self.kv_resident_request = request;
+        Ok(())
+    }
+
+    /// Typed planner verdict for `auto`: whether the complete KV fits beside
+    /// the weights on the device. Set by the server before attach.
+    pub fn set_kv_resident_complete_fits(&mut self, fits: bool) {
+        self.kv_resident_complete_fits = fits;
+    }
+
+    /// Whether host-resident KV is active (window pool allocated).
+    pub fn kv_resident_active(&self) -> bool {
+        self.kv_resident.lock().map(|g| g.is_some()).unwrap_or(false)
+    }
+
+    /// Whether the window pool is active (locked check for the graph gate).
+    fn kv_resident_on(&self) -> bool {
+        self.kv_resident_active()
+    }
+
+    /// Test-only handle to the resident state (host-copy comparisons).
+    #[cfg(test)]
+    pub(crate) fn kv_resident_lock_for_test(&self) -> std::sync::MutexGuard<'_, Option<crate::kv_resident::KvResidentState>> {
+        self.kv_resident.lock().unwrap()
+    }
+
+    /// Test-only: bytes of one window block of one layer (keys then
+    /// values, block pieces), for host-copy comparison.
+    #[cfg(test)]
+    pub(crate) fn kv_resident_window_block_bytes(&self, layer: usize, window_block: usize) -> Result<Vec<u8>, String> {
+        let kv = self.backend_kv.as_ref().ok_or("no device KV in test helper")?;
+        let mut stream = self.backend_stream.as_ref().ok_or("no stream in test helper")?.lock().map_err(|_| "stream lock poisoned".to_string())?;
+        let owner = crate::kv_geometry::KvPoolLayout::owner(&self.cfg, layer);
+        let (fmt_k, fmt_v) = self.kv_formats();
+        let heads = self.cfg.layer_kv_heads(owner);
+        let kd = self.cfg.layer_head_dim(owner);
+        let vd = self.cfg.layer_value_dim(owner);
+        let win_slots = {
+            let guard = self.kv_resident.lock().map_err(|_| "kv-resident lock poisoned".to_string())?;
+            let st = guard.as_ref().ok_or("no resident state in test helper")?;
+            st.win_slots()
+        };
+        let mut out = Vec::new();
+        for (pool, fmt, dim) in [(&kv.key_pool, fmt_k, kd), (&kv.value_pool, fmt_v, vd)] {
+            let layout = crate::kv_format::KvLayout::new(fmt, win_slots, heads, dim);
+            let regions = layout.block_regions(self.block_size).ok_or("block regions missing")?;
+            let layer_off = if std::ptr::eq(pool, &kv.key_pool) { kv.layer_key_offset(owner) } else { kv.layer_value_offset(owner) };
+            for &(offset, words) in &regions {
+                let start = layer_off + offset + window_block * words;
+                let part = pool.slice(start * 2, words * 2).map_err(|e| e.to_string())?;
+                let mut bytes = vec![0u8; words * 2];
+                stream.download(&mut bytes, &part).map_err(|e| e.to_string())?;
+                out.extend_from_slice(&bytes);
+            }
+        }
+        Ok(out)
+    }
+
+    /// (hits, misses, bytes copied, evictions, calls, overflows) of the window.
+    pub fn kv_resident_counters(&self) -> Option<(u64, u64, u64, u64, u64, u64)> {
+        let guard = self.kv_resident.lock().ok()?;
+        guard.as_ref().map(|st| {
+            st.maps.iter().fold((0u64, 0u64, 0u64, 0u64, 0u64, 0u64), |(h, m, b, e, c, o), mp| {
+                let (h2, m2, b2, e2, c2, o2) = mp.counters.snapshot();
+                (h + h2, m + m2, b + b2, e + e2, c + c2, o + o2)
+            })
+        })
+    }
+
+    /// (hits, misses, bytes copied, evictions, calls, overflows, resident blocks, window blocks)
+    pub fn kv_resident_stats(&self) -> Option<KvResidentStats> {
+        let guard = self.kv_resident.lock().ok()?;
+        let st = guard.as_ref()?;
+        let (h, m, b, e, c, o) = st.maps.iter().fold((0u64, 0u64, 0u64, 0u64, 0u64, 0u64), |(h, m, b, e, c, o), mp| {
+            let (h2, m2, b2, e2, c2, o2) = mp.counters.snapshot();
+            (h + h2, m + m2, b + b2, e + e2, c + c2, o + o2)
+        });
+        let resident: usize = st.maps.iter().map(|mp| mp.resident_blocks()).sum();
+        let window = st.maps.first().map(|mp| mp.window_blocks()).unwrap_or(0);
+        Some(KvResidentStats { hits: h, misses: m, bytes_copied: b, evictions: e, calls: c, overflows: o, resident, window, sync_downloads: st.sync_downloads, sync_uploads: st.sync_uploads, row_group_splits: st.row_group_splits })
+    }
+
+    /// Indexer flags per layer for the qualifier (Qwen4 keeps its indexers
+    /// outside `ModelConfig`).
+    fn kv_resident_indexer_flags(&self) -> Vec<bool> {
+        let mut flags = vec![false; self.cfg.kv_layers()];
+        if let Some(q4) = &self.qwen4 {
+            for (i, has) in q4.indexer_layers().iter().enumerate() {
+                if *has {
+                    if let Some(f) = flags.get_mut(i) {
+                        *f = true;
+                    }
+                }
+            }
+        }
+        for (i, l) in self.layers.iter().enumerate() {
+            if l.indexer.is_some() || l.dsa_shared {
+                if let Some(f) = flags.get_mut(i) {
+                    *f = true;
+                }
+            }
+        }
+        flags
+    }
+
     pub fn init_backend(
         &mut self,
         backend: Arc<dyn crate::backend::Backend>,
@@ -4358,6 +6295,10 @@ impl RustDecoder {
             .create_stream()
             .map(|s| (s.supports_attention_gate(), s.supports_arch_ops(), s.supports_head_gate(), s.supports_value_scale()))
             .unwrap_or((false, false, false, false));
+        // The hot-expert slot check (`moe_slots_ok`) and the staging conversion read the backend
+        // before the upload finishes; publish it now (it is replaced by the same Arc below).
+        *self.gpu_stage.backend.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&backend));
+        self.backend = Some(Arc::clone(&backend));
         let caps = backend.capabilities();
         // the lightning indexer and the sparse attention on the device: plain indexers only (no pooling, no tail rotation), the expanded MLA cache
         let dsa_ok = self.dsa_device_possible(&*backend);
@@ -4531,19 +6472,145 @@ impl RustDecoder {
         } else {
             (self.cfg.kv_layers(), self.kvl.clone(), self.cfg.layer_geoms.clone())
         };
+        // Host-resident KV (`--kv-resident`): the device pool becomes the window
+        // and the complete copy lives in host RAM. Explicit requests are errors
+        // with the reason; auto stays off with the reason printed.
+        let kv_resident_plan = match self.kv_resident_request {
+            crate::kv_resident::KvResidentRequest::Off => None,
+            request => {
+                if self.par.is_some() {
+                    if request == crate::kv_resident::KvResidentRequest::Auto {
+                        eprintln!("[fllm-rs] --kv-resident auto stays off: parallel placement: each stage would need its own residency map and host copy");
+                        None
+                    } else {
+                        return Err("--kv-resident: parallel placement: each stage would need its own residency map and host copy".into());
+                    }
+                } else {
+                let flags = self.kv_resident_indexer_flags();
+                // A KV layer the backend cannot run goes through the host
+                // reference (caller KV arrays), not the resident window.
+                // Refuse (explicit) / stay off (auto) instead of engaging a
+                // window no attention reads. This covers the Qwen4 family
+                // on backends without its stream kernels (e.g. the CPU
+                // stand-in): resident mode needs the device Qwen4 path.
+                let host_kv_layer = (0..self.cfg.kv_layers()).find(|&l| {
+                    let phys = l % self.layers.len().max(1);
+                    layer_reasons.get(phys).is_some_and(|r| r.is_some())
+                });
+                let refusal = if let Some(l) = host_kv_layer {
+                    Err(format!("layer {l} runs on the host on this backend ({}): resident KV needs the device attention path for every KV layer", layer_reasons[l % self.layers.len().max(1)].unwrap_or("no device kernels")))
+                } else if !backend.reads_visible_blocks_only() {
+                    Err(crate::kv_resident::unchecked_backend(backend.name()))
+                } else {
+                    crate::kv_resident::refusal_reason(
+                        &self.cfg,
+                        &flags,
+                        self.mla_latent,
+                        self.par.is_some(),
+                        self.dsa_dense,
+                    )
+                };
+                match &refusal {
+                    Err(reason) if request != crate::kv_resident::KvResidentRequest::Auto => {
+                        return Err(format!("--kv-resident: {reason}"));
+                    }
+                    Err(reason) => {
+                        eprintln!("[fllm-rs] --kv-resident auto stays off: {reason}");
+                        None
+                    }
+                    Ok(()) => {
+                        let (fmt_k, fmt_v) = self.kv_formats();
+                        // every block must be copyable as whole-word pieces
+                        let mut bad_format = None;
+                        for layer in 0..self.cfg.kv_layers() {
+                            if self.cfg.layer_kv_source(layer).is_some() {
+                                continue;
+                            }
+                            let kl = crate::kv_format::KvLayout::new(fmt_k, self.pool_blocks * self.block_size, self.cfg.layer_kv_heads(layer), self.cfg.layer_head_dim(layer));
+                            let vl = crate::kv_format::KvLayout::new(fmt_v, self.pool_blocks * self.block_size, self.cfg.layer_kv_heads(layer), self.cfg.layer_value_dim(layer));
+                            if kl.block_regions(self.block_size).is_none() || vl.block_regions(self.block_size).is_none() {
+                                bad_format = Some((fmt_k.name(), fmt_v.name()));
+                                break;
+                            }
+                        }
+                        if let Some((kn, vn)) = bad_format {
+                            let msg = format!("KV formats {kn}/{vn} do not hold whole blocks (a block is not a whole number of words)");
+                            if request == crate::kv_resident::KvResidentRequest::Auto {
+                                eprintln!("[fllm-rs] --kv-resident auto stays off: {msg}");
+                                None
+                            } else {
+                                return Err(format!("--kv-resident: {msg}"));
+                            }
+                        } else {
+                            let bytes_per_block = crate::kv_geometry::bytes_per_token(&self.cfg, fmt_k, fmt_v) * self.block_size as u64;
+                            match crate::kv_resident::plan_window_sized(
+                                request,
+                                &self.cfg,
+                                &flags,
+                                self.pool_blocks,
+                                self.block_size,
+                                bytes_per_block,
+                                crate::kv_resident::host_budget_bytes(0),
+                                self.kv_resident_complete_fits,
+                            ) {
+                                Err(e) => return Err(e),
+                                Ok(None) => {
+                                    if request == crate::kv_resident::KvResidentRequest::Auto {
+                                        eprintln!("[fllm-rs] --kv-resident auto stays off: auto stays off until a card measurement shows a gain for the model family, and the host copy does not fit in the free host RAM (cgroup-aware budget)");
+                                    }
+                                    None
+                                }
+                                Ok(Some((plan, how))) => {
+                                    eprintln!(
+                                        "[fllm-rs] {how}: window {} blocks ({:.3} GB on the device), complete copy {:.3} GB in host RAM, freed {:.3} GB of device memory",
+                                        plan.window_blocks,
+                                        plan.window_bytes() as f64 / 1e9,
+                                        plan.host_bytes() as f64 / 1e9,
+                                        plan.freed_bytes() as f64 / 1e9
+                                    );
+                                    Some(plan)
+                                }
+                            }
+                        }
+                    }
+                }
+                }
+            }
+        };
+        // The device pool holds the window plus one scratch block per layer
+        // (the deferred write-back encodes into it; see
+        // `kv_resident_defer_write`).
+        let kv_pool_blocks = kv_resident_plan.map_or(self.pool_blocks, |plan| plan.window_blocks + 1);
+        let kv_win_layout = kv_resident_plan.as_ref().map(|plan| {
+            crate::kv_geometry::KvPoolLayout::new(
+                &self.cfg,
+                self.kv_formats().0,
+                self.kv_formats().1,
+                (plan.window_blocks + 1) * self.block_size,
+            )
+        });
         let kv = backend
             .allocate_kv_cache_layered(
                 kv_layers,
-                self.pool_blocks,
+                kv_pool_blocks,
                 self.block_size,
                 self.cfg.kv_heads,
                 self.cfg.head_dim,
                 self.cfg.value_dim,
                 self.kv_kind,
-                Some(kv_layout),
+                Some(kv_win_layout.unwrap_or(kv_layout)),
                 kv_geoms,
             )
             .map_err(|e| e.to_string())?;
+        if let Some(plan) = kv_resident_plan {
+            let (fmt_k, fmt_v) = self.kv_formats();
+            let state = crate::kv_resident::KvResidentState::new(
+                &self.cfg, fmt_k, fmt_v, self.pool_blocks, self.block_size, plan.window_blocks, plan.bytes_per_block, plan.min_blocks,
+            );
+            if let Ok(mut guard) = self.kv_resident.lock() {
+                *guard = Some(state);
+            }
+        }
 
         // an integrated GPU keeps its weights in the RAM the model file is mapped in: once a weight is copied, its mapped pages are dropped
         // (FLLM_KEEP_HOST_PAGES=1 keeps them) so that the file and the device copy are not both resident
@@ -5049,7 +7116,7 @@ impl RustDecoder {
                     .lock()
                     .ok()
                     .and_then(|slot| *slot)
-                    .is_some_and(|(layers, first)| layers == self.layers.len() && i >= first);
+                    .is_some_and(|(layers, first)| layers == self.layers.len() && i >= first && gpu_expert_slots(layers).is_none());
             let merged_gate_up = match &layer.ffn {
                 Ffn::Gated { gate, up, .. } if merge_on && !host_ffn && self.cfg.inkling.is_none() && matches!(self.cfg.activation, Activation::Silu | Activation::GeluTanh) && !matches!(self.dense_glu_mode(i), Some(GluMode::Clamped(_) | GluMode::SwigluOai(..))) => {
                     upload_merged(&format!("blk.{i}.ffn_gate_up"), &[gate, up])?
@@ -5145,6 +7212,21 @@ impl RustDecoder {
                         }))
                     };
                     let mut packed_experts: Option<Vec<Option<DeviceExpert>>> = None;
+                    // The hot-expert slot pool (docs/moe-streaming.md): when the planner computed a slot
+                    // budget for this model and the layer is eligible, only the policy's resident experts
+                    // are uploaded; the rest stay in the mapping and run on the processor. The selection
+                    // must happen before the upload: the packed arena of `upload_expert_projection`
+                    // would otherwise hold every expert of the layer, which is the memory the plan did
+                    // not budget. The resident set of a layer comes from the shared policy, built once
+                    // when the first eligible layer is uploaded (`gpu_expert_layer_slots`).
+                    let slot_layer = gpu_expert_slots(self.layers.len()).is_some() && self.moe_slots_ok(moe, i);
+                    let slot_resident: Vec<usize> = if slot_layer { self.gpu_expert_layer_slots(i, moe) } else { Vec::new() };
+                    let upload_only: &dyn Fn(usize) -> bool = if slot_layer {
+                        let set = &slot_resident;
+                        &move |e: usize| set.contains(&e)
+                    } else {
+                        &|_| true
+                    };
                     if use_grouped_expert_layout && !moe.experts.is_empty() {
                         let pack_proj = |proj: &str, ls: Vec<&Linear>| -> Result<Option<Vec<crate::backend::DeviceWeight>>, String> {
                             let Some(l0) = ls.first() else {
@@ -5188,22 +7270,48 @@ impl RustDecoder {
                         let gates = if plain {
                             Some(Vec::new())
                         } else {
-                            let gs: Option<Vec<&Linear>> = moe.experts.iter().map(|e| e.gate.as_ref()).collect();
+                            let gs: Option<Vec<&Linear>> = moe
+                                .experts
+                                .iter()
+                                .enumerate()
+                                .filter(|(n, _)| upload_only(*n))
+                                .map(|(_, e)| e.gate.as_ref())
+                                .collect();
                             match gs {
                                 Some(list) => pack_proj("gate", list)?,
                                 None => None,
                             }
                         };
-                        let ups = pack_proj("up", moe.experts.iter().map(|e| &e.up).collect())?;
-                        let downs = pack_proj("down", moe.experts.iter().map(|e| &e.down).collect())?;
+                        let ups = pack_proj(
+                            "up",
+                            moe.experts
+                                .iter()
+                                .enumerate()
+                                .filter(|(n, _)| upload_only(*n))
+                                .map(|(_, e)| &e.up)
+                                .collect(),
+                        )?;
+                        let downs = pack_proj(
+                            "down",
+                            moe.experts
+                                .iter()
+                                .enumerate()
+                                .filter(|(n, _)| upload_only(*n))
+                                .map(|(_, e)| &e.down)
+                                .collect(),
+                        )?;
                         if let (Some(mut gs), Some(us), Some(ds)) = (gates, ups, downs) {
-                            let mut list = Vec::with_capacity(moe.experts.len());
+                            // The packed lists hold only the uploaded experts, in ascending expert
+                            // order; map them back onto their experts (all of them, when no slot plan
+                            // is in force) and leave a hole for every expert that stayed on the host.
+                            let uploaded: Vec<usize> = if slot_layer { slot_resident.clone() } else { (0..moe.experts.len()).collect() };
+                            let mut list: Vec<Option<DeviceExpert>> = (0..moe.experts.len()).map(|_| None).collect();
                             let g_iter: Vec<Option<crate::backend::DeviceWeight>> = if plain {
-                                (0..moe.experts.len()).map(|_| None).collect()
+                                uploaded.iter().map(|_| None).collect()
                             } else {
                                 gs.drain(..).map(Some).collect()
                             };
-                            for (idx, ((gate, up), down)) in g_iter.into_iter().zip(us).zip(ds).enumerate() {
+                            for (((idx, gate), up), down) in uploaded.iter().copied().zip(g_iter).zip(us).zip(ds) {
                                 let mut gate = gate;
                                 if let (Some(dw), Some(sw)) = (gate.as_mut(), moe.experts[idx].gate.as_ref()) {
                                     dw.scale = sw.scale;
@@ -5212,7 +7320,7 @@ impl RustDecoder {
                                 up.scale = moe.experts[idx].up.scale;
                                 let mut down = down;
                                 down.scale = moe.experts[idx].down.scale;
-                                list.push(Some(DeviceExpert { gate, up, down }));
+                                list[idx] = Some(DeviceExpert { gate, up, down });
                             }
                             packed_experts = Some(list);
                         }
@@ -5222,7 +7330,7 @@ impl RustDecoder {
                         None => {
                             let mut list = Vec::with_capacity(moe.experts.len());
                             for (n, e) in moe.experts.iter().enumerate() {
-                                list.push(up_expert(e, &format!("exp{n}"), use_grouped_expert_layout)?);
+                                list.push(if upload_only(n) { up_expert(e, &format!("exp{n}"), use_grouped_expert_layout)? } else { None });
                             }
                             list
                         }
@@ -5231,8 +7339,16 @@ impl RustDecoder {
                         Some((e, _)) => up_expert(e, "shared", false)?,
                         None => None,
                     };
+                    // The slot tables of a slotted layer (`LayerSlots`): built below, once the fast
                     let fast = if self.device_routing_ok(moe, device_moe) && (moe.shared.is_none() || shared.is_some()) {
-                        let all: Option<Vec<&DeviceExpert>> = experts.iter().map(|e| e.as_ref()).collect();
+                        // A slotted layer uploads only its resident experts: the fast tables judge the
+                        // present ones (the grouped kernels then skip the null entries of the missing).
+                        let all: Option<Vec<&DeviceExpert>> = if slot_layer {
+                            let present: Vec<&DeviceExpert> = experts.iter().filter_map(|e| e.as_ref()).collect();
+                            if present.is_empty() { None } else { Some(present) }
+                        } else {
+                            experts.iter().map(|e| e.as_ref()).collect()
+                        };
                         match all {
                             Some(list) if !list.is_empty() => {
                                 let plain = list[0].gate.is_none();
@@ -5290,15 +7406,33 @@ impl RustDecoder {
                                     let gates: Vec<&crate::backend::DeviceWeight> = list.iter().filter_map(|e| e.gate.as_ref()).collect();
                                     let ups: Vec<&crate::backend::DeviceWeight> = list.iter().map(|e| &e.up).collect();
                                     let downs: Vec<&crate::backend::DeviceWeight> = list.iter().map(|e| &e.down).collect();
+                                    // Slotted layers keep packed tables only as fallbacks: their kernels
+                                    // read the per-expert tables of `LayerSlots`. A packed table over the
+                                    // present experts would misindex global ids, so build hole tables.
+                                    let (hole_gates, hole_ups, hole_downs) = {
+                                        let mut gates_o: Vec<Option<&crate::backend::DeviceWeight>> = Vec::with_capacity(moe.experts.len());
+                                        let mut ups_o: Vec<Option<&crate::backend::DeviceWeight>> = Vec::with_capacity(moe.experts.len());
+                                        let mut downs_o: Vec<Option<&crate::backend::DeviceWeight>> = Vec::with_capacity(moe.experts.len());
+                                        for dev in experts.iter() {
+                                            gates_o.push(dev.as_ref().and_then(|d| d.gate.as_ref()));
+                                            ups_o.push(dev.as_ref().map(|d| &d.up));
+                                            downs_o.push(dev.as_ref().map(|d| &d.down));
+                                        }
+                                        (gates_o, ups_o, downs_o)
+                                    };
                                     let gate_tbl = if !plain {
-                                        backend.upload_pointer_table(&gates).map(Some)
+                                        if slot_layer {
+                                            backend.upload_pointer_table_opt(&hole_gates).map(Some)
+                                        } else {
+                                            backend.upload_pointer_table(&gates).map(Some)
+                                        }
                                     } else {
                                         Ok(None)
                                     };
                                     let tables = (
                                         gate_tbl,
-                                        backend.upload_pointer_table(&ups),
-                                        backend.upload_pointer_table(&downs),
+                                        if slot_layer { backend.upload_pointer_table_opt(&hole_ups) } else { backend.upload_pointer_table(&ups) },
+                                        if slot_layer { backend.upload_pointer_table_opt(&hole_downs) } else { backend.upload_pointer_table(&downs) },
                                     );
                                     let bias_table = |ws: &[&crate::backend::DeviceWeight]| {
                                         if !ws.is_empty() && ws.iter().all(|w| w.bias.is_some()) {
@@ -5307,7 +7441,18 @@ impl RustDecoder {
                                             Ok(None)
                                         }
                                     };
-                                    let biases = (bias_table(&gates), bias_table(&ups), bias_table(&downs));
+                                    let biases = if slot_layer {
+                                        let hole_bias = |sel: fn(&DeviceExpert) -> Option<&crate::backend::DeviceWeight>| -> Result<Option<crate::backend::DeviceBuffer>, String> {
+                                            let entries: Vec<Option<&crate::backend::DeviceWeight>> = experts.iter().map(|e| e.as_ref().and_then(sel)).collect();
+                                            if entries.iter().all(|x| x.is_none()) || entries.iter().any(|x| x.is_some_and(|w| w.bias.is_none())) {
+                                                return Ok(None);
+                                            }
+                                            backend.upload_bias_table_opt(&entries).map(Some).map_err(|e| e.to_string())
+                                        };
+                                        (hole_bias(|e| e.gate.as_ref()), hole_bias(|e| Some(&e.up)), hole_bias(|e| Some(&e.down)))
+                                    } else {
+                                        (bias_table(&gates).map_err(|e| e.to_string()), bias_table(&ups).map_err(|e| e.to_string()), bias_table(&downs).map_err(|e| e.to_string()))
+                                    };
                                     let upload_scales = |sc: &[f32]| -> Result<Option<crate::backend::DeviceBuffer>, String> {
                                         if sc.iter().any(|&s| s != 1.0) {
                                             upload_vec(&sc.to_vec()).map(Some)
@@ -5363,6 +7508,68 @@ impl RustDecoder {
                     } else {
                         None
                     };
+                    // A slotted layer that starts with no resident expert gets its fast entry from
+                    // the host shapes (kinds, widths, the grouped judgement): its pool tables are
+                    // all holes, and a promotion into it later runs the grouped path. The kinds
+                    // are the device kinds of a first upload (the host conversion), never the
+                    // file kinds: a backend that stores F16 experts as F32 must not stop decode
+                    // with an invalid tensor size on this branch.
+                    let device_kinds_of = |e: &Expert| -> [crate::backend::QuantType; 3] {
+                        let device_kind = |l: &Linear| -> crate::backend::QuantType {
+                            match l.packed_weights() {
+                                Some((_, bytes)) => {
+                                    let file_kind = crate::backend::QuantType::from_gguf_type_id(l.packed_weights().map_or(0, |(k, _)| k));
+                                    backend
+                                        .expert_device_part("slot-kinds", bytes, file_kind, l.rows, l.cols, l.bias.as_deref(), l.scale, l.input_scale)
+                                        .map(|(device_type, _, _)| device_type)
+                                        .unwrap_or(file_kind)
+                                }
+                                None => crate::backend::QuantType::F32,
+                            }
+                        };
+                        [
+                            device_kind(e.gate.as_ref().unwrap_or(&e.up)),
+                            device_kind(&e.up),
+                            device_kind(&e.down),
+                        ]
+                    };
+                    let fast = match fast {
+                        Some(f) => Some(f),
+                        None if slot_layer && moe.experts.first().is_some_and(|e| {
+                            let ks = device_kinds_of(e);
+                            let (ff, hid) = (e.up.rows, e.up.cols);
+                            ff.is_multiple_of(16) && hid.is_multiple_of(16) && [16usize, 64].iter().all(|&b| (e.gate.is_none() || backend.moe_grouped_supported(ks[0], hid, b)) && backend.moe_grouped_supported(ks[1], hid, b) && backend.moe_grouped_supported(ks[2], ff, b))
+                        }) => {
+                            let e0 = &moe.experts[0];
+                            let kinds = device_kinds_of(e0);
+                            let grouped = device_moe
+                                && [16usize, 64].iter().all(|&b| (e0.gate.is_none() || backend.moe_grouped_supported(kinds[0], e0.up.cols, b)) && backend.moe_grouped_supported(kinds[1], e0.up.cols, b) && backend.moe_grouped_supported(kinds[2], e0.up.rows, b));
+                            Some(DeviceMoeFast {
+                                router: upload_linear(&format!("blk.{i}.router"), &moe.router)?,
+                                gate: None,
+                                up: backend.allocate_buffer(4).map_err(|e| e.to_string())?,
+                                down: backend.allocate_buffer(4).map_err(|e| e.to_string())?,
+                                gate_bias: None,
+                                up_bias: None,
+                                down_bias: None,
+                                gate_scales: None,
+                                up_scales: None,
+                                down_scales: None,
+                                same_gate_up_scales: true,
+                                kinds,
+                                ff: e0.up.rows,
+                                dp4a: false,
+                                device: device_moe.then(|| DeviceMoeDevice {
+                                    route: self.device_route(moe),
+                                    bias: moe.bias.as_ref().map(upload_vec).transpose().ok().flatten(),
+                                    shared_gate: moe.shared.as_ref().and_then(|(_, g)| g.as_ref()).map(upload_vec).transpose().ok().flatten(),
+                                    grouped,
+                                    latent: None,
+                                }),
+                            })
+                        }
+                        _ => fast,
+                    };
                     // a backend whose expert tables are copies (Vulkan arenas) would hold every expert twice: the experts become slices of the tables
                     let mut experts = experts;
                     if let Some(f) = fast.as_ref() {
@@ -5381,7 +7588,19 @@ impl RustDecoder {
                             "layer {i}: latent-space experts need the device MoE path (grouped expert tables) on this backend; leave FLLM_LATENT unset to run them on the host"
                         ));
                     }
-                    Some(DeviceMoe { experts, shared, fast })
+                    // The pool tables of a slotted layer: one entry per expert (null when missing).
+                    // The resident weights move into the global slot pool first (allocated once here,
+                    // sized from the policy's slot count and this model's expert shapes).
+                    let mut experts = experts;
+                    if slot_layer {
+                        self.install_pool_slots(i, &mut experts, &backend)?;
+                    }
+                    let slots = if slot_layer {
+                        Some(self.build_layer_slots(i, moe, &experts, fast.as_ref(), &backend)?)
+                    } else {
+                        None
+                    };
+                    Some(DeviceMoe { experts, shared, fast, slots })
                 }
                 _ => None,
             };
@@ -5812,6 +8031,7 @@ impl RustDecoder {
                 .or_else(|_| stream.reserve_workspace(512, wide, wide));
         }
         let stream2 = backend.create_stream().ok();
+        *self.gpu_stage.backend.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&backend));
         self.backend = Some(backend);
         self.backend_stream = Some(std::sync::Mutex::new(stream));
         self.backend_stream2 = stream2.map(std::sync::Mutex::new);
@@ -5819,6 +8039,635 @@ impl RustDecoder {
         self.backend_kv = Some(kv);
         self.backend_scratch = Some(std::sync::Mutex::new(pool));
         Ok(())
+    }
+
+    /// KV-resident: upload every miss of one call in ONE host-to-device
+    /// transfer. The host pieces are packed once into the reused staging
+    /// Vec (u16 words copied as bytes), uploaded into a scratch device
+    /// buffer, then copied piece by piece on the device into the window
+    /// pool (stream order, no extra synchronisation). `scratch` is the
+    /// per-step BufferPool; the staging buffer is recycled. Returns bytes
+    /// uploaded host-to-device (miss bytes, counted once).
+    fn kv_resident_upload_copies(
+        &self,
+        stream: &mut dyn crate::backend::Stream,
+        scratch: &mut crate::backend::BufferPool,
+        state: &mut crate::kv_resident::KvResidentState,
+        dev_kv: &crate::backend::DeviceKvCache,
+        layer: usize,
+        copies: &[(usize, usize)],
+    ) -> Result<u64, String> {
+        if copies.is_empty() {
+            return Ok(0);
+        }
+        let err = |e: crate::backend::BackendError| e.to_string();
+        let (fmt_k, fmt_v) = self.kv_formats();
+        let kh = self.cfg.layer_kv_heads(layer);
+        let kd = self.cfg.layer_head_dim(layer);
+        let vd = self.cfg.layer_value_dim(layer);
+        let host_off_k = state.host_layout.key_offsets[layer];
+        let host_off_v = state.host_layout.value_offsets[layer];
+        let win_off_k = state.win_layout.key_offsets[layer];
+        let win_off_v = state.win_layout.value_offsets[layer];
+        let host_layout_k = crate::kv_format::KvLayout::new(fmt_k, self.pool_blocks * self.block_size, kh, kd);
+        let host_layout_v = crate::kv_format::KvLayout::new(fmt_v, self.pool_blocks * self.block_size, kh, vd);
+        let win_slots = state.win_slots();
+        let win_layout_k = crate::kv_format::KvLayout::new(fmt_k, win_slots, kh, kd);
+        let win_layout_v = crate::kv_format::KvLayout::new(fmt_v, win_slots, kh, vd);
+        let regions_k = host_layout_k.block_regions(self.block_size).ok_or("this KV format has blocks that are not whole words")?;
+        let regions_v = host_layout_v.block_regions(self.block_size).ok_or("this KV format has blocks that are not whole words")?;
+        let win_regions_k = win_layout_k.block_regions(self.block_size).ok_or("this KV format has blocks that are not whole words")?;
+        let win_regions_v = win_layout_v.block_regions(self.block_size).ok_or("this KV format has blocks that are not whole words")?;
+        let per_copy_bytes: usize = regions_k.iter().chain(regions_v.iter()).map(|&(_, w)| w * 2).sum();
+        let need = per_copy_bytes * copies.len();
+        if state.staging.len() < need {
+            state.staging.resize(need, 0);
+        }
+        // Pack pieces contiguously; record device destinations.
+        let mut pieces: Vec<(bool, usize, usize)> = Vec::with_capacity(copies.len() * (regions_k.len() + regions_v.len()));
+        let mut cursor = 0usize;
+        for &(logical, slot) in copies {
+            for (&(offset, words), &(woff, _)) in regions_k.iter().zip(win_regions_k.iter()) {
+                let src = host_off_k + offset + logical * words;
+                let dst = &mut state.staging[cursor..cursor + words * 2];
+                for (d, w) in dst.chunks_mut(2).zip(&state.host_key[src..src + words]) {
+                    d.copy_from_slice(&w.to_le_bytes());
+                }
+                pieces.push((true, win_off_k + woff + slot * words, words * 2));
+                cursor += words * 2;
+            }
+            for (&(offset, words), &(woff, _)) in regions_v.iter().zip(win_regions_v.iter()) {
+                let src = host_off_v + offset + logical * words;
+                let dst = &mut state.staging[cursor..cursor + words * 2];
+                for (d, w) in dst.chunks_mut(2).zip(&state.host_value[src..src + words]) {
+                    d.copy_from_slice(&w.to_le_bytes());
+                }
+                pieces.push((false, win_off_v + woff + slot * words, words * 2));
+                cursor += words * 2;
+            }
+        }
+        // One host-to-device upload into the device staging buffer, then
+        // device-to-device copies into the window slots.
+        let mut stage_dev = scratch.acquire(need).map_err(err)?;
+        stream.upload(&mut stage_dev, &state.staging[..need]).map_err(err)?;
+        state.sync_uploads += 1;
+        let mut src_off = 0usize;
+        for &(is_key, dst_words, len) in &pieces {
+            let src = stage_dev.slice(src_off, len).map_err(err)?;
+            if is_key {
+                let mut dst = dev_kv.key_pool.slice(dst_words * 2, len).map_err(err)?;
+                stream.copy_buffer(&mut dst, &src).map_err(err)?;
+            } else {
+                let mut dst = dev_kv.value_pool.slice(dst_words * 2, len).map_err(err)?;
+                stream.copy_buffer(&mut dst, &src).map_err(err)?;
+            }
+            src_off += len;
+        }
+        scratch.recycle(stage_dev);
+        Ok(need as u64)
+    }
+
+    /// KV-resident write-back, deferred: encode this layer's rows with the
+    /// device encoder (one encoder for host and window, so a block is byte
+    /// identical wherever it lives) and copy the encoded bytes into the
+    /// call buffer. Nothing is downloaded here; the call collects once at
+    /// its end (`kv_resident_finish_call`), except when a later claim of
+    /// this same call evicts a block written here (`kv_resident_prepare`
+    /// collects just that layer first).
+    ///
+    /// The encoder runs into scratch window slots 0..rows of the layer
+    /// (chunks of at most the window size), then each row's region pieces
+    /// are copied out as whole words. Resident rows are mirrored into
+    /// their real slots by the attention path, so the scratch slots never
+    /// overwrite live data (slot 0..rows are rewritten by the mirror of
+    /// the group that owns them before attention reads them).
+    #[allow(clippy::too_many_arguments)]
+    fn kv_resident_defer_write(
+        &self,
+        stream: &mut dyn crate::backend::Stream,
+        scratch: &mut crate::backend::BufferPool,
+        state: &mut crate::kv_resident::KvResidentState,
+        dev_kv: &crate::backend::DeviceKvCache,
+        kvi: usize,
+        layer: usize,
+        slots: &[usize],
+        k_buf: &crate::backend::DeviceBuffer,
+        v_buf: &crate::backend::DeviceBuffer,
+    ) -> Result<(), String> {
+        let rows = slots.len();
+        if rows == 0 {
+            return Ok(());
+        }
+        let err = |e: crate::backend::BackendError| e.to_string();
+        let owner = crate::kv_geometry::KvPoolLayout::owner(&self.cfg, layer);
+        let (fmt_k, fmt_v) = self.kv_formats();
+        let kh = self.cfg.layer_kv_heads(owner);
+        let kd = self.cfg.layer_head_dim(owner);
+        let vd = self.cfg.layer_value_dim(owner);
+        let win_k = crate::kv_format::KvLayout::new(fmt_k, state.win_slots(), kh, kd);
+        let win_v = crate::kv_format::KvLayout::new(fmt_v, state.win_slots(), kh, vd);
+        let rk = win_k.block_regions(self.block_size).ok_or("this KV format has blocks that are not whole words")?;
+        let rv = win_v.block_regions(self.block_size).ok_or("this KV format has blocks that are not whole words")?;
+        let row_kb = rk.iter().map(|&(_, w)| w).sum::<usize>() / self.block_size * 2;
+        let row_vb = rv.iter().map(|&(_, w)| w).sum::<usize>() / self.block_size * 2;
+        let need = (row_kb + row_vb) * rows;
+        state.writeback.resize(state.writeback.len() + need, 0);
+        let key_off = state.writeback.len() - need;
+        let val_off = key_off + row_kb * rows;
+        if state.writeback_dev.as_ref().is_none_or(|b| b.size < state.writeback.len()) {
+            // Grow with headroom and carry the rows already copied in this
+            // call over (a fresh buffer would lose them).
+            let want = state.writeback.len() * 2;
+            let fresh = scratch.acquire(want).map_err(err)?;
+            if let Some(old) = state.writeback_dev.take() {
+                let keep = old.size.min(want);
+                let mut dst = fresh.slice(0, keep).map_err(err)?;
+                stream.copy_buffer(&mut dst, &old).map_err(err)?;
+                scratch.recycle(old);
+            }
+            state.writeback_dev = Some(fresh);
+        }
+        let dev = state.writeback_dev.clone().ok_or("kv-resident write-back buffer missing")?;
+        let chunk_rows = self.block_size;
+        let scratch_base = state.plan.window_blocks * self.block_size;
+        // Encode chunk by chunk into scratch slots, copy region pieces out.
+        let mut done = 0usize;
+        while done < rows {
+            let n = (rows - done).min(chunk_rows);
+            let scratch_slots: Vec<usize> = (scratch_base..scratch_base + n).collect();
+            let k_chunk = act_rows(stream, k_buf, done, n, kh * kd)?;
+            let v_chunk = act_rows(stream, v_buf, done, n, kh * vd)?;
+            stream.kv_cache_write(dev_kv, kvi, &scratch_slots, &k_chunk, &v_chunk).map_err(err)?;
+            // Region-major within the chunk: region i's n pieces are one
+            // contiguous run, at chunk_base + (offset of region i in one
+            // row) * n. The scatter reads the same layout.
+            let mut kcursor = key_off + done * row_kb;
+            for &(off, words) in &rk {
+                let piece = words / self.block_size * 2;
+                let src = dev_kv.key_pool.slice(state.win_layout.key_offsets[owner] * 2 + off * 2 + scratch_base * (words / self.block_size) * 2, piece * n).map_err(err)?;
+                let mut dst = dev.slice(kcursor, piece * n).map_err(err)?;
+                stream.copy_buffer(&mut dst, &src).map_err(err)?;
+                kcursor += piece * n;
+            }
+            let mut vcursor = val_off + done * row_vb;
+            for &(off, words) in &rv {
+                let piece = words / self.block_size * 2;
+                let src = dev_kv.value_pool.slice(state.win_layout.value_offsets[owner] * 2 + off * 2 + scratch_base * (words / self.block_size) * 2, piece * n).map_err(err)?;
+                let mut dst = dev.slice(vcursor, piece * n).map_err(err)?;
+                stream.copy_buffer(&mut dst, &src).map_err(err)?;
+                vcursor += piece * n;
+            }
+            done += n;
+        }
+        state.pending_writes.push(crate::kv_resident::PendingWrite {
+            layer,
+            slots: slots.to_vec(),
+            key_off,
+            key_len: row_kb * rows,
+            val_off,
+            val_len: row_vb * rows,
+        });
+        Ok(())
+    }
+
+    /// KV-resident: collect the deferred write-back of this call: one
+    /// download of the whole call buffer (asynchronous where the backend
+    /// supports it, one synchronising transfer otherwise), then scatter
+    /// the encoded rows into the host copy. `only_layer` restricts the
+    /// collect to one layer (the eviction case); `None` collects everything
+    /// and recycles the call buffer.
+    fn kv_resident_finish_call(
+        &self,
+        stream: &mut dyn crate::backend::Stream,
+        scratch: &mut crate::backend::BufferPool,
+        state: &mut crate::kv_resident::KvResidentState,
+        only_layer: Option<usize>,
+    ) -> Result<(), String> {
+        let err = |e: crate::backend::BackendError| e.to_string();
+        if state.pending_writes.is_empty() {
+            return Ok(());
+        }
+        if only_layer.is_none() {
+            let total = state.writeback.len();
+            if total > 0 {
+                if let Some(dev) = &state.writeback_dev.clone() {
+                    match stream.download_async(0, &mut state.writeback[..total], dev) {
+                        Ok(()) => {
+                            state.writeback_slot = Some(0);
+                            stream.download_collect(0, &mut state.writeback[..total]).map_err(err)?;
+                        }
+                        Err(_) => {
+                            stream.download(&mut state.writeback[..total], dev).map_err(err)?;
+                        }
+                    }
+                    state.sync_downloads += 1;
+                }
+            }
+            state.writeback_slot = None;
+        } else {
+            // One layer must become visible now (its block is about to be
+            // evicted): download only its rows, synchronising.
+            let w = state.pending_writes.iter().find(|w| Some(w.layer) == only_layer).ok_or("kv-resident pending write of the evicting layer missing")?.clone();
+            if let Some(dev) = &state.writeback_dev.clone() {
+                if state.staging.len() < w.key_len + w.val_len {
+                    state.staging.resize(w.key_len + w.val_len, 0);
+                }
+                let ksrc = dev.slice(w.key_off, w.key_len).map_err(err)?;
+                stream.download(&mut state.staging[..w.key_len], &ksrc).map_err(err)?;
+                let vsrc = dev.slice(w.val_off, w.val_len).map_err(err)?;
+                stream.download(&mut state.staging[w.key_len..w.key_len + w.val_len], &vsrc).map_err(err)?;
+                state.sync_downloads += 1;
+                state.writeback[w.key_off..w.key_off + w.key_len].copy_from_slice(&state.staging[..w.key_len]);
+                state.writeback[w.val_off..w.val_off + w.val_len].copy_from_slice(&state.staging[w.key_len..w.key_len + w.val_len]);
+            }
+        }
+        // Scatter the collected layers into the host copy (encoded words,
+        // region by region, as byte slices reinterpreted as words).
+        let pending: Vec<crate::kv_resident::PendingWrite> = std::mem::take(&mut state.pending_writes);
+        let (fmt_k, fmt_v) = self.kv_formats();
+        for w in &pending {
+            if only_layer.is_some() && Some(w.layer) != only_layer {
+                continue;
+            }
+            let owner = crate::kv_geometry::KvPoolLayout::owner(&self.cfg, w.layer);
+            let kh = self.cfg.layer_kv_heads(owner);
+            let kd = self.cfg.layer_head_dim(owner);
+            let vd = self.cfg.layer_value_dim(owner);
+            let host_off_k = state.host_layout.key_offsets[owner];
+            let host_off_v = state.host_layout.value_offsets[owner];
+            let host_k = crate::kv_format::KvLayout::new(fmt_k, self.pool_blocks * self.block_size, kh, kd);
+            let host_v = crate::kv_format::KvLayout::new(fmt_v, self.pool_blocks * self.block_size, kh, vd);
+            let win_k = crate::kv_format::KvLayout::new(fmt_k, state.win_slots(), kh, kd);
+            let win_v = crate::kv_format::KvLayout::new(fmt_v, state.win_slots(), kh, vd);
+            let rk = host_k.block_regions(self.block_size).ok_or("this KV format has blocks that are not whole words")?;
+            let rv = host_v.block_regions(self.block_size).ok_or("this KV format has blocks that are not whole words")?;
+            debug_assert_eq!(Some(rk.iter().map(|&(_, w)| w).sum::<usize>()), win_k.block_regions(self.block_size).map(|r| r.iter().map(|&(_, w)| w).sum::<usize>()));
+            debug_assert_eq!(Some(rv.iter().map(|&(_, w)| w).sum::<usize>()), win_v.block_regions(self.block_size).map(|r| r.iter().map(|&(_, w)| w).sum::<usize>()));
+            let rows = w.slots.len().max(1);
+            for (r, &slot) in w.slots.iter().enumerate() {
+                // Region-major within its chunk of one block of rows, as `kv_resident_defer_write` packs them:
+                // region i of row r sits at chunk_off + sum_{j<i}(piece_j*chunk_n)
+                // + (r - chunk_start)*piece_i, all in bytes.
+                let chunk_start = r / self.block_size * self.block_size;
+                let chunk_n = (rows - chunk_start).min(self.block_size);
+                let within = r - chunk_start;
+                let mut kbytes = w.key_off + chunk_start * (w.key_len / rows);
+                for &(off, words) in &rk {
+                    let piece_b = words / self.block_size * 2;
+                    let piece = words / self.block_size;
+                    let base = host_off_k + off + (slot / self.block_size) * words + (slot % self.block_size) * piece;
+                    let src_b = kbytes + within * piece_b;
+                    let src: Vec<u16> = state.writeback[src_b..src_b + piece_b].as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect();
+                    state.host_key[base..base + piece].copy_from_slice(&src);
+                    kbytes += piece_b * chunk_n;
+                }
+                let mut vbytes = w.val_off + chunk_start * (w.val_len / rows);
+                for &(off, words) in &rv {
+                    let piece_b = words / self.block_size * 2;
+                    let piece = words / self.block_size;
+                    let base = host_off_v + off + (slot / self.block_size) * words + (slot % self.block_size) * piece;
+                    let src_b = vbytes + within * piece_b;
+                    let src: Vec<u16> = state.writeback[src_b..src_b + piece_b].as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect();
+                    state.host_value[base..base + piece].copy_from_slice(&src);
+                    vbytes += piece_b * chunk_n;
+                }
+            }
+        }
+        if only_layer.is_some() {
+            state.pending_writes = pending.into_iter().filter(|w| Some(w.layer) != only_layer).collect();
+        } else {
+            state.writeback.clear();
+            if let Some(b) = state.writeback_dev.take() {
+                scratch.recycle(b);
+            }
+            state.writeback_slot = None;
+        }
+        Ok(())
+    }
+
+    /// KV-resident: claim `used` blocks for `layer` in its map, copying
+    /// misses from the host copy in one staged upload, and rewrite the
+    /// block-table rows of `rows_slice` (one row group) into
+    /// `remap_scratch`, sized exactly `rows x stride` for this group.
+    /// If the claim evicts a block this same call wrote and has not
+    /// collected yet, that layer's write-back is collected first (the one
+    /// synchronising wait of the eviction case); everything else uploads
+    /// from the host copy as it stands.
+    #[allow(clippy::too_many_arguments)]
+    fn kv_resident_prepare(
+        &self,
+        stream: &mut dyn crate::backend::Stream,
+        scratch: &mut crate::backend::BufferPool,
+        dev_kv: &crate::backend::DeviceKvCache,
+        layer: usize,
+        used: &[usize],
+        outcome: &mut crate::kv_resident::ResolveOutcome,
+        remap_scratch: &mut Vec<i64>,
+        tables: &[i64],
+        tstride: usize,
+        rows_slice: std::ops::Range<usize>,
+    ) -> Result<(), String> {
+        let owner = crate::kv_geometry::KvPoolLayout::owner(&self.cfg, layer);
+        let evicted_written: Vec<usize> = {
+            let mut guard = self.kv_resident.lock().map_err(|_| "kv-resident state lock poisoned".to_string())?;
+            let state = guard.as_mut().ok_or("kv-resident state missing")?;
+            let before = state.maps[owner].resident_set();
+            state.maps[owner].resolve(used, outcome).map_err(|e| format!("kv-resident layer {layer}: {e}"))?;
+            let after = state.maps[owner].resident_set();
+            let mut v = Vec::new();
+            for w in &state.pending_writes {
+                if w.slots.iter().map(|&sl| sl / self.block_size).any(|b| before.contains(&b) && !after.contains(&b)) {
+                    v.push(w.layer);
+                }
+            }
+            v
+        };
+        for l in evicted_written {
+            let mut guard = self.kv_resident.lock().map_err(|_| "kv-resident state lock poisoned".to_string())?;
+            let state = guard.as_mut().ok_or("kv-resident state missing")?;
+            self.kv_resident_finish_call(stream, scratch, state, Some(l))?;
+        }
+        {
+            let mut guard = self.kv_resident.lock().map_err(|_| "kv-resident state lock poisoned".to_string())?;
+            let state = guard.as_mut().ok_or("kv-resident state missing")?;
+            let copies: Vec<(usize, usize)> = outcome.copies.clone();
+            let bytes = self.kv_resident_upload_copies(stream, scratch, state, dev_kv, layer, &copies)?;
+            state.maps[owner].counters.bytes_copied.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+            let nrows = rows_slice.end - rows_slice.start;
+            remap_scratch.clear();
+            remap_scratch.resize(nrows * tstride, -1);
+            for (gi, r) in rows_slice.clone().enumerate() {
+                let row = &tables[r * tstride..(r + 1) * tstride];
+                let dst = &mut remap_scratch[gi * tstride..(gi + 1) * tstride];
+                state.maps[owner].remap_row(row, dst);
+            }
+        }
+        // the block table is another one now, for this layer and these rows: the stream must not use the one it staged before
+        stream.begin_step();
+        Ok(())
+    }
+
+    /// Split the row groups of state.per_row (already built by the caller)
+    /// into ranges whose unions fit the window, and flatten each group's
+    /// union into state.gflat on demand (`kv_resident_group_union`).
+    fn kv_resident_row_groups(state: &mut crate::kv_resident::KvResidentState, rows: usize, window_blocks: usize) {
+        state.groups.clear();
+        if rows == 0 {
+            state.groups.push(0..0);
+            return;
+        }
+        let mut serial = state.next_gstamp();
+        let mut start = 0usize;
+        let mut distinct = 0usize;
+        for r in 0..rows {
+            let blocks_len = state.per_row[r].len();
+            let mut new_blocks = 0usize;
+            for i in 0..blocks_len {
+                let b = state.per_row[r][i];
+                if b < state.gstamp.len() && state.gstamp[b] != serial {
+                    new_blocks += 1;
+                }
+            }
+            if distinct + new_blocks > window_blocks && r > start {
+                state.groups.push(start..r);
+                start = r;
+                distinct = 0;
+                serial = state.next_gstamp();
+            }
+            for i in 0..blocks_len {
+                let b = state.per_row[r][i];
+                if b < state.gstamp.len() && state.gstamp[b] != serial {
+                    state.gstamp[b] = serial;
+                    distinct += 1;
+                }
+            }
+        }
+        if start < rows {
+            state.groups.push(start..rows);
+        }
+        if state.groups.is_empty() {
+            state.groups.push(0..0);
+        }
+    }
+
+    /// Flattened union (first-use order) of `state.per_row[g]` into
+    /// `state.gflat` (reused buffer, no allocation per token).
+    fn kv_resident_group_union(state: &mut crate::kv_resident::KvResidentState, g: &std::ops::Range<usize>) {
+        let serial = state.next_gstamp();
+        state.gflat.clear();
+        for r in g.clone() {
+            for i in 0..state.per_row[r].len() {
+                let b = state.per_row[r][i];
+                if b < state.gstamp.len() && state.gstamp[b] != serial {
+                    state.gstamp[b] = serial;
+                    state.gflat.push(b);
+                }
+            }
+        }
+    }
+
+    /// Per-row block lists of the standard (non-sparse) read: the read
+    /// range of `layer` plus each row's written block, deduped. Reuses the
+    /// state's scratch (no per-token allocation).
+    #[allow(clippy::too_many_arguments)]
+    fn kv_resident_std_per_row(&self, state: &mut crate::kv_resident::KvResidentState, layer: usize, rows: usize, tables: &[i64], stride: usize, lengths: &[i64], slots: &[usize]) {
+        state.per_row.clear();
+        state.per_row.resize_with(rows, Vec::new);
+        for r in 0..rows {
+            let serial = state.next_stamp();
+            let blocks = &mut state.per_row[r];
+            blocks.clear();
+            let n = lengths[r] as usize;
+            let (start_pos, end_pos) = self.kv_resident_read_range(layer, n);
+            if end_pos > 0 {
+                for bi in start_pos / self.block_size..=(end_pos - 1) / self.block_size {
+                    let b = tables[r * stride + bi];
+                    if b >= 0 && (b as usize) < state.stamp.len() && state.stamp[b as usize] != serial {
+                        state.stamp[b as usize] = serial;
+                        blocks.push(b as usize);
+                    }
+                }
+            }
+            let wb = slots[r] / self.block_size;
+            if wb < state.stamp.len() && state.stamp[wb] != serial {
+                state.stamp[wb] = serial;
+                blocks.push(wb);
+            }
+        }
+    }
+
+    /// Per-row block lists of a sparse selection (positions in `ids`,
+    /// `width` per row) plus each row's written block. A selected position
+    /// without a table block yields `usize::MAX` (the caller errors).
+    #[allow(clippy::too_many_arguments)]
+    fn kv_resident_selection_blocks(&self, state: &mut crate::kv_resident::KvResidentState, ids: &[i32], width: usize, rows: usize, tables: &[i64], stride: usize, slots: &[usize]) {
+        state.per_row.clear();
+        state.per_row.resize_with(rows, Vec::new);
+        for r in 0..rows {
+            let serial = state.next_stamp();
+            let blocks = &mut state.per_row[r];
+            blocks.clear();
+            for &v in &ids[r * width..(r + 1) * width] {
+                if v >= 0 {
+                    let bi = (v as usize) / self.block_size.max(1);
+                    let b = tables.get(r * stride + bi).copied().unwrap_or(-1);
+                    if b < 0 {
+                        blocks.push(usize::MAX);
+                    } else if (b as usize) < state.stamp.len() && state.stamp[b as usize] != serial {
+                        state.stamp[b as usize] = serial;
+                        blocks.push(b as usize);
+                    }
+                }
+            }
+            let wb = slots[r] / self.block_size.max(1);
+            if wb < state.stamp.len() && state.stamp[wb] != serial {
+                state.stamp[wb] = serial;
+                blocks.push(wb);
+            }
+        }
+    }
+
+    /// Mirror one group's resident rows into the window (per-row decision:
+    /// a non-resident row keeps only its host copy, which a later claim
+    /// copies). Resident rows are written with `kv_cache_write`.
+    #[allow(clippy::too_many_arguments)]
+    fn kv_resident_mirror(
+        &self,
+        stream: &mut dyn crate::backend::Stream,
+        dev_kv: &crate::backend::DeviceKvCache,
+        kvi: usize,
+        layer: usize,
+        slots: &[usize],
+        k_buf: &crate::backend::DeviceBuffer,
+        v_buf: &crate::backend::DeviceBuffer,
+        layer_kv_heads: usize,
+        dk: usize,
+        dv: usize,
+    ) -> Result<(), String> {
+        let err = |e: crate::backend::BackendError| e.to_string();
+        let mut mirror: Vec<(usize, usize)> = Vec::new();
+        for (r, &logical_slot) in slots.iter().enumerate() {
+            if let Some(ws) = self.kv_resident_slot_of(layer, logical_slot) {
+                mirror.push((r, ws));
+            }
+        }
+        if mirror.is_empty() {
+            return Ok(());
+        }
+        if mirror.len() == slots.len() {
+            let ws: Vec<usize> = mirror.iter().map(|&(_, s)| s).collect();
+            stream.kv_cache_write(dev_kv, kvi, &ws, k_buf, v_buf).map_err(err)?;
+        } else {
+            for &(r, ws) in &mirror {
+                let k_row = act_rows(stream, k_buf, r, 1, layer_kv_heads * dk)?;
+                let v_row = act_rows(stream, v_buf, r, 1, layer_kv_heads * dv)?;
+                stream.kv_cache_write(dev_kv, kvi, &[ws], &k_row, &v_row).map_err(err)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Resident window slot (per layer) of a logical slot, or `None`.
+    fn kv_resident_slot_of(&self, layer: usize, logical_slot: usize) -> Option<usize> {
+        let owner = crate::kv_geometry::KvPoolLayout::owner(&self.cfg, layer);
+        let guard = self.kv_resident.lock().ok()?;
+        let state = guard.as_ref()?;
+        let block = logical_slot / self.block_size;
+        state.maps[owner].slot_of(block).map(|s| s * self.block_size + logical_slot % self.block_size)
+    }
+
+    /// Run `attn` per row group of `state.per_row`: claim, upload, remap,
+    /// mirror this layer's rows, then attention. Groups whose union fits
+    /// the window are claimed in order; a block written in a later layer
+    /// of this call can only be evicted here when it is not needed again,
+    /// and `kv_resident_prepare` collects its write-back first.
+    #[allow(clippy::too_many_arguments)]
+    fn kv_resident_run_groups(
+        &self,
+        stream: &mut dyn crate::backend::Stream,
+        scratch: &mut crate::backend::BufferPool,
+        dev_kv: &crate::backend::DeviceKvCache,
+        kvi: usize,
+        layer: usize,
+        rows: usize,
+        tables: &[i64],
+        stride: usize,
+        slots: &[usize],
+        lengths: &[i64],
+        k_buf: &crate::backend::DeviceBuffer,
+        v_buf: &crate::backend::DeviceBuffer,
+        q_buf: &crate::backend::DeviceBuffer,
+        attn_buf: &mut crate::backend::DeviceBuffer,
+        attn_params: &crate::backend::AttentionParams,
+        sparse: Option<(&std::sync::Arc<crate::backend::DeviceBuffer>, usize, &KvSparseAttn)>,
+    ) -> Result<(), String> {
+        let err = |e: crate::backend::BackendError| e.to_string();
+        let mut outcome = crate::kv_resident::ResolveOutcome::default();
+        let mut remap: Vec<i64> = Vec::new();
+        let _ = (rows, lengths);
+        let groups: Vec<std::ops::Range<usize>> = {
+            let mut guard = self.kv_resident.lock().map_err(|_| "kv-resident state lock poisoned".to_string())?;
+            let state = guard.as_mut().ok_or("kv-resident state missing")?;
+            Self::kv_resident_row_groups(state, rows, state.plan.window_blocks);
+            state.groups.clone()
+        };
+        let single = groups.len() == 1;
+        for g in &groups {
+            let gflat: Vec<usize> = {
+                let mut guard = self.kv_resident.lock().map_err(|_| "kv-resident state lock poisoned".to_string())?;
+                let state = guard.as_mut().ok_or("kv-resident state missing")?;
+                Self::kv_resident_group_union(state, g);
+                state.gflat.clone()
+            };
+            self.kv_resident_prepare(stream, scratch, dev_kv, layer, &gflat, &mut outcome, &mut remap, tables, stride, g.clone())?;
+            // Mirror this group's rows that are resident now.
+            {
+                let gslots: Vec<usize> = slots[g.clone()].to_vec();
+                let layer_kv_heads = self.cfg.layer_kv_heads(layer);
+                let dk = self.cfg.layer_head_dim(layer);
+                let dv = self.cfg.layer_value_dim(layer);
+                let k_g = act_rows(stream, k_buf, g.start, gslots.len(), layer_kv_heads * dk)?;
+                let v_g = act_rows(stream, v_buf, g.start, gslots.len(), layer_kv_heads * dv)?;
+                self.kv_resident_mirror(stream, dev_kv, kvi, layer, &gslots, &k_g, &v_g, layer_kv_heads, dk, dv)?;
+            }
+            if let Some((sel, width, attn)) = &sparse {
+                if single {
+                    attn(stream, attn_buf, q_buf, dev_kv, &remap, kvi, sel, *width, attn_params)?;
+                } else {
+                    let start = g.start;
+                    let count = g.end - g.start;
+                    let q_g = act_rows(stream, q_buf, start, count, attn_params.num_heads * attn_params.head_dim)?;
+                    let mut out_g = act_rows(stream, attn_buf, start, count, attn_params.num_heads * attn_params.value_dim)?;
+                    let ids_slice: Vec<i32> = {
+                        let guard = self.kv_resident.lock().map_err(|_| "kv-resident state lock poisoned".to_string())?;
+                        guard.as_ref().map(|st| st.ids[start * width..g.end * width].to_vec()).unwrap_or_default()
+                    };
+                    let mut sel_buf = scratch.acquire(ids_slice.len() * 4).map_err(err)?;
+                    stream.upload(&mut sel_buf, cast_i32_to_u8(&ids_slice)).map_err(err)?;
+                    attn(stream, &mut out_g, &q_g, dev_kv, &remap, kvi, &sel_buf, *width, attn_params)?;
+                    scratch.recycle(sel_buf);
+                }
+            } else if single {
+                stream.attention_paged(attn_buf, q_buf, dev_kv, &remap, lengths, kvi, attn_params).map_err(err)?;
+            } else {
+                let glen = lengths[g.clone()].to_vec();
+                let q_g = act_rows(stream, q_buf, g.start, g.end - g.start, attn_params.num_heads * attn_params.head_dim)?;
+                let mut out_g = act_rows(stream, attn_buf, g.start, g.end - g.start, attn_params.num_heads * attn_params.value_dim)?;
+                stream.attention_paged(&mut out_g, &q_g, dev_kv, &remap, &glen, kvi, attn_params).map_err(err)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Read range (start..visible) of one row for `layer` (window/chunk aware),
+    /// mirroring `attention_selected`.
+    fn kv_resident_read_range(&self, layer: usize, n: usize) -> (usize, usize) {
+        let l = &self.layers[layer];
+        let start = match l.chunk {
+            Some(c) => (n - 1) / c * c,
+            None => l.window.map_or(0, |w| n.saturating_sub(w)),
+        };
+        (start, n)
     }
 
     /// Forward pass on the accelerator backend. Activations stay on the device from the
@@ -5841,6 +8690,12 @@ impl RustDecoder {
     ) -> Result<Vec<f32>, String> {
         use crate::backend::{AttentionParams, RopeParams};
         let rows = ids.len();
+        // Visible lengths as i64, built once for this pass: the CUDA library caches host length
+        // arrays by their address during a step, so a fresh vector per layer defeats that cache.
+        let vis_i64: Option<Vec<i64>> = self
+            .row_visible_lengths()
+            .filter(|v| v.len() == rows && v.iter().zip(lengths).any(|(&a, &b)| a != b as usize))
+            .map(|v| v.iter().map(|&n| n as i64).collect());
         let cfg = &self.cfg;
         let hidden = cfg.hidden;
         let mtp = usize::from(self.mtp.is_some());
@@ -5910,6 +8765,20 @@ impl RustDecoder {
                 (&compact[..], eff)
             }
             None => (tables, tstride),
+        };
+
+        // KV-resident needs full-width tables (remapping rewrites every entry);
+        // packed narrow tables would have to be widened per layer. Widen once.
+        let kv_widened: Vec<i64>;
+        let (tables, stride) = if self.kv_resident_on() {
+            if stride < self.stride {
+                kv_widened = pad_tables(rows, self.stride, tables);
+                (&kv_widened[..], self.stride)
+            } else {
+                (tables, stride)
+            }
+        } else {
+            (tables, stride)
         };
 
         let not_ready = "accelerator backend is not initialised";
@@ -6355,6 +9224,7 @@ impl RustDecoder {
                 let mut fused_qkv = false;
                 let plain_kv = !layer.kv_shared && !layer.k_eq_v && layer.moa.is_none() && layer.q_low.is_none() && layer.diff.is_none() && layer.zaya.is_none() && dev_layer.v_norm.is_none() && cfg.value_scale == 1.0;
                 if plain_kv
+                    && !self.kv_resident_on()
                     && positions3.is_none()
                     && cfg.rope.dims > 0
                     && cfg.layer_rotates(i)
@@ -6411,6 +9281,7 @@ impl RustDecoder {
                 if let Some(mq) = &dev_layer.qkv {
                     let (nq, nk, nv) = (mq.parts[0], mq.parts[1], mq.parts[2]);
                     let can_fuse = plain_kv
+                        && !self.kv_resident_on()
                         && positions3.is_none()
                         && cfg.rope.dims > 0
                         && cfg.layer_rotates(i)
@@ -6576,6 +9447,7 @@ impl RustDecoder {
                 // QK norm, rotary embedding and cache write in one kernel (FLLM_FUSE_QK_NORM_ROPE; per-head norm weights, norm before the rotation)
                 let mut qk_fused = merged_fused;
                 if qk_norm_rope_fusion()
+                    && !self.kv_resident_on()
                     && positions3.is_none()
                     && !qk_fused
                     && !layer.kv_shared
@@ -6619,7 +9491,7 @@ impl RustDecoder {
                     device_rms_inplace(&mut **stream, &mut scratch, &mut k_buf, dev_layer.k_norm.as_ref(), cfg.eps, 1)?;
                 }
                 // rotary embedding and the cache write in one kernel (f16 cache, nothing between them)
-                let mut kv_written = qk_fused;
+                let mut kv_written = qk_fused && !self.kv_resident_on();
                 if cfg.rope.dims > 0 && cfg.layer_rotates(i) && !qk_fused {
                     let (cos, sin) = &dev_weights.rope[layer.rope_table];
                     let rope_params = RopeParams {
@@ -6639,7 +9511,7 @@ impl RustDecoder {
                             stream.rope(&mut q_buf, &mut k_buf, &axis_positions, &axis_params).map_err(err)?;
                         }
                     } else {
-                        if !cfg.qk_norm_after_rope && !layer.kv_shared && layer.diff.is_none() && layer.zaya.is_none() && std::env::var_os("FLLM_DEBUG_SUMS").is_none() {
+                        if !self.kv_resident_on() && !cfg.qk_norm_after_rope && !layer.kv_shared && layer.diff.is_none() && layer.zaya.is_none() && std::env::var_os("FLLM_DEBUG_SUMS").is_none() {
                             kv_written = stream
                                 .rope_kv_write(&mut q_buf, &k_buf, &v_buf, dev_kv, kvi, &positions, &slots, &rope_params)
                                 .map_err(err)?;
@@ -6659,7 +9531,29 @@ impl RustDecoder {
                     device_rms_inplace(&mut **stream, &mut scratch, &mut q_buf, dev_layer.q_norm.as_ref(), cfg.eps, 1)?;
                     device_rms_inplace(&mut **stream, &mut scratch, &mut k_buf, dev_layer.k_norm.as_ref(), cfg.eps, 1)?;
                 }
-                if !kv_written && cfg.layer_kv_source(i).is_none() {
+                if self.kv_resident_on() && cfg.layer_kv_source(i).is_none() {
+                    // Deferred write-back (encoded once on the device, one
+                    // download per call at the end); the attention below
+                    // claims+mirs per group. Sparse layers claim their
+                    // selection there instead of this read range.
+                    let sparse_std = self.dsa_device && (dev_layer.dsa.is_some() || layer.dsa_shared);
+                    {
+                        let mut guard = self.kv_resident.lock().map_err(|_| "kv-resident state lock poisoned".to_string())?;
+                        let state = guard.as_mut().ok_or("kv-resident state missing")?;
+                        if !sparse_std {
+                            self.kv_resident_std_per_row(state, i, rows, tables, stride, lengths, &slots);
+                        } else {
+                            state.per_row.clear();
+                            state.per_row.resize_with(rows, Vec::new);
+                            for r in 0..rows {
+                                let wb = slots[r] / self.block_size;
+                                state.per_row[r].clear();
+                                state.per_row[r].push(wb);
+                            }
+                        }
+                        self.kv_resident_defer_write(&mut **stream, &mut scratch, state, dev_kv, kvi, i, &slots, &k_buf, &v_buf)?;
+                    }
+                } else if !kv_written && cfg.layer_kv_source(i).is_none() {
                     stream
                         .kv_cache_write(dev_kv, kvi, &slots, &k_buf, &v_buf)
                         .map_err(err)?;
@@ -6764,7 +9658,21 @@ impl RustDecoder {
                     if mc.rotary && mc.rope > 0 {
                         stream.rope(&mut q_buf, &mut k_buf, &positions, &rope_params).map_err(err)?;
                     }
-                    stream.kv_cache_write(dev_kv, kvi, &slots, &k_buf, &v_buf).map_err(err)?;
+                    if self.kv_resident_on() {
+                        // Written blocks only; the sparse selection below
+                        // claims its blocks per group.
+                        let mut guard = self.kv_resident.lock().map_err(|_| "kv-resident state lock poisoned".to_string())?;
+                        let state = guard.as_mut().ok_or("kv-resident state missing")?;
+                        state.per_row.clear();
+                        state.per_row.resize_with(rows, Vec::new);
+                        for r in 0..rows {
+                            state.per_row[r].clear();
+                            state.per_row[r].push(slots[r] / self.block_size);
+                        }
+                        self.kv_resident_defer_write(&mut **stream, &mut scratch, state, dev_kv, kvi, i, &slots, &k_buf, &v_buf)?;
+                    } else {
+                        stream.kv_cache_write(dev_kv, kvi, &slots, &k_buf, &v_buf).map_err(err)?;
+                    }
                 }
 
                 if let Some(g_w) = &dev_layer.attn_gate {
@@ -6793,6 +9701,7 @@ impl RustDecoder {
                     chunk: layer.chunk,
                     sinks: dev_layer.sinks.clone(),
                     alibi_slopes: dev_weights.alibi.clone(),
+                    prefix_unresident: self.kv_resident_on(),
                 };
                 if !lat {
                     let read_layer = kv_offset + crate::kv_geometry::KvPoolLayout::owner(cfg, i) - kv_base;
@@ -6850,7 +9759,38 @@ impl RustDecoder {
                             }
                         }
                         let sel = dsa_sel.as_ref().ok_or_else(|| format!("layer {i} shares the sparse-attention selection of the layer before, which did not run"))?;
-                        stream.dsa_attention(&mut attn_buf, &q_buf, dev_kv, tables, read_layer, sel, dp.sel_width(), &attn_params).map_err(err)?;
+                        if self.kv_resident_on() {
+                            // `sel` holds POSITIONS. Claim each group's selected
+                            // blocks, upload misses, remap only that group's
+                            // rows, then run that group's attention.
+                            let width = dp.sel_width();
+                            {
+                                let mut bytes = vec![0u8; sel.size];
+                                stream.download(&mut bytes, sel).map_err(err)?;
+                                let mut guard = self.kv_resident.lock().map_err(|_| "kv-resident state lock poisoned".to_string())?;
+                                let state = guard.as_mut().ok_or("kv-resident state missing")?;
+                                state.ids.clear();
+                                state.ids.extend(bytes.as_chunks::<4>().0.iter().map(|c| i32::from_le_bytes(*c)));
+                                let ids: Vec<i32> = state.ids.clone();
+                                self.kv_resident_selection_blocks(state, &ids, width, rows, tables, stride, &slots);
+                                if state.per_row.iter().flatten().any(|&b| b == usize::MAX) {
+                                    return Err(format!("kv-resident layer {i}: a selected position has no block in its row table"));
+                                }
+                            }
+                            let read_layer_c = read_layer;
+                            let attn = move |stream: &mut dyn crate::backend::Stream, out: &mut crate::backend::DeviceBuffer, q: &crate::backend::DeviceBuffer, kv: &crate::backend::DeviceKvCache, remap: &[i64], _kvi: usize, selb: &crate::backend::DeviceBuffer, w: usize, params: &crate::backend::AttentionParams| -> Result<(), String> {
+                                stream.dsa_attention(out, q, kv, remap, read_layer_c, selb, w, params).map_err(|e| e.to_string())
+                            };
+                            let sel_arc = std::sync::Arc::new(sel.clone());
+                            // The helper needs a DeviceBuffer view of the selection; clone the handle.
+                            let sel_buf = sel.clone();
+                            self.kv_resident_run_groups(&mut **stream, &mut scratch, dev_kv, read_layer, i, rows, tables, stride, &slots, lengths, &k_buf, &v_buf, &q_buf, &mut attn_buf, &attn_params, Some((&sel_arc, width, &attn)))?;
+                            let _ = sel_buf;
+                            // The helper uploads per-group selections itself; the
+                            // single-group case re-uploaded them from state.ids.
+                        } else {
+                            stream.dsa_attention(&mut attn_buf, &q_buf, dev_kv, tables, read_layer, sel, dp.sel_width(), &attn_params).map_err(err)?;
+                        }
                     } else if let Some(ix) = q4_dev.and_then(|q| q.layers[i].index.as_ref()) {
                         // Qwen3.8-Flash-Next: the token indexer picks the best blocks of tokens (and the unfinished last block) of every row
                         if q4_step.is_none() {
@@ -6859,10 +9799,53 @@ impl RustDecoder {
                         let step = q4_step.as_ref().ok_or("token indexer step vanished")?;
                         let width = self.q4_dsa_params().ok_or("token indexer configuration missing")?.sel_width();
                         let sel = self.q4_select_device(&mut **stream, &mut scratch, ix, step, &dev_weights.rope[layer.rope_table], &normed_buf, (i, &positions, &slots, tables, lengths))?;
-                        stream.dsa_attention(&mut attn_buf, &q_buf, dev_kv, tables, read_layer, &sel, width, &attn_params).map_err(err)?;
+                        if self.kv_resident_on() {
+                            // `sel` holds POSITIONS. Per group: claim, upload,
+                            // remap that group's rows, run its attention.
+                            {
+                                let mut bytes = vec![0u8; sel.size];
+                                stream.download(&mut bytes, &sel).map_err(err)?;
+                                let mut guard = self.kv_resident.lock().map_err(|_| "kv-resident state lock poisoned".to_string())?;
+                                let state = guard.as_mut().ok_or("kv-resident state missing")?;
+                                state.ids.clear();
+                                state.ids.extend(bytes.as_chunks::<4>().0.iter().map(|c| i32::from_le_bytes(*c)));
+                                let ids: Vec<i32> = state.ids.clone();
+                                self.kv_resident_selection_blocks(state, &ids, width, rows, tables, stride, &slots);
+                                if state.per_row.iter().flatten().any(|&b| b == usize::MAX) {
+                                    return Err(format!("kv-resident layer {i}: a selected position has no block in its row table"));
+                                }
+                            }
+                            let read_layer_c = read_layer;
+                            let attn = move |stream: &mut dyn crate::backend::Stream, out: &mut crate::backend::DeviceBuffer, q: &crate::backend::DeviceBuffer, kv: &crate::backend::DeviceKvCache, remap: &[i64], _kvi: usize, selb: &crate::backend::DeviceBuffer, w: usize, params: &crate::backend::AttentionParams| -> Result<(), String> {
+                                stream.dsa_attention(out, q, kv, remap, read_layer_c, selb, w, params).map_err(|e| e.to_string())
+                            };
+                            let sel_arc = std::sync::Arc::new(sel.clone());
+                            self.kv_resident_run_groups(&mut **stream, &mut scratch, dev_kv, read_layer, i, rows, tables, stride, &slots, lengths, &k_buf, &v_buf, &q_buf, &mut attn_buf, &attn_params, Some((&sel_arc, width, &attn)))?;
+                        }
                         scratch.recycle(sel);
                     } else if let (Some(dd), Some(dc)) = (&dev_layer.doge, cfg.doge.as_ref()) {
                         stream.doge_attention(&mut attn_buf, &q_buf, dev_kv, tables, lengths, read_layer, &attn_params, &dd.dt, dc.keep).map_err(err)?;
+                    } else if let Some(vis) = vis_i64.as_deref() {
+                        // Block-diffusion pass (and prefix-LM style masks): a row attends `vis[r]`
+                        // positions, which may exceed its own length inside the current block.
+                        if self.kv_resident_on() {
+                            return Err("block diffusion needs the whole KV cache on the device: start without --kv-resident".into());
+                        }
+                        stream
+                            .attention_block(&mut attn_buf, &q_buf, dev_kv, tables, lengths, vis, read_layer, &attn_params)
+                            .map_err(err)?;
+                    } else if self.kv_resident_on() {
+                        // Per group: claim this group's blocks, remap only its
+                        // rows, mirror, then run its paged attention. The
+                        // per-row read sets survived in the state from the
+                        // write block (sparse layers rebuilt theirs above).
+                        let sparse_std_here = self.dsa_device && (dev_layer.dsa.is_some() || layer.dsa_shared);
+                        if sparse_std_here {
+                            // The selection branch above already ran this
+                            // layer's groups; nothing to do here.
+                        } else {
+                            self.kv_resident_run_groups(&mut **stream, &mut scratch, dev_kv, read_layer, i, rows, tables, stride, &slots, lengths, &k_buf, &v_buf, &q_buf, &mut attn_buf, &attn_params, None)?;
+                        }
                     } else {
                         stream
                             .attention_paged(&mut attn_buf, &q_buf, dev_kv, tables, lengths, read_layer, &attn_params)
@@ -7410,6 +10393,49 @@ impl RustDecoder {
                         streamed = self.moe_fast(&mut **stream, &mut scratch, i, dm, &ffn_normed, rows)?;
                     }
                 }
+                // The hot-expert slot pool (docs/moe-streaming.md): a layer whose experts are only
+                // partly resident never takes the whole-layer device path above (`moe_fast` wrote the
+                // None fallback into the stream when it declined, and the grouped path reads the slot
+                // tables with nulls). Decode routes on the device and fetches one small download; the missing ones run on the processor at the same time, and prompts stream only the missing experts.
+                // the missing ones on the processor at the same time, and add the two sums.
+                if streamed.is_none() && dev_layer.moe.as_ref().is_some_and(|dm| dm.slots.is_some()) {
+                    // Once per token step (the layer index restarted): the adaptation round plans
+                    // promotions into staging; `moe_slots_forward` applies the finished ones on
+                    // its stream before this layer's work. Per-layer rounds would plan the same
+                    // token many times over.
+                    if self.gpu_token_boundary(i) {
+                        self.gpu_expert_adapt_round();
+                    }
+                    if let Ffn::Moe(moe) = &layer.ffn {
+                        let narrow = stream.act_dtype().is_narrow();
+                        let ffn_wide = if narrow {
+                            let mut w = scratch.acquire(rows * hidden * 4).map_err(err)?;
+                            stream.widen_activations(&mut w, &ffn_normed).map_err(err)?;
+                            Some(w)
+                        } else {
+                            None
+                        };
+                        let in_f32 = ffn_wide.as_ref().unwrap_or(&ffn_normed);
+                        streamed = self.moe_slots_forward(
+                            &mut **stream,
+                            &mut scratch,
+                            i,
+                            moe,
+                            dev_layer.moe.as_ref().expect("slotted layer"),
+                            in_f32,
+                            rows,
+                        )?;
+                        if let Some(w) = ffn_wide {
+                            scratch.recycle(w);
+                        }
+                        if let (true, Some(out_f32)) = (narrow, streamed.as_mut()) {
+                            let mut out_n = scratch.acquire(rows * hidden * 4).map_err(err)?;
+                            stream.narrow_activations(&mut out_n, out_f32).map_err(err)?;
+                            let old = std::mem::replace(out_f32, out_n);
+                            scratch.recycle(old);
+                        }
+                    }
+                }
                 if streamed.is_none() && (big || dev_layer.moe.is_some()) && !dev_layer.host_ffn {
                     match &layer.ffn {
                         Ffn::Gated { gate, up, down } if big => {
@@ -7612,6 +10638,12 @@ impl RustDecoder {
         if act_check {
             report_act_check(&mut **stream, rows, &act_stats);
         }
+        if self.kv_resident_on() {
+            // One download for the whole call's deferred write-back.
+            let mut guard = self.kv_resident.lock().map_err(|_| "kv-resident state lock poisoned".to_string())?;
+            let state = guard.as_mut().ok_or("kv-resident state missing")?;
+            self.kv_resident_finish_call(&mut **stream, &mut scratch, state, None)?;
+        }
         if let Some(sel) = dsa_sel.take() {
             scratch.recycle(sel);
         }
@@ -7757,6 +10789,32 @@ impl RustDecoder {
                 scratch.recycle(x_buf);
                 scratch.recycle(final_normed);
                 return Ok(Vec::new());
+            }
+        }
+        if self.par.is_none() && ARGMAX_PROB_REQUEST.replace(false) {
+            // The probability is taken on the transformed logits (after scale/cap), exactly as the
+            // host confidence is taken on the returned logits.
+            match stream.argmax_prob_rows(&head_out, selected, cfg.vocab) {
+                Ok(choices) => {
+                    ARGMAX_PROBS.set(Some(choices));
+                    scratch.recycle(head_out);
+                    if let Some(picked) = picked {
+                        scratch.recycle(picked);
+                    }
+                    scratch.recycle(x_buf);
+                    scratch.recycle(final_normed);
+                    return Ok(Vec::new());
+                }
+                Err(crate::backend::BackendError::UnsupportedOperation(_)) => {}
+                Err(e) => {
+                    scratch.recycle(head_out);
+                    if let Some(picked) = picked {
+                        scratch.recycle(picked);
+                    }
+                    scratch.recycle(x_buf);
+                    scratch.recycle(final_normed);
+                    return Err(e.to_string());
+                }
             }
         }
         let mut logits = vec![0.0f32; selected * head_rows];
@@ -9977,6 +13035,74 @@ impl RustDecoder {
             && cfg.experts >= cfg.used
     }
 
+    /// Whether this layer can keep only a slot pool of its experts on the device (docs/moe-streaming.md):
+    /// the router runs on the host for the split anyway (the missing experts run there too), the experts
+    /// are uniform gated FFNs without device-side extras (no latent space, no per-expert norm, no zero
+    /// experts, no input scaling), and the fast tables exist or the grouped kernels do, so the resident
+    /// part can run grouped. Everything else keeps the whole-layer behaviour of the planner.
+    ///
+    /// A format whose first upload needs a repack step on the device (a Marlin shadow) can never be
+    /// promoted by copying bytes, so the layer stays unslotted there: the whole-layer path serves it.
+    /// The refusal is checked with the backend's host conversion over the first expert, once at load.
+    fn moe_slots_ok(&self, moe: &Moe, layer_idx: usize) -> bool {
+        let Some(cfg) = self.cfg.moe.as_ref() else { return false };
+        if self.par.as_ref().is_some_and(|p| p.tp_size() > 1) || moe.latent.is_some() || moe.tid2eid.is_some() || moe.post_expert_norm.is_some() || moe.shared_norm.is_some() {
+            return false;
+        }
+        if cfg.zero_experts > 0 || cfg.input_scaled || cfg.weight_norm_p.is_some() {
+            return false;
+        }
+        if self.device_glu_mode(layer_idx).is_none() {
+            return false;
+        }
+        let first = moe.experts.first();
+        let Some(first) = first else { return false };
+        // Refused formats (the host conversion needs a repack kernel, or its device type is not a
+        // grouped one) leave the layer unslotted. Checked against the backend when one is set;
+        // the planner's own slot gate already requires the slot operations, so a backend without
+        // a conversion (the default identity) never refuses here.
+        if let Some(backend) = self.backend.as_ref() {
+            let refused = moe.experts.iter().take(1).any(|e| {
+                [e.gate.as_ref().unwrap_or(&e.up), &e.up, &e.down].iter().any(|l| match l.packed_weights() {
+                    Some((_, bytes)) => {
+                        let file_kind = crate::backend::QuantType::from_gguf_type_id(l.packed_weights().map_or(0, |(k, _)| k));
+                        let key = (file_kind, l.rows, l.cols);
+                        let mut cache = self.gpu_stage.eligible.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(&ok) = cache.get(&key) {
+                            return !ok;
+                        }
+                        let ok = backend
+                            .expert_device_part("slot-check", bytes, file_kind, l.rows, l.cols, l.bias.as_deref(), l.scale, l.input_scale)
+                            .is_ok();
+                        cache.insert(key, ok);
+                        !ok
+                    }
+                    None => false,
+                })
+            });
+            if refused {
+                crate::backend::log_once(
+                    "hot-expert-format-refused",
+                    "the hot-expert cache is off for this model: an expert format needs a repack step on the device and cannot be promoted by copying bytes (the whole-layer path serves it)",
+                );
+                return false;
+            }
+        }
+        let plain = first.gate.is_none();
+        let (ff, hid) = (first.up.rows, first.up.cols);
+        if ff == 0 || hid == 0 || !ff.is_multiple_of(16) || !hid.is_multiple_of(16) {
+            return false;
+        }
+        moe.experts.iter().all(|e| {
+            e.gate.is_some() == !plain
+                && e.gate.as_ref().is_none_or(|g| g.rows == ff && g.cols == hid)
+                && e.up.rows == ff
+                && e.up.cols == hid
+                && e.down.rows == hid
+                && e.down.cols == ff
+        })
+    }
+
     /// A whole mixture-of-experts layer for one to four tokens without leaving the device: router, top-k, the selected
     /// experts' projections through pointer tables, and the weighted sum. `None` when the layer does not qualify.
     fn moe_fast(
@@ -10003,6 +13129,11 @@ impl RustDecoder {
         rows: usize,
         external_logits: Option<&crate::backend::DeviceBuffer>,
     ) -> Result<Option<crate::backend::DeviceBuffer>, String> {
+        // A slotted layer is never served by the whole-layer path here: its tables hold nulls for the
+        // missing experts and the split forward (`moe_slots_forward`) owns the host part.
+        if dm.slots.is_some() {
+            return Ok(None);
+        }
         let (Some(fast), Some(cfg), Some(mode)) = (dm.fast.as_ref(), self.cfg.moe.as_ref(), self.device_glu_mode(layer_idx)) else {
             return Ok(None);
         };
@@ -10090,6 +13221,13 @@ impl RustDecoder {
         host_in: &[f32],
         rows: usize,
     ) -> Result<Option<crate::backend::DeviceBuffer>, String> {
+        // A slotted layer is served by the split forward (`moe_slots_forward`), never by the whole-layer
+        // streaming here: the device experts of a slotted layer are only the resident subset, and this
+        // path would stream the missing ones beside them and double-count the resident ones. Declining
+        // here makes the caller fall through to the host reference, which computes the whole layer once.
+        if dev.is_some_and(|d| d.slots.is_some()) {
+            return Ok(None);
+        }
         let Some(mode) = self.device_glu_mode(layer_idx) else {
             return Ok(None);
         };
@@ -10886,6 +14024,15 @@ impl RustDecoder {
         let router_span = crate::cpu_profile::ops::span(crate::cpu_profile::ops::ROUTER);
         let mut routed = self.moe_route(moe, input)?;
         self.par_filter_routes(&mut routed);
+        // Routing trace for offline replay (`FLLM_TRACE_ROUTING`): the chosen experts of this
+        // pass, in layer order. The slotted path reports through the policy instead.
+        {
+            let chosen: Vec<usize> = routed.iter().enumerate().filter(|(_, a)| !a.is_empty()).map(|(e, _)| e).collect();
+            if let Some(shared) = self.gpu_experts() {
+                let _ = shared;
+            }
+            crate::gpu_expert_cache::trace_routing_for_test(layer_idx, &chosen);
+        }
         drop(router_span);
         let experts_span = crate::cpu_profile::ops::span(crate::cpu_profile::ops::EXPERTS);
         let latent_in;
@@ -11179,20 +14326,71 @@ impl RustDecoder {
         GREEDY_IDS_REQUEST.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// Ask the next forward pass for the greedy id and its plain-softmax probability per requested
+    /// row instead of the logits (see `ARGMAX_PROB_REQUEST`).
+    pub(crate) fn request_argmax_probs() {
+        ARGMAX_PROBS.set(None);
+        ARGMAX_PROB_REQUEST.set(true);
+    }
+
+    /// The result of the last argmax-probability forward pass, if the backend produced it; clears
+    /// the request in any case.
+    pub(crate) fn take_argmax_probs() -> Option<Vec<(i32, f32)>> {
+        ARGMAX_PROB_REQUEST.set(false);
+        ARGMAX_PROBS.take()
+    }
+
     /// Whole-block operations on the accelerator's KV pools (`kv_blocks`): `None` when the model runs on the host.
     pub(crate) fn device_kv_copy(&self, src: usize, dst: usize) -> Option<Result<(), String>> {
         if self.par.is_some() {
             // the other stages hold the KV of their layers: a block operation on this rank alone would be wrong
             return None;
         }
+        if self.kv_resident_on() {
+            // the host copy is authoritative: copy there and drop both map entries
+            let mut guard = match self.kv_resident.lock() {
+                Ok(g) => g,
+                Err(_) => return Some(Err("kv-resident state lock poisoned".into())),
+            };
+            let state = guard.as_mut()?;
+            let result = (|| -> Result<(), String> {
+                let pieces = crate::kv_blocks::host_pieces(&self.cfg, self.kv_formats().0, self.kv_formats().1, self.pool_blocks * self.block_size, self.block_size, src)?;
+                let dst_pieces = crate::kv_blocks::host_pieces(&self.cfg, self.kv_formats().0, self.kv_formats().1, self.pool_blocks * self.block_size, self.block_size, dst)?;
+                    crate::kv_blocks::host_copy(&mut state.host_key, &mut state.host_value, &pieces, &dst_pieces)
+            })();
+            // A written block invalidates every layer's entry for it: each
+            // layer holds its own copy of the block's content.
+            for mp in state.maps.iter_mut() {
+                mp.invalidate(src);
+                mp.invalidate(dst);
+            }
+            return Some(result);
+        }
         let kv = self.backend_kv.as_ref()?;
         let mut stream = self.backend_stream.as_ref()?.lock().ok()?;
         Some(crate::kv_blocks::device_copy(&mut **stream, kv, src, dst))
     }
     pub(crate) fn device_kv_export(&self, block: usize) -> Option<Result<Vec<u8>, String>> {
+        self.device_kv_export_inner(block)
+    }
+    #[cfg(test)]
+    pub(crate) fn device_kv_export_pub(&self, block: usize) -> Option<Result<Vec<u8>, String>> {
+        self.device_kv_export_inner(block)
+    }
+    fn device_kv_export_inner(&self, block: usize) -> Option<Result<Vec<u8>, String>> {
         if self.par.is_some() {
             // the other stages hold the KV of their layers: a block operation on this rank alone would be wrong
             return None;
+        }
+        if self.kv_resident_on() {
+            let guard = match self.kv_resident.lock() {
+                Ok(g) => g,
+                Err(_) => return Some(Err("kv-resident state lock poisoned".into())),
+            };
+            let state = guard.as_ref()?;
+            let result = crate::kv_blocks::host_pieces(&self.cfg, self.kv_formats().0, self.kv_formats().1, self.pool_blocks * self.block_size, self.block_size, block)
+                .and_then(|pieces| crate::kv_blocks::host_export(&state.host_key, &state.host_value, &pieces));
+            return Some(result);
         }
         let kv = self.backend_kv.as_ref()?;
         let mut stream = self.backend_stream.as_ref()?.lock().ok()?;
@@ -11202,6 +14400,19 @@ impl RustDecoder {
         if self.par.is_some() {
             // the other stages hold the KV of their layers: a block operation on this rank alone would be wrong
             return None;
+        }
+        if self.kv_resident_on() {
+            let mut guard = match self.kv_resident.lock() {
+                Ok(g) => g,
+                Err(_) => return Some(Err("kv-resident state lock poisoned".into())),
+            };
+            let state = guard.as_mut()?;
+            let result = crate::kv_blocks::host_pieces(&self.cfg, self.kv_formats().0, self.kv_formats().1, self.pool_blocks * self.block_size, self.block_size, block)
+                .and_then(|pieces| crate::kv_blocks::host_import(&mut state.host_key, &mut state.host_value, &pieces, data));
+            for mp in state.maps.iter_mut() {
+                mp.invalidate(block);
+            }
+            return Some(result);
         }
         let kv = self.backend_kv.as_ref()?;
         let mut stream = self.backend_stream.as_ref()?.lock().ok()?;
@@ -12052,6 +15263,9 @@ impl RustDecoder {
                     dump_layer("q", i, q);
                     dump_layer("k", i, k);
                     dump_layer("v", i, v);
+                    // Tiled attention takes a visible length per row (block diffusion): every row of a block
+                    // shares it, so the tile grouping stays exact. Rows whose visible length equals their
+                    // causal length are unaffected.
                     let tiled = cfg.alibi_slopes.is_none()
                         && layer.doge.is_none()
                         && layer.chunk.is_none()
@@ -12059,8 +15273,7 @@ impl RustDecoder {
                         && cfg.attention_softcap.is_none()
                         && dk == dv
                         && dsa_rows.is_none()
-                        && matches!(self.kv_kind, 1 | 2)
-                        && self.row_visible_lengths().is_none();
+                        && matches!(self.kv_kind, 1 | 2);
                     let attn = if tiled {
                         let key_cache = crate::cpu_attention::Cache {
                             data: &key[key_region.0..key_region.0 + self.kvl.key_words[crate::kv_geometry::KvPoolLayout::owner(cfg, kv_layer)]],
@@ -12073,6 +15286,7 @@ impl RustDecoder {
                             data: &value[value_region.0..value_region.0 + self.kvl.value_words[crate::kv_geometry::KvPoolLayout::owner(cfg, kv_layer)]],
                             ..key_cache
                         };
+                        let vis_owned = self.row_visible_lengths();
                         crate::cpu_attention::attention_with(
                             q.as_slice(),
                             key_cache,
@@ -12082,7 +15296,11 @@ impl RustDecoder {
                             heads,
                             self.block_size,
                             self.stride,
-                            &crate::cpu_attention::Options { scale: cfg.layer_attention_scale(i), window: layer.window },
+                            &crate::cpu_attention::Options {
+                                scale: cfg.layer_attention_scale(i),
+                                window: layer.window,
+                                visible: vis_owned.as_deref().filter(|v| v.len() == rows),
+                            },
                         )
                     } else {
                         None
@@ -12441,6 +15659,10 @@ impl RustDecoder {
     /// and the quantized-format kernels (`kv_quant.cu`) read the staged slot, table and length arrays like the f16 ones and size
     /// their split-KV launch for the longest context while recording.
     fn graph_eligible(&self) -> bool {
+        if self.kv_resident_on() {
+            // resolve decisions and host-device copies happen outside capture
+            return false;
+        }
         let (Some(weights), Some(stream)) = (self.backend_weights.as_ref(), self.backend_stream.as_ref()) else {
             return false;
         };
@@ -12458,6 +15680,8 @@ impl RustDecoder {
             && self.ngram.is_none()
             // the block selection stages host arrays (slots, tables, lengths) that a recorded step cannot take
             && !self.m3_device
+            // the hot-expert slot pool uploads promoted experts and reads the routing back in the middle of a step
+            && weights.layers.iter().all(|l| l.moe.as_ref().is_none_or(|m| m.slots.is_none()))
             && ((self.ink2_device
                 && weights.ink2.is_some()
                 && std::env::var_os("FLLM_INK2_GRAPH").is_some())
@@ -12672,6 +15896,7 @@ impl RustDecoder {
         let rows = ids.len();
         let stride = self.stride;
         if embeddings
+            || self.kv_resident_on()
             || !overrides.is_empty()
             || self.mtp.is_some()
             || rows == 0
@@ -12689,7 +15914,14 @@ impl RustDecoder {
         }
         if !*self.graph_ok.get_or_init(|| {
             let ok = self.graph_eligible();
-            let why = if graph_switch() == GraphSwitch::On { "FLLM_CUDA_GRAPH=1 asked for them, but the model or the device is not supported" } else { "model or device not supported" };
+            let has_pool = self.backend_weights.as_ref().is_some_and(|w| w.layers.iter().any(|l| l.moe.as_ref().is_some_and(|m| m.slots.is_some())));
+            let why = if has_pool && !ok {
+                "off while a hot-expert slot pool exists (promotions upload and rewrite tables between steps)"
+            } else if graph_switch() == GraphSwitch::On {
+                "FLLM_CUDA_GRAPH=1 asked for them, but the model or the device is not supported"
+            } else {
+                "model or device not supported"
+            };
             eprintln!(
                 "[fllm-rs] CUDA graphs for decode steps: {} (FLLM_CUDA_GRAPH=0 switches them off)",
                 if ok { "on" } else { why }
@@ -13834,6 +17066,755 @@ mod device_sampling_default_tests {
             (Some("maybe"), false, false),
         ] {
             assert_eq!(device_sampling_choice(env, default), want, "{env:?} with default {default}");
+        }
+    }
+}
+
+/// End-to-end checks of the hot-expert slot pool on the CPU backend.
+#[cfg(test)]
+mod slot_pool_tests {
+    use super::*;
+    use crate::backend::Backend as _;
+    use crate::backend::cpu::CpuBackend;
+    use crate::gpu_expert_cache::{ExpertKey, Promotion, SlotOf};
+    use crate::tiny_models::{build_gguf, decode, relative_difference, scratch, Arch, Encoding, EXPERTS};
+
+    fn load(model: &GgufModel, slots: usize, adapt: bool) -> RustDecoder {
+        set_gpu_expert_slots(model.config().layers, slots);
+        crate::gpu_expert_cache::set_adapt_for_test(adapt);
+        let mut dec = RustDecoder::load(model, "cpu").unwrap();
+        dec.init_backend(Arc::new(CpuBackend::new())).unwrap();
+        clear_gpu_expert_slots();
+        dec
+    }
+
+    /// The processor computes the routed experts with full-precision activations, like the stand-in for the card.
+    /// Where an expert runs, which depends on measured times, then no longer moves the result.
+    fn exact_host_experts(dec: &mut RustDecoder) {
+        for layer in &mut dec.layers {
+            let Ffn::Moe(moe) = &mut layer.ffn else { continue };
+            for expert in &mut moe.experts {
+                for linear in expert.gate.iter_mut().chain([&mut expert.up, &mut expert.down]) {
+                    linear.disable_fast_cpu();
+                }
+            }
+        }
+    }
+
+    fn compare(arch: Arch, prompt: &[i64], label: &str) {
+        let _g = crate::gpu_expert_cache::test_lock();
+        let dir = scratch(label);
+        let gguf = build_gguf(&dir, arch, Encoding::F32, 0x5107u64.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        let model = GgufModel::load(gguf.to_str().unwrap(), 128, 1, 2).unwrap();
+        let total = model.config().layers * EXPERTS;
+        let host = RustDecoder::load(&model, "cpu").unwrap();
+        let want = decode(&host, &model, prompt, 8, None).unwrap();
+        let mut bad = Vec::new();
+        for slots in [1, total / 4, total / 2, total] {
+            let dec = load(&model, slots, false);
+            let got = decode(&dec, &model, prompt, 8, Some(&want.tokens)).unwrap();
+            let worst = got.logits.iter().zip(&want.logits).map(|(g, w)| relative_difference(g, w).0).fold(0f32, f32::max);
+            let slotted = dec.gpu_experts().is_some();
+            eprintln!("{label}: {slots}/{total} slots, pool active {slotted}: worst difference {worst:.3e}");
+            if worst > 1e-3 {
+                bad.push((slots, worst));
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(bad.is_empty(), "{label}: (slots, difference) {bad:?}");
+    }
+
+    #[test]
+    fn a_long_prompt_counts_every_expert_once() {
+        let prompt: Vec<i64> = (0..48).map(|i| (i * 7 + 3) % 60).collect();
+        compare(Arch::Qwen3Moe, &prompt, "long-prompt");
+    }
+
+    #[test]
+    fn the_shared_expert_is_added_exactly_once() {
+        compare(Arch::Deepseek, &[1, 5, 9, 3, 17, 40], "shared-expert");
+    }
+
+    /// What the grouped kernels of a card read: `table[remap[expert]]`. The CPU backend never reads it, so its agreement is checked here.
+    #[test]
+    fn the_device_tables_agree_with_the_policy() {
+        let _g = crate::gpu_expert_cache::test_lock();
+        let dir = scratch("device-tables");
+        let gguf = build_gguf(&dir, Arch::Qwen3Moe, Encoding::F32, 0x5107u64.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        let model = GgufModel::load(gguf.to_str().unwrap(), 128, 1, 2).unwrap();
+        let mut bad = std::collections::BTreeSet::new();
+        for adapt in [false, true] {
+            let total = model.config().layers * EXPERTS;
+            let dec = load(&model, total / 2, adapt);
+            for seed in 0..12i64 {
+                let prompt: Vec<i64> = (0..6).map(|i| (i * 11 + seed * 5 + 1) % 60).collect();
+                decode(&dec, &model, &prompt, 12, None).unwrap();
+            }
+            let shared = dec.gpu_experts().unwrap();
+            let policy = shared.policy.lock().unwrap();
+            let weights = dec.backend_weights.as_ref().unwrap();
+            let mut on_device = 0;
+            for (i, l) in weights.layers.iter().enumerate() {
+                let Some(s) = l.moe.as_ref().and_then(|m| m.slots.as_ref()) else { continue };
+                let view = s.slot_of.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                on_device += view.iter().filter(|w| w.is_some()).count();
+                for (e, cell) in view.iter().enumerate() {
+                    // The per-expert tables are indexed by the expert number: the layer's view of
+                    // residency is `slot_of`, and it must agree with the policy after every step
+                    // (promotions are applied between steps, so the agreement holds here).
+                    let known = matches!(policy.slot_of(crate::gpu_expert_cache::ExpertKey { layer: i, expert: e }), crate::gpu_expert_cache::SlotOf::Resident(_));
+                    if known != cell.is_some() {
+                        bad.insert(format!("adapt {adapt}: the policy and the layer disagree about what is resident"));
+                    }
+                }
+            }
+            eprintln!("adapt {adapt}: {on_device} experts on the device for {} slots, {} promotions", total / 2, policy.stats().promotions);
+            if on_device > total / 2 {
+                bad.insert(format!("adapt {adapt}: {on_device} experts on the device, budget {}", total / 2));
+            }
+        }
+        crate::gpu_expert_cache::set_adapt_for_test(true);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(bad.is_empty(), "{bad:#?}");
+    }
+
+    /// The planner's bytes per slot against the bytes one expert really takes (gate + up + down).
+    #[test]
+    fn the_planner_knows_the_size_of_one_expert() {
+        let _g = crate::gpu_expert_cache::test_lock();
+        let dir = scratch("planner-size");
+        let gguf = build_gguf(&dir, Arch::Qwen3Moe, Encoding::F32, 7);
+        let model = GgufModel::load(gguf.to_str().unwrap(), 128, 1, 2).unwrap();
+        let all: u64 = model.mapping().index().tensors.iter().filter(|t| t.name.contains("_exps.weight")).map(|t| crate::backend::memory::device_tensor_bytes(t, "cuda")).sum();
+        let real = all / (model.config().layers * EXPERTS) as u64;
+        let mut seen = Vec::new();
+        for kib in (1024..3_000_000u64).step_by(512) {
+            let Ok(p) = crate::backend::memory::MemoryPlan::plan_for_device(&model, kib << 10, kib << 10, 1.0, None, 128, "cuda") else { continue };
+            if p.uses_slots && p.expert_slots > 0 {
+                seen.push((kib, p.expert_slots, p.expert_slot_bytes / p.expert_slots as u64));
+            }
+        }
+        eprintln!("real bytes per expert {real}; planner (KiB of memory, slots, bytes per slot): {:?}", &seen[..seen.len().min(4)]);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!seen.is_empty(), "the pool was never planned");
+        assert!(seen.iter().all(|s| s.2 >= real), "the planner counts {} bytes per expert, it takes {real}", seen[0].2);
+    }
+
+
+    /// After every token of a randomised decode, the policy, the layer table entries themselves
+    /// (read back from the device buffers, not `slot_of`), the pool and the answers agree.
+    /// Staged promotions that finish late (the stager is still packing when the next token
+    /// starts) or fail (a staged part is dropped below) leave the victim resident and the
+    /// incoming expert missing, and a later token stages them again.
+    #[test]
+    fn randomised_decode_keeps_policy_tables_and_pool_in_agreement() {
+        let _g = crate::gpu_expert_cache::test_lock();
+        let dir = scratch("random-agree");
+        let gguf = build_gguf(&dir, Arch::Qwen3Moe, Encoding::F32, 0x77bb_ccdd_u64);
+        let model = GgufModel::load(gguf.to_str().unwrap(), 128, 1, 2).unwrap();
+        let layers = model.config().layers;
+        let total = layers * EXPERTS;
+        let slots = total / 2;
+        let host = RustDecoder::load(&model, "cpu").unwrap();
+        let prompt: Vec<i64> = (0..6).map(|i| (i * 11 + 5) % 60).collect();
+        let want = decode(&host, &model, &prompt, 61, None).unwrap();
+        let dec = load(&model, slots, true);
+        let stride = model.table_stride();
+        let table: Vec<i64> = (0..stride as i64).collect();
+        let mut key = vec![0u16; model.key_buffer_len().unwrap()];
+        let mut value = vec![0u16; model.value_buffer_len().unwrap()];
+        let rows = prompt.len();
+        let tables: Vec<i64> = (0..rows).flat_map(|_| table.iter().copied()).collect();
+        let lengths: Vec<i64> = (1..=rows as i64).collect();
+        let check = |dec: &RustDecoder, step: usize| {
+            let shared = dec.gpu_experts().expect("policy");
+            let policy = shared.policy.lock().unwrap();
+            let weights = dec.backend_weights.as_ref().unwrap();
+            let backend = dec.backend.clone().unwrap();
+            let mut stream = backend.create_stream().unwrap();
+            let mut on_device = 0usize;
+            for (layer, wl) in weights.layers.iter().enumerate() {
+                let Some(dm) = wl.moe.as_ref() else { continue };
+                let Some(slots) = dm.slots.as_ref() else { continue };
+                let Some(tables) = slots.tables.as_ref() else { continue };
+                let pos = dec.gpu_policy_pos_of(layer).expect("policy position");
+                let mut bytes = vec![0u8; EXPERTS * 16];
+                stream.download(&mut bytes, &tables.1).unwrap();
+                for e in 0..EXPERTS {
+                    let present_on_device = bytes[e * 16..e * 16 + 16].iter().any(|&b| b != 0);
+                    let resident = policy.slot_of(crate::gpu_expert_cache::ExpertKey { layer: pos, expert: e }) != crate::gpu_expert_cache::SlotOf::Missing;
+                    assert_eq!(present_on_device, resident, "step {step} layer {layer} expert {e}: table entry vs policy");
+                    if present_on_device {
+                        on_device += 1;
+                    }
+                }
+            }
+            assert!(on_device <= slots, "step {step}: {on_device} experts on the device for {slots} slots");
+        };
+        let first = dec.forward(&prompt, &lengths, &tables, &mut key, &mut value, &[rows - 1], false).unwrap();
+        let (d0, _) = relative_difference(&first, &want.logits[0]);
+        assert!(d0 < 1e-3, "prompt difference {d0:.3e}");
+        check(&dec, 0);
+        for step in 0..60 {
+            let token = want.tokens[step];
+            // A promotion that fails staging: drop one finished staged part before it applies
+            // (simulating a failed stage); the victim must stay resident and nothing may wedge.
+            if step == 20 {
+                let mut done = dec.gpu_stage.done.lock().unwrap();
+                done.truncate(1);
+            }
+            let length = (rows + step + 1) as i64;
+            let got = dec.forward(&[token], &[length], &table, &mut key, &mut value, &[0], false).unwrap();
+            let (d, _) = relative_difference(&got, &want.logits[step + 1]);
+            assert!(d < 1e-3, "step {step} difference {d:.3e}");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            check(&dec, step + 1);
+        }
+        // Drain late stagings (the stager packs off-thread; a token that starts while it packs
+        // simply runs with the old residency, which the checks above already allow).
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        check(&dec, 61);
+        let stats = dec.gpu_experts().unwrap().policy.lock().unwrap().stats();
+        eprintln!("random-agree: {} promotions, {} fills over 60 tokens", stats.promotions, stats.fills);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+
+    #[test]
+
+fn a_saved_profile_changes_no_answer() {
+        let _g = crate::gpu_expert_cache::test_lock();
+        let prompt = [1i64, 5, 9, 3, 17, 40];
+        let mut bad = Vec::new();
+        for (arch, label) in [(Arch::Qwen3Moe, "saved-qwen"), (Arch::Deepseek, "saved-deepseek")] {
+            let dir = scratch(label);
+            let gguf = build_gguf(&dir, arch, Encoding::F32, 0x5107u64.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+            let model = GgufModel::load(gguf.to_str().unwrap(), 128, 1, 2).unwrap();
+            std::env::set_var("FLLM_GPU_EXPERT_PROFILE", dir.join("profile.json"));
+            let host = RustDecoder::load(&model, "cpu").unwrap();
+            let want = decode(&host, &model, &prompt, 40, None).unwrap();
+            let places: Vec<usize> = host.layers.iter().enumerate().filter(|(_, l)| matches!(l.ffn, Ffn::Moe(_))).map(|(i, _)| i).collect();
+            let slots = places.len() * EXPERTS / 2;
+            let mut sets = Vec::new();
+            for start in 0..2 {
+                let dec = load(&model, slots, true);
+                let resident = |d: &RustDecoder| -> Vec<Vec<usize>> {
+                    let shared = d.gpu_experts().unwrap();
+                    let p = shared.policy.lock().unwrap();
+                    (0..places.len()).map(|l| p.resident_experts(l)).collect()
+                };
+                let first = resident(&dec);
+                let got = decode(&dec, &model, &prompt, 40, Some(&want.tokens)).unwrap();
+                let worst = got.logits.iter().zip(&want.logits).map(|(g, w)| relative_difference(g, w).0).fold(0f32, f32::max);
+                let stats = dec.gpu_experts().unwrap().policy.lock().unwrap().stats();
+                eprintln!("{label} start {start}: moe layers {places:?}, worst {worst:.3e}, fills {}, promotions {}, resident at start {first:?}", stats.fills, stats.promotions);
+                if worst > 1e-3 { bad.push(format!("{label} start {start}: difference {worst:.2e}, {} fills", stats.fills)); }
+                sets.push((first, resident(&dec)));
+            }
+            if sets[0].1 != sets[1].0 { bad.push(format!("{label}: resident at the end {:?}, at the next start {:?}", sets[0].1, sets[1].0)); }
+            std::env::remove_var("FLLM_GPU_EXPERT_PROFILE");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        assert!(bad.is_empty(), "{bad:#?}");
+    }
+
+    #[test]
+
+fn filling_an_empty_slot_changes_no_answer() {
+        let _g = crate::gpu_expert_cache::test_lock();
+        let dir = scratch("fill-slot");
+        let gguf = build_gguf(&dir, Arch::Qwen3Moe, Encoding::F32, 0x5107u64.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        let model = GgufModel::load(gguf.to_str().unwrap(), 128, 1, 2).unwrap();
+        let prompt = [1i64, 5, 9, 3, 17, 40];
+        let want = decode(&RustDecoder::load(&model, "cpu").unwrap(), &model, &prompt, 40, None).unwrap();
+        let file = dir.join("profile.json");
+        std::env::set_var("FLLM_GPU_EXPERT_PROFILE", &file);
+        drop(load(&model, 6, true)); // writes a profile with the identity of the model
+        let mut v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        v["ranking"] = serde_json::json!([[0, 0], [1, 0]]);
+        std::fs::write(&file, v.to_string()).unwrap();
+        let dec = load(&model, 6, true);
+        let got = decode(&dec, &model, &prompt, 40, Some(&want.tokens)).unwrap();
+        let worst = got.logits.iter().zip(&want.logits).map(|(g, w)| relative_difference(g, w).0).fold(0f32, f32::max);
+        let stats = dec.gpu_experts().unwrap().policy.lock().unwrap().stats();
+        eprintln!("fill-slot: worst {worst:.3e}, {} fills, {} promotions", stats.fills, stats.promotions);
+        std::env::remove_var("FLLM_GPU_EXPERT_PROFILE");
+        assert!(stats.fills > 0 && worst < 1e-3, "difference {worst:.3e} after {} fills", stats.fills);
+    }
+
+    #[test]
+
+fn plan_and_pool_agree_on_the_number_of_slots() {
+        let _g = crate::gpu_expert_cache::test_lock();
+        let dir = scratch("plan-pool");
+        let gguf = build_gguf(&dir, Arch::Qwen3Moe, Encoding::F32, 7);
+        let model = GgufModel::load(gguf.to_str().unwrap(), 128, 1, 2).unwrap();
+        let mut bad = Vec::new();
+        for text in ["100%", "50%", "3M"] {
+            crate::gpu_expert_cache::configure(crate::gpu_expert_cache::parse_switch(text).unwrap());
+            let plan = crate::backend::memory::MemoryPlan::plan_for_device(&model, 4 << 30, 4 << 30, 1.0, None, 128, "cuda").unwrap();
+            let dec = load(&model, plan.expert_slots, false);
+            let pool = dec.gpu_experts().map_or(0, |s| s.policy.lock().unwrap().slot_count());
+            eprintln!("{text}: plan {} of {}, pool {pool}", plan.expert_slots, plan.expert_total);
+            if pool != plan.expert_slots { bad.push(format!("{text}: plan {}, pool {pool}", plan.expert_slots)); }
+        }
+        crate::gpu_expert_cache::configure(crate::gpu_expert_cache::Switch::Auto);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(bad.is_empty(), "{bad:#?}");
+    }
+
+    /// The device bytes a first upload of this projection keeps, read back from a fresh CPU
+    /// backend upload under the current probe mode. The promotion path must leave these bytes.
+    fn first_upload_bytes(backend: &CpuBackend, linear: &Linear) -> (crate::backend::QuantType, Vec<u8>, Vec<u8>) {
+        let raw = linear.packed_weights().map_or(bytewise_f32(&linear.weight.data), |(_, b)| b.to_vec());
+        let kind = crate::backend::QuantType::from_gguf_type_id(linear.packed_weights().map_or(0, |(k, _)| k));
+        let w = backend.upload_expert_weight("first-upload", &raw, kind, linear.rows, linear.cols, linear.bias.as_deref()).unwrap();
+        let mut stream = backend.create_stream().unwrap();
+        let mut bytes = vec![0u8; w.buffer.size];
+        stream.download(&mut bytes, &w.buffer).unwrap();
+        let bias: Vec<u8> = match &w.bias {
+            Some(b) => {
+                let mut v = vec![0u8; b.size];
+                stream.download(&mut v, b).unwrap();
+                v
+            }
+            None => Vec::new(),
+        };
+        (w.quant_type, bytes, bias)
+    }
+
+    fn bytewise_f32(data: &[f32]) -> Vec<u8> {
+        data.iter().flat_map(|v| v.to_le_bytes()).collect()
+    }
+
+    fn probe_mode(mode: u8) {
+        crate::backend::cpu::PROBE_MODE.store(mode, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Compare every occupied pool slot (gate, up, down and each bias) with a first upload of the
+    /// same expert. `backend` is a fresh CPU backend whose probe mode matches the load's.
+    fn slot_mismatches(dec: &RustDecoder, backend: &CpuBackend) -> Vec<String> {
+        let shared = dec.gpu_experts().unwrap();
+        let policy = shared.policy.lock().unwrap();
+        let pool = dec.expert_pool.lock().unwrap();
+        let Some(pool) = pool.as_ref() else { return vec!["no pool".to_string()] };
+        let mut stream = backend.create_stream().unwrap();
+        let mut bad = Vec::new();
+        for slot in 0..policy.slot_count() {
+            let Some(key) = policy.resident(slot) else { continue };
+            let layer = shared.layer_of_pos[key.layer];
+            let Ffn::Moe(m) = &dec.layers[layer].ffn else { continue };
+            let expert = &m.experts[key.expert];
+            let Some(cell) = pool.get(slot) else {
+                bad.push(format!("slot {slot}: missing cell"));
+                continue;
+            };
+            let parts: [(Option<&Linear>, &crate::backend::DeviceBuffer, &Option<crate::backend::DeviceBuffer>, &str); 3] = [
+                (expert.gate.as_ref(), cell.gate.as_ref().unwrap_or(&cell.up), &cell.gate_bias, "gate"),
+                (Some(&expert.up), &cell.up, &cell.up_bias, "up"),
+                (Some(&expert.down), &cell.down, &cell.down_bias, "down"),
+            ];
+            for (linear, buf, bias_buf, what) in parts {
+                let Some(linear) = linear else { continue };
+                let (kind, want, want_bias) = first_upload_bytes(backend, linear);
+                let mut have = vec![0u8; buf.size];
+                stream.download(&mut have, buf).unwrap();
+                if have.len() < want.len() || have[..want.len()] != want[..] {
+                    bad.push(format!("slot {slot} layer {layer} expert {} {what} ({kind:?}): {} of {} bytes differ", key.expert, have.iter().zip(want.iter()).filter(|(a, b)| a != b).count(), want.len()));
+                }
+                if let Some(dst) = bias_buf {
+                    let mut have_b = vec![0u8; dst.size];
+                    stream.download(&mut have_b, dst).unwrap();
+                    if have_b.len() < want_bias.len() || have_b[..want_bias.len()] != want_bias[..] {
+                        bad.push(format!("slot {slot} layer {layer} expert {} {what} bias: bytes differ", key.expert));
+                    }
+                } else if !want_bias.is_empty() {
+                    // A bias the first upload keeps must live in the slot.
+                    bad.push(format!("slot {slot} layer {layer} expert {} {what}: slot has no bias buffer", key.expert));
+                }
+            }
+        }
+        bad
+    }
+
+    /// A promoted expert carries the device layout, not the file layout. The CPU probe
+    /// backend stores F16 experts as BF16 (same size, different bytes and type), like a T4 stores
+    /// BF16 files as FP16. After every token of a randomised decode, every occupied slot is compared
+    /// byte for byte with a first upload of that expert; the control without promotions bounds
+    /// the BF16 rounding.
+    #[test]
+    fn a_promoted_expert_has_the_layout_of_the_device() {
+        use crate::backend::cpu::{CpuBackend, PROBE_F16_AS_BF16, PROBE_OFF};
+        let _g = crate::gpu_expert_cache::test_lock();
+        let dir = scratch("layout-device");
+        let gguf = build_gguf(&dir, Arch::Qwen3Moe, Encoding::F16, 0x5107u64.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        let model = GgufModel::load(gguf.to_str().unwrap(), 128, 1, 2).unwrap();
+        let prompt = [1i64, 5, 9, 3, 17, 40];
+        let want = decode(&RustDecoder::load(&model, "cpu").unwrap(), &model, &prompt, 60, None).unwrap();
+        let slots = model.config().layers * EXPERTS / 2;
+        let mut seen = Vec::new();
+        for (mode, adapt) in [(PROBE_OFF, false), (PROBE_OFF, true), (PROBE_F16_AS_BF16, false), (PROBE_F16_AS_BF16, true)] {
+            probe_mode(mode);
+            let dec = load(&model, slots, adapt);
+            let got = match decode(&dec, &model, &prompt, 60, Some(&want.tokens)) {
+                Ok(g) => g,
+                Err(e) => {
+                    let st = dec.gpu_experts().unwrap().policy.lock().unwrap().stats();
+                    eprintln!("mode {mode}, adapt {adapt}: ERROR {e}, {} promotions, {} fills", st.promotions, st.fills);
+                    seen.push((mode, adapt, f32::INFINITY, st.promotions));
+                    probe_mode(PROBE_OFF);
+                    continue;
+                }
+            };
+            let worst = got.logits.iter().zip(&want.logits).map(|(g, w)| relative_difference(g, w).0).fold(0f32, f32::max);
+            let st = dec.gpu_experts().unwrap().policy.lock().unwrap().stats();
+            eprintln!("mode {mode}, adapt {adapt}: worst {worst:.3e}, {} promotions, {} fills", st.promotions, st.fills);
+            seen.push((mode, adapt, worst, st.promotions));
+            let bad = slot_mismatches(&dec, &CpuBackend::new());
+            eprintln!("mode {mode}, adapt {adapt}: {} slot mismatches", bad.len());
+            for b in bad.iter().take(4) {
+                eprintln!("  {b}");
+            }
+            assert!(bad.is_empty(), "mode {mode} adapt {adapt}: {bad:?}");
+            probe_mode(PROBE_OFF);
+        }
+        crate::gpu_expert_cache::set_adapt_for_test(true);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(seen[2].2 < 0.1, "the control itself is wrong: {seen:?}");
+        // The byte comparison above is the exact assertion (every slot equals a first upload).
+        // The logit bound only has to stay far below the pre-fix divergence (close to 1.0):
+        // BF16 rounding on the tiny fixture moves the worst logit by up to a quarter.
+        assert!(seen[3].2 < 0.5, "promoted experts compute with wrong weights: {seen:?}");
+        assert!(seen.iter().filter(|s| s.1).all(|s| s.3 > 0), "nothing was promoted: {seen:?}");
+    }
+
+    /// Every format the CPU fixtures can build, with a probe device layout: F16 as BF16, and Q8_0
+    /// growing by one byte per row (a slot sized from the file bytes is then too small). After each
+    /// step of a random decode every occupied slot (gate, up, down, bias) must equal a first upload.
+    #[test]
+    fn promotions_match_first_upload_for_every_fixture_format() {
+        use crate::backend::cpu::{CpuBackend, PROBE_F16_AS_BF16, PROBE_OFF, PROBE_Q8_0_GROWS};
+        let _g = crate::gpu_expert_cache::test_lock();
+        let prompt = [1i64, 5, 9, 3, 17, 40];
+        // (label, encoding, probe mode) - IQ4_XS has no preset that writes it, so it is covered by
+        // the CUDA host-conversion tests instead (see `cuda_expert_conversion_tests`).
+        let cases: [(&str, Encoding, u8); 8] = [
+            ("fixture-f16", Encoding::F16, PROBE_F16_AS_BF16),
+            ("fixture-f32", Encoding::F32, PROBE_OFF),
+            ("fixture-q4_0", Encoding::Quant("q4_0"), PROBE_OFF),
+            ("fixture-q4_k_m", Encoding::Quant("q4_k_m"), PROBE_OFF),
+            ("fixture-q5_k_m", Encoding::Quant("q5_k_m"), PROBE_OFF),
+            ("fixture-q6_k", Encoding::Quant("q6_k"), PROBE_OFF),
+            ("fixture-q8_0", Encoding::Quant("q8_0"), PROBE_OFF),
+            ("fixture-q8_0-grows", Encoding::Quant("q8_0"), PROBE_Q8_0_GROWS),
+        ];
+        let mut bad = Vec::new();
+        for (label, encoding, mode) in cases {
+            let dir = scratch(label);
+            let gguf = build_gguf(&dir, Arch::Qwen3Moe, encoding, 0x5107u64.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+            let model = GgufModel::load(gguf.to_str().unwrap(), 128, 1, 2).unwrap();
+            let host = RustDecoder::load(&model, "cpu").unwrap();
+            let tokens = decode(&host, &model, &prompt, 40, None).unwrap().tokens;
+            probe_mode(mode);
+            let slots = model.config().layers * EXPERTS / 2;
+            // every expert resident and none moved
+            let want = decode(&load(&model, slots * 2, false), &model, &prompt, 40, Some(&tokens)).unwrap();
+            let mut dec = load(&model, slots, true);
+            exact_host_experts(&mut dec);
+            let got = match decode(&dec, &model, &prompt, 40, Some(&want.tokens)) {
+                Ok(g) => g,
+                Err(e) => {
+                    bad.push(format!("{label}: decode failed: {e}"));
+                    probe_mode(PROBE_OFF);
+                    let _ = std::fs::remove_dir_all(&dir);
+                    continue;
+                }
+            };
+            let worst = got.logits.iter().zip(&want.logits).map(|(g, w)| relative_difference(g, w).0).fold(0f32, f32::max);
+            let mismatches = slot_mismatches(&dec, &CpuBackend::new());
+            let stats = dec.gpu_experts().unwrap().policy.lock().unwrap().stats();
+            eprintln!("{label}: worst {worst:.3e}, {} promotions, {} slot mismatches", stats.promotions, mismatches.len());
+            for m in mismatches.iter().take(6) {
+                eprintln!("  {label}: {m}");
+            }
+            // Both sides compute the same products, so the place of an expert changes only the last bits. With F16
+            // as BF16 the card has other weights than the processor: a router tie can fall differently, and only
+            // the bytes are compared.
+            if mode != PROBE_F16_AS_BF16 && worst > 1e-3 {
+                bad.push(format!("{label}: worst difference {worst:.3e}"));
+            }
+            bad.extend(mismatches.iter().take(3).map(|m| format!("{label}: {m}")));
+            probe_mode(PROBE_OFF);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        crate::gpu_expert_cache::set_adapt_for_test(true);
+        assert!(bad.is_empty(), "{bad:#?}");
+    }
+
+    /// A layer that starts with no resident expert and a backend that stores F16 experts as F32:
+    /// the fast entry's kinds must be the device kinds. With the file kinds the grouped check reads
+    /// F16 sizes into F32 buffers and decode stops with an invalid tensor size error.
+    #[test]
+    fn a_layer_without_residents_uses_the_device_kinds() {
+        use crate::backend::cpu::{CpuBackend, PROBE_F16_AS_F32, PROBE_OFF};
+        let _g = crate::gpu_expert_cache::test_lock();
+        let dir = scratch("no-residents");
+        let gguf = build_gguf(&dir, Arch::Qwen3Moe, Encoding::F16, 0x5107u64.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        let model = GgufModel::load(gguf.to_str().unwrap(), 128, 1, 2).unwrap();
+        let prompt = [1i64, 5, 9, 3, 17, 40];
+        let want = decode(&RustDecoder::load(&model, "cpu").unwrap(), &model, &prompt, 40, None).unwrap();
+        // Seed a profile that names only two experts, so the six slots start mostly empty and the
+        // second layer starts with none of the profiled set resident beyond the even fill... slots
+        // total 6 over 8 experts: layer 0 keeps some, layer 1 may start empty depending on the fill;
+        // the assertion is on the kinds, not on the count.
+        probe_mode(PROBE_F16_AS_F32);
+        let dec = load(&model, 6, true);
+        match decode(&dec, &model, &prompt, 40, Some(&want.tokens)) {
+            Ok(got) => {
+                let worst = got.logits.iter().zip(&want.logits).map(|(g, w)| relative_difference(g, w).0).fold(0f32, f32::max);
+                eprintln!("no-residents: worst {worst:.3e}");
+                assert!(worst < 1e-2, "worst difference {worst:.3e}");
+            }
+            Err(e) => {
+                probe_mode(PROBE_OFF);
+                let _ = std::fs::remove_dir_all(&dir);
+                panic!("decode with F32 device experts failed: {e}");
+            }
+        }
+        let bad = slot_mismatches(&dec, &CpuBackend::new());
+        probe_mode(PROBE_OFF);
+        crate::gpu_expert_cache::set_adapt_for_test(true);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(bad.is_empty(), "slot mismatches: {bad:?}");
+    }
+
+    /// A promotion without source bytes is cancelled: it is counted, its expert is not named again, and nothing stays marked as
+    /// staged, so the cache adapts again as soon as the experts are no longer blocked.
+    #[test]
+    fn a_failed_stage_cancels_the_promotion() {
+        let _g = crate::gpu_expert_cache::test_lock();
+        let dir = scratch("stage-cancel");
+        let gguf = build_gguf(&dir, Arch::Qwen3Moe, Encoding::F32, 0x5107u64.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        let model = GgufModel::load(gguf.to_str().unwrap(), 128, 1, 2).unwrap();
+        let prompt = [1i64, 5, 9, 3, 17, 40];
+        let dec = load(&model, model.config().layers * EXPERTS / 2, true);
+        let mut stream = dec.backend.clone().unwrap().create_stream().unwrap();
+        let stats = || dec.gpu_experts().unwrap().policy.lock().unwrap().stats();
+        // decodes until `done` holds and no promotion is under way; the staging thread works at its own pace
+        let mut run_until = |done: &dyn Fn() -> bool| -> bool {
+            for _ in 0..60 {
+                decode(&dec, &model, &prompt, 12, None).unwrap();
+                for _ in 0..200 {
+                    dec.apply_staged_promotions(stream.as_mut()).unwrap();
+                    if dec.gpu_experts().unwrap().policy.lock().unwrap().staged_count() == 0 {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                assert_eq!(dec.gpu_experts().unwrap().policy.lock().unwrap().staged_count(), 0, "a promotion stays staged");
+                if done() {
+                    return true;
+                }
+            }
+            false
+        };
+        let sources = std::mem::take(&mut *dec.gpu_stage.sources.lock().unwrap());
+        let failed = stats().failures;
+        assert!(run_until(&|| stats().failures > failed), "no failed stage was counted");
+        *dec.gpu_stage.sources.lock().unwrap() = sources;
+        dec.gpu_experts().unwrap().policy.lock().unwrap().unblock_all();
+        let before = stats().promotions;
+        assert!(run_until(&|| stats().promotions > before), "no promotion after the sources are back");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A format the backend refuses for promotions leaves the layer unslotted (the whole-layer
+    /// path serves it), with a countable refusal, instead of promoting file bytes into slots.
+    #[test]
+    fn a_refused_format_is_not_slotted() {
+        use crate::backend::cpu::{PROBE_OFF, PROBE_Q8_0_GROWS};
+        let _g = crate::gpu_expert_cache::test_lock();
+        let dir = scratch("refused-format");
+        let gguf = build_gguf(&dir, Arch::Qwen3Moe, Encoding::F16, 0x5107u64.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        let model = GgufModel::load(gguf.to_str().unwrap(), 128, 1, 2).unwrap();
+        let prompt = [1i64, 5, 9, 3, 17, 40];
+        let want = decode(&RustDecoder::load(&model, "cpu").unwrap(), &model, &prompt, 10, None).unwrap();
+        probe_mode(PROBE_Q8_0_GROWS);
+        let dec = load(&model, model.config().layers * EXPERTS / 2, true);
+        let got = decode(&dec, &model, &prompt, 10, Some(&want.tokens)).unwrap();
+        probe_mode(PROBE_OFF);
+        let worst = got.logits.iter().zip(&want.logits).map(|(g, w)| relative_difference(g, w).0).fold(0f32, f32::max);
+        eprintln!("refused-format: worst {worst:.3e}, slotted {}", dec.gpu_experts().is_some());
+        crate::gpu_expert_cache::set_adapt_for_test(true);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(worst < 1e-2, "worst difference {worst:.3e}");
+    }
+
+    /// Load cost: `install_pool_slots` converts each distinct (format, rows, cols) projection
+    /// once (the cache), however many resident experts share it. The tiny model has 8 experts
+    /// (2 layers x 4) with 3 projections each at 2 shapes: at most 6 conversions for the pool
+    /// install, plus the slot-eligibility probe. Before the cache it was 6 per slot.
+    #[test]
+    fn load_converts_each_distinct_projection_once() {
+        use crate::backend::cpu::{PROBE_CONVERSIONS, PROBE_OFF};
+        let _g = crate::gpu_expert_cache::test_lock();
+        let dir = scratch("count-conversions");
+        let gguf = build_gguf(&dir, Arch::Qwen3Moe, Encoding::F16, 0x5107u64.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        let model = GgufModel::load(gguf.to_str().unwrap(), 128, 1, 2).unwrap();
+        probe_mode(PROBE_OFF);
+        PROBE_CONVERSIONS.store(0, std::sync::atomic::Ordering::Relaxed);
+        let dec = load(&model, model.config().layers * EXPERTS / 2, false);
+        let n = PROBE_CONVERSIONS.load(std::sync::atomic::Ordering::Relaxed);
+        // Distinct projections: gate/up (inter x hidden) and down (hidden x inter), one format.
+        // Bound: one per resident expert (4 slots x 3 = 12) plus one eligibility probe;
+        // the cache must do strictly fewer than the uncached 6-per-slot (24).
+        eprintln!("count-conversions: {n} host conversions at load for {} slots", model.config().layers * EXPERTS / 2);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(dec.gpu_experts().is_some(), "the probe model must slot");
+        assert!(n <= 13, "load did {n} host conversions; expected at most one per resident expert plus one probe");
+    }
+
+    /// A staged part larger than its slot cancels before the first byte: the victim stays
+    /// resident, the slot is not emptied, and the incoming expert is blocked permanently.
+    #[test]
+    fn an_oversize_part_cancels_with_the_victim_resident() {
+        let _g = crate::gpu_expert_cache::test_lock();
+        let dir = scratch("oversize-cancel");
+        let gguf = build_gguf(&dir, Arch::Qwen3Moe, Encoding::F32, 0x5107u64.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        let model = GgufModel::load(gguf.to_str().unwrap(), 128, 1, 2).unwrap();
+        let prompt = [1i64, 5, 9, 3, 17, 40];
+        let want = decode(&RustDecoder::load(&model, "cpu").unwrap(), &model, &prompt, 20, None).unwrap();
+        let dec = load(&model, model.config().layers * EXPERTS / 2, true);
+        let shared = dec.gpu_experts().unwrap();
+        let mut stream = dec.backend.clone().unwrap().create_stream().unwrap();
+        let (victim, missing) = {
+            let policy = shared.policy.lock().unwrap();
+            let victim = policy.resident(0).unwrap();
+            let missing: Vec<ExpertKey> = (0..EXPERTS).map(|expert| ExpertKey { layer: victim.layer, expert }).filter(|&k| policy.slot_of(k) == SlotOf::Missing).collect();
+            (victim, missing)
+        };
+        assert!(!missing.is_empty(), "the layer needs an expert without a slot");
+        let incoming = missing[0];
+        let promo = Promotion { incoming, incoming_bytes: 1, victim, victim_slot: 0, victim_bytes: 1, fill: false };
+        let mut parts = stage_parts(&dec.gpu_stage, promo).unwrap();
+        // Grow the up part beyond its slot: the size check must fire before any upload.
+        let grown = parts[1].bytes.len() + 4096;
+        parts[1].bytes.resize(grown, 0xA5);
+        let bytes: u64 = parts.iter().map(|p| p.bytes.len() as u64).sum();
+        dec.gpu_stage.done.lock().unwrap().push(StagedPromotion { promo, parts, bytes });
+        dec.apply_staged_promotions(stream.as_mut()).unwrap();
+        let policy = shared.policy.lock().unwrap();
+        assert_eq!(policy.slot_of(victim), SlotOf::Resident(0), "victim must stay resident");
+        assert_eq!(policy.slot_of(incoming), SlotOf::Missing);
+        assert!(policy.is_blocked(incoming), "oversize is permanent: the expert must be blocked");
+        assert_eq!(policy.stats().emptied, 0, "no slot may be emptied by a size check");
+        drop(policy);
+        let bad = slot_mismatches(&dec, &CpuBackend::new());
+        let got = decode(&dec, &model, &prompt, 20, Some(&want.tokens)).unwrap();
+        let worst = got.logits.iter().zip(&want.logits).map(|(g, w)| relative_difference(g, w).0).fold(0f32, f32::max);
+        crate::gpu_expert_cache::set_adapt_for_test(true);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(bad.is_empty() && worst < 1e-3, "difference {worst:.3e}, slots {bad:?}");
+    }
+
+    /// A slot that a failed upload emptied stays free for several rounds, because staging runs on its own thread. Two promotions into it can then
+    /// finish together: the second one has to see that the first took the slot, otherwise two experts read the same weights.
+    #[test]
+    fn two_fills_of_one_slot_in_a_batch_never_share_it() {
+        let _g = crate::gpu_expert_cache::test_lock();
+        let dir = scratch("two-fills");
+        let gguf = build_gguf(&dir, Arch::Qwen3Moe, Encoding::F32, 0x5107u64.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        let model = GgufModel::load(gguf.to_str().unwrap(), 128, 1, 2).unwrap();
+        let prompt = [1i64, 5, 9, 3, 17, 40];
+        let want = decode(&RustDecoder::load(&model, "cpu").unwrap(), &model, &prompt, 30, None).unwrap();
+        let dec = load(&model, model.config().layers * EXPERTS / 2, false);
+        let shared = dec.gpu_experts().unwrap();
+        let weights = dec.backend_weights.clone().unwrap();
+        let mut stream = dec.backend.clone().unwrap().create_stream().unwrap();
+        let promotion = |incoming: ExpertKey, victim: ExpertKey, fill: bool| Promotion { incoming, incoming_bytes: 1, victim, victim_slot: 0, victim_bytes: 1, fill };
+        let (victim, missing) = {
+            let mut policy = shared.policy.lock().unwrap();
+            let victim = policy.resident(0).unwrap();
+            let missing: Vec<ExpertKey> = (0..EXPERTS).map(|expert| ExpertKey { layer: victim.layer, expert }).filter(|&k| policy.slot_of(k) == SlotOf::Missing).collect();
+            policy.empty_slot(&promotion(missing[0], victim, false));
+            (victim, missing)
+        };
+        assert!(missing.len() >= 2, "the layer needs two experts without a slot");
+        dec.null_promotion_slot(stream.as_mut(), &weights, &shared, &promotion(missing[0], victim, false)).unwrap();
+        for &incoming in &missing[..2] {
+            let promo = promotion(incoming, incoming, true);
+            let parts = stage_parts(&dec.gpu_stage, promo).unwrap();
+            let bytes = parts.iter().map(|p| p.bytes.len() as u64).sum();
+            dec.gpu_stage.done.lock().unwrap().push(StagedPromotion { promo, parts, bytes });
+        }
+        dec.apply_staged_promotions(stream.as_mut()).unwrap();
+        let bad = slot_mismatches(&dec, &CpuBackend::new());
+        let got = decode(&dec, &model, &prompt, 30, Some(&want.tokens)).unwrap();
+        let worst = got.logits.iter().zip(&want.logits).map(|(g, w)| relative_difference(g, w).0).fold(0f32, f32::max);
+        crate::gpu_expert_cache::set_adapt_for_test(true);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(bad.is_empty() && worst < 1e-3, "difference {worst:.3e}, slots {bad:?}");
+        let policy = shared.policy.lock().unwrap();
+        assert_eq!(policy.slot_of(missing[0]), SlotOf::Resident(0));
+        assert_eq!(policy.slot_of(missing[1]), SlotOf::Missing);
+    }
+
+    /// A promotion whose UP or DOWN upload fails after the gate (or
+    /// gate+up) already landed must empty the slot: the victim is missing, the table entry
+    /// is null, and the next tokens still match the run without the cache (no silent wrong
+    /// numbers from a mixed expert). The CPU probe backend fails the Nth promotion upload.
+    #[test]
+    fn a_failed_upload_empties_the_slot_and_never_poisons_the_output() {
+        use crate::backend::cpu::{PROBE_FAIL_UPLOAD, PROBE_OFF, PROBE_UPLOAD_CALLS};
+        let _g = crate::gpu_expert_cache::test_lock();
+        for fail_at in [2u64, 3] {
+            let dir = scratch(&format!("fail-upload{fail_at}"));
+            let gguf = build_gguf(&dir, Arch::Qwen3Moe, Encoding::F32, 0x5107u64.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+            let model = GgufModel::load(gguf.to_str().unwrap(), 128, 1, 2).unwrap();
+            let prompt = [1i64, 5, 9, 3, 17, 40];
+            let want = decode(&RustDecoder::load(&model, "cpu").unwrap(), &model, &prompt, 30, None).unwrap();
+            probe_mode(PROBE_OFF);
+            let dec = load(&model, model.config().layers * EXPERTS / 2, true);
+            // Warm up so the stager has staged its first promotions, then arm the failure
+            // for the next promotion's `fail_at`-th upload and decode on with forced tokens.
+            decode(&dec, &model, &prompt, 8, Some(&want.tokens)).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            PROBE_UPLOAD_CALLS.store(0, std::sync::atomic::Ordering::Relaxed);
+            PROBE_FAIL_UPLOAD.store(fail_at, std::sync::atomic::Ordering::Relaxed);
+            let got = decode(&dec, &model, &prompt, 30, Some(&want.tokens)).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            let mut stream = dec.backend.clone().unwrap().create_stream().unwrap();
+            // Keep the probe armed while draining: the stager is asynchronous, so the
+            // failing promotion may only be applied here, after the decode above.
+            for _ in 0..40 {
+                let _ = dec.apply_staged_promotions(stream.as_mut());
+                if dec.gpu_experts().unwrap().policy.lock().unwrap().stats().emptied >= 1 {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            PROBE_FAIL_UPLOAD.store(0, std::sync::atomic::Ordering::Relaxed);
+            // And the tokens after the emptying still match the run without the cache.
+            let after = decode(&dec, &model, &prompt, 10, Some(&want.tokens)).unwrap();
+            let worst_after = after.logits.iter().zip(&want.logits).map(|(g, w)| relative_difference(g, w).0).fold(0f32, f32::max);
+            assert!(worst_after < 1e-3, "fail at upload {fail_at}: tokens after the emptying differ by {worst_after:.3e}");
+            for (i, (g, w)) in got.logits.iter().zip(&want.logits).enumerate() {
+                let (d, at) = relative_difference(g, w);
+                if d > 1e-3 {
+                    eprintln!("fail-upload{fail_at} step {i}: difference {d:.3e} at logit {at}");
+                }
+            }
+            let worst = got.logits.iter().zip(&want.logits).map(|(g, w)| relative_difference(g, w).0).fold(0f32, f32::max);
+            let stats = dec.gpu_experts().unwrap().policy.lock().unwrap().stats();
+            eprintln!("fail-upload{fail_at}: worst {worst:.3e}, emptied {}, failures {}, promotions {}", stats.emptied, stats.failures, stats.promotions);
+            crate::gpu_expert_cache::set_adapt_for_test(true);
+            let _ = std::fs::remove_dir_all(&dir);
+            {
+                let bad = slot_mismatches(&dec, &CpuBackend::new());
+                assert!(bad.is_empty(), "fail at upload {fail_at}: pool slots disagree with the policy: {bad:?}");
+            }
+            assert!(worst < 1e-3, "fail at upload {fail_at}: difference {worst:.3e} (a mixed expert computed silently)");
+            assert!(stats.emptied >= 1, "fail at upload {fail_at}: the promotion must empty its slot (emptied {})", stats.emptied);
         }
     }
 }

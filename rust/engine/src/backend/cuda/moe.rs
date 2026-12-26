@@ -35,6 +35,17 @@ extern "C" {
         num_local: c_int,
         block: c_int,
     ) -> c_int;
+    fn fllm_cuda_moe_align_masked(
+        st: *mut RawStream,
+        ids: *const i32,
+        mask: *const std::ffi::c_char,
+        sorted: *mut i32,
+        block_expert: *mut i32,
+        post: *mut i32,
+        pairs: c_int,
+        num_local: c_int,
+        block: c_int,
+    ) -> c_int;
     #[allow(clippy::too_many_arguments)]
     fn fllm_cuda_moe_grouped(
         st: *mut RawStream,
@@ -85,6 +96,10 @@ pub(super) fn moe_enabled() -> bool {
 }
 
 /// GGUF type ids of the device layouts the grouped GEMM decodes: F16, BF16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, IQ4_NL, MXFP4, Q4_K, Q5_K, Q6_K.
+/// The fLLM ranges are Q4Z32/64/128 (`0x8000_0010..=12`), Q8Z32/64/128 (`0x8000_0018..=1A`, the
+/// non-permuted 8-bit GPTQ formats), FP8 block (`0x8000_0021`) and the `Q4Z`-Marlin words
+/// (`0x8000_0110..=12`, group 32/64/128); permuted Q4ZP (`0x8000_0014..=16`) and Q8ZP
+/// (`0x8000_001C..=1E`) are not grouped kinds, and neither is the Q8_0 Marlin word (`0x80000028`).
 pub(super) fn grouped_kind(kind: u32) -> bool {
     matches!(
         kind,
@@ -169,6 +184,38 @@ pub(super) fn align(raw: *mut RawStream, ids: &DeviceBuffer, sort: &mut MoeSort,
             to_c(sort.pairs, "pairs")?,
             to_c(expert_offset, "expert offset")?,
             to_c(num_local, "local experts")?,
+            to_c(sort.block, "block")?,
+        )
+    })
+}
+
+
+/// The resident-mask sort on the device: ids are uploaded once (the decode path already holds them
+/// on the host), the mask byte upload is one small buffer, then the masked kernel groups the pairs
+/// by expert, dropping missing ones. No download of ids or weights happens here.
+pub(super) fn align_masked_host(stream: &mut CudaStream, ids_h: &[i32], resident_mask: &[bool], sort: &mut MoeSort) -> Result<(), BackendError> {
+    let local = resident_mask.len();
+    let (sorted, blocks, post) = crate::backend::moe::moe_sort_bytes(sort.pairs, local, sort.block);
+    if sort.sorted.size < sorted || sort.block_expert.size < blocks || sort.post.size < post {
+        return Err(invalid("moe_align_masked_host: buffers too small"));
+    }
+    let mut idb = stream.alloc(ids_h.len().max(1) * 4)?;
+    let id_bytes: Vec<u8> = ids_h.iter().flat_map(|v| v.to_le_bytes()).collect();
+    stream.upload(&mut idb, &id_bytes)?;
+    let mut maskb = stream.alloc(local.max(1))?;
+    let mask_bytes: Vec<u8> = resident_mask.iter().map(|&b| u8::from(b)).collect();
+    stream.upload(&mut maskb, &mask_bytes)?;
+    // SAFETY: sizes checked above; maskb holds `local` bytes with values 0/1.
+    check(unsafe {
+        fllm_cuda_moe_align_masked(
+            stream.raw,
+            dev_ptr(&idb)?.cast(),
+            dev_ptr(&maskb)?.cast(),
+            dev_ptr(&sort.sorted)?.cast(),
+            dev_ptr(&sort.block_expert)?.cast(),
+            dev_ptr(&sort.post)?.cast(),
+            to_c(sort.pairs, "pairs")?,
+            to_c(local, "local experts")?,
             to_c(sort.block, "block")?,
         )
     })

@@ -51,7 +51,6 @@ impl BlockPieces {
 }
 
 /// Copy a block inside host arrays.
-#[cfg(test)]
 pub(crate) fn host_copy(key: &mut [u16], value: &mut [u16], from: &BlockPieces, to: &BlockPieces) -> Result<(), String> {
     from.check_fits(key.len(), value.len())?;
     to.check_fits(key.len(), value.len())?;
@@ -94,6 +93,34 @@ pub(crate) fn host_import(key: &mut [u16], value: &mut [u16], block: &BlockPiece
         }
     }
     Ok(())
+}
+
+/// Pieces of `block` in a host pool with the full logical layout (used by
+/// the host-resident copy, whose geometry matches the host decoder arrays).
+pub(crate) fn host_pieces(
+    cfg: &crate::config::ModelConfig,
+    key_format: crate::kv_format::KvFormat,
+    value_format: crate::kv_format::KvFormat,
+    slots: usize,
+    block_size: usize,
+    block: usize,
+) -> Result<BlockPieces, String> {
+    let layout = crate::kv_geometry::KvPoolLayout::new(cfg, key_format, value_format, slots);
+    let mut out = BlockPieces { keys: Vec::new(), values: Vec::new() };
+    for layer in 0..cfg.kv_layers() {
+        for (pieces, format, dim, start) in [
+            (&mut out.keys, key_format, cfg.layer_head_dim(layer), layout.key_offsets[layer]),
+            (&mut out.values, value_format, cfg.layer_value_dim(layer), layout.value_offsets[layer]),
+        ] {
+            if cfg.layer_kv_source(layer).is_some() {
+                continue;
+            }
+            let kl = crate::kv_format::KvLayout::new(format, slots, cfg.layer_kv_heads(layer), dim);
+            let regions = kl.block_regions(block_size).ok_or("this KV format has blocks that are not whole words")?;
+            pieces.extend(regions.iter().map(|&(offset, per_block)| (start + offset + block * per_block, per_block)));
+        }
+    }
+    Ok(out)
 }
 
 /// The pieces of `block` in the device pools of `kv`.
