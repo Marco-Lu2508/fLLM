@@ -1028,7 +1028,7 @@ mod cancel_watch_tests {
         })
         .await;
         assert!(matches!(message, Ok(None)), "wait must wake on the pre-set cancel, got {message:?}");
-        assert!(stop_rx.borrow().clone(), "watch value must hold the cancel state");
+        assert!(*stop_rx.borrow(), "watch value must hold the cancel state");
         watcher.join().unwrap();
     }
 }

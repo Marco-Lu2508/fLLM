@@ -799,7 +799,17 @@ fn windows_attention_into(out: &mut [f32], q: &[f32], k: &[f32], v: &[f32], hidd
     // not possible across windows. Instead each job writes its head slice
     // of its window rows through a shared slice with disjoint ranges
     // checked by construction (rayon `join` tree over jobs).
-    fn run(jobs: &[(usize, usize)], spans: &[(usize, usize)], q: &[f32], k: &[f32], v: &[f32], out: &mut [f32], hidden: usize, dim: usize, scale: f32) {
+    struct AttnCtx<'a> {
+        spans: &'a [(usize, usize)],
+        q: &'a [f32],
+        k: &'a [f32],
+        v: &'a [f32],
+        hidden: usize,
+        dim: usize,
+        scale: f32,
+    }
+    fn run(jobs: &[(usize, usize)], ctx: &AttnCtx<'_>, out: &mut [f32]) {
+        let (spans, q, k, v, hidden, dim, scale) = (ctx.spans, ctx.q, ctx.k, ctx.v, ctx.hidden, ctx.dim, ctx.scale);
         if jobs.len() <= 1 {
             for &(wi, h) in jobs {
                 let (start, len) = spans[wi];
@@ -851,11 +861,11 @@ fn windows_attention_into(out: &mut [f32], q: &[f32], k: &[f32], v: &[f32], hidd
         let ptr = out.as_mut_ptr() as usize;
         let len_out = out.len();
         rayon::join(
-            || run(left, spans, q, k, v, unsafe { std::slice::from_raw_parts_mut(ptr as *mut f32, len_out) }, hidden, dim, scale),
-            || run(right, spans, q, k, v, unsafe { std::slice::from_raw_parts_mut(ptr as *mut f32, len_out) }, hidden, dim, scale),
+            || run(left, ctx, unsafe { std::slice::from_raw_parts_mut(ptr as *mut f32, len_out) }),
+            || run(right, ctx, unsafe { std::slice::from_raw_parts_mut(ptr as *mut f32, len_out) }),
         );
     }
-    run(&jobs, spans, q, k, v, out, hidden, dim, scale);
+    run(&jobs, &AttnCtx { spans, q, k, v, hidden, dim, scale }, out);
 }
 
 

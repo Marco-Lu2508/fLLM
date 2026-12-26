@@ -195,7 +195,7 @@ fn decode_audio_inner(bytes: &[u8], raw: Option<RawPcmFormat>, raw_declared: boo
             if raw_declared {
                 let fmt = raw.unwrap_or(RawPcmFormat { rate: SAMPLE_RATE, channels: 1, big_endian: false });
                 let frame_bytes = 2 * fmt.channels;
-                if bytes.len() % frame_bytes != 0 {
+                if !bytes.len().is_multiple_of(frame_bytes) {
                     return Err(format!("raw PCM length {} bytes is not a whole number of {}-channel frames", bytes.len(), fmt.channels));
                 }
                 let mut mono: Vec<f32> = Vec::with_capacity(bytes.len() / frame_bytes);
