@@ -3083,6 +3083,7 @@ mod realtime_tests {
     /// Test-only STT/TTS double. STT returns the scripted transcript; TTS
     /// speaks shaped PCM in 20 ms pieces and honours cancellation between
     /// pieces (counting cancelled jobs for the barge-in test).
+    #[allow(dead_code)]
     struct ScriptedVoice {
         transcript: Arc<std::sync::Mutex<String>>,
         sink: Arc<dyn api::realtime::WorkerSink>,
@@ -3428,8 +3429,8 @@ mod realtime_tests {
         .await;
         send_json(&mut ws, json!({"type": "response.create"})).await;
         // Wait until audio is playing; remember the response and item ids.
-        let mut first_response = String::new();
-        let mut first_item = String::new();
+        let mut first_response;
+        let mut first_item;
         let deadline = Instant::now() + Duration::from_secs(60);
         loop {
             assert!(Instant::now() < deadline, "answer never started playing");
@@ -4303,9 +4304,7 @@ mod realtime_tests {
             let v = next_event(&mut ws, Duration::from_secs(30)).await;
             match v["type"].as_str() {
                 Some("error") => saw_error = true,
-                Some("response.done") => {
-                    if v["response"]["status"] == "failed" { saw_failed_done = true; }
-                }
+                Some("response.done") if v["response"]["status"] == "failed" => saw_failed_done = true,
                 _ => {}
             }
             if saw_error && saw_failed_done { break; }
@@ -4350,7 +4349,7 @@ mod realtime_tests {
         .await;
         send_json(&mut ws, json!({"type": "conversation.item.create", "item": {"id": "m1", "type": "message", "role": "user", "content": [{"type": "input_text", "text": "Tell me a very long story please."}]}})).await;
         send_json(&mut ws, json!({"type": "response.create"})).await;
-        let mut old_response = String::new();
+        let mut old_response;
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             assert!(Instant::now() < deadline, "answer never started");

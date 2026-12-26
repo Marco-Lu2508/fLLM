@@ -114,6 +114,7 @@ impl TokenizerBundle {
     }
 
     /// Builds a bundle from raw GGUF-style tokenizer metadata (tests).
+    #[cfg(test)]
     pub(crate) fn from_metadata_for_test(metadata: &serde_json::Map<String, Value>) -> Result<Self, String> {
         Self::from_metadata(metadata)
     }

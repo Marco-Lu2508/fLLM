@@ -261,6 +261,7 @@ impl Drop for SessionGuard {
 
 // ---------- history rendering ----------
 
+#[cfg(test)]
 pub(crate) fn history_messages_for_test(history: &[ConversationItem], instructions: Option<&str>) -> Vec<Value> {
     history_messages(history, instructions)
 }
@@ -392,10 +393,12 @@ fn message_item_spans(history: &[ConversationItem]) -> Vec<usize> {
     spans
 }
 
+#[cfg(test)]
 pub(crate) fn drop_oldest_exchanges_for_test<F: Fn(&[Value]) -> bool>(messages: &mut Vec<Value>, fits: F) {
     drop_oldest_exchanges(messages, fits)
 }
 
+#[cfg(test)]
 fn drop_oldest_exchanges<F: Fn(&[Value]) -> bool>(messages: &mut Vec<Value>, fits: F) {
     let start = usize::from(messages.first().is_some_and(|m| m.get("role").and_then(|r| r.as_str()) == Some("system")));
     while messages.len() > start + 1 {
@@ -615,7 +618,7 @@ impl EngineLlm {
         let max_output_tokens = overrides.and_then(|o| o.max_output_tokens).or(cfg.max_output_tokens);
         let tools = overrides.and_then(|o| o.tools.clone()).unwrap_or_else(|| cfg.tools.clone());
         let tool_choice = overrides.and_then(|o| o.tool_choice.clone()).or_else(|| cfg.tool_choice.clone());
-        let mut messages = history_messages(history, instructions.as_deref());
+        let messages = history_messages(history, instructions.as_deref());
         if messages.is_empty() {
             return Err("the conversation has no text to answer yet".into());
         }
