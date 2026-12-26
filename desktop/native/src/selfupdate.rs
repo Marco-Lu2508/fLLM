@@ -380,7 +380,7 @@ pub fn apply_with(stage: &Path, install: &Path, exe_name: &str, from_version: &s
             let aside = PathBuf::from(format!("{}{OLD}.new", target.display()));
             let _ = std::fs::remove_file(&aside);
             if target.exists() {
-                let _ = std::fs::rename(&target, &aside);
+                let _ = std::fs::rename(target, &aside);
             }
             let _ = std::fs::rename(old, target);
             let _ = std::fs::remove_file(&aside);

@@ -2964,9 +2964,12 @@ async fn admin_exit_needs_this_machine_or_an_admin_key_and_fires_the_shutdown() 
     assert_eq!(open.post("/admin/exit", json!({})).await.status, StatusCode::OK, "local without keys: allowed");
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn tool_media_is_served_only_to_its_caller_and_never_guessed() {
     use base64::Engine;
+    // the cache folder is process-wide (FLLM_HOME): hold the shared test lock for the whole
+    // test so a sibling cache test cannot move it mid-flight
+    #[allow(clippy::await_holding_lock)]
     let _guard = crate::server::tool_media::test_lock().lock().unwrap_or_else(|e| e.into_inner());
     let dir = std::env::temp_dir().join(format!("fllm-media-route-test-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
