@@ -15978,6 +15978,19 @@ mod slot_pool_tests {
         dec
     }
 
+    /// The processor computes the routed experts with full-precision activations, like the stand-in for the card.
+    /// Where an expert runs, which depends on measured times, then no longer moves the result.
+    fn exact_host_experts(dec: &mut RustDecoder) {
+        for layer in &mut dec.layers {
+            let Ffn::Moe(moe) = &mut layer.ffn else { continue };
+            for expert in &mut moe.experts {
+                for linear in expert.gate.iter_mut().chain([&mut expert.up, &mut expert.down]) {
+                    linear.disable_fast_cpu();
+                }
+            }
+        }
+    }
+
     fn compare(arch: Arch, prompt: &[i64], label: &str) {
         let _g = crate::gpu_expert_cache::test_lock();
         let dir = scratch(label);
@@ -16394,9 +16407,10 @@ fn plan_and_pool_agree_on_the_number_of_slots() {
             let tokens = decode(&host, &model, &prompt, 40, None).unwrap().tokens;
             probe_mode(mode);
             let slots = model.config().layers * EXPERTS / 2;
-            // every expert resident and none moved: the same kernels, so a near tie of the router falls the same way on every processor
+            // every expert resident and none moved
             let want = decode(&load(&model, slots * 2, false), &model, &prompt, 40, Some(&tokens)).unwrap();
-            let dec = load(&model, slots, true);
+            let mut dec = load(&model, slots, true);
+            exact_host_experts(&mut dec);
             let got = match decode(&dec, &model, &prompt, 40, Some(&want.tokens)) {
                 Ok(g) => g,
                 Err(e) => {
@@ -16413,10 +16427,10 @@ fn plan_and_pool_agree_on_the_number_of_slots() {
             for m in mismatches.iter().take(6) {
                 eprintln!("  {label}: {m}");
             }
-            // The byte comparison is the assertion; the logit tolerance only bounds gross
-            // divergence per format (the tiny quantized models move logits by percent).
-            let tolerance = if mode == PROBE_F16_AS_BF16 { 0.5 } else { 0.1 };
-            if worst > tolerance {
+            // Both sides compute the same products, so the place of an expert changes only the last bits. With F16
+            // as BF16 the card has other weights than the processor: a router tie can fall differently, and only
+            // the bytes are compared.
+            if mode != PROBE_F16_AS_BF16 && worst > 1e-3 {
                 bad.push(format!("{label}: worst difference {worst:.3e}"));
             }
             bad.extend(mismatches.iter().take(3).map(|m| format!("{label}: {m}")));
