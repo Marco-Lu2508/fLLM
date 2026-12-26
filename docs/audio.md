@@ -159,7 +159,7 @@ worker queue and admission semaphore as chat completions, under a
 per-session prefix salt. The second turn's prompt extends the first, so
 the prefix cache reuses all but the new tail (the route test
 `text_session_two_turns_and_prefix_reuse` proves the conversation
-continues; the scheduler's `cached_prompt_tokens` counter is the measure).
+continues over two turns on the same salt).
 Instructions, tools and tool results, `temperature` and
 `max_output_tokens` from the session config are honoured. A guess-early
 turn is submitted without a caller and without request counting, so a

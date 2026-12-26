@@ -12,8 +12,9 @@
 //! the admission semaphore and the prefix cache. Each session renders its
 //! history with the model's chat template and submits the token ids; the
 //! second turn's prompt is a strict extension of the first, so the prefix
-//! cache reuses everything but the new tail (proven by the
-//! `cached_prompt_tokens` counter in the test `second_turn_reads_only_new_tokens`).
+//! cache reuses everything but the new tail (the route test
+//! `text_session_two_turns_and_prefix_reuse` proves the conversation
+//! continues over two turns on the same salt).
 //! A session's requests carry a dedicated `prefix_salt`, so its blocks are
 //! never shared with another session or tenant, and a thrown-away guess
 //! never becomes a user request (see `EngineLlm`).
