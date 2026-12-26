@@ -66,55 +66,6 @@ pub(crate) fn sigmoid(values: &mut [f32]) {
     }
 }
 
-/// Scores of one query tile against one key tile: `queries` and `keys` hold `count_q` and
-/// `count_k` rows of `row_dim` values, of which the first `head_dim` starting at `offset`
-/// take part. Returns `count_q x count_k` dot products scaled by `scale`, computed with the
-/// engine's blocked float kernels (kind 0) instead of one scalar dot per pair: the F32
-/// weights are the gathered head slices and the activations the query rows, so the result
-/// is the same products with a different addition order only. A head slice that is the
-/// whole row (`head_dim == row_dim`) needs no gather.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn scores_blocked(queries: &[f32], keys: &[f32], row_dim: usize, head_dim: usize, count_q: usize, offset: usize, count_k: usize, scale: f32) -> Vec<f32> {
-    let gather = |rows: &[f32], count: usize| -> Vec<f32> {
-        if head_dim == row_dim {
-            let have = (rows.len() / row_dim).min(count);
-            return rows[..have * row_dim].to_vec();
-        }
-        let mut out = Vec::with_capacity(count * head_dim);
-        for r in 0..count {
-            let lo = r * row_dim + offset;
-            if lo + head_dim > rows.len() {
-                break;
-            }
-            out.extend_from_slice(&rows[lo..lo + head_dim]);
-        }
-        out
-    };
-    let q = gather(queries, count_q);
-    let k = gather(keys, count_k);
-    // SAFETY: the gathered keys are f32 values; the blocked kernel reads them as kind-0
-    // (f32) weights, exactly the layout `Linear::forward_untransformed` passes for an
-    // unpacked projection.
-    let k_bytes = unsafe { std::slice::from_raw_parts(k.as_ptr().cast::<u8>(), k.len() * 4) };
-    match crate::cpu_float::linear(k_bytes, 0, &q, count_k, head_dim, None) {
-        Some(mut out) => {
-            for v in out.iter_mut() {
-                *v *= scale;
-            }
-            out
-        }
-        None => {
-            let mut fallback = vec![0.0f32; count_q * count_k];
-            for i in 0..count_q {
-                for j in 0..count_k {
-                    fallback[i * count_k + j] = crate::compute::dot(&q[i * head_dim..(i + 1) * head_dim], &k[j * head_dim..(j + 1) * head_dim]) * scale;
-                }
-            }
-            fallback
-        }
-    }
-}
-
 /// Tanh-form GELU over a whole buffer: the argument `0.7978846 * (x + 0.044715 x^3)` goes
 /// through the vector exponential (`exp_shifted` at 0, clamped at -80 like its scalar
 /// tail) as `tanh(z) = 1 - 2 / (1 + exp(2z))` for z >= 0 and the odd mirror below, so the
