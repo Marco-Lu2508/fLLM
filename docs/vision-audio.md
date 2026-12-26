@@ -17,8 +17,8 @@ and [`docs/audio.md`](audio.md) for the separate `fllm-audio` crate.
 | Qwen2-VL | `qwen2_vl` | image, video | logits of every position, relative error 6e-7, same arg-max; served chat |
 | Qwen2.5-VL | `qwen2_5_vl` | image, video | as above (window attention, SwiGLU tower, RMSNorm) |
 | Qwen3-VL | `qwen3_vl`, `qwen3_vl_moe` (tower) | image, video (per-frame, time stamps) | as above (learned position embeddings, DeepStack, interleaved M-RoPE); the MoE text decoder is not part of this check |
-| Qwen3.5 / Qwen3.6 | `qwen3_5`, `qwen3_5_moe` (tower) | image, video (per-frame, time stamps) | tiny random checkpoint, logits relative error 5e-6; real Qwen3.5-0.8B tower embeddings against transformers 1e-2 relative (F16 mmproj storage), served answers on 20 pictures checked by eye |
-| Qwen3.8-Flash-Next | `qwen4_exp` | image, video (per-frame, time stamps) | real tower weights only (the full model does not fit here): the unsloth mmproj tower runs through the mmproj loader; no full-model logit check |
+| Qwen3.5 / Qwen3.6 | `qwen3_5`, `qwen3_5_moe` (tower) | image, video (per-frame, time stamps) | tiny random checkpoint, logits relative error 5e-6; real Qwen3.5-0.8B tower embeddings against transformers: rms 5e-4 of the embedding scale through the F16 mmproj (stage by stage: patch stage exact to 5e-6, blocks 0-4 within 5e-3, late blocks grow with their activation scale); greedy answers on 24 picture prompts plus video, two pictures, an earlier-turn picture, a very wide and a very small picture against the FP32 reference, every remaining difference at a token whose reference margin is below 0.1 |
+| Qwen3.8-Flash-Next | `qwen4_exp` | image, video (per-frame, time stamps) | real tower weights only (the full model does not fit here): embeddings through the mmproj loader match the transformers tower (`Qwen4ExpVisionModel`, strict load) at rms 4e-5 of the embedding scale; no full-model logit check |
 | SmolVLM / Idefics3 | llama.cpp `mmproj` file (`--mmproj`) | image | migrated to the same interface; only unit tests and the type checker ran in this change (no test model offline) |
 
 What "verified" means: `scripts/verify_multimodal.py` builds a tiny random checkpoint with
@@ -29,11 +29,20 @@ everywhere. Negative controls in the same script
 make sure the result depends on the image, on the M-RoPE positions and, for Qwen3-VL, on the
 DeepStack features. `--generate` also compares a greedy chat continuation served by the real server.
 For Qwen3.5 a real checkpoint was downloaded: the tower embeddings of Qwen3.5-0.8B match
-transformers to about 1e-2 relative through the F16 mmproj file (the storage rounding of F16), and
-the converted Q8_0 model answers picture questions sensibly on all routes below. Greedy text
-against the BF16 reference walks off early on near ties, which is the expected distance between
-BF16 and Q8_0, not a picture error. Qwen3.8-Flash-Next is far too large for this machine: only its
-tower weights were compared, through the mmproj loader.
+transformers to an rms of 5e-4 of the embedding scale through the F16 mmproj file. The
+difference is not the F16 storage (BF16 weights in the normal range are stored in FP16
+without a change) and not the patch stage, which is exact to 5e-6: blocks 0 to 4 stay
+within 5e-3 and the late blocks grow with their activation scale (values up to about
+2400), which is panel rounding accumulating, not a wrong stage. A position-table
+transpose with the wrong stride hid behind the same symptom and is fixed. The converted
+Q8_0 model answers picture questions sensibly on all routes below. Greedy text against
+the FP32 reference was compared token by token under teacher forcing: the engine's
+probability of the reference token is within a few hundredths of the reference at every
+first differing token, and each such token has a reference margin below 0.1, so the
+walk-offs are near ties (transformers BF16 itself is 0.10 to 0.48 in log-probability
+from its own FP32 on these prompts). Qwen3.8-Flash-Next is far too large for this
+machine: only its tower weights were compared, through the mmproj loader, at rms 4e-5
+of the embedding scale against `Qwen4ExpVisionModel` with a strict load.
 
 ## Using it
 

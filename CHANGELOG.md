@@ -15,8 +15,13 @@ behaviour between versions).
   reports `vision` and `video`. Picture prompts join the prefix cache keyed by the picture
   content, so a second question about the same picture reuses its blocks and its recurrent state
   and a different picture never does; speculation stays on. Checked against transformers (tiny
-  checkpoint logits to 5e-6 relative; the real Qwen3.5-0.8B tower to 1e-2 through the F16 mmproj;
-  Flash-Next tower only, the full model does not fit here). See [docs/vision-audio.md](docs/vision-audio.md).
+  checkpoint logits to 5e-6 relative; the real Qwen3.5-0.8B tower embeddings to an rms of 5e-4 of
+  the embedding scale through the F16 mmproj, the patch stage exact to 5e-6; Flash-Next tower
+  embeddings to 4e-5 of the scale against `Qwen4ExpVisionModel` with a strict load, the full
+  model does not fit here). Greedy answers on 24 picture prompts plus video, two pictures, an
+  earlier-turn picture, a very wide and a very small picture were compared under teacher
+  forcing: every remaining difference sits at a token whose reference margin is below 0.1.
+  See [docs/vision-audio.md](docs/vision-audio.md).
 - **MCP tool results with pictures, sound and files:** a binary block of a tool answer is kept in the media cache
   (`/tool-media/<sha256>.<ext>`, only for the caller that stored it) instead of the text `[image]`. The chat draws
   the picture (scaled, click for full size, *Save*), shows sound and other files by name and size with a download,
