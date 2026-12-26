@@ -308,6 +308,7 @@ impl RustDecoder {
             chunk: layer.chunk,
             sinks: None,
             alibi_slopes: dev_weights.alibi.clone(),
+        prefix_unresident: false,
         };
         let read_layer = crate::kv_geometry::KvPoolLayout::owner(cfg, i) - self.kv_base();
         stream.attention_paged(&mut attn, &q, dev_kv, tables, lengths, read_layer, &params).map_err(err)?;

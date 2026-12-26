@@ -34,6 +34,81 @@ pub async fn fetch_logs(base: String) -> Result<Logs, String> {
         .and_then(|v| serde_json::from_value(v).map_err(|e| e.to_string()))
 }
 
+/// The finished diagnostics bundle, from the one builder: when the server runs, its
+/// `GET /admin/diagnostics` text (shown and saved exactly as built); when it does not, the
+/// engine binary the app already knows how to find (`sidecar::locate`: `FLLM_RS`, beside
+/// the app, then the PATH) prints one with `fllm-rs doctor --bundle --print`. The app never
+/// builds or redacts a bundle of its own.
+pub async fn build_diagnostics(base: String) -> Result<String, String> {
+    let url = base.trim_end_matches('/');
+    // The server's finished bundle: text/plain, built server-side by `diagnostics`.
+    match fetch_text(url, "/admin/diagnostics").await {
+        Ok(text) if !text.trim().is_empty() => return Ok(text),
+        _ => {}
+    }
+    // No server (or no admin route): ask the engine binary beside the app.
+    let Some(binary) = crate::sidecar::locate() else {
+        return Err("no running server answered, and no fllm-rs binary was found beside the app (set FLLM_RS to point at one)".into());
+    };
+    let shown = binary.display().to_string();
+    let shown_path = binary.clone();
+    let url_arg = url.to_owned();
+    let output = tokio::task::spawn_blocking(move || {
+        std::process::Command::new(&shown_path)
+            .args(["doctor", "--bundle", "--print", "--url", &url_arg])
+            .output()
+            .map_err(|e| format!("cannot run {}: {e}", binary.display()))
+    })
+    .await
+    .map_err(|e| format!("the bundle run was interrupted: {e}"))??;
+    let text = String::from_utf8_lossy(&output.stdout).into_owned();
+    if text.trim().is_empty() {
+        return Err(format!(
+            "{} doctor --bundle --print printed nothing ({})",
+            shown,
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    Ok(text)
+}
+
+/// `GET <base><path>` as text (the diagnostics route answers text/plain).
+async fn fetch_text(base: &str, path: &str) -> Result<String, String> {
+    let client = reqwest::Client::builder().timeout(std::time::Duration::from_secs(15)).build().map_err(|e| e.to_string())?;
+    let resp = client.get(format!("{base}{path}")).send().await.map_err(|e| e.to_string())?;
+    if !resp.status().is_success() {
+        return Err(format!("{path} answered {}", resp.status()));
+    }
+    resp.text().await.map_err(|e| e.to_string())
+}
+
+/// Save the bundle to the downloads folder; returns the path written.
+pub fn save_bundle_to_downloads(bundle: &str) -> Result<std::path::PathBuf, String> {
+    let dir = dirs::download_dir().or_else(dirs::home_dir).unwrap_or_else(|| std::path::PathBuf::from("."));
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+    let (y, mo, d, h, mi, s) = civil(now.max(0) as u64);
+    let path = dir.join(format!("fllm-diagnostics-{y:04}{mo:02}{d:02}-{h:02}{mi:02}{s:02}.txt"));
+    std::fs::write(&path, bundle).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+    Ok(path)
+}
+
+fn civil(t: u64) -> (u64, u64, u64, u64, u64, u64) {
+    let days = t / 86_400;
+    let secs = t % 86_400;
+    let (h, mi, s) = (secs / 3600, (secs % 3600) / 60, secs % 60);
+    let z = days as i64 + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    (y as u64, m, d, h, mi, s)
+}
+
 /// The line under the title of the Logs card (`shell.html`).
 pub const LOGS_HELP: &str = "The latest messages of the server. Useful when something does not work; copy them into a bug report.";
 
@@ -51,6 +126,10 @@ pub fn logs_card<'a>(t: Tokens, body: &'a str) -> Element<'a, Message> {
                 .style(crate::app::starter_style(t)),
             button(text("Copy").size(12))
                 .on_press(Message::CopyText(body.to_string()))
+                .padding([5, 10])
+                .style(crate::app::starter_style(t)),
+            button(text("Save diagnostics").size(12))
+                .on_press(Message::SaveDiagnostics)
                 .padding([5, 10])
                 .style(crate::app::starter_style(t)),
         ]

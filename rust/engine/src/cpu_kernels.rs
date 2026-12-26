@@ -388,6 +388,8 @@ thread_local! {
 pub struct BatchInvariant(std::marker::PhantomData<*const ()>);
 
 impl BatchInvariant {
+    /// Whether this thread (or the thread handing work to the pool) asked the CPU kernels to pick the batch-invariant
+    /// variants (`FLLM_BATCH_INVARIANT=1`, or a live [`BatchInvariant`] guard of this thread).
     pub fn enter() -> Self {
         BATCH_INVARIANT.with(|c| c.set(c.get() + 1));
         Self(std::marker::PhantomData)

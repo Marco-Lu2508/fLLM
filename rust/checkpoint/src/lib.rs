@@ -2,6 +2,7 @@
 mod bert;
 mod bitnet_packed;
 mod classic;
+mod diffusion_lm;
 mod convert;
 mod dequant;
 mod dequant_bits;

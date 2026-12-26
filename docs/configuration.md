@@ -42,6 +42,7 @@ local Hub cache.
 
 | Flag | Value | Default | Meaning |
 | --- | --- | --- | --- |
+| `--kv-resident` | `off`, `auto`, tokens | `off` | keep the complete KV cache in host memory and only this many tokens per layer on the card; for models whose layers all use a sliding window or chunks, see [kv-resident.md](kv-resident.md). `auto` stays off for now |
 | `--kv-cache-type`, `--kv-cache-dtype` | string (lowercased) | `f16` | KV cache format of keys and values: `f16` (`auto`), `bf16`, `fp8_e4m3` (`fp8`), `fp8_e5m2`, `int8`, `q8_0`, `q5_0`, `q5_1`, `q4_0`, `q4_1`, `iq4_nl`, `nvfp4` (experimental), `f32`; see [KV cache formats](gpu-backends.md#kv-cache-formats) |
 | `--cache-type-k`, `--cache-type-v` | string (lowercased) | the common type | Format of the keys / of the values alone, like llama.cpp (`-ctk`, `-ctv`); overrides `--kv-cache-type` for that half |
 | `--speculative-lookup`, `--speculative`, `-sp` | integer | `0` | Prompt-lookup speculative decoding; `0` disables it |

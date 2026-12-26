@@ -1400,6 +1400,7 @@ impl DSpineEngine {
                         chunk: None,
                         sinks: None,
                         alibi_slopes: None,
+                    prefix_unresident: false,
                     };
 
                     let mut q_buf = scratch.acquire(t_block * q_dim * 4).map_err(err)?;

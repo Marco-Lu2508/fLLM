@@ -228,10 +228,14 @@ mmvq_x_kernel(const uint8_t *__restrict__ W, const int8_t *__restrict__ Xq, cons
     if (wtab) {
         const int slot = blockIdx.y;
         const int e = ids[slot];
+        Y += (size_t)slot * rows;
+        if (e < 0 || !wtab[e]) {
+            if (threadIdx.x == 0) for (int r = 0; r < rows; r++) Y[r] = 0.f;
+            return;
+        }
         W = wtab[e];
         Xq += (size_t)(slot / xdiv) * cols;
         Xs += (size_t)(slot / xdiv) * (cols >> 5);
-        Y += (size_t)slot * rows;
         if (btab) bias = btab[e];
         if (w_scales) ws = w_scales[e];
     }
@@ -394,6 +398,11 @@ mmvq_x_glu_kernel(const uint8_t *const *wtab_g, const uint8_t *const *wtab_u, co
     __shared__ int s_xsum[256];
     const int slot = blockIdx.y;
     const int e = ids[slot];
+    float *Y0 = Y + (size_t)slot * rows;
+    if (e < 0 || !wtab_g[e] || !wtab_u[e]) {
+        if (threadIdx.x == 0) for (int r = 0; r < rows; r++) Y0[r] = 0.f;
+        return;
+    }
     const uint8_t *Wg = wtab_g[e], *Wu = wtab_u[e];
     const float *bg = btab_g ? btab_g[e] : nullptr;
     const float *bu = btab_u ? btab_u[e] : nullptr;

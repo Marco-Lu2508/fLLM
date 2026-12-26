@@ -206,6 +206,60 @@ int fllm_moe_align_launch(cudaStream_t s, const int32_t *ids, int32_t *sorted, i
     return fllm_check_launch("moe_align");
 }
 
+// Resident-mask sort (one block): pairs grouped by expert, pairs whose expert is missing
+// (mask[e] == 0) dropped exactly like experts outside the local range. The mask is one byte per
+// expert (any nonzero value counts as resident).
+__global__ void moe_align_masked_kernel(const int32_t *__restrict__ ids, const signed char *__restrict__ mask,
+                                        int32_t *__restrict__ sorted, int32_t *__restrict__ block_expert,
+                                        int32_t *__restrict__ num_post, int pairs, int num_local, int block,
+                                        int max_padded) {
+    extern __shared__ int moe_align_masked_smem[];
+    int *cnt = moe_align_masked_smem;               // [num_local]
+    int *start = cnt + num_local;                   // [num_local + 1]
+    int *cur = start + num_local + 1;               // [num_local]
+    for (int e = threadIdx.x; e < num_local; e += blockDim.x) {
+        cnt[e] = 0;
+        cur[e] = 0;
+    }
+    __syncthreads();
+    for (int p = threadIdx.x; p < pairs; p += blockDim.x) {
+        const int e = ids[p];
+        if ((unsigned)e < (unsigned)num_local && mask[e] != 0) atomicAdd(&cnt[e], 1);
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        int acc = 0;
+        for (int e = 0; e < num_local; e++) {
+            start[e] = acc;
+            acc += ((cnt[e] + block - 1) / block) * block;
+        }
+        start[num_local] = acc;
+        num_post[0] = acc;
+    }
+    __syncthreads();
+    const int max_blocks = max_padded / block;
+    for (int i = threadIdx.x; i < max_padded; i += blockDim.x) sorted[i] = pairs;
+    for (int b = threadIdx.x; b < max_blocks; b += blockDim.x) block_expert[b] = -1;
+    __syncthreads();
+    for (int e = threadIdx.x; e < num_local; e += blockDim.x)
+        for (int b = start[e] / block; b < start[e + 1] / block; b++) block_expert[b] = e;
+    for (int p = threadIdx.x; p < pairs; p += blockDim.x) {
+        const int e = ids[p];
+        if ((unsigned)e < (unsigned)num_local && mask[e] != 0) sorted[start[e] + atomicAdd(&cur[e], 1)] = p;
+    }
+}
+
+int fllm_moe_align_masked_launch(cudaStream_t s, const int32_t *ids, const signed char *mask, int32_t *sorted,
+                                 int32_t *block_expert, int32_t *num_post, int pairs, int num_local, int block) {
+    if (pairs <= 0) return 0;
+    if (!mask || num_local < 1 || block < 1) return fllm_set_error("moe_align_masked: invalid mask or expert count");
+    const size_t smem = (size_t)(3 * num_local + 1) * sizeof(int);
+    if (smem > 48 * 1024) return fllm_set_error("moe_align_masked: too many experts");
+    const int max_padded = (int)((((size_t)pairs + (size_t)num_local * (block - 1)) + block - 1) / block * block);
+    moe_align_masked_kernel<<<1, 1024, smem, s>>>(ids, mask, sorted, block_expert, num_post, pairs, num_local, block, max_padded);
+    return fllm_check_launch("moe_align_masked");
+}
+
 // ---------------------------------------------------------------------------------------------
 // Grouped GEMM over the experts (tensor cores, FP16 inputs, FP32 accumulation). Same scheme as tc_gemm.cu: the weight tile of the
 // block is decoded straight into shared memory, the activation tile is converted from FP32, mma.sync m16n8k16. The block takes one
@@ -557,6 +611,7 @@ moe_tc_kernel(const uint8_t *const *__restrict__ wtab, const uint8_t *const *__r
     const float *srow[T::APT];  // FP8B: the tile scales (128 x 128 tiles) of the row, behind the codes of the expert matrix
     {
         const uint8_t *Wg = wtab[e];
+        if (!Wg) return;
         const uint8_t *Wu = GLU ? wtab2[e] : nullptr;
 #pragma unroll
         for (int i = 0; i < T::APT; i++) {
@@ -851,7 +906,9 @@ moe_qs_q4k_kernel(const uint8_t *const *__restrict__ wtab, const uint8_t *const 
     if (row_base >= rows) return;
 
     const bool use_nt1 = NT > 1 && (sub_sorted[8] < pairs);
-    const uint8_t *Wg = wtab[e], *Wu = GLU ? wtab2[e] : nullptr;
+    const uint8_t *Wg = wtab[e];
+    if (!Wg) return;
+    const uint8_t *Wu = GLU ? wtab2[e] : nullptr;
     const uint8_t *rpg[R], *rpu[GLU ? R : 1];
 #pragma unroll
     for (int r = 0; r < R; r++) {
@@ -1021,6 +1078,7 @@ moe_qs_q6k_kernel(const uint8_t *const *__restrict__ wtab, const uint8_t *const 
     const size_t rowb = (size_t)nsb * 224;
     const int row_base = (blockIdx.x * W + warp) * (8 * R);
     const uint8_t *Wg = wtab[e];
+    if (!Wg || (GLU && !wtab2[e])) return;
     const uint8_t *Wu = GLU ? wtab2[e] : nullptr;
     const uint8_t *rpg[R], *rpu[R];
 #pragma unroll

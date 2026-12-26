@@ -75,6 +75,8 @@ mod learn_server;
 mod learn_window;
 #[path = "learncards_window.rs"]
 mod learncards_window;
+#[path = "diagnostics_window.rs"]
+mod diagnostics_window;
 #[path = "logs_window.rs"]
 mod logs_window;
 #[path = "look_window.rs"]

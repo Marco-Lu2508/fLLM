@@ -83,6 +83,7 @@ pub struct Metrics {
     kv_total: AtomicU64,
     errors: [AtomicU64; 600],
     rate_buckets: [AtomicU64; 10],
+    prompt_rate_buckets: [AtomicU64; 10],
     first_token: Histogram,
     duration: Histogram,
     queue_time: Histogram,
@@ -94,6 +95,10 @@ pub struct Metrics {
     queue_wait: Histogram,
     preemptions: AtomicU64,
     timeouts: AtomicU64,
+    kv_resident_hits: AtomicU64,
+    kv_resident_misses: AtomicU64,
+    kv_resident_bytes: AtomicU64,
+    kv_resident_evictions: AtomicU64,
 }
 impl Default for Metrics {
     fn default() -> Self {
@@ -125,6 +130,7 @@ impl Metrics {
             kv_total: AtomicU64::new(0),
             errors: std::array::from_fn(|_| AtomicU64::new(0)),
             rate_buckets: std::array::from_fn(|_| AtomicU64::new(0)),
+            prompt_rate_buckets: std::array::from_fn(|_| AtomicU64::new(0)),
             first_token: Histogram::new(),
             duration: Histogram::new(),
             queue_time: Histogram::new(),
@@ -136,6 +142,10 @@ impl Metrics {
             queue_wait: Histogram::new(),
             preemptions: AtomicU64::new(0),
             timeouts: AtomicU64::new(0),
+            kv_resident_hits: AtomicU64::new(0),
+            kv_resident_misses: AtomicU64::new(0),
+            kv_resident_bytes: AtomicU64::new(0),
+            kv_resident_evictions: AtomicU64::new(0),
         }
     }
     /// The `model_name` label of the `vllm:*` series.
@@ -148,6 +158,42 @@ impl Metrics {
     }
     pub fn prompt_tokens(&self, n: usize) {
         self.prompt_tokens.fetch_add(n as u64, Relaxed);
+        self.add_to_rate_buckets(&self.prompt_rate_buckets, n as u64);
+    }
+    fn add_to_rate_buckets(&self, buckets: &[AtomicU64; 10], n: u64) {
+        // One atomic word holds a seconds-since-start stamp and its token count.
+        let second = self.started.elapsed().as_secs();
+        let stamp = (second + 1) << 32;
+        let bucket = &buckets[second as usize % 10];
+        #[allow(deprecated)] // renamed to try_update in newer toolchains
+        let _ = bucket.fetch_update(Relaxed, Relaxed, |old| {
+            Some(if old & !0xffff_ffff == stamp {
+                stamp | (old as u32).saturating_add(n as u32) as u64
+            } else {
+                stamp | n
+            })
+        });
+    }
+    fn rate_from_buckets(&self, buckets: &[AtomicU64; 10]) -> f64 {
+        let now = self.started.elapsed();
+        let second = now.as_secs();
+        let tokens: u64 = buckets
+            .iter()
+            .map(|bucket| {
+                let word = bucket.load(Relaxed);
+                let stamp = word >> 32;
+                if stamp > second.saturating_sub(9) && stamp <= second + 1 {
+                    word as u32 as u64
+                } else {
+                    0
+                }
+            })
+            .sum();
+        tokens as f64 / now.as_secs_f64().clamp(1.0, 10.0)
+    }
+    /// KV pool blocks in use and in total, as the worker's last snapshot stored them.
+    pub fn kv_blocks(&self) -> (u64, u64) {
+        (self.kv_used.load(Relaxed), self.kv_total.load(Relaxed))
     }
     fn kv_usage(&self) -> f64 {
         let total = self.kv_total.load(Relaxed);
@@ -236,6 +282,22 @@ impl Metrics {
         self.spec_draft_ns.fetch_add(delta.draft_ns, Relaxed);
         self.spec_verify_ns.fetch_add(delta.verify_ns, Relaxed);
     }
+    /// Prompt tokens of admitted requests (see `prompt_tokens_total` of the render).
+    pub fn prompt_tokens_total(&self) -> u64 {
+        self.prompt_tokens.load(Relaxed)
+    }
+    /// Successful admissions reusing cached prefix blocks.
+    pub fn prefix_cache_hits(&self) -> u64 {
+        self.prefix_hits.load(Relaxed)
+    }
+    /// Generated tokens per second over the last ten seconds (the `fllm_tokens_per_second` gauge).
+    pub fn tokens_per_second(&self) -> f64 {
+        self.rate_from_buckets(&self.rate_buckets)
+    }
+    /// Prompt tokens processed per second over the last ten seconds (same window as the generated rate).
+    pub fn prompt_tokens_per_second(&self) -> f64 {
+        self.rate_from_buckets(&self.prompt_rate_buckets)
+    }
     pub fn speculative_totals(&self) -> crate::speculative::SpecStats {
         crate::speculative::SpecStats {
             steps: self.spec_steps.load(Relaxed),
@@ -264,19 +326,16 @@ impl Metrics {
     }
     pub fn generated(&self) {
         self.generated.fetch_add(1, Relaxed);
-        // One atomic word holds a seconds-since-start stamp and its token count.
-        let second = self.started.elapsed().as_secs();
-        let stamp = (second + 1) << 32;
-        let bucket = &self.rate_buckets[second as usize % 10];
-        #[allow(deprecated)] // renamed to try_update in newer toolchains
-        let _ = bucket.fetch_update(Relaxed, Relaxed, |old| {
-            Some(if old & !0xffff_ffff == stamp {
-                stamp | (old as u32).saturating_add(1) as u64
-            } else {
-                stamp | 1
-            })
-        });
+        self.add_to_rate_buckets(&self.rate_buckets, 1);
     }
+    /// KV-resident window counters (absolute totals from the decoder).
+    pub fn set_kv_resident(&self, hits: u64, misses: u64, bytes: u64, evictions: u64) {
+        self.kv_resident_hits.store(hits, Relaxed);
+        self.kv_resident_misses.store(misses, Relaxed);
+        self.kv_resident_bytes.store(bytes, Relaxed);
+        self.kv_resident_evictions.store(evictions, Relaxed);
+    }
+
     pub fn snapshot(&self, running: usize, waiting: usize, free: usize, total: usize, hits: u64) {
         self.running.store(running as u64, Relaxed);
         self.waiting.store(waiting as u64, Relaxed);
@@ -293,6 +352,8 @@ impl Metrics {
             last: None,
             finished: false,
             tokens: 0,
+            diffusion_passes: 0,
+            diffusion_committed: 0,
         }
     }
     pub fn embedding(self: &Arc<Self>) -> Embedding {
@@ -406,22 +467,7 @@ fllm_spec_speedup_estimate {:.6}",
             spec.mean_emitted(),
             spec.speedup_estimate()
         );
-        let now = self.started.elapsed();
-        let second = now.as_secs();
-        let tokens: u64 = self
-            .rate_buckets
-            .iter()
-            .map(|bucket| {
-                let word = bucket.load(Relaxed);
-                let stamp = word >> 32;
-                if stamp > second.saturating_sub(9) && stamp <= second + 1 {
-                    word as u32 as u64
-                } else {
-                    0
-                }
-            })
-            .sum();
-        let rate = tokens as f64 / now.as_secs_f64().clamp(1.0, 10.0);
+        let rate = self.tokens_per_second();
         let _ = writeln!(out, "# HELP fllm_tokens_per_second Generated tokens per second over the last ten seconds\n# TYPE fllm_tokens_per_second gauge\nfllm_tokens_per_second {rate:.6}");
         out.push_str("# HELP fllm_request_errors_total API responses with HTTP error status\n# TYPE fllm_request_errors_total counter\n");
         for (status, e) in self.errors.iter().enumerate().skip(400) {
@@ -474,7 +520,9 @@ fllm_spec_speedup_estimate {:.6}",
                 self.finished[index].load(Relaxed)
             );
         }
+        let _ = writeln!(&mut out, "# HELP fllm_kv_resident_hits_total KV-resident window hits (blocks already on the device)\n# TYPE fllm_kv_resident_hits_total counter\nfllm_kv_resident_hits_total {}\n# HELP fllm_kv_resident_misses_total KV-resident window misses (blocks copied from host RAM)\n# TYPE fllm_kv_resident_misses_total counter\nfllm_kv_resident_misses_total {}\n# HELP fllm_kv_resident_bytes_copied_total Bytes copied host to device for KV-resident misses\n# TYPE fllm_kv_resident_bytes_copied_total counter\nfllm_kv_resident_bytes_copied_total {}\n# HELP fllm_kv_resident_evictions_total KV-resident CLOCK evictions\n# TYPE fllm_kv_resident_evictions_total counter\nfllm_kv_resident_evictions_total {}", self.kv_resident_hits.load(Relaxed), self.kv_resident_misses.load(Relaxed), self.kv_resident_bytes.load(Relaxed), self.kv_resident_evictions.load(Relaxed));
         crate::expert_cache::render_metrics(&mut out);
+        crate::gpu_expert_cache::render_metrics(&mut out);
         // The CPU placement of this process: the layout the workers run on, how many there are, and whether they
         // are pinned to cores. Values are escaped for the label syntax; the layout name is short and contains no
         // quotes after the escaping below. The worker count is the real thread count even when unpinned; the
@@ -512,6 +560,9 @@ pub struct Generation {
     last: Option<Instant>,
     finished: bool,
     tokens: usize,
+    /// Block-diffusion counters (passes, committed tokens), set by the diffusion path.
+    pub diffusion_passes: usize,
+    pub diffusion_committed: usize,
 }
 impl Generation {
     pub fn token(&mut self) {
@@ -549,7 +600,13 @@ impl Generation {
             )
             .as_secs_f64();
         let decode_secs = self.first.map_or(0.0, |t| t.elapsed().as_secs_f64());
-        serde_json::json!({"prompt_n":prompt,"prompt_ms":prompt_secs * 1000.0,"prompt_per_second":if prompt_secs > 0.0 { prompt as f64 / prompt_secs } else { 0.0 },"predicted_n":self.tokens,"predicted_ms":decode_secs * 1000.0,"predicted_per_second":if decode_secs > 0.0 { self.tokens.saturating_sub(1) as f64 / decode_secs } else { 0.0 }})
+        let mut timings = serde_json::json!({"prompt_n":prompt,"prompt_ms":prompt_secs * 1000.0,"prompt_per_second":if prompt_secs > 0.0 { prompt as f64 / prompt_secs } else { 0.0 },"predicted_n":self.tokens,"predicted_ms":decode_secs * 1000.0,"predicted_per_second":if decode_secs > 0.0 { self.tokens.saturating_sub(1) as f64 / decode_secs } else { 0.0 }});
+        if self.diffusion_passes > 0 {
+            timings["diffusion_passes"] = serde_json::json!(self.diffusion_passes);
+            timings["diffusion_committed_tokens"] = serde_json::json!(self.diffusion_committed);
+            timings["diffusion_tokens_per_pass"] = serde_json::json!(self.diffusion_committed as f64 / self.diffusion_passes.max(1) as f64);
+        }
+        timings
     }
 }
 impl Drop for Generation {
@@ -617,9 +674,38 @@ pub async fn observe(
     Response::from_parts(parts, Body::from_stream(stream))
 }
 
-
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn prompt_rate_is_the_last_seconds_not_the_lifetime_total() {
+        let m = Metrics::new();
+        m.prompt_tokens(185);
+        assert!(m.prompt_tokens_per_second() > 0.0, "fresh prompt tokens count in the window");
+        // The 10 s window slides past the tokens: an idle server reports 0, not the lifetime total.
+        std::thread::sleep(std::time::Duration::from_secs(11));
+        assert_eq!(m.prompt_tokens_per_second(), 0.0);
+        assert_eq!(m.tokens_per_second(), 0.0);
+        assert_eq!(m.prompt_tokens_total(), 185, "the counter itself is untouched");
+    }
+
+    #[test]
+    fn the_gauge_and_the_generated_rate_are_one_function() {
+        let m = Metrics::new();
+        for _ in 0..7 {
+            m.generated();
+        }
+        let rendered = m.render();
+        let gauge: f64 = rendered
+            .lines()
+            .find(|l| l.starts_with("fllm_tokens_per_second "))
+            .and_then(|l| l.rsplit(' ').next())
+            .and_then(|v| v.parse().ok())
+            .expect("gauge line");
+        assert!((gauge - m.tokens_per_second()).abs() < 1e-6, "gauge {gauge} vs rate {}", m.tokens_per_second());
+    }
+
     #[test]
     fn http_worker_count_follows_the_aux_set_only() {
         // no aux set recorded: keep the tokio default (None = do not cap)

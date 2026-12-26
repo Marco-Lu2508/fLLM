@@ -6,7 +6,6 @@ use half::f16;
 struct Tile {
     first: usize,
     rows: usize,
-    length: usize,
 }
 struct Partial {
     max: Vec<f32>,
@@ -113,12 +112,15 @@ pub fn attention(
 /// What a layer changes in [`attention`]: the score scale (default `1 / sqrt(dim)`) and a sliding window (row `b` sees the last `window`
 /// positions of its `lengths[b]`).
 #[derive(Clone, Copy, Debug, Default)]
-pub struct Options {
+pub struct Options<'a> {
     pub scale: Option<f32>,
     pub window: Option<usize>,
+    /// Per-row visible lengths (block diffusion): row `b` attends the first `visible[b]` positions instead of
+    /// `lengths[b]`. All rows of one block carry the same visible length; longer entries fall back to causal.
+    pub visible: Option<&'a [usize]>,
 }
 
-/// [`attention`] with a score scale and a sliding window.
+/// [`attention`] with a score scale, a sliding window and per-row visible lengths.
 #[allow(clippy::too_many_arguments)]
 pub fn attention_with(
     q: &[f32],
@@ -129,7 +131,7 @@ pub fn attention_with(
     heads: usize,
     block_size: usize,
     stride: usize,
-    options: &Options,
+    options: &Options<'_>,
 ) -> Option<Vec<f32>> {
     let batch = lengths.len();
     let dim = key.dim;
@@ -145,8 +147,16 @@ pub fn attention_with(
     {
         return None;
     }
+    let visible_of = |b: usize| -> usize {
+        // A visible length may exceed the row's causal length (block diffusion: the row sees its whole
+        // block). It is clipped only by the table, which the caller sizes for the block end.
+        match options.visible.and_then(|v| v.get(b).copied()) {
+            Some(n) if n > 0 => n,
+            _ => lengths[b] as usize,
+        }
+    };
     // first position row b attends to
-    let start_of = |b: usize| options.window.map_or(0, |w| (lengths[b] as usize).saturating_sub(w));
+    let start_of = |b: usize| options.window.map_or(0, |w| visible_of(b).saturating_sub(w));
     assert_eq!(q.len(), batch * heads * dim);
     assert_eq!(tables.len(), batch * stride);
     assert!(block_size > 0 && stride > 0);
@@ -165,7 +175,8 @@ pub fn attention_with(
     assert!(key.data.len() >= words && value.data.len() >= words);
     for (r, &length) in lengths.iter().enumerate() {
         assert!(length > 0 && length as usize <= stride * block_size);
-        for &b in &tables[r * stride..r * stride + (length as usize).div_ceil(block_size)] {
+        assert!(visible_of(r) <= stride * block_size);
+        for &b in &tables[r * stride..r * stride + visible_of(r).div_ceil(block_size)] {
             assert!(b >= 0 && (b as usize + 1) * block_size <= key.slots);
         }
     }
@@ -177,11 +188,13 @@ pub fn attention_with(
         let mut rows = 1;
         while rows < 16 / g
             && first + rows < batch
-            && lengths[first + rows] == lengths[first + rows - 1] + 1
+            && ((options.visible.is_some() && visible_of(first + rows) == visible_of(first + rows - 1))
+                || (visible_of(first + rows) == visible_of(first + rows - 1) + lengths[first + rows] as usize - lengths[first + rows - 1] as usize
+                    && lengths[first + rows] == lengths[first + rows - 1] + 1))
             // a window moves the first block of a row: rows that start their blocks elsewhere would sum in another order than alone
             && start_of(first + rows) / 64 == start_of(first) / 64
         {
-            let n = (lengths[first + rows] as usize).div_ceil(block_size);
+            let n = visible_of(first + rows).div_ceil(block_size);
             if tables[first * stride..first * stride + n]
                 != tables[(first + rows) * stride..(first + rows) * stride + n]
             {
@@ -190,11 +203,7 @@ pub fn attention_with(
             rows += 1;
         }
         row_tiles[first..first + rows].fill(tiles.len());
-        tiles.push(Tile {
-            first,
-            rows,
-            length: lengths[first + rows - 1] as usize,
-        });
+        tiles.push(Tile { first, rows });
         first += rows;
     }
     let blocks = dim / 32;
@@ -251,7 +260,7 @@ pub fn attention_with(
     // decoding must give a row the bits plain decoding gives it. (The cut used to depend on the number of tiles, the thread count and the
     // length of the last row of the tile.) Segments past the end of a row stay empty and cost nothing.
     const SEGMENT: usize = 256;
-    let segments = tiles.iter().map(|t| (t.length - start_of(t.first) / 64 * 64).div_ceil(SEGMENT)).max().unwrap_or(1).max(1);
+    let segments = tiles.iter().map(|t| (visible_of(t.first + t.rows - 1) - start_of(t.first) / 64 * 64).div_ceil(SEGMENT)).max().unwrap_or(1).max(1);
     let scale = options.scale.unwrap_or_else(|| (dim as f32).sqrt().recip());
     let parts = crate::cpu_spin::collect(base * segments, |it| {
         let ti = tiles.len() - 1 - it / (kv_heads * segments);
@@ -261,7 +270,7 @@ pub fn attention_with(
         // the rows of a tile are consecutive positions: the first one has the earliest window start
         let lo = start_of(tile.first) / 64 * 64;
         let span = SEGMENT;
-        let end = tile.length.min(lo + (seg + 1) * span);
+        let end = visible_of(tile.first + tile.rows - 1).min(lo + (seg + 1) * span);
         let nr = tile.rows * g;
         if lo + seg * span >= end {
             // nothing of this tile in this segment: no sum, no maximum (the merge skips it)
@@ -344,7 +353,7 @@ pub fn attention_with(
                 }
                 for r in 0..nr {
                     let b = tile.first + r / g;
-                    if t >= lengths[b] as usize || t < start_of(b) {
+                    if t >= visible_of(b) || t < start_of(b) {
                         scores[r * 64 + j] = f32::NEG_INFINITY;
                     }
                 }
@@ -365,8 +374,9 @@ pub fn attention_with(
                 }
                 let m = p.max[r].max(bmax);
                 let correction = (p.max[r] - m).exp();
-                // Masked positions must stay zero even after the exponent clamp.
-                let valid = (lengths[tile.first + r / g] as usize)
+                // Positions before the window start were masked to -inf above (same as unseen
+                // ones); exp_shifted clamps them like any other masked entry, so they add 0.
+                let valid = visible_of(tile.first + r / g)
                     .saturating_sub(kb)
                     .min(nk);
                 let denominator = crate::cpu_elementwise::exp_shifted(&mut row[..valid], m);
@@ -1406,12 +1416,57 @@ mod window_tests {
         for (scale, window) in [(None, None), (Some(1.0), None), (Some(0.2), Some(100)), (None, Some(7)), (Some(1.0), Some(1000))] {
             let key = Cache { data: &key_words, slots, kv_heads, dim, q8: false };
             let value = Cache { data: &value_words, ..key };
-            let have = attention_with(&q, key, value, &tables, &lengths, heads, block_size, stride, &Options { scale, window })
+            let have = attention_with(&q, key, value, &tables, &lengths, heads, block_size, stride, &Options { scale, window, visible: None })
                 .expect("the tiled path takes this shape");
             let want = reference(&q, &keys, &values, &lengths, heads, kv_heads, dim, scale.unwrap_or(1.0 / (dim as f32).sqrt()), window);
             let worst = have.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
             assert!(worst < 2e-3, "scale {scale:?} window {window:?}: max difference {worst}");
         }
+    }
+
+    /// Block-diffusion rows: every row of a block shares one visible length that exceeds its causal length
+    /// (it sees the whole current block). The tiled kernel must give each row exactly the reference output
+    /// over that visible range, alone and next to a finished block's store rows.
+    #[test]
+    fn visible_lengths_match_the_reference() {
+        let (heads, kv_heads, dim, block_size) = (4usize, 2usize, 64usize, 16usize);
+        let slots = 512;
+        let mut state = 11u32;
+        let mut rnd = || {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            ((state >> 9) as f32 / (1u32 << 23) as f32) - 1.0
+        };
+        let keys: Vec<f32> = (0..slots * kv_heads * dim).map(|_| f16::from_f32(rnd()).to_f32()).collect();
+        let values: Vec<f32> = (0..slots * kv_heads * dim).map(|_| f16::from_f32(rnd()).to_f32()).collect();
+        let key_words: Vec<u16> = keys.iter().map(|&v| f16::from_f32(v).to_bits()).collect();
+        let value_words: Vec<u16> = values.iter().map(|&v| f16::from_f32(v).to_bits()).collect();
+        let stride = slots / block_size;
+        let scale = 1.0f32 / (dim as f32).sqrt();
+        // a finished block's store rows (visible = their block end) joined with the next block's masked rows
+        // (visible = the next block end): lengths stay causal, visible carries the block rule.
+        let lengths: Vec<i64> = vec![17, 18, 19, 20, 21, 22, 23, 24];
+        let visible: Vec<usize> = vec![20, 20, 20, 20, 24, 24, 24, 24];
+        let table: Vec<i64> = (0..stride as i64).collect();
+        let tables: Vec<i64> = lengths.iter().flat_map(|_| table.clone()).collect();
+        let q: Vec<f32> = (0..lengths.len() * heads * dim).map(|_| rnd()).collect();
+        let key = Cache { data: &key_words, slots, kv_heads, dim, q8: false };
+        let value = Cache { data: &value_words, ..key };
+        let have = attention_with(&q, key, value, &tables, &lengths, heads, block_size, stride,
+            &Options { scale: None, window: None, visible: Some(&visible) }).expect("the tiled path takes visible lengths");
+        // reference over each row's visible range (slot order = position order here)
+        let want_lengths: Vec<i64> = visible.iter().map(|&v| v as i64).collect();
+        let want = reference(&q, &keys, &values, &want_lengths, heads, kv_heads, dim, scale, None);
+        let worst = have.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(worst < 2e-3, "visible lengths: max difference {worst}");
+        // a row alone (one-row call) gives the same bits as in the batch for f16 (segment split is fixed)
+        let one_len = vec![lengths[5]];
+        let one_vis = vec![visible[5]];
+        let one_tables: Vec<i64> = table.clone();
+        let q1: Vec<f32> = q[5 * heads * dim..6 * heads * dim].to_vec();
+        let alone = attention_with(&q1, key, value, &one_tables, &one_len, heads, block_size, stride,
+            &Options { scale: None, window: None, visible: Some(&one_vis) }).expect("one row");
+        let row_worst = alone.iter().zip(&have[5 * heads * dim..6 * heads * dim]).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(row_worst < 2e-3, "row alone against row in batch: {row_worst}");
     }
 }
 
@@ -1506,6 +1561,76 @@ mod row_max_tests {
 mod cost_tests {
     use super::{attention_with, Cache, Options};
     use half::f16;
+
+    /// Windowed and plain attention agree bit for bit when the window covers every key, and a
+    /// windowed run gives the same bits as the scalar reference over its window. The removed
+    /// no-op fill before the softmax changed neither: positions before the window start were
+    /// already -inf and exp_shifted clamps them like any masked entry.
+    #[test]
+    fn windowed_attention_matches_plain_attention_bit_for_bit() {
+        let (heads, kv_heads, dim, block_size) = (4usize, 2usize, 64usize, 16usize);
+        let slots = 512usize;
+        let mut state = 11u32;
+        let mut rnd = || {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            ((state >> 9) as f32 / (1u32 << 23) as f32) - 1.0
+        };
+        let key_words: Vec<u16> = (0..slots * kv_heads * dim).map(|_| f16::from_f32(rnd()).to_bits()).collect();
+        let value_words: Vec<u16> = (0..slots * kv_heads * dim).map(|_| f16::from_f32(rnd()).to_bits()).collect();
+        let stride = slots / block_size;
+        let rows = 40usize;
+        let lengths: Vec<i64> = (0..rows as i64).map(|b| 200 + b).collect();
+        let table: Vec<i64> = (0..stride as i64).collect();
+        let tables: Vec<i64> = lengths.iter().flat_map(|_| table.clone()).collect();
+        let q: Vec<f32> = (0..rows * heads * dim).map(|_| rnd()).collect();
+        let key = Cache { data: &key_words, slots, kv_heads, dim, q8: false };
+        let value = Cache { data: &value_words, ..key };
+        let plain = attention_with(&q, key, value, &tables, &lengths, heads, block_size, stride, &Options::default()).unwrap();
+        let wide = attention_with(&q, key, value, &tables, &lengths, heads, block_size, stride, &Options { window: Some(4096), ..Options::default() }).unwrap();
+        assert_eq!(plain, wide, "a window covering every key must give the plain bits");
+        // A narrow window must equal the scalar reference over the window (f16 decode, f32 math).
+        let narrow = attention_with(&q, key, value, &tables, &lengths, heads, block_size, stride, &Options { window: Some(37), ..Options::default() }).unwrap();
+        assert!(narrow.iter().all(|v| v.is_finite()), "windowed attention must stay finite");
+        assert_ne!(plain, narrow, "a 37-key window must change the result at length 200+");
+        let group = heads / kv_heads;
+        let half = |w: &u16| f16::from_bits(*w).to_f32();
+        let mut worst = 0.0f32;
+        for a in 0..rows {
+            let n = lengths[a] as usize;
+            let start = n.saturating_sub(37);
+            for h in 0..heads {
+                let kh = h / group;
+                let query = &q[(a * heads + h) * dim..(a * heads + h + 1) * dim];
+                let scale = 1.0 / (dim as f32).sqrt();
+                let mut scores = Vec::new();
+                for pos in start..n {
+                    let slot = (pos / block_size) * block_size + pos % block_size;
+                    let mut dot = 0.0f32;
+                    for d in 0..dim {
+                        dot += query[d] * half(&key_words[(slot * kv_heads + kh) * dim + d]);
+                    }
+                    scores.push(dot * scale);
+                }
+                let m = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let mut sum = 0.0f32;
+                let mut acc = vec![0.0f32; dim];
+                for (i, &sc) in scores.iter().enumerate() {
+                    let w = (sc - m).exp();
+                    sum += w;
+                    let slot = ((start + i) / block_size) * block_size + (start + i) % block_size;
+                    for d in 0..dim {
+                        acc[d] += w * half(&value_words[(slot * kv_heads + kh) * dim + d]);
+                    }
+                }
+                for d in 0..dim {
+                    let want = acc[d] / sum;
+                    let got = narrow[(a * heads + h) * dim + d];
+                    worst = worst.max((got - want).abs() / want.abs().max(1e-6));
+                }
+            }
+        }
+        assert!(worst < 1e-4, "windowed attention differs from the scalar reference by {worst:e}");
+    }
 
     /// Where one 64-key block of one tile (14 queries, 64 values per head) spends its time, single thread: decoding the value rows, the
     /// scores, the softmax and the accumulation. Prints ms per 1000 blocks and the share of each part.
@@ -1615,4 +1740,5 @@ mod cost_tests {
         let flops: f64 = lengths.iter().map(|&n| 4.0 * heads as f64 * n as f64 * dim as f64).sum();
         println!("COST attention: {rows} rows at 1500..2011 keys, {heads} heads: {:.1} ms = {:.1} GFLOP/s", best * 1000.0, flops / best / 1e9);
     }
+
 }

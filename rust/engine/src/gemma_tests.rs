@@ -91,6 +91,50 @@ fn batch_logits(f: &Fixture) -> Vec<f32> {
     decoder.forward(&f.ids, &lengths, &table(&model, n), &mut key, &mut value, &rows, false).unwrap()
 }
 
+/// A Gemma 3 style image prompt: rows inside the image span attend backwards only (their
+/// visible length is the span start, smaller than their causal length). The host path (plain
+/// `forward` with visible lengths) and the device path (`CpuBackend` through
+/// `Stream::attention_block`, which delegates to the paged kernel with the visible lengths)
+/// must give the same logits; before the delegation the device path refused on every backend
+/// without a visible-length override. Runs on the plain tiny llama model (the gemma4 fixture
+/// cannot attach a backend), which exercises the same device/host split.
+#[test]
+fn image_span_visible_lengths_host_and_device_agree() {
+    let dir = crate::import_tests::scratch("vislen");
+    let gguf = dir.join("tiny.gguf");
+    crate::tiny_model::write_gguf(&gguf, &crate::tiny_model::Options::default()).unwrap();
+    let mut model = GgufModel::load(gguf.to_str().unwrap(), 64, 1, 2).unwrap();
+    model.set_kv_formats(KvFormat::F32, KvFormat::F32);
+    let ids: Vec<i64> = (1..=10).collect();
+    let n = ids.len();
+    let lengths: Vec<i64> = (1..=n as i64).collect();
+    let rows: Vec<usize> = (0..n).collect();
+    // Image span rows 2..5 attend only the first 2 keys; later rows attend everything.
+    let visible: Vec<usize> = (0..n).map(|i| if (2..5).contains(&i) { 2 } else { i + 1 }).collect();
+    let run = |decoder: &RustDecoder| {
+        let mut key = vec![0u16; model.key_buffer_len().unwrap()];
+        let mut value = vec![0u16; model.value_buffer_len().unwrap()];
+        decoder.set_row_visible_lengths(Some(visible.clone()));
+        let out = decoder.forward(&ids, &lengths, &table(&model, n), &mut key, &mut value, &rows, false).unwrap();
+        decoder.set_row_visible_lengths(None);
+        out
+    };
+    let host = RustDecoder::load(&model, "cpu").unwrap();
+    let host_logits = run(&host);
+    let backend = std::sync::Arc::new(crate::backend::cpu::CpuBackend::new());
+    let mut device = RustDecoder::load(&model, "cpu").unwrap();
+    device.init_backend(backend).unwrap();
+    let device_logits = run(&device);
+    let difference = relative_difference(&device_logits, &host_logits);
+    assert!(difference < 1e-5, "host and device visible-length logits differ by {difference}");
+    // And both differ from the causal run (the mask really cuts the span).
+    let causal = RustDecoder::load(&model, "cpu").unwrap();
+    let mut key = vec![0u16; model.key_buffer_len().unwrap()];
+    let mut value = vec![0u16; model.value_buffer_len().unwrap()];
+    let causal_logits = causal.forward(&ids, &lengths, &table(&model, n), &mut key, &mut value, &rows, false).unwrap();
+    assert!(relative_difference(&host_logits, &causal_logits) > 1e-4, "the image-span mask must change the logits");
+}
+
 #[test]
 fn gemma4_matches_transformers() {
     let f = fixture("gemma4-tiny");

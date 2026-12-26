@@ -169,6 +169,15 @@ fn to_completion_body(state: &AppState, body: &Value) -> Result<Value, String> {
             chat["grammar_type"] = kind.clone();
         }
     }
+    // llama.cpp logprob spellings, forwarded so the diffusion admission refuses them (400) instead of
+    // answering without log probabilities; on an ordinary model `logprobs` keeps its meaning and
+    // `n_probs` is still ignored there (no field carries it), which the field table documents.
+    if let Some(n_probs) = body.get("n_probs").filter(|v| !v.is_null()) {
+        chat["n_probs"] = n_probs.clone();
+    }
+    if let Some(timeout) = body.get("timeout").filter(|v| !v.is_null()) {
+        chat["timeout"] = timeout.clone();
+    }
     Ok(chat)
 }
 

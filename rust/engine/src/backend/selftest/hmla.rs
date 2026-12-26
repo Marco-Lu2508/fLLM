@@ -279,6 +279,7 @@ impl Tester<'_> {
             chunk: None,
             sinks: None,
             alibi_slopes: None,
+        prefix_unresident: false,
         };
         // the attention checks take the queries the device produced (rounded to FP16) as their input
         let q_in: Vec<f64> = q_have.iter().map(|&v| f64::from(v)).collect();
@@ -374,6 +375,7 @@ impl Tester<'_> {
             chunk: None,
             sinks: None,
             alibi_slopes: None,
+        prefix_unresident: false,
         };
         let time = |f: &mut dyn FnMut(&mut dyn Stream) -> Result<(), BackendError>, stream: &mut dyn Stream| -> Result<f64, BackendError> {
             f(stream)?; // warm-up
@@ -410,6 +412,7 @@ impl Tester<'_> {
             chunk: None,
             sinks: None,
             alibi_slopes: None,
+        prefix_unresident: false,
         };
         let expanded_ms = time(&mut |s| s.attention_paged(&mut eo, &eq, &ekv, &etables, &lengths, 0, &eparams), stream.as_mut())?;
         let latent_mb = (seqs * len) as f64 * crate::mla_latent::latent_bytes_per_token(&crate::config::MlaConfig { q_lora: None, kv_lora: c.kv_lora, nope: c.nope, rope: c.rope, value: c.value, rotary: true }, fmt) as f64 / 1e6;

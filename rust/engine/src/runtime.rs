@@ -20,6 +20,24 @@ pub struct TokenEvent {
     pub id_slot: Option<usize>,
     pub choice_index: usize,
     pub request_finished: bool,
+    /// Block-diffusion counters of a finished request, carried on its finish event so the reply
+    /// (streamed or not) reads them without a second worker round trip. `None` for ordinary requests.
+    pub diffusion_stats: Option<crate::diffusion_lm::DiffusionStats>,
+    /// The request exceeded its `timeout`: the finish event carries this instead of an error string, so
+    /// the reply path answers 408 (an ordinary timeout is the request's own deadline, not a server fault).
+    pub timed_out: bool,
+}
+
+/// One sequence the runtime is currently holding, without any text: what the monitor's Requests
+/// view and the telemetry snapshot show. Token counts and age only, never the words.
+#[derive(Debug, Clone)]
+pub struct SlotRow {
+    pub slot: Option<usize>,
+    pub state: String,
+    pub prompt_tokens: usize,
+    pub generated_tokens: usize,
+    pub age_s: f64,
+    pub tokens_per_s: f64,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -125,9 +143,13 @@ pub enum MtpSource {
 
 pub struct InferenceRuntime {
     pub model: GgufModel,
-    scheduler: Scheduler,
-    key: Vec<u16>,
-    value: Vec<u16>,
+    /// Typed `--kv-resident` option (no environment bridge): request plus
+    /// the planner's complete-fits verdict, applied at attach.
+    kv_resident_request: crate::kv_resident::KvResidentRequest,
+    kv_resident_complete_fits: bool,
+    pub(crate) scheduler: Scheduler,
+    pub(crate) key: Vec<u16>,
+    pub(crate) value: Vec<u16>,
     pending_logits: std::collections::HashMap<i64, Vec<f32>>,
     pending_choices: std::collections::HashMap<i64, Vec<Sequence>>,
     shared_choices_cpu: bool,
@@ -172,7 +194,7 @@ pub struct InferenceRuntime {
     spec_stats: crate::speculative::SpecStats,
     /// Statistics since the last flush to the metrics.
     spec_delta: crate::speculative::SpecStats,
-    decoder: Option<crate::rust_decoder::RustDecoder>,
+    pub(crate) decoder: Option<crate::rust_decoder::RustDecoder>,
     /// The disk tier for cached prefix blocks (off unless `FLLM_KV_DISK_DIR` is set).
     kv_tier: std::sync::Arc<crate::mem::kv_tier::KvTier>,
     /// Copies of the recurrent state at block boundaries of prompts read before (`mem::state_cache`); empty for a model without such layers.
@@ -221,10 +243,12 @@ pub struct InferenceRuntime {
     /// Custom visible lengths for attention (bidirectional image attention, prefix-LM mask).
     visible_lengths: std::collections::HashMap<i64, Vec<usize>>,
     pub vision: Option<std::sync::Arc<dyn crate::vision::MultimodalEncoder>>,
-    eos_ids: Vec<i64>,
-    next_sequence_id: i64,
+    pub(crate) eos_ids: Vec<i64>,
+    pub(crate) next_sequence_id: i64,
     batch_stats: BatchStats,
     metrics: Option<std::sync::Arc<crate::metrics::Metrics>>,
+    /// Block-diffusion sessions (empty for ordinary causal models).
+    pub(crate) diffusion: Option<crate::diffusion_lm::runtime_hook::DiffusionSessions>,
 }
 
 /// Outcome of one `POST /slots/{id}` action: prompt tokens saved/restored/erased and file bytes written/read.
@@ -247,6 +271,12 @@ impl InferenceRuntime {
             );
         }
         Self::with_speculative(model, max_sequences, max_batched_tokens, eos_ids, 0, 0)
+    }
+
+    /// Set the typed `--kv-resident` option before `attach_compute`.
+    pub fn set_kv_resident(&mut self, request: crate::kv_resident::KvResidentRequest, complete_fits: bool) {
+        self.kv_resident_request = request;
+        self.kv_resident_complete_fits = complete_fits;
     }
 
     pub fn with_speculative(
@@ -306,6 +336,7 @@ impl InferenceRuntime {
             pin_max_percent: std::env::var("FLLM_PIN_MAX_PERCENT").ok().and_then(|v| v.trim().parse::<usize>().ok()).map_or(50, |v| v.min(100)),
             ..SchedulerConfig::default()
         };
+        let diffusion_sessions = crate::diffusion_lm::runtime_hook::diffusion_sessions_for(&model);
         let scheduler = Scheduler::new(config, bm, Some(pc), model.max_context());
         let key_len = model.key_buffer_len()?;
         let value_len = model.value_buffer_len()?;
@@ -315,6 +346,8 @@ impl InferenceRuntime {
         let prefetch_tx = spawn_prefetcher(std::sync::Arc::clone(&kv_tier));
         Ok(Self {
             model,
+            kv_resident_request: crate::kv_resident::KvResidentRequest::Off,
+            kv_resident_complete_fits: true,
             scheduler,
             key: vec![0; key_len],
             value: vec![0; value_len],
@@ -379,6 +412,7 @@ impl InferenceRuntime {
             next_sequence_id: 1,
             batch_stats: BatchStats::default(),
             metrics: None,
+            diffusion: diffusion_sessions,
         })
     }
 
@@ -838,6 +872,8 @@ impl InferenceRuntime {
                     id_slot: None,
                     choice_index: choice,
                     request_finished: finished && choice == last_choice,
+                    diffusion_stats: None,
+                    timed_out: false,
                 });
             }
         }
@@ -1509,8 +1545,15 @@ impl InferenceRuntime {
     }
 
     /// Abort the requests whose `timeout` has passed and return their ids; their KV blocks are released.
+    /// Diffusion sessions carry the same deadline (set at submission from `timeout_secs`).
     pub fn expire_requests(&mut self) -> Vec<String> {
-        let expired = self.scheduler.expired_requests(Instant::now());
+        let mut expired = self.scheduler.expired_requests(Instant::now());
+        // Diffusion sessions finish here with a `timed_out` finish event (the server answers 408),
+        // like a scheduler timeout, instead of vanishing through cancel_request with a bare error.
+        let diffusion_expired = self.expire_diffusion();
+        expired.extend(diffusion_expired);
+        expired.sort();
+        expired.dedup();
         for id in &expired {
             let _ = self.cancel_request(id);
             if let Some(metrics) = &self.metrics {
@@ -1527,8 +1570,11 @@ impl InferenceRuntime {
     }
 
     pub fn active_requests(&self) -> usize {
-        // a finished beam search still has events to hand out
-        self.scheduler.requests.len() + self.beam_outbox.len()
+        // a finished beam search still has events to hand out; diffusion sessions run beside the scheduler but
+        // never in the same step (see `step`)
+        self.scheduler.requests.len()
+            + self.beam_outbox.len()
+            + self.diffusion.as_ref().map_or(0, |d| d.queue.iter().filter(|s| !s.finished).count())
     }
 
     /// Switch jump-forward decoding on (`Some`) or off (`None`). It applies to grammar-constrained sequences only; see
@@ -1615,6 +1661,8 @@ impl InferenceRuntime {
                 id_slot: slot,
                 choice_index,
                 request_finished: false,
+                diffusion_stats: None,
+                timed_out: false,
             });
             if finished {
                 break;
@@ -1657,6 +1705,9 @@ impl InferenceRuntime {
 
     /// Cancel an active request and release its scheduler sequence and KV blocks.
     pub fn cancel_request(&mut self, request_id: &str) -> Result<(), String> {
+        // A diffusion request lives beside the scheduler; cancelling only the scheduler side left it
+        // running (and its KV table allocated) after the client had gone away.
+        self.cancel_diffusion(request_id)?;
         self.beams.remove(request_id);
         self.beam_seq.retain(|_, request| request != request_id);
         self.beam_outbox.remove(request_id);
@@ -1696,9 +1747,18 @@ impl InferenceRuntime {
     }
 
     pub fn metrics_snapshot(&self) -> (usize, usize, usize, usize, u64) {
+        // Diffusion sessions run beside the scheduler: the admitted ones (the queue heads the last
+        // round ran) count as running, the rest as waiting, so /metrics shows the real load.
+        let (d_running, d_waiting) = match self.diffusion.as_ref() {
+            Some(d) => {
+                let admitted = d.admitted.min(d.queue.len());
+                (admitted, d.queue.len().saturating_sub(admitted))
+            }
+            None => (0, 0),
+        };
         (
-            self.scheduler.running.len(),
-            self.scheduler.waiting.len(),
+            self.scheduler.running.len() + d_running,
+            self.scheduler.waiting.len() + d_waiting,
             self.available_blocks(),
             self.model.pool_blocks(),
             self.scheduler.prefix_cache_hits,
@@ -2178,7 +2238,15 @@ impl InferenceRuntime {
             value_format.check_dim(self.model.config().layer_value_dim(l))?;
         }
         // one decoder, or rank 0 of the group the command line asked for (`--tensor-parallel-size`, `--pipeline-parallel-size`, `--device a,b`)
-        self.decoder = Some(crate::parallel::load_main(&self.model, device)?);
+        // `load_main` attaches the device inside `RustDecoder::load`
+        // (`attach_accelerator` -> `init_backend`), so the typed request
+        // must reach the decoder BEFORE that call. `load_main` therefore
+        // takes the request as a parameter (see `parallel::load_main_req`);
+        // setting it afterwards errors in `set_kv_resident`.
+        self.decoder = Some(crate::parallel::load_main_req(&self.model, device, self.kv_resident_request, self.kv_resident_complete_fits)?);
+        if let Some(dec) = self.decoder.as_mut() {
+            dec.set_kv_resident_complete_fits(self.kv_resident_complete_fits);
+        }
         // the host CPU runs the model unless an accelerator backend took it (`auto` falls back to the CPU on machines without a usable GPU);
         // a parallel group keeps the KV of every layer on the rank that runs it, so block copies on rank 0 alone would be wrong
         self.shared_choices_cpu = self.decoder.as_ref().is_some_and(|decoder| !decoder.uses_accelerator() && !decoder.is_parallel());
@@ -2198,7 +2266,7 @@ impl InferenceRuntime {
         }
         Ok(())
     }
-    fn decoder(
+    pub(crate) fn decoder(
         slot: &Option<crate::rust_decoder::RustDecoder>,
     ) -> Result<&crate::rust_decoder::RustDecoder, String> {
         slot.as_ref()
@@ -2621,6 +2689,36 @@ impl InferenceRuntime {
         self.scheduler.running.iter().filter_map(|sid| self.scheduler.sequences.get(sid).and_then(|s| s.assigned_slot)).collect()
     }
 
+    /// Every sequence the scheduler holds right now (running first, then waiting), as text-free
+    /// rows for the telemetry snapshot and the monitor. The per-request rate is the generated
+    /// count over the age since it was enqueued; a just-admitted sequence reports 0.
+    pub fn slot_rows(&self) -> Vec<SlotRow> {
+        let mut rows: Vec<SlotRow> = Vec::new();
+        let push = |seq: &Sequence, rows: &mut Vec<SlotRow>| {
+            let age_s = seq.enqueued.elapsed().as_secs_f64();
+            let generated = seq.output_len;
+            rows.push(SlotRow {
+                slot: seq.assigned_slot,
+                state: seq.state.clone(),
+                prompt_tokens: seq.tokens.len().saturating_sub(seq.output_len),
+                generated_tokens: generated,
+                age_s,
+                tokens_per_s: if age_s > 0.0 { generated as f64 / age_s } else { 0.0 },
+            });
+        };
+        for sid in &self.scheduler.running {
+            if let Some(seq) = self.scheduler.sequences.get(sid) {
+                push(seq, &mut rows);
+            }
+        }
+        for sid in &self.scheduler.waiting {
+            if let Some(seq) = self.scheduler.sequences.get(sid) {
+                push(seq, &mut rows);
+            }
+        }
+        rows
+    }
+
     /// The prompt and whether it was salted, of the last finished sequence on `slot`.
     fn slot_prompt(&self, slot: usize) -> Option<(Vec<i64>, bool)> {
         self.slot_saved.get(&slot).map(|(tokens, salt)| (tokens.clone(), *salt != 0))
@@ -2943,6 +3041,20 @@ impl InferenceRuntime {
     /// that stops (end token, `max_tokens`) leaves the batch, which ends the run of extra rounds before it could decode past
     /// its stop.
     pub fn step(&mut self) -> Result<Vec<TokenEvent>, String> {
+        // Block-diffusion sessions run their own loop (block-shaped KV writes the scheduler step cannot express),
+        // but they never starve the scheduler: when scheduler requests are active, one scheduler round and one
+        // diffusion round run back to back in every step, so both make progress. With no scheduler work the
+        // diffusion loop runs alone, which is the common single-model case.
+        let has_diffusion = self.diffusion.as_ref().is_some_and(|d| d.has_work());
+        let has_scheduler = !self.scheduler.requests.is_empty() || !self.scheduler.sequences.is_empty();
+        if has_diffusion && has_scheduler {
+            let mut events = self.step_round(None)?;
+            events.extend(self.diffusion_step_events()?);
+            return Ok(events);
+        }
+        if has_diffusion {
+            return self.diffusion_step_events();
+        }
         let mut events = self.step_round(None)?;
         for _ in 1..self.scheduler.cfg.multi_step.max(1) {
             let Some(batch) = self.multi_step_batch() else { break };
@@ -3327,6 +3439,9 @@ impl InferenceRuntime {
         if let Some(metrics) = &self.metrics {
             let (running, waiting, free, total, hits) = self.metrics_snapshot();
             metrics.snapshot(running, waiting, free, total, hits);
+            if let Some((h, m, b, e, _, _)) = self.decoder.as_ref().and_then(|d| d.kv_resident_counters()) {
+                metrics.set_kv_resident(h, m, b, e);
+            }
         }
         self.batch_stats.scheduler_ns += schedule_started.elapsed().as_nanos() as u64;
         if let Some(metrics) = &self.metrics {
@@ -4013,6 +4128,8 @@ impl InferenceRuntime {
                 id_slot: slot,
                 choice_index,
                 request_finished: finished && !self.scheduler.requests.contains_key(&request_id),
+                diffusion_stats: None,
+                timed_out: false,
             });
             if !finished {
                 self.jump_forward_after(sid, token, &mut events)?;
@@ -4206,6 +4323,8 @@ impl InferenceRuntime {
                     id_slot: slot,
                     choice_index,
                     request_finished: false,
+                    diffusion_stats: None,
+                    timed_out: false,
                 });
                 if finished {
                     break;

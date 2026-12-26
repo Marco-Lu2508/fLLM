@@ -269,6 +269,7 @@ impl AttentionInputs {
             chunk: None,
             sinks: None,
             alibi_slopes: None,
+        prefix_unresident: false,
         };
         for layer in 0..layers {
             stream.kv_cache_write(&cache, layer, &self.slots, &kb, &vb)?;

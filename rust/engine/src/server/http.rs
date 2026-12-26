@@ -391,6 +391,13 @@ pub async fn layer(State(ctx): State<Arc<HttpContext>>, request: Request, next: 
                     }
                 }
             }
+            Verdict::TelemetryOnly => errors::for_path(
+                &path,
+                StatusCode::FORBIDDEN,
+                "this API key may only read GET /v1/telemetry",
+                Some("telemetry_key_forbidden"),
+                &id,
+            ),
             Verdict::Missing => {
                 let mut r = errors::for_path(
                     &path,

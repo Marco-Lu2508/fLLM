@@ -307,6 +307,7 @@ impl Tester<'_> {
             chunk: None,
             sinks: sinks.clone(),
             alibi_slopes: None,
+        prefix_unresident: false,
         };
         stream.dsa_attention(&mut out, &qb, &cache, tables, 0, &selb, topk, &params)?;
         stream.synchronize()?;

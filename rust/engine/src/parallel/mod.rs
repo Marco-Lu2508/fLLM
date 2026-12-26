@@ -21,4 +21,4 @@ pub mod split;
 
 pub use config::{EpDispatch, ParallelConfig};
 pub use ctx::{ParCtx, StepDesc};
-pub use group::load_main;
+pub use group::{load_main, load_main_req};

@@ -60,6 +60,7 @@ pub(in crate::server) fn build_status_json(state: &AppState) -> Value {
             "vocab_size": state.tokenizer.vocab_size(),
             "size_bytes": state.facts.size_bytes,
             "expert_streaming": crate::expert_cache::status_json(),
+            "gpu_expert_cache": crate::gpu_expert_cache::status_json(),
             "parameters": state.facts.parameters,
             "parameter_size": state.facts.parameter_size(),
             "quantization": state.facts.quantization,
@@ -986,7 +987,10 @@ pub(in crate::server) async fn create_key(
     let tpm = body.get("tpm").and_then(Value::as_f64).filter(|&v| v > 0.0);
 
     let admin = body.get("admin").and_then(Value::as_bool).unwrap_or(false);
-    match state.http.security.add_key(&raw_key, label, rpm, tpm, admin) {
+    // A telemetry-only key reads GET /v1/telemetry and nothing else (for `fllm-rs monitor`).
+    // It never has the admin right.
+    let telemetry_only = body.get("telemetry").and_then(Value::as_bool).unwrap_or(false);
+    match state.http.security.add_key_scoped(&raw_key, label, rpm, tpm, admin && !telemetry_only, telemetry_only) {
         Ok(key_info) => Json(json!({
             "status": "created",
             "secret": raw_key,

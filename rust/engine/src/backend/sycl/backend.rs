@@ -277,7 +277,7 @@ impl Backend for SyclBackend {
             device: self.device,
             tables: HashMap::new(),
             cpu: CpuBackend::new(),
-            cpu_stream: CpuStream,
+            cpu_stream: CpuStream::default(),
             next_id: Arc::new(AtomicU64::new(1 << 40)),
         }))
     }

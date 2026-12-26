@@ -40,6 +40,8 @@ pub mod bench_kernel;
 pub mod comm;
 pub mod compute;
 pub mod config;
+pub mod diffusion_lm;
+pub(crate) mod nemotron_gguf;
 pub mod cpu_arm;
 pub mod cpu_attention;
 mod cpu_bnb;
@@ -72,6 +74,7 @@ pub mod cpu_placement;
 pub mod draft;
 pub mod dspine;
 pub mod expert_cache;
+pub mod gpu_expert_cache;
 pub mod direct_read;
 pub mod table_read;
 pub mod load_progress;
@@ -107,7 +110,7 @@ pub mod runtime;
 pub mod scheduler;
 pub mod server;
 pub mod tiny_model;
-pub use runtime::{BatchStats, InferenceRuntime, MtpSource, TokenEvent};
+pub use runtime::{BatchStats, InferenceRuntime, MtpSource, SlotRow, TokenEvent};
 
 pub mod tokenizer;
 mod tokenizer_rwkv;
@@ -142,6 +145,8 @@ mod msl_check;
 
 #[cfg(test)]
 mod tiny_models;
+#[cfg(test)]
+mod kv_resident_tests;
 
 pub mod devices;
 pub mod placement;
@@ -247,13 +252,18 @@ pub mod cli;
 pub mod hub;
 pub mod plan;
 pub mod launch;
+pub mod monitor;
+pub mod diagnostics;
+pub mod live_telemetry;
 pub mod model_inspect;
 pub mod model_scan;
 pub mod version;
 pub mod import;
 pub mod kv_format;
 pub mod kv_geometry;
+pub mod kv_resident;
 pub mod catalog;
 pub mod image_gen;
 pub mod ppl;
+pub mod slot_check;
 pub use rust_decoder::{LayerStateSnapshot, RecurrentState, SequenceSnapshot};

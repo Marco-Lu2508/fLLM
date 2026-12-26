@@ -69,7 +69,7 @@ impl MetalStream {
             host_arena: StepArena::new(BufferUsage::Staging, 4 << 20),
             scratch_arena: StepArena::new(BufferUsage::Activations, 16 << 20),
             cpu: CpuBackend::new(),
-            cpu_stream: CpuStream,
+            cpu_stream: CpuStream::default(),
         }
     }
 

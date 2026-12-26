@@ -896,6 +896,7 @@ fn attn_params(
         chunk: None,
         sinks: None,
         alibi_slopes: None,
+    prefix_unresident: false,
     }
 }
 

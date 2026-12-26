@@ -125,6 +125,73 @@ impl Backend for HipBackend {
         self.inner.upload_bias_table(weights)
     }
 
+    fn upload_expert_weight(
+        &self,
+        name: &str,
+        raw_bytes: &[u8],
+        quant_type: QuantType,
+        rows: usize,
+        cols: usize,
+        bias: Option<&[f32]>,
+    ) -> Result<DeviceWeight, BackendError> {
+        self.inner.upload_expert_weight(name, raw_bytes, quant_type, rows, cols, bias)
+    }
+
+    fn expert_device_part(
+        &self,
+        name: &str,
+        raw_bytes: &[u8],
+        quant_type: QuantType,
+        rows: usize,
+        cols: usize,
+        bias: Option<&[f32]>,
+        scale: f32,
+        input_scale: f32,
+    ) -> Result<crate::backend::ExpertDevicePart, BackendError> {
+        self.inner.expert_device_part(name, raw_bytes, quant_type, rows, cols, bias, scale, input_scale)
+    }
+
+    fn upload_expert_device_part(
+        &self,
+        stream: &mut dyn Stream,
+        dst: &mut DeviceBuffer,
+        device_bytes: &[u8],
+        extra: Option<&mut DeviceBuffer>,
+        extra_bytes: Option<&[u8]>,
+    ) -> Result<(), BackendError> {
+        self.inner.upload_expert_device_part(stream, dst, device_bytes, extra, extra_bytes)
+    }
+
+    fn moe_device_available(&self) -> bool {
+        self.inner.moe_device_available()
+    }
+
+    fn moe_slot_ops_supported(&self) -> bool {
+        // The HIP kernel library stubs the grouped MoE operations (hip_stubs.cu), so the slot
+        // plan stays off on HIP even though every call forwards to the CUDA backend.
+        false
+    }
+
+    fn upload_pointer_table_opt(&self, entries: &[Option<&DeviceWeight>]) -> Result<DeviceBuffer, BackendError> {
+        self.inner.upload_pointer_table_opt(entries)
+    }
+
+    fn upload_bias_table_opt(&self, entries: &[Option<&DeviceWeight>]) -> Result<DeviceBuffer, BackendError> {
+        self.inner.upload_bias_table_opt(entries)
+    }
+
+    fn write_pool_entry(&self, table: &DeviceBuffer, index: usize, buffer: Option<&DeviceBuffer>) -> Result<(), BackendError> {
+        self.inner.write_pool_entry(table, index, buffer)
+    }
+
+    fn write_table_entries(&self, dst: &DeviceBuffer, offset: usize, bytes: &[u8]) -> Result<(), BackendError> {
+        self.inner.write_table_entries(dst, offset, bytes)
+    }
+
+    fn device_sync(&self) -> Result<(), BackendError> {
+        self.inner.device_sync()
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn allocate_kv_cache(
         &self,

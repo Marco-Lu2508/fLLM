@@ -520,6 +520,81 @@ int fllm_argmax_launch(cudaStream_t s, const float *logits, int rows, int vocab,
     return fllm_check_launch("argmax");
 }
 
+// Greedy choice with its plain-softmax probability: one block per row. The block first finds the
+// maximum (the first index wins a tie, NaN never wins, as in the argmax kernel), then sums
+// exp(value - maximum) over the row, one partial sum per thread, reduced in shared memory. The
+// order of the f32 sum differs from the host, so the probability can differ in the last bits.
+// A row with a NaN gets probability 0.
+__global__ void argmax_prob_rows_kernel(const float *__restrict__ logits, int vocab, int *__restrict__ out_ids, float *__restrict__ out_probs) {
+    __shared__ float sval[1024];
+    __shared__ int sidx[1024];
+    __shared__ float ssum[1024];
+    const float *row = logits + (size_t)blockIdx.x * vocab;
+    float best = -INFINITY;
+    int besti = 0;
+    if ((vocab & 3) == 0 && (reinterpret_cast<uintptr_t>(row) & 15) == 0) {
+        const float4 *row4 = reinterpret_cast<const float4 *>(row);
+        for (int i = threadIdx.x; i < (vocab >> 2); i += blockDim.x) {
+            const float4 v = row4[i];
+            const int base = i << 2;
+            if (v.x > best) { best = v.x; besti = base; }
+            if (v.y > best) { best = v.y; besti = base + 1; }
+            if (v.z > best) { best = v.z; besti = base + 2; }
+            if (v.w > best) { best = v.w; besti = base + 3; }
+        }
+    } else {
+        for (int i = threadIdx.x; i < vocab; i += blockDim.x) {
+            const float v = row[i];
+            if (v > best) {
+                best = v;
+                besti = i;
+            }
+        }
+    }
+    sval[threadIdx.x] = best;
+    sidx[threadIdx.x] = besti;
+    __syncthreads();
+    for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+        if (threadIdx.x < stride) {
+            const float ov = sval[threadIdx.x + stride];
+            const int oi = sidx[threadIdx.x + stride];
+            if (ov > sval[threadIdx.x] || (ov == sval[threadIdx.x] && oi < sidx[threadIdx.x])) {
+                sval[threadIdx.x] = ov;
+                sidx[threadIdx.x] = oi;
+            }
+        }
+        __syncthreads();
+    }
+    const float peak = sval[0];
+    const int peak_i = sidx[0];
+    float local = 0.0f;
+    if ((vocab & 3) == 0 && (reinterpret_cast<uintptr_t>(row) & 15) == 0) {
+        const float4 *row4 = reinterpret_cast<const float4 *>(row);
+        for (int i = threadIdx.x; i < (vocab >> 2); i += blockDim.x) {
+            const float4 v = row4[i];
+            local += expf(v.x - peak) + expf(v.y - peak) + expf(v.z - peak) + expf(v.w - peak);
+        }
+    } else {
+        for (int i = threadIdx.x; i < vocab; i += blockDim.x) local += expf(row[i] - peak);
+    }
+    ssum[threadIdx.x] = local;
+    __syncthreads();
+    for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+        if (threadIdx.x < stride) ssum[threadIdx.x] += ssum[threadIdx.x + stride];
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) {
+        out_ids[blockIdx.x] = peak_i;
+        const float total = ssum[0];
+        out_probs[blockIdx.x] = (total > 0.0f && isfinite(total)) ? 1.0f / total : 0.0f;
+    }
+}
+
+int fllm_argmax_prob_launch(cudaStream_t s, const float *logits, int rows, int vocab, int *out_ids, float *out_probs) {
+    argmax_prob_rows_kernel<<<rows, 1024, 0, s>>>(logits, vocab, out_ids, out_probs);
+    return fllm_check_launch("argmax_prob");
+}
+
 __global__ void dspark_gru_step_kernel(const float *__restrict__ jp_out, float *__restrict__ state, float *__restrict__ markov, int rank) {
     for (int i = (int)blockIdx.x * blockDim.x + threadIdx.x; i < rank; i += (int)gridDim.x * blockDim.x) {
         const float cand = tanhf(jp_out[rank + i]);
