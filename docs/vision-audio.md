@@ -213,26 +213,36 @@ covers end to end.
 
 | threads | clip | wall (s) | RTF | vad | mel | conv1 | conv2 | conv3 | conv_out | attention | mlp |
 |---|---|---|---|---|---|---|---|---|---|---|---|
-| 1 | 3 s | 1.50 | 0.50 | 112 | 65 | 19 | 56 | 15 | 2 | 66 | 53 |
-| 1 | 10 s | 2.30 | 0.23 | 379 | 217 | 72 | 187 | 49 | 6 | 104 | 170 |
-| 1 | 25 s | 4.02 | 0.16 | 968 | 541 | 222 | 458 | 123 | 17 | 213 | 331 |
-| 4 | 3 s | 1.45 | 0.48 | 112 | 65 | 19 | 58 | 13 | 2 | 29 | 40 |
-| 4 | 10 s | 2.24 | 0.22 | 378 | 218 | 71 | 193 | 43 | 6 | 98 | 123 |
-| 4 | 25 s | 4.09 | 0.16 | 1114 | 555 | 164 | 498 | 107 | 18 | 233 | 310 |
-| 8 | 3 s | 1.32 | 0.44 | 112 | 63 | 26 | 46 | 10 | 2 | 18 | 30 |
-| 8 | 10 s | 2.02 | 0.20 | 367 | 210 | 89 | 152 | 32 | 4 | 56 | 87 |
-| 8 | 25 s | 3.73 | 0.15 | 973 | 541 | 158 | 417 | 95 | 16 | 167 | 256 |
+| 1 | 3 s | 2.13 | 0.71 | 121 | 69 | 47 | 123 | 37 | 8 | 138 | 172 |
+| 1 | 10 s | 4.15 | 0.42 | 497 | 382 | 180 | 393 | 95 | 18 | 299 | 360 |
+| 1 | 25 s | 5.89 | 0.24 | 1106 | 594 | 330 | 711 | 250 | 46 | 635 | 843 |
+| 4 | 3 s | 1.73 | 0.58 | 121 | 69 | 39 | 116 | 19 | 4 | 62 | 82 |
+| 4 | 10 s | 2.46 | 0.25 | 392 | 220 | 79 | 262 | 60 | 10 | 137 | 173 |
+| 4 | 25 s | 3.91 | 0.16 | 961 | 560 | 180 | 481 | 103 | 18 | 253 | 307 |
+| 8 | 3 s | 1.37 | 0.46 | 114 | 64 | 27 | 48 | 10 | 2 | 19 | 31 |
+| 8 | 10 s | 2.11 | 0.21 | 382 | 216 | 67 | 170 | 36 | 5 | 67 | 100 |
+| 8 | 25 s | 3.65 | 0.15 | 979 | 540 | 155 | 400 | 94 | 16 | 165 | 249 |
 
 The tower work (convs, attention, mlp, conv_out, projector) is about
-0.65 s of the 10 s clip at 8 threads; VAD (0.37 s) and mel (0.21 s) run
+0.65 s of the 10 s clip at 8 threads; VAD (0.38 s) and mel (0.22 s) run
 single-threaded in the frontend and dominate the short-clip numbers.
+End to end over HTTP (same machine, same clips, 8 threads, alternating
+runs on 2026-12-26, Q8_0.gguf + Q8_0 mmproj against transformers bf16):
+English 3.5 s clip fLLM 5.79 s (RTF 1.65) vs transformers 6.16 s
+(RTF 1.76); English 14.2 s clip 20.99 s (1.48) vs 19.54 s (1.38);
+English 5.0 s clip 6.56 s (1.31) vs 7.54 s (1.50); German 7.8 s clip
+16.42 s (2.11) vs 12.04 s (1.54); German 9.3 s clip 16.21 s (1.74) vs
+14.02 s (1.51); German 4.6 s clip 4.72 s (1.03) vs 5.48 s (1.19).
+The server profile of the 14.2 s English clip shows where the rest
+goes: prefill 0.33 s and tokens 1.36 s of decoder time on top of the
+tower stages. Quantization of the decoder is not the gap: the same
+clip through a Q4_K_M conversion took 20.61 s against Q8_0's 20.99 s.
 An earlier measurement of the full server on the converted F32 file
 (35 English clips from LibriSpeech test-clean totalling 242 s and 35
 German slices totalling 251 s, 8 threads) took 703 s (RTF 2.90) and
 801 s (RTF 3.19) against transformers (bf16, 8 torch threads) at 429 s
 (RTF 1.77) and 409 s (RTF 1.63) on another day; those values are
-superseded by the same-run alternating measurement in the report of
-this change.
+superseded by the same-run measurement above.
 Text agreement with the reference on the same clips: English word agreement
 0.996 (34 of 35 transcripts identical), German 0.967 (18 of 35 identical,
 the rest differing in single words); WER against the dataset references is
