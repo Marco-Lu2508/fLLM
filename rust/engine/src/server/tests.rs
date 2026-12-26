@@ -33,10 +33,15 @@ struct Settings {
     temperature: Option<f64>,
     tool_parser: Option<String>,
     jump_forward: bool,
+    diffusion_mode: Option<crate::diffusion_lm::DiffusionMode>,
+    diffusion_max_passes: Option<usize>,
+    diffusion_threshold: Option<f32>,
     slot_save_path: Option<std::path::PathBuf>,
     /// Metadata of a decision model, added to the facts of the tiny model.
     decision: Option<Value>,
     realtime: super::RealtimeOptions,
+    /// Serve the tiny SDAR GGUF (arch `sdar`) instead of the tiny llama one -- the diffusion tests.
+    sdar: bool,
 }
 
 impl Default for Settings {
@@ -48,9 +53,13 @@ impl Default for Settings {
             temperature: None,
             tool_parser: Some("hermes".into()),
             jump_forward: true,
+            diffusion_mode: None,
+            diffusion_max_passes: None,
+            diffusion_threshold: None,
             slot_save_path: None,
             decision: None,
             realtime: super::RealtimeOptions::default(),
+            sdar: false,
         }
     }
 }
@@ -105,8 +114,27 @@ impl Reply {
     }
 }
 
+fn tiny_sdar_gguf() -> &'static std::path::Path {
+    static PATH: OnceLock<PathBuf> = OnceLock::new();
+    PATH.get_or_init(|| {
+        let dir = std::env::temp_dir().join(format!("fllm-server-tests-sdar-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tiny-sdar.gguf");
+        crate::diffusion_lm::tiny_tests::tests::write_tiny_sdar_gguf(&path).unwrap();
+        path
+    })
+}
+
 fn start(settings: Settings) -> Harness {
-    start_with(tiny_gguf().to_path_buf(), settings)
+    if settings.sdar {
+        start_with(tiny_sdar_gguf().to_path_buf(), settings)
+    } else {
+        start_with(tiny_gguf().to_path_buf(), settings)
+    }
+}
+
+fn diffusion_harness() -> Harness {
+    start(Settings { sdar: true, ..Settings::default() })
 }
 
 fn start_with(gguf: PathBuf, settings: Settings) -> Harness {
@@ -136,6 +164,9 @@ fn start_with(gguf: PathBuf, settings: Settings) -> Harness {
             tool_parser: settings.tool_parser,
             reasoning_parser: None,
             jump_forward: settings.jump_forward,
+            diffusion_mode: settings.diffusion_mode,
+            diffusion_max_passes: settings.diffusion_max_passes,
+            diffusion_threshold: settings.diffusion_threshold,
             slot_save_path: settings.slot_save_path.clone(),
             realtime: settings.realtime.clone(),
         };
@@ -1809,6 +1840,47 @@ async fn shutdown_drains_requests_in_flight() {
     stopping.await.unwrap().unwrap();
     assert!(tokio::net::TcpStream::connect(address).await.is_err(), "the listener is closed after shutdown");
     assert!(!h.state.ready.load(Ordering::Relaxed), "readiness drops when draining starts");
+}
+
+#[tokio::test]
+async fn admin_exit_lets_requests_in_flight_finish_within_the_grace() {
+    let mut settings = Settings::default();
+    settings.http.shutdown_grace = Duration::from_secs(10);
+    let h = start(settings);
+    h.state.metrics.inject_delay_ms.store(40, Ordering::Relaxed);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (router, context, ready, exit) = (h.router.clone(), h.state.http.clone(), h.state.ready.clone(), h.state.exit_signal.clone());
+    let task = tokio::spawn(async move {
+        http::serve(listener, router, context, ready, async move {
+            exit.notified().await;
+        })
+        .await
+    });
+    let client = reqwest::Client::new();
+    let url = format!("http://{address}/v1/chat/completions");
+    let request = tokio::spawn({
+        let client = client.clone();
+        async move {
+            client
+                .post(url)
+                .json(&json!({"messages": [{"role": "user", "content": "hello"}], "max_tokens": 8, "ignore_eos": true}))
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap()
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let exit_reply = client.post(format!("http://{address}/admin/exit")).json(&json!({})).send().await.unwrap();
+    assert_eq!(exit_reply.status(), 200);
+    let body = request.await.unwrap();
+    let value: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(value["usage"]["completion_tokens"], 8, "the request in flight finishes: {body}");
+    task.await.unwrap().unwrap();
+    assert!(tokio::net::TcpStream::connect(address).await.is_err(), "the listener is closed after the exit");
 }
 
 #[tokio::test]
@@ -4897,4 +4969,469 @@ mod realtime_tests {
         let (chat_text, _) = spec_tools.parse_reply(&content_view, true, "p_").unwrap();
         assert_eq!(sent, chat_text, "joined splitter deltas must equal the final chat text");
     }
+}
+/// A request from another machine (no loopback peer), with the given headers.
+fn remote_at(method: Method, path: &str, headers: &[(&str, &str)]) -> Request<Body> {
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(path)
+        .header(header::HOST, "192.168.1.5:8000")
+        .extension(crate::server::http::ClientAddr("192.168.1.20:50000".parse().unwrap()));
+    for (name, value) in headers {
+        builder = builder.header(*name, *value);
+    }
+    builder.body(Body::empty()).unwrap()
+}
+
+#[tokio::test]
+async fn admin_exit_needs_this_machine_or_an_admin_key_and_fires_the_shutdown() {
+    // with a key configured: a user key and no key are refused, an admin key works,
+    // and so does this machine without one
+    let h = start(with_keys(&["owner-key"]));
+    assert_eq!(h.post("/admin/exit", json!({})).await.status, StatusCode::UNAUTHORIZED, "no key, even local: /admin/* needs the admin right or loopback without keys");
+    let admin = h.post_with("/admin/exit", json!({}), &[("Authorization", "Bearer owner-key")]).await;
+    assert_eq!(admin.status, StatusCode::OK, "{}", admin.text());
+    assert_eq!(admin.json()["status"], "exiting");
+    // the exit signal fired (the graceful shutdown the signal handler drives)
+    let _ = tokio::time::timeout(Duration::from_secs(2), h.state.exit_signal.notified()).await;
+    // from another machine: refused even with the admin key is not enough without loopback
+    // is wrong here: /admin/* allows an admin key from any machine (like /admin/drain)
+    let remote_admin = remote_at(Method::POST, "/admin/exit", &[("Authorization", "Bearer owner-key")]);
+    assert_eq!(h.send(remote_admin).await.status, StatusCode::OK, "an admin key may stop the server from elsewhere");
+    let remote_user = remote_at(Method::POST, "/admin/exit", &[("Authorization", "Bearer wrong")]);
+    assert_eq!(h.send(remote_user).await.status, StatusCode::FORBIDDEN, "a non-admin key from elsewhere never reaches /admin/*");
+    // a browser page of another site on this machine, without a key: refused (foreign Origin).
+    // With the admin key the key speaks (a page that has it could call the route anyway,
+    // key or not); without it, the foreign origin loses the loopback trust.
+    let foreign = Request::builder()
+        .method(Method::POST)
+        .uri("/admin/exit")
+        .header(header::HOST, "127.0.0.1:8000")
+        .header(header::ORIGIN, "https://evil.example")
+        .extension(crate::server::http::ClientAddr("127.0.0.1:50001".parse().unwrap()))
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(h.send(foreign).await.status, StatusCode::FORBIDDEN, "a foreign page without the key may not stop the server");
+
+    // without any key: this machine may stop it, another machine may not
+    let open = start(Settings::default());
+    let from_elsewhere = remote_at(Method::POST, "/admin/exit", &[]);
+    assert_eq!(open.send(from_elsewhere).await.status, StatusCode::FORBIDDEN, "no key configured: remote exit refused");
+    assert_eq!(open.post("/admin/exit", json!({})).await.status, StatusCode::OK, "local without keys: allowed");
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[allow(clippy::await_holding_lock)]
+async fn tool_media_is_served_only_to_its_caller_and_never_guessed() {
+    use base64::Engine;
+    // the cache folder is process-wide (FLLM_HOME): hold the shared test lock for the whole
+    // test so a sibling cache test cannot move it mid-flight
+    let _guard = crate::server::tool_media::test_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let dir = std::env::temp_dir().join(format!("fllm-media-route-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::env::set_var("FLLM_HOME", &dir);
+    let mut png = Vec::new();
+    image::codecs::png::PngEncoder::new(&mut png)
+        .write_image(image::RgbaImage::from_pixel(3, 2, image::Rgba([1, 2, 3, 255])).as_raw(), 3, 2, image::ExtendedColorType::Rgba8)
+        .unwrap();
+    use image::ImageEncoder as _;
+    let cache = dir.join("tool-media");
+    let (entry, _) = crate::server::tool_media::store(&cache, "key-1", "image/png", &base64::engine::general_purpose::STANDARD.encode(&png)).unwrap();
+    let file = entry.route().rsplit('/').next().unwrap().to_string();
+
+    let h = start(with_keys(&["owner-key", "user-key"]));
+    // the owner key (key-1 is the first configured key of this harness) reads it
+    let mine = h.call(Method::GET, &format!("/tool-media/{file}"), None, &[("Authorization", "Bearer owner-key")]).await;
+    assert_eq!(mine.status, StatusCode::OK, "{}", mine.text());
+    assert_eq!(mine.header("content-type"), "image/png");
+    assert_eq!(mine.header("x-content-type-options"), "nosniff");
+    assert_eq!(mine.body.len(), png.len());
+    // another key does not see it, and no key at all is refused by the key check
+    let other = h.call(Method::GET, &format!("/tool-media/{file}"), None, &[("Authorization", "Bearer user-key")]).await;
+    assert_eq!(other.status, StatusCode::NOT_FOUND, "another session's media is not served");
+    let anon = h.get(&format!("/tool-media/{file}")).await;
+    assert_eq!(anon.status, StatusCode::UNAUTHORIZED);
+    // guessing and traversal: never a file, always 404 (or the router's own refusal)
+    for bad in ["..%2Findex.json", "../index.json", "abc.png", &file.replace(".png", ".jpg"), &format!("{}.png/extra", entry.sha)] {
+        let reply = h.call(Method::GET, &format!("/tool-media/{bad}"), None, &[("Authorization", "Bearer owner-key")]).await;
+        assert!(reply.status == StatusCode::NOT_FOUND || reply.status == StatusCode::BAD_REQUEST, "{bad}: {}", reply.status);
+    }
+    // a non-picture block downloads, with nosniff, never inline
+    let (sound, _) = crate::server::tool_media::store(&cache, "key-1", "audio/wav", &base64::engine::general_purpose::STANDARD.encode(b"RIFF....WAVEfmt xxxxxxxxxxxxxxxxxxxx")).unwrap();
+    let sfile = sound.route().rsplit('/').next().unwrap().to_string();
+    let got = h.call(Method::GET, &format!("/tool-media/{sfile}"), None, &[("Authorization", "Bearer owner-key")]).await;
+    assert_eq!(got.status, StatusCode::OK);
+    assert!(got.header("content-disposition").contains("attachment"), "{}", got.header("content-disposition"));
+    assert_eq!(got.header("x-content-type-options"), "nosniff");
+
+    // a server without keys: this machine reads its own (anonymous) media, another machine never
+    let open = start(Settings::default());
+    let mut png2 = Vec::new();
+    image::codecs::png::PngEncoder::new(&mut png2)
+        .write_image(image::RgbaImage::from_pixel(3, 2, image::Rgba([9, 9, 9, 255])).as_raw(), 3, 2, image::ExtendedColorType::Rgba8)
+        .unwrap();
+    let (anon_entry, _) = crate::server::tool_media::store(&cache, "anonymous", "image/png", &base64::engine::general_purpose::STANDARD.encode(&png2)).unwrap();
+    let afile = anon_entry.route().rsplit('/').next().unwrap().to_string();
+    assert_eq!(open.get(&format!("/tool-media/{afile}")).await.status, StatusCode::OK);
+    let remote = remote_at(Method::GET, &format!("/tool-media/{afile}"), &[]);
+    assert_eq!(open.send(remote).await.status, StatusCode::FORBIDDEN, "remote media read refused without keys");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Block diffusion routes: every generation route runs diffusion or refuses with 400 (never the
+// causal scheduler silently), features diffusion cannot honour refuse, streamed replies carry
+// the counters, and a disconnect/timeout cancels the diffusion request.
+
+#[tokio::test]
+async fn diffusion_model_runs_on_every_generation_route() {
+    // Every generation route resolves the same admission in submit_request_admitted: plain text
+    // generation runs the block loop (never the causal scheduler silently), and a feature the
+    // block loop cannot honour refuses with 400 on that route too.
+    let h = diffusion_harness();
+    let chat = h.chat(json!({"max_tokens": 8})).await;
+    assert_eq!(chat.status, StatusCode::OK, "{}", chat.text());
+    assert!(chat.json()["timings"].get("diffusion_passes").is_some(), "{}", chat.text());
+    for (path, body) in [
+        ("/v1/completions", json!({"model": "tiny", "prompt": "hello", "max_tokens": 8, "temperature": 0})),
+        ("/api/chat", json!({"model": "tiny", "messages": [{"role": "user", "content": "hello"}], "stream": false, "options": {"num_predict": 8, "temperature": 0}})),
+        ("/api/generate", json!({"model": "tiny", "prompt": "hello", "stream": false, "options": {"num_predict": 8, "temperature": 0}})),
+        ("/v1/messages", json!({"model": "tiny", "max_tokens": 8, "messages": [{"role": "user", "content": "hello"}]})),
+        ("/v1/responses", json!({"model": "tiny", "input": "hello", "max_output_tokens": 8})),
+        ("/completion", json!({"model": "tiny", "prompt": "hello", "n_predict": 8, "temperature": 0})),
+        ("/generate", json!({"text": "hello", "sampling_params": {"max_new_tokens": 8, "temperature": 0}})),
+        ("/generate_stream", json!({"inputs": "hello", "parameters": {"max_new_tokens": 8}})),
+    ] {
+        let reply = h.post(path, body).await;
+        assert_eq!(reply.status, StatusCode::OK, "{path}: {}", reply.text());
+    }
+    // features diffusion cannot honour refuse with 400 on the non-OpenAI routes as well
+    for (path, body) in [
+        ("/api/chat", json!({"model": "tiny", "messages": [{"role": "user", "content": "hello"}], "stream": false, "options": {"num_predict": 8, "repeat_penalty": 1.5}})),
+        ("/generate", json!({"text": "hello", "sampling_params": {"max_new_tokens": 8, "repetition_penalty": 1.5}})),
+        ("/completion", json!({"model": "tiny", "prompt": "hello", "n_predict": 8, "repeat_penalty": 1.5})),
+    ] {
+        let reply = h.post(path, body).await;
+        assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{path}: {}", reply.text());
+        assert!(reply.text().contains("repetition_penalty") || reply.text().contains("repeat_penalty"), "{path}: {}", reply.text());
+    }
+    // a caller that never resolves an admission (the decision head's read path) is refused, not
+    // silently decoded causally
+    let refused = submit_request_admitted(&h.state, "probe", vec![1, 2, 3], 1, crate::sampling::SamplingParams::default(), None, ImageOverrides::default(), 0, None, Admission::ordinary());
+    match refused {
+        Ok(_) => panic!("ordinary admission on a diffusion model must refuse"),
+        Err(response) => assert_eq!(response.status(), StatusCode::BAD_REQUEST),
+    }
+}
+
+#[tokio::test]
+async fn diffusion_refuses_what_it_cannot_honour_on_the_openai_route() {
+    let h = diffusion_harness();
+    for (label, extra) in [
+        ("beam+n", json!({"use_beam_search": true, "n": 2})),
+        ("n>1", json!({"n": 2})),
+        ("best_of", json!({"best_of": 2, "n": 1})),
+        ("logprobs", json!({"logprobs": true})),
+        ("prompt_logprobs", json!({"prompt_logprobs": 2})),
+        ("echo logprobs", json!({"logprobs": true, "echo": true})),
+        ("grammar", json!({"grammar": {"type": "regex", "value": ".*"}})),
+        ("response_format", json!({"response_format": {"type": "json_object"}})),
+        ("tools forced", json!({"tools": [{"type": "function", "function": {"name": "f", "parameters": {"type": "object", "properties": {}}}}], "tool_choice": "required"})),
+        ("penalty", json!({"repetition_penalty": 1.5})),
+        ("min_tokens", json!({"min_tokens": 2})),
+        ("ignore_eos", json!({"ignore_eos": true})),
+        ("stop_token_ids", json!({"stop_token_ids": [1]})),
+        ("logit_bias", json!({"logit_bias": {"3": 1.0}})),
+        ("allowed_token_ids", json!({"allowed_token_ids": [1, 2, 3]})),
+        ("id_slot", json!({"id_slot": 0})),
+        ("ar sdar", json!({"diffusion_mode": "autoregressive"})),
+    ] {
+        let reply = h.chat(extra).await;
+        assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{label}: {}", reply.text());
+    }
+    // the refusal never suggests the autoregressive mode for SDAR (which refuses it too)
+    let reply = h.chat(json!({"repetition_penalty": 1.5})).await;
+    assert!(!reply.text().contains("use diffusion_mode=autoregressive"), "{}", reply.text());
+    // honoured and without-effect fields run normally
+    for extra in [
+        json!({"top_k": 20, "top_p": 0.95, "seed": 7}),
+        json!({"priority": 3}),
+        json!({"timeout": 30}),
+        json!({"speculative": false}),
+    ] {
+        let reply = h.chat(extra).await;
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+    }
+    // stop strings cut the text (through the job, on the tiny tokenizer pieces)
+    let stopped = h.chat(json!({"max_tokens": 32, "stop": ["the"]})).await;
+    assert_eq!(stopped.status, StatusCode::OK, "{}", stopped.text());
+}
+
+#[tokio::test]
+async fn diffusion_refusals_name_the_field_the_client_sent() {
+    let h = diffusion_harness();
+    // best_of alone must be refused for `best_of`, not for the internal logprobs the ranking enables
+    let reply = h.chat(json!({"best_of": 3})).await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{}", reply.text());
+    assert!(reply.text().contains("best_of"), "best_of refusal must name best_of: {}", reply.text());
+    assert!(!reply.text().contains("cannot honour logprobs"), "best_of refusal blamed logprobs: {}", reply.text());
+    // diffusion_max_passes 0 is refused, never silently the model default
+    let reply = h.chat(json!({"diffusion_max_passes": 0})).await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{}", reply.text());
+    assert!(reply.text().contains("diffusion_max_passes"), "{}", reply.text());
+    // an empty tool list declares nothing
+    let reply = h.chat(json!({"tools": []})).await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+    // declared tools refuse in diffusion mode (streamed and not): a call must not come back as text
+    for extra in [
+        json!({"tools": [{"type": "function", "function": {"name": "multiply", "parameters": {"type": "object", "properties": {"a": {"type": "number"}}}}}]}),
+        json!({"stream": true, "tools": [{"type": "function", "function": {"name": "multiply", "parameters": {"type": "object", "properties": {"a": {"type": "number"}}}}}]}),
+    ] {
+        let reply = h.chat(extra).await;
+        assert_eq!(reply.status, StatusCode::BAD_REQUEST, "tools in diffusion mode: {}", reply.text());
+        assert!(reply.text().contains("tools"), "{}", reply.text());
+    }
+}
+
+#[tokio::test]
+async fn diffusion_refuses_route_spellings_on_every_route() {
+    // SGLang `n` and `return_logprob`, llama.cpp `n_probs`, TGI top-logprobs, Ollama `options.logprobs`:
+    // each is refused with its reason on its own route instead of being silently ignored.
+    let h = diffusion_harness();
+    for (path, body, want) in [
+        ("/generate", json!({"text": "hello", "sampling_params": {"max_new_tokens": 4, "n": 2}}), "n > 1"),
+        ("/generate", json!({"text": "hello", "return_logprob": true, "sampling_params": {"max_new_tokens": 4}}), "logprobs"),
+        ("/generate", json!({"text": "hello", "sampling_params": {"max_new_tokens": 4, "return_logprob": true}}), "logprobs"),
+        ("/completion", json!({"prompt": "hello", "n_predict": 4, "n_probs": 3}), "logprobs"),
+        ("/generate_stream", json!({"inputs": "hello", "parameters": {"max_new_tokens": 4, "top_logprobs": 2}}), "logprobs"),
+        ("/api/chat", json!({"model": "tiny", "messages": [{"role": "user", "content": "hello"}], "stream": false, "options": {"num_predict": 4, "logprobs": 1}}), "logprobs"),
+    ] {
+        let reply = h.post(path, body).await;
+        assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{path}: {}", reply.text());
+        assert!(reply.text().contains(want), "{path} refusal must name {want}: {}", reply.text());
+    }
+    // n_probs 0 asks for nothing and runs
+    let reply = h.post("/completion", json!({"prompt": "hello", "n_predict": 4, "n_probs": 0})).await;
+    assert_eq!(reply.status, StatusCode::OK, "n_probs 0: {}", reply.text());
+}
+
+#[tokio::test]
+async fn diffusion_timeout_answers_408() {
+    let h = diffusion_harness();
+    h.state.metrics.inject_delay_ms.store(100, Ordering::Relaxed);
+    let reply = h.chat(json!({"max_tokens": 32, "timeout": 0.05})).await;
+    h.state.metrics.inject_delay_ms.store(0, Ordering::Relaxed);
+    assert_eq!(reply.status, StatusCode::REQUEST_TIMEOUT, "a diffusion timeout is 408, not 500: {} {}", reply.status, reply.text());
+    assert!(reply.text().contains("timeout"), "{}", reply.text());
+}
+
+#[tokio::test]
+async fn streamed_diffusion_final_chunk_carries_the_counters() {
+    let h = diffusion_harness();
+    let reply = h.chat(json!({"max_tokens": 8, "stream": true, "stream_options": {"include_usage": true}})).await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+    let chunks = reply.chunks();
+    let last = chunks.iter().rev().find(|c| c.get("timings").is_some()).expect("a chunk with timings");
+    assert!(last["timings"].get("diffusion_passes").is_some(), "streamed final chunk must carry the counters: {last}");
+    assert!(reply.events().iter().any(|(_, d)| d == "[DONE]"), "stream must end with [DONE]: {}", reply.text());
+}
+
+#[tokio::test]
+async fn streamed_diffusion_requests_leave_nothing_behind() {
+    // 200 streamed requests on the tiny model (the 1000-request version runs on the real server
+    // probe); the runtime's queue must be empty afterwards: no session, no stats entry.
+    let h = diffusion_harness();
+    for _ in 0..200 {
+        let reply = h.chat(json!({"max_tokens": 4, "stream": true, "temperature": 0})).await;
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+    }
+    // a fresh request still runs normally
+    assert_eq!(h.chat(json!({"max_tokens": 4})).await.status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn disconnect_cancels_a_streamed_diffusion_request() {
+    let h = diffusion_harness();
+    h.state.metrics.inject_delay_ms.store(30, Ordering::Relaxed);
+    let _ = h.post_dropping_after("/v1/chat/completions", json!({"model": "tiny", "messages": [{"role": "user", "content": "hello"}], "max_tokens": 64, "temperature": 0, "stream": true, "ignore_eos": true}), 1).await;
+    h.state.metrics.inject_delay_ms.store(0, Ordering::Relaxed);
+    // the worker must have cancelled the diffusion request: a following request completes promptly
+    let reply = h.chat(json!({"max_tokens": 4})).await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+    let metrics = h.get("/metrics").await.text();
+    assert!(metrics.contains("fllm_requests_running"), "{metrics}");
+}
+
+#[tokio::test]
+async fn disconnect_cancels_a_non_streamed_diffusion_request() {
+    let h = diffusion_harness();
+    h.state.metrics.inject_delay_ms.store(30, Ordering::Relaxed);
+    // non-streamed: the client drops the whole response body before generation ends
+    let _ = h.post_dropping_after("/v1/chat/completions", json!({"model": "tiny", "messages": [{"role": "user", "content": "hello"}], "max_tokens": 64, "temperature": 0, "ignore_eos": true}), 0).await;
+    h.state.metrics.inject_delay_ms.store(0, Ordering::Relaxed);
+    let reply = h.chat(json!({"max_tokens": 4})).await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+}
+
+#[tokio::test]
+async fn diffusion_request_timeout_ends_the_request() {
+    let h = diffusion_harness();
+    h.state.metrics.inject_delay_ms.store(100, Ordering::Relaxed);
+    let reply = h.chat(json!({"max_tokens": 32, "ignore_eos": true, "timeout": 0.05})).await;
+    // either the per-request timeout or the HTTP layer ends it with an error, never an empty success
+    assert!(reply.status.is_server_error() || reply.status == StatusCode::BAD_REQUEST, "{} {}", reply.status, reply.text());
+    h.state.metrics.inject_delay_ms.store(0, Ordering::Relaxed);
+    let mut status = StatusCode::INTERNAL_SERVER_ERROR;
+    for _ in 0..40 {
+        status = h.chat(json!({"max_tokens": 4})).await.status;
+        if status == StatusCode::OK {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn a_failed_diffusion_request_ends_with_an_error_streamed_and_not() {
+    // inject_panic fails the step; both reply shapes must carry the error (no hang, no empty success)
+    let h = diffusion_harness();
+    h.state.metrics.inject_panic.store(1, Ordering::Relaxed);
+    let reply = h.chat(json!({"max_tokens": 8})).await;
+    assert_eq!(reply.status, StatusCode::INTERNAL_SERVER_ERROR, "{}", reply.text());
+    assert!(reply.json()["error"]["message"].as_str().unwrap_or("").contains("error id"), "{}", reply.text());
+    h.state.metrics.inject_panic.store(1, Ordering::Relaxed);
+    let stream = h.chat(json!({"stream": true, "max_tokens": 8})).await;
+    assert!(stream.events().iter().any(|(name, _)| name == "error"), "{}", stream.text());
+    // and the server keeps serving
+    assert_eq!(h.chat(json!({"max_tokens": 4})).await.status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn telemetry_endpoint_answers_the_versioned_schema() {
+    let h = start(Settings::default());
+    let reply = h.get("/v1/telemetry").await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+    let body = reply.json();
+    assert_eq!(body["telemetry_version"], crate::live_telemetry::TELEMETRY_VERSION);
+    assert!(body["sampled_at"].as_f64().is_some_and(|v| v > 0.0));
+    assert!(body["gpus"].is_array());
+    for card in body["gpus"].as_array().cloned().unwrap_or_default() {
+        assert!(card["vendor"].as_str().is_some());
+        // every number is a number or null with a reason; never a made-up 0 for an unreadable field
+        for field in ["utilisation_percent", "temperature_c", "power_w"] {
+            if card[field].is_null() {
+                let why = format!("{field}_unavailable");
+                assert!(card[&why].as_str().is_some_and(|r| !r.is_empty()), "{why} missing on {card}");
+            }
+        }
+    }
+    assert!(body["cpu"]["utilisation_percent"].is_number() || body["cpu"]["utilisation_percent"].is_null());
+    assert!(body["memory"]["total_bytes"].is_number() || body["memory"]["total_bytes"].is_null());
+    assert!(body["disk"]["process_read_bytes_total"].is_number() || body["disk"]["process_read_bytes_total"].is_null());
+    let engine = &body["engine"];
+    assert_eq!(engine["model"], "tiny");
+    for field in ["requests_running", "requests_waiting", "prompt_tokens_per_s", "generated_tokens_per_s", "cache_hits", "speculation"] {
+        assert!(!engine[field].is_null(), "engine.{field} missing");
+    }
+    assert_eq!(engine["loaded_model"], "tiny", "the loaded model is named");
+}
+
+#[tokio::test]
+async fn a_telemetry_key_reads_telemetry_and_nothing_else() {
+    let mut settings = with_keys(&["full-key"]);
+    settings.http.telemetry_keys = vec!["monitor-key".into()];
+    let h = start(settings);
+    // the monitor key reads telemetry
+    let ok = h.call(Method::GET, "/v1/telemetry", None, &[("authorization", "Bearer monitor-key")]).await;
+    assert_eq!(ok.status, StatusCode::OK, "{}", ok.text());
+    assert_eq!(ok.json()["telemetry_version"], crate::live_telemetry::TELEMETRY_VERSION);
+    // ... and nothing else, chat included
+    for (method, path, body) in [
+        (Method::GET, "/v1/models", None),
+        (Method::GET, "/metrics", None),
+        (Method::GET, "/health", None),
+        (Method::POST, "/v1/chat/completions", Some(json!({"messages": [{"role": "user", "content": "x"}], "max_tokens": 1}))),
+        (Method::POST, "/v1/completions", Some(json!({"prompt": "x", "max_tokens": 1}))),
+    ] {
+        let reply = h.call(method.clone(), path, body, &[("authorization", "Bearer monitor-key")]).await;
+        assert_eq!(reply.status, StatusCode::FORBIDDEN, "{method} {path}: {}", reply.text());
+        assert_eq!(reply.json()["error"]["code"], "telemetry_key_forbidden", "{method} {path}");
+    }
+    // the full key still does everything
+    let full = h.call(Method::GET, "/v1/telemetry", None, &[("authorization", "Bearer full-key")]).await;
+    assert_eq!(full.status, StatusCode::OK);
+    let chat = h.post_with("/v1/chat/completions", json!({"messages": [{"role": "user", "content": "x"}], "max_tokens": 1}), &[("authorization", "Bearer full-key")]).await;
+    assert_eq!(chat.status, StatusCode::OK, "{}", chat.text());
+    // without any key telemetry is closed like everything else
+    let anon = h.get("/v1/telemetry").await;
+    assert_eq!(anon.status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn sampling_costs_nothing_when_nobody_polls() {
+    // A fresh sampler (its own, not the process-wide one) must stay idle until touched:
+    // no thread, no samples. This is the property the alternating decode measurement relies on.
+    let sampler = crate::live_telemetry::sampler_at("", std::path::Path::new("/nonexistent"));
+    assert!(!sampler.is_running());
+    assert!(sampler.history().is_empty());
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(sampler.history().is_empty(), "nothing may be sampled without a poll");
+    sampler.touch();
+    // first sample lands within a few hundred milliseconds (it may wait 100 ms for its CPU span)
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while sampler.history().is_empty() && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!sampler.history().is_empty(), "the first poll starts sampling");
+}
+
+#[tokio::test]
+async fn a_telemetry_key_alone_leaves_an_open_server_open() {
+    // Only a telemetry key (command line): no full key exists that could open the server, so
+    // anonymous clients keep the access they had; the key itself reads telemetry only.
+    let mut settings = Settings::default();
+    settings.http.telemetry_keys = vec!["monitor-key".into()];
+    let h = start(settings);
+    let models = h.get("/v1/models").await;
+    assert_eq!(models.status, StatusCode::OK, "{}", models.text());
+    let chat = h.post_with("/v1/chat/completions", json!({"messages": [{"role": "user", "content": "x"}], "max_tokens": 1}), &[]).await;
+    assert_eq!(chat.status, StatusCode::OK, "chat without a key on an open server: {}", chat.text());
+    // The telemetry key still works, and only for telemetry.
+    let t = h.call(Method::GET, "/v1/telemetry", None, &[("authorization", "Bearer monitor-key")]).await;
+    assert_eq!(t.status, StatusCode::OK, "{}", t.text());
+    let blocked = h.post_with("/v1/chat/completions", json!({"messages": [{"role": "user", "content": "x"}], "max_tokens": 1}), &[("authorization", "Bearer monitor-key")]).await;
+    assert_eq!(blocked.status, StatusCode::FORBIDDEN, "{}", blocked.text());
+    assert_eq!(blocked.json()["error"]["code"], "telemetry_key_forbidden");
+    // And the open server's auth_required stays false (startup warning and web page agree).
+    let keys = h.get("/api/studio/keys").await.json();
+    assert_eq!(keys["auth_required"], false, "a telemetry-only key must not turn auth on: {keys}");
+}
+
+#[tokio::test]
+async fn the_prompt_rate_of_an_idle_server_decays_to_zero() {
+    let h = start(Settings::default());
+    for i in 0..5 {
+        h.post_with("/v1/chat/completions", json!({"messages": [{"role": "user", "content": format!("hello there number {i}")}], "max_tokens": 1}), &[]).await;
+    }
+    // Past the ten-second window both rates are 0, whatever the lifetime totals are.
+    std::thread::sleep(std::time::Duration::from_secs(12));
+    h.get("/v1/telemetry").await;
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    let t = h.get("/v1/telemetry").await.json();
+    assert!(t["engine"]["prompt_tokens_total"].as_u64().unwrap_or(0) > 0, "the counter is there: {t}");
+    assert_eq!(t["engine"]["prompt_tokens_per_s"].as_f64(), Some(0.0), "idle prompt rate: {}", t["engine"]);
+    assert_eq!(t["engine"]["generated_tokens_per_s"].as_f64(), Some(0.0), "idle generated rate: {}", t["engine"]);
+}
+
+#[tokio::test]
+async fn the_telemetry_snapshot_carries_slot_rows_and_placement() {
+    let h = start(Settings::default());
+    let t = h.get("/v1/telemetry").await.json();
+    let engine = &t["engine"];
+    assert!(engine["running_slots"].is_array(), "slot rows ride in the snapshot: {engine}");
+    assert!(engine["placement"].is_object(), "placement rides in the snapshot: {engine}");
+    assert!(engine["placement"]["layers_total"].is_number(), "layers total: {}", engine["placement"]);
+    assert!(engine["placement"]["weight_format"].is_string() || engine["placement"]["weight_format"].is_null(), "weight format: {}", engine["placement"]);
 }

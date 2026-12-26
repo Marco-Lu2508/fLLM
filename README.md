@@ -11,6 +11,7 @@ APIs from one port. Backends: the CPU (AVX2, AVX-512, NEON), CUDA, native Vulkan
 (Vulkan, Metal, DirectX 12), plus SYCL, Intel NPU and TPU paths in various states. It also has a terminal chat
 (`fllm-rs run`), a headless coding agent and a Telegram / Matrix gateway, encoder and embedding models, and image input
 (SigLIP/Idefics3 projectors, Qwen-VL).
+Block diffusion models (Nemotron-Labs-Diffusion, SDAR) fill a whole block of tokens in a few parallel passes instead of one token per pass (DiffusionGemma is refused at load with its reason); on a CPU at the reference threshold they are slower than one token per pass (294 tokens in 301 reference passes), see [docs/diffusion-language-models.md](docs/diffusion-language-models.md).
 
 The Rust workspace (`rust/engine`, `rust/checkpoint`, `rust/gguf-probe`) has no llama.cpp or GGML
 dependency. The only non-Rust sources are the GPU kernels (CUDA, HIP, Metal, SYCL, shaders), which are
@@ -178,6 +179,7 @@ One port, several dialects, all translated onto the same chat pipeline
 | llama.cpp | `/completion`, `/infill`, `/tokenize`, `/detokenize`, `/embedding`, `/props`, `/slots`, `/apply-template` |
 | Encoders | `/v1/embeddings`, `/v1/rerank`, `/rerank`, `/v1/score`, `/classify`, `/pooling` |
 | Decision models | `/v1/systemone`: typed questions about a text answered with probabilities (OpenJev, Kev, Lev, Nimble, Perplexity Decider, LFM2-D1, H2O Lightning; text only, see [docs/server-api.md](docs/server-api.md#decision-models)) |
+| Extraction models | `/v1/extract` (and `/v1/systemone`): GLiNER2 span checkpoints (`fastino/gliner2-base-v1`, `GLiNER2.5-Decide`) return entities, typed structures, relations and classifications as spans with probabilities and offsets, CPU only (see [docs/server-api.md](docs/server-api.md#extraction-models)) |
 | Other | `/` the built-in Studio (browser app), `/health`, `/metrics` (Prometheus) |
 
 Common to the chat routes: streaming (SSE); tool calling with 19 tool-call parsers (Hermes/Qwen, Qwen3-Coder,
@@ -246,7 +248,12 @@ not a repeated benchmark or an AMD/multi-GPU result.
   A mixture-of-experts model larger than the machine's memory starts at once (the GGUF is mapped) and reads the experts it routes to
   from the file; `--expert-cache-mb auto|SIZE|off` sets the host memory for experts, the log reports the speed class, `/metrics` and the
   Studio footer show hit ratio and bytes read per token. Run with OLMoE-1B-7B (4.2 GB) under 1 to 6 GiB limits on Linux and with a 1 GiB
-  budget on Windows; the pinned hot set on the GPU is not done ([docs/moe-streaming.md](docs/moe-streaming.md)). Queued SSD reads for cold experts and lookup-table rows (`--table-io`, `--expert-io`, `--warm-start`; docs/direct-reads.md) are opt-in by default (tables choose automatically and keep the page cache when they fit), fall back to buffered reads where the file system refuses them.
+  budget on Windows; `--gpu-expert-cache auto|SIZE|off` keeps the hottest experts in GPU slots across all layers when the model does not fit
+  as whole layers and computes the others on the processor beside them ([docs/moe-streaming.md](docs/moe-streaming.md)).
+  Promotions are price-gated (measured staging and host-miss prices, at most a quarter of the token time). Measured on a Tesla T4: Qwen3-30B-A3B in Q8_0 (32.5 GB) 14.0 tok/s with the cache and 9.0 without. OLMoE-1B-7B with a quarter of its experts in slots, compared with a fixed set (medians of three alternating pairs): BF16 20.9 and 20.0, Q8_0 24.0 and 21.5, Q4_K_M 34.9 and 31.5. The cache is for models that do not fit into graphics memory: OLMoE fits and runs 2 to 6 times faster whole on the card. Queued SSD reads for cold experts and lookup-table rows (`--table-io`, `--expert-io`, `--warm-start`; docs/direct-reads.md) are opt-in.
+- **KV cache in host memory (`--kv-resident off|auto|N`, default `off`).** The card holds a window of the KV cache and the memory it saves goes to weights.
+  For models whose layers all use a sliding window or chunks; on a T4 with a 10 GB budget a 7.7 GB Mistral-7B runs at 10.3 to 10.7 instead of 5.5 tok/s
+  ([docs/kv-resident.md](docs/kv-resident.md)).
 - **Scheduling.** Continuous batching, chunked prefill, prefix cache (hybrid and state-space models
   switch off prefix sharing), beam search (`use_beam_search`, CPU backend), `--multi-step N`
   (several decode rounds per scheduler round, off by default and CPU only until it is verified elsewhere) and
@@ -294,9 +301,13 @@ and the log folder.
   It also **learns from your sessions, on by default** (a switch in the Code settings, per project too): it writes a skill after a complex task that went well, revises a skill that failed (the old text is kept and
   comes back if the revision does not hold up; a skill you wrote is never overwritten), saves notes about the project and dated lines about you from your own messages. Every change is in a *What I learned* feed with Undo.
 - **Skills and MCP servers**: install skills from any GitHub repository or the skills.sh directory, and find MCP servers
-  in the official registry or on Smithery; nothing runs before you read the command and save it.
+  in the official registry or on Smithery; nothing runs before you read the command and save it. Pictures, sound and
+  files a tool returns are shown in the chat and seen by vision models, and with `--allow-engine` another assistant can
+  ask this server about its status, models and logs (changes only after a plan with a confirmation token; the token does not ask
+  a person by itself, the tool hints tell the client to ask).
 - **Settings > Engine** for the output cache, prompt sharing, telemetry (OTLP) and the disk tier; **API keys with an
-  admin right** protect the server's own settings. Settings, plugins, agents and notes live in fLLM's own folder
+  admin right** protect the server's own settings.
+- **Live telemetry and a terminal monitor:** `GET /v1/telemetry` (schema v1) reports per-card utilisation, memory, temperature, power, clock and PCIe rate (NVML at run time, AMD through sysfs), processor, memory (container limits included) and disk reads, plus the engine's own counters; `fllm-rs monitor` watches it in seven terminal views, and a telemetry-only key can read that one route and nothing else. `fllm-rs doctor --bundle` (and Save diagnostics in the app) writes one redacted diagnostics file for bug reports. Settings, plugins, agents and notes live in fLLM's own folder
   (`%LOCALAPPDATA%\fLLM`, `~/.local/share/fllm`, or `FLLM_HOME`).
 - **Operation**: Docker images and Compose files, Kubernetes manifests and a Helm chart in [deploy/](deploy), and
   `fllm-router`, a prefix-aware router for several servers, which can also run disaggregated prefill / decode ([docs/router.md](docs/router.md),

@@ -89,6 +89,7 @@ impl RustDecoder {
             chunk: None,
             sinks: None,
             alibi_slopes: None,
+        prefix_unresident: false,
         };
         let reference = std::env::var("FLLM_MLA_KERNEL").is_ok_and(|v| v == "ref");
         let attn = scratch.acquire(rows * heads * mc.value * 4).map_err(err)?;

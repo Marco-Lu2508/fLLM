@@ -19,7 +19,12 @@ pub struct MemoryPlan {
     pub non_layer_bytes: u64,
     pub scratchpad_bytes: u64,
     pub kv_cache_bytes: u64,
+    /// Device KV blocks the plan budgets (the window when resident).
     pub kv_block_count: usize,
+    /// Logical KV blocks (pool at full context); equals `model.pool_blocks()`
+    /// when resident, `kv_block_count` otherwise. Readers that size the
+    /// context or the logical pool use this, never the device count.
+    pub kv_logical_blocks: usize,
     /// KV blocks that would fit with every layer completely on the device (the context to choose when the requested
     /// one does not fit and decode speed matters more than context length).
     pub all_on_device_kv_blocks: usize,
@@ -27,6 +32,103 @@ pub struct MemoryPlan {
     pub total_layers: usize,
     pub marlin_q4k_dual: bool,
     pub marlin_q4k_extra_bytes: u64,
+    /// The expert-slot pool of the GPU hot-expert cache (docs/moe-streaming.md): attention, norms,
+    /// routers, shared experts, the head and the KV of every layer are on the device first, and what is
+    /// left of the budget becomes slots across all routed layers. `0` slots with `uses_slots == false`
+    /// means the plan kept the whole-layer split (a model that fits, or the slot plan switched off).
+    pub expert_slots: usize,
+    pub expert_slot_bytes: u64,
+    pub expert_bytes_total: u64,
+    /// All routed experts of the model (layers x experts per layer): the denominator of `expert_share`.
+    pub expert_total: usize,
+    pub expert_share: f64,
+    /// The slot plan is in force for this model (`--gpu-expert-cache` not off, every MoE layer eligible).
+    pub uses_slots: bool,
+    /// Bytes the routed experts of layers beyond the whole-layer split occupy: they stay in host memory
+    /// and are computed by the processor (or streamed, for prompts).
+    pub host_expert_bytes: u64,
+    /// Host-resident KV (`--kv-resident`): device bytes are the window, host
+    /// bytes are the complete copy. Zero when off. Set by the planner
+    /// BEFORE `kv_block_count` and `offload_layers` are chosen (the window
+    /// frees device bytes for weights/hot experts), and read by the start
+    /// report.
+    pub kv_resident_window_bytes: u64,
+    pub kv_resident_host_bytes: u64,
+    pub kv_resident_freed_bytes: u64,
+    /// Whether the complete KV fits beside the weights on this device
+    /// (the `auto` verdict). `true` when resident mode is off.
+    pub kv_resident_complete_fits: bool,
+}
+
+/// One routed expert tensor family of the model file (`ffn_gate_exps.weight` and its siblings): the plan
+/// counts these with their device size so the slot pool is sized from what the upload really takes.
+fn routed_expert_tensor(name: &str) -> bool {
+    name.starts_with("blk.") && (name.contains("_exps.weight") || name.contains("_gate_up_exps.weight"))
+}
+
+/// Number of the hot-expert slots the budget leaves, given the dense weights, the KV pool the caller
+/// protects, the scratch and the overhead: attention and the head are placed first, the rest of the
+/// budget is slots. Returns `(slots, bytes)`.
+pub fn expert_slot_budget(budget_bytes: u64, dense_bytes: u64, kv_bytes: u64, scratch_bytes: u64, overhead_bytes: u64, avg_expert_bytes: u64, total_experts: usize) -> (usize, u64) {
+    let fixed = dense_bytes.saturating_add(kv_bytes).saturating_add(scratch_bytes).saturating_add(overhead_bytes);
+    let room = budget_bytes.saturating_sub(fixed);
+    if avg_expert_bytes == 0 || total_experts == 0 {
+        return (0, 0);
+    }
+    let slots = ((room / avg_expert_bytes) as usize).min(total_experts);
+    (slots, slots as u64 * avg_expert_bytes)
+}
+
+/// Whether the named backend implements every operation the slot path calls. The planner keeps the
+/// slot plan off (with a message at the call site) where this is false instead of failing at the
+/// first token. CUDA (and HIP through the same kernel library where its operations exist) and the
+/// CPU test backend in grouped mode support it; Vulkan and Metal do not implement the masked sort,
+/// the hole pointer tables or the pool-entry writes today.
+pub fn slot_plan_supported_for(backend: &str) -> bool {
+    matches!(backend, "cuda" | "cpu")
+}
+
+/// The page-locked host-memory budget of the CUDA stream (docs/moe-streaming.md): everything when
+/// the model and a reserve fit into the free RAM (so a model that fits keeps the previous,
+/// fully-pinned speed), otherwise a bounded part of the free RAM. `host_free` is the free RAM the
+/// caller measured; `model_bytes` the bytes pinning may ever touch for this model (its file size
+/// is the safe bound). An explicit `FLLM_PIN_BUDGET_MB` (0 disables pinning) wins over both.
+pub fn pin_budget_for(model_bytes: u64, host_free: u64, explicit_mb: Option<u64>) -> u64 {
+    if let Some(mb) = explicit_mb {
+        return mb.saturating_mul(1 << 20);
+    }
+    let reserve = (host_free / 8).max(1 << 30);
+    let usable = host_free.saturating_sub(reserve);
+    if model_bytes <= usable {
+        return model_bytes;
+    }
+    // Bounded part: a quarter of the free RAM, at least 2 GiB while the machine has it, never more
+    // than the usable memory.
+    usable.min((host_free / 4).max(2 << 30))
+}
+
+/// Serve start decision for one single-device plan: whether the plan
+/// forces a context lowering or a logical-pool cut. With a resident
+/// window the device count is the window, so neither may fire on it:
+/// context and logical pool stay, and the freed bytes go to weights.
+/// `context_auto` says whether `--ctx` was left automatic; only then may
+/// `speed_first` lower the context (keeping every layer on the device
+/// beats the full window next to offloaded feed-forward weights).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ServePlanDecision {
+    pub lower_context: bool,
+    pub cut_pool: bool,
+}
+
+pub fn serve_plan_decision(plan: &MemoryPlan, table_stride: usize, pool_blocks: usize, resident: bool, context_auto: bool) -> ServePlanDecision {
+    if resident {
+        return ServePlanDecision { lower_context: false, cut_pool: false };
+    }
+    let speed_first = context_auto && plan.offload_layers < plan.total_layers && plan.all_on_device_kv_blocks >= 256;
+    ServePlanDecision {
+        lower_context: plan.kv_block_count < table_stride || speed_first,
+        cut_pool: plan.kv_block_count < pool_blocks,
+    }
 }
 
 /// Bytes the weights of a model occupy on a device of `backend`: the stored sizes, except that block-wise and per-row FP8 tensors are expanded
@@ -167,6 +269,25 @@ impl MemoryPlan {
         Self::plan_for_device(model, free_vram, total_vram, utilization, gpu_layers_arg, max_tokens, if marlin_q4k_allowed { "cuda" } else { "" })
     }
 
+    /// As `plan_for_device`, but the KV-resident window (blocks per layer,
+    /// `Some` only when the typed request engages) is planned BEFORE the
+    /// device pool size and the offloaded layers: the device holds only the
+    /// window, so the freed bytes go to weights/hot experts. The complete
+    /// KV stays logical (`model.pool_blocks()` unchanged).
+    #[allow(clippy::too_many_arguments)]
+    pub fn plan_for_device_windowed(
+        model: &GgufModel,
+        free_vram: u64,
+        total_vram: u64,
+        utilization: f64,
+        gpu_layers_arg: Option<&str>,
+        max_tokens: usize,
+        backend: &str,
+        window_blocks: Option<usize>,
+    ) -> Result<Self, String> {
+        Self::plan_inner(model, free_vram, total_vram, utilization, gpu_layers_arg, max_tokens, backend, window_blocks)
+    }
+
     /// `plan_for_backend` for a named backend ("cuda", "vulkan", ...): the weights count with the size they take on that device after the
     /// upload step (`device_tensor_bytes`), so a model whose formats the backend has to expand is planned with the expanded sizes and the
     /// layers that do not fit keep their feed-forward weights in host memory (memory-mapped, through the expert cache) instead of
@@ -180,6 +301,20 @@ impl MemoryPlan {
         max_tokens: usize,
         backend: &str,
     ) -> Result<Self, String> {
+        Self::plan_inner(model, free_vram, total_vram, utilization, gpu_layers_arg, max_tokens, backend, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn plan_inner(
+        model: &GgufModel,
+        free_vram: u64,
+        total_vram: u64,
+        utilization: f64,
+        gpu_layers_arg: Option<&str>,
+        max_tokens: usize,
+        backend: &str,
+        window_blocks: Option<usize>,
+    ) -> Result<Self, String> {
         let marlin_q4k_allowed = backend == "cuda";
         let util = utilization.clamp(0.01, 1.0);
         let budget_bytes = ((free_vram as f64) * util) as u64;
@@ -188,13 +323,41 @@ impl MemoryPlan {
         let hidden = model.hidden_size();
         let vocab = model.vocab_size();
 
-        // Weights per kind of tensor, from the GGUF index
+        // Weights per kind of tensor, from the GGUF index. Routed experts are counted apart from the
+        // feed-forward of a layer: the slot plan below sizes its pool from the device bytes of one
+        // expert (all three projections of one layer's expert).
         let (mut layer_attn, mut layer_ffn, mut total_model_bytes, mut head_bytes) = (0u64, 0u64, 0u64, 0u64);
         let (mut tied_head, mut untied_device_embd) = (0u64, 0u64);
+        let (mut routed_expert_bytes, mut routed_expert_count) = (0u64, 0u64);
+        let experts_per_layer = model.config().moe.as_ref().map_or(0, |m| m.experts);
         for t in &model.mapping().index().tensors {
             let bytes = device_tensor_bytes(t, backend);
             total_model_bytes += bytes;
-            if t.name.starts_with("blk.") {
+            if routed_expert_tensor(&t.name) {
+                routed_expert_bytes += bytes;
+                // One stacked tensor holds every expert of its layer: the expert count is its third
+                // dimension (gate/up/down are separate tensors, a fused gate/up tensor still has the
+                // experts as its third dimension), so the average below divides the routed bytes by
+                // the number of experts, not by the number of tensors.
+                // The expert count of a layer appears in each of its three projection tensors;
+                // count it once per layer (the gate tensor, or the first routed tensor seen).
+                if t.name.contains("_gate_exps") || t.name.contains("_gate_up_exps") {
+                    routed_expert_count += if t.dimensions.len() >= 3 {
+                        // GGUF dimensions are [cols, rows, experts] for stacked expert tensors
+                        // in this engine's index (see `TensorInfo`): experts is the last dimension.
+                        *t.dimensions.last().unwrap_or(&0)
+                    } else {
+                        experts_per_layer as u64
+                    };
+                }
+                if t.name.starts_with("blk.") {
+                    if t.name.contains(".ffn_") {
+                        layer_ffn += bytes;
+                    } else {
+                        layer_attn += bytes;
+                    }
+                }
+            } else if t.name.starts_with("blk.") {
                 if t.name.contains(".ffn_") {
                     layer_ffn += bytes;
                 } else {
@@ -246,7 +409,9 @@ impl MemoryPlan {
         // Smallest pool worth giving up decode speed for: one full-context sequence. More concurrent sequences share the
         // pool (the scheduler preempts when it runs dry); offloading feed-forward layers to the host costs far more.
         let min_blocks = model.table_stride().max(1) as u64;
-        let fixed = non_layer_bytes + scratchpad_bytes + overhead_bytes + min_blocks * kv_block_bytes;
+        // Device pool when resident: the window (logical pool unchanged).
+        let device_min_blocks = window_blocks.map(|w| (w as u64).min(min_blocks)).unwrap_or(min_blocks);
+        let fixed = non_layer_bytes + scratchpad_bytes + overhead_bytes + device_min_blocks * kv_block_bytes;
 
         // Leading layers whose weights are completely on the device; the others keep only their attention there.
         let all_on_device = total_layers as u64 * bytes_per_layer;
@@ -312,9 +477,13 @@ impl MemoryPlan {
         };
         let final_available_for_kv = budget_bytes.saturating_sub(final_reserved);
 
-        let kv_block_count = final_available_for_kv
-            .checked_div(kv_block_bytes)
-            .map_or(model.pool_blocks(), |blocks| (blocks as usize).min(model.pool_blocks()));
+        let kv_block_count = match window_blocks {
+            // Device holds the window only; the logical pool is model.pool_blocks().
+            Some(w) => w.min(model.pool_blocks()),
+            None => final_available_for_kv
+                .checked_div(kv_block_bytes)
+                .map_or(model.pool_blocks(), |blocks| (blocks as usize).min(model.pool_blocks())),
+        };
         let kv_cache_bytes = (kv_block_count as u64) * kv_block_bytes;
         let all_reserved = non_layer_bytes + total_layers as u64 * bytes_per_layer + scratchpad_bytes + overhead_bytes
             + if marlin_q4k_dual { marlin_q4k_extra } else { 0 };
@@ -328,6 +497,91 @@ impl MemoryPlan {
             total_model_bytes
         };
 
+        // The hot-expert slot pool (docs/moe-streaming.md), decided here and only here: when the
+        // model does not fit completely and the planner asked for the whole-layer split (`auto`, no
+        // explicit --gpu-layers), the bytes that split would spend on the leading layers' experts
+        // instead become slots over all routed layers. Attention (and with it the KV), norms,
+        // routers, shared experts and the head are already counted in `dense`, so they are placed
+        // first; the pool is what the budget leaves after the KV pool the whole-layer plan sized.
+        // No reserve is subtracted: the pool buffers are preallocated once at load (the staging
+        // copies into existing memory), so there is no promotion slack to reserve. The decoder uses
+        // `expert_slots` as it stands (plan and pool agree by construction).
+        // A model that fits completely keeps the old plan untouched (`auto` must not change it), and
+        // an explicit slot size or percent overrides the count (the artificial budgets of the tests);
+        // an explicit size that does not fit the free memory is an error here, at the start, naming
+        // the largest possible value, never an out-of-memory later. A backend without the slot
+        // operations keeps the whole-layer split.
+        let switch = crate::gpu_expert_cache::switch();
+        let routed_layer_set: std::collections::BTreeSet<usize> = model
+            .mapping()
+            .index()
+            .tensors
+            .iter()
+            .filter(|t| routed_expert_tensor(&t.name))
+            .filter_map(|t| t.name.strip_prefix("blk.").and_then(|r| r.split('.').next()).and_then(|n| n.parse::<usize>().ok()))
+            .collect();
+        let routed_layers = routed_layer_set.len();
+        let total_routed_experts = (routed_layers as u64 * experts_per_layer as u64) as usize;
+        let avg_expert = if routed_expert_count > 0 { routed_expert_bytes / routed_expert_count.max(1) } else { 0 };
+        let fits_completely = offload_layers == total_layers && !marlin_q4k_dual;
+        let explicit = matches!(switch, crate::gpu_expert_cache::Switch::Bytes(_) | crate::gpu_expert_cache::Switch::Percent(_));
+        let slot_ops = slot_plan_supported_for(backend);
+        let slot_plan_live = switch != crate::gpu_expert_cache::Switch::Off
+            && total_routed_experts > 0
+            && avg_expert > 0
+            && slot_ops
+            && (explicit || !fits_completely)
+            && !matches!(gpu_layers_arg, Some(s) if s != "auto")
+            && std::env::var_os("FLLM_NO_GPU_EXPERT_SLOTS").is_none();
+        let (expert_slots, expert_slot_bytes, expert_share, uses_slots) = if slot_plan_live && (!fits_completely || explicit) {
+            let protected_kv = kv_cache_bytes.max(min_blocks * kv_block_bytes);
+            let dense_ffn = layer_ffn.saturating_sub(routed_expert_bytes);
+            let dense = non_layer_bytes + total_layers as u64 * attn_per_layer + dense_ffn;
+            let (auto_slots, _bytes) = expert_slot_budget(budget_bytes, dense, protected_kv, scratchpad_bytes, overhead_bytes, avg_expert, total_routed_experts);
+            let slots = match switch {
+                crate::gpu_expert_cache::Switch::Bytes(b) => {
+                    let want = ((b / avg_expert.max(1)) as usize).min(total_routed_experts);
+                    let largest = want.min(auto_slots);
+                    if fits_completely {
+                        // The whole model is on the device already: an explicit size at or above the
+                        // expert total means every expert resident (the pool checks see all of them).
+                        if b >= routed_expert_bytes { total_routed_experts } else { largest }
+                    } else if want > auto_slots {
+                        return Err(format!(
+                            "the requested GPU expert cache of {} bytes needs {want} slots, but only {auto_slots} slots ({:.2} GiB) fit into the free device memory of {:.2} GiB (largest possible: {} slots, {} bytes); raise the device memory or lower --gpu-expert-cache",
+                            b,
+                            (auto_slots as u64 * avg_expert) as f64 / (1u64 << 30) as f64,
+                            budget_bytes as f64 / (1u64 << 30) as f64,
+                            auto_slots,
+                            auto_slots as u64 * avg_expert
+                        ));
+                    } else {
+                        want
+                    }
+                }
+                crate::gpu_expert_cache::Switch::Percent(p) => {
+                    let want = ((total_routed_experts as f64 * p / 100.0) as usize).min(total_routed_experts);
+                    if !fits_completely && want > auto_slots {
+                        return Err(format!(
+                            "the requested GPU expert cache of {p}% ({want} slots) does not fit into the free device memory of {:.2} GiB (largest possible: {auto_slots} slots, {:.1}%); raise the device memory or lower --gpu-expert-cache",
+                            budget_bytes as f64 / (1u64 << 30) as f64,
+                            100.0 * auto_slots as f64 / total_routed_experts.max(1) as f64
+                        ));
+                    }
+                    want
+                }
+                _ => auto_slots,
+            };
+            let bytes = slots as u64 * avg_expert;
+            let live = slots > 0;
+            (if live { slots } else { 0 }, if live { bytes } else { 0 }, if total_routed_experts > 0 { slots as f64 / total_routed_experts as f64 } else { 0.0 }, live)
+        } else if slot_plan_live && fits_completely {
+            (total_routed_experts, routed_expert_bytes, 1.0, false)
+        } else {
+            (0, 0, 0.0, false)
+        };
+        let host_expert_bytes = routed_expert_bytes.saturating_sub(expert_slot_bytes.min(routed_expert_bytes));
+
         Ok(Self {
             total_vram_bytes: total_vram,
             free_vram_bytes: free_vram,
@@ -339,11 +593,23 @@ impl MemoryPlan {
             scratchpad_bytes,
             kv_cache_bytes,
             kv_block_count,
+            kv_logical_blocks: model.pool_blocks(),
             all_on_device_kv_blocks,
             offload_layers,
             total_layers,
             marlin_q4k_dual,
             marlin_q4k_extra_bytes: marlin_q4k_extra,
+            expert_slots,
+            expert_slot_bytes,
+            expert_bytes_total: routed_expert_bytes,
+            expert_total: total_routed_experts,
+            expert_share,
+            uses_slots,
+            host_expert_bytes,
+            kv_resident_window_bytes: window_blocks.map_or(0, |w| w as u64 * kv_block_bytes),
+            kv_resident_host_bytes: window_blocks.map_or(0, |_| model.pool_blocks() as u64 * kv_block_bytes),
+            kv_resident_freed_bytes: window_blocks.map_or(0, |w| (model.pool_blocks().saturating_sub(w) as u64) * kv_block_bytes),
+            kv_resident_complete_fits: window_blocks.is_none(),
         })
     }
 
@@ -783,4 +1049,159 @@ mod tests {
         assert_eq!(device_tensor_bytes(&iq3, "cuda"), tensor_bytes(&iq3));
         assert_eq!(device_weight_bytes(&[q8k.clone(), q4k.clone()], "vulkan"), device_tensor_bytes(&q8k, "vulkan") + device_tensor_bytes(&q4k, "vulkan"));
     }
+
+
+    #[test]
+    fn the_pin_budget_follows_the_model() {
+        let gib = 1u64 << 30;
+        for (ram, model, want_all) in [(16 * gib, 4 * gib, true), (16 * gib, 40 * gib, false), (64 * gib, 4 * gib, true), (64 * gib, 40 * gib, true), (64 * gib, 100 * gib, false), (128 * gib, 100 * gib, true), (128 * gib, 40 * gib, true)] {
+            let got = pin_budget_for(model, ram, None);
+            if want_all {
+                assert_eq!(got, model, "RAM {ram} model {model}: a model that fits keeps full pinning");
+            } else {
+                assert!(got < model && got <= ram, "RAM {ram} model {model}: bounded part {got}");
+                assert!(got >= 2 * gib, "RAM {ram} model {model}: at least 2 GiB bounded part, got {got}");
+            }
+        }
+        // a quarter of the free RAM is the bounded part below the cap
+        assert_eq!(pin_budget_for(100 * gib, 64 * gib, None), 16 * gib);
+        assert_eq!(pin_budget_for(40 * gib, 16 * gib, None), 4 * gib);
+        // explicit wins, 0 disables
+        assert_eq!(pin_budget_for(4 * gib, 64 * gib, Some(512)), 512 << 20);
+        assert_eq!(pin_budget_for(4 * gib, 64 * gib, Some(0)), 0);
+    }
+
+    /// Every Stream/Backend method the slot path calls must be implemented by the CUDA backend:
+    /// checked against the Rust sources (the method name appears as an impl) and, for the extern
+    /// "C" kernels behind them, against the .cu/.h files with their argument counts. The same
+    /// scan runs for HIP, Vulkan and Metal: where an operation is missing the slot plan must be
+    /// off (`slot_plan_supported_for` / `moe_slot_ops_supported`), never a failure at first token.
+    #[test]
+    fn every_slot_path_operation_is_implemented_or_the_plan_is_off() {
+        let root = pathlib_root();
+        let read = |rel: &str| -> String { std::fs::read_to_string(root.join(rel)).unwrap_or_default() };
+        let join_all = |files: &[&str]| files.iter().map(|f| read(f)).collect::<Vec<_>>().join("\n");
+        // Stream/Backend methods the slot path needs (moe_slots_forward and its helpers).
+        let methods = [
+            "fn moe_route_ex(", "fn moe_align_masked_host(", "fn moe_grouped_linear(", "fn moe_combine_ex(",
+            "fn moe_gate_scale(", "fn upload_pointer_table_opt(", "fn upload_bias_table_opt(",
+            "fn write_pool_entry(", "fn write_table_entries(", "fn allocate_buffer(", "fn upload_weight(",
+            "fn upload_expert_weight(", "fn moe_slot_ops_supported(",
+        ];
+        let cuda_rs = join_all(&["rust/engine/src/backend/cuda.rs", "rust/engine/src/backend/cuda/moe.rs"]);
+        for m in methods {
+            assert!(cuda_rs.contains(m), "CUDA backend does not implement {m}");
+        }
+        // extern "C" names + argument counts against .cu and .h.
+        let externs: &[(&str, &[&str])] = &[
+            ("fllm_cuda_moe_route2", &["rust/engine/cuda/moe.cu", "rust/engine/cuda/fllm_cuda.h", "rust/engine/cuda/api.cu"]),
+            ("fllm_cuda_moe_align_masked", &["rust/engine/cuda/moe.cu", "rust/engine/cuda/fllm_cuda.h", "rust/engine/cuda/api.cu"]),
+            ("fllm_cuda_moe_grouped", &["rust/engine/cuda/moe_marlin.cu", "rust/engine/cuda/moe.cu", "rust/engine/cuda/fllm_cuda.h", "rust/engine/cuda/api.cu"]),
+            ("fllm_cuda_moe_combine2", &["rust/engine/cuda/moe.cu", "rust/engine/cuda/fllm_cuda.h", "rust/engine/cuda/api.cu"]),
+            ("fllm_cuda_moe_gate_scale", &["rust/engine/cuda/moe.cu", "rust/engine/cuda/fllm_cuda.h", "rust/engine/cuda/api.cu"]),
+        ];
+        let count_args = |decl: &str| -> Option<usize> {
+            let open = decl.find('(')?;
+            let close = decl.rfind(')')?;
+            let inner = decl[open + 1..close].trim();
+            if inner.is_empty() || inner == "void" { return Some(0) }
+            Some(inner.matches(',').count() + 1)
+        };
+        let decl_of = |text: &str, name: &str| -> Option<String> {
+            // First declaration/definition of `name(` up to its semicolon or opening brace.
+            let hay: Vec<char> = text.chars().collect();
+            let needle: Vec<char> = format!("{name}(").chars().collect();
+            let mut at = 0usize;
+            while at + needle.len() <= hay.len() {
+                let window: String = hay[at..at + needle.len()].iter().collect();
+                if window == format!("{name}(") {
+                    let start = hay[..at].iter().rposition(|&c| c == ';' || c == '{' || c == '}').map(|p| p + 1).unwrap_or(0);
+                    let mut end = at;
+                    while end < hay.len() && hay[end] != ';' && hay[end] != '{' { end += 1; }
+                    return Some(hay[start..end].iter().collect());
+                }
+                at += 1;
+            }
+            None
+        };
+        for (name, files) in externs {
+            let mut counts = Vec::new();
+            for f in *files {
+                let text = read(f);
+                // gather every declaration of this name in the file (definition in .cu counts too)
+                let mut from = 0usize;
+                let bytes = text.as_bytes();
+                while let Some(rel) = text[from..].find(&format!("{name}(")) {
+                    let abs = from + rel;
+                    let start = text[..abs].rfind([';', '{', '}']).map(|p| p + 1).unwrap_or(0);
+                    let mut end = abs;
+                    while end < bytes.len() && bytes[end] != b';' && bytes[end] != b'{' { end += 1; }
+                    if let Some(n) = count_args(&text[start..end]) { counts.push(n); }
+                    from = abs + name.len() + 1;
+                }
+                let _ = decl_of(&text, name);
+            }
+            assert!(!counts.is_empty(), "{name} missing from cuda sources");
+            assert!(counts.iter().all(|&n| n == counts[0]), "{name}: argument counts {counts:?} disagree between .cu/.h/Rust declarations");
+        }
+        // HIP forwards to the CUDA backend but its kernel library stubs the grouped operations:
+        // the gate must say off there.
+        let hip = join_all(&["rust/engine/src/backend/hip/backend.rs"]);
+        assert!(hip.contains("fn moe_slot_ops_supported("), "HIP backend must answer the slot gate");
+        assert!(!slot_plan_supported_for("hip"), "HIP slot plan must stay off");
+        // Vulkan and Metal implement neither the masked sort nor the hole tables: off.
+        assert!(!slot_plan_supported_for("vulkan"));
+        assert!(!slot_plan_supported_for("metal"));
+        let vk = join_all(&["rust/engine/src/backend/vulkan/backend.rs", "rust/engine/src/backend/vulkan/stream.rs"]);
+        let metal = join_all(&["rust/engine/src/backend/metal/backend.rs", "rust/engine/src/backend/metal/stream/moe.rs", "rust/engine/src/backend/metal/stream.rs"]);
+        for (label, text) in [("vulkan", &vk), ("metal", &metal)] {
+            assert!(!text.contains("fn moe_align_masked_host("), "{label} unexpectedly implements the masked sort");
+            assert!(!text.contains("fn upload_pointer_table_opt("), "{label} unexpectedly implements hole tables");
+        }
+        assert!(slot_plan_supported_for("cuda"));
+    }
+
+    fn pathlib_root() -> std::path::PathBuf {
+        // The workspace root from this file's location (rust/engine/src/backend/memory.rs).
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().unwrap_or_else(|_| std::path::PathBuf::from("."))
+    }
+
+    #[test]
+    fn resident_window_never_shrinks_context_or_logical_pool() {
+        // Model that does not fit whole: with a window the plan must keep
+        // the logical pool and context, and put at least as many layers
+        // on the device as without the option.
+        let model = model("llama-q4k");
+        let free = 900u64 << 20;
+        let plain = MemoryPlan::plan_for_device(&model, free, free, 0.9, None, 512, "cuda").unwrap();
+        let windowed = MemoryPlan::plan_for_device_windowed(&model, free, free, 0.9, None, 512, "cuda", Some(4)).unwrap();
+        assert_eq!(windowed.kv_logical_blocks, model.pool_blocks(), "logical pool unchanged by window");
+        assert_eq!(windowed.kv_block_count, 4.min(model.pool_blocks()), "device count is the window");
+        let d_plain = serve_plan_decision(&plain, model.table_stride(), model.pool_blocks(), false, true);
+        let d_res = serve_plan_decision(&windowed, model.table_stride(), model.pool_blocks(), true, true);
+        assert!(!d_res.lower_context && !d_res.cut_pool, "resident must not lower context or cut pool: {d_res:?} vs plain {d_plain:?}");
+        assert!(windowed.offload_layers >= plain.offload_layers, "window frees bytes for weights: {} vs {}", windowed.offload_layers, plain.offload_layers);
+        assert!(windowed.kv_resident_freed_bytes > 0 || model.pool_blocks() <= 4);
+    }
+
+    #[test]
+    fn resident_window_keeps_context_even_when_all_on_device_context_exists() {
+        // The shape that used to lose: window on, some layers still off the
+        // device, and all_on_device_kv_blocks >= 256. Without the window the
+        // decision lowers the context for speed; with it, it must not.
+        let model = model("llama-q4k");
+        let free = 900u64 << 20;
+        let windowed = MemoryPlan::plan_for_device_windowed(&model, free, free, 0.9, None, 512, "cuda", Some(4)).unwrap();
+        let mut windowed = windowed;
+        windowed.offload_layers = windowed.total_layers.saturating_sub(1);
+        windowed.all_on_device_kv_blocks = 1024;
+        let plain = { let mut p = windowed.clone(); p.kv_block_count = model.pool_blocks(); p };
+        let d_plain_auto = serve_plan_decision(&plain, model.table_stride(), model.pool_blocks(), false, true);
+        let d_plain_ctx = serve_plan_decision(&plain, model.table_stride(), model.pool_blocks(), false, false);
+        let d_res = serve_plan_decision(&windowed, model.table_stride(), model.pool_blocks(), true, true);
+        assert!(d_plain_auto.lower_context, "speed_first lowers without a window (all-on-device ctx?): {d_plain_auto:?}");
+        assert!(!d_plain_ctx.lower_context, "explicit --ctx keeps the long window: {d_plain_ctx:?}");
+        assert!(!d_res.lower_context && !d_res.cut_pool, "resident must never lower the context it exists to keep: {d_res:?}");
+    }
+
 }

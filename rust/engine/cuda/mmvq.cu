@@ -60,11 +60,16 @@ mmvq_q4k_kernel(const uint8_t *W_, const int8_t *Xq_, const float2 *Xs_, float *
     float *Y = Y_;
     if (wtab) {
         const int slot = blockIdx.y;
-        W = wtab[ids[slot]];
+        const int e = ids[slot];
+        Y += (size_t)slot * rows;
+        if (e < 0 || !wtab[e]) {
+            if (threadIdx.x == 0) for (int r = 0; r < rows; r++) Y[r] = 0.f;
+            return;
+        }
+        W = wtab[e];
         Xq += (size_t)(slot / xdiv) * cols;
         Xs += (size_t)(slot / xdiv) * (cols >> 5);
-        Y += (size_t)slot * rows;
-        if (btab) bias = btab[ids[slot]];
+        if (btab) bias = btab[e];
     }
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int row0 = (blockIdx.x * 4 + warp) * R;
@@ -184,11 +189,16 @@ mmvq_q6k_kernel(const uint8_t *W_, const int8_t *Xq_, const float2 *Xs_, float *
     float *Y = Y_;
     if (wtab) {
         const int slot = blockIdx.y;
-        W = wtab[ids[slot]];
+        const int e = ids[slot];
+        Y += (size_t)slot * rows;
+        if (e < 0 || !wtab[e]) {
+            if (threadIdx.x == 0) for (int r = 0; r < rows; r++) Y[r] = 0.f;
+            return;
+        }
+        W = wtab[e];
         Xq += (size_t)(slot / xdiv) * cols;
         Xs += (size_t)(slot / xdiv) * (cols >> 5);
-        Y += (size_t)slot * rows;
-        if (btab) bias = btab[ids[slot]];
+        if (btab) bias = btab[e];
     }
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int row0 = (blockIdx.x * 4 + warp) * R;
@@ -405,11 +415,16 @@ mmvq_leg_kernel(const uint8_t *W_, const int8_t *Xq_, const float2 *Xs_, float *
     const float *bias = bias_;
     if (wtab) {
         const int slot = blockIdx.y;
-        W = wtab[ids[slot]];
+        const int e = ids[slot];
+        Y += (size_t)slot * rows;
+        if (e < 0 || !wtab[e]) {
+            if (threadIdx.x == 0) for (int r = 0; r < rows; r++) Y[r] = 0.f;
+            return;
+        }
+        W = wtab[e];
         Xq += (size_t)(slot / xdiv) * cols;
         Xs += (size_t)(slot / xdiv) * (cols >> 5);
-        Y += (size_t)slot * rows;
-        if (btab) bias = btab[ids[slot]];
+        if (btab) bias = btab[e];
     }
     constexpr bool AFF = KIND == KIND_Q4_1 || KIND == KIND_Q5_1;
     constexpr bool FIVE = KIND == KIND_Q5_0 || KIND == KIND_Q5_1;
@@ -553,10 +568,14 @@ mmvq_q2_0_kernel(const uint8_t *W_, const int8_t *Xq_, const float2 *Xs_, float 
     if (wtab) {
         const int slot = blockIdx.y;
         const int e = ids[slot];
+        Y += (size_t)slot * rows;
+        if (e < 0 || !wtab[e]) {
+            if (threadIdx.x == 0) for (int r = 0; r < rows; r++) Y[r] = 0.f;
+            return;
+        }
         W = wtab[e];
         Xq += (size_t)(slot / xdiv) * cols;
         Xs += (size_t)(slot / xdiv) * (cols >> 5);
-        Y += (size_t)slot * rows;
         if (btab) bias = btab[e];
         if (w_scales) ws = w_scales[e];
     }
@@ -688,9 +707,13 @@ moe_q4z_gemv_kernel(const float *__restrict__ X_, float *__restrict__ Y_, int ro
                     const float *w_scales = nullptr) {
     const int slot = blockIdx.y;
     const int e = ids[slot];
+    float *Y = Y_ + (size_t)slot * rows;
+    if (e < 0 || !wtab[e]) {
+        if (threadIdx.x == 0) for (int r = 0; r < rows; r++) Y[r] = 0.f;
+        return;
+    }
     const uint8_t *W = wtab[e];
     const float *X = X_ + (size_t)(slot / xdiv) * cols;
-    float *Y = Y_ + (size_t)slot * rows;
     const float *bias = btab ? btab[e] : nullptr;
     const float ws = w_scales ? w_scales[e] : 1.f;
 
@@ -785,6 +808,11 @@ moe_nvfp4_gemv_kernel(const uint8_t *const *__restrict__ wtab, const int8_t *__r
                       const float *const *__restrict__ btab, const float *__restrict__ w_scales) {
     const int slot = blockIdx.y;
     const int e = ids[slot];
+    float *Y0 = Y_ + (size_t)slot * rows;
+    if (e < 0 || !wtab[e]) {
+        if (threadIdx.x == 0) for (int r = 0; r < rows; r++) Y0[r] = 0.f;
+        return;
+    }
     const uint8_t *W = wtab[e];
     const int8_t *Xq = Xq_ + (size_t)(slot / xdiv) * cols;
     const float2 *Xs = Xs_ + (size_t)(slot / xdiv) * (cols >> 5);
@@ -923,11 +951,15 @@ mmvq_q4k_glu_kernel(const uint8_t *const *wtab_gate, const uint8_t *const *wtab_
                     int rows, int cols, int xdiv, int glu_mode, float alpha, float limit, const float *w_scales = nullptr) {
     const int slot = blockIdx.y;
     const int e = ids[slot];
+    float *Y = Y_ + (size_t)slot * rows;
+    if (e < 0 || !wtab_gate[e] || !wtab_up[e]) {
+        if (threadIdx.x == 0) for (int r = 0; r < rows; r++) Y[r] = 0.f;
+        return;
+    }
     const uint8_t *Wg = wtab_gate[e];
     const uint8_t *Wu = wtab_up[e];
     const int8_t *Xq = Xq_ + (size_t)(slot / xdiv) * cols;
     const float2 *Xs = Xs_ + (size_t)(slot / xdiv) * (cols >> 5);
-    float *Y = Y_ + (size_t)slot * rows;
     const float *bg = btab_gate ? btab_gate[e] : nullptr;
     const float *bu = btab_up ? btab_up[e] : nullptr;
     const float ws = w_scales ? w_scales[e] : 1.f;

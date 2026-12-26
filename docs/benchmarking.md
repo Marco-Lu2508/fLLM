@@ -16,6 +16,14 @@ level L3 of [test-levels.md](test-levels.md): it only means something with the m
 All of this is measured over HTTP against a running `fllm-rs serve`, with a streaming client, because that is what users get.
 `rust/engine/examples/perf_decode.rs` measures decoding without the server for kernel work.
 
+## Sending a result in
+
+Use the **Community benchmark** issue template: the command line, the model and quantization, the version and install route, the
+hardware and driver, and every setting that differs from the defaults (context, threads, device, speculative decoding, caches).
+Attach the diagnostics file from `fllm-rs doctor --bundle` (or compare against the maintainer numbers below with
+`fllm-rs bench-report`) so the hardware key matches the run. A number without the setup is not a result; a number with the
+setup can be checked by anyone with the same card.
+
 ## The benchmark client
 
 `fllm-rs bench` is an HTTP client for any OpenAI-compatible server (fLLM, vLLM, llama.cpp, SGLang, Ollama), so one tool and one

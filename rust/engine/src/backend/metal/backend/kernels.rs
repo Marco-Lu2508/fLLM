@@ -306,6 +306,7 @@ fn attention_kernels(c: &mut Collector) {
         chunk: None,
         sinks: None,
         alibi_slopes: None,
+    prefix_unresident: false,
     };
     let table: Vec<i64> = (0..64).collect();
     for kind in [1, 2] {

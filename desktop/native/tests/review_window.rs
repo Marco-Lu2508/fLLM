@@ -77,7 +77,7 @@ fn notes(app: &App) -> Vec<String> {
 /// The last card with this id (`None` when the id is not in the list).
 fn call(app: &App, id: &str) -> Option<fllm_app::code::Call> {
     app.code().items.iter().find_map(|i| match i {
-        fllm_app::code::Item::Call(c) if c.id == id => Some(c.clone()),
+        fllm_app::code::Item::Call(c) if c.id == id => Some((**c).clone()),
         _ => None,
     })
 }
@@ -89,7 +89,7 @@ fn last_call(app: &App) -> fllm_app::code::Call {
         .iter()
         .rev()
         .find_map(|i| match i {
-            fllm_app::code::Item::Call(c) => Some(c.clone()),
+            fllm_app::code::Item::Call(c) => Some((**c).clone()),
             _ => None,
         })
         .expect("a card")

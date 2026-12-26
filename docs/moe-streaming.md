@@ -63,10 +63,10 @@ were the budget, the statistics, a way to see what it costs, a start-up report, 
   `experts: <class>, N% cached, M MB read/token` (from `expert_streaming` in `/api/studio/status`).
 * `FLLM_EXPERT_TRACE=FILE` writes `tick layer rows experts` per routing call, to replay cache policies offline.
 
-Not done: the **pinned hot set on the GPU**. The grouped CUDA/Vulkan kernels index one table of all experts of a layer (a missing expert has
-no entry), and `DeviceMoe` is immutable after upload, so a hot subset needs a table with holes, the host-routed `moe_on_device` path for
-those layers, and device uploads from the forward pass. That is a separate change and could not be tested here (no spare GPU time).
-Today a layer beyond the device budget runs its experts on the CPU from the mapping, and this cache manages that memory.
+Not done (the host part above): the **pinned hot set on the GPU**. That is section 7, added later: a
+layer beyond the device budget keeps a budgeted subset of its experts in device slots over all routed
+layers, and runs the missing ones on the processor beside the device work. Everything above (budget,
+speed class, statistics) still applies to the experts that stay on the host.
 
 ## 3. Platforms
 
@@ -157,9 +157,196 @@ systemd-run --user -p MemoryMax=8G -p MemorySwapMax=0 --scope fllm-rs serve ... 
 
 ## 6. Open
 
-* Hot experts on the GPU (section 2), and a GPU-side cache of streamed experts.
-* CUDA: bound `CudaStream::pin` by the budget when the experts do not fit (written once, not kept: it could not be compiled on a CUDA host
-  in this session).
-* Prediction of the next layer from the hidden state (a small learned or cached router approximation) instead of the last token's set.
+* A GPU-side cache of streamed experts (the experts a page-out evicted from host memory would be
+  re-read from the SSD; the slot pool of section 7 uploads a missing expert once and keeps it).
+* Prediction of the next layer from the hidden state (a small learned or cached router approximation)
+  instead of the last token's set.
 * Tests on a slow drive (SATA, network storage): on NVMe nothing beat the kernel's own LRU; read-ahead may help where latency is high.
 * No model larger than the machine's memory was run; the largest real test is OLMoE (4.2 GB) under a 1 GiB limit.
+
+## 7. Hot experts on the GPU (the slot pool)
+
+When a model does not fit into graphics memory as whole layers, the planner can spend the VRAM that
+is left on a pool of expert slots across **all** routed layers instead of on the leading layers'
+experts: attention, norms, routers, shared experts, the head and the KV of every layer go to the
+device first, and the remaining budget (respecting `--gpu-memory-utilization`) becomes slots. The
+planner (`backend/memory.rs::plan_for_device`) is the one place that decides the slot count; the
+decoder uses its number unchanged, so plan and pool agree by construction. There is no reserve
+subtracted from explicit requests: the pool buffers are preallocated once at load and a promotion
+copies into them, so there is no promotion slack to reserve. An explicit size or percent that does
+not fit the free device memory is an error at the start naming the largest possible value, never
+an out-of-memory later. A model that fits completely keeps the old plan byte for byte (`auto`
+changes nothing for it; an explicit size or percent does take effect there too), and
+`--gpu-expert-cache off` keeps the whole-layer split. `--strict-device` refuses a slot plan that
+would run experts on the CPU. A backend without the slot operations (today Vulkan and Metal, and
+HIP whose grouped kernels are stubbed) keeps the whole-layer split with a log line at the start;
+`Backend::moe_slot_ops_supported` is the gate, and a source-scan test
+(`every_slot_path_operation_is_implemented_or_the_plan_is_off`) checks every method and extern
+kernel argument count the slot path needs against the CUDA, HIP, Vulkan and Metal sources.
+
+* **Switches.** `--gpu-expert-cache auto|SIZE|off` (environment `FLLM_GPU_EXPERT_CACHE`): `auto`
+  takes the planner's leftover, `off` disables the pool, a size is a byte size (`4G`) or a percent
+  (`30%`) of the routed experts. `FLLM_GPU_EXPERT_CACHE_NO_ADAPT=1` fixes the resident set (see
+  exactness below). `FLLM_PIN_BUDGET_MB` bounds the page-locked host memory of the CUDA stream
+  (`0` disables pinning): the default follows the model, everything when the model and a reserve
+  fit into the free RAM (so a model that fits keeps the previous, fully-pinned speed), otherwise a
+  bounded part (a quarter of the free RAM, at least 2 GiB). `backend/memory.rs::pin_budget_for`
+  computes it and is tested for 16/64/128 GiB machines with 4/40/100 GiB models.
+* **Tables and pool.** Each slotted layer keeps pointer tables with **one entry per expert**,
+  indexed by the expert number, null where the expert is not resident (no remap, no slot numbers
+  in kernels), for every layer of the plan (also one that starts with no resident expert). The
+  grouped and decode kernels skip a null entry and write a zero row; the sort drops those pairs.
+  A complete layer keeps its present path and speed. The weights live in a pool of equal slots per
+  size class, allocated once at load with the packed bytes of each projection (including the
+  Marlin layout `upload_expert_weight` produces: the slot has the size of the packed form). A
+  promotion uploads the staged packed bytes into the victim slot's existing buffers and rewrites
+  the pointer, bias and scale entries of the two layers. Nothing is allocated or freed while
+  tokens are generated, and the bytes on the card never exceed the plan. The scale entries are
+  filled at load from the host weights and rewritten with the pointer entries after every
+  promotion.
+* **Decode (the split).** The layer routes on the device and fetches ids and weights in **one**
+  download (one buffer, one synchronising copy). When nothing is missing, nothing else is
+  transferred and the whole layer runs grouped on the device. Otherwise the hidden states are
+  fetched (only then), the grouped kernels run for the resident experts from the ids/weights
+  already on the card (no re-upload), the missing ones run on the processor at the same time, one
+  sum is uploaded and added. The shared expert is added in exactly one place in every branch (the
+  device combination when the resident part ran there, the host sum otherwise), with its gate
+  `sigmoid(g . x)` where it has one. Several sequences in one batch work: the routing is the union
+  over the rows, every expert keeps the rows that chose it. Measured with a counting stream on the
+  tiny two-layer model (per decode token, grouped path): everything resident 3 downloads
+  (544 B: one combined ids+weights download per layer plus the step's logits) and 1 upload
+  (1024 B, the step's input staging); half resident with missing experts 4 downloads (1568 B:
+  the hidden states of the missing layer fetched additionally) and 2 uploads (2048 B). No
+  `device_sync` per layer: promotions copy in stream order.
+* **Prompts.** Only the missing experts are streamed over PCIe (`FLLM_HOST_STREAM_MIN` decides
+  processor against streaming, as before); the resident ones are never uploaded again. Where the
+  backend cannot stream a layer's formats, the missing part runs on the processor instead (the
+  same sum, only the placement differs).
+* **The missing experts on the processor** run in the fused form of the whole-layer host path
+  (`moe_forward`): for one token all chosen missing experts go through one joined
+  `Linear::forward_experts` pass over the thread pool instead of one expert at a time with all
+  threads on a single row.
+* **Adaptation and staging.** The policy (`rust/engine/src/gpu_expert_cache.rs`) is a pure module
+  with flat arrays sized by the number of experts (counts, slots, admission round, in-flight and
+  staged flags): its memory is bounded by the model (16 thousand f32 counts for 61 x 256 experts)
+  and never grows with the number of tokens, tested after 20000 tokens. There are no heaps. A
+  routing event touches only the chosen experts. Once per token step (never per layer) one round
+  decays every count and scans the flat arrays once for the hottest missing experts, the coldest
+  eligible residents and the empty slots; the victim is the resident with the smallest present
+  count, so an expert that was hot long ago loses its slot as soon as its count fades. The round
+  costs (standalone probe with the engine's call pattern, release, this machine) 0.063 ms per
+  token for 48 x 128 experts and 0.152 ms for 61 x 256: one scan of 6144 resp. 15616 counts plus
+  the chosen experts. A randomised test compares the scan, token by token, with a naive reference
+  implementation of the same rules. The named promotions are **staged**: the victim still counts
+  as resident and the incoming one as missing. A helper thread (`fllm-expert-stage`) reads the
+  incoming experts' file bytes from the mapping and runs the backend's host conversion over them
+  (`Backend::expert_device_part`: the same conversion a first upload runs, so a promoted expert
+  carries the device layout and type, never the file layout; the page faults happen there, bounded
+  by the round's byte budget, and each staging is timed in the server log). The converted bytes are
+  fresh `Vec`s owned by the helper thread (there is no pinned staging buffer; the copy into the
+  slot is the only transfer), and the step thread applies
+  a staged promotion before the first MoE layer of a later token, only when its bytes are
+  complete, by uploading into the victim slot's existing buffers in stream order and rewriting
+  the two table entries; a promotion whose staging failed (or whose device type does not match
+  the layer's kinds) is cancelled in the policy (the victim keeps its slot) and counted in
+  `fllm_gpu_expert_cache_failures_total`. Slot sizes come from `max(device_weight_bytes, file
+  bytes)` per projection plus an extra buffer for a permutation or scale table, and size classes
+  are keyed by device kinds as well as bytes, so a promotion never overwrites a slot of a
+  different format. A format whose first upload needs a repack kernel on the device (a Marlin
+  shadow) is refused for the cache at load and the whole-layer path serves it. The start set is a saved profile per model file (version 2, real layer numbers,
+  small JSON in the autotune cache directory, written at most once a minute while running and on
+  drop; old-version and other-model files are ignored, and any slots a profile leaves empty are
+  filled evenly at load), otherwise an even fill that then learns. Promotion counts and bytes are
+  bounded per round (margin 1.2x plus a floor, at most 8 promotions and 256 MiB per token), and
+  the policy also prices a promotion: the staging thread and the host miss pass report their
+  measured seconds per byte to the policy, and a promotion is only named when the saving it is
+  expected to buy over its stay (decayed counts from a slow evidence count, shrunk by their own
+  evidence, times a horizon of 64 tokens) beats the promotion price
+  by a safety factor of 2, with at most a quarter of the windowed token time spent on
+  promotions. The horizon comes from a replay of a recorded OLMoE routing (4 prompts, 524 tokens,
+  256 of 1024 experts resident). Host time plus staging time relative to the fixed set, by the
+  price of a promotion in uses of the expert on the host (57 was measured on a T4 host):
+
+  | Price | Horizon 64 | 128 | 256 | 512 |
+  |---|---|---|---|---|
+  | 57 | 1.00 | 1.00 | 1.01 | 1.15 |
+  | 20 | 0.99 | 0.95 | 0.93 | 1.02 |
+  | 8 | 0.87 | 0.81 | 0.82 | 0.88 |
+
+  The default is 64: longer horizons save more on this trace, but from 80 on the policy follows
+  noise when all experts are equally likely. At a price of 57 the set does not adapt, and it
+  should not. On synthetic traces adaptation
+  stays within 2 % of the fixed set, beats it
+  where favourites change, and stops promoting under uniform routing. The BF16 to FP16
+  conversion the staging thread runs for cards below sm_80 is vectorized (AVX2/F16C where the
+  host has it, the table elsewhere, identical bytes); staging converts the three
+  projections in parallel and reads ahead the three tensors.
+  A promotion whose upload fails after its first bytes landed empties its slot (both table
+  entries nulled, the victim missing, the slot free) instead of leaving the victim resident
+  over a mixed expert, and every promotion is revalidated against the policy before its
+  first byte, so a slot reused since planning is never overwritten blindly. Failures are
+  logged once per reason and counted per normalized reason in `/metrics`
+  (`fllm_gpu_expert_cache_failures_by_reason_total`). Promotions only ever evict a victim of
+  the incoming expert's kind profile (gate/up/down device types) and only fill a same-profile
+  free slot: a Q4_K_M preset mixes Q4_K and Q6_K projections, so a promotion must never
+  overwrite a slot of a different kind (verified by a mixed-kind policy test). A promotion
+  that fails for a permanent reason (kind, size, refused conversion) blocks its expert for
+  good; a transient failure pauses it for rounds.
+* **Speed.** Measured on a Tesla T4 with 8 host threads, tokens per second including the prompt.
+  A model that does not fit, Qwen3-30B-A3B in Q8_0 (32.5 GB, 1656 slots, two prompts): 14.0 with
+  `auto`, 9.0 with `off`. OLMoE-1B-7B with 256 of its 1024 experts in slots:
+
+  | Format | Whole model on the card | Slots | Fixed set | CPU |
+  |---|---|---|---|---|
+  | BF16 | 39.5 | 20.9 | 20.0 | 13.1 |
+  | Q8_0 | 134.3 | 24.0 | 21.5 | 15.2 |
+  | Q4_K_M | 200.9 | 34.9 | 31.5 | 19.8 |
+
+  Slots and fixed set are medians of three alternating runs that spread by up to 3 tok/s, the
+  other columns are one run. At PCIe 3
+  throughput (about 6 GB/s effective host to device on the T4's x16 link), promotion traffic
+  alone floors the token before any conversion. The cache is for models that do not fit into
+  graphics memory; OLMoE fits and runs 2 to 6 times faster whole on the card.
+  A token's time is bounded below by
+  `max(resident expert bytes / VRAM bandwidth, missing expert bytes / RAM bandwidth) + transfers`:
+  the resident part reads its weights from graphics memory, the missing part from host memory, and
+  the two run at the same time, so the token waits for the slower of the two, plus one small
+  download (ids and weights) and, when something is missing, the download of the hidden states and
+  the upload of the host sum.
+* **Exactness.** Device and processor kernels round differently, so the text may depend on where an
+  expert sits. What is guaranteed: the split computes the same sum the whole-layer path computes
+  (resident experts on the device, missing ones on the processor, router weights applied either
+  way, the shared expert once). On the CPU backend the difference against the run without the cache
+  is the CPU device kernels' own rounding (largest relative difference about 3e-5 over 16 steps at
+  every budget from 0 to 100 percent, the same at 100 percent where nothing is missing, so it comes
+  from the kernels, not from the split), and the forced tokens are identical. What is **not**
+  guaranteed is that a GPU run with adaptation writes the same tokens as a run without it: an
+  adaptation round changes which experts run where, and the rounding follows the placement. The
+  deterministic choice is a fixed set without adaptation (`FLLM_GPU_EXPERT_CACHE_NO_ADAPT=1`): the
+  set is then the start set (saved profile or even fill) for the whole run, and the output no longer
+  depends on when a round happened to move a slot. A run that fits completely is untouched by all
+  of this (`auto`).
+* **Metrics.** `fllm_gpu_expert_cache_slots`, `_filled`, `_experts_total`, `_expert_bytes`,
+  `_occupied_bytes`, `_share`, `_hits_total`, `_misses_total`, `_hit_ratio`, `_promotions_total`,
+  `_fills_total`, `_bytes_uploaded_total`, `_rounds_total`, `_failures_total`, `_adapt`,
+  `_deterministic` on
+  `/metrics`, and `gpu_expert_cache` next to `expert_streaming` in `/api/studio/status` (slots,
+  filled, experts total, bytes, occupied bytes, share, hit ratio, hits, misses, promotions, fills,
+  bytes uploaded, rounds, failures, adapt, deterministic, label).
+* **Tests.** `moe_slots_logits_do_not_depend_on_the_expert_budget`
+  (`rust/engine/src/tiny_models.rs`): tiny random Qwen3-MoE on the CPU backend with an artificial
+  slot budget at 0, 1 expert, 25, 50 and 100 percent resident, adaptation on and off, prompt and
+  decode, two sequences in one batch, against the run without the cache. Further tests cover the
+  edge cases (long prompt, shared expert, table/policy agreement, planner expert size, saved
+  profile with leading dense layers, filling empty slots, plan/pool agreement), prompt lengths
+  1, 6, 31, 32, 48 and a two-chunk prompt, a tiny Qwen2-MoE with a shared gate and a selection
+  bias, adaptation over 120 decode tokens with a changing topic, a randomised 60-token decode
+  that checks policy, table entries (read back themselves) and pool after every token, and the
+  transfer counts above. With
+  `FLLM_CPU_MOE_GROUPED=1` (only `1`; `0` counts as off) the CPU backend takes exactly the card's
+  grouped path (device routing, grouped kernels, per-expert tables), and the same tests run
+  through it, so the split is exercised against the host reference there too. The selftest `moe`
+  group gained the hole-table checks
+  (`moe align (masked)`, `moe grouped (holes)`): the masked sort must drop exactly the missing
+  pairs, and a grouped product through tables with holes must match the f64 layer with zero rows for
+  the missing experts. `fllm-rs selftest-gpu --only moe` runs them on a card.

@@ -242,6 +242,13 @@ impl RustDecoder {
         let mut ids = scratch.acquire(pairs * 4).map_err(err)?;
         let mut weights = scratch.acquire(pairs * 4).map_err(err)?;
         stream.moe_route_ex(&logits, dev.bias.as_ref(), &mut ids, &mut weights, rows, scored, k, &dev.route).map_err(err)?;
+        // The hot-expert pool (docs/moe-streaming.md section 7): a slotted layer's tables hold one
+        // entry per expert, null where missing, and the kernels index them by the expert id itself
+        // (no remap): a null entry is skipped with a zero output row, and the sort below drops those
+        // pairs. `moe_slots_forward` only calls this whole-layer path when nothing chosen is missing,
+        // so the nulls are never indexed here; the resident-only grouped run drops them in its sort.
+        let slot_layer = dm.slots.as_ref();
+        let mapped_ids: Option<crate::backend::DeviceBuffer> = None;
         // the weights of the zero experts leave the pairs: `zero_scale[r] * x[r]` is their whole contribution. The decode kernels index their tables by
         // id, so those pairs are redirected to expert 0 with weight 0; the sorted path skips ids beyond the local experts (their rows of `y` stay zero)
         let mut zero_scale = None;
@@ -250,8 +257,39 @@ impl RustDecoder {
             stream.moe_zero_fold(&mut zs, &mut ids, &mut weights, rows, k, experts, decode).map_err(err)?;
             zero_scale = Some(zs);
         }
+        let table_ids: &crate::backend::DeviceBuffer = mapped_ids.as_ref().unwrap_or(&ids);
+        // The tables the kernels read: the slot tables of a slotted layer, the full-layer tables otherwise.
+        let (gate_tbl, up_tbl, down_tbl, gate_bias_tbl, up_bias_tbl, down_bias_tbl, gate_scales_tbl, up_scales_tbl, down_scales_tbl, local_experts) = match slot_layer {
+            Some(slots) => {
+                let (g, u, d) = slots.tables.as_ref().map(|t| (t.0.as_ref(), Some(&t.1), Some(&t.2))).unwrap_or((None, None, None));
+                (
+                    g,
+                    u,
+                    d,
+                    slots.bias_tables.0.as_ref(),
+                    slots.bias_tables.1.as_ref(),
+                    slots.bias_tables.2.as_ref(),
+                    slots.scale_tables.0.as_ref(),
+                    slots.scale_tables.1.as_ref(),
+                    slots.scale_tables.2.as_ref(),
+                    scored,
+                )
+            }
+            None => (
+                fast.gate.as_ref(),
+                Some(&fast.up),
+                Some(&fast.down),
+                fast.gate_bias.as_ref(),
+                fast.up_bias.as_ref(),
+                fast.down_bias.as_ref(),
+                fast.gate_scales.as_ref(),
+                fast.up_scales.as_ref(),
+                fast.down_scales.as_ref(),
+                experts,
+            ),
+        };
         let mut y = scratch.acquire(pairs * width * 4).map_err(err)?;
-        if zero > 0 && !decode {
+        if (zero > 0 && !decode) || slot_layer.is_some() {
             stream.zero_buffer(&mut y).map_err(err)?;
         }
         let mut temps = vec![logits];
@@ -265,7 +303,7 @@ impl RustDecoder {
                     mode,
                     GluMode::Swiglu | GluMode::Geglu | GluMode::SwigluOai(..) | GluMode::Clamped(crate::backend::ClampedGlu::Situ(..))
                 );
-            let fused_done = if let (true, Some(gate_tbl)) = (fuse, fast.gate.as_ref()) {
+            let fused_done = if let (true, Some(gate_tbl)) = (fuse, gate_tbl) {
                 let glu = match mode {
                     GluMode::Swiglu => MoeGlu { mode: 0, alpha: 0.0, limit: 0.0 },
                     GluMode::Geglu => MoeGlu { mode: 1, alpha: 0.0, limit: 0.0 },
@@ -278,11 +316,11 @@ impl RustDecoder {
                         &mut act,
                         xe,
                         gate_tbl,
-                        &fast.up,
-                        fast.gate_bias.as_ref(),
-                        fast.up_bias.as_ref(),
-                        fast.gate_scales.as_ref().or(fast.up_scales.as_ref()),
-                        &ids,
+                        up_tbl.expect("up table"),
+                        gate_bias_tbl,
+                        up_bias_tbl,
+                        gate_scales_tbl.or(up_scales_tbl),
+                        table_ids,
                         fast.kinds[0],
                         ff,
                         width,
@@ -300,10 +338,10 @@ impl RustDecoder {
                     .moe_linear_scaled(
                         &mut up,
                         xe,
-                        &fast.up,
-                        fast.up_bias.as_ref(),
-                        fast.up_scales.as_ref(),
-                        &ids,
+                        up_tbl.expect("up table"),
+                        up_bias_tbl,
+                        up_scales_tbl,
+                        table_ids,
                         fast.kinds[1],
                         ff,
                         width,
@@ -311,16 +349,16 @@ impl RustDecoder {
                         k,
                     )
                     .map_err(err)?;
-                if let Some(gate_tbl) = fast.gate.as_ref() {
+                if let Some(gate_tbl) = gate_tbl {
                     let mut gate = scratch.acquire(pairs * ff * 4).map_err(err)?;
                     stream
                         .moe_linear_scaled(
                             &mut gate,
                             xe,
                             gate_tbl,
-                            fast.gate_bias.as_ref(),
-                            fast.gate_scales.as_ref(),
-                            &ids,
+                            gate_bias_tbl,
+                            gate_scales_tbl,
+                            table_ids,
                             fast.kinds[0],
                             ff,
                             width,
@@ -339,10 +377,10 @@ impl RustDecoder {
                 .moe_linear_scaled(
                     &mut y,
                     &act,
-                    &fast.down,
-                    fast.down_bias.as_ref(),
-                    fast.down_scales.as_ref(),
-                    &ids,
+                    down_tbl.expect("down table"),
+                    down_bias_tbl,
+                    down_scales_tbl,
+                    table_ids,
                     fast.kinds[2],
                     width,
                     ff,
@@ -352,8 +390,8 @@ impl RustDecoder {
                 .map_err(err)?;
             temps.push(act);
         } else {
-            let block = moe_block_for(pairs, experts);
-            let (sorted, blocks, post) = moe_sort_bytes(pairs, experts, block);
+            let block = moe_block_for(pairs, local_experts);
+            let (sorted, blocks, post) = moe_sort_bytes(pairs, local_experts, block);
             let mut sort = MoeSort {
                 sorted: scratch.acquire(sorted).map_err(err)?,
                 block_expert: scratch.acquire(blocks).map_err(err)?,
@@ -362,7 +400,8 @@ impl RustDecoder {
                 block,
                 max_blocks: blocks / 4,
             };
-            stream.moe_align(&ids, &mut sort, 0, experts).map_err(err)?;
+            let _ = slot_layer;
+            stream.moe_align(&ids, &mut sort, 0, local_experts).map_err(err)?;
             // Llama 4 scales the expert input by the router score; every other model scales the output (in the combination)
             let input_weights = cfg.input_scaled.then_some(&weights);
             let mut act = scratch.acquire(pairs * ff * 4).map_err(err)?;
@@ -374,7 +413,7 @@ impl RustDecoder {
                     mode,
                     GluMode::Swiglu | GluMode::Geglu | GluMode::SwigluOai(..) | GluMode::Clamped(crate::backend::ClampedGlu::Situ(..))
                 );
-            if let (true, Some(gate_tbl)) = (fuse, fast.gate.as_ref()) {
+            if let (true, Some(gate_tbl)) = (fuse, gate_tbl) {
                 let glu = match mode {
                     GluMode::Swiglu => MoeGlu { mode: 0, alpha: 0.0, limit: 0.0 },
                     GluMode::Geglu => MoeGlu { mode: 1, alpha: 0.0, limit: 0.0 },
@@ -389,10 +428,10 @@ impl RustDecoder {
                         out: &mut act,
                         x: xe,
                         table: gate_tbl,
-                        table_up: Some(&fast.up),
-                        bias: fast.gate_bias.as_ref(),
-                        bias_up: fast.up_bias.as_ref(),
-                        w_scales: fast.gate_scales.as_ref().or(fast.up_scales.as_ref()),
+                        table_up: up_tbl,
+                        bias: gate_bias_tbl,
+                        bias_up: up_bias_tbl,
+                        w_scales: gate_scales_tbl.or(up_scales_tbl),
                         input_weights,
                         sort: &sort,
                         quant_type: fast.kinds[0],
@@ -402,12 +441,12 @@ impl RustDecoder {
                         glu: Some(glu),
                     })
                     .map_err(err)?;
-            } else if let Some(gate_tbl) = fast.gate.as_ref() {
+            } else if let Some(gate_tbl) = gate_tbl {
                 let mut gate = scratch.acquire(pairs * ff * 4).map_err(err)?;
                 let mut up = scratch.acquire(pairs * ff * 4).map_err(err)?;
                 for (out, table, bias, w_scales, quant) in [
-                    (&mut gate, gate_tbl, &fast.gate_bias, &fast.gate_scales, fast.kinds[0]),
-                    (&mut up, &fast.up, &fast.up_bias, &fast.up_scales, fast.kinds[1]),
+                    (&mut gate, gate_tbl, &gate_bias_tbl, &gate_scales_tbl, fast.kinds[0]),
+                    (&mut up, up_tbl.expect("up table"), &up_bias_tbl, &up_scales_tbl, fast.kinds[1]),
                 ] {
                     stream
                         .moe_grouped_linear(MoeGrouped {
@@ -415,9 +454,9 @@ impl RustDecoder {
                             x: xe,
                             table,
                             table_up: None,
-                            bias: bias.as_ref(),
+                            bias: bias.as_ref().copied(),
                             bias_up: None,
-                            w_scales: w_scales.as_ref(),
+                            w_scales: w_scales.as_ref().copied(),
                             input_weights,
                             sort: &sort,
                             quant_type: quant,
@@ -436,11 +475,11 @@ impl RustDecoder {
                     .moe_grouped_linear(MoeGrouped {
                         out: &mut up,
                         x: xe,
-                        table: &fast.up,
+                        table: up_tbl.expect("up table"),
                         table_up: None,
-                        bias: fast.up_bias.as_ref(),
+                        bias: up_bias_tbl,
                         bias_up: None,
-                        w_scales: fast.up_scales.as_ref(),
+                        w_scales: up_scales_tbl,
                         input_weights,
                         sort: &sort,
                         quant_type: fast.kinds[1],
@@ -457,11 +496,11 @@ impl RustDecoder {
                 .moe_grouped_linear(MoeGrouped {
                     out: &mut y,
                     x: &act,
-                    table: &fast.down,
+                    table: down_tbl.expect("down table"),
                     table_up: None,
-                    bias: fast.down_bias.as_ref(),
+                    bias: down_bias_tbl,
                     bias_up: None,
-                    w_scales: fast.down_scales.as_ref(),
+                    w_scales: down_scales_tbl,
                     input_weights: None,
                     sort: &sort,
                     quant_type: fast.kinds[2],

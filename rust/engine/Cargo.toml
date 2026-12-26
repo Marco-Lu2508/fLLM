@@ -30,7 +30,8 @@ wgpu = { version = "=30.0.1", optional = true, default-features = false, feature
 pollster = { version = "0.4", optional = true }
 bytemuck = { version = "1", optional = true }
 ash = { version = "0.38", optional = true }
-libloading = { version = "0.8", optional = true }
+# loaded at run time (NVML, NPU runtimes): always linked so the loader itself is present
+libloading = "0.8"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 minijinja = { version = "2", features = ["json", "preserve_order", "loop_controls", "fuel"] }
 minijinja-contrib = { version = "2", features = ["pycompat"] }
@@ -52,7 +53,7 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["s
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Console", "Win32_System_JobObjects", "Win32_System_SystemInformation", "Win32_System_SystemServices", "Win32_System_Threading", "Win32_Graphics_Gdi", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Console", "Win32_System_JobObjects", "Win32_System_ProcessStatus", "Win32_System_SystemInformation", "Win32_System_SystemServices", "Win32_System_Threading", "Win32_Graphics_Gdi", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(target_vendor = "apple")'.dependencies]
 objc2 = { version = "0.6", optional = true }
@@ -70,7 +71,10 @@ tokio-tungstenite = { version = "0.29", default-features = false }
 # so the binary still runs on any x86-64 CPU (docs/cpu-kernels.md, "Building with the avx512 feature"). `--no-default-features` leaves them out.
 default = ["avx512", "npu-openvino", "npu-xdna-native", "computer-use"]
 rust-gpu = ["dep:wgpu", "dep:pollster", "dep:bytemuck"]
-cuda = ["dep:libloading"]
+cuda = []
+# NVML telemetry needs no feature: libloading is always linked and the library is opened at
+# run time, so every build (cuda, vulkan, cpu) can report an NVIDIA card's sensors.
+
 # native backends (all optional; none is in the default set). Verification level of each is in docs/backends.md
 vulkan = ["dep:ash"]
 metal = ["dep:objc2", "dep:objc2-foundation", "dep:objc2-metal"]
@@ -79,14 +83,14 @@ hip = ["cuda"]
 sycl = []
 # Intel NPU through the OpenVINO C runtime, which is opened at run time (no link-time dependency): the feature is in the default set so that
 # the same binary can use an NPU once the runtime is installed (`fllm-rs npu-setup`, or Settings > Hardware in the Studio).
-npu-openvino = ["dep:libloading"]
-npu-xdna = ["dep:libloading"]
+npu-openvino = []
+npu-xdna = []
 # AMD XDNA NPU driven natively through XRT (our own kernels, no vendor inference library). XRT is reached through a small C++ shim that is opened
 # at run time, so the feature adds no link-time dependency. It shares the hybrid CPU wrapper of the OpenVINO backend, hence the dependency.
 npu-xdna-native = ["npu-openvino"]
-npu-qnn = ["dep:libloading"]
+npu-qnn = []
 npu-ane = []
-tpu-pjrt = ["dep:libloading"]
+tpu-pjrt = []
 arm-simd = []
 avx512 = []
 # Computer use for the coding agent (screenshots, mouse, keyboard): a thin layer over the operating system written against X11 (Linux),

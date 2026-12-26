@@ -225,6 +225,7 @@ fn all_ops(backend: &TpuBackend) {
             chunk: None,
             sinks: None,
             alibi_slopes: None,
+        prefix_unresident: false,
         };
         s.attention_paged(&mut out, &q, &cache, &tables, &lengths, 1, &plain)
             .expect("attention");

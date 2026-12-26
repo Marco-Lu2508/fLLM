@@ -75,12 +75,16 @@ mod learn_server;
 mod learn_window;
 #[path = "learncards_window.rs"]
 mod learncards_window;
+#[path = "diagnostics_window.rs"]
+mod diagnostics_window;
 #[path = "logs_window.rs"]
 mod logs_window;
 #[path = "look_window.rs"]
 mod look_window;
 #[path = "math_window.rs"]
 mod math_window;
+#[path = "mcp_media_window.rs"]
+mod mcp_media_window;
 #[path = "mcp_window.rs"]
 mod mcp_window;
 #[path = "minimized.rs"]

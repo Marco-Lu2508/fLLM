@@ -23,7 +23,7 @@ struct NarrowStream {
 
 impl NarrowStream {
     fn new(act: ActDtype) -> Self {
-        Self { inner: CpuStream, backend: CpuBackend::new(), act, broken: false }
+        Self { inner: CpuStream::default(), backend: CpuBackend::new(), act, broken: false }
     }
     fn wide(&mut self, src: &DeviceBuffer) -> Result<DeviceBuffer, BackendError> {
         let mut dst = self.backend.allocate_buffer(src.size)?;
@@ -113,29 +113,61 @@ impl Stream for NarrowStream {
         self.inner.moe_gate_scale(gate, copy.as_ref().unwrap_or(x), g, tokens, hidden)
     }
 
-    // not part of the layer
-    fn embedding_lookup(&mut self, _: &mut DeviceBuffer, _: &[i64], _: &DeviceWeight) -> Done {
-        unreachable!()
+    fn upload_activations(&mut self, dst: &mut DeviceBuffer, src: &[f32]) -> Done {
+        let bytes: Vec<u8> = src.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let mut wide = self.backend.allocate_buffer(bytes.len())?;
+        self.inner.upload(&mut wide, &bytes)?;
+        self.narrow_activations(dst, &wide)
     }
-    fn rms_norm(&mut self, _: &mut DeviceBuffer, _: &DeviceBuffer, _: &DeviceBuffer, _: f32) -> Done {
+    /// The logits head: FP32 on both sides.
+    fn quantized_linear_wide(&mut self, out: &mut DeviceBuffer, x: &DeviceBuffer, weight: &DeviceWeight, bias: Option<&DeviceBuffer>) -> Done {
+        self.inner.quantized_linear(out, x, weight, bias)
+    }
+    fn begin_step(&mut self) {
+        self.inner.begin_step();
+    }
+    fn end_step(&mut self) {
+        self.inner.end_step();
+    }
+    fn rms_norm(&mut self, out: &mut DeviceBuffer, x: &DeviceBuffer, weight: &DeviceBuffer, eps: f32) -> Done {
+        self.bridged(out, &[x], |s, o, i| s.rms_norm(o, i[0], weight, eps))
+    }
+    fn rope(&mut self, q: &mut DeviceBuffer, k: &mut DeviceBuffer, positions: &[usize], params: &RopeParams) -> Done {
+        if !self.act.is_narrow() {
+            return self.inner.rope(q, k, positions, params);
+        }
+        let (mut wq, mut wk) = (self.wide(q)?, self.wide(k)?);
+        self.inner.rope(&mut wq, &mut wk, positions, params)?;
+        self.narrow_activations(q, &wq)?;
+        self.narrow_activations(k, &wk)
+    }
+    fn residual_add(&mut self, x: &mut DeviceBuffer, y: &DeviceBuffer, scale: f32) -> Done {
+        if !self.act.is_narrow() {
+            return self.inner.residual_add(x, y, scale);
+        }
+        let (mut wx, wy) = (self.wide(x)?, self.wide(y)?);
+        self.inner.residual_add(&mut wx, &wy, scale)?;
+        self.narrow_activations(x, &wx)
+    }
+    fn attention_paged(&mut self, out: &mut DeviceBuffer, q: &DeviceBuffer, kv: &DeviceKvCache, tables: &[i64], lengths: &[i64], layer: usize, params: &AttentionParams) -> Done {
+        self.bridged(out, &[q], |s, o, i| s.attention_paged(o, i[0], kv, tables, lengths, layer, params))
+    }
+    fn kv_cache_write(&mut self, kv: &DeviceKvCache, layer: usize, slots: &[usize], k: &DeviceBuffer, v: &DeviceBuffer) -> Done {
+        if !self.act.is_narrow() {
+            return self.inner.kv_cache_write(kv, layer, slots, k, v);
+        }
+        let (wk, wv) = (self.wide(k)?, self.wide(v)?);
+        self.inner.kv_cache_write(kv, layer, slots, &wk, &wv)
+    }
+
+    // not used by the tests
+    fn embedding_lookup(&mut self, _: &mut DeviceBuffer, _: &[i64], _: &DeviceWeight) -> Done {
         unreachable!()
     }
     fn layer_norm(&mut self, _: &mut DeviceBuffer, _: &DeviceBuffer, _: &DeviceBuffer, _: Option<&DeviceBuffer>, _: f32) -> Done {
         unreachable!()
     }
-    fn rope(&mut self, _: &mut DeviceBuffer, _: &mut DeviceBuffer, _: &[usize], _: &RopeParams) -> Done {
-        unreachable!()
-    }
     fn geglu(&mut self, _: &mut DeviceBuffer, _: &DeviceBuffer, _: &DeviceBuffer) -> Done {
-        unreachable!()
-    }
-    fn residual_add(&mut self, _: &mut DeviceBuffer, _: &DeviceBuffer, _: f32) -> Done {
-        unreachable!()
-    }
-    fn attention_paged(&mut self, _: &mut DeviceBuffer, _: &DeviceBuffer, _: &DeviceKvCache, _: &[i64], _: &[i64], _: usize, _: &AttentionParams) -> Done {
-        unreachable!()
-    }
-    fn kv_cache_write(&mut self, _: &DeviceKvCache, _: usize, _: &[usize], _: &DeviceBuffer, _: &DeviceBuffer) -> Done {
         unreachable!()
     }
     fn moe_route(&mut self, _: &mut DeviceBuffer, _: &mut DeviceBuffer, _: &DeviceBuffer, _: usize, _: usize) -> Done {
@@ -163,7 +195,8 @@ fn device_layer(dec: &RustDecoder, backend: &CpuBackend, shared: bool, shared_ga
     let gate_vector: Vec<u8> = (0..HIDDEN).flat_map(|i| ((i % 5) as f32 * 0.1 - 0.15).to_le_bytes()).collect();
     let shared_gate = shared_gate.then(|| {
         let mut b = backend.allocate_buffer(gate_vector.len()).unwrap();
-        CpuStream.upload(&mut b, &gate_vector).unwrap();
+        let mut cpu = CpuStream::default();
+        cpu.upload(&mut b, &gate_vector).unwrap();
         b
     });
     let cfg = dec.cfg.moe.as_ref().unwrap();
@@ -190,7 +223,7 @@ fn device_layer(dec: &RustDecoder, backend: &CpuBackend, shared: bool, shared_ga
             latent: None,
         }),
     };
-    DeviceMoe { experts: experts.into_iter().map(Some).collect(), shared: shared.then(|| expert(&moe.experts[1])), fast: Some(fast) }
+    DeviceMoe { experts: experts.into_iter().map(Some).collect(), shared: shared.then(|| expert(&moe.experts[1])), fast: Some(fast), slots: None }
 }
 
 /// The layer for `rows` tokens on a stream with activations of type `act`.
@@ -270,5 +303,40 @@ fn norms_and_activations_without_a_narrow_kernel_keep_the_model_in_fp32() {
     dec.cfg.situ = Some((1.0, 0.5));
     assert_eq!(dec.narrow_blocker(&backend, &reasons), Some("clamped gated activation"));
     drop(dec);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The whole model with FP16 activations: a KV window that splits a prompt into groups of rows gives the bits of the complete cache.
+#[test]
+fn a_kv_window_is_right_on_a_narrow_stream() {
+    use crate::kv_resident::{min_window_blocks, KvResidentRequest};
+    let dir = scratch("kv-window-narrow");
+    let gguf = build_gguf(&dir, Arch::ExaoneWindowed, Encoding::F32, 0x7e57_0021);
+    let model = GgufModel::load(gguf.to_str().unwrap(), 512, 2, 2).unwrap();
+    let block = model.block_size();
+    let least = min_window_blocks(model.config(), &vec![false; model.config().kv_layers()], block);
+    let decoder = |window: Option<usize>, act: ActDtype| {
+        let mut dec = RustDecoder::load(&model, "cpu").unwrap();
+        if let Some(blocks) = window {
+            dec.set_kv_resident(KvResidentRequest::Tokens(blocks * block)).unwrap();
+        }
+        dec.init_backend(Arc::new(CpuBackend::new())).unwrap();
+        assert_eq!(dec.kv_resident_active(), window.is_some());
+        dec.backend_stream = Some(std::sync::Mutex::new(Box::new(NarrowStream::new(act))));
+        dec
+    };
+    for len in [64usize, 300] {
+        let prompt: Vec<i64> = (0..len).map(|i| ((i * 7) % 90) as i64 + 1).collect();
+        let want = crate::tiny_models::decode(&decoder(None, ActDtype::F16), &model, &prompt, 40, None).unwrap();
+        let wide = crate::tiny_models::decode(&decoder(None, ActDtype::F32), &model, &prompt, 40, Some(&want.tokens)).unwrap();
+        for (a, b) in want.logits.iter().zip(&wide.logits) {
+            let (worst, _) = crate::tiny_models::relative_difference(a, b);
+            assert!(worst < 0.05, "prompt of {len}: FP16 is {worst} away from FP32");
+        }
+        for window in [least, least + 1, least + 3] {
+            let got = crate::tiny_models::decode(&decoder(Some(window), ActDtype::F16), &model, &prompt, 40, Some(&want.tokens)).unwrap();
+            assert!(got.logits == want.logits, "prompt of {len}, window of {window} blocks: the logits differ");
+        }
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }

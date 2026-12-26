@@ -216,6 +216,7 @@ fn attention_params(heads: usize, kv_heads: usize, dk: usize, dv: usize, fancy: 
         chunk: None,
         sinks: fancy.then(|| std::sync::Arc::new(vec![0.5; heads])),
         alibi_slopes: fancy.then(|| std::sync::Arc::new(vec![0.25; heads])),
+    prefix_unresident: false,
     }
 }
 

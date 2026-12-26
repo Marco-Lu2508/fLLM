@@ -150,7 +150,9 @@ async fn encode(state: &AppState, requests: Vec<MediaRequest>) -> Result<Vec<Enc
 }
 
 /// Replaces every URL of the requests by a data URL (`remote_image::resolve_all` refuses private addresses and, unless
-/// the operator allowed it, every remote URL).
+/// the operator allowed it, every remote URL). A `/tool-media/` reference (the route of the
+/// media cache, or a `tool-media:` ref a chat kept from an MCP result) is resolved from the
+/// cache on disk first: it is this server's own bytes, never a remote address.
 async fn resolve_remote(state: &AppState, requests: Vec<MediaRequest>) -> Result<Vec<MediaRequest>, String> {
     let mut urls: Vec<String> = Vec::new();
     for request in &requests {
@@ -159,6 +161,22 @@ async fn resolve_remote(state: &AppState, requests: Vec<MediaRequest>) -> Result
             MediaRequest::Video { urls: frames, .. } => urls.extend(frames.iter().cloned()),
         }
     }
+    // tool media refs become their cached bytes here (a refusal is named, never fetched)
+    let urls: Vec<String> = urls
+        .into_iter()
+        .map(|url| {
+            if url.starts_with("/tool-media/") || url.starts_with("tool-media:") {
+                let owner = crate::server::security::current_caller()
+                    .and_then(|c| c.limiter.map(|k| k.id.clone()))
+                    .unwrap_or_else(|| "anonymous".to_owned());
+                super::tool_media::vision_data_url(&super::tool_media::cache_dir(), &owner, &url).map_err(|e| format!("{url}: {e}"))
+            } else {
+                // remote URLs stay for the SSRF-checked resolver below; a local path a tool
+                // sent is neither: it is refused by name instead of being read from disk
+                Ok(url)
+            }
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     let mut resolved = super::remote_image::resolve_all(
         urls,
         state.http.options.allow_remote_images,

@@ -250,6 +250,61 @@ plain terminal, shows the plan, downloads with resume, starts the server and pri
 step. `--yes` restarts the remembered choice, `--plan` only shows it; without a terminal stdin it needs `--yes`
 or an explicit model and says so. Waiting-time budget and the request counts behind it: [getting-started.md](../getting-started.md).
 
+## monitor
+
+```text
+fllm-rs monitor [--url http://127.0.0.1:8000] [--api-key KEY] [--once] [--json] [--view NAME] [--interval S]
+```
+
+Watch a running server in the terminal: seven views on keys 1-7 (Overview, Cards, Requests,
+Model, Caches, Log, Connect), refreshed every second (`--interval`, `r` refreshes now, `q` or
+Ctrl-C quits and restores the terminal). It reads `GET /v1/telemetry` (see
+[server-api.md](../server-api.md)), so a telemetry-only key is enough; request bodies and prompts
+never appear, only slot numbers, states, token counts, ages and rates. It works at 80 columns, over SSH, with `NO_COLOR`
+or a `dumb` terminal (then without colour; the active view is bold, never colour alone), and it
+keeps polling with a "reconnecting" line when the server goes away. `--once` prints one snapshot
+and exits; `--once --json` prints the telemetry JSON as received, for scripts. The Requests view
+lists every sequence the server currently holds; the Model view shows where the layers run, the
+weight format and the KV cache use. With a telemetry-only key the Log view says the key may not
+read the log.
+
+What polling costs, measured on a release build (CPU, Qwen2.5-0.5B Q8_0, 12 alternating rounds
+of up to 200 generated tokens at temperature 0.7 so no answer comes from the output cache;
+decode rate in tokens per second, and the time of one telemetry request):
+
+| polling | decode median | quartiles | one telemetry request |
+|---|---|---|---|
+| none | 86.2 tok/s | 80.2 .. 96.3 | - |
+| once per second | 87.8 tok/s | 79.4 .. 94.1 | 1.4 ms median |
+| ten times per second | 84.7 tok/s | 81.6 .. 92.6 | 1.3 ms median |
+
+The sampler runs on its own thread (one pass took 5.3 ms in this run), so a round with polling
+measures the same decode rate within the round-to-round spread; polling ten times per second
+answers from the running sampler's newest sample and starts no extra passes. (The earlier
+3.9 tok/s figure was a debug build and said nothing.)
+
+```sh
+fllm-rs monitor --url http://127.0.0.1:8000
+fllm-rs monitor --url http://127.0.0.1:8000 --once --json
+```
+
+## doctor --bundle (diagnostics for a bug report)
+
+```text
+fllm-rs doctor --bundle [--out PATH] [--print] [--url URL] [--api-key KEY] [--folder DIR] [--lines N]
+```
+
+Writes one text file (`fllm-diagnostics-YYYYMMDD-HHMMSS.txt` in the downloads folder, or
+`--out`) with the build version, the device inventory, the allow-listed configuration (named
+fields; a secret's value is never read in, only set/unset), the
+`doctor` output and the last log lines (from the server when it answers, else the launch log).
+Keys, tokens, `Authorization` headers, passwords in URLs, prompt bodies and home-folder names
+are removed before anything is written; `--print` shows the file instead of writing it, so you
+can read it first. The desktop app has the same bundle behind **Save diagnostics** (Settings >
+Logs), with a preview dialog before the save: it asks the running server for its finished
+bundle (`GET /admin/diagnostics`), and when no server runs it runs this command instead. Attach the file to the bug report; do not paste
+only the screenshot of an error.
+
 ## agent, gateway
 
 `fllm-rs agent -p "TASK"` runs the coding agent without a browser; `fllm-rs gateway telegram --chat ID` answers Telegram messages with it. Both need a running server on the same machine. Options, permissions, exit codes and what was verified: [agent-cli.md](agent-cli.md). The same page covers `fllm-rs gateway discord|slack|pair`, `skills`, `import claude|codex|hermes`, `doctor`, `update --check`, `insights` (`usage`), `sessions list|search`, `mcp-server` and `acp`.

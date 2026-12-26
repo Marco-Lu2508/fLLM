@@ -24,6 +24,14 @@ body:
       render: shell
     validations:
       required: true
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Diagnostics bundle
+      description: Attach (do not paste) the file from `fllm-rs doctor --bundle` or Settings > Logs > Save diagnostics. It has versions, devices, configuration, doctor output and the last log lines with keys, tokens and home paths removed; open it before attaching.
+      render: text
+    validations:
+      required: false
   - type: input
     id: version
     attributes:

@@ -52,6 +52,25 @@ pub(crate) struct SpinPool {
 
 thread_local! {
     static IN_POOL: Cell<bool> = const { Cell::new(false) };
+    static SERIAL: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Runs `f` with the matrix kernels on this thread only: for callers that already share their work between
+/// threads, one level above the kernels.
+pub(crate) fn serial<R>(f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            SERIAL.set(self.0);
+        }
+    }
+    let _restore = Restore(SERIAL.replace(true));
+    f()
+}
+
+/// Whether [`serial`] is active on this thread.
+pub(crate) fn is_serial() -> bool {
+    SERIAL.get()
 }
 
 fn worker(shared: &Shared, index: usize) {

@@ -70,6 +70,10 @@ pub fn dispatch(args: &[String]) -> Result<bool, String> {
             crate::ppl::run(&args[1..])?;
             Ok(true)
         }
+        "slot-check" => {
+            crate::slot_check::run(&args[1..])?;
+            Ok(true)
+        }
         "formats" => {
             formats(&args[1..])?;
             Ok(true)
@@ -129,6 +133,13 @@ pub fn dispatch(args: &[String]) -> Result<bool, String> {
         }
         "launch" => {
             let code = crate::launch::run(&args[1..])?;
+            if code != 0 {
+                std::process::exit(code);
+            }
+            Ok(true)
+        }
+        "monitor" => {
+            let code = crate::monitor::run(&args[1..])?;
             if code != 0 {
                 std::process::exit(code);
             }

@@ -666,6 +666,7 @@ impl Tester<'_> {
             chunk: None,
             sinks: None,
             alibi_slopes: None,
+        prefix_unresident: false,
         };
         let (mut wide, mut narrow) = self.act_streams(dt)?;
         let device = self.device;

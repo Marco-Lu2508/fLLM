@@ -60,6 +60,7 @@ pub(in crate::server) fn build_status_json(state: &AppState) -> Value {
             "vocab_size": state.tokenizer.vocab_size(),
             "size_bytes": state.facts.size_bytes,
             "expert_streaming": crate::expert_cache::status_json(),
+            "gpu_expert_cache": crate::gpu_expert_cache::status_json(),
             "parameters": state.facts.parameters,
             "parameter_size": state.facts.parameter_size(),
             "quantization": state.facts.quantization,
@@ -322,6 +323,26 @@ pub(in crate::server) async fn update_config(
         return api_error(StatusCode::BAD_REQUEST, &msg);
     }
     Json(build_status_json(&state)).into_response()
+}
+
+/// `POST /api/studio/plan`: what a model needs on *this* computer (the server's own
+/// machine), so a remote MCP caller plans against the server's hardware, not its own.
+/// Body: `{"model": ..., "context": ..., "device": ...}`.
+pub(in crate::server) async fn plan(Json(body): Json<Value>) -> Response {
+    let model = body.get("model").and_then(Value::as_str).unwrap_or_default().trim();
+    if model.is_empty() {
+        return api_error(StatusCode::BAD_REQUEST, "name a model to plan for");
+    }
+    let context = body.get("context").and_then(Value::as_u64).and_then(|n| usize::try_from(n).ok()).filter(|n| *n > 0);
+    let device = body.get("device").and_then(Value::as_str).unwrap_or("auto");
+    let machine = match crate::plan::Machine::detect(device) {
+        Ok(m) => m,
+        Err(_) => crate::plan::Machine::cpu_only(crate::devices::host_free_memory_bytes(), crate::devices::host_total_memory_bytes()),
+    };
+    match crate::plan::build_report(model, &machine, context, None, false) {
+        Ok(report) => Json(report.to_json()).into_response(),
+        Err(e) => api_error(StatusCode::BAD_REQUEST, &e),
+    }
 }
 
 pub(in crate::server) async fn hardware(
@@ -966,7 +987,10 @@ pub(in crate::server) async fn create_key(
     let tpm = body.get("tpm").and_then(Value::as_f64).filter(|&v| v > 0.0);
 
     let admin = body.get("admin").and_then(Value::as_bool).unwrap_or(false);
-    match state.http.security.add_key(&raw_key, label, rpm, tpm, admin) {
+    // A telemetry-only key reads GET /v1/telemetry and nothing else (for `fllm-rs monitor`).
+    // It never has the admin right.
+    let telemetry_only = body.get("telemetry").and_then(Value::as_bool).unwrap_or(false);
+    match state.http.security.add_key_scoped(&raw_key, label, rpm, tpm, admin && !telemetry_only, telemetry_only) {
         Ok(key_info) => Json(json!({
             "status": "created",
             "secret": raw_key,

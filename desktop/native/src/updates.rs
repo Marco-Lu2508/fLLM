@@ -101,19 +101,7 @@ pub enum State {
 impl State {
     /// The line under the title; `tag` is the release that was found.
     pub fn line(&self, current: &str, tag: &str) -> String {
-        let version = tag.trim_start_matches('v');
-        match self {
-            State::Idle => format!("This is version {current}."),
-            State::Checking => "Looking for a newer version ...".into(),
-            State::Newest => format!("You have the newest version ({current})."),
-            State::Available => format!("Version {version} is there; you have {current}."),
-            State::Downloading { written, total } if *total > 0 => format!("Downloading version {version}: {} of {} ({} %)", megabytes(*written), megabytes(*total), written * 100 / total),
-            State::Downloading { .. } => format!("Downloading version {version} ..."),
-            State::Verifying => format!("Checking the download of version {version} ..."),
-            State::Unpacking => format!("Unpacking version {version} ..."),
-            State::Ready => format!("Version {version} is ready. Restart to use it; you have {current}."),
-            State::Failed(e) => e.clone(),
-        }
+        update_line(self, current, tag, None)
     }
 
     /// The look is over: `Available` only for a release that is newer than `current`.
@@ -133,6 +121,26 @@ impl State {
 
 fn megabytes(bytes: u64) -> String {
     format!("{:.1} MB", bytes as f64 / 1_000_000.0)
+}
+
+/// The line under the *Updates* title; with a pending update it says what rolling back does.
+pub fn update_line(state: &State, current: &str, tag: &str, pending: Option<&crate::selfupdate::Pending>) -> String {
+    if let Some(p) = pending {
+        return format!("This is version {}. The update from {} is not kept yet: Roll back puts version {} back, and the next start keeps this version by itself.", p.to_version, p.from_version, p.from_version);
+    }
+    let version = tag.trim_start_matches('v');
+    match state {
+        State::Idle => format!("This is version {current}."),
+        State::Checking => "Looking for a newer version ...".into(),
+        State::Newest => format!("You have the newest version ({current})."),
+        State::Available => format!("Version {version} is there; you have {current}."),
+        State::Downloading { written, total } if *total > 0 => format!("Downloading version {version}: {} of {} ({} %)", megabytes(*written), megabytes(*total), written * 100 / total),
+        State::Downloading { .. } => format!("Downloading version {version} ..."),
+        State::Verifying => format!("Checking the download of version {version} ..."),
+        State::Unpacking => format!("Unpacking version {version} ..."),
+        State::Ready => format!("Version {version} is ready. Restart to use it; you have {current}."),
+        State::Failed(e) => e.clone(),
+    }
 }
 
 #[cfg(test)]

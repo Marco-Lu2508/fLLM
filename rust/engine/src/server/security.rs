@@ -112,6 +112,7 @@ struct StoredKey {
     label: String,
     masked: String,
     admin: bool,
+    telemetry: bool,
     created_at: u64,
     rpm: Option<f64>,
     tpm: Option<f64>,
@@ -136,6 +137,7 @@ fn read_store(path: &std::path::Path) -> Vec<StoredKey> {
                 label: row["label"].as_str().unwrap_or("Studio Key").to_owned(),
                 masked: row["masked"].as_str().unwrap_or("").to_owned(),
                 admin: row["admin"].as_bool().unwrap_or(false),
+                telemetry: row["telemetry"].as_bool().unwrap_or(false),
                 created_at: row["created_at"].as_u64().unwrap_or(0),
                 rpm: row["rpm"].as_f64(),
                 tpm: row["tpm"].as_f64(),
@@ -158,6 +160,8 @@ pub struct KeyState {
     /// May use the administration routes (`/admin/*`, creating and removing keys) from any machine. Keys given on the command line are
     /// the operator's and have it; keys made on the Studio page have it only when asked for.
     pub admin: bool,
+    /// Read-only monitor key: may call `GET /v1/telemetry` (and nothing else, not even chat).
+    pub telemetry: bool,
     pub created_at: u64,
     /// Made on the Studio page (kept in the key store), not given on the command line.
     pub runtime: bool,
@@ -176,11 +180,16 @@ impl KeyState {
     }
 
     fn with_meta(id: String, label: String, masked: String, spec: &RateLimitSpec, admin: bool) -> Self {
+        Self::with_scope(id, label, masked, spec, admin, false)
+    }
+
+    fn with_scope(id: String, label: String, masked: String, spec: &RateLimitSpec, admin: bool, telemetry: bool) -> Self {
         Self {
             id,
             label,
             masked,
             admin,
+            telemetry,
             created_at: unix_secs(),
             runtime: false,
             rpm_limit: spec.requests_per_minute,
@@ -245,6 +254,8 @@ pub enum Verdict {
     Allowed(Option<Arc<KeyState>>),
     Missing,
     Invalid,
+    /// A telemetry-only key presented for a route it may not call.
+    TelemetryOnly,
     RateLimited { retry_after: Duration, label: String },
 }
 
@@ -326,13 +337,25 @@ impl Security {
             }
         }
         let mut next = keys.len() as u64 + 1;
+        // telemetry-only keys from the command line / environment (`--telemetry-key`): they do not
+        // by themselves turn authentication on (see `auth_required`); the scope check in `check`
+        // keeps the client that presents one to GET /v1/telemetry.
+        for raw in options.telemetry_keys.iter() {
+            let d = digest(raw);
+            if keys.iter().any(|(known, _)| ct_eq(known, &d)) {
+                continue;
+            }
+            let id = format!("key-{next}");
+            keys.push((d, Arc::new(KeyState::with_scope(id.clone(), id, mask_secret(raw), &options.rate_limit, false, true))));
+            next += 1;
+        }
         // keys made on the Studio page in an earlier run
         if let Some(path) = &options.key_store {
             for stored in read_store(path) {
                 if keys.iter().any(|(known, _)| ct_eq(known, &stored.digest)) {
                     continue;
                 }
-                let mut state = KeyState::with_meta(format!("key-{next}"), stored.label, stored.masked, &RateLimitSpec { requests_per_minute: stored.rpm, tokens_per_minute: stored.tpm }, stored.admin);
+                let mut state = KeyState::with_scope(format!("key-{next}"), stored.label, stored.masked, &RateLimitSpec { requests_per_minute: stored.rpm, tokens_per_minute: stored.tpm }, stored.admin, stored.telemetry);
                 state.runtime = true;
                 state.created_at = stored.created_at;
                 keys.push((stored.digest, Arc::new(state)));
@@ -358,7 +381,7 @@ impl Security {
             .map(|(d, s)| {
                 serde_json::json!({
                     "digest": d.iter().map(|b| format!("{b:02x}")).collect::<String>(),
-                    "label": s.label, "masked": s.masked, "admin": s.admin, "created_at": s.created_at,
+                    "label": s.label, "masked": s.masked, "admin": s.admin, "telemetry": s.telemetry, "created_at": s.created_at,
                     "rpm": s.rpm_limit, "tpm": s.tpm_limit,
                 })
             })
@@ -378,7 +401,9 @@ impl Security {
     }
 
     pub fn auth_required(&self) -> bool {
-        !lock(&self.keys).is_empty()
+        // Telemetry-only keys do not require a key: they restrict the client that presents one,
+        // they never lock an otherwise open server (no full key exists that could open it).
+        lock(&self.keys).iter().any(|(_, state)| !state.telemetry)
     }
 
     /// Whether the request presents a key that has the admin right.
@@ -407,6 +432,7 @@ impl Security {
                     "label": state.label,
                     "masked": state.masked,
                     "admin": state.admin,
+                    "telemetry": state.telemetry,
                     "created_at": state.created_at,
                     "rpm_limit": state.rpm_limit,
                     "tpm_limit": state.tpm_limit,
@@ -425,6 +451,19 @@ impl Security {
         rpm: Option<f64>,
         tpm: Option<f64>,
         admin: bool,
+    ) -> Result<serde_json::Value, String> {
+        self.add_key_scoped(raw_key, label, rpm, tpm, admin, false)
+    }
+
+    /// Like [`add_key`](Self::add_key) with an explicit telemetry-only scope (see [`KeyState::telemetry`]).
+    pub fn add_key_scoped(
+        &self,
+        raw_key: &str,
+        label: &str,
+        rpm: Option<f64>,
+        tpm: Option<f64>,
+        admin: bool,
+        telemetry: bool,
     ) -> Result<serde_json::Value, String> {
         let raw_key = raw_key.trim();
         if raw_key.is_empty() {
@@ -447,7 +486,7 @@ impl Security {
         } else {
             label.trim().to_owned()
         };
-        let mut made = KeyState::with_meta(id.clone(), clean_label.clone(), mask_secret(raw_key), &spec, admin);
+        let mut made = KeyState::with_scope(id.clone(), clean_label.clone(), mask_secret(raw_key), &spec, admin, telemetry);
         made.runtime = true;
         let state = Arc::new(made);
         let info = serde_json::json!({
@@ -455,6 +494,7 @@ impl Security {
             "label": state.label,
             "masked": state.masked,
             "admin": state.admin,
+                    "telemetry": state.telemetry,
             "created_at": state.created_at,
             "rpm_limit": state.rpm_limit,
             "tpm_limit": state.tpm_limit,
@@ -494,11 +534,26 @@ impl Security {
     }
 
     pub fn check(&self, method: &Method, path: &str, headers: &HeaderMap) -> Verdict {
+        // A telemetry-only key may not use even a public route under its name when it presents
+        // itself: the scope is about the key, not about the route's openness. (No key at all
+        // still reaches the public routes below.)
+        if !(path == "/v1/telemetry" && matches!(*method, Method::GET | Method::HEAD)) {
+            if let Some(raw) = presented_key(headers) {
+                let d = digest(&raw);
+                if lock(&self.keys).iter().any(|(known, state)| ct_eq(known, &d) && state.telemetry) {
+                    return Verdict::TelemetryOnly;
+                }
+            }
+        }
         if self.is_public(method, path) {
             return Verdict::Allowed(None);
         }
         let guard = lock(&self.keys);
-        let limiter = if guard.is_empty() {
+        let has_full_key = guard.iter().any(|(_, state)| !state.telemetry);
+        let limiter = if !has_full_key {
+            // No full key is configured (only, at most, telemetry-only keys): the server stays as
+            // open as it would be without them. A presented telemetry key was handled above and
+            // restricted to GET /v1/telemetry; any other client is allowed anonymously.
             drop(guard);
             lock(&self.open).clone()
         } else {
@@ -519,6 +574,9 @@ impl Security {
                 None => return Verdict::Invalid,
             }
         };
+        if limiter.telemetry && !(path == "/v1/telemetry" && matches!(*method, Method::GET | Method::HEAD)) {
+            return Verdict::TelemetryOnly;
+        }
         if limiter.has_limits() && Self::counted(method) {
             if let Err(retry_after) = limiter.admit() {
                 limiter.rejected.fetch_add(1, Ordering::Relaxed);
@@ -628,6 +686,34 @@ mod tests {
     }
 
     #[test]
+    fn a_telemetry_key_alone_does_not_lock_an_open_server() {
+        // Only a telemetry key (command line): no full key exists that could open the server, so
+        // anonymous clients keep the access they had; the key itself stays read-only telemetry.
+        let s = Security::new(&HttpOptions { telemetry_keys: vec!["monitor".into()], ..Default::default() });
+        assert!(!s.auth_required(), "a telemetry-only key must not turn auth on");
+        assert!(matches!(s.check(&Method::GET, "/v1/models", &HeaderMap::new()), Verdict::Allowed(_)));
+        assert!(matches!(s.check(&Method::POST, "/v1/chat/completions", &HeaderMap::new()), Verdict::Allowed(_)));
+        let mon = |method: &Method, path: &str| s.check(method, path, &headers(&[("authorization", "Bearer monitor")]));
+        assert!(matches!(mon(&Method::GET, "/v1/telemetry"), Verdict::Allowed(_)));
+        assert!(matches!(mon(&Method::POST, "/v1/chat/completions"), Verdict::TelemetryOnly));
+        assert!(matches!(mon(&Method::GET, "/v1/models"), Verdict::TelemetryOnly));
+        // the same from the Studio store: a persisted telemetry key, reloaded in a new Security
+        let dir = std::env::temp_dir().join(format!("fllm-telstore-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = dir.join("api-keys.json");
+        let options = HttpOptions { key_store: Some(store.clone()), ..Default::default() };
+        let first = Security::new(&options);
+        first.add_key_scoped("store-monitor", "Monitor", None, None, false, true).unwrap();
+        let second = Security::new(&options);
+        assert!(!second.auth_required(), "a stored telemetry key alone must not turn auth on");
+        assert!(matches!(second.check(&Method::GET, "/v1/models", &HeaderMap::new()), Verdict::Allowed(_)));
+        let mon2 = |method: &Method, path: &str| second.check(method, path, &headers(&[("authorization", "Bearer store-monitor")]));
+        assert!(matches!(mon2(&Method::GET, "/v1/telemetry"), Verdict::Allowed(_)));
+        assert!(matches!(mon2(&Method::POST, "/v1/chat/completions"), Verdict::TelemetryOnly));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn rate_limits_are_per_key() {
         let s = security(&["a", "b"], RateLimitSpec { requests_per_minute: Some(2.0), tokens_per_minute: None });
         let call = |key: &str| s.check(&Method::POST, "/v1/completions", &headers(&[("authorization", &format!("Bearer {key}"))]));
@@ -639,6 +725,32 @@ mod tests {
         }
         assert!(matches!(call("b"), Verdict::Allowed(_)), "the other key has its own budget");
         assert_eq!(s.rejected_total(), 1);
+    }
+
+    #[test]
+    fn a_telemetry_only_key_may_only_read_telemetry() {
+        let mut options = HttpOptions { api_keys: vec!["full".into()], telemetry_keys: vec!["monitor".into()], ..Default::default() };
+        let s = Security::new(&options);
+        let tel = |method: &Method, path: &str, key: &str| s.check(method, path, &headers(&[("authorization", &format!("Bearer {key}"))]));
+        assert!(matches!(tel(&Method::GET, "/v1/telemetry", "monitor"), Verdict::Allowed(_)));
+        assert!(matches!(tel(&Method::HEAD, "/v1/telemetry", "monitor"), Verdict::Allowed(_)));
+        for (method, path) in [
+            (&Method::POST, "/v1/telemetry"),
+            (&Method::GET, "/v1/models"),
+            (&Method::GET, "/metrics"),
+            (&Method::POST, "/v1/chat/completions"),
+            (&Method::POST, "/v1/completions"),
+            (&Method::GET, "/api/studio/status"),
+        ] {
+            assert!(matches!(tel(method, path, "monitor"), Verdict::TelemetryOnly), "{method} {path}");
+        }
+        // the full key is unaffected, and runtime telemetry keys persist as digests with their scope
+        assert!(matches!(tel(&Method::POST, "/v1/chat/completions", "full"), Verdict::Allowed(_)));
+        let _ = &mut options;
+        let listed = s.list_keys();
+        let mine = listed.iter().find(|k| k["telemetry"].as_bool().unwrap_or(false)).expect("the monitor key is listed");
+        assert_eq!(mine["telemetry"], true);
+        assert_eq!(mine["admin"], false);
     }
 
     #[test]

@@ -90,7 +90,7 @@ fn find_call(app: &App, id: &str) -> Option<Call> {
     for item in &app.code().items {
         if let Item::Call(c) = item {
             if c.id == id {
-                return Some(c.clone());
+                return Some((**c).clone());
             }
             for k in c.kid.iter().flat_map(|k| &k.items) {
                 if let KidItem::Call(cc) = k {

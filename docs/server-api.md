@@ -4,11 +4,23 @@
 This page lists every route of the decoder and the encoder server. The OpenAI, Ollama and SGLang
 routes are specified in detail below; the Anthropic, OpenAI Responses/Files/Batches, llama.cpp and TGI
 routes are specified in [api-compat.md](api-compat.md). Field names and defaults come from
-`rust/engine/src/server.rs`, `rust/engine/src/server/api/*.rs`, `rust/engine/src/encoder_server.rs` and
-`rust/engine/src/parameters.rs`.
+`rust/engine/src/server.rs`, `rust/engine/src/server/api/*.rs`, `rust/engine/src/encoder_server.rs`,
+`rust/engine/src/extraction/server.rs` and `rust/engine/src/parameters.rs`.
 
 - Getting started with curl: [getting-started.md](getting-started.md)
 - Server flags and environment variables: [configuration.md](configuration.md)
+
+Block diffusion models (Nemotron-Labs-Diffusion, SDAR; DiffusionGemma is refused at load with its reason) are
+served on the same routes with no extra flag. Request fields: `diffusion_mode` (`autoregressive`, `diffusion`,
+`self_speculation`; Nemotron only, and `autoregressive` is refused for SDAR), `diffusion_max_passes` (at least 1;
+0 is refused), `diffusion_threshold`. Start options `--diffusion-mode`, `--diffusion-max-passes`,
+`--diffusion-threshold` are the defaults under the request fields. The reply `timings`
+object then carries `diffusion_passes`, `diffusion_committed_tokens` and `diffusion_tokens_per_pass`; streaming
+sends finished blocks as they commit. Grammar and forced tools, logprobs (including the route spellings
+`return_logprob`, `n_probs` and top-logprobs), tools, draft models, beam search, `n > 1` and `best_of`, and (in
+diffusion modes) penalties, mirostat and DRY are refused with the reason naming the field; image input is
+refused. Top-k and top-p are honoured per position. A request that exceeds its `timeout` answers 408. See
+[diffusion-language-models.md](diffusion-language-models.md) for the full field table.
 
 ## Route overview
 
@@ -37,6 +49,7 @@ Decoder server (`serve --model …gguf`):
 | POST | `/v1/batches/{id}/cancel` | OpenAI | Cancel a batch |
 | POST | `/v1/rerank`, `/rerank`, `/v1/score`, `/classify`, `/pooling` | vLLM/Cohere | Answer `501` on a decoder; only an encoder server implements them (see below) |
 | POST | `/v1/systemone` | TypeSafe, llama.cpp | Typed questions to a decision model, see [Decision models](#decision-models) |
+| POST | `/v1/extract` | fLLM | Schema extraction (entities, structures, relations, classifications) on a GLiNER2 span model, see [Extraction models](#extraction-models) |
 | POST | `/api/embed`, `/api/embeddings` | Ollama | Embeddings (`/api/embeddings` shares the `/v1/embeddings` handler) |
 | GET | `/api/tags` | Ollama | Model list |
 | GET | `/api/version` | Ollama | Version string |
@@ -59,8 +72,50 @@ Decoder server (`serve --model …gguf`):
 | GET | `/get_server_info` | SGLang | Server info |
 | POST | `/generate_stream` | TGI | Streaming completion |
 | GET | `/info` | TGI | Model info |
+| POST | `/api/studio/mcp/call` | fLLM | Call a configured MCP server tool; the answer carries its media (see below) |
+| GET | `/tool-media/{file}` | fLLM | One cached MCP media block, for the caller that stored it |
+| POST | `/admin/exit` | fLLM | Stop the server after the reply (admin only) |
 
 Request bodies up to 16 MiB are accepted (`/v1/files` has its own upload limit).
+
+## MCP tool results with media
+
+`POST /api/studio/mcp/call` with `{server, name, arguments}` calls one tool of a configured MCP
+server (see `mcp.json` next to `studio.json`) and answers
+`{content, is_error, media, cards}`:
+
+- `content`: the text of the answer. A binary block is named by its route, for example
+  `[image /tool-media/<sha256>.png]`; a block that was refused is noted with the reason
+  (`[image not kept: ...]`) instead of a placeholder.
+- `media`: one entry per kept block: `{kind, mime, bytes, width, height, url, sha256}`.
+  `kind` is `image` for a checked picture and `file` for sound and other binary blocks.
+  `url` is the route below.
+- `cards`: one line per kept block for the card under the answer (for example
+  `Picture (800 x 600, 12345 bytes)` or `Audio (44100 bytes)`).
+
+Blocks are kept in the media cache (`<fllm_home>/tool-media/`, named by the SHA-256 of their
+bytes, with an `index.json` that records which API key stored each entry). A block is kept only
+when its claimed media type is on the allow list (PNG, JPEG, GIF, WebP pictures; WAV, MP3, Ogg,
+Opus, FLAC, AAC, MP4 sound; PDF and generic binary files), its size is at most 9 MiB, its bytes
+start like the claimed type, and, for a picture, its header dimensions are at most 8192 x 8192
+pixels. At most four blocks per call are kept. The cache holds at most 256 MiB and drops entries
+that were not used for 30 days, oldest first. Nothing a tool sends (a file name, a URI) becomes a
+path, and no address a tool sends is ever fetched: binary blocks arrive as base64 only.
+
+`GET /tool-media/<sha256>.<ext>` serves one cached block with its media type and a private,
+immutable cache header. It answers the same API key rule as every other route, and only the
+caller that stored the block can read it: another key (or a wrong extension, or a name that is
+not a bare hash) gets `404`. The route is local-only, like the MCP call route: from another
+machine it is refused even with a key, and so is a browser page of another origin.
+
+A chat forwards pictures of a tool answer to a vision model as an `image_url` part with the
+`/tool-media/...` route; the server resolves it from the cache before encoding. A model without
+vision receives the tool text, which names each picture's route.
+
+`POST /admin/exit` stops the server: it answers `{status: "exiting"}` and the process ends a
+moment later, letting the reply finish. Like the other `/admin/*` routes it needs this machine
+or an API key with the admin right. The engine-management MCP tool `fllm_stop` calls it after
+its plan-and-confirm step.
 
 Encoder server (`serve --model bge….gguf`, a BERT-style encoder): `/health`, `/metrics`,
 `/v1/models`, `/v1/embeddings`, `/api/embed`, `/api/embeddings`, `/tokenize`, `/detokenize`,
@@ -250,6 +305,126 @@ statuses appear), gauge `fllm_tokens_per_second` (last ten seconds) and the hist
 
 ```sh
 curl -s http://127.0.0.1:8000/metrics
+```
+
+## GET /v1/telemetry (live telemetry, schema v1)
+
+No parameters. Auth applies like every other route; a key with the telemetry-only scope (see
+below) may read this route and nothing else. Returns one JSON snapshot (`telemetry_version`: 1):
+hardware readings from the last sampler pass (1 s cadence, 60 samples kept; `age_s` and `stale`
+say how old the numbers are) plus the engine counters at answer time:
+
+```json
+{
+  "telemetry_version": 1,
+  "sampled_at": 1766670000.42,
+  "age_s": 0.3,
+  "stale": false,
+  "sampling": true,
+  "probe_ms": 1.8,
+  "gpus": [{
+    "index": 0, "vendor": "nvidia", "name": "NVIDIA GeForce RTX 4090",
+    "utilisation_percent": 87, "memory_used_bytes": 12000000000, "memory_total_bytes": 25769803776,
+    "memory_free_bytes": 13769803776, "temperature_c": 71, "power_w": 231.5, "power_limit_w": 450,
+    "clock_mhz": 2610, "memory_clock_mhz": 10501,
+    "pcie_generation": 4, "pcie_generation_max": 4, "pcie_width": 16, "pcie_width_max": 16,
+    "pcie_rx_mb_s": 2.0, "pcie_tx_mb_s": 1.0, "driver_version": "555.42.02", "unavailable": []
+  }],
+  "cpu": {"utilisation_percent": 42.0, "process_percent": 310.0, "process_ticks": 123456,
+          "span_s": 1.0, "classes": [{"rank": 0, "cores": 8, "threads": 16, "utilisation_percent": null}],
+          "unavailable": []},
+  "memory": {"total_bytes": 16000000000, "available_bytes": 9000000000, "used_bytes": 7000000000,
+             "process_rss_bytes": 900000000, "container_limited": false, "unavailable": []},
+  "disk": {"process_read_bytes_total": 123456789, "process_read_bytes_per_s": 42100000.0, "unavailable": []},
+  "engine": {"model": "tiny", "loaded_model": "tiny", "requests_running": 1, "requests_waiting": 0,
+             "generated_tokens_per_s": 12.3, "prompt_tokens_per_s": 40.0, "cache_hits": 2,
+             "speculation": {"acceptance_rate": 0.75}, "expert_cache": null}
+}
+```
+
+Fields by group:
+
+- `gpus[]`: `utilisation_percent`, `memory_used_bytes`/`memory_total_bytes`/`memory_free_bytes`,
+  `temperature_c`, `power_w`/`power_limit_w`, `clock_mhz`/`memory_clock_mhz`, PCIe link
+  (`pcie_generation`, `pcie_generation_max`, `pcie_width`, `pcie_width_max`,
+  `pcie_path_generation`, `pcie_path_width`) and rate
+  (`pcie_rx_mb_s`, `pcie_tx_mb_s`), `driver_version`. NVIDIA is read through NVML
+  (`libnvidia-ml.so.1` / `nvml.dll`, the `nvidia-smi` library) loaded at run time in every
+  build (`FLLM_NVML_PATH` overrides the file), opened once and kept; AMD on Linux through the
+  amdgpu sysfs files (`FLLM_SYSFS_ROOT` overrides `/sys`). A field that cannot be read is
+  `null` with a `<field>_unavailable` reason and an entry in the card's `unavailable` list; a
+  sensor that reports 0 is reported as 0. On AMD, `pcie_generation`/`pcie_width` are the
+  card's own current link and `pcie_generation_max`/`pcie_width_max` its capability, while
+  `pcie_path_generation`/`pcie_path_width` are the bottleneck of the whole path (the
+  slowest/narrowest hop between the root port and the card) and are claimed only when every
+  hop could be read. AMD clocks come from the hwmon `freq1_input` (graphics) and
+  `freq2_input` (memory) files in Hz, with the active `pp_dpm_sclk`/`pp_dpm_mclk` level as
+  the fallback. The amdgpu `pcie_bw` file counts sent/received messages plus the maximum
+  payload size (kernel documentation, `gpu/amdgpu`); it does not count bytes, and the driver
+  waits one second per read, so no MB/s rate is reported for AMD cards.
+- `cpu`: whole-processor and this-process utilisation (percent; process percent can exceed 100),
+  `classes` (cores/threads and utilisation percent per performance class; the class of each
+  logical processor comes from the CPU topology and the use from the per-processor
+  `cpu0`, `cpu1`, ... lines of `/proc/stat` over the same window), `span_s` the two readings
+  covered. On Windows the readings come from `GetSystemTimes`/`GetProcessTimes`, on macOS
+  from `host_processor_info`/`proc_pid_rusage`.
+- `memory`: host totals, or the container's cgroup limit when it is smaller
+  (`container_limited: true`; the limit is the total, the headroom the available), plus this
+  process's resident set. The cgroup reader is shared with the expert cache and reads both
+  v2 (`memory.max`) and v1 (`memory.limit_in_bytes`); on Windows the totals come from
+  `GlobalMemoryStatusEx` and the resident set from `GetProcessMemoryInfo`, on macOS from
+  `host_statistics64`/`task_info`.
+- `disk`: bytes this process read from storage since start (Linux `/proc/self/io`, Windows
+  `GetProcessIoCounters`, macOS `proc_pid_rusage`) and the rate over the last sample interval.
+- `engine`: the loaded model (`model`, `loaded_model`, `model_arch`), requests running/waiting
+  and totals, prompt and generated token rates (both over the last ten seconds, the same
+  window the Prometheus `fllm_tokens_per_second` gauge uses; an idle server reports 0),
+  output-cache hits/misses, prefix-cache hits, speculation (`steps`, `proposed`, `accepted`,
+  `emitted`, `acceptance_rate`, `mean_accepted_length`, `mean_tokens_per_step`,
+  `speedup_estimate`), the expert-cache status (`null` when no expert layer streams from the
+  host), text-free per-sequence rows (`running_slots`: `slot`, `state`, `prompt_tokens`,
+  `generated_tokens`, `age_s`, `tokens_per_s`), the placement (`placement`: layers on the
+  card and on the CPU, whole-model-on-CPU, the weight format, and the KV cache blocks in use
+  and in total) and the OTLP tracer stats. No prompt, answer or client address is ever
+  included.
+
+Sampling costs nothing when nobody polls: the sampler thread starts at the first telemetry
+request and stops after 10 s without one, so decoding speed is unchanged with no monitor attached.
+One sample pass runs at a time. Reads never happen on the inference step thread. A request
+whose newest sample is older than three seconds (for example the first poll after a pause)
+takes a new sample instead of answering with the old one; the handler waits at most two
+seconds for it and otherwise answers with empty sensors and the reason, so a slow or hanging
+driver call delays the sample (visible as `age_s`/`stale`), never a request without that
+limit.
+
+Polling once per second costs the sampler one pass per second (a few milliseconds of file
+reads and driver calls on its own thread; the passes land in `probe_ms`). Measured on a
+release build against a small model (see the table in `docs/user/commands.md`, "monitor"):
+12 alternating rounds with and without polling leave the decode rate unchanged within the
+round-to-round spread, and one telemetry request answers in a few milliseconds (it reuses
+the running sampler's newest sample).
+
+A telemetry-only key reads this route and no other (`--telemetry-key KEY`, comma-separated
+`FLLM_TELEMETRY_KEY`, or a Studio key created with `"telemetry": true`); it gets
+403 `telemetry_key_forbidden` everywhere else, chat completions included. Full keys read it too.
+A telemetry-only key on its own does not turn authentication on: with no full key configured
+the server stays as open as it was without one, and the telemetry key only restricts the
+client that presents it (to this route). The start-up warning about an open port and the web
+page follow the same rule, because both read `auth_required`, which counts only full keys.
+
+## GET /admin/diagnostics
+
+Admin only (like the other `/admin/*` routes; a client on this machine reaches it through
+the local-browser rule). Answers the finished diagnostics bundle as plain text: versions,
+devices, allow-listed configuration (secret values are never read in, only set/unset), doctor
+lines and the last log lines, with keys, tokens, Authorization headers, URL passwords,
+prompts and home paths removed. The desktop app shows and saves exactly this text; when the
+server does not run, the app runs `fllm-rs doctor --bundle --print` instead.
+
+```sh
+curl -s http://127.0.0.1:8000/v1/telemetry
+curl -s -H "Authorization: Bearer $FLLM_TELEMETRY_KEY" http://127.0.0.1:8000/v1/telemetry
+fllm-rs monitor --url http://127.0.0.1:8000 --once
 ```
 
 ## GET /v1/models
@@ -875,6 +1050,113 @@ The checker loads only the supplied local Transformers checkpoint, compares prob
 at relative error below 2e-3 and matching argmax, then checks broadcasting, rerank order,
 document preservation, authentication and validation. It can use `--url` for an already
 running encoder. The small classification fixtures have 64 hidden units and three layers.
+
+## Extraction models
+
+A GLiNER2 span checkpoint (`fastino/gliner2-base-v1`, `fastino/GLiNER2.5-Decide` and compatible fine-tunes) is loaded
+directly from safetensors and served on the CPU:
+
+```shell
+fllm-rs --model fastino/gliner2-base-v1 --port 8000
+```
+
+The same reference works as a local checkpoint directory containing `config.json`, `encoder_config/config.json`,
+`model.safetensors` and `tokenizer.json`. Only the span architecture is supported; boundary checkpoints are rejected
+by name. Extraction models run on the CPU: `--device cuda` (or another card) is refused for this model part with a
+clear message and the model runs on the CPU, so `serve --device cuda` keeps working for the language model side.
+The kind of a Hub reference is decided from its `config.json` before anything is downloaded beyond that file: only
+`model_type` `extractor`/`gliner2` with architecture `span` takes this path, every other repository (ordinary
+safetensors checkpoint, GGUF repository, `:QUANT` or file reference, offline without a cached snapshot) follows the
+ordinary import path with its own messages. Weights are FP32 by default; `FLLM_EXTRACT_WEIGHTS=bf16` stores the
+projections as BF16 (about half the bytes read) at a measured quality cost (worst probability difference 9.9e-3
+over the 48 parity cases, 7 cases outside the 0.002 strict bound) and no speed gain on the measurement machine,
+so it stays an explicit option. A client that disconnects cancels its request: this is checked between
+texts, chunks and encoder layers.
+
+The texts of all open requests are computed in turn. A text that is alone uses every thread; as soon as several are
+open each thread computes a text of its own, and a new request gets the next thread that is free. A short request
+beside a batch of 24 long texts took 0.63 s (0.03 s alone; `gliner2-base-v1`, 4 threads). `--threads` is the
+number of cores in use in both cases. On shutdown (SIGTERM or Ctrl-C) new requests and those with texts still waiting
+get a 503, and texts that are being computed have one second to finish.
+
+`POST /v1/extract` takes a text (or a list of texts) and a schema. The schema follows the GLiNER2 package
+(`Schema.from_dict`): `entities`, `structures`, `relations`, `classifications` and `entity_attributes`. Unknown keys
+are errors, as in the package.
+
+```shell
+curl http://127.0.0.1:8000/v1/extract -H 'Content-Type: application/json' -d '{
+  "text": "Alice Smith works for Acme Corp. The Widget Pro costs 19.99 dollars.",
+  "schema": {
+    "entities": {"person": "a person's full name", "organization": "a company or organization name"},
+    "structures": {"product": {"fields": [{"name": "name", "dtype": "str"}, {"name": "price"}]}},
+    "classifications": [{"task": "sentiment", "labels": ["positive", "negative"]}],
+    "relations": ["works_for"]
+  }
+}'
+```
+
+Each span is returned as `{"text", "confidence", "start", "end"}` where `confidence` is the span probability and
+`start`/`end` are character offsets into the input text (Unicode scalar indices, end exclusive). The response is
+`{"object": "list", "model", "data": [<one result per text>], "usage"}`, mirroring the Python package's
+`extract(include_confidence=True, include_spans=True)` payload: entities under `entities`, structures as a list of
+records, relations under `relation_extraction`, classifications as the winning label (or, with `multi_label`, the
+labels at or above `cls_threshold`, highest first when `top_k` is set).
+
+Request options: `threshold` (default 0.5, per entity/field/relation `threshold` wins),
+`overlap_policy` (`allow`, `nested`, `flat`/`disallow`, `longest`; default is the package's confidence-first greedy
+non-overlap rule per field), `chunk_size` (default 384 words) and `chunk_overlap` (default 64 words). A batch is a
+JSON array under `text`; at most 32 texts (`FLLM_EXTRACT_MAX_INPUTS`) of at most 200000 characters
+(`FLLM_EXTRACT_MAX_CHARS`) per request.
+
+Long texts are handled with overlapping word windows: when the encoded prompt would exceed the model context (512
+tokens for these checkpoints), the text is split into windows of `chunk_size` words with `chunk_overlap` words shared
+between neighbours, each window is extracted on its own (truncated to `chunk_size` words as in the package), and
+the chunk results are merged back to document offsets: spans are resolved with `overlap_policy` (default
+`disallow` for the merge), structure instances are deduplicated on a confidence-insensitive key and then merged
+field by field. A window whose encoding still exceeds the context (dense scripts such as CJK, long identifiers)
+is subdivided at word boundaries until it fits; only a single word that with the schema prompt already exceeds
+the context is an error, and it names the limit. (The Python package's plain `extract()` instead runs one
+over-long sequence and silently loses every span past its first window; this server returns the chunked result,
+matching the package's `extract_long()`.)
+
+`usage.prompt_tokens` counts encoded subword tokens over all encoder calls of the request (schema prompt per
+call, choices prefix and chunk overlaps included), so a long text counts more than its words.
+
+Speed against the gliner2 package on the same machine (Core Ultra 5 235U, release build, alternating runs, median of
+five, both sides with the same number of threads; the schema has three entity types and one structure). Other programs
+used the machine at the same time, so single runs differ by up to a third from the median:
+
+| model | threads | request | fLLM (s) | gliner2 package (s) | factor |
+|---|---|---|---|---|---|
+| gliner2-base-v1 | 1 | one short text | 0.40 | 0.91 | 2.2 |
+| gliner2-base-v1 | 1 | one text of about 450 tokens | 2.34 | 3.54 | 1.5 |
+| gliner2-base-v1 | 1 | 32 short texts | 8.74 | 28.20 | 3.2 |
+| gliner2-base-v1 | 4 | one short text | 0.06 | 0.22 | 3.6 |
+| gliner2-base-v1 | 4 | one text of about 450 tokens | 0.56 | 1.19 | 2.1 |
+| gliner2-base-v1 | 4 | 32 short texts | 2.19 | 7.22 | 3.3 |
+| gliner2-base-v1 | 8 | one short text | 0.05 | 0.13 | 2.8 |
+| gliner2-base-v1 | 8 | one text of about 450 tokens | 0.51 | 0.91 | 1.8 |
+| gliner2-base-v1 | 8 | 32 short texts | 1.69 | 5.80 | 3.4 |
+| GLiNER2.5-Decide | 1 | one short text | 0.41 | 0.98 | 2.4 |
+| GLiNER2.5-Decide | 1 | one text of about 450 tokens | 4.13 | 5.24 | 1.3 |
+| GLiNER2.5-Decide | 1 | 32 short texts | 13.75 | 31.91 | 2.3 |
+| GLiNER2.5-Decide | 4 | one short text | 0.18 | 0.72 | 4.0 |
+| GLiNER2.5-Decide | 4 | one text of about 450 tokens | 2.23 | 3.83 | 1.7 |
+| GLiNER2.5-Decide | 4 | 32 short texts | 6.89 | 24.17 | 3.5 |
+| GLiNER2.5-Decide | 8 | one short text | 0.12 | 0.42 | 3.4 |
+| GLiNER2.5-Decide | 8 | one text of about 450 tokens | 1.77 | 2.76 | 1.6 |
+| GLiNER2.5-Decide | 8 | 32 short texts | 5.77 | 19.14 | 3.3 |
+
+The extraction server also answers `GET /health` and `GET /v1/health` (`{"status":"ok","engine":"fllm-rust","architecture":"gliner2-span"}`),
+`GET /ready`, `GET /v1/models` and `GET /metrics` (Prometheus series of the shared metrics registry plus
+`fllm_worker_panics_total`). `POST /v1/chat/completions` and `POST /v1/completions` answer 501 with a pointer to
+`/v1/extract`: this model does not generate text. A panic inside the pipeline is caught by the extraction worker
+and answered as 500 for that request; the server keeps serving. The results of a batch have the order of its texts.
+
+`POST /v1/systemone` also works on these models: each question becomes one classification head over the `state`
+(`choice` and `score` use a softmax over the options, `noul` returns the probability of the `true` option). The
+request and answer shape is the one in [Decision models](#decision-models). This is how `GLiNER2.5-Decide` is used:
+its classifications are the decisions.
 
 ## Decision models
 

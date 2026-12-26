@@ -173,6 +173,7 @@ fn router(context: Arc<http::HttpContext>) -> Router {
         .route("/api/studio/mcp/restart", post(api::mcp::restart))
         .route("/api/studio/mcp/tools", get(api::mcp::tools))
         .route("/api/studio/mcp/call", post(api::mcp::call))
+        .route("/tool-media/{file}", get(api::mcp::media_file))
         .route("/api/studio/providers", get(api::providers::list).post(api::providers::upsert).delete(api::providers::remove))
         .route("/api/studio/providers/test", post(api::providers::test_connection))
         .route("/api/studio/providers/models", get(api::providers::models))
@@ -288,7 +289,7 @@ pub fn serve_setup(host: &str, port: u16, problem: Option<String>) -> Result<(),
             open_browser(&format!("http://{}:{}/", if address.ip().is_unspecified() { "127.0.0.1".to_owned() } else { address.ip().to_string() }, address.port()));
         }
         let (_keep, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
-        http::serve(listener, app, context, ready.clone(), shutdown_signal(shutdown_rx, std::sync::Arc::new(super::api::realtime::RealtimeState::new(8)))).await
+        http::serve(listener, app, context, ready.clone(), shutdown_signal(shutdown_rx, std::sync::Arc::new(tokio::sync::Notify::new()), std::sync::Arc::new(super::api::realtime::RealtimeState::new(8)))).await
     })
 }
 
