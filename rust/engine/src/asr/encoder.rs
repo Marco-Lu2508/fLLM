@@ -39,7 +39,6 @@ use crate::vision::mrope::MropePositions;
 use crate::compute::{self, LayerNorm, Linear, Tensor};
 use crate::vision::{EncodedMedia, MediaKind, MediaSpan, MultimodalEncoder};
 use fllm_gguf_probe::MappedGguf;
-use rayon::prelude::*;
 use std::sync::atomic::{AtomicBool, Ordering};
 use serde_json::Value;
 
@@ -55,8 +54,8 @@ fn need(v: &Value, key: &str) -> Result<usize, String> {
 }
 
 /// Output length of the conv stack for a chunk of `len` mel frames: three
-/// stride-2 stages, each `ceil((ceil(x/2))/2)`... per stage `x -> (x-1)//2 + 1`
-/// (zero stays zero). The QwenLM reference's
+/// stride-2 stages, each `x -> (x - 1) // 2 + 1` (zero stays zero), which is
+/// `ceil(x / 2)` for `x > 0`. The QwenLM reference's
 /// `_get_feat_extract_output_lengths` writes the same three stages for the
 /// remainder but adds one extra position whenever a full 100-frame block is
 /// followed by a tail (`101 -> 14` where the convs produce 13); current
@@ -213,19 +212,25 @@ struct AsrLayer {
     fc2: Linear,
 }
 
-struct Convs {
-    // [out][in][3][3] flattened, row-major in the checkpoint order.
-    w1: Vec<f32>,
-    b1: Vec<f32>,
-    w2: Vec<f32>,
-    b2: Vec<f32>,
-    w3: Vec<f32>,
-    b3: Vec<f32>,
+/// One 3x3 stride-2 conv as a projection: weights packed once at load in
+/// im2col order `[out][in*9]` (channel, then kernel row, then kernel
+/// column), bias per output channel.
+struct Conv3x3 {
+    proj: Linear,
+}
+
+/// True when `cancel` is set. Checked between chunks, convolutions and
+/// tower layers; the flag is a per-request parameter, never tower state,
+/// so one cancelled request cannot stop another.
+fn cancelled(cancel: Option<&AtomicBool>) -> bool {
+    cancel.is_some_and(|c| c.load(Ordering::Relaxed))
 }
 
 pub struct Qwen3AsrEncoder {
     pub cfg: Qwen3AsrConfig,
-    convs: Convs,
+    conv1: Conv3x3,
+    conv2: Conv3x3,
+    conv3: Conv3x3,
     conv_out: Linear,
     layers: Vec<AsrLayer>,
     ln_post: LayerNorm,
@@ -234,12 +239,10 @@ pub struct Qwen3AsrEncoder {
     /// Sinusoidal table, computed once at load; an mmproj file stores the
     /// same table and its rows are used instead.
     positions: Vec<f32>,
-    /// Conv weights in im2col order `[out][in*9]`, packed once at load.
-    conv_w1: Vec<f32>,
-    conv_w2: Vec<f32>,
-    conv_w3: Vec<f32>,
-    /// Checked between chunks and tower layers; the caller sets it on drop.
-    cancel: Option<std::sync::Arc<AtomicBool>>,
+    /// Bounded pool for the tower kernels (like the other vision towers):
+    /// the convolutions and layers run at the `--threads` count the
+    /// encoder was loaded with, not the process-wide rayon default.
+    pool: rayon::ThreadPool,
 }
 
 /// (out_channels, in_channels) of a conv weight tensor in either stored
@@ -254,10 +257,15 @@ fn conv_dims(w: &Tensor) -> Option<(usize, usize)> {
 
 fn load_conv(mapping: &MappedGguf, base: &str, out_ch: usize, in_ch: usize) -> Result<(Vec<f32>, Vec<f32>), String> {
     let w = Tensor::load(mapping, &format!("{base}.weight"))?;
-    // The converter flattens rank>=3 tensors to [rest, out] (GGUF order:
-    // dims reversed, storage row-major over the flattened checkpoint layout
-    // [out][in][kh][kw] read backwards). A raw mmproj keeps [3, 3, in, out].
-    // Both describe the same flat order; normalize by element count.
+    // Two stored layouts, both read element by element (the converter's
+    // flattening and a raw mmproj do not agree on the flat order, so the
+    // shape decides the reading):
+    // - `[3, 3, in, out]` (a raw mmproj, GGUF order): element (kh, kw, ic, oc)
+    //   at `((kh*3 + kw)*in + ic)*out + oc`, written to checkpoint order
+    //   `[oc][ic][kh][kw]`.
+    // - `[in*9, out]` (this engine's converter): the checkpoint payload
+    //   `[oc][ic][kh][kw]` copied verbatim, flat index
+    //   `(oc*in + ic)*9 + kh*3 + kw`, which is already the im2col order.
     let want = out_ch * in_ch * 9;
     if w.data.len() != want {
         return Err(format!("invalid conv size for {base}: {} elements, expected {want}", w.data.len()));
@@ -293,7 +301,10 @@ fn load_conv(mapping: &MappedGguf, base: &str, out_ch: usize, in_ch: usize) -> R
 }
 
 struct TowerParts {
-    convs: Convs,
+    pool: rayon::ThreadPool,
+    conv1: Conv3x3,
+    conv2: Conv3x3,
+    conv3: Conv3x3,
     conv_out: Linear,
     layers: Vec<AsrLayer>,
     ln_post: LayerNorm,
@@ -302,40 +313,34 @@ struct TowerParts {
     positions: Vec<f32>,
 }
 
+fn make_conv(weight: Vec<f32>, bias: Vec<f32>, out_ch: usize, in_ch: usize) -> Result<Conv3x3, String> {
+    let cols = in_ch * 9;
+    // `Linear::from_parts` expects the GGUF matrix shape [cols, rows] with
+    // the payload in row-major `[rows][cols]` order, which is exactly the
+    // im2col `[out][in*9]` order `load_conv` produces.
+    let tensor = Tensor { shape: vec![cols, out_ch], data: weight };
+    let mut proj = Linear::from_parts(tensor, out_ch, cols, Some(bias))?;
+    proj.enable_fast_cpu();
+    Ok(Conv3x3 { proj })
+}
+
 impl Qwen3AsrEncoder {
     fn finish(cfg: Qwen3AsrConfig, parts: TowerParts, device: &str) -> Result<Self, String> {
-        // load_conv already returns the weights in [out][in*9] order (ic
-        // major, then kh, kw), which is the im2col layout; share them.
-        let conv_w1 = parts.convs.w1.clone();
-        let conv_w2 = parts.convs.w2.clone();
-        let conv_w3 = parts.convs.w3.clone();
         let mut enc = Qwen3AsrEncoder {
+            pool: parts.pool,
             cfg,
-            convs: parts.convs,
+            conv1: parts.conv1,
+            conv2: parts.conv2,
+            conv3: parts.conv3,
             conv_out: parts.conv_out,
             layers: parts.layers,
             ln_post: parts.ln_post,
             proj1: parts.proj1,
             proj2: parts.proj2,
             positions: parts.positions,
-            conv_w1,
-            conv_w2,
-            conv_w3,
-            cancel: None,
         };
         enc.set_device(device)?;
         Ok(enc)
-    }
-
-    /// Sets the flag the encoder checks between chunks and tower layers.
-    /// The caller sets it when its future is dropped, so a client that has
-    /// gone stops the tower work instead of finishing it for nobody.
-    pub fn set_cancel(&mut self, cancel: std::sync::Arc<AtomicBool>) {
-        self.cancel = Some(cancel);
-    }
-
-    fn cancelled(&self) -> bool {
-        self.cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed))
     }
 
     fn set_device(&mut self, device: &str) -> Result<(), String> {
@@ -365,7 +370,8 @@ impl Qwen3AsrEncoder {
 
     /// Builds the tower from the `v.hf.*` tensors of an fLLM GGUF; `config` is
     /// the parsed `fllm.vision.config`.
-    pub fn load(mapping: &MappedGguf, config: &Value, _threads: usize, device: &str) -> Result<Self, String> {
+    pub fn load(mapping: &MappedGguf, config: &Value, threads: usize, device: &str) -> Result<Self, String> {
+        let pool = tower_pool(threads, device)?;
         let cfg = Qwen3AsrConfig::from_stored(config)?;
         let n = |name: &str| format!("{HF_PREFIX}{name}");
         let d = cfg.d_model;
@@ -402,7 +408,7 @@ impl Qwen3AsrEncoder {
             ),
         };
         let positions = sinusoidal_positions(cfg.max_source_positions, cfg.d_model);
-        Self::finish(cfg, TowerParts { convs: Convs { w1, b1, w2, b2, w3, b3 }, conv_out, layers, ln_post, proj1, proj2, positions }, device)
+        Self::finish(cfg, TowerParts { pool, conv1: make_conv(w1, b1, down, 1)?, conv2: make_conv(w2, b2, down, down)?, conv3: make_conv(w3, b3, down, down)?, conv_out, layers, ln_post, proj1, proj2, positions }, device)
     }
 
     /// Builds the tower from a llama.cpp mmproj GGUF for this model
@@ -410,7 +416,8 @@ impl Qwen3AsrEncoder {
     /// Tensor names follow the clip audio layout; the dimensions come from the
     /// `clip.audio.*` metadata. The token ids are those of the text model file
     /// (they are not stored in the mmproj).
-    pub fn load_mmproj(path: &str, _threads: usize, device: &str, audio_token: i64, audio_start_token: i64, audio_end_token: i64) -> Result<Self, String> {
+    pub fn load_mmproj(path: &str, threads: usize, device: &str, audio_token: i64, audio_start_token: i64, audio_end_token: i64) -> Result<Self, String> {
+        let pool = tower_pool(threads, device)?;
         let mapping = MappedGguf::open(path).map_err(|e| e.to_string())?;
         let mapping = &mapping;
         let meta = &mapping.index().metadata;
@@ -473,8 +480,22 @@ impl Qwen3AsrEncoder {
         }
         // The stored table is [d, T] in GGUF order: entry (channel, t) at
         // t*d + channel, so its rows are the per-position rows directly.
-        Self::finish(cfg, TowerParts { convs: Convs { w1, b1, w2, b2, w3, b3 }, conv_out, layers, ln_post, proj1, proj2, positions: pos_table.data }, device)
+        Self::finish(cfg, TowerParts { pool, conv1: make_conv(w1, b1, down, 1)?, conv2: make_conv(w2, b2, down, down)?, conv3: make_conv(w3, b3, down, down)?, conv_out, layers, ln_post, proj1, proj2, positions: pos_table.data }, device)
     }
+}
+
+/// The tower pool: the encoder's thread count (the vision towers' rule:
+/// a count of 1 or less on CPU means the machine width, capped at 16).
+fn tower_pool(threads: usize, device: &str) -> Result<rayon::ThreadPool, String> {
+    let cpu_threads = if !crate::encoder::helper_model_uses_gpu(device) && threads <= 1 {
+        std::thread::available_parallelism().map_or(threads, usize::from).min(16)
+    } else {
+        threads
+    };
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(cpu_threads.clamp(1, 256))
+        .build()
+        .map_err(|e| e.to_string())
 }
 
 fn load_linear(mapping: &MappedGguf, base: &str, rows: usize, cols: usize) -> Result<Linear, String> {
@@ -493,22 +514,28 @@ fn load_norm(mapping: &MappedGguf, base: &str, hidden: usize) -> Result<LayerNor
 
 /// One 2D conv (kernel 3, stride 2, padding 1, GELU after) over
 /// `[in_ch][freq][time]` in channel-major layout, batched over `batch`
-/// inputs of the same shape so all full chunks of a recording share one
-/// matrix product. The 3x3 neighbourhoods of every output position are
-/// gathered into rows (im2col) and multiplied with the weight matrix
-/// `[out, in*9]` through the packed float kernels; the GELU runs over the
-/// product at once. Output is `[batch][out_ch][ceil(freq/2)][ceil(time/2)]`.
-fn conv2d_gelu_batch(inputs: &[Vec<f32>], in_ch: usize, freq: usize, time: usize, weight: &[f32], bias: &[f32], out_ch: usize) -> Vec<Vec<f32>> {
+/// inputs of the same shape. Rows (im2col patches) are built in tiles of
+/// at most `TILE_ROWS` rows that fit the cache, each tile is multiplied
+/// with the packed conv projection in parallel over the tiles, and the
+/// GELU runs over the product. The weights enter the projection once at
+/// load; nothing is transposed per call. Output is
+/// `[batch][out_ch][ceil(freq/2)][ceil(time/2)]`.
+const TILE_ROWS: usize = 4096;
+fn conv2d_gelu_batch(inputs: &[Vec<f32>], in_ch: usize, freq: usize, time: usize, conv: &Conv3x3, out_ch: usize) -> Result<Vec<Vec<f32>>, String> {
     let of = freq.div_ceil(2);
     let ot = time.div_ceil(2);
     let cols = in_ch * 9;
     let rows_per = of * ot;
-    let total_rows = rows_per * inputs.len();
-    let mut patches = vec![0.0f32; total_rows * cols];
-    for (b, input) in inputs.iter().enumerate() {
+    // One chunk at a time: the patch matrix of every chunk at once would
+    // be hundreds of megabytes for a long recording (25 s of conv2 is
+    // 20000 rows x 4320 floats). Tiles of rows go through the packed
+    // projection in parallel inside `forward`.
+    let mut out: Vec<Vec<f32>> = Vec::with_capacity(inputs.len());
+    for input in inputs {
+        let mut patches = vec![0.0f32; rows_per * cols];
         for fy in 0..of {
             for ty in 0..ot {
-                let row = &mut patches[((b * of + fy) * ot + ty) * cols..][..cols];
+                let row = &mut patches[(fy * ot + ty) * cols..][..cols];
                 for ic in 0..in_ch {
                     let src = ic * freq * time;
                     let base = ic * 9;
@@ -529,27 +556,25 @@ fn conv2d_gelu_batch(inputs: &[Vec<f32>], in_ch: usize, freq: usize, time: usize
                 }
             }
         }
-    }
-    // One matrix product [total_rows, cols] x [cols, out_ch], then GELU.
-    let mut prod = crate::cpu_float::matmul(&patches, &transpose(weight, out_ch, cols), total_rows, cols, out_ch);
-    for row in prod.chunks_exact_mut(out_ch) {
-        for (v, &bv) in row.iter_mut().zip(bias) {
-            *v += bv;
+        let mut prod = vec![0.0f32; rows_per * out_ch];
+        for tile_start in (0..rows_per).step_by(TILE_ROWS) {
+            let tile_rows = TILE_ROWS.min(rows_per - tile_start);
+            let tile_in = &patches[tile_start * cols..(tile_start + tile_rows) * cols];
+            let tile_out = conv.proj.forward(tile_in)?;
+            prod[tile_start * out_ch..(tile_start + tile_rows) * out_ch].copy_from_slice(&tile_out);
         }
-    }
-    crate::cpu_elementwise::gelu(&mut prod);
-    // [batch][position][out] -> [batch][out][freq][time]
-    let mut out = vec![vec![0.0f32; out_ch * of * ot]; inputs.len()];
-    for b in 0..inputs.len() {
-        let rows = &prod[b * rows_per * out_ch..(b + 1) * rows_per * out_ch];
+        crate::cpu_elementwise::gelu(&mut prod);
+        // [position][out] -> [out][freq][time]
+        let mut one = vec![0.0f32; out_ch * of * ot];
         for oc in 0..out_ch {
-            let dst = &mut out[b][oc * of * ot..(oc + 1) * of * ot];
+            let dst = &mut one[oc * of * ot..(oc + 1) * of * ot];
             for pos in 0..rows_per {
-                dst[pos] = rows[pos * out_ch + oc];
+                dst[pos] = prod[pos * out_ch + oc];
             }
         }
+        out.push(one);
     }
-    out
+    Ok(out)
 }
 
 impl Qwen3AsrEncoder {
@@ -566,6 +591,19 @@ impl Qwen3AsrEncoder {
     /// [`Self::encode_mel`] without the row split (the server path reads the
     /// flat rows); `encode_audio_mel` splits once, with no clone of the rows.
     pub fn encode_mel_flat(&self, mel: &[Vec<f32>]) -> Result<Vec<f32>, String> {
+        self.encode_mel_flat_cancel(mel, None)
+    }
+
+    /// [`Self::encode_mel_flat`] with a per-request cancel flag: checked
+    /// between chunks, convolutions and layers, so a client that has gone
+    /// stops the tower promptly. The flag is a parameter, never tower
+    /// state: the tower is shared (`Arc`), and a flag stored inside it
+    /// would stop other requests too.
+    pub fn encode_mel_flat_cancel(&self, mel: &[Vec<f32>], cancel: Option<&AtomicBool>) -> Result<Vec<f32>, String> {
+        self.pool.install(|| self.encode_mel_flat_inner(mel, cancel))
+    }
+
+    fn encode_mel_flat_inner(&self, mel: &[Vec<f32>], cancel: Option<&AtomicBool>) -> Result<Vec<f32>, String> {
         if mel.len() != self.cfg.n_mels {
             return Err(format!("qwen3_asr mel has {} bins, the tower expects {}", mel.len(), self.cfg.n_mels));
         }
@@ -592,20 +630,44 @@ impl Qwen3AsrEncoder {
             inputs.push(input);
             chunk_lens.push(output_len(take));
             t0 += take;
-            if self.cancelled() {
+            if cancelled(cancel) {
                 return Err("cancelled".into());
             }
         }
+        if cancelled(cancel) {
+            return Err("cancelled".into());
+        }
         let f1 = freq.div_ceil(2);
         let t1 = chunk.div_ceil(2);
-        let c1 = conv2d_gelu_batch(&inputs, 1, freq, chunk, &self.conv_w1, &self.convs.b1, down);
+        let c1 = {
+            let timer = crate::asr::profile::span("conv1");
+            let out = conv2d_gelu_batch(&inputs, 1, freq, chunk, &self.conv1, down)?;
+            drop(timer);
+            out
+        };
+        if cancelled(cancel) {
+            return Err("cancelled".into());
+        }
         let f2 = f1.div_ceil(2);
         let t2 = t1.div_ceil(2);
-        let c2 = conv2d_gelu_batch(&c1, down, f1, t1, &self.conv_w2, &self.convs.b2, down);
+        let c2 = {
+            let timer = crate::asr::profile::span("conv2");
+            let out = conv2d_gelu_batch(&c1, down, f1, t1, &self.conv2, down)?;
+            drop(timer);
+            out
+        };
+        if cancelled(cancel) {
+            return Err("cancelled".into());
+        }
         let f3 = f2.div_ceil(2);
         let t3 = t2.div_ceil(2);
-        let c3 = conv2d_gelu_batch(&c2, down, f2, t2, &self.conv_w3, &self.convs.b3, down);
-        if self.cancelled() {
+        let c3 = {
+            let timer = crate::asr::profile::span("conv3");
+            let out = conv2d_gelu_batch(&c2, down, f2, t2, &self.conv3, down)?;
+            drop(timer);
+            out
+        };
+        if cancelled(cancel) {
             return Err("cancelled".into());
         }
         // Rows [time][down*f3] per chunk (channel-major then frequency, the
@@ -631,7 +693,9 @@ impl Qwen3AsrEncoder {
                 }
             }
         }
+        let timer = crate::asr::profile::span("conv_out");
         let mut stream = self.conv_out.forward(&rows)?;
+        drop(timer);
         // The sinusoidal row of a chunk restarts at every chunk; the table
         // was built once at load.
         let mut offset = 0usize;
@@ -646,11 +710,13 @@ impl Qwen3AsrEncoder {
         if total == 0 {
             return Err("qwen3_asr produced no positions".into());
         }
-        let mut hidden = self.transformer_windows(stream, &chunk_lens)?;
+        let mut hidden = self.transformer_windows(stream, &chunk_lens, cancel)?;
         self.ln_post.apply(&mut hidden);
+        let timer = crate::asr::profile::span("projector");
         let mut mid = self.proj1.forward(&hidden)?;
         crate::cpu_elementwise::gelu(&mut mid);
         let out = self.proj2.forward(&mid)?;
+        drop(timer);
         if out.iter().any(|v| !v.is_finite()) {
             return Err("non-finite qwen3_asr projection".into());
         }
@@ -659,7 +725,7 @@ impl Qwen3AsrEncoder {
 
     /// The transformer layers with the upstream window mask: windows are
     /// `window_positions` long over the concatenated stream of every chunk.
-    fn transformer_windows(&self, stream: Vec<f32>, chunk_lens: &[usize]) -> Result<Vec<f32>, String> {
+    fn transformer_windows(&self, stream: Vec<f32>, chunk_lens: &[usize], cancel: Option<&AtomicBool>) -> Result<Vec<f32>, String> {
         let d = self.cfg.d_model;
         let heads = self.cfg.heads;
         let window = self.cfg.window_positions();
@@ -673,24 +739,25 @@ impl Qwen3AsrEncoder {
         }
         let mut x = stream;
         for layer in &self.layers {
-            if self.cancelled() {
+            if cancelled(cancel) {
                 return Err("cancelled".into());
             }
+            let timer = crate::asr::profile::span("attention");
             let mut n = x.clone();
             layer.ln1.apply(&mut n);
             let parts = Linear::forward_group(&[&layer.q, &layer.k, &layer.v], &n)?;
             let (q, k, v) = (&parts[0], &parts[1], &parts[2]);
             let mut a = vec![0.0f32; x.len()];
-            for &(s, len) in &spans {
-                let part = window_attention(q, k, v, d, heads, s, len);
-                a[s * d..(s + len) * d].copy_from_slice(&part);
-            }
+            windows_attention_into(&mut a, q, k, v, d, heads, &spans);
             compute::add(&mut x, &layer.out.forward(&a)?);
+            drop(timer);
+            let timer = crate::asr::profile::span("mlp");
             let mut n = x.clone();
             layer.ln2.apply(&mut n);
             let mut fc1 = layer.fc1.forward(&n)?;
             crate::cpu_elementwise::gelu(&mut fc1);
             compute::add(&mut x, &layer.fc2.forward(&fc1)?);
+            drop(timer);
         }
         Ok(x)
     }
@@ -708,58 +775,77 @@ impl Qwen3AsrEncoder {
     }
 }
 
-/// Bidirectional attention of one window (rows `start..start+len` of q/k/v):
-/// scores are one matrix product per head, the softmax uses the vector
-/// exponential, and rows run in parallel over the whole window.
-fn window_attention(q: &[f32], k: &[f32], v: &[f32], hidden: usize, heads: usize, start: usize, len: usize) -> Vec<f32> {
+/// Attention of every window of one layer into `out`: heads x windows run
+/// in parallel, each with the single-threaded kernels (`matmul_serial`,
+/// vector exp), so the outer parallel loop is the only one. Scores are one
+/// matrix product per head and window; the softmax rows are serial.
+fn windows_attention_into(out: &mut [f32], q: &[f32], k: &[f32], v: &[f32], hidden: usize, heads: usize, spans: &[(usize, usize)]) {
     let dim = hidden / heads;
     let scale = (dim as f32).sqrt().recip();
-    let mut out = vec![0.0f32; len * hidden];
-    // One matrix product per head over the whole window: scores [len, len]
-    // from the packed head slices. Windows are independent, and the softmax
-    // rows run in parallel.
-    for h in 0..heads {
-        let off = h * dim;
-        let mut qh = vec![0.0f32; len * dim];
-        let mut kh = vec![0.0f32; len * dim];
-        let mut vh = vec![0.0f32; len * dim];
-        for j in 0..len {
-            qh[j * dim..(j + 1) * dim].copy_from_slice(&q[(start + j) * hidden + off..(start + j) * hidden + off + dim]);
-            kh[j * dim..(j + 1) * dim].copy_from_slice(&k[(start + j) * hidden + off..(start + j) * hidden + off + dim]);
-            vh[j * dim..(j + 1) * dim].copy_from_slice(&v[(start + j) * hidden + off..(start + j) * hidden + off + dim]);
-        }
-        // scores = qh [len, dim] x kh^T [dim, len], scaled.
-        let mut scores = crate::cpu_float::matmul(&qh, &transpose(&kh, len, dim), len, dim, len);
-        for v2 in &mut scores {
-            *v2 *= scale;
-        }
-        let probs: Vec<f32> = scores.par_chunks_mut(len).flat_map(|row| {
-            let max = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-            let sum = crate::cpu_elementwise::exp_shifted(row, max);
-            let inv = if sum > 0.0 { 1.0 / sum } else { 0.0 };
-            for v2 in row.iter_mut() {
-                *v2 *= inv;
-            }
-            row.to_vec()
-        }).collect();
-        // Weighted values: probs [len, len] x vh [len, dim].
-        let weighted = crate::cpu_float::matmul(&probs, &vh, len, len, dim);
-        for j in 0..len {
-            out[j * hidden + off..j * hidden + off + dim].copy_from_slice(&weighted[j * dim..(j + 1) * dim]);
+    // (window index, head) jobs over disjoint out slices: (row, head slice).
+    let mut jobs: Vec<(usize, usize)> = Vec::with_capacity(spans.len() * heads);
+    for (wi, &(start, len)) in spans.iter().enumerate() {
+        for h in 0..heads {
+            jobs.push((wi, h));
+            let _ = (start, len);
         }
     }
-    out
+    // `out` rows are addressed by (window start + row); disjoint windows x
+    // heads write disjoint slices, so parallel chunks over jobs are unsafe
+    // to split by hand: use rayon over the job list with an indexed
+    // splitter on the flat output through `par_chunks_mut` per window is
+    // not possible across windows. Instead each job writes its head slice
+    // of its window rows through a shared slice with disjoint ranges
+    // checked by construction (rayon `join` tree over jobs).
+    fn run(jobs: &[(usize, usize)], spans: &[(usize, usize)], q: &[f32], k: &[f32], v: &[f32], out: &mut [f32], hidden: usize, dim: usize, scale: f32) {
+        if jobs.len() <= 1 {
+            for &(wi, h) in jobs {
+                let (start, len) = spans[wi];
+                let off = h * dim;
+                let mut qh = vec![0.0f32; len * dim];
+                let mut kh = vec![0.0f32; len * dim];
+                let mut vh = vec![0.0f32; len * dim];
+                for j in 0..len {
+                    qh[j * dim..(j + 1) * dim].copy_from_slice(&q[(start + j) * hidden + off..(start + j) * hidden + off + dim]);
+                    kh[j * dim..(j + 1) * dim].copy_from_slice(&k[(start + j) * hidden + off..(start + j) * hidden + off + dim]);
+                    vh[j * dim..(j + 1) * dim].copy_from_slice(&v[(start + j) * hidden + off..(start + j) * hidden + off + dim]);
+                }
+                let mut scores = crate::cpu_float::matmul_serial(&qh, &kh, len, dim, len);
+                for s in &mut scores {
+                    *s *= scale;
+                }
+                for row in scores.chunks_exact_mut(len) {
+                    let max = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                    let sum = crate::cpu_elementwise::exp_shifted(row, max);
+                    let inv = if sum > 0.0 { 1.0 / sum } else { 0.0 };
+                    for s2 in row.iter_mut() {
+                        *s2 *= inv;
+                    }
+                }
+                let weighted = crate::cpu_float::matmul_serial(&scores, &vh, len, len, dim);
+                for j in 0..len {
+                    out[(start + j) * hidden + off..(start + j) * hidden + off + dim].copy_from_slice(&weighted[j * dim..(j + 1) * dim]);
+                }
+            }
+            return;
+        }
+        let mid = jobs.len() / 2;
+        let (left, right) = jobs.split_at(mid);
+        // SAFETY of the split: jobs in `left` and `right` touch disjoint
+        // (window slice, head sub-slice) ranges of `out` by construction:
+        // distinct windows own disjoint row ranges, distinct heads own
+        // disjoint column ranges. The pointer travels as a usize so both
+        // closures can rebuild the slice without sharing a raw pointer.
+        let ptr = out.as_mut_ptr() as usize;
+        let len_out = out.len();
+        rayon::join(
+            || run(left, spans, q, k, v, unsafe { std::slice::from_raw_parts_mut(ptr as *mut f32, len_out) }, hidden, dim, scale),
+            || run(right, spans, q, k, v, unsafe { std::slice::from_raw_parts_mut(ptr as *mut f32, len_out) }, hidden, dim, scale),
+        );
+    }
+    run(&jobs, spans, q, k, v, out, hidden, dim, scale);
 }
 
-fn transpose(m: &[f32], rows: usize, cols: usize) -> Vec<f32> {
-    let mut t = vec![0.0f32; rows * cols];
-    for r in 0..rows {
-        for c in 0..cols {
-            t[c * rows + r] = m[r * cols + c];
-        }
-    }
-    t
-}
 
 impl MultimodalEncoder for Qwen3AsrEncoder {
     fn family(&self) -> &'static str {
@@ -847,7 +933,8 @@ mod tests {
         let input = vec![(0..30).map(|i| (i as f32 - 15.0) / 7.0).collect::<Vec<f32>>()];
         let weight: Vec<f32> = (0..2 * 9).map(|i| ((i * 13 % 17) as f32 - 8.0) / 5.0).collect();
         let bias = vec![0.25f32, -0.5];
-        let got = conv2d_gelu_batch(&input, 1, 5, 6, &weight, &bias, 2);
+        let conv = make_conv(weight.clone(), bias.clone(), 2, 1).unwrap();
+        let got = conv2d_gelu_batch(&input, 1, 5, 6, &conv, 2).unwrap();
         // Scalar reference over the same layout.
         let (of, ot) = (3usize, 3usize);
         for oc in 0..2 {

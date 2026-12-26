@@ -320,6 +320,14 @@ impl TokenizerBundle {
             .map_err(|e| format!("cannot initialize grammar tokenizer: {e}"))
     }
 
+    /// Incremental decoder state for a streamed answer: the ids fed so
+    /// far and the text already emitted. Each [`push`](Self::push) decodes
+    /// only the new suffix (with a small lookback for byte-level pieces
+    /// that split a code point), instead of the whole id list per token.
+    pub fn new_stream(&self) -> TokenStream<'_> {
+        TokenStream { bundle: self, ids: Vec::new(), emitted: String::new(), checkpoint: 0, keep: Vec::new() }
+    }
+
     /// Encodes with special tokens: BOS follows `tokenizer.ggml.add_bos_token`, EOS follows
     /// `tokenizer.ggml.add_eos_token`, and neither is repeated if the text already carries it.
     pub fn encode(&self, text: &str) -> Result<Vec<u32>, String> {
@@ -1583,5 +1591,92 @@ mod tests {
         // Non-special EOS=11 must still NOT become BOS
         let (_, bos_plain, _) = resolve_eos_bos(&falcon_meta, &tokens, &[]).unwrap();
         assert!(bos_plain.is_empty());
+    }
+}
+
+/// Incremental decoder for one streamed answer (see
+/// [`TokenizerBundle::new_stream`]). The state is the ids fed so far plus
+/// a checkpoint: how many leading ids are certainly emitted and which
+/// emitted byte length they produced. Each `push` decodes only the ids
+/// after the checkpoint (a handful of tokens: the held tail of an
+/// incomplete UTF-8 code point plus the new token), so a streamed answer
+/// costs one small decode per token instead of the whole id list.
+/// Markers registered with [`keep`](Self::keep) are written as their
+/// literal text, like `decode_keeping`, and flush the held tail first.
+pub struct TokenStream<'a> {
+    bundle: &'a TokenizerBundle,
+    ids: Vec<u32>,
+    emitted: String,
+    /// Ids `[..checkpoint]` are fully emitted; `emitted` is their text.
+    checkpoint: usize,
+    keep: Vec<(u32, String)>,
+}
+
+impl<'a> TokenStream<'a> {
+    /// Registers special tokens to keep as literal text (for example
+    /// `<asr_text>`), as in [`TokenizerBundle::decode_keeping`].
+    pub fn keep(&mut self, markers: &[(u32, String)]) {
+        self.keep = markers.to_vec();
+    }
+
+    /// Feeds one token and returns the newly completed text (empty while
+    /// a code point is incomplete). Nothing already returned is taken
+    /// back: the text after the checkpoint is re-decoded on every push
+    /// until it ends cleanly (no trailing replacement character), and
+    /// only then does the checkpoint advance over it.
+    pub fn push(&mut self, id: u32) -> Result<String, String> {
+        self.ids.push(id);
+        if let Some((_, literal)) = self.keep.iter().find(|(marker, _)| *marker == id) {
+            // Flush the held tail, then the literal; both are emitted.
+            let tail = self.decode_window()?;
+            let tail = tail.trim_end_matches('\u{FFFD}').to_owned();
+            self.emitted.push_str(&tail);
+            self.emitted.push_str(literal);
+            self.checkpoint = self.ids.len();
+            let mut out = tail;
+            out.push_str(literal);
+            return Ok(out);
+        }
+        let window = self.decode_window()?;
+        if window.ends_with('\u{FFFD}') {
+            return Ok(String::new());
+        }
+        let new = window;
+        self.emitted.push_str(&new);
+        self.checkpoint = self.ids.len();
+        Ok(new)
+    }
+
+    /// The raw text after the checkpoint, decoded with kept markers as
+    /// literals (a marker inside the window can only be `<asr_text>`
+    /// arriving early; the common path has none).
+    fn decode_window(&self) -> Result<String, String> {
+        let ids = &self.ids[self.checkpoint..];
+        if self.keep.is_empty() || !ids.iter().any(|id| self.keep.iter().any(|(marker, _)| marker == id)) {
+            return self.bundle.decode(ids, true);
+        }
+        let mut out = String::new();
+        let mut start = 0;
+        for (i, id) in ids.iter().enumerate() {
+            if let Some((_, literal)) = self.keep.iter().find(|(marker, _)| marker == id) {
+                out.push_str(&self.bundle.decode(&ids[start..i], true)?);
+                out.push_str(literal);
+                start = i + 1;
+            }
+        }
+        out.push_str(&self.bundle.decode(&ids[start..], true)?);
+        Ok(out)
+    }
+
+    /// The text emitted so far.
+    pub fn text(&self) -> &str {
+        &self.emitted
+    }
+
+    /// Flushes the held tail at the end of the answer.
+    pub fn finish(mut self) -> Result<String, String> {
+        let tail = self.decode_window()?;
+        self.emitted.push_str(&tail);
+        Ok(self.emitted)
     }
 }

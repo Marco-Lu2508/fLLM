@@ -88,8 +88,18 @@ pub(crate) fn exp_shifted(scores: &mut [f32], maximum: f32) -> f32 {
 }
 
 /// Exact-erf GELU (the `compute::gelu` formula) over a slice, vectorised
-/// where the CPU has AVX2/FMA or NEON. Scalar tail uses the same formula.
+/// where the CPU has AVX2/FMA, AVX-512F or NEON. Scalar tail uses the
+/// same formula.
 pub(crate) fn gelu(values: &mut [f32]) {
+    #[cfg(target_arch = "x86_64")]
+    if crate::cpu_kernels::avx512().is_some() {
+        // SAFETY: `avx512()` confirmed AVX-512F alongside AVX2/FMA; the
+        // operation sequence matches the AVX2 form lane for lane.
+        unsafe {
+            x86::gelu512(values);
+        }
+        return;
+    }
     #[cfg(target_arch = "x86_64")]
     if crate::cpu_kernels::isa() != "scalar" {
         // SAFETY: `isa()` confirmed AVX2/FMA.
@@ -259,16 +269,46 @@ mod x86 {
             p = _mm256_mul_ps(p, t);
             let e = exp(_mm256_mul_ps(_mm256_set1_ps(-1.0), _mm256_mul_ps(a, a)));
             let erf_abs = _mm256_sub_ps(one, _mm256_mul_ps(p, e));
-            let sign = _mm256_blendv_ps(z, _mm256_set1_ps(-1.0), _mm256_cmp_ps(z, _mm256_setzero_ps(), _CMP_LT_OQ));
-            // copysign(z): sign bit of z, magnitude of erf_abs. blendv picks per element.
-            let sign_mask = _mm256_cmp_ps(z, _mm256_setzero_ps(), _CMP_LT_OQ);
-            let erf = _mm256_blendv_ps(erf_abs, _mm256_mul_ps(erf_abs, sign), sign_mask);
-            let _ = sign;
+            // copysign(z): the sign bit of z on the magnitude of erf_abs,
+            // one blend through the sign-bit mask.
+            let sign_mask = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_castps_si256(z), 1));
+            let erf = _mm256_blendv_ps(erf_abs, _mm256_xor_ps(erf_abs, sign_mask), _mm256_cmp_ps(z, _mm256_setzero_ps(), _CMP_LT_OQ));
             let y = _mm256_mul_ps(half, _mm256_mul_ps(x, _mm256_add_ps(one, erf)));
             _mm256_storeu_ps(values.as_mut_ptr().add(j), y);
         }
         for v in &mut values[end..] {
             *v = crate::compute::gelu(*v);
+        }
+    }
+    /// The AVX-512 form of [`gelu`]: the same operation sequence on
+    /// 512-bit vectors (`exp512` matches the AVX2 `exp` lane for lane),
+    /// with the final partial vector masked where the address is valid.
+    #[target_feature(enable = "avx512f,avx2,fma")]
+    pub(super) unsafe fn gelu512(values: &mut [f32]) {
+        let inv_sqrt2 = _mm512_set1_ps(std::f32::consts::FRAC_1_SQRT_2);
+        let one = _mm512_set1_ps(1.0);
+        let half = _mm512_set1_ps(0.5);
+        let mut j = 0usize;
+        while j < values.len() {
+            let mask: u16 = if values.len() - j >= 16 { 0xffff } else { (1u16 << (values.len() - j)) - 1 };
+            let p = values.as_mut_ptr().add(j);
+            let x = _mm512_maskz_loadu_ps(mask, p);
+            let z = _mm512_mul_ps(x, inv_sqrt2);
+            let a = _mm512_andnot_ps(_mm512_set1_ps(-0.0), z);
+            let t = _mm512_div_ps(one, _mm512_add_ps(one, _mm512_mul_ps(_mm512_set1_ps(0.3275911), a)));
+            let mut pp = _mm512_fmadd_ps(_mm512_set1_ps(1.0614054), t, _mm512_set1_ps(-1.4531521));
+            pp = _mm512_fmadd_ps(pp, t, _mm512_set1_ps(1.4214138));
+            pp = _mm512_fmadd_ps(pp, t, _mm512_set1_ps(-0.28449672));
+            pp = _mm512_fmadd_ps(pp, t, _mm512_set1_ps(0.2548296));
+            pp = _mm512_mul_ps(pp, t);
+            let e = exp512(_mm512_mul_ps(_mm512_set1_ps(-1.0), _mm512_mul_ps(a, a)));
+            let erf_abs = _mm512_sub_ps(one, _mm512_mul_ps(pp, e));
+            let neg = _mm512_cmp_ps_mask::<_CMP_LT_OQ>(z, _mm512_setzero_ps());
+            let sign_mask = _mm512_castsi512_ps(_mm512_slli_epi32::<1>(_mm512_castps_si512(z)));
+            let erf = _mm512_mask_mov_ps(erf_abs, neg, _mm512_xor_ps(erf_abs, sign_mask));
+            let y = _mm512_mul_ps(half, _mm512_mul_ps(x, _mm512_add_ps(one, erf)));
+            _mm512_mask_storeu_ps(p, mask, y);
+            j += 16;
         }
     }
     /// The final partial vector runs masked, so short score rows avoid the scalar tail.

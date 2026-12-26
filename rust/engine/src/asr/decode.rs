@@ -3,17 +3,20 @@
 //! WAV (PCM 8/16/24 bit and float32) goes through the `fllm-audio` crate;
 //! every other container goes through Symphonia (MPL-2.0, see
 //! `THIRD_PARTY.md`), restricted to the formats OpenAI clients send: FLAC,
-//! MP3, Marlow (Vorbis), MP4/M4A (AAC/ALAC) and Matroska/WebM. Opus in OGG and
+//! MP3, OGG (Vorbis), MP4/M4A (AAC/ALAC) and Matroska/WebM. Opus in OGG and
 //! in WebM/Matroska is decoded by the pure Rust `opus-decoder` crate (MIT OR
 //! Apache-2.0), because symphonia 0.5 has no Opus decoder. Anything else is
 //! an error that names the detected format instead of a guess. Resampling to
 //! 16 kHz uses the `fllm-audio` Kaiser resampler for any rate from 8 to
 //! 192 kHz.
-//!
-//! Raw 16-bit PCM is accepted only when the caller says so explicitly (the
-//! content type of the request or of the multipart file part); an unknown
-//! byte string is never read as PCM, so a WebM file or a text file cannot
-//! become invented speech.
+//
+//! Raw PCM is accepted only when the caller declares it with a content type.
+//! `audio/L16` is big-endian (RFC 2586) and carries `rate` and `channels`
+//! parameters; `audio/pcm` is little-endian here and an absent `rate` means
+//! 16000 Hz mono. A declared rate or channel count is honoured (resampled
+//! and mixed down), never silently read at 16 kHz mono; a parameter this
+//! decoder cannot honour is an error. An unknown byte string is never read
+//! as PCM, so a WebM file or a text file cannot become invented speech.
 //!
 //! Long recordings are cut at pauses found by the bundled Silero VAD
 //! ([`segment`]): cuts land in the middle of a silence run at least
@@ -64,7 +67,7 @@ pub fn sniff_format(bytes: &[u8]) -> &'static str {
     }
 }
 
-/// True when a request or part content type declares raw 16 kHz PCM16.
+/// True when a request or part content type declares raw PCM.
 /// `application/octet-stream` does not declare PCM, so an unknown body with
 /// that type is refused by name instead of becoming speech.
 pub fn content_type_is_raw_pcm(content_type: &str) -> bool {
@@ -72,15 +75,99 @@ pub fn content_type_is_raw_pcm(content_type: &str) -> bool {
     ct == "audio/pcm" || ct == "audio/l16"
 }
 
-/// Decodes audio bytes of any supported container to 16 kHz mono float in
-/// `[-1, 1]`. Raw PCM16 needs `raw_pcm` (the caller read it from a declared
-/// content type); unknown bytes are refused by name.
-pub fn decode_audio(bytes: &[u8]) -> Result<DecodedAudio, String> {
-    decode_audio_as(bytes, false)
+/// Declared raw PCM format: sample rate, channel count and byte order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RawPcmFormat {
+    pub rate: u32,
+    pub channels: usize,
+    /// True for `audio/L16` (big-endian, RFC 2586); false for `audio/pcm`.
+    pub big_endian: bool,
 }
 
-/// [`decode_audio`] with the caller's raw-PCM declaration.
+/// Reads the raw PCM declaration of a content type. `rate` defaults to
+/// 16000 and `channels` to 1 when absent; any parameter other than `rate`
+/// and `channels` (and an optional `bits=16`) is refused by name, as are
+/// rates outside the resampler range and channel counts above 8.
+pub fn raw_pcm_format(content_type: &str) -> Result<Option<RawPcmFormat>, String> {
+    let mut parts = content_type.split(';');
+    let ct = parts.next().unwrap_or("").trim().to_ascii_lowercase();
+    let big_endian = match ct.as_str() {
+        "audio/l16" => true,
+        "audio/pcm" => false,
+        _ => return Ok(None),
+    };
+    let mut rate: Option<u32> = None;
+    let mut channels: Option<usize> = None;
+    for part in parts {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        let Some((key, value)) = part.split_once('=') else {
+            return Err(format!("invalid raw PCM content type parameter {part:?} (expected rate=, channels= or bits=16)"));
+        };
+        let value = value.trim().trim_matches('"');
+        match key.trim().to_ascii_lowercase().as_str() {
+            "rate" => {
+                rate = Some(value.parse::<u32>().map_err(|_| format!("raw PCM rate {value:?} is not a number"))?);
+            }
+            "channels" => {
+                channels = Some(value.parse::<usize>().map_err(|_| format!("raw PCM channels {value:?} is not a number"))?);
+            }
+            "bits" => {
+                if value != "16" {
+                    return Err(format!("raw PCM with bits={value} is not supported (16-bit PCM only)"));
+                }
+            }
+            other => return Err(format!("unsupported raw PCM content type parameter {other:?} (supported: rate, channels, bits=16)")),
+        }
+    }
+    let rate = rate.unwrap_or(SAMPLE_RATE);
+    let channels = channels.unwrap_or(1);
+    if !(8_000..=192_000).contains(&rate) {
+        return Err(format!("raw PCM rate {rate} Hz is outside the supported range 8000 to 192000 Hz"));
+    }
+    if channels == 0 || channels > 8 {
+        return Err(format!("raw PCM channels {channels} is outside the supported range 1 to 8"));
+    }
+    Ok(Some(RawPcmFormat { rate, channels, big_endian }))
+}
+
+/// Decodes audio bytes of any supported container to 16 kHz mono float in
+/// `[-1, 1]`. Raw PCM needs a declared content type (see
+/// [`decode_audio_as_typed`]); unknown bytes are refused by name.
+pub fn decode_audio(bytes: &[u8]) -> Result<DecodedAudio, String> {
+    decode_audio_inner(bytes, None, false, None)
+}
+
+/// [`decode_audio`] with the caller's raw-PCM declaration as a boolean
+/// (16 kHz mono little-endian, the historic default).
 pub fn decode_audio_as(bytes: &[u8], raw_pcm: bool) -> Result<DecodedAudio, String> {
+    let declared = raw_pcm.then_some(RawPcmFormat { rate: SAMPLE_RATE, channels: 1, big_endian: false });
+    decode_audio_inner(bytes, declared, raw_pcm, None)
+}
+
+/// [`decode_audio`] with the caller's declared content type: when it names
+/// raw PCM, the bytes are read in that format (rate, channels, byte order);
+/// a malformed declaration is an error naming the parameter.
+pub fn decode_audio_as_typed(bytes: &[u8], content_type: Option<&str>) -> Result<DecodedAudio, String> {
+    match content_type {
+        Some(ct) => decode_audio_inner(bytes, raw_pcm_format(ct)?, content_type_is_raw_pcm(ct), None),
+        None => decode_audio_inner(bytes, None, false, None),
+    }
+}
+
+/// [`decode_audio_as_typed`] with a cancel flag checked between packets
+/// (and before/after the container decode), so a client that has gone or
+/// a draining server stops a long decode instead of finishing it.
+pub fn decode_audio_as_typed_cancel(bytes: &[u8], content_type: Option<&str>, cancel: Option<&std::sync::atomic::AtomicBool>) -> Result<DecodedAudio, String> {
+    match content_type {
+        Some(ct) => decode_audio_inner(bytes, raw_pcm_format(ct)?, content_type_is_raw_pcm(ct), cancel),
+        None => decode_audio_inner(bytes, None, false, cancel),
+    }
+}
+
+fn decode_audio_inner(bytes: &[u8], raw: Option<RawPcmFormat>, raw_declared: bool, cancel: Option<&std::sync::atomic::AtomicBool>) -> Result<DecodedAudio, String> {
     if bytes.is_empty() {
         return Err("the audio file is empty".into());
     }
@@ -92,16 +179,37 @@ pub fn decode_audio_as(bytes: &[u8], raw_pcm: bool) -> Result<DecodedAudio, Stri
             Ok(DecodedAudio { samples, format: "wav".into(), skipped_packets: 0 })
         }
         "flac" | "mp3" | "ogg" | "mp4/m4a" | "webm/matroska" => {
-            let decoded = decode_with_symphonia(bytes).ok_or_else(|| {
-                format!("could not decode this {format} file: the container or codec is not supported by the audio decoders in this build (supported: {SUPPORTED_FORMATS})")
-            })?;
+            let timer = crate::asr::profile::span("decode");
+            if cancelled(cancel) { return Err("cancelled".into()); }
+            let decoded = decode_with_symphonia(bytes, cancel).map_err(|e| format!("could not decode this {format} file: {e} (supported: {SUPPORTED_FORMATS})"))?;
+            drop(timer);
+            if decoded.skipped > 0 {
+                tracing::warn!(skipped_packets = decoded.skipped, format = format, "skipped damaged audio packets");
+            }
+            let timer = crate::asr::profile::span("resample");
             let samples = to_16k(decoded.samples, decoded.rate)?;
+            drop(timer);
             Ok(DecodedAudio { samples, format: format.into(), skipped_packets: decoded.skipped })
         }
         _ => {
-            if raw_pcm && bytes.len().is_multiple_of(2) && bytes.len() >= 2 {
-                let buf = decode_wav(bytes).map_err(|e| e.0)?;
-                return Ok(DecodedAudio { samples: buf.samples, format: "raw pcm16".into(), skipped_packets: 0 });
+            if raw_declared {
+                let fmt = raw.unwrap_or(RawPcmFormat { rate: SAMPLE_RATE, channels: 1, big_endian: false });
+                let frame_bytes = 2 * fmt.channels;
+                if bytes.len() % frame_bytes != 0 {
+                    return Err(format!("raw PCM length {} bytes is not a whole number of {}-channel frames", bytes.len(), fmt.channels));
+                }
+                let mut mono: Vec<f32> = Vec::with_capacity(bytes.len() / frame_bytes);
+                for frame in bytes.chunks_exact(frame_bytes) {
+                    let mut sum = 0.0f32;
+                    for ch in 0..fmt.channels {
+                        let b = &frame[ch * 2..ch * 2 + 2];
+                        let s = if fmt.big_endian { i16::from_be_bytes([b[0], b[1]]) } else { i16::from_le_bytes([b[0], b[1]]) };
+                        sum += s as f32 / 32768.0;
+                    }
+                    mono.push(sum / fmt.channels as f32);
+                }
+                let samples = to_16k(mono, fmt.rate)?;
+                return Ok(DecodedAudio { samples, format: "raw pcm16".into(), skipped_packets: 0 });
             }
             Err(format!("unsupported audio format (no WAV/FLAC/MP3/OGG/WebM/MP4 header found in {} bytes; supported: {SUPPORTED_FORMATS})", bytes.len()))
         }
@@ -127,10 +235,27 @@ struct SymphoniaDecoded {
     skipped: usize,
 }
 
+/// Decoded sample cap: 6 hours at 16 kHz. The upload cap (25 MiB) does not
+/// bound the decoded length (a small compressed file can hold many hours of
+/// silence), so decoding stops at this many samples with an error instead
+/// of growing memory without limit.
+pub const MAX_DECODED_SAMPLES: usize = 6 * 3600 * SAMPLE_RATE as usize;
+/// How many consecutive damaged packets may be skipped before the file is
+/// refused by name (a runaway skip loop would burn CPU on garbage).
+const MAX_CONSECUTIVE_SKIPS: usize = 10_000;
+
 /// Decodes the first audio track of a container packet by packet. A damaged
-/// packet is skipped and counted; the rest of the file still decodes. An IO
-/// error that is not the end of the file is an error, never a silent end.
-fn decode_with_symphonia(bytes: &[u8]) -> Option<SymphoniaDecoded> {
+/// packet (`DecodeError` from the demuxer or the decoder) is skipped, with
+/// the running count in `skipped`; `ResetRequired` rebuilds the decoder
+/// (chained streams such as concatenated OGG). An IO error other than the
+/// end of the file, a probe failure naming the codec, and the decoded
+/// length limit are real errors with the true reason, never a silent end.
+/// A truncated file that yielded sound before the cut decodes that sound.
+fn cancelled(cancel: Option<&std::sync::atomic::AtomicBool>) -> bool {
+    cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+fn decode_with_symphonia(bytes: &[u8], cancel: Option<&std::sync::atomic::AtomicBool>) -> Result<SymphoniaDecoded, String> {
     use symphonia::core::audio::Signal;
     use symphonia::core::codecs::{DecoderOptions, CODEC_TYPE_NULL, CODEC_TYPE_OPUS};
     use symphonia::core::errors::Error as SymError;
@@ -139,66 +264,136 @@ fn decode_with_symphonia(bytes: &[u8]) -> Option<SymphoniaDecoded> {
     use symphonia::core::probe::Hint;
 
     let mss = symphonia::core::io::MediaSourceStream::new(Box::new(Cursor::new(bytes.to_vec())), Default::default());
-    let probed = symphonia::default::get_probe().format(&Hint::new(), mss, &FormatOptions::default(), &MetadataOptions::default()).ok()?;
+    let probed = symphonia::default::get_probe().format(&Hint::new(), mss, &FormatOptions::default(), &MetadataOptions::default()).map_err(|e| format!("the container could not be probed: {e}"))?;
     let mut format = probed.format;
-    let track = format.tracks().iter().find(|t| t.codec_params.codec != CODEC_TYPE_NULL && t.codec_params.sample_rate.is_some())?.clone();
-    let rate = track.codec_params.sample_rate?;
+    let track = format.tracks().iter().find(|t| t.codec_params.codec != CODEC_TYPE_NULL && t.codec_params.sample_rate.is_some()).ok_or_else(|| {
+        let codecs: Vec<String> = format.tracks().iter().map(|t| format!("{:?}", t.codec_params.codec)).collect();
+        format!("the container has no decodable audio track (tracks: {})", codecs.join(", "))
+    })?.clone();
+    let rate = track.codec_params.sample_rate.ok_or("the audio track has no sample rate")?;
     let is_opus = track.codec_params.codec == CODEC_TYPE_OPUS;
     let channels = track.codec_params.channels.map(|c| c.count()).filter(|&n| n > 0).unwrap_or(1);
     // Opus always decodes at 48 kHz in the pure Rust decoder; the track rate
     // (48 kHz in OGG/WebM) is the rate the samples are returned at.
     let mut opus = if is_opus {
-        Some(opus_decoder::OpusDecoder::new(48_000, channels).ok()?)
+        Some(opus_decoder::OpusDecoder::new(48_000, channels).map_err(|e| format!("could not start the Opus decoder: {e:?}"))?)
     } else {
         None
     };
-    let mut decoder = if is_opus { None } else { Some(symphonia::default::get_codecs().make(&track.codec_params, &DecoderOptions::default()).ok()?) };
+    let make_decoder = || symphonia::default::get_codecs().make(&track.codec_params, &DecoderOptions::default()).map_err(|e| format!("the codec is not supported by the audio decoders in this build: {e}"));
+    let mut decoder = if is_opus { None } else { Some(make_decoder()?) };
     let track_id = track.id;
     let mut out: Vec<f32> = Vec::new();
     let mut skipped = 0usize;
+    let mut consecutive_skips = 0usize;
     let mut scratch: Vec<f32> = Vec::new();
+    let mut capped = false;
     loop {
+        if cancelled(cancel) {
+            return Err("cancelled".into());
+        }
         let packet = match format.next_packet() {
             Ok(p) => p,
             Err(SymError::IoError(ref e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
-            Err(SymError::IoError(_)) => return None,
-            Err(_) => break,
+            Err(SymError::IoError(e)) => {
+                if out.is_empty() {
+                    return Err(format!("reading the container failed: {e}"));
+                }
+                break;
+            }
+            Err(SymError::DecodeError(msg)) => {
+                skipped += 1;
+                consecutive_skips += 1;
+                if consecutive_skips > MAX_CONSECUTIVE_SKIPS {
+                    return Err(format!("too many damaged packets ({skipped} skipped, last error: malformed stream: {msg})"));
+                }
+                continue;
+            }
+            Err(SymError::ResetRequired) => {
+                if is_opus {
+                    if let Some(dec) = opus.as_mut() {
+                        dec.reset();
+                    }
+                } else if let Some(dec) = decoder.as_mut() {
+                    dec.reset();
+                }
+                continue;
+            }
+            Err(e) => {
+                if out.is_empty() {
+                    return Err(format!("reading the container failed: {e}"));
+                }
+                break;
+            }
         };
         if packet.track_id() != track_id {
             continue;
         }
         if let Some(dec) = opus.as_mut() {
-            // One packet can hold several 20 ms frames; decode frame by frame
-            // is not needed because the decoder consumes a whole Opus packet
-            // (which may carry several frames) at once.
+            // `decode_float` consumes a whole Opus packet (which may carry
+            // several frames) at once; the scratch holds the longest packet.
             let need = opus_frame_cap() * channels.max(1);
             if scratch.len() < need {
                 scratch.resize(need, 0.0);
             }
             match dec.decode_float(packet.buf(), &mut scratch, false) {
                 Ok(frames) => {
+                    consecutive_skips = 0;
                     let mono = mono_downmix(&scratch[..frames * channels], channels);
+                    if out.len() + mono.len() > MAX_DECODED_SAMPLES {
+                        capped = true;
+                        break;
+                    }
                     out.extend_from_slice(&mono);
                 }
                 Err(_) => {
                     skipped += 1;
+                    consecutive_skips += 1;
+                    if consecutive_skips > MAX_CONSECUTIVE_SKIPS {
+                        return Err(format!("too many damaged packets ({skipped} skipped)"));
+                    }
                     continue;
                 }
             }
             continue;
         }
-        let dec = decoder.as_mut().expect("non-opus decoder");
-        let decoded = match dec.decode(&packet) {
-            Ok(d) => d,
-            Err(_) => {
-                skipped += 1;
-                continue;
+        let decoded = {
+            let dec = decoder.as_mut().expect("non-opus decoder");
+            match dec.decode(&packet) {
+                Ok(d) => d,
+                Err(SymError::ResetRequired) => {
+                    dec.reset();
+                    match dec.decode(&packet) {
+                        Ok(d) => d,
+                        Err(_) => {
+                            skipped += 1;
+                            consecutive_skips += 1;
+                            if consecutive_skips > MAX_CONSECUTIVE_SKIPS {
+                                return Err(format!("too many damaged packets ({skipped} skipped)"));
+                            }
+                            continue;
+                        }
+                    }
+                }
+                Err(_) => {
+                    skipped += 1;
+                    consecutive_skips += 1;
+                    if consecutive_skips > MAX_CONSECUTIVE_SKIPS {
+                        return Err(format!("too many damaged packets ({skipped} skipped)"));
+                    }
+                    continue;
+                }
             }
         };
+        consecutive_skips = 0;
         let spec = decoded.spec();
         let ch = spec.channels.count().max(1);
         let mut buf = symphonia::core::audio::AudioBuffer::<f32>::new(decoded.capacity() as u64, *spec);
         decoded.convert(&mut buf);
+        if out.len() + buf.frames() > MAX_DECODED_SAMPLES {
+            capped = true;
+            break;
+        }
         for frame in 0..buf.frames() {
             let mut sum = 0.0f32;
             for c in 0..ch {
@@ -207,10 +402,13 @@ fn decode_with_symphonia(bytes: &[u8]) -> Option<SymphoniaDecoded> {
             out.push(sum / ch as f32);
         }
     }
-    if out.is_empty() {
-        return None;
+    if capped {
+        return Err(format!("the decoded audio exceeds the {}-hour limit ({} samples); refuse to grow memory further", MAX_DECODED_SAMPLES / SAMPLE_RATE as usize / 3600, MAX_DECODED_SAMPLES));
     }
-    Some(SymphoniaDecoded { samples: out, rate, skipped })
+    if out.is_empty() {
+        return Err("the container holds no decodable audio samples".into());
+    }
+    Ok(SymphoniaDecoded { samples: out, rate, skipped })
 }
 
 fn opus_frame_cap() -> usize {
@@ -270,9 +468,11 @@ pub fn segment(samples: &[f32], cfg: &SegmentConfig) -> Result<Vec<Segment>, Str
     if samples.is_empty() {
         return Err("the audio file holds no samples".into());
     }
+    let timer = crate::asr::profile::span("vad");
     let vad = SileroVad::bundled().map_err(|e| e.0)?;
     let mut stream = vad.stream();
     let probs = stream.push_samples(samples);
+    drop(timer);
     segment_with_probs(samples.len(), &probs, cfg)
 }
 
@@ -370,9 +570,76 @@ mod tests {
     }
 
     #[test]
+    fn raw_pcm_reads_rate_and_channels_from_the_content_type() {
+        // One second of a 440 Hz tone, two channels, 8000 Hz, big-endian L16:
+        // bytes (hi, lo) per sample, interleaved L, R.
+        let mut be: Vec<u8> = Vec::new();
+        for n in 0..8000u32 {
+            let v = (2.0 * std::f32::consts::PI * 440.0 * n as f32 / 8000.0).sin() * 0.5;
+            let s = (v * 32767.0) as i16;
+            be.extend_from_slice(&s.to_be_bytes());
+            be.extend_from_slice(&s.to_be_bytes());
+        }
+        // audio/L16 with rate=8000, channels=2: read at that rate and mixed
+        // down, so the result is 1 s at 16 kHz carrying the 440 Hz tone.
+        let dec = decode_audio_as_typed(&be, Some("audio/L16; rate=8000; channels=2")).unwrap();
+        assert!((dec.samples.len() as i64 - 16000).abs() <= 960, "len {}", dec.samples.len());
+        let (re, im) = goertzel(&dec.samples, 440.0, 16000.0);
+        let mag = (re * re + im * im).sqrt() / dec.samples.len() as f32;
+        assert!(mag > 0.1, "440 Hz magnitude {mag}");
+        // Little-endian audio/pcm at 44100 Hz mono.
+        let mut le: Vec<u8> = Vec::new();
+        for n in 0..44100u32 {
+            let v = (2.0 * std::f32::consts::PI * 440.0 * n as f32 / 44100.0).sin() * 0.5;
+            let s = (v * 32767.0) as i16;
+            le.extend_from_slice(&s.to_le_bytes());
+        }
+        let dec = decode_audio_as_typed(&le, Some("audio/pcm; rate=44100")).unwrap();
+        assert!((dec.samples.len() as i64 - 16000).abs() <= 960, "len {}", dec.samples.len());
+        let (re, im) = goertzel(&dec.samples, 440.0, 16000.0);
+        let mag = (re * re + im * im).sqrt() / dec.samples.len() as f32;
+        assert!(mag > 0.1, "440 Hz magnitude {mag}");
+        // Without parameters the historic default (16 kHz mono LE) applies.
+        let dec = decode_audio_as_typed(&be, Some("audio/pcm")).unwrap();
+        assert_eq!(dec.samples.len(), be.len() / 2);
+        // A parameter the decoder cannot honour is a 400, never a guess.
+        assert!(decode_audio_as_typed(&be, Some("audio/L16; rate=8000; channels=2; bits=8")).is_err());
+        assert!(decode_audio_as_typed(&be, Some("audio/L16; rate=abc")).is_err());
+        assert!(decode_audio_as_typed(&be, Some("audio/L16; rate=999999")).is_err());
+    }
+
+    fn goertzel(samples: &[f32], freq: f64, rate: f64) -> (f32, f32) {
+        let w = 2.0 * std::f64::consts::PI * freq / rate;
+        let mut re = 0.0f64;
+        let mut im = 0.0f64;
+        for (n, &v) in samples.iter().enumerate() {
+            let a = w * n as f64;
+            re += f64::from(v) * a.cos();
+            im -= f64::from(v) * a.sin();
+        }
+        (re as f32, im as f32)
+    }
+
+    #[test]
+    fn a_damaged_packet_in_the_middle_keeps_the_sound_behind_it() {
+        for name in ["damaged-tone48.ogg", "damaged-tone44.mp3", "truncated-tone48.ogg", "truncated-tone44.mp3"] {
+            let path = format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"));
+            let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("{name} fixture missing: {e}"));
+            let decoded = decode_audio(&bytes).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert!(decoded.samples.len() > 4000, "{name}: {} samples", decoded.samples.len());
+            let (re, im) = goertzel(&decoded.samples, 440.0, 16000.0);
+            let mag = (re * re + im * im).sqrt() / decoded.samples.len() as f32;
+            assert!(mag > 0.02, "{name}: 440 Hz magnitude {mag}");
+        }
+    }
+
+    #[test]
     fn decodes_the_committed_format_fixtures() {
         // One second of a 440 Hz tone in every supported container, made by
-        // ffmpeg at 44.1 or 48 kHz (see tests/fixtures/README.md).
+        // ffmpeg at 44.1 or 48 kHz (see tests/fixtures/README.md). The tone
+        // level alone cannot tell a wrong rate from a right one, so the
+        // frequency (Goertzel sum at 440 Hz) and the length within 60 ms
+        // are checked: a wrong sample rate or channel layout fails.
         for (name, want_rate_len) in [
             ("tone44.mp3", 16_000usize),
             ("tone44vbr.mp3", 16_000),
@@ -387,9 +654,12 @@ mod tests {
             let path = format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"));
             let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("{name} fixture missing: {e}"));
             let decoded = decode_audio(&bytes).unwrap_or_else(|e| panic!("{name}: {e}"));
-            assert!((decoded.samples.len() as i64 - want_rate_len as i64).abs() < 3200, "{name}: {} samples at 16 kHz", decoded.samples.len());
+            assert!((decoded.samples.len() as i64 - want_rate_len as i64).abs() <= 960, "{name}: {} samples at 16 kHz", decoded.samples.len());
             let rms: f32 = (decoded.samples.iter().map(|v| v * v).sum::<f32>() / decoded.samples.len().max(1) as f32).sqrt();
             assert!(rms > 0.05, "{name}: tone level (rms {rms})");
+            let (re, im) = goertzel(&decoded.samples, 440.0, 16000.0);
+            let mag = (re * re + im * im).sqrt() / decoded.samples.len() as f32;
+            assert!(mag > 0.05, "{name}: 440 Hz magnitude {mag} (rms {rms})");
         }
     }
 

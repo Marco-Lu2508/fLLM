@@ -3,8 +3,8 @@
 //! `response_format` json/text/srt/vtt/verbose_json, `stream=true`
 //! transcript events, `language`, `prompt`, `temperature`.
 //! The translations route answers 501: Qwen3-ASR is not trained to
-//! translate (measured in docs/vision-audio.md), so it must not return a
-//! transcription dressed as a translation.
+//! translate, so it must not return a transcription dressed as a
+//! translation (measured in docs/vision-audio.md).
 //!
 //! Format truthfulness: the Qwen3-ASR model emits no timestamps of its own,
 //! so `srt`/`vtt`/`verbose_json` timestamps are the segmentation boundaries
@@ -13,7 +13,7 @@
 //! A model without an audio tower keeps the clear not-implemented error.
 use super::super::{api_error, api_error_with, generation_error, submit_request, AppState, GenerationRx};
 use crate::asr::decode::{has_speech, segment, SegmentConfig};
-use crate::asr::transcribe::{build_prompt, decode_output, language_name, parse_output, sampling_for, Generated, Generator, TranscribeOptions, TranscriptResult};
+use crate::asr::transcribe::{build_prompt, language_name, sampling_for, Generated, Generator, TranscribeOptions, TranscriptResult};
 use crate::asr::Qwen3AsrEncoder;
 use crate::sampling::SamplingParams;
 use crate::vision::pipeline::MediaInputs;
@@ -138,9 +138,9 @@ fn json_field<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
 
 struct Request {
     audio: Vec<u8>,
-    /// True when the caller declared raw 16 kHz PCM16 (request or file-part
-    /// content type).
-    raw_pcm: bool,
+    /// The declared raw PCM content type (request or file-part), if any:
+    /// rate, channels and byte order are read from it, never assumed.
+    raw_content_type: Option<String>,
     language: Option<String>,
     prompt: Option<String>,
     temperature: Option<f64>,
@@ -148,6 +148,7 @@ struct Request {
     stream: bool,
     max_tokens: usize,
     timestamp_granularities: Option<Vec<String>>,
+    include_logprobs: bool,
 }
 
 /// Reads the transcription request from multipart fields or a JSON body.
@@ -157,7 +158,7 @@ fn read_request(headers: &HeaderMap, body: &[u8]) -> Result<Request, Box<Respons
     let content_type = headers.get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("");
     let mut req = Request {
         audio: Vec::new(),
-        raw_pcm: false,
+        raw_content_type: None,
         language: None,
         prompt: None,
         temperature: None,
@@ -165,13 +166,16 @@ fn read_request(headers: &HeaderMap, body: &[u8]) -> Result<Request, Box<Respons
         stream: false,
         max_tokens: DEFAULT_MAX_TOKENS,
         timestamp_granularities: None,
+        include_logprobs: false,
     };
     if content_type.contains("multipart/form-data") {
         let Some((fields, file, file_type)) = parse_multipart(body, content_type) else {
             return Err(Box::new(api_error(StatusCode::BAD_REQUEST, "multipart body has no file part")));
         };
         req.audio = file;
-        req.raw_pcm = crate::asr::decode::content_type_is_raw_pcm(&file_type);
+        if crate::asr::decode::content_type_is_raw_pcm(&file_type) {
+            req.raw_content_type = Some(file_type);
+        }
         req.language = field(&fields, "language").map(str::to_owned);
         req.prompt = field(&fields, "prompt").map(str::to_owned);
         if let Some(t) = field(&fields, "temperature") {
@@ -183,6 +187,16 @@ fn read_request(headers: &HeaderMap, body: &[u8]) -> Result<Request, Box<Respons
         req.stream = field(&fields, "stream").is_some_and(|v| matches!(v.trim(), "true" | "1"));
         if let Some(m) = field(&fields, "max_tokens") {
             req.max_tokens = m.trim().parse().map_err(|_| api_error(StatusCode::BAD_REQUEST, "max_tokens must be an integer"))?;
+        }
+        if let Some(inc) = field(&fields, "include[]").or_else(|| field(&fields, "include")) {
+            if inc.split(',').map(str::trim).any(|v| v == "logprobs") {
+                req.include_logprobs = true;
+            }
+        }
+        for (_k, value) in fields.iter().filter(|(k, _)| k == "include[]") {
+            if value.trim() == "logprobs" {
+                req.include_logprobs = true;
+            }
         }
         if let Some(g) = field(&fields, "timestamp_granularities").or_else(|| field(&fields, "timestamp_granularities[]")) {
             req.timestamp_granularities = Some(g.split(',').map(|s| s.trim().to_string()).collect());
@@ -224,6 +238,11 @@ fn read_request(headers: &HeaderMap, body: &[u8]) -> Result<Request, Box<Respons
         if let Some(m) = v.get("max_tokens") {
             req.max_tokens = m.as_u64().ok_or_else(|| api_error(StatusCode::BAD_REQUEST, "max_tokens must be an integer"))? as usize;
         }
+        if let Some(inc) = v.get("include").and_then(Value::as_array) {
+            if inc.iter().filter_map(Value::as_str).any(|s| s == "logprobs") {
+                req.include_logprobs = true;
+            }
+        }
         if let Some(g) = v.get("timestamp_granularities").and_then(Value::as_array) {
             req.timestamp_granularities = Some(g.iter().filter_map(Value::as_str).map(str::to_owned).collect());
         }
@@ -231,12 +250,14 @@ fn read_request(headers: &HeaderMap, body: &[u8]) -> Result<Request, Box<Respons
     }
     // The raw body form names PCM in its content type; anything else is
     // refused by the decoder by name.
-    req.raw_pcm = crate::asr::decode::content_type_is_raw_pcm(content_type);
+    if crate::asr::decode::content_type_is_raw_pcm(content_type) {
+        req.raw_content_type = Some(content_type.to_string());
+    }
     req.audio = body.to_vec();
     Ok(req)
 }
 
-fn validate(req: &Request, translate: bool) -> Result<TranscribeOptions, Box<Response>> {
+fn validate(req: &Request) -> Result<TranscribeOptions, Box<Response>> {
     if req.audio.is_empty() {
         return Err(Box::new(api_error(StatusCode::BAD_REQUEST, "audio file is required")));
     }
@@ -278,7 +299,7 @@ fn validate(req: &Request, translate: bool) -> Result<TranscribeOptions, Box<Res
         context: req.prompt.clone().unwrap_or_default(),
         temperature: req.temperature,
         max_tokens: req.max_tokens,
-        translate,
+        request_logprobs: req.response_format == "verbose_json" || req.include_logprobs,
     })
 }
 
@@ -323,34 +344,74 @@ impl Generator for WorkerGenerator {
             format!("could not start transcription (HTTP {status}, prompt {} tokens, max_tokens {max_tokens}, context {})", prompt.len(), self.state.max_context)
         })?;
         // GenerationRx is async; drive it through a blocking bridge: poll on
-        // a current-thread runtime owned by this call. The cancel flag is
-        // looked at between events; when it is set the receiver is dropped,
-        // which ends the worker generation through its closed channel.
+        // a current-thread runtime owned by this call. The wait selects on
+        // the cancel flag's Notify as well as on the receiver, so a client
+        // that leaves while the request waits in the queue or in prefill
+        // (no token has arrived yet) still stops the work at once: dropping
+        // the receiver ends the worker generation through its closed
+        // channel. Log-probabilities stay `None` for tokens the runtime did
+        // not report; no NaN placeholders are invented.
+        let notify = std::sync::Arc::new(tokio::sync::Notify::new());
+        let watcher_flag = notify.clone();
+        let cancel_ptr = cancel as *const AtomicBool as usize;
+        let watcher = std::thread::Builder::new()
+            .name("asr-cancel-watch".to_string())
+            .spawn(move || {
+                let flag = unsafe { &*(cancel_ptr as *const AtomicBool) };
+                while !flag.load(Ordering::Relaxed) {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                watcher_flag.notify_waiters();
+            })
+            .ok();
+        let mut timer = Some(crate::asr::profile::span("prefill"));
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| e.to_string())?;
-        rt.block_on(async move {
+        let result = rt.block_on(async move {
             let mut ids: Vec<i64> = Vec::new();
-            let mut logprobs: Vec<f32> = Vec::new();
+            let mut logprobs: Vec<Option<f32>> = Vec::new();
+            let mut first = true;
             loop {
                 if cancel.load(Ordering::Relaxed) {
                     return Err("cancelled".into());
                 }
-                match rx.recv().await {
+                let notified = notify.notified();
+                tokio::pin!(notified);
+                // Arm the notification before polling, so a cancel that
+                // lands between polls is not lost.
+                let _ = &notified;
+                let message = tokio::select! {
+                    biased;
+                    _ = &mut notified => None,
+                    m = rx.recv() => m,
+                };
+                match message {
                     Some(Ok(event)) => {
-                        ids.push(event.token_id);
-                        if let Some(lp) = &event.logprobs {
-                            logprobs.push(lp.logprob as f32);
+                        let _ = first;
+                        first = false;
+                        if let Some(span) = timer.take() {
+                            drop(span);
                         }
+                        ids.push(event.token_id);
+                        logprobs.push(event.logprobs.as_ref().map(|lp| lp.logprob as f32));
                         if event.finished || event.request_finished {
                             break;
                         }
                     }
                     Some(Err(e)) => return Err(e),
-                    None => break,
+                    None => {
+                        if cancel.load(Ordering::Relaxed) {
+                            return Err("cancelled".into());
+                        }
+                        break;
+                    }
                 }
             }
-            logprobs.resize(ids.len(), f32::NAN);
             Ok((ids, logprobs))
-        })
+        });
+        if let Some(handle) = watcher {
+            let _ = handle.join();
+        }
+        result
     }
 }
 
@@ -379,15 +440,7 @@ impl Drop for CancelGuard {
 struct StreamJob {
     prompt: Vec<i64>,
     media: MediaInputs,
-}
-
-/// Holds back a trailing incomplete UTF-8 replacement while streaming.
-fn hold_incomplete_utf8(text: &str, done: bool) -> &str {
-    if done {
-        text
-    } else {
-        text.trim_end_matches('\u{FFFD}')
-    }
+    audio_tokens: usize,
 }
 
 fn fmt_ts(seconds: f32) -> String {
@@ -403,7 +456,23 @@ fn fmt_ts_vtt(seconds: f32) -> String {
     fmt_ts(seconds).replace(',', ".")
 }
 
-fn render(result: &TranscriptResult, format: &str, model: &str, _translate: bool) -> Response {
+/// The OpenAI token-usage object of the current API reference:
+/// `{"type":"tokens","input_tokens","output_tokens","total_tokens",
+/// "input_token_details":{"audio_tokens","text_tokens"}}`.
+fn usage_json(input_tokens: usize, output_tokens: usize, audio_tokens: usize) -> Value {
+    json!({
+        "type": "tokens",
+        "input_tokens": input_tokens,
+        "output_tokens": output_tokens,
+        "total_tokens": input_tokens + output_tokens,
+        "input_token_details": {
+            "audio_tokens": audio_tokens,
+            "text_tokens": input_tokens.saturating_sub(audio_tokens),
+        },
+    })
+}
+
+fn render(result: &TranscriptResult, format: &str, model: &str, include_logprobs: bool) -> Response {
     match format {
         "text" => {
             let mut response = result.text.clone().into_response();
@@ -458,9 +527,12 @@ fn render(result: &TranscriptResult, format: &str, model: &str, _translate: bool
                 "duration": result.duration_seconds,
                 "text": result.text,
                 "segments": segments,
-                "usage": {"prompt_tokens": result.prompt_tokens, "completion_tokens": result.completion_tokens, "total_tokens": result.prompt_tokens + result.completion_tokens},
+                "usage": usage_json(result.prompt_tokens, result.completion_tokens, result.audio_tokens),
                 "model": model,
             });
+            if result.skipped_packets > 0 {
+                body["skipped_packets"] = json!(result.skipped_packets);
+            }
             if result.truncated {
                 body["truncated"] = json!(true);
             }
@@ -469,9 +541,14 @@ fn render(result: &TranscriptResult, format: &str, model: &str, _translate: bool
         _ => {
             let mut body = json!({
                 "text": result.text,
-                "usage": {"prompt_tokens": result.prompt_tokens, "completion_tokens": result.completion_tokens, "total_tokens": result.prompt_tokens + result.completion_tokens},
+                "usage": usage_json(result.prompt_tokens, result.completion_tokens, result.audio_tokens),
                 "model": model,
             });
+            if include_logprobs {
+                body["logprobs"] = Value::Array(
+                    result.pieces.iter().filter(|p| p.has_speech).flat_map(|p| p.logprobs.iter().enumerate().map(|(i, lp)| json!({"token": "", "logprob": lp, "bytes": p.logprob_bytes.get(i).cloned().unwrap_or_default()}))).collect(),
+                );
+            }
             if result.truncated {
                 body["truncated"] = json!(true);
             }
@@ -480,7 +557,10 @@ fn render(result: &TranscriptResult, format: &str, model: &str, _translate: bool
     }
 }
 
-/// One transcription request, run to completion or streamed.
+/// One transcription request, run to completion or streamed. The
+/// `translate` flag only selects the route: the translations route
+/// answers 501 before any work (Qwen3-ASR transcribes in the spoken
+/// language; there is no translation mode to switch on).
 async fn run(state: Arc<AppState>, headers: HeaderMap, body: bytes::Bytes, translate: bool) -> Response {
     if let Some(refusal) = state.draining_response() {
         return refusal;
@@ -495,7 +575,8 @@ async fn run(state: Arc<AppState>, headers: HeaderMap, body: bytes::Bytes, trans
         Ok(r) => r,
         Err(e) => return *e,
     };
-    let options = match validate(&req, translate) {
+    let _ = translate;
+    let options = match validate(&req) {
         Ok(o) => o,
         Err(e) => return *e,
     };
@@ -506,12 +587,22 @@ async fn run(state: Arc<AppState>, headers: HeaderMap, body: bytes::Bytes, trans
     // must not hold an async runtime thread. Format errors are 400s before
     // any generation, and empty sound is refused instead of transcribed
     // into invented words.
-    let raw_pcm = req.raw_pcm;
+    let raw_content_type = req.raw_content_type.clone();
     let raw_bytes = req.audio.clone();
-    let decoded = tokio::task::spawn_blocking(move || crate::asr::decode::decode_audio_as(&raw_bytes, raw_pcm)).await;
+    // The decode runs under the same guard as the tower pass below, so a
+    // client that leaves (or a draining server) stops a long file decode
+    // between packets instead of after it.
+    let decode_guard = CancelGuard::new();
+    let decode_cancel = decode_guard.flag();
+    let decoded = tokio::task::spawn_blocking(move || crate::asr::decode::decode_audio_as_typed_cancel(&raw_bytes, raw_content_type.as_deref(), Some(&decode_cancel))).await;
     let audio = match decoded {
         Ok(Ok(a)) => a,
-        Ok(Err(e)) => return api_error_with(StatusCode::BAD_REQUEST, &e, None, Some("file")),
+        Ok(Err(e)) => {
+            if e == "cancelled" {
+                return api_error(StatusCode::BAD_REQUEST, "transcription cancelled");
+            }
+            return api_error_with(StatusCode::BAD_REQUEST, &e, None, Some("file"));
+        }
         Err(_) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, "the audio decode worker failed"),
     };
     if audio.samples.is_empty() {
@@ -519,7 +610,7 @@ async fn run(state: Arc<AppState>, headers: HeaderMap, body: bytes::Bytes, trans
     }
     let model_name = state.model_name.clone();
     if req.stream {
-        return stream_response(state, tower, audio, options, req.response_format, model_name, translate).await;
+        return stream_response(state, tower, audio, options, req.response_format, model_name, req.include_logprobs).await;
     }
     // The guard sets the flag when this future is dropped (client gone, or
     // shutdown); the blocking work, the tower pass and the generation all
@@ -534,7 +625,8 @@ async fn run(state: Arc<AppState>, headers: HeaderMap, body: bytes::Bytes, trans
             if !state_has_speech(&r) {
                 return api_error(StatusCode::BAD_REQUEST, "the audio file contains no speech (empty sound)");
             }
-            render(&r, &req.response_format, &model_name, translate)
+            crate::asr::profile::print_report();
+            render(&r, &req.response_format, &model_name, req.include_logprobs)
         }
         Ok(Err(e)) => {
             if e == "cancelled" {
@@ -553,75 +645,119 @@ fn state_has_speech(result: &TranscriptResult) -> bool {
     result.pieces.iter().any(|p| p.has_speech)
 }
 
-/// Streaming: the tower pass runs on the blocking pool, tokens stream as
-/// OpenAI transcript events. Dropping the stream (a client that leaves)
-/// sets the cancel flag through the guard; the encode checks it between
-/// pieces and the token loop selects on it, so the next request is not
-/// queued behind work for nobody.
-async fn stream_response(state: Arc<AppState>, tower: Arc<Qwen3AsrEncoder>, audio: crate::asr::decode::DecodedAudio, options: TranscribeOptions, format: String, _model_name: String, _translate: bool) -> Response {
+/// Streaming: pieces are prepared on the blocking pool through a channel
+/// (VAD, mel, tower, prompt of one piece at a time, at most one piece
+/// ahead of the generation that consumes it), so the first token arrives
+/// after the first piece instead of after the whole recording, and at
+/// most two pieces' embeddings are alive at once. Dropping the stream (a
+/// client that leaves) sets the cancel flag through the guard; the
+/// encode checks it between chunks and layers, and the token loop
+/// selects on the flag through a watcher Notify. When the server drains,
+/// the loop sends an error event instead of a done event with half the
+/// text: a cut transcript must not look complete.
+async fn stream_response(state: Arc<AppState>, tower: Arc<Qwen3AsrEncoder>, audio: crate::asr::decode::DecodedAudio, options: TranscribeOptions, format: String, _model_name: String, include_logprobs: bool) -> Response {
     if format != "json" {
         return api_error_with(StatusCode::BAD_REQUEST, &format!("stream=true needs response_format json (got {format:?}); streaming text, srt, vtt and verbose_json are not streamed"), None, Some("response_format"));
     }
+    let segments = match segment(&audio.samples, &SegmentConfig::default()) {
+        Ok(s) => s,
+        Err(e) => return api_error_with(StatusCode::BAD_REQUEST, &e, None, Some("file")),
+    };
     let guard = CancelGuard::new();
     let cancel = guard.flag();
-    let state2 = state.clone();
-    let tower2 = tower.clone();
-    let cancel2 = cancel.clone();
-    let opts2 = options.clone();
-    let work = tokio::task::spawn_blocking(move || -> Result<Vec<StreamJob>, String> {
-        // One blocking pass per piece: VAD, mel, tower, prompt. The token
-        // loop below runs on the async runtime.
-        let forced = if opts2.translate { Some("English".to_string()) } else { opts2.language.clone() };
-        let segments = segment(&audio.samples, &SegmentConfig::default())?;
-        let mut jobs: Vec<StreamJob> = Vec::new();
-        for seg in &segments {
-            if cancel2.load(Ordering::Relaxed) {
-                return Err("cancelled".into());
+    let notify = Arc::new(tokio::sync::Notify::new());
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<Option<(usize, StreamJob)>, String>>(1);
+    {
+        let tower = tower.clone();
+        let state = state.clone();
+        let samples = Arc::new(audio.samples.clone());
+        let cancel = cancel.clone();
+        let options = options.clone();
+        tokio::task::spawn_blocking(move || {
+            let forced: Option<String> = crate::asr::transcribe::forced_language(&options).map(str::to_owned);
+            for (index, seg) in segments.iter().enumerate() {
+                if cancel.load(Ordering::Relaxed) {
+                    let _ = tx.blocking_send(Err("cancelled".into()));
+                    return;
+                }
+                let piece_samples = seg.samples(&samples);
+                if !matches!(has_speech(piece_samples, 0.5), Ok(true)) {
+                    continue;
+                }
+                let timer = crate::asr::profile::span("mel");
+                let mel = match fllm_audio::mel::qwen3_asr_features(piece_samples) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        let _ = tx.blocking_send(Err(e.0));
+                        return;
+                    }
+                };
+                drop(timer);
+                let embeddings = match tower.encode_mel_flat_cancel(&mel, Some(cancel.as_ref())) {
+                    Ok(e) => e,
+                    Err(e) => {
+                        let _ = tx.blocking_send(Err(e));
+                        return;
+                    }
+                };
+                let (prompt, media) = match build_prompt(&state.tokenizer, &tower, &embeddings, &options.context, forced.as_deref()) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        let _ = tx.blocking_send(Err(e));
+                        return;
+                    }
+                };
+                let job = StreamJob { prompt, media, audio_tokens: embeddings.len() / tower.cfg.output_dim };
+                if tx.blocking_send(Ok(Some((index, job)))).is_err() {
+                    return;
+                }
             }
-            let piece_samples = seg.samples(&audio.samples);
-            if !matches!(has_speech(piece_samples, 0.5), Ok(true)) {
-                continue;
-            }
-            let mel = fllm_audio::mel::qwen3_asr_features(piece_samples).map_err(|e| e.0)?;
-            let embeddings = tower2.encode_mel_flat(&mel)?;
-            let (prompt, media) = build_prompt(&state2.tokenizer, &tower2, &embeddings, &opts2.context, forced.as_deref())?;
-            jobs.push(StreamJob { prompt, media });
-        }
-        Ok(jobs)
-    });
+            let _ = tx.blocking_send(Ok(None));
+        });
+    }
+    let watch_notify = notify.clone();
+    let watch_cancel = cancel.clone();
+    let watch_state = state.clone();
+    let stream_state = state.clone();
+    let stream_options = options.clone();
     let body = async_stream::stream! {
         // The guard lives in the stream: dropping the stream sets the flag.
         let _guard = &guard;
-        let jobs = match work.await {
-            Ok(Ok(j)) => j,
-            Ok(Err(e)) => {
-                if e == "cancelled" {
-                    return;
-                }
-                yield Ok::<Event, Infallible>(Event::default().event("error").data(json!({"error": {"message": e, "type": "invalid_request_error"}}).to_string()));
-                return;
-            }
-            Err(_) => {
-                yield Ok::<Event, Infallible>(Event::default().event("error").data(json!({"error": {"message": "the transcription worker failed", "type": "server_error"}}).to_string()));
-                return;
-            }
-        };
-        if jobs.is_empty() {
-            // No speech: headers are already sent, so the done event carries
-            // empty text in the same shape a spoken clip ends with.
-            yield Ok::<Event, Infallible>(Event::default().data(json!({"type": "transcript.text.done", "text": "", "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}}).to_string()));
-            yield Ok::<Event, Infallible>(Event::default().data("[DONE]"));
-            return;
-        }
-        let forced = if options.translate { Some("English".to_string()) } else { options.language.clone() };
         let mut full_text = String::new();
         let mut total_prompt = 0usize;
+        let mut total_audio = 0usize;
         let mut total_completion = 0usize;
-        for job in jobs {
+        let mut all_logprobs: Vec<Value> = Vec::new();
+        let mut draining_hit = false;
+        // One piece buffered ahead: the bounded (1) channel parks the
+        // producer until this loop takes a job, so the tower of piece
+        // n+1 runs while piece n is decoded, never more than one ahead.
+        let mut pending: Option<StreamJob> = None;
+        'pieces: loop {
+            let job = match pending.take() {
+                Some(j) => Some(j),
+                None => match rx.recv().await {
+                    Some(Ok(Some((_, j)))) => Some(j),
+                    Some(Ok(None)) => None,
+                    Some(Err(e)) => {
+                        if e == "cancelled" {
+                            return;
+                        }
+                        yield Ok::<Event, Infallible>(Event::default().event("error").data(json!({"error": {"message": e, "type": "invalid_request_error"}}).to_string()));
+                        return;
+                    }
+                    None => None,
+                },
+            };
+            let Some(job) = job else { break 'pieces };
+            // The producer already holds piece n+1 (or is computing it)
+            // while this piece generates; at most one ahead by the
+            // bounded channel.
             let (prompt, media) = (job.prompt, job.media);
             total_prompt += prompt.len();
-            let gen = WorkerGenerator { state: state.clone(), request_prefix: "asr-stream".into() };
-            let mut rx = match gen.submit(&prompt, media, options.max_tokens.max(1), sampling_for(&options)) {
+            total_audio += job.audio_tokens;
+            let gen = WorkerGenerator { state: stream_state.clone(), request_prefix: "asr-stream".into() };
+            let mut rx_gen = match gen.submit(&prompt, media, stream_options.max_tokens.max(1), sampling_for(&stream_options)) {
                 Ok(rx) => rx,
                 Err(resp) => {
                     let status = resp.status();
@@ -629,25 +765,25 @@ async fn stream_response(state: Arc<AppState>, tower: Arc<Qwen3AsrEncoder>, audi
                     return;
                 }
             };
-            let mut ids: Vec<i64> = Vec::new();
-            let mut piece_logprobs: Vec<f64> = Vec::new();
-            let mut emitted_len = 0usize;
-            loop {
-                // Select on the cancel flag instead of blocking on recv
-                // alone: a dropped stream or a drain stops the wait.
+            let mut decoder = crate::asr::transcribe::IncrementalPieceDecoder::new(&stream_state.tokenizer, crate::asr::transcribe::forced_language(&stream_options));
+            let mut piece_text = String::new();
+            let mut piece_done = false;
+            let timer = crate::asr::profile::span("tokens");
+            'tokens: loop {
+                let notified = notify.notified();
+                tokio::pin!(notified);
+                let _ = &notified;
                 let message = tokio::select! {
                     biased;
-                    _ = async {
-                        loop {
-                            if cancel.load(Ordering::Relaxed) || state.draining.load(Ordering::Relaxed) {
-                                break;
-                            }
-                            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-                        }
-                    } => None,
-                    m = rx.recv() => m,
+                    _ = &mut notified => None,
+                    m = rx_gen.recv() => m,
                 };
-                let Some(message) = message else { break };
+                let Some(message) = message else {
+                    if stream_state.draining.load(Ordering::Relaxed) {
+                        draining_hit = true;
+                    }
+                    break 'tokens;
+                };
                 let event = match message {
                     Ok(event) => event,
                     Err(e) => {
@@ -655,42 +791,107 @@ async fn stream_response(state: Arc<AppState>, tower: Arc<Qwen3AsrEncoder>, audi
                         return;
                     }
                 };
-                ids.push(event.token_id);
                 total_completion += 1;
-                if let Some(lp) = &event.logprobs {
-                    piece_logprobs.push(lp.logprob);
-                }
-                // Decode the ids so far and emit the new suffix. Without a
-                // forced language the raw text starts with the language
-                // prefix; parse_output splits it off once <asr_text> lands.
-                if let Ok(raw) = decode_output(&state.tokenizer, &ids) {
-                    let prefix_done = forced.is_some() || raw.contains("<asr_text>");
-                    if !prefix_done {
-                        continue;
+                let delta = match decoder.push(event.token_id) {
+                    Ok(d) => d,
+                    Err(e) => {
+                        yield Ok::<Event, Infallible>(Event::default().event("error").data(json!({"error": {"message": e, "type": "server_error"}}).to_string()));
+                        return;
                     }
-                    let (_, text) = parse_output(&raw, forced.as_deref());
-                    let visible = if event.finished || event.request_finished { text.as_str() } else { hold_incomplete_utf8(&text, false) };
-                    if visible.len() > emitted_len {
-                        let delta = visible[emitted_len..].to_owned();
-                        if !delta.is_empty() {
-                            full_text.push_str(&delta);
-                            let logprobs_json: Vec<Value> = piece_logprobs.iter().map(|&lp| json!({"token": "", "logprob": lp})).collect();
-                            yield Ok::<Event, Infallible>(Event::default().data(json!({"type": "transcript.text.delta", "delta": delta, "logprobs": logprobs_json}).to_string()));
+                };
+                if !delta.is_empty() {
+                    let mut out_delta = String::new();
+                    if piece_text.is_empty() && !full_text.is_empty() {
+                        let left = full_text.chars().last().unwrap();
+                        let right = delta.chars().next().unwrap();
+                        if crate::asr::transcribe::needs_space(left, right) {
+                            out_delta.push(' ');
                         }
-                        emitted_len = visible.len();
+                    }
+                    out_delta.push_str(&delta);
+                    piece_text.push_str(&delta);
+                    full_text.push_str(&out_delta);
+                    let mut ev = json!({"type": "transcript.text.delta", "delta": out_delta});
+                    if include_logprobs {
+                        let lp = event.logprobs.as_ref().map(|l| l.logprob);
+                        let bytes = crate::asr::transcribe::token_bytes(&stream_state.tokenizer, event.token_id);
+                        let entry = json!({"token": String::from_utf8_lossy(&bytes).into_owned(), "logprob": lp, "bytes": bytes});
+                        all_logprobs.push(entry.clone());
+                        ev["logprobs"] = json!([entry]);
+                    }
+                    yield Ok::<Event, Infallible>(Event::default().data(ev.to_string()));
+                } else if include_logprobs {
+                    if let Some(l) = &event.logprobs {
+                        let bytes = crate::asr::transcribe::token_bytes(&stream_state.tokenizer, event.token_id);
+                        all_logprobs.push(json!({"token": String::from_utf8_lossy(&bytes).into_owned(), "logprob": l.logprob, "bytes": bytes}));
                     }
                 }
                 if event.finished || event.request_finished {
-                    break;
+                    piece_done = true;
+                    break 'tokens;
                 }
             }
-            if emitted_len > 0 && !full_text.ends_with(' ') {
-                full_text.push(' ');
+            drop(timer);
+            if draining_hit {
+                break 'pieces;
+            }
+            if !piece_done {
+                if cancel.load(Ordering::Relaxed) {
+                    return;
+                }
+                yield Ok::<Event, Infallible>(Event::default().event("error").data(json!({"error": {"message": "the transcription ended before the piece finished", "type": "server_error"}}).to_string()));
+                return;
+            }
+            let tail = match decoder.finish() {
+                Ok(t) => t,
+                Err(e) => {
+                    yield Ok::<Event, Infallible>(Event::default().event("error").data(json!({"error": {"message": e, "type": "server_error"}}).to_string()));
+                    return;
+                }
+            };
+            if tail.len() > piece_text.len() {
+                let rest = &tail[piece_text.len()..];
+                if !rest.is_empty() {
+                    let mut out_delta = String::new();
+                    if piece_text.is_empty() && !full_text.is_empty() {
+                        let left = full_text.chars().last().unwrap();
+                        let right = rest.chars().next().unwrap();
+                        if crate::asr::transcribe::needs_space(left, right) {
+                            out_delta.push(' ');
+                        }
+                    }
+                    out_delta.push_str(rest);
+                    full_text.push_str(&out_delta);
+                    piece_text.push_str(rest);
+                    let ev = json!({"type": "transcript.text.delta", "delta": out_delta});
+                    yield Ok::<Event, Infallible>(Event::default().data(ev.to_string()));
+                }
             }
         }
-        yield Ok::<Event, Infallible>(Event::default().data(json!({"type": "transcript.text.done", "text": full_text.trim_end(), "usage": {"prompt_tokens": total_prompt, "completion_tokens": total_completion, "total_tokens": total_prompt + total_completion}}).to_string()));
+        if draining_hit {
+            yield Ok::<Event, Infallible>(Event::default().event("error").data(json!({"error": {"message": "the server is draining: the transcription was cut short", "type": "server_error"}}).to_string()));
+            return;
+        }
+        let mut done = json!({"type": "transcript.text.done", "text": full_text, "usage": usage_json(total_prompt, total_completion, total_audio)});
+        if include_logprobs {
+            done["logprobs"] = Value::Array(all_logprobs);
+        }
+        crate::asr::profile::print_report();
+        yield Ok::<Event, Infallible>(Event::default().data(done.to_string()));
         yield Ok::<Event, Infallible>(Event::default().data("[DONE]"));
     };
+    // Watcher: copies cancel/drain into the Notify so the token loop
+    // wakes at once instead of polling. It lives until the stream ends.
+    let _watcher = std::thread::Builder::new().name("asr-stream-watch".to_string()).spawn(move || {
+        while !watch_cancel.load(Ordering::Relaxed) {
+            if watch_state.draining.load(Ordering::Relaxed) {
+                watch_notify.notify_waiters();
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        watch_notify.notify_waiters();
+    }).ok();
     Sse::new(body).into_response()
 }
 

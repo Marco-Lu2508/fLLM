@@ -104,6 +104,10 @@ pub struct Piece {
     /// Mean log-probability of the tokens this piece generated, when the
     /// runtime reported them (`None` when it did not).
     pub avg_logprob: Option<f32>,
+    /// Per-token log-probabilities of this piece (`include[]=logprobs`).
+    pub logprobs: Vec<Option<f64>>,
+    /// Token byte strings parallel to `logprobs` (the delta's own tokens).
+    pub logprob_bytes: Vec<Vec<u8>>,
     /// True when the token budget ended this piece before the model stopped.
     pub truncated: bool,
 }
@@ -114,6 +118,10 @@ pub struct TranscriptResult {
     pub text: String,
     pub language: String,
     pub pieces: Vec<Piece>,
+    /// Audio placeholder tokens inside `prompt_tokens` (the rest is text).
+    pub audio_tokens: usize,
+    /// Compressed packets skipped while decoding (verbose_json reports it).
+    pub skipped_packets: usize,
     /// True when the token budget ended a piece early (the answer says so).
     pub truncated: bool,
     /// Seconds of audio.
@@ -133,9 +141,10 @@ pub struct TranscribeOptions {
     pub temperature: Option<f64>,
     /// Token budget for the whole recording (all pieces together).
     pub max_tokens: usize,
-    /// Set when the output should be translated to English: the system
-    /// context is kept and the language is forced to English output.
-    pub translate: bool,
+    /// Collect per-token log-probabilities from the runtime (needed for
+    /// `verbose_json` segment means and `include[]=logprobs`); off by
+    /// default because it can cost speed.
+    pub request_logprobs: bool,
 }
 
 /// Parses one piece's raw model output, the upstream rule: with a forced
@@ -189,6 +198,72 @@ pub fn decode_output(tokenizer: &TokenizerBundle, ids: &[i64]) -> Result<String,
     }
 }
 
+/// Incremental piece decoder for streaming: one token at a time through
+/// the tokenizer's incremental stream ([`TokenizerBundle::new_stream`]),
+/// so each event costs one small decode instead of re-decoding every id
+/// so far (quadratic). `<asr_text>` is kept as a literal so the language
+/// prefix can be split off exactly as [`parse_output`] does; nothing is
+/// emitted before the prefix is complete.
+pub struct IncrementalPieceDecoder<'a> {
+    stream: crate::tokenizer::TokenStream<'a>,
+    raw_shown: String,
+    visible: String,
+    prefix_done: bool,
+    forced: Option<String>,
+}
+
+impl<'a> IncrementalPieceDecoder<'a> {
+    pub fn new(tokenizer: &'a TokenizerBundle, forced: Option<&str>) -> Self {
+        let mut stream = tokenizer.new_stream();
+        if let Some(id) = tokenizer.special_token_id("<asr_text>") {
+            stream.keep(&[(id, "<asr_text>".to_owned())]);
+        }
+        IncrementalPieceDecoder {
+            stream,
+            raw_shown: String::new(),
+            visible: String::new(),
+            prefix_done: forced.is_some(),
+            forced: forced.map(str::to_owned),
+        }
+    }
+
+    /// Feeds one generated id; returns the newly visible transcript text
+    /// (empty while the language prefix is still arriving or a UTF-8 code
+    /// point is incomplete).
+    pub fn push(&mut self, id: i64) -> Result<String, String> {
+        let chunk = self.stream.push(id as u32)?;
+        self.raw_shown.push_str(&chunk);
+        if !self.prefix_done {
+            if !self.raw_shown.contains("<asr_text>") {
+                return Ok(String::new());
+            }
+            self.prefix_done = true;
+        }
+        let (_, text) = parse_output(&self.raw_shown, self.forced.as_deref());
+        let text = text.trim_end_matches('\u{FFFD}');
+        if let Some(delta) = text.strip_prefix(self.visible.as_str()) {
+            let delta = delta.to_owned();
+            self.visible = text.to_owned();
+            Ok(delta)
+        } else {
+            Ok(String::new())
+        }
+    }
+
+    /// The visible text so far (held UTF-8 tails excluded).
+    pub fn text(&self) -> &str {
+        &self.visible
+    }
+
+    /// Flushes the held tail at the end of a piece.
+    pub fn finish(mut self) -> Result<String, String> {
+        let raw = self.stream.finish()?;
+        let (_, text) = parse_output(&raw, self.forced.as_deref());
+        self.visible = text;
+        Ok(std::mem::take(&mut self.visible))
+    }
+}
+
 /// Joins piece texts. The upstream package joins chunk texts with `""`.join
 /// because its chunks are cut at fixed lengths and keep their spaces; our
 /// pieces are trimmed at VAD cuts, so a separator is added except between
@@ -207,7 +282,7 @@ pub fn join_pieces(pieces: &[Piece]) -> String {
     out
 }
 
-fn needs_space(left: char, right: char) -> bool {
+pub fn needs_space(left: char, right: char) -> bool {
     fn cjk_or_thai(c: char) -> bool {
         matches!(c, '\u{4e00}'..='\u{9fff}' | '\u{3040}'..='\u{30ff}' | '\u{0e00}'..='\u{0e7f}')
     }
@@ -275,7 +350,27 @@ pub fn build_prompt(tokenizer: &TokenizerBundle, tower: &Qwen3AsrEncoder, embedd
 /// generated token ids (and their per-token log-probabilities, when the
 /// runtime reported them) out. The server submits through the runtime
 /// worker; tests substitute a scripted implementation.
-pub type Generated = (Vec<i64>, Vec<f32>);
+pub type Generated = (Vec<i64>, Vec<Option<f32>>);
+
+/// The forced language of a request: the explicit `language` option, or
+/// none (the model then reports its own). There is no translate switch:
+/// Qwen3-ASR transcribes in the spoken language.
+pub fn forced_language(options: &TranscribeOptions) -> Option<&str> {
+    options.language.as_deref()
+}
+
+/// Mean of the reported per-token log-probabilities, or `None` when the
+/// runtime reported none (or only non-finite placeholders). A missing
+/// value must stay missing: averaging NaN markers would silently turn the
+/// segment mean into null.
+pub fn mean_logprob(values: &[Option<f32>]) -> Option<f32> {
+    let finite: Vec<f32> = values.iter().copied().flatten().filter(|v| v.is_finite()).collect();
+    if finite.is_empty() {
+        None
+    } else {
+        Some(finite.iter().sum::<f32>() / finite.len() as f32)
+    }
+}
 
 /// Drives one whole recording through `generate`, piece by piece, honouring
 /// `cancel` between pieces and before each generation (the generation itself
@@ -284,14 +379,11 @@ pub fn transcribe_decoded(tower: &Qwen3AsrEncoder, tokenizer: &TokenizerBundle, 
     if audio.samples.is_empty() {
         return Err("the audio file holds no samples".into());
     }
-    let forced = if options.translate {
-        Some("English".to_owned())
-    } else {
-        options.language.clone()
-    };
+    let forced: Option<String> = forced_language(options).map(str::to_owned);
     let segments: Vec<Segment> = segment(&audio.samples, &SegmentConfig::default())?;
     let mut pieces: Vec<Piece> = Vec::new();
     let mut prompt_tokens = 0usize;
+    let mut audio_tokens = 0usize;
     let mut completion_tokens = 0usize;
     let mut budget_left = options.max_tokens;
     let mut truncated = false;
@@ -303,25 +395,30 @@ pub fn transcribe_decoded(tower: &Qwen3AsrEncoder, tokenizer: &TokenizerBundle, 
         let start_s = seg.start as f32 / SAMPLE_RATE as f32;
         let end_s = seg.end as f32 / SAMPLE_RATE as f32;
         if !has_speech(piece_samples, 0.5)? {
-            pieces.push(Piece { text: String::new(), language: String::new(), start_seconds: start_s, end_seconds: end_s, has_speech: false, avg_logprob: None, truncated: false });
+            pieces.push(Piece { text: String::new(), language: String::new(), start_seconds: start_s, end_seconds: end_s, has_speech: false, avg_logprob: None, logprobs: Vec::new(), logprob_bytes: Vec::new(), truncated: false });
             continue;
         }
+        let timer = crate::asr::profile::span("mel");
         let mel = fllm_audio::mel::qwen3_asr_features(piece_samples).map_err(|e| e.0)?;
-        let embeddings = tower.encode_mel_flat(&mel)?;
+        drop(timer);
+        let embeddings = tower.encode_mel_flat_cancel(&mel, Some(cancel))?;
         let (prompt, media) = build_prompt(tokenizer, tower, &embeddings, &options.context, forced.as_deref())?;
         prompt_tokens += prompt.len();
+        audio_tokens += embeddings.len() / tower.cfg.output_dim;
         let this_budget = if budget_left == 0 { usize::MAX } else { budget_left.max(1) };
         let sampling = sampling_for(options);
         let (ids, logprobs) = gen.generate(&prompt, media, this_budget, sampling, cancel)?;
         completion_tokens += ids.len();
         let raw = decode_output(tokenizer, &ids).map_err(|e| format!("decoding the transcript: {e}"))?;
         let (lang, text) = parse_output(&raw, forced.as_deref());
-        let avg_logprob = if logprobs.is_empty() { None } else { Some(logprobs.iter().sum::<f32>() / logprobs.len() as f32) };
+        let avg_logprob = mean_logprob(&logprobs);
         // A piece that spent the whole remaining budget without a stop token
         // was cut by the cap, not finished by the model.
         let piece_truncated = this_budget != usize::MAX && ids.len() >= this_budget && !ends_with_stop(tokenizer, &ids);
         truncated |= piece_truncated;
-        pieces.push(Piece { text, language: if forced.is_some() { forced.clone().unwrap() } else { lang }, start_seconds: start_s, end_seconds: end_s, has_speech: true, avg_logprob, truncated: piece_truncated });
+        let piece_logprobs: Vec<Option<f64>> = logprobs.iter().map(|v| v.map(f64::from)).collect();
+        let piece_bytes: Vec<Vec<u8>> = ids.iter().map(|&id| token_bytes(tokenizer, id)).collect();
+        pieces.push(Piece { text, language: if forced.is_some() { forced.clone().unwrap() } else { lang }, start_seconds: start_s, end_seconds: end_s, has_speech: true, avg_logprob, logprobs: piece_logprobs, logprob_bytes: piece_bytes, truncated: piece_truncated });
         if options.max_tokens != 0 {
             budget_left = options.max_tokens.saturating_sub(completion_tokens);
             if budget_left == 0 && seg.end < audio.samples.len() {
@@ -333,6 +430,8 @@ pub fn transcribe_decoded(tower: &Qwen3AsrEncoder, tokenizer: &TokenizerBundle, 
                         end_seconds: rest.end as f32 / SAMPLE_RATE as f32,
                         has_speech: false,
                         avg_logprob: None,
+                        logprobs: Vec::new(),
+                        logprob_bytes: Vec::new(),
                         truncated: false,
                     });
                 }
@@ -346,11 +445,31 @@ pub fn transcribe_decoded(tower: &Qwen3AsrEncoder, tokenizer: &TokenizerBundle, 
         text,
         language,
         pieces,
+        audio_tokens,
+        skipped_packets: audio.skipped_packets,
         truncated,
         duration_seconds: audio.samples.len() as f32 / SAMPLE_RATE as f32,
         prompt_tokens,
         completion_tokens,
     })
+}
+
+/// Raw bytes of one token id for `include[]=logprobs` (the chat route's
+/// `probability_token_bytes` through the grammar factory trie).
+pub fn token_bytes(tokenizer: &TokenizerBundle, id: i64) -> Vec<u8> {
+    match tokenizer.grammar_factory() {
+        Ok(factory) => {
+            let trie = factory.tok_env().tok_trie();
+            let uid = id.max(0) as u32;
+            let bytes = trie.token(uid);
+            if trie.is_special_token(uid) {
+                bytes.get(1..).unwrap_or_default().to_vec()
+            } else {
+                bytes.to_vec()
+            }
+        }
+        Err(_) => Vec::new(),
+    }
 }
 
 fn ends_with_stop(tokenizer: &TokenizerBundle, ids: &[i64]) -> bool {
@@ -359,6 +478,9 @@ fn ends_with_stop(tokenizer: &TokenizerBundle, ids: &[i64]) -> bool {
 
 pub fn sampling_for(options: &TranscribeOptions) -> SamplingParams {
     let mut s = SamplingParams { speculative: false, ..Default::default() };
+    if options.request_logprobs {
+        s.logprobs = Some(0);
+    }
     if let Some(t) = options.temperature {
         s.temperature = t;
         if t > 0.0 {
@@ -390,16 +512,16 @@ pub fn transcribe_utterance(tower: &Qwen3AsrEncoder, tokenizer: &TokenizerBundle
     if samples.is_empty() {
         return Err("the audio holds no samples".into());
     }
-    let forced = if options.translate { Some("English".to_owned()) } else { options.language.clone() };
+    let forced: Option<String> = forced_language(options).map(str::to_owned);
     let mel = fllm_audio::mel::qwen3_asr_features(samples).map_err(|e| e.0)?;
-    let embeddings = tower.encode_mel_flat(&mel)?;
+    let embeddings = tower.encode_mel_flat_cancel(&mel, Some(cancel))?;
     let (prompt, media) = build_prompt(tokenizer, tower, &embeddings, &options.context, forced.as_deref())?;
     let budget = if options.max_tokens == 0 { usize::MAX } else { options.max_tokens };
     let (ids, logprobs) = gen.generate(&prompt, media, budget, sampling_for(options), cancel)?;
     let raw = decode_output(tokenizer, &ids).map_err(|e| format!("decoding the transcript: {e}"))?;
     let (lang, text) = parse_output(&raw, forced.as_deref());
     let language = if let Some(l) = &forced { l.clone() } else { lang };
-    let avg_logprob = if logprobs.is_empty() { None } else { Some(logprobs.iter().sum::<f32>() / logprobs.len() as f32) };
+    let avg_logprob = mean_logprob(&logprobs);
     let piece_truncated = budget != usize::MAX && ids.len() >= budget && !ends_with_stop(tokenizer, &ids);
     let piece = Piece {
         text,
@@ -408,11 +530,15 @@ pub fn transcribe_utterance(tower: &Qwen3AsrEncoder, tokenizer: &TokenizerBundle
         end_seconds: samples.len() as f32 / SAMPLE_RATE as f32,
         has_speech: true,
         avg_logprob,
+        logprobs: logprobs.iter().map(|v| v.map(f64::from)).collect(),
+        logprob_bytes: ids.iter().map(|&id| token_bytes(tokenizer, id)).collect(),
         truncated: piece_truncated,
     };
     Ok(TranscriptResult {
         text: piece.text.clone(),
         language,
+        audio_tokens: embeddings.len() / tower.cfg.output_dim,
+        skipped_packets: 0,
         pieces: vec![piece],
         truncated: piece_truncated,
         duration_seconds: samples.len() as f32 / SAMPLE_RATE as f32,
@@ -455,7 +581,7 @@ mod tests {
     #[test]
     fn pieces_join_with_a_space_except_between_cjk_or_thai() {
         fn piece(text: &str) -> Piece {
-            Piece { text: text.into(), language: "German".into(), start_seconds: 0.0, end_seconds: 1.0, has_speech: true, avg_logprob: None, truncated: false }
+            Piece { text: text.into(), language: "German".into(), start_seconds: 0.0, end_seconds: 1.0, has_speech: true, avg_logprob: None, logprobs: Vec::new(), logprob_bytes: Vec::new(), truncated: false }
         }
         // The cut pieces of a long recording: no trailing space to hide behind.
         assert_eq!(join_pieces(&[piece("Ende"), piece("Naechster Satz.")]), "Ende Naechster Satz.");
@@ -464,5 +590,36 @@ mod tests {
         assert_eq!(join_pieces(&[piece("\u{4f60}\u{597d}"), piece("\u{4e16}\u{754c}")]), "\u{4f60}\u{597d}\u{4e16}\u{754c}");
         assert_eq!(join_pieces(&[piece("\u{3053}\u{3093}"), piece("\u{306b}\u{3061}\u{306f}")]), "\u{3053}\u{3093}\u{306b}\u{3061}\u{306f}");
         assert_eq!(merge_languages(&[piece("a")], None), "German");
+    }
+
+    #[test]
+    fn sampling_requests_logprobs_only_when_asked() {
+        // Without a logprobs request the runtime stays on its fast path.
+        let mut opts = TranscribeOptions::default();
+        assert!(sampling_for(&opts).logprobs.is_none());
+        // With one, the chosen token's log-probability is collected.
+        opts.request_logprobs = true;
+        assert_eq!(sampling_for(&opts).logprobs, Some(0));
+    }
+
+    #[test]
+    fn avg_logprob_is_the_mean_of_the_reported_values() {
+        // Hand-checked: (-1 + -2 + -3) / 3 = -2. A missing value is `None`,
+        // never a NaN that turns the mean into null.
+        assert_eq!(mean_logprob(&[Some(-1.0), Some(-2.0), Some(-3.0)]), Some(-2.0));
+        assert_eq!(mean_logprob(&[]), None);
+        assert_eq!(mean_logprob(&[None]), None);
+        assert_eq!(mean_logprob(&[Some(f32::NAN)]), None);
+    }
+
+    #[test]
+    fn translate_flag_forces_no_language() {
+        // The dead translate switch is gone: forcing stays an explicit
+        // language choice, and transcribing German audio with language
+        // English answers in whatever the model produces (measured and
+        // documented in docs/vision-audio.md).
+        let opts = TranscribeOptions { language: Some("English".into()), ..Default::default() };
+        assert_eq!(forced_language(&opts), Some("English"));
+        assert_eq!(forced_language(&TranscribeOptions::default()), None);
     }
 }

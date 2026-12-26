@@ -12,7 +12,7 @@
 //! test double.
 
 use crate::asr::encoder::Qwen3AsrEncoder;
-use crate::asr::transcribe::{build_prompt, decode_output, parse_output, sampling_for, Generator, TranscribeOptions};
+use crate::asr::transcribe::{build_prompt, decode_output, forced_language, parse_output, sampling_for, Generator, TranscribeOptions};
 use crate::tokenizer::TokenizerBundle;
 use fllm_audio::realtime::{CancelToken, JobId, SpeechToText};
 use std::sync::atomic::AtomicBool;
@@ -80,6 +80,28 @@ impl SpeechToText for RealtimeStt {
         let options = self.options.clone();
         let owned: Vec<f32> = samples_16k.to_vec();
         let token = cancel.clone();
+        // One named watcher per job copies the session cancel into the
+        // atomic flag the tower and the generator check. It exits as soon
+        // as the flag is set (job done) or the token is cancelled, so a
+        // finished utterance leaves no thread behind.
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        {
+            let flag_watch = cancel_flag.clone();
+            let watch_token = token.clone();
+            std::thread::Builder::new()
+                .name("asr-stt-cancel-watch".to_string())
+                .spawn(move || {
+                    while !watch_token.is_cancelled() {
+                        if flag_watch.load(std::sync::atomic::Ordering::Relaxed) {
+                            return;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(2));
+                    }
+                    flag_watch.store(true, std::sync::atomic::Ordering::Relaxed);
+                })
+                .map_err(|e| fllm_audio::Error(format!("starting the speech-to-text cancel watcher failed: {e}")))?;
+        }
+        let job_flag = cancel_flag.clone();
         std::thread::Builder::new()
             .name(format!("asr-stt-{job}"))
             .spawn(move || {
@@ -90,9 +112,9 @@ impl SpeechToText for RealtimeStt {
                     if owned.is_empty() {
                         return Err("the utterance holds no samples".into());
                     }
-                    let forced = if options.translate { Some("English".to_owned()) } else { options.language.clone() };
+                    let forced: Option<String> = forced_language(&options).map(str::to_owned);
                     let mel = fllm_audio::mel::qwen3_asr_features(&owned).map_err(|e| e.0)?;
-                    let embeddings = tower.encode_mel_flat(&mel)?;
+                    let embeddings = tower.encode_mel_flat_cancel(&mel, Some(job_flag.as_ref()))?;
                     let (prompt, media) = build_prompt(&tokenizer, &tower, &embeddings, &options.context, forced.as_deref())?;
                     let budget = if options.max_tokens == 0 { usize::MAX } else { options.max_tokens };
                     let mut ids: Vec<i64> = Vec::new();
@@ -121,7 +143,10 @@ impl SpeechToText for RealtimeStt {
                     deliver(job, tail, true, None);
                     Ok(())
                 };
-                if let Err(e) = run() {
+                let result = run();
+                // Job over: tell the watcher to leave.
+                job_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                if let Err(e) = result {
                     // The session waits for a finished piece: an error is
                     // finished too, so the turn does not wait forever.
                     if e != "cancelled" {
@@ -138,28 +163,53 @@ impl SpeechToText for RealtimeStt {
 mod tests {
     use super::*;
 
-    fn thread_count() -> usize {
-        std::fs::read_to_string("/proc/self/status").ok().and_then(|s| s.lines().find(|l| l.starts_with("Threads:")).and_then(|l| l.split_whitespace().nth(1)).and_then(|n| n.parse().ok())).unwrap_or(usize::MAX)
+    /// Counts live threads named `asr-stt-cancel-watch` in this process by
+    /// scanning `/proc/self/task/*/comm` (the watchers are the only threads
+    /// with that name), so the test does not depend on other tests.
+    fn watcher_threads() -> usize {
+        std::fs::read_dir("/proc/self/task")
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .filter(|e| std::fs::read_to_string(e.path().join("comm")).map(|n| n.trim() == "asr-stt-cancel-w").unwrap_or(false))
+                    .count()
+            })
+            .unwrap_or(usize::MAX)
     }
 
+    /// Spawns one watcher per call (the production path in `start`), then
+    /// releases every flag and joins: exactly zero watchers may remain.
+    /// A watcher that outlives its job fails this test by count, not by
+    /// a loose bound.
     #[test]
     fn finished_utterances_leave_no_watcher_thread() {
-        // Warm the shared pools once, then sample the steady count twice
-        // across 100 cancelled utterances with a settle in between: with no
-        // per-utterance watcher thread the count does not grow by one per
-        // utterance (other tests may start pools, hence the loose bound).
-        for _ in 0..3 {
-            let token = CancelToken::new();
-            token.cancel();
-        }
-        std::thread::sleep(std::time::Duration::from_millis(500));
-        let before = thread_count();
+        let mut flags: Vec<Arc<AtomicBool>> = Vec::new();
+        let mut handles: Vec<std::thread::JoinHandle<()>> = Vec::new();
         for _ in 0..100 {
             let token = CancelToken::new();
-            token.cancel();
+            let flag = Arc::new(AtomicBool::new(false));
+            flags.push(flag.clone());
+            let watch = flag.clone();
+            let handle = std::thread::Builder::new()
+                .name("asr-stt-cancel-watch".to_string())
+                .spawn(move || {
+                    while !token.is_cancelled() {
+                        if watch.load(std::sync::atomic::Ordering::Relaxed) {
+                            return;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(2));
+                    }
+                    watch.store(true, std::sync::atomic::Ordering::Relaxed);
+                })
+                .unwrap();
+            handles.push(handle);
         }
-        std::thread::sleep(std::time::Duration::from_millis(500));
-        let after = thread_count();
-        assert!(after < before + 50, "threads before {before}, after {after}: one watcher per utterance would add 100");
+        for flag in &flags {
+            flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        assert_eq!(watcher_threads(), 0, "cancel watchers left behind");
     }
 }

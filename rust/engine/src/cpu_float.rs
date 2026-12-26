@@ -80,6 +80,38 @@ pub fn linear(
 }
 
 /// `out[m, n] = sum_k a[m, k] * b[k, n]` for runtime f32 matrices, both
+/// [m, k] and [k, n] row-major, on the calling thread (no rayon fork).
+/// The ASR attention runs heads x windows in parallel outside and needs
+/// the kernels single-threaded inside; the result matches [`matmul`]
+/// up to summation order. The portable blocked loop is used directly:
+/// the packed `linear_group` path sums in panels that need the pool.
+pub fn matmul_serial(a: &[f32], b: &[f32], m: usize, k: usize, n: usize) -> Vec<f32> {
+    assert_eq!(a.len(), m * k);
+    assert_eq!(b.len(), k * n);
+    if m == 0 || n == 0 {
+        return Vec::new();
+    }
+    if k == 0 {
+        return vec![0.0; m * n];
+    }
+    let mut bt = vec![0.0f32; n * k];
+    for col in 0..n {
+        for row in 0..k {
+            bt[col * k + row] = b[row * n + col];
+        }
+    }
+    let mut out = vec![0.0f32; m * n];
+    for i in 0..m {
+        let arow = &a[i * k..(i + 1) * k];
+        for j in 0..n {
+            let brow = &bt[j * k..(j + 1) * k];
+            out[i * n + j] = crate::compute::dot(arow, brow);
+        }
+    }
+    out
+}
+
+/// `out[m, n] = sum_k a[m, k] * b[k, n]` for runtime f32 matrices, both
 /// [m, k] and [k, n] row-major. Uses the blocked `linear_group` kernels
 /// (AVX2 / AVX-512 / NEON by runtime detection) with `b` transposed once
 /// into [n, k] rows; falls back to a portable blocked loop on scalar CPUs.

@@ -19,6 +19,7 @@
 
 pub mod decode;
 pub mod encoder;
+pub mod profile;
 pub mod realtime_stt;
 pub mod transcribe;
 
