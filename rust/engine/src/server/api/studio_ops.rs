@@ -767,7 +767,7 @@ fn engine_defaults() -> Value {
     json!({
         "output_cache": "exact", "output_cache_mb": 64, "output_cache_ttl": 3600, "cache_scope": "global",
         "prefix_cache": true, "prefix_salt": "", "preemption": "recompute", "otel_endpoint": "", "otel_service": "fllm",
-        "kv_disk_dir": "", "kv_disk_mb": 8192, "kv_ram_mb": 0, "state_cache": true, "state_cache_mb": 1024, "state_tier": true,
+        "kv_disk_dir": "", "kv_disk_mb": 8192, "kv_ram_mb": 0, "state_cache": true, "state_cache_mb": 1024, "state_tier": false,
     })
 }
 
@@ -1463,7 +1463,7 @@ pub(in crate::server) async fn auto_tune_options(Json(body): Json<Value>) -> Res
                 "gpu_memory_utilization": gpu_util,
                 "tensor_parallel": tp,
             },
-            "state_tier": true,
+            "state_tier": false,
             "reason": reason,
         })
     })

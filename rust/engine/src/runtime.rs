@@ -1269,6 +1269,10 @@ impl InferenceRuntime {
                     tracing::warn!("could not queue the recurrent-state checkpoint {hash:016x} for the disk tier (queue full or tier off); it stays in RAM only");
                 }
             }
+            if compress {
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| tracing::warn!("FLLM_STATE_TIER is on: the state copies of recurrent layers are rounded to 8 bits, so an answer that continues from one can differ from a full read (off: exact copies, about four times the memory each)"));
+            }
             let cached = crate::rust_decoder::CachedSequenceSnapshot::compress_resting(snapshot, compress);
             let bytes = cached.bytes();
             let group = {
