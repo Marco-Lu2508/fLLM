@@ -1,0 +1,177 @@
+{
+  "title": "fLLM cluster",
+  "uid": "fllm-cluster",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "30s",
+  "time": {
+    "from": "now-1h",
+    "to": "now"
+  },
+  "panels": [
+    {
+      "type": "timeseries",
+      "title": "Requests waiting (queue)",
+      "targets": [
+        {
+          "expr": "fllm_requests_waiting",
+          "legendFormat": "waiting"
+        }
+      ],
+      "gridPos": {
+        "x": 0,
+        "y": 0,
+        "w": 12,
+        "h": 8
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Requests running",
+      "targets": [
+        {
+          "expr": "fllm_requests_running",
+          "legendFormat": "running"
+        }
+      ],
+      "gridPos": {
+        "x": 12,
+        "y": 0,
+        "w": 12,
+        "h": 8
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Queue rejections (429 from a full queue)",
+      "targets": [
+        {
+          "expr": "rate(fllm_queue_rejections_total[5m])",
+          "legendFormat": "rejections/s"
+        }
+      ],
+      "gridPos": {
+        "x": 0,
+        "y": 8,
+        "w": 12,
+        "h": 8
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Tenant rejections (rate / concurrency / budget)",
+      "targets": [
+        {
+          "expr": "rate(fllm_tenant_rejections_total[5m])",
+          "legendFormat": "rejections/s"
+        }
+      ],
+      "gridPos": {
+        "x": 12,
+        "y": 8,
+        "w": 12,
+        "h": 8
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "KV cache use",
+      "targets": [
+        {
+          "expr": "fllm_kv_cache_blocks_used / fllm_kv_cache_blocks_total",
+          "legendFormat": "kv fraction"
+        }
+      ],
+      "gridPos": {
+        "x": 0,
+        "y": 16,
+        "w": 12,
+        "h": 8
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Tokens per second (generated)",
+      "targets": [
+        {
+          "expr": "rate(fllm_generated_tokens_total[1m])",
+          "legendFormat": "generated tok/s"
+        }
+      ],
+      "gridPos": {
+        "x": 12,
+        "y": 16,
+        "w": 12,
+        "h": 8
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Router: routed and refused",
+      "targets": [
+        {
+          "expr": "rate(fllm_router_routed_total[5m])",
+          "legendFormat": "routed/s"
+        },
+        {
+          "expr": "rate(fllm_router_refused_total[5m])",
+          "legendFormat": "refused/s"
+        }
+      ],
+      "gridPos": {
+        "x": 0,
+        "y": 24,
+        "w": 12,
+        "h": 8
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Router: backends in flight",
+      "targets": [
+        {
+          "expr": "fllm_router_backend_in_flight",
+          "legendFormat": "{{backend}}"
+        }
+      ],
+      "gridPos": {
+        "x": 12,
+        "y": 24,
+        "w": 12,
+        "h": 8
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Usage records dropped (writer queue full)",
+      "targets": [
+        {
+          "expr": "rate(fllm_usage_records_dropped_total[5m])",
+          "legendFormat": "dropped/s"
+        }
+      ],
+      "gridPos": {
+        "x": 0,
+        "y": 32,
+        "w": 12,
+        "h": 8
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "OTLP spans sent",
+      "targets": [
+        {
+          "expr": "rate(fllm_otel_spans_sent_total[5m])",
+          "legendFormat": "spans/s"
+        }
+      ],
+      "gridPos": {
+        "x": 12,
+        "y": 32,
+        "w": 12,
+        "h": 8
+      }
+    }
+  ]
+}

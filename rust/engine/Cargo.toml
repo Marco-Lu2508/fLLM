@@ -54,6 +54,8 @@ tower = { version = "0.5", default-features = false, features = ["util"] }
 socket2 = { version = "0.6", features = ["all"] }
 # optional TLS for the HTTP listener (--tls-cert): rustls with the ring provider the HTTP client already links
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+# RS256 verification of OIDC/JWT tokens (server/oidc.rs); the same ring rustls links
+ring = "0.17"
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["std", "fmt", "env-filter", "json", "ansi"] }

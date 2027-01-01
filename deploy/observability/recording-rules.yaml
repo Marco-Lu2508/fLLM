@@ -1,0 +1,11 @@
+# Recording rules for the fleet view. Same guarantee as alerts.yaml: every series
+# named here is emitted by the engine or the router (checked by script).
+groups:
+  - name: fllm-recording
+    rules:
+      - record: fllm:fleet_waiting
+        expr: sum(fllm_requests_waiting)
+      - record: fllm:router_backend_failure_ratio
+        expr: |
+          sum by (backend) (rate(fllm_router_backend_failures_total[5m]))
+          / clamp_min(sum by (backend) (rate(fllm_router_backend_requests_total[5m])), 0.001)

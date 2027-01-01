@@ -1,0 +1,52 @@
+# Alerts for one fLLM cluster. Every expression names a series the engine (/metrics)
+# or the router (/router/metrics) really emits; scripts/check_observability.py proves it.
+groups:
+  - name: fllm
+    rules:
+      - alert: FllmQueueFull
+        expr: rate(fllm_queue_rejections_total[5m]) > 0.1
+        for: 2m
+        labels: {severity: warning}
+        annotations:
+          summary: "the admission queue of {{ $labels.instance }} rejects requests"
+          description: "The queue is full; add replicas or raise --max-queue / --max-seqs."
+
+      - alert: FllmTenantBudgetSpent
+        expr: rate(fllm_tenant_rejections_total[5m]) > 0.5
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "a tenant limit refuses many requests on {{ $labels.instance }}"
+          description: "A rate, concurrency or budget limit is spent; check the tenant budgets."
+
+      - alert: FllmWaitingGrowing
+        expr: fllm_requests_waiting > 64
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "the waiting queue on {{ $labels.instance }} stays deep"
+          description: "Requests wait longer than a slot turn; the fleet is undersized for the load."
+
+      - alert: FllmUsageRecordsDropped
+        expr: rate(fllm_usage_records_dropped_total[5m]) > 0
+        for: 1m
+        labels: {severity: critical}
+        annotations:
+          summary: "usage records are being dropped on {{ $labels.instance }}"
+          description: "The usage writer queue is full; the disk or the writer thread cannot keep up."
+
+      - alert: FllmRouterRefusals
+        expr: rate(fllm_router_refused_total[5m]) > 0.2
+        for: 2m
+        labels: {severity: warning}
+        annotations:
+          summary: "the router refuses requests on {{ $labels.instance }}"
+          description: "No routable backend, a full fair queue or a tenant limit; check /router/stats."
+
+      - alert: FllmRouterBackendDown
+        expr: fllm_router_backend_healthy == 0
+        for: 1m
+        labels: {severity: critical}
+        annotations:
+          summary: "backend {{ $labels.backend }} is not routable"
+          description: "The health probe or the breaker skipped this backend; check its /health."

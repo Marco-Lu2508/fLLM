@@ -38,7 +38,7 @@ pub fn serve(mapping: MappedGguf, tokenizer: crate::tokenizer::TokenizerBundle, 
         name: config.model_name.clone(),
         admission: Arc::new(tokio::sync::Semaphore::new(1 + queue)),
     });
-    let context = crate::server::http::HttpContext::new(config.http.clone());
+    let context = crate::server::http::HttpContext::new(config.http.clone())?;
     let ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let ready_flag = ready.clone();
     let app = Router::new()

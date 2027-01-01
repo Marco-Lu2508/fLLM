@@ -308,7 +308,12 @@ impl Metrics {
         self.queued.fetch_add(1, Relaxed);
     }
     pub fn dequeue(&self) {
-        self.queued.fetch_sub(1, Relaxed);
+        // saturating: a dequeue without a matching queue (a worker command that
+        // was accepted on a path that never queued) must never wrap the gauge to
+        // 2^64-1, which every reader (router load pick, dashboards) would read
+        // as an infinitely loaded server
+        #[allow(deprecated)]
+        let _ = self.queued.fetch_update(Relaxed, Relaxed, |value| Some(value.saturating_sub(1)));
     }
     /// One jump-forward step that appended `forced` grammar-forced tokens without sampling them.
     pub fn jump_forward(&self, forced: usize) {

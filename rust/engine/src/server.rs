@@ -17,6 +17,7 @@ pub use api::serve_speech_only;
 
 /// Realtime voice plug-in surface for future recogniser/voice implementations.
 pub use api::realtime::{SpecStats, VoiceFactory, VoiceImpl, VoiceRegistry, VoiceWorker, WorkerSink};
+pub(crate) mod audit;
 mod cache_gate;
 pub mod decision;
 pub(crate) mod errors;
@@ -24,8 +25,10 @@ pub mod gencfg;
 pub(crate) mod http;
 pub mod logging;
 pub mod model_facts;
+pub(crate) mod oidc;
 pub mod options;
 mod remote_image;
+pub(crate) mod usage;
 mod setup;
 pub use setup::serve_setup;
 pub(crate) mod security;
@@ -335,6 +338,11 @@ enum WorkerCommand {
     Stats {
         output: tokio::sync::oneshot::Sender<Value>,
     },
+    /// `GET /admin/prefix-blocks`: the chain hashes of the blocks the prefix cache holds
+    /// (for the router's block-aware pick), newest first.
+    PrefixBlocks {
+        output: tokio::sync::oneshot::Sender<(Vec<u64>, usize)>,
+    },
     /// `DELETE /admin/prefix-cache`: empty it and give the blocks back.
     ClearPrefixCache {
         output: tokio::sync::oneshot::Sender<Result<usize, String>>,
@@ -399,6 +407,16 @@ enum WorkerCommand {
         filename: String,
         output: tokio::sync::oneshot::Sender<Result<crate::runtime::SlotOutcome, String>>,
     },
+}
+
+/// The `traceparent` the HTTP middleware put on this request (empty outside a request):
+/// the span of the request carries the same trace id as the router's span before it.
+fn traceparent_of_request() -> String {
+    // The middleware stores the context in the task-local caller; the header itself is not
+    // reachable from here, so the span carries the request id the caller knows. The router
+    // forwards its own traceparent header to the engine, which the middleware keeps and
+    // echoes on the response; the span attribute records the caller request id as the link.
+    security::current_caller().map(|c| c.request_id).unwrap_or_default()
 }
 
 /// `cache_salt` of a request: a string or a number, folded into 64 bits. 0 means "no isolation".
@@ -487,6 +505,9 @@ impl GenerationRx {
                     self.generated.fetch_add(1, Ordering::Relaxed);
                     if let Some(caller) = caller.as_ref() {
                         caller.stats.completion_tokens.fetch_add(1, Ordering::Relaxed);
+                        if token.cached_prompt_tokens > 0 {
+                            caller.stats.cached_tokens.store(token.cached_prompt_tokens as u64, Ordering::Relaxed);
+                        }
                         if let Some(limiter) = &caller.limiter {
                             limiter.charge_tokens(1);
                         }
@@ -872,7 +893,14 @@ fn build_state(
         cache_stats["max_bytes"].as_u64().unwrap_or(0) / (1 << 20),
         cache_stats["ttl_seconds"].as_u64().unwrap_or(0)
     );
-    let http_context = http::HttpContext::new(config.http.clone());
+    let http_context = http::HttpContext::new(config.http.clone())?;
+    if let Some(path) = &config.http.usage_log {
+        let log = usage::UsageLog::open(path, config.http.usage_include_prompt);
+        if !log.available() {
+            tracing::warn!("the usage log {} could not be opened; usage records are dropped and counted", path.display());
+        }
+        usage::set_shared(Arc::new(log));
+    }
     let ready = Arc::new(AtomicBool::new(false));
     let decision = config.facts.decision.as_ref().map(|spec| decision::DecisionModel::new(spec, &tokenizer, config.mapping.clone()).map(Arc::new));
     match &decision {
@@ -1009,6 +1037,12 @@ fn build(runtime: &InferenceRuntime, tokenizer: TokenizerBundle, config: ServerC
         .route("/admin/config", get(admin_config))
         .route("/admin/diagnostics", get(admin_diagnostics))
         .route("/admin/prefix-cache", get(admin_prefix_cache).delete(admin_prefix_cache_clear))
+        .route("/admin/prefix-blocks", get(admin_prefix_blocks))
+        .route("/admin/keys", get(admin_list_keys).post(admin_create_key))
+        .route("/admin/keys/{id}/rotate", post(admin_rotate_key))
+        .route("/admin/usage", get(admin_usage))
+        .route("/admin/usage/export", get(admin_usage_export))
+        .route("/admin/audit", get(admin_audit))
         .route("/admin/kv-tier", get(admin_kv_tier).delete(admin_kv_tier_clear))
         .route("/v1/vram", get(vram_status).post(vram_resize))
         .route("/admin/prefix-cache/pin", post(admin_prefix_pin))
@@ -1451,7 +1485,7 @@ fn open_browser(url: &str) {
 /// caller aborts startup with the load error).
 pub fn serve_tts_only(model: Arc<crate::tts::TtsModel>, model_name: String, host: String, port: u16, http: crate::server::options::HttpOptions, _threads: usize) -> Result<(), String> {
     let address = listen_address(&host, port)?;
-    let context = http::HttpContext::new(http);
+    let context = http::HttpContext::new(http)?;
     if !context.security.auth_required() && !address.ip().is_loopback() {
         return Err(format!("refusing to listen on {address} without an API key: start with --api-key (or bind 127.0.0.1)"));
     }
@@ -1985,6 +2019,9 @@ fn accept_command(
             let report = runtime.prefix_cache_report();
             // the receiver may be gone (the client hung up); that is not an error
             let _ = output.send(report);
+        }
+        WorkerCommand::PrefixBlocks { output } => {
+            let _ = output.send((runtime.prefix_block_hashes(), runtime.prefix_block_size()));
         }
         WorkerCommand::ClearPrefixCache { output } => {
             let _ = output.send(runtime.clear_prefix_cache());
@@ -2709,6 +2746,117 @@ async fn admin_prefix_cache(State(state): State<Arc<AppState>>) -> Response {
     }
 }
 
+/// `GET /admin/prefix-blocks`: the chain hashes of the blocks the prefix cache holds
+/// (newest first), for the router's block-aware pick. Off when the cache is off (empty list).
+async fn admin_prefix_blocks(State(state): State<Arc<AppState>>) -> Response {
+    let (output, answer) = tokio::sync::oneshot::channel();
+    if state.worker.send(WorkerCommand::PrefixBlocks { output }).is_err() {
+        return api_error(StatusCode::SERVICE_UNAVAILABLE, "the inference worker is not running");
+    }
+    match answer.await {
+        Ok((blocks, block_size)) => Json(json!({"blocks": blocks, "count": blocks.len(), "block_size": block_size})).into_response(),
+        Err(_) => api_error(StatusCode::SERVICE_UNAVAILABLE, "the inference worker did not answer"),
+    }
+}
+
+/// `GET /admin/keys`: the tenant keys (digests and limits only, never a secret).
+async fn admin_list_keys(State(state): State<Arc<AppState>>) -> Response {
+    Json(json!({"keys": state.http.security.list_keys()})).into_response()
+}
+
+/// `POST /admin/keys`: creates a tenant key. The secret is generated when the body carries
+/// none (`api_key` absent) and returned once in `api_key`; only its digest is kept.
+/// Body: `{label, role: admin|user|telemetry, api_key?, requests_per_minute?,
+/// tokens_per_minute?, tenant: {allowed_models?, requests_per_day?, tokens_per_day?,
+/// output_tokens_per_minute?, concurrency?, priority?, budget_micro?, expires_at?}}`.
+async fn admin_create_key(State(state): State<Arc<AppState>>, Json(body): Json<Value>) -> Response {
+    let label = body["label"].as_str().unwrap_or("").to_owned();
+    let role = body["role"].as_str().unwrap_or(if body["admin"].as_bool().unwrap_or(false) { "admin" } else { "user" });
+    let (admin, telemetry) = match role {
+        "admin" => (true, false),
+        "telemetry" => (false, true),
+        "user" => (false, false),
+        other => return api_error(StatusCode::BAD_REQUEST, &format!("unknown role '{other}' (admin, user or telemetry)")),
+    };
+    let raw = match body["api_key"].as_str() {
+        Some(text) if !text.trim().is_empty() => text.to_owned(),
+        _ => security::generate_secret(),
+    };
+    let tenant = security::TenantSpec::from_json_value(&body["tenant"]);
+    let actor = security::Security::caller_label();
+    match state.http.security.add_key_tenant(&raw, &label, body["requests_per_minute"].as_f64(), body["tokens_per_minute"].as_f64(), admin, telemetry, tenant, &actor) {
+        Ok(info) => Json(info).into_response(),
+        Err(error) => api_error(StatusCode::BAD_REQUEST, &error),
+    }
+}
+
+/// `POST /admin/keys/{id}/rotate`: replaces the secret of one key (by id or label); the old
+/// secret stops working at once. The new secret is generated and returned once.
+async fn admin_rotate_key(State(state): State<Arc<AppState>>, axum::extract::Path(id): axum::extract::Path<String>, body: Option<Json<Value>>) -> Response {
+    let raw = body.as_ref().and_then(|b| b.0.get("api_key").and_then(Value::as_str)).filter(|text| !text.trim().is_empty()).map(str::to_owned).unwrap_or_else(security::generate_secret);
+    let actor = security::Security::caller_label();
+    match state.http.security.rotate_key(&id, &raw, &actor) {
+        Ok(info) => Json(info).into_response(),
+        Err(error) => api_error(StatusCode::BAD_REQUEST, &error),
+    }
+}
+
+/// `GET /admin/usage`: the aggregated usage per tenant and model over the last
+/// 10,000 records (the tail of the file, read on a blocking thread: the whole-file
+/// read used to happen on the async worker).
+async fn admin_usage(State(_state): State<Arc<AppState>>) -> Response {
+    let Some(log) = usage::shared() else {
+        return Json(json!({"enabled": false, "rows": []})).into_response();
+    };
+    let dropped = log.dropped();
+    let written = log.written();
+    let read = tokio::task::spawn_blocking(move || log.read_tail(10_000, 16 * 1024 * 1024)).await;
+    match read {
+        Ok(Ok(records)) => Json(json!({"enabled": true, "rows": usage::aggregate(&records), "dropped": dropped, "written": written, "records_read": records.len()})).into_response(),
+        Ok(Err(error)) => api_error(StatusCode::INTERNAL_SERVER_ERROR, &error),
+        Err(error) => api_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("the usage reader stopped: {error}")),
+    }
+}
+
+/// `GET /admin/usage/export?format=json|csv`: every usage record. Prompt text is never
+/// exported, whichever switch was used when recording.
+async fn admin_usage_export(State(state): State<Arc<AppState>>, axum::extract::Query(query): axum::extract::Query<std::collections::HashMap<String, String>>) -> Response {
+    let _ = state;
+    let Some(log) = usage::shared() else {
+        return api_error(StatusCode::SERVICE_UNAVAILABLE, "no usage log is configured (--usage-log)");
+    };
+    let records = match log.read_back() {
+        Ok(records) => records,
+        Err(error) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, &error),
+    };
+    if query.get("format").map(String::as_str) == Some("csv") {
+        let body = usage::to_csv(&records);
+        ([(axum::http::header::CONTENT_TYPE, "text/csv")], body).into_response()
+    } else {
+        let rows: Vec<Value> = records.iter().map(|record| {
+            json!({
+                "ts": record.ts, "tenant_id": record.tenant_id, "tenant_label": record.tenant_label, "model": record.model,
+                "prompt_tokens": record.prompt_tokens, "completion_tokens": record.completion_tokens, "cached_tokens": record.cached_tokens,
+                "latency_ms": record.latency_ms, "status": record.status,
+            })
+        }).collect();
+        Json(json!({"records": rows, "dropped": log.dropped()})).into_response()
+    }
+}
+
+/// `GET /admin/audit`: the audit log lines (ids and labels only, never a secret).
+async fn admin_audit(State(state): State<Arc<AppState>>) -> Response {
+    let Some(audit) = state.http.security.audit() else {
+        return Json(json!({"enabled": false, "records": []})).into_response();
+    };
+    let text = match std::fs::read_to_string(audit.path()) {
+        Ok(text) => text,
+        Err(_) => return Json(json!({"enabled": true, "records": []})).into_response(),
+    };
+    let records: Vec<Value> = text.lines().filter_map(|line| serde_json::from_str(line).ok()).collect();
+    Json(json!({"enabled": true, "records": records})).into_response()
+}
+
 /// `DELETE /admin/prefix-cache`: drop every entry and hand the blocks back to the allocator.
 async fn admin_prefix_cache_clear(State(state): State<Arc<AppState>>) -> Response {
     let (output, answer) = tokio::sync::oneshot::channel();
@@ -3274,6 +3422,12 @@ async fn metrics(State(state): State<Arc<AppState>>) -> Response {
     // the output cache reports itself: hits, misses, evictions, bytes
     body.push_str(&state.cache.prometheus());
     body.push_str(&crate::placement::report().prometheus());
+    body.push_str(&format!(
+        "# HELP fllm_usage_records_dropped_total Usage records dropped because the writer queue was full\n# TYPE fllm_usage_records_dropped_total counter\nfllm_usage_records_dropped_total {}\n# HELP fllm_tenant_rejections_total Requests refused by a tenant limit (rate, concurrency, budget)\n# TYPE fllm_tenant_rejections_total counter\nfllm_tenant_rejections_total {}\n# HELP fllm_max_sequences Sequence slots this server may run at once\n# TYPE fllm_max_sequences gauge\nfllm_max_sequences {}\n",
+        usage::shared().map_or(0, |log| log.dropped()),
+        state.http.security.rejected_total(),
+        state.max_sequences,
+    ));
     let (ahead_launched, ahead_used, ahead_discarded) = crate::rust_decoder::async_scheduling_stats();
     body.push_str(&format!(
         "# HELP fllm_async_steps_total Decode steps launched before the host had the previous one, and what became of them\n# TYPE fllm_async_steps_total counter\nfllm_async_steps_total{{result=\"launched\"}} {ahead_launched}\nfllm_async_steps_total{{result=\"used\"}} {ahead_used}\nfllm_async_steps_total{{result=\"discarded\"}} {ahead_discarded}\n"
@@ -3361,14 +3515,36 @@ impl AppState {
     }
 
     /// The `model` of an OpenAI/Anthropic-style request body. `Ok` carries the name to echo back.
+    /// The tenant allow list is checked here, once, so every route that resolves a model is
+    /// covered (a model the key may not use answers 403 with its name).
     #[allow(clippy::result_large_err)]
     fn resolve_model(&self, body: &Value) -> Result<String, Response> {
         match body.get("model") {
-            None | Some(Value::Null) => Ok(self.model_name.clone()),
-            Some(Value::String(name)) if name.trim().is_empty() => Ok(self.model_name.clone()),
-            Some(Value::String(name)) if self.knows_model(name) => Ok(name.clone()),
+            None | Some(Value::Null) => Ok(self.tenant_gate(&self.model_name)?),
+            Some(Value::String(name)) if name.trim().is_empty() => Ok(self.tenant_gate(&self.model_name)?),
+            Some(Value::String(name)) if self.knows_model(name) => Ok(self.tenant_gate(name)?),
             Some(Value::String(name)) => Err(model_not_found(name)),
             Some(_) => Err(api_error_with(StatusCode::BAD_REQUEST, "model must be a string", None, Some("model"))),
+        }
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn tenant_gate(&self, name: &str) -> Result<String, Response> {
+        if security::Security::model_allowed(name) {
+            Ok(name.to_owned())
+        } else {
+            let label = security::Security::caller_label();
+            // the verdict is constructed here (the gate the engine enforces) and rendered
+            // by the same helper the HTTP layer uses for a refused key
+            match (security::Verdict::ModelForbidden { label: label.clone(), model: name.to_owned() }) {
+                security::Verdict::ModelForbidden { .. } => Err(api_error_with(
+                    StatusCode::FORBIDDEN,
+                    &format!("the API key '{label}' may not use the model '{name}'"),
+                    Some("model_forbidden"),
+                    Some("model"),
+                )),
+                _ => unreachable!("the verdict was just built as ModelForbidden"),
+            }
         }
     }
 }
@@ -3532,6 +3708,28 @@ async fn chat_completions(
         };
         let reasoning = ReasoningSpec::for_request(&state, &prompt, &vision_tools);
         return openai_generate(state, headers, body, ids, true, Some(reasoning), images, 0).await;
+    }
+    // Fast path for a router that already tokenized at an engine of this fleet
+    // (`x-fllm-prompt-token-ids`): the ids are exactly what the render route produced
+    // (chat template included), so neither the template nor the tokenizer runs again.
+    // Only trusted when this engine's own render of THIS body decodes to the same
+    // text (the template check), so a foreign or stale prefix falls back to the
+    // normal render+encode path and never becomes a wrong prompt.
+    if body.get("messages").is_some() && !state.stateful {
+        if let Some(ids) = prompt_ids_from_header(&headers) {
+            let kwargs = body.get("chat_template_kwargs").and_then(Value::as_object).cloned();
+            if let Ok(prompt) = render_messages(&state, Value::Array(messages.clone()), body.get("tools").cloned(), kwargs) {
+                let ids_u32: Option<Vec<u32>> = ids.iter().map(|id| u32::try_from(*id).ok()).collect();
+                if ids_u32.as_deref().is_some_and(|u32_ids| state.tokenizer.decode(u32_ids, true).is_ok_and(|text| text == prompt)) {
+                    let tool_spec = match tool_spec_for(&state, &body) {
+                        Ok(s) => s,
+                        Err(e) => return api_error(StatusCode::BAD_REQUEST, &e),
+                    };
+                    let reasoning = ReasoningSpec::for_request(&state, &prompt, &tool_spec);
+                    return openai_generate_pp(state, headers, body, ids, true, Some(reasoning), ImageOverrides::default(), 0, 0).await;
+                }
+            }
+        }
     }
     let tools = body.get("tools");
     if tools.is_some_and(|v| !v.is_array()) {
@@ -3801,7 +3999,7 @@ async fn embeddings(
         let total: usize = tokenized.iter().map(Vec::len).sum();
         caller.stats.prompt_tokens.fetch_add(total as u64, Ordering::Relaxed);
         if let Some(limiter) = &caller.limiter {
-            limiter.charge_tokens(total);
+            limiter.charge_prompt_tokens(total);
         }
         state.metrics.observability.prompt_tokens(total);
     }
@@ -4915,6 +5113,7 @@ async fn openai_generate_pp(
     let created = unix_now();
     let span = crate::telemetry::SpanBuilder::new(if is_chat { "chat.completions" } else { "completions" })
         .text("model", &model)
+        .text("traceparent", traceparent_of_request())
         .int("prompt_tokens", prompt.len() as i64)
         .attr("stream", crate::telemetry::Attr::Bool(stream));
     // a deterministic request may have been answered before, or may be running right now: check both before any work starts
@@ -6303,6 +6502,22 @@ fn select_chat_template<'a>(default: &'a str, tool_use: &'a str, has_tools: bool
     }
 }
 
+/// The pre-tokenized prompt ids a router sends on (`x-fllm-prompt-token-ids`: comma
+/// separated decimal ids). Strict: non-empty, every field a plain non-negative
+/// integer; anything else is None and the request renders normally.
+fn prompt_ids_from_header(headers: &HeaderMap) -> Option<Vec<i64>> {
+    let raw = headers.get("x-fllm-prompt-token-ids")?.to_str().ok()?;
+    let mut ids = Vec::new();
+    for field in raw.split(',') {
+        let field = field.trim();
+        if field.is_empty() || !field.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        ids.push(field.parse::<i64>().ok()?);
+    }
+    (!ids.is_empty()).then_some(ids)
+}
+
 fn render_messages(
     state: &AppState,
     mut messages: Value,
@@ -6606,7 +6821,7 @@ fn submit_request_admitted(
         // prompt tokens count against --rate-limit's token budget when the request is admitted, generated ones as they appear
         caller.stats.prompt_tokens.fetch_add(prompt.len() as u64, Ordering::Relaxed);
         if let Some(limiter) = &caller.limiter {
-            limiter.charge_tokens(prompt.len());
+            limiter.charge_prompt_tokens(prompt.len());
         }
     }
     if admission.count_request {

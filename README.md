@@ -408,7 +408,7 @@ The code and `--help` are authoritative where a page and the program disagree.
 
 **Start here**
 - [docs/index.md](docs/index.md), [docs/getting-started.md](docs/getting-started.md): documentation index, install, get weights, quantize, serve, curl, chat, embeddings
-- [docs/output-cache.md](docs/output-cache.md), [docs/router.md](docs/router.md): the output cache (deterministic answers are not computed twice), the prefix-aware router for a fleet, and the switches that decide how much state requests share
+- [docs/output-cache.md](docs/output-cache.md), [docs/router.md](docs/router.md): the output cache (deterministic answers are not computed twice), the prefix-aware router for a fleet, running fLLM as a server for many people (tenants, usage, metrics, deployment; [docs/cluster.md](docs/cluster.md)), and the switches that decide how much state requests share
 - [benchmarks/README.md](benchmarks/README.md): the benchmark client and what a published number has to state
 - [docs/benchmarks.md](docs/benchmarks.md): fLLM against llama.cpp, Ollama, vLLM, SGLang and the AMD NPU on an RTX 2000 Ada and a Radeon 840M laptop
 - [deploy/](deploy): Kubernetes manifests and a Helm chart

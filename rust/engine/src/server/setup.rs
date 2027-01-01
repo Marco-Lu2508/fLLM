@@ -244,7 +244,7 @@ pub fn serve_setup(host: &str, port: u16, problem: Option<String>) -> Result<(),
         let _ = PROBLEM.set(problem);
     }
     let address = listen_address(host, port)?;
-    let context = http::HttpContext::new(options::HttpOptions::default());
+    let context = http::HttpContext::new(options::HttpOptions::default())?;
     let ready = Arc::new(AtomicBool::new(false));
     let app = router(context.clone());
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -281,7 +281,7 @@ mod tests {
     use tower::ServiceExt;
 
     async fn get(path: &str) -> (u16, Value) {
-        let app = router(http::HttpContext::new(options::HttpOptions::default()));
+        let app = router(http::HttpContext::new(options::HttpOptions::default()).expect("no OIDC configured"));
         let request = Request::builder()
             .uri(path)
             .header("host", "127.0.0.1:8000")
@@ -319,7 +319,7 @@ mod tests {
 
     #[tokio::test]
     async fn setup_router_handles_idempotent_unload_and_no_model_503() {
-        let app = router(http::HttpContext::new(options::HttpOptions::default()));
+        let app = router(http::HttpContext::new(options::HttpOptions::default()).expect("no OIDC configured"));
         let request = Request::builder()
             .method("POST")
             .uri("/api/studio/models/unload")

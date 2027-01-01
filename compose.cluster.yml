@@ -1,0 +1,90 @@
+# One fLLM node on one machine: the engine, the router in front of it, and the usage and
+# audit files on named volumes. Read-only root filesystem, no new privileges, all caps dropped.
+#
+#   FLLM_MODEL=model.gguf docker compose -f compose.cluster.yml up -d
+#   curl http://127.0.0.1:8080/health          (router)
+#   curl http://127.0.0.1:8080/router/stats
+#
+# For a GPU node use compose.cuda.yml for the engine and add the router service below.
+# Variables: FLLM_MODEL (file in FLLM_MODELS_DIR), FLLM_API_KEY (router tenant key),
+# FLLM_NODE_API_KEY (the per-node key the router presents to the engine).
+services:
+  fllm:
+    image: ${FLLM_IMAGE:-ghcr.io/marco-lu2508/fllm:latest}
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+    container_name: fllm-node
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:size=256m,mode=1777
+    environment:
+      # passed through only when set; an empty value would make the server demand an empty key
+      - FLLM_NODE_API_KEY
+      - FLLM_USAGE_LOG=/var/lib/fllm/usage.jsonl
+      - FLLM_AUDIT_LOG=/var/lib/fllm/audit.jsonl
+      - FLLM_STATE_CACHE
+      - FLLM_PREFIX_CACHE
+      - FLLM_KV_RAM_BYTES
+    volumes:
+      - ${FLLM_MODELS_DIR:-./models}:/models:ro
+      - fllm-data:/home/fllm/.cache/fllm
+      - fllm-records:/var/lib/fllm
+    command: >
+      serve --host 0.0.0.0 --port 8000
+      --model /models/${FLLM_MODEL:-model.gguf}
+      --model-name ${FLLM_MODEL_NAME:-${FLLM_MODEL:-model.gguf}}
+      --ctx ${FLLM_MAX_MODEL_LEN:-4096}
+      --max-seqs ${FLLM_MAX_SEQS:-16}
+      --max-batched-tokens ${FLLM_MAX_BATCHED_TOKENS:-512}
+      ${FLLM_EXTRA_ARGS:-}
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 120s
+    restart: unless-stopped
+
+  router:
+    image: ${FLLM_IMAGE:-ghcr.io/marco-lu2508/fllm:latest}
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+    container_name: fllm-router
+    entrypoint: ["/usr/local/bin/fllm-router"]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    environment:
+      # the router presents the node key to the engine and demands the tenant key from clients;
+      # FLLM_API_KEY is read from the environment (never argv, which `ps` shows); unset = open router
+      - FLLM_NODE_API_KEY
+      - FLLM_API_KEY
+    depends_on:
+      fllm:
+        condition: service_started
+    ports:
+      - "${FLLM_BIND_HOST:-127.0.0.1}:${FLLM_ROUTER_PORT:-8080}:8080"
+    volumes:
+      - fllm-records:/var/lib/fllm
+    command: >
+      --listen 0.0.0.0:8080 --backend http://fllm:8000
+      --usage-log /var/lib/fllm/router-usage.jsonl
+      --audit-log /var/lib/fllm/router-audit.jsonl
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+
+volumes:
+  fllm-data:
+  fllm-records:

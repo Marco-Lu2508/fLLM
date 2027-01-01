@@ -21,9 +21,11 @@ persistence:
   mountPath: /models
   readOnly: true
 
+# resources.limits carries the accelerator from accelerator.kind below (templated in
+# deployment.yaml / leaderworkerset.yaml): nvidia -> nvidia.com/gpu, amd -> amd.com/gpu,
+# cpu -> none. The bare values here are only the non-accelerator part.
 resources:
   limits:
-    nvidia.com/gpu: "1"
     memory: 32Gi
   requests:
     memory: 8Gi
@@ -40,6 +42,13 @@ readiness:
   initialDelaySeconds: 5
   failureThreshold: 24
 
+# Termination: the engine (and the router in deploy/k8s/router.yaml) answer /ready 503 from
+# SIGTERM on, keep accepting new connections for a short span (so a load balancer learns it),
+# then finish in-flight work within the shutdown grace. terminationGracePeriodSeconds must be
+# larger than that sum (engine: --shutdown-grace; router: connect_drain_secs + drain_seconds).
+terminationGracePeriodSeconds: 105
+shutdownGraceSeconds: 30
+
 # the options saved on the Settings page (Settings > Engine, keys made in the app). Without a claim they live in an emptyDir and are gone
 # when the pod is replaced; name a PersistentVolumeClaim to keep them.
 state:
@@ -49,3 +58,55 @@ state:
 # Without an API key the page can show things but not change them (a pod sees every request as coming from another machine).
 # The key given here (or --api-key) is an admin key.
 apiKey: ""
+# Which accelerator a node class carries. "nvidia" asks the NVIDIA device plugin
+# (nvidia.com/gpu), "amd" the AMD device plugin (amd.com/gpu), "cpu" no accelerator.
+# The LeaderWorkerSet template (templates/leaderworkerset.yaml) is used when
+# leaderWorkerSet.enabled is true; it is one multi-node group of `size` workers.
+accelerator:
+  kind: nvidia
+  count: "1"
+
+# PodDisruptionBudget: how many replicas may vanish at once during a voluntary disruption.
+# minAvailable 1 with replicaCount 1 would block every voluntary drain (node drain stalls);
+# the chart renders maxUnavailable: 1 instead unless minAvailable is raised with replicas.
+podDisruptionBudget:
+  enabled: true
+  minAvailable: ""
+  maxUnavailable: 1
+
+# Autoscaling by queue length: an HPA on fllm_requests_waiting (the engine's metric,
+# scraped by Prometheus and read through the metrics adapter / custom metrics API).
+autoscaling:
+  enabled: false
+  minReplicas: 1
+  maxReplicas: 8
+  targetWaitingPerReplica: 16
+
+# Prometheus scraping of /metrics on the engine port.
+serviceMonitor:
+  enabled: false
+  interval: 15s
+  path: /metrics
+
+# Shared model cache: every replica mounts the same ReadOnlyMany claim.
+modelCache:
+  enabled: true
+  claimName: fllm-models
+  mountPath: /models
+
+# LeaderWorkerSet (LWS) for one multi-node job: a leader (rank 0) plus workers, one pod
+# per node; the engine runs with --nnodes/--node-rank on every member.
+leaderWorkerSet:
+  enabled: false
+  size: 2
+
+# Read-only root filesystem and non-root user (the image runs as uid 1000).
+securityContext:
+  runAsNonRoot: true
+  runAsUser: 1000
+  allowPrivilegeEscalation: false
+  capabilities:
+    drop: ["ALL"]
+  readOnlyRootFilesystem: true
+  seccompProfile:
+    type: RuntimeDefault

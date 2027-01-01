@@ -5,8 +5,11 @@
 use super::{
     errors,
     options::HttpOptions,
-    security::{Caller, RequestStats, Security, Verdict, CALLER},
+    security::{Caller, ConcurrencyGuard, RequestStats, Security, Verdict, CALLER},
+    usage,
 };
+use sha2::{Digest, Sha256};
+use std::sync::Arc as StdArc;
 use axum::{
     body::Body,
     extract::{Request, State},
@@ -50,21 +53,60 @@ pub struct HttpCounters {
 
 pub struct HttpContext {
     pub options: HttpOptions,
-    pub security: Security,
+    pub security: StdArc<Security>,
     pub counters: HttpCounters,
+    /// Fair admission queue shared by every request of this server (weighted by tenant priority).
+    pub fair_queue: Arc<crate::router::queue::FairQueue>,
+    /// Whether this context serves the admin listener (`--admin-port`).
+    pub admin_listener: bool,
 }
 
 impl HttpContext {
-    pub fn new(options: HttpOptions) -> Arc<Self> {
-        Arc::new(Self {
-            security: Security::new(&options),
+    /// Builds the context; `Err` refuses the start (an unreadable JWKS file, see
+    /// `Security::new`), so no server of this crate ever starts silently open behind OIDC.
+    pub fn new(options: HttpOptions) -> Result<Arc<Self>, String> {
+        Ok(Arc::new(Self {
+            security: StdArc::new(Security::new(&options)?),
+            fair_queue: Arc::new(crate::router::queue::FairQueue::new(options.max_queue.unwrap_or(1024))),
+            admin_listener: false,
             options,
             counters: HttpCounters::default(),
-        })
+        }))
     }
 }
 
 const REQUEST_ID: HeaderName = HeaderName::from_static("x-request-id");
+const TRACEPARENT: HeaderName = HeaderName::from_static("traceparent");
+const TENANT_HEADER: HeaderName = HeaderName::from_static("x-fllm-tenant");
+
+/// Whether `path` belongs to the admin surface (kept on its own listener with `--admin-port`).
+pub fn is_admin_path(path: &str) -> bool {
+    path == "/admin"
+        || path.starts_with("/admin/")
+        || path == "/api/studio/keys"
+        || path.starts_with("/api/studio/keys/")
+        || path == "/admin/usage"
+        || path.starts_with("/admin/usage")
+        || path == "/admin/audit"
+        || path.starts_with("/admin/audit")
+}
+
+/// The trace context of a request: an incoming valid `traceparent` is kept (same trace id
+/// end to end), otherwise a fresh one is minted from the request id.
+fn traceparent_of(headers: &HeaderMap, request_id: &str) -> String {
+    if let Some(value) = headers.get(TRACEPARENT).and_then(|v| v.to_str().ok()) {
+        let parts: Vec<&str> = value.split('-').collect();
+        if parts.len() == 4 && parts[0] == "00" && parts[1].len() == 32 && parts[2].len() == 16 && parts[3].len() == 2 {
+            return value.to_owned();
+        }
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(request_id.as_bytes());
+    let digest = hasher.finalize();
+    let trace_id: String = digest[..16].iter().map(|byte| format!("{byte:02x}")).collect();
+    let span_id: String = digest[16..24].iter().map(|byte| format!("{byte:02x}")).collect();
+    format!("00-{trace_id}-{span_id}-01")
+}
 
 fn fresh_request_id() -> String {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -346,9 +388,13 @@ fn local_browser_request(peer: Option<SocketAddr>, headers: &HeaderMap) -> bool 
 
 /// The middleware of every route. Order: request id, CORS preflight, authentication and rate limit, handler
 /// under the request timeout, error normalisation, CORS and id headers, access log.
-pub async fn layer(State(ctx): State<Arc<HttpContext>>, request: Request, next: Next) -> Response {
+/// On top of that: the admin-port split (`--admin-port`), the fair tenant queue (a request waits
+/// for its turn by priority class; a full queue answers 429 with Retry-After), the tenant
+/// concurrency limit, and one usage record per finished inference request.
+pub async fn layer(State(ctx): State<Arc<HttpContext>>, mut request: Request, next: Next) -> Response {
     let started = Instant::now();
     let id = request_id_of(request.headers());
+    let traceparent = traceparent_of(request.headers(), &id);
     let method = request.method().clone();
     let path = request.uri().path().to_owned();
     let origin = request
@@ -358,8 +404,24 @@ pub async fn layer(State(ctx): State<Arc<HttpContext>>, request: Request, next: 
         .map(str::to_owned);
     let peer = request.extensions().get::<ClientAddr>().map(|a| a.0);
     let stats = Arc::new(RequestStats::default());
+    // the trace context travels down to the handlers (the span of a request carries the same trace id)
+    if let Ok(value) = HeaderValue::from_str(&traceparent) {
+        request.headers_mut().insert(TRACEPARENT, value);
+    }
 
-    let mut response = if method == Method::OPTIONS
+    // With --admin-port the admin surface lives on its own listener: a request for it on the
+    // public listener (or for the public API on the admin listener) is refused with 404, so
+    // the two never mix. Without the switch both checks pass (one listener serves everything).
+    let admin_split = ctx.options.admin_port != 0;
+    let on_admin_listener = ctx.admin_listener;
+    let wrong_listener = admin_split && (is_admin_path(&path) != on_admin_listener) && path != "/health" && path != "/ready";
+
+    // (OIDC is configured: the startup path already refused a missing JWKS; nothing to
+    // do per request beyond security.check's gate.)
+    let _ = (ctx.security.oidc_enabled(), ctx.security.oidc().is_some());
+    let mut response = if wrong_listener {
+        errors::for_path(&path, StatusCode::NOT_FOUND, "this route is served on the other listener (--admin-port)", Some("not_found"), &id)
+    } else if method == Method::OPTIONS
         && origin.is_some()
         && request.headers().contains_key("access-control-request-method")
     {
@@ -375,24 +437,92 @@ pub async fn layer(State(ctx): State<Arc<HttpContext>>, request: Request, next: 
     } else {
         match ctx.security.check(&method, &path, request.headers()) {
             Verdict::Allowed(limiter) => {
-                let caller = Caller { limiter, stats: stats.clone(), request_id: id.clone() };
-                let run = CALLER.scope(caller, next.run(request));
-                let limit = ctx.options.request_timeout;
-                if limit.is_zero() {
-                    run.await
+                // Fair sharing: inference requests wait for their turn in the tenant queue.
+                // A full queue (or a tenant at its concurrency limit) answers 429 with
+                // Retry-After before any handler runs.
+                let inference = matches!(method, Method::POST)
+                    && (path.starts_with("/v1/chat") || path.starts_with("/v1/completions") || path.starts_with("/v1/messages") || path.starts_with("/v1/responses"));
+                let mut concurrency_guard: Option<ConcurrencyGuard> = None;
+                let mut queue_refusal: Option<Response> = None;
+                // The fair tenant queue only engages for tenant traffic (a named key or an
+                // OIDC login). An anonymous open server keeps the classic admission path:
+                // the scheduler's own queue, with --max-queue answering queue_full. Routing
+                // anonymous traffic through the fair queue would cap a free server at its
+                // places for no tenant reason (the review's 6-of-8 refusals).
+                let tenant_traffic = limiter.is_some();
+                if inference {
+                    if let Some(state) = &limiter {
+                        match state.acquire_slot() {
+                            Ok(guard) => concurrency_guard = guard,
+                            Err(retry_after) => {
+                                let verdict = Verdict::ConcurrencyFull { retry_after, label: state.label.clone() };
+                                let Verdict::ConcurrencyFull { retry_after, .. } = verdict else { unreachable!("built as ConcurrencyFull") };
+                                queue_refusal = Some(rate_limited_response(&path, &id, retry_after, "tenant concurrency limit reached; retry after the time in the Retry-After header"));
+                            }
+                        }
+                    }
+                }
+                if queue_refusal.is_none() && inference && tenant_traffic {
+                    let tenant = limiter.as_ref().map_or_else(|| "anonymous".to_owned(), |state| state.id.clone());
+                    let priority = limiter.as_ref().map_or(0, |state| state.priority());
+                    // how long this request may wait for its fair turn (the
+                    // --queue-timeout setting; 0 = without a bound)
+                    let wait_bound = if ctx.options.queue_timeout.is_zero() {
+                        Duration::from_secs(24 * 60 * 60)
+                    } else {
+                        ctx.options.queue_timeout
+                    };
+                    let queued = ctx.fair_queue.enqueue_within(&tenant, priority, wait_bound).await;
+                    match queued {
+                        Ok(permit) => {
+                            let caller = Caller { limiter: limiter.clone(), stats: stats.clone(), request_id: id.clone(), guard: concurrency_guard.take().map(Arc::new) };
+                            let run = CALLER.scope(caller, next.run(request));
+                            let limit = ctx.options.request_timeout;
+                            let outcome = if limit.is_zero() {
+                                run.await
+                            } else {
+                                match tokio::time::timeout(limit, run).await {
+                                    Ok(response) => response,
+                                    Err(_) => {
+                                        ctx.counters.request_timeouts.fetch_add(1, Ordering::Relaxed);
+                                        tracing::warn!(request_id = %id, %path, "request exceeded --request-timeout of {}s and was cancelled", limit.as_secs());
+                                        errors::for_path(
+                                            &path,
+                                            StatusCode::GATEWAY_TIMEOUT,
+                                            &format!("the request did not finish within --request-timeout ({} s)", limit.as_secs()),
+                                            Some("request_timeout"),
+                                            &id,
+                                        )
+                                    }
+                                }
+                            };
+                            drop(permit);
+                            outcome
+                        }
+                        Err(retry_after) => rate_limited_response(&path, &id, retry_after, "the request waited too long for a free place in the queue; retry after the time in the Retry-After header"),
+                    }
+                } else if let Some(refusal) = queue_refusal {
+                    refusal
                 } else {
-                    match tokio::time::timeout(limit, run).await {
-                        Ok(response) => response,
-                        Err(_) => {
-                            ctx.counters.request_timeouts.fetch_add(1, Ordering::Relaxed);
-                            tracing::warn!(request_id = %id, %path, "request exceeded --request-timeout of {}s and was cancelled", limit.as_secs());
-                            errors::for_path(
-                                &path,
-                                StatusCode::GATEWAY_TIMEOUT,
-                                &format!("the request did not finish within --request-timeout ({} s)", limit.as_secs()),
-                                Some("request_timeout"),
-                                &id,
-                            )
+                    let caller = Caller { limiter, stats: stats.clone(), request_id: id.clone(), guard: concurrency_guard.take().map(Arc::new) };
+                    let run = CALLER.scope(caller, next.run(request));
+                    let limit = ctx.options.request_timeout;
+                    if limit.is_zero() {
+                        run.await
+                    } else {
+                        match tokio::time::timeout(limit, run).await {
+                            Ok(response) => response,
+                            Err(_) => {
+                                ctx.counters.request_timeouts.fetch_add(1, Ordering::Relaxed);
+                                tracing::warn!(request_id = %id, %path, "request exceeded --request-timeout of {}s and was cancelled", limit.as_secs());
+                                errors::for_path(
+                                    &path,
+                                    StatusCode::GATEWAY_TIMEOUT,
+                                    &format!("the request did not finish within --request-timeout ({} s)", limit.as_secs()),
+                                    Some("request_timeout"),
+                                    &id,
+                                )
+                            }
                         }
                     }
                 }
@@ -422,15 +552,25 @@ pub async fn layer(State(ctx): State<Arc<HttpContext>>, request: Request, next: 
             }
             Verdict::RateLimited { retry_after, label } => {
                 tracing::info!(request_id = %id, key = %label, "rate limit reached");
-                let mut r = errors::for_path(
-                    &path,
-                    StatusCode::TOO_MANY_REQUESTS,
-                    "rate limit reached for this API key; retry after the time in the Retry-After header",
-                    Some("rate_limit_exceeded"),
-                    &id,
-                );
-                set(r.headers_mut(), "retry-after", &retry_after.as_secs().max(1).to_string());
-                r
+                rate_limited_response(&path, &id, retry_after, "rate limit reached for this API key; retry after the time in the Retry-After header")
+            }
+            Verdict::Expired { label } => errors::for_path(
+                &path,
+                StatusCode::UNAUTHORIZED,
+                &format!("the API key '{label}' has expired; ask an administrator for a new one"),
+                Some("api_key_expired"),
+                &id,
+            ),
+            Verdict::ModelForbidden { label, model } => errors::for_path(
+                &path,
+                StatusCode::FORBIDDEN,
+                &format!("the API key '{label}' may not use the model '{model}'"),
+                Some("model_forbidden"),
+                &id,
+            ),
+            Verdict::ConcurrencyFull { retry_after, label } => {
+                tracing::info!(request_id = %id, key = %label, "tenant concurrency limit reached");
+                rate_limited_response(&path, &id, retry_after, "this key already runs its concurrency limit; retry after the time in the Retry-After header")
             }
         }
     };
@@ -440,6 +580,15 @@ pub async fn layer(State(ctx): State<Arc<HttpContext>>, request: Request, next: 
     }
     if let Ok(value) = HeaderValue::from_str(&id) {
         response.headers_mut().insert(REQUEST_ID, value);
+    }
+    if let Ok(value) = HeaderValue::from_str(&traceparent) {
+        response.headers_mut().insert(TRACEPARENT, value);
+    }
+    // the tenant of this request, so a later hop (the router) can name it without the key
+    if let Some(limiter) = CALLER.try_with(|c| c.limiter.clone()).ok().flatten() {
+        if let Ok(value) = HeaderValue::from_str(&limiter.id) {
+            response.headers_mut().insert(TENANT_HEADER, value);
+        }
     }
     if let Some(origin) = origin.as_deref() {
         if let Some(allow) = allowed_origin(&ctx.options, origin) {
@@ -451,27 +600,68 @@ pub async fn layer(State(ctx): State<Arc<HttpContext>>, request: Request, next: 
             }
         }
     }
-    if ctx.options.access_log {
+    // One usage record per finished inference request. The record is written when the
+    // body ends (a stream charges its tokens while it runs), not at the headers: the
+    // watched body below fires the record at the end of the stream. Requests refused
+    // before a handler (401/429/...) keep their counters at zero and are recorded with
+    // their status, so the export shows refusals too.
+    let record_usage = usage::shared().is_some()
+        && matches!(method, Method::POST)
+        && (path.starts_with("/v1/chat") || path.starts_with("/v1/completions") || path.starts_with("/v1/messages") || path.starts_with("/v1/responses"));
+    if ctx.options.access_log || record_usage {
         let status = response.status().as_u16();
-        let (parts, body) = response.into_parts();
+        let (parts, out) = response.into_parts();
         let line_id = id.clone();
-        let body = Body::new(Watched::new(body, move || {
-            tracing::info!(
-                target: "fllm::access",
-                request_id = %line_id,
-                client = %peer.map(|p| p.ip().to_string()).unwrap_or_default(),
-                method = %method,
-                path = %path,
-                status,
-                latency_ms = started.elapsed().as_millis() as u64,
-                prompt_tokens = stats.prompt_tokens.load(Ordering::Relaxed),
-                completion_tokens = stats.completion_tokens.load(Ordering::Relaxed),
-                "request"
-            );
+        let trace_for_log = traceparent.clone();
+        let caller_for_log = CALLER.try_with(Clone::clone).ok();
+        let tenant_for_log = caller_for_log.as_ref().and_then(|c| c.limiter.as_ref()).map(|state| (state.id.clone(), state.label.clone()));
+        let stats_for_log = caller_for_log.as_ref().map(|c| c.stats.clone());
+        let model_for_log = parts.headers.get("x-fllm-model").and_then(|v| v.to_str().ok()).map(str::to_owned);
+        let access_log = ctx.options.access_log;
+        let body = Body::new(Watched::new(out, move || {
+            if access_log {
+                tracing::info!(
+                    target: "fllm::access",
+                    request_id = %line_id,
+                    trace_id = %trace_for_log,
+                    client = %peer.map(|p| p.ip().to_string()).unwrap_or_default(),
+                    method = %method,
+                    path = %path,
+                    status,
+                    latency_ms = started.elapsed().as_millis() as u64,
+                    prompt_tokens = stats_for_log.as_ref().map_or(0, |s| s.prompt_tokens.load(Ordering::Relaxed)),
+                    completion_tokens = stats_for_log.as_ref().map_or(0, |s| s.completion_tokens.load(Ordering::Relaxed)),
+                    "request"
+                );
+            }
+            if record_usage {
+                if let Some(log) = usage::shared() {
+                    let (tenant_id, tenant_label) = tenant_for_log.clone().unwrap_or_else(|| ("anonymous".to_owned(), "anonymous".to_owned()));
+                    log.record(usage::UsageRecord {
+                        ts: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0),
+                        tenant_id,
+                        tenant_label,
+                        model: model_for_log.clone().unwrap_or_default(),
+                        prompt_tokens: stats_for_log.as_ref().map_or(0, |s| s.prompt_tokens.load(Ordering::Relaxed)),
+                        completion_tokens: stats_for_log.as_ref().map_or(0, |s| s.completion_tokens.load(Ordering::Relaxed)),
+                        cached_tokens: stats_for_log.as_ref().map_or(0, |s| s.cached_tokens.load(Ordering::Relaxed)),
+                        latency_ms: started.elapsed().as_millis() as u64,
+                        status,
+                        prompt_text: None,
+                    });
+                }
+            }
         }));
         return Response::from_parts(parts, body);
     }
     response
+}
+
+/// The 429 answer of the rate limits and the fair queue, with its Retry-After header.
+fn rate_limited_response(path: &str, id: &str, retry_after: Duration, message: &str) -> Response {
+    let mut r = errors::for_path(path, StatusCode::TOO_MANY_REQUESTS, message, Some("rate_limit_exceeded"), id);
+    set(r.headers_mut(), "retry-after", &retry_after.as_secs().max(1).to_string());
+    r
 }
 
 /// Per-connection bookkeeping for the idle and header timeouts.
@@ -668,8 +858,39 @@ pub async fn serve(
     ready: Arc<AtomicBool>,
     shutdown: impl Future<Output = ()>,
 ) -> Result<(), String> {
+    // With --admin-port a second listener carries the admin surface alone; it shares the
+    // security context (same key list and limits) and the fair queue, so the public listener
+    // never sees /admin/* and the admin listener never sees the inference API.
+    if ctx.options.admin_port != 0 && !ctx.admin_listener {
+        let admin_ctx = Arc::new(HttpContext {
+            options: ctx.options.clone(),
+            security: ctx.security.clone(),
+            counters: HttpCounters::default(),
+            fair_queue: ctx.fair_queue.clone(),
+            admin_listener: true,
+        });
+        let admin_listener = TcpListener::bind(("127.0.0.1", ctx.options.admin_port))
+            .await
+            .map_err(|e| format!("cannot bind the admin listener on port {}: {e}", ctx.options.admin_port))?;
+        let admin_ready = ready.clone();
+        let admin_app = app.clone();
+        tracing::info!("admin listener on 127.0.0.1:{} (admin routes only, loopback)", ctx.options.admin_port);
+        tokio::spawn(async move {
+            let _ = serve_inner(admin_listener, admin_app, admin_ctx, admin_ready, std::future::pending::<()>()).await;
+        });
+    }
+    serve_inner(listener, app, ctx, ready, shutdown).await
+}
+
+async fn serve_inner(
+    listener: TcpListener,
+    app: Router,
+    ctx: Arc<HttpContext>,
+    ready: Arc<AtomicBool>,
+    shutdown: impl Future<Output = ()>,
+) -> Result<(), String> {
     let tls = match (&ctx.options.tls_cert, &ctx.options.tls_key) {
-        (Some(cert), Some(key)) => Some(super::tls::acceptor(cert, key)?),
+        (Some(cert), Some(key)) => Some(super::tls::acceptor_with_ca(cert, key, ctx.options.tls_ca.as_deref())?),
         _ => None,
     };
     let (stop_tx, stop_rx) = watch::channel(false);

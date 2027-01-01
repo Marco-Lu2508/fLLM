@@ -1,3 +1,4 @@
+{{- if not .Values.leaderWorkerSet.enabled }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -14,30 +15,58 @@ spec:
     metadata:
       labels: {app: {{ .Release.Name }}}
     spec:
-      terminationGracePeriodSeconds: 60
+      terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
       containers:
         - name: fllm
           image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           args:
             - serve
-            - --model={{ .Values.model.path }}
-            - --device={{ .Values.model.device }}
-            - --host=0.0.0.0
-            - --port={{ .Values.service.port }}
-            - --max-seqs={{ .Values.model.maxSeqs }}
-            {{- if .Values.apiKey }}
-            - --api-key={{ .Values.apiKey }}
-            {{- end }}
+            - --model
+            - "{{ .Values.model.path }}"
+            - --device
+            - "{{ .Values.model.device }}"
+            - --host
+            - 0.0.0.0
+            - --port
+            - "{{ .Values.service.port }}"
+            - --max-seqs
+            - "{{ .Values.model.maxSeqs }}"
+            - --shutdown-grace
+            - "{{ .Values.shutdownGraceSeconds }}s"
+            # the key arrives through the FLLM_API_KEY environment below, never as an argument (argv is visible in ps)
+          lifecycle:
+            # give the Service endpoints a few seconds to drop this pod before SIGTERM
+            preStop:
+              exec: {command: ["/bin/sh", "-c", "sleep 5"]}
           ports:
             - {name: http, containerPort: {{ .Values.service.port }}}
           env:
+            {{- if .Values.existingSecret }}
+            - name: FLLM_API_KEY
+              valueFrom: {secretKeyRef: {name: {{ .Values.existingSecret }}, key: {{ .Values.apiKeySecretKey }}}}
+            {{- else if .Values.apiKey }}
+            - {name: FLLM_API_KEY, value: "{{ .Values.apiKey }}"}
+            {{- end }}
             - {name: FLLM_OUTPUT_CACHE, value: "{{ if .Values.cache.enabled }}exact{{ else }}off{{ end }}"}
             - {name: FLLM_OUTPUT_CACHE_BYTES, value: "{{ .Values.cache.bytes | int64 }}"}
             - {name: FLLM_OUTPUT_CACHE_TTL, value: "{{ .Values.cache.ttlSeconds | int64 }}"}
             - {name: FLLM_CACHE_SCOPE, value: "{{ .Values.cache.scope }}"}
           resources:
-            {{- toYaml .Values.resources | nindent 12 }}
+            limits:
+              {{- if eq .Values.accelerator.kind "nvidia" }}
+              nvidia.com/gpu: "{{ .Values.accelerator.count }}"
+              {{- else if eq .Values.accelerator.kind "amd" }}
+              amd.com/gpu: "{{ .Values.accelerator.count }}"
+              {{- end }}
+              memory: {{ .Values.resources.limits.memory }}
+            requests:
+              {{- toYaml .Values.resources.requests | nindent 14 }}
+          # the accelerator kind (values.accelerator.kind) selects the device-plugin resource:
+          # nvidia.com/gpu (NVIDIA) or amd.com/gpu (AMD); "cpu" asks for none. The count is in
+          # values.resources.limits; this comment keeps the choice visible in the rendered chart.
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
           readinessProbe:
             httpGet: {path: /ready, port: http}
             initialDelaySeconds: {{ .Values.readiness.initialDelaySeconds }}
@@ -63,3 +92,5 @@ spec:
           {{- else }}
           emptyDir: {}
           {{- end }}
+
+{{- end }}

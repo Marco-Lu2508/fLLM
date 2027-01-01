@@ -594,6 +594,26 @@ impl Harness {
         self.call(Method::POST, path, Some(body), &[]).await
     }
 
+    async fn post_auth(&self, path: &str, body: Value, key: Option<&str>) -> Reply {
+        match key {
+            Some(key) => self.post_with(path, body, &[("authorization", &format!("Bearer {key}"))]).await,
+            None => self.post(path, body).await,
+        }
+    }
+
+    async fn get_auth(&self, path: &str, key: Option<&str>) -> Reply {
+        match key {
+            Some(key) => self.call(Method::GET, path, None, &[("authorization", &format!("Bearer {key}"))]).await,
+            None => self.get(path).await,
+        }
+    }
+
+    async fn chat_auth(&self, extra: Value, key: Option<&str>) -> Reply {
+        let mut body = json!({"model": "tiny", "messages": [{"role": "user", "content": "hello"}], "max_tokens": 6, "temperature": 0});
+        merge(&mut body, extra);
+        self.post_auth("/v1/chat/completions", body, key).await
+    }
+
     async fn post_with(&self, path: &str, body: Value, headers: &[(&str, &str)]) -> Reply {
         self.call(Method::POST, path, Some(body), headers).await
     }
@@ -2225,6 +2245,43 @@ async fn token_budget_is_charged_with_the_tokens_used() {
     assert_eq!(first.status, StatusCode::OK, "{}", first.text());
     let second = h.chat(json!({"max_tokens": 1})).await;
     assert_eq!(second.status, StatusCode::TOO_MANY_REQUESTS, "40 generated tokens overdrew a budget of 30");
+}
+
+/// Tenant keys through the admin API: create with limits, the model gate refuses a model
+/// outside the allow list, rotation kills the old secret, the budget refuses at once when spent.
+#[tokio::test]
+async fn tenant_keys_are_created_gated_and_rotated_through_the_admin_api() {
+    let h = start(with_keys(&["operator-key"]));
+    // the operator key is an admin key (command-line keys carry the admin right)
+    let created = h
+        .post_auth("/admin/keys", json!({"label": "team-a", "role": "user", "tenant": {"allowed_models": ["other-model"], "budget_micro": 10000000}}), Some("operator-key"))
+        .await;
+    assert_eq!(created.status, StatusCode::OK, "{}", created.text());
+    let secret = created.json()["api_key"].as_str().expect("the new secret is returned once").to_owned();
+    assert!(secret.starts_with("fllm-sk-"), "{secret}");
+    let id = created.json()["id"].as_str().unwrap().to_owned();
+
+    // the model gate: tiny is not in the allow list of team-a
+    let refused = h.chat_auth(json!({"max_tokens": 4}), Some(&secret)).await;
+    assert_eq!(refused.status, StatusCode::FORBIDDEN, "{}", refused.text());
+    assert!(refused.text().contains("team-a"), "{}", refused.text());
+    assert!(refused.text().contains("tiny"), "{}", refused.text());
+
+    // rotation: the old secret dies, the new one works (still gated, so 403 not 401)
+    let rotated = h.post_auth(&format!("/admin/keys/{id}/rotate"), json!({}), Some("operator-key")).await;
+    assert_eq!(rotated.status, StatusCode::OK, "{}", rotated.text());
+    let new_secret = rotated.json()["api_key"].as_str().unwrap().to_owned();
+    let dead = h.chat_auth(json!({"max_tokens": 4}), Some(&secret)).await;
+    assert_eq!(dead.status, StatusCode::UNAUTHORIZED, "the old secret must be dead: {}", dead.text());
+    let alive = h.chat_auth(json!({"max_tokens": 4}), Some(&new_secret)).await;
+    assert_eq!(alive.status, StatusCode::FORBIDDEN, "the new secret is gated, not rejected: {}", alive.text());
+
+    // the tenant shows with its role and budget, without the secret
+    let listed = h.get_auth("/admin/keys", Some("operator-key")).await;
+    assert_eq!(listed.status, StatusCode::OK, "{}", listed.text());
+    let text = listed.text();
+    assert!(text.contains("team-a") && text.contains("\"role\":\"user\""), "{text}");
+    assert!(!text.contains(&new_secret), "a secret never lists: {text}");
 }
 
 // ---------------------------------------------------------------------------------------------------------------

@@ -1,0 +1,26 @@
+{{- if .Values.autoscaling.enabled }}
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: {{ .Release.Name }}
+  labels: {app: {{ .Release.Name }}}
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: {{ .Release.Name }}
+  minReplicas: {{ .Values.autoscaling.minReplicas }}
+  maxReplicas: {{ .Values.autoscaling.maxReplicas }}
+  metrics:
+    # queue length: requests waiting for a sequence slot, read from the engine's
+    # fllm_requests_waiting gauge through the Prometheus adapter (custom.metrics.k8s.io).
+    - type: External
+      external:
+        metric:
+          name: fllm_requests_waiting
+          selector:
+            matchLabels: {app: {{ .Release.Name }}}
+        target:
+          type: AverageValue
+          averageValue: "{{ .Values.autoscaling.targetWaitingPerReplica }}"
+{{- end }}

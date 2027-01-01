@@ -1,0 +1,44 @@
+{
+  "name": "company-day",
+  "description": "A company day: short chats, long documents, agents with a shared tool prefix. bench-serve measures one profile at a time (see bench_serve.commands): the shared prefix of the agent profile is the prefix cache the router keeps warm, so the runs are read together.",
+  "users": 400,
+  "workday_hours": 10,
+  "_formula": "see scenarios/capacity.py",
+  "profiles": [
+    {
+      "name": "short-chat",
+      "share": 0.55,
+      "input_len": "uniform:80-400",
+      "output_len": "uniform:40-180",
+      "concurrency": 24,
+      "description": "short chat questions, about a paragraph of prompt and answer"
+    },
+    {
+      "name": "long-document",
+      "share": 0.25,
+      "input_len": "uniform:4000-16000",
+      "output_len": "uniform:200-1200",
+      "concurrency": 12,
+      "description": "summarize or extract from a long document (the prompt dominates)"
+    },
+    {
+      "name": "agent-shared-prefix",
+      "share": 0.20,
+      "input_len": "normal:6000,1500",
+      "output_len": "uniform:100-600",
+      "concurrency": 16,
+      "shared_prefix_words": 5000,
+      "description": "coding agents: one long system prompt (the tool list) shared by every request, then a short task"
+    }
+  ],
+  "requests_per_user_day": 60,
+  "slo": {"ttft_ms": 2000, "tpot_ms": 100, "e2e_ms": 60000},
+  "bench_serve": {
+    "note": "bench-serve measures one profile at a time; run the three commands below and add the goodputs.",
+    "commands": [
+      "fllm-rs bench-serve --url http://router:8080 --input-len uniform:80-400 --output-len uniform:40-180 --concurrency 24 --num-prompts 240 --slo-ttft-ms 2000 --slo-tpot-ms 100 --json chat.json",
+      "fllm-rs bench-serve --url http://router:8080 --input-len uniform:4000-16000 --output-len uniform:200-1200 --concurrency 12 --num-prompts 96 --slo-ttft-ms 2000 --slo-tpot-ms 100 --json doc.json",
+      "fllm-rs bench-serve --url http://router:8080 --input-len normal:6000,1500 --output-len uniform:100-600 --concurrency 16 --num-prompts 128 --slo-ttft-ms 2000 --slo-tpot-ms 100 --json agent.json"
+    ]
+  }
+}

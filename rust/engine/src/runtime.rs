@@ -1738,6 +1738,20 @@ impl InferenceRuntime {
         Ok(dropped)
     }
 
+    /// The chain hashes of the blocks the prefix cache holds, newest first
+    /// (`GET /admin/prefix-blocks` for the router). Empty when the cache is off.
+    pub fn prefix_block_hashes(&self) -> Vec<u64> {
+        match self.scheduler.pc.as_ref() {
+            None => Vec::new(),
+            Some(pc) => pc.entries_lru().into_iter().map(|entry| entry.chain_hash).collect(),
+        }
+    }
+
+    /// The prefix block size of this runtime (for /admin/prefix-blocks and the router).
+    pub fn prefix_block_size(&self) -> usize {
+        self.scheduler.cfg.block_size.max(1)
+    }
+
     /// What the prefix cache holds, for `GET /admin/prefix-cache`.
     pub fn prefix_cache_report(&self) -> serde_json::Value {
         let hits = self.scheduler.prefix_cache_hits;

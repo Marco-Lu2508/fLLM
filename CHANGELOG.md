@@ -27,6 +27,24 @@ behaviour between versions).
   untouched.
 
 ### Added
+- **Running fLLM as a server for many people** ([docs/cluster.md](docs/cluster.md)): the router is now a
+  library module with active health checks, a circuit breaker, session stickiness, advertised
+  prefix-block routing, weighted and canary picks, a fair tenant queue with 429 + Retry-After on a
+  full queue, drain and config reload without dropping streams, and mTLS to the backends. Tenant
+  keys (role, allowed models, requests/tokens per minute and day, output tokens per minute,
+  concurrency, priority, budget, expiry; digests only, rotation, admin API `/admin/keys`) plus
+  optional OIDC/JWT login (`--oidc-jwks`). Append-only usage records (`--usage-log`, CSV/JSON
+  export at `/admin/usage/export`, no prompt text unless switched on) and an audit log of
+  administrative actions. Prometheus metrics, one trace id through router and engine
+  (`traceparent`), JSON logs, and Grafana/alert files whose queries are checked against the real
+  `/metrics` output (`scripts/check_observability.py`). Deployment: router in every image,
+  `compose.cluster.yml` (engine + router, read-only), Helm PodDisruptionBudget, queue-length
+  autoscaling, shared model cache and LeaderWorkerSet templates, the `fllm-router` systemd unit
+  and a Slurm script. Router timeouts are explicit settings (`request_timeout_secs` as head time
+  and stream gap limit, `queue_timeout_secs` global and per tenant, `drain_seconds` and
+  `connect_drain_secs` for the SIGTERM drain; see [docs/cluster.md](docs/cluster.md)).
+  Load scenario `scenarios/company-load.json` and the capacity calculator
+  `scenarios/capacity.py` (users and tokens per day to cards, formula printed).
 - **A Monitor page in the app and the Studio, and the numbers behind it.** Both clients show the live
   telemetry of the server they talk to: generation and prompt speed, time to first token (mean, median,
   p95), running and waiting requests with their token counts, KV cache use, speculation, the expert

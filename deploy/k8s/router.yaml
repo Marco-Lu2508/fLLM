@@ -1,37 +1,101 @@
-# The prefix-aware router in front of the fLLM replicas: same prefix, same backend, so the prefix cache keeps working.
+# The router in front of the engine pods (Settings: router image, backends, queue;
+# the engines are reached as fleet engines <h>.<headless-service> in leader-worker
+# mode, or by the configured backend URLs in the config file).
 apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: fllm-router
-  namespace: fllm
+  labels:
+    app: fllm-router
 spec:
   replicas: 1
   selector:
-    matchLabels: {app: fllm-router}
+    matchLabels:
+      app: fllm-router
   template:
     metadata:
-      labels: {app: fllm-router}
+      labels:
+        app: fllm-router
     spec:
+      # larger than connect_drain_secs + drain_seconds below (5 + 30) plus margin
+      terminationGracePeriodSeconds: 50
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: router
+          # the images carry both binaries with ENTRYPOINT fllm-rs: start the router
+          # explicitly (same image the engines run; it holds /usr/local/bin/fllm-router)
           image: ghcr.io/marco-lu2508/fllm:latest
-          entrypoint: ["/usr/local/bin/fllm-router"]
+          command: ["fllm-router"]
           args:
-            - --listen=0.0.0.0:8080
-            - --backend=http://fllm-0.fllm.fllm.svc.cluster.local:8000
-            - --backend=http://fllm-1.fllm.fllm.svc.cluster.local:8000
+            - --backend
+            - $(FLLM_BACKENDS)
+            - --listen
+            - 0.0.0.0:8080
+            - --admin-listen
+            - 127.0.0.1:9090
+            - --queue-capacity
+            - $(FLLM_QUEUE)
+            - --connect-drain-secs
+            - "5"
+            - --drain-seconds
+            - "30"
+            - --request-timeout-secs
+            - "600"
+            - --queue-timeout-secs
+            - "120"
+          env:
+            - name: FLLM_BACKENDS
+              value: "http://fllm-engine-0.fllm-engine-headless:8000"
+            - name: FLLM_QUEUE
+              value: "2048"
+            - name: FLLM_NODE_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: fllm-node-key
+                  key: node-key
+                  optional: true
           ports:
-            - {name: http, containerPort: 8080}
+            - name: http
+              containerPort: 8080
+            - name: admin
+              containerPort: 9090
           readinessProbe:
-            httpGet: {path: /router/stats, port: http}
+            httpGet:
+              path: /ready
+              port: http
+            initialDelaySeconds: 2
             periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 20
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 250m
+              memory: 256Mi
+            limits:
+              cpu: "1"
+              memory: 512Mi
 ---
 apiVersion: v1
 kind: Service
 metadata:
   name: fllm-router
-  namespace: fllm
 spec:
-  selector: {app: fllm-router}
+  selector:
+    app: fllm-router
   ports:
-    - {name: http, port: 8080, targetPort: http}
+    - name: http
+      port: 8080
+      targetPort: http

@@ -66,7 +66,7 @@ RUN touch rust/*/src/lib.rs rust/engine/src/bin/serve.rs rust/engine/build.rs \
       if [ "$(uname -m)" = "aarch64" ]; then ARCHS="87;90;121"; else ARCHS="61;70;75;80;86;89;90;100;120"; fi; \
     fi \
  && FLLM_CUDA_ARCHS="$ARCHS" CARGO_BUILD_JOBS=${JOBS} \
-    cargo build --release --locked --features "${RUST_FEATURES}" -p fllm-engine --bin fllm-rs \
+    cargo build --release --locked --features "${RUST_FEATURES}" -p fllm-engine --bin fllm-rs --bin fllm-router \
  && strip target/release/fllm-rs
 
 # ---------------------------------------------------------------- runtime
@@ -75,6 +75,7 @@ ENV NVIDIA_VISIBLE_DEVICES=all NVIDIA_DRIVER_CAPABILITIES=compute,utility
 RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=builder /build/fLLM/target/release/fllm-rs /usr/local/bin/fllm-rs
+COPY --from=builder /build/fLLM/target/release/fllm-router /usr/local/bin/fllm-router
 COPY --from=builder /build/fLLM/LICENSE /build/fLLM/NOTICE /build/fLLM/THIRD_PARTY.md /usr/share/doc/fllm/
 COPY --from=builder /build/fLLM/licenses /usr/share/doc/fllm/licenses
 # Unprivileged user (uid 1000, so bind-mounted host directories of the first Linux user work). The cache directory exists

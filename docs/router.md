@@ -46,3 +46,11 @@ RDMA transport is not built. Tested with the CPU runtime ([datacenter-gap.md](da
 No queueing, no retries on client errors, no auth beyond the single `--api-key` it checks itself, no KV-cache-aware routing
 beyond the prefix hash (a real router would ask the backends which prefixes they hold — that needs an endpoint on the server
 side and is on the list).
+
+## Operation at scale
+
+The router is a library module (`rust/engine/src/router/`): active health checks, a circuit
+breaker, session stickiness, weighted and canary picks, a fair tenant queue, tenant keys
+with rate limits, and mTLS to the backends. The full operating picture (tenants, usage
+records, observability, deployment, rolling updates, runbook) is in
+[cluster.md](cluster.md).

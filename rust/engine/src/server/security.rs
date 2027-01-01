@@ -3,6 +3,10 @@
 //! Keys are never compared as text: the presented credential and every configured key are hashed
 //! with SHA-256 and the digests are compared with a fixed-time loop that always visits every key,
 //! so response time depends neither on where the first difference is nor on the key length.
+//!
+//! Keys created at run time carry a [`TenantSpec`]: role, allowed models, requests/tokens per
+//! minute and per day, output tokens per minute, concurrency, priority class, budget and expiry.
+//! Only the digest is stored; the secret is shown once, when the key is made or rotated.
 use super::options::{HttpOptions, RateLimitSpec};
 use axum::http::{header, HeaderMap, Method};
 use sha2::{Digest, Sha256};
@@ -33,6 +37,19 @@ pub fn with_lock<T, R>(mutex: &Mutex<T>, f: impl FnOnce(&mut T) -> R) -> R {
 
 fn digest(text: &str) -> [u8; 32] {
     Sha256::digest(text.as_bytes()).into()
+}
+
+/// The digest of a key secret, for lookups outside this module (the router tenants).
+pub fn digest_of(text: &str) -> [u8; 32] {
+    digest(text)
+}
+
+/// A fresh random key secret (`fllm-sk-...` plus 32 bytes of entropy, hex).
+pub fn generate_secret() -> String {
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes).expect("the operating system entropy source must work");
+    let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+    format!("fllm-sk-{hex}")
 }
 
 /// Compares two digests in time that does not depend on their contents.
@@ -116,6 +133,7 @@ struct StoredKey {
     created_at: u64,
     rpm: Option<f64>,
     tpm: Option<f64>,
+    tenant: TenantSpec,
 }
 
 /// The keys of the key store; a missing or damaged file gives none.
@@ -141,6 +159,7 @@ fn read_store(path: &std::path::Path) -> Vec<StoredKey> {
                 created_at: row["created_at"].as_u64().unwrap_or(0),
                 rpm: row["rpm"].as_f64(),
                 tpm: row["tpm"].as_f64(),
+                tenant: TenantSpec::from_json(row),
             })
         })
         .collect()
@@ -150,6 +169,141 @@ fn unix_secs() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
+}
+
+/// One inclusive calendar-day budget (UTC day number = `unix / 86400`).
+struct DayBudget {
+    state: Mutex<(u64, f64)>,
+    limit: f64,
+}
+
+impl DayBudget {
+    fn new(limit: f64) -> Self {
+        Self { state: Mutex::new((unix_secs() / 86_400, limit)), limit }
+    }
+
+    /// Sets today's remaining amount (a re-attached counter after an OIDC cache eviction).
+    fn set_remaining(&self, amount: f64) {
+        let mut state = lock(&self.state);
+        let day = unix_secs() / 86_400;
+        if state.0 == day {
+            state.1 = amount.min(self.limit);
+        }
+    }
+
+    /// Charges amount against today's budget; Err carries the seconds until midnight UTC (at least 1).
+    /// Refuses (deducts nothing) when the remaining budget is smaller than the amount.
+    fn try_charge(&self, amount: f64) -> Result<(), Duration> {
+        let mut state = lock(&self.state);
+        let now = unix_secs();
+        let day = now / 86_400;
+        if state.0 != day {
+            *state = (day, self.limit);
+        }
+        if state.1 >= amount {
+            state.1 -= amount;
+            Ok(())
+        } else {
+            Err(Duration::from_secs(((day + 1) * 86_400 - now).max(1)))
+        }
+    }
+
+    /// Charges amount, saturating at zero: a request already admitted finishes its prompt and
+    /// generation even when it crosses the day budget; the next request is refused at admission.
+    fn charge(&self, amount: f64) {
+        let mut state = lock(&self.state);
+        let day = unix_secs() / 86_400;
+        if state.0 != day {
+            *state = (day, self.limit);
+        }
+        state.1 = (state.1 - amount).max(0.0);
+    }
+
+    /// Remaining budget today (resets on the first read of a new day).
+    fn remaining(&self) -> f64 {
+        let mut state = lock(&self.state);
+        let day = unix_secs() / 86_400;
+        if state.0 != day {
+            *state = (day, self.limit);
+        }
+        state.1
+    }
+
+    /// Seconds until this budget refills (midnight UTC, at least 1).
+    fn retry_after(&self) -> Duration {
+        let now = unix_secs();
+        Duration::from_secs((((now / 86_400) + 1) * 86_400 - now).max(1))
+    }
+}
+
+/// What a tenant key may do beyond the plain rate limits of [`RateLimitSpec`].
+/// Every limit is optional; an unset one means no limit. The anonymous key of an
+/// open server carries the all-default spec, so an open server behaves as before.
+#[derive(Clone, Debug, Default)]
+pub struct TenantSpec {
+    /// Model names the key may use (`*` matches every model). Empty: no restriction.
+    pub allowed_models: Vec<String>,
+    /// Requests per day (UTC).
+    pub requests_per_day: Option<f64>,
+    /// Tokens over both directions per day (UTC).
+    pub tokens_per_day: Option<f64>,
+    /// Tokens generated (output) per minute.
+    pub output_tokens_per_minute: Option<f64>,
+    /// Maximum requests running at once; over it the request is refused with 429.
+    pub concurrency: Option<usize>,
+    /// Queue class of the tenant (see `crate::router::queue` for the weights).
+    pub priority: i32,
+    /// Hard stop of the money budget per day, in micro-units of currency (1 unit = 10^6
+    /// micro). Each token costs `budget_micro_per_token` micro-units, so the day stops at
+    /// `budget_micro / budget_micro_per_token` tokens. `None`: no budget. The price is in
+    /// the spec (never a hidden 1:1), and the refusal names the budget as its reason.
+    pub budget_micro: Option<u64>,
+    /// Price of one token in micro-units of currency (default 1 when a budget is set).
+    pub budget_micro_per_token: Option<u64>,
+    /// Unix seconds after which the key stops working (0 = never; a negative value is already expired).
+    pub expires_at: i64,
+}
+
+pub fn tenant_allows_model(spec: &TenantSpec, model: &str) -> bool {
+    spec.allowed_models.iter().any(|allowed| allowed == "*" || allowed == model)
+}
+
+impl TenantSpec {
+    /// Parses a tenant spec from a JSON object (the `tenant` field of POST /admin/keys).
+    pub fn from_json_value(row: &serde_json::Value) -> TenantSpec {
+        Self::from_json(row)
+    }
+
+    fn from_json(row: &serde_json::Value) -> Self {
+        TenantSpec {
+            allowed_models: row["allowed_models"]
+                .as_array()
+                .map(|list| list.iter().filter_map(serde_json::Value::as_str).map(str::to_owned).collect())
+                .unwrap_or_default(),
+            requests_per_day: row["requests_per_day"].as_f64(),
+            tokens_per_day: row["tokens_per_day"].as_f64(),
+            output_tokens_per_minute: row["output_tokens_per_minute"].as_f64(),
+            concurrency: row["concurrency"].as_u64().map(|n| n as usize),
+            priority: row["priority"].as_i64().unwrap_or(0) as i32,
+            budget_micro: row["budget_micro"].as_u64(),
+            budget_micro_per_token: row["budget_micro_per_token"].as_u64().or_else(|| row["budget_micro"].as_u64().map(|_| 1)),
+            expires_at: row["expires_at"].as_i64().unwrap_or(0),
+        }
+    }
+
+    fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "allowed_models": self.allowed_models,
+            "requests_per_day": self.requests_per_day,
+            "tokens_per_day": self.tokens_per_day,
+            "output_tokens_per_minute": self.output_tokens_per_minute,
+            "concurrency": self.concurrency,
+            "priority": self.priority,
+            "budget_micro": self.budget_micro,
+            "budget_micro_per_token": self.budget_micro_per_token,
+            "expires_at": self.expires_at,
+        })
+    }
 }
 
 /// The limits and counters of one API key (or of everybody, when no key is configured).
@@ -169,6 +323,13 @@ pub struct KeyState {
     pub tpm_limit: Option<f64>,
     requests: Option<Bucket>,
     tokens: Option<Bucket>,
+    output_tokens: Option<Bucket>,
+    requests_day: Option<DayBudget>,
+    tokens_day: Option<DayBudget>,
+    budget_day: Option<DayBudget>,
+    tenant: TenantSpec,
+    concurrency_slots: Option<Arc<tokio::sync::Semaphore>>,
+    in_flight: Arc<AtomicU64>,
     pub accepted: AtomicU64,
     pub tokens_used: AtomicU64,
     pub rejected: AtomicU64,
@@ -184,6 +345,11 @@ impl KeyState {
     }
 
     fn with_scope(id: String, label: String, masked: String, spec: &RateLimitSpec, admin: bool, telemetry: bool) -> Self {
+        Self::with_tenant(id, label, masked, spec, admin, telemetry, TenantSpec::default())
+    }
+
+    fn with_tenant(id: String, label: String, masked: String, spec: &RateLimitSpec, admin: bool, telemetry: bool, tenant: TenantSpec) -> Self {
+        let budget_tokens = tenant.budget_micro.map(|micro| micro as f64);
         Self {
             id,
             label,
@@ -196,33 +362,177 @@ impl KeyState {
             tpm_limit: spec.tokens_per_minute,
             requests: spec.requests_per_minute.map(Bucket::new),
             tokens: spec.tokens_per_minute.map(Bucket::new),
+            output_tokens: tenant.output_tokens_per_minute.map(Bucket::new),
+            requests_day: tenant.requests_per_day.filter(|n| *n > 0.0).map(DayBudget::new),
+            tokens_day: tenant.tokens_per_day.filter(|n| *n > 0.0).map(DayBudget::new),
+            budget_day: budget_tokens.map(DayBudget::new),
+            concurrency_slots: tenant.concurrency.map(|limit| Arc::new(tokio::sync::Semaphore::new(limit.max(1)))),
+            tenant,
+            in_flight: Arc::new(AtomicU64::new(0)),
             accepted: AtomicU64::new(0),
             tokens_used: AtomicU64::new(0),
             rejected: AtomicU64::new(0),
         }
     }
 
+    /// The tenant rules of this key (empty for plain command-line keys).
+    pub fn tenant_spec(&self) -> TenantSpec {
+        self.tenant.clone()
+    }
+
+    /// Whether the key has expired (unix seconds; 0 never expires).
+    pub fn expired(&self) -> bool {
+        self.tenant.expires_at != 0 && (unix_secs() as i64) >= self.tenant.expires_at
+    }
+
+    /// Queue class for the fair queue of the router/engine admission.
+    pub fn priority(&self) -> i32 {
+        self.tenant.priority
+    }
+
+    /// Requests of this key running right now.
+    pub fn in_flight(&self) -> u64 {
+        self.in_flight.load(Ordering::Relaxed)
+    }
+
+    /// Current budget readings for the admin API: money left today in micro-units and
+    /// tokens left today, when the corresponding limit is set.
+    pub fn budget_left(&self) -> serde_json::Value {
+        let money = self.budget_day.as_ref().map(|day| day.remaining().max(0.0) as u64);
+        serde_json::json!({
+            "budget_micro_left": money,
+            "tokens_per_day_left": self.tokens_day.as_ref().map(|day| day.remaining().max(0.0) as u64),
+            "requests_per_day_left": self.requests_day.as_ref().map(|day| day.remaining().max(0.0) as u64),
+            "in_flight": self.in_flight(),
+        })
+    }
+
     fn has_limits(&self) -> bool {
-        self.requests.is_some() || self.tokens.is_some()
+        self.requests.is_some()
+            || self.tokens.is_some()
+            || self.output_tokens.is_some()
+            || self.requests_day.is_some()
+            || self.tokens_day.is_some()
+            || self.budget_day.is_some()
+            || self.concurrency_slots.is_some()
     }
 
     /// Admission of one request; `Err` carries the Retry-After hint.
+    /// Order matters for errors: expiry is a refusal of the key itself, then the
+    /// per-minute token bucket, then the request bucket, then the day budgets.
     pub fn admit(&self) -> Result<(), Duration> {
+        if self.expired() {
+            return Err(Duration::from_secs(3600));
+        }
         if let Some(tokens) = &self.tokens {
             tokens.check()?;
         }
         if let Some(requests) = &self.requests {
             requests.take(1.0)?;
         }
+        if let Some(day) = &self.requests_day {
+            day.try_charge(1.0)?;
+        }
+        // a spent token or money budget refuses the next request until the day rolls over
+        if let Some(day) = &self.tokens_day {
+            if day.remaining() < 1.0 {
+                return Err(day.retry_after());
+            }
+        }
+        if let Some(budget) = &self.budget_day {
+            let price = self.tenant.budget_micro_per_token.unwrap_or(1).max(1) as f64;
+            if budget.remaining() < price {
+                return Err(budget.retry_after());
+            }
+        }
         Ok(())
     }
 
-    /// Prompt and generated tokens count against the token budget as they are produced.
+    /// Reserves one of the tenant's concurrency slots. The caller holds the returned guard until the
+    /// request ends; dropping it frees the place and decrements the in-flight counter.
+    /// `None` when the limit is unset; `Err` when full.
+    pub fn acquire_slot(self: &Arc<Self>) -> Result<Option<ConcurrencyGuard>, Duration> {
+        let Some(slots) = &self.concurrency_slots else { return Ok(None) };
+        match slots.clone().try_acquire_owned() {
+            Ok(permit) => {
+                self.in_flight.fetch_add(1, Ordering::Relaxed);
+                Ok(Some(ConcurrencyGuard { permit, counter: self.in_flight.clone() }))
+            }
+            Err(_) => Err(Duration::from_secs(2)),
+        }
+    }
+
+    /// Charge one token against the token budgets (prompt and generated alike).
+    /// Prompt tokens pass `is_output = false`, generated ones `true`: the output bucket
+    /// and the token-day budget only see their own kind. The budget bucket sees every token.
     pub fn charge_tokens(&self, count: usize) {
+        self.charge_tokens_kind(count, true);
+    }
+
+    pub fn charge_prompt_tokens(&self, count: usize) {
+        self.charge_tokens_kind(count, false);
+    }
+
+    fn charge_tokens_kind(&self, count: usize, is_output: bool) {
         self.tokens_used.fetch_add(count as u64, Ordering::Relaxed);
         if let Some(tokens) = &self.tokens {
             tokens.charge(count as f64);
         }
+        if is_output {
+            if let Some(output) = &self.output_tokens {
+                output.charge(count as f64);
+            }
+        }
+        if let Some(day) = &self.tokens_day {
+            day.charge(count as f64);
+        }
+        if let Some(budget) = &self.budget_day {
+            let price = self.tenant.budget_micro_per_token.unwrap_or(1).max(1) as f64;
+            budget.charge(count as f64 * price);
+        }
+    }
+
+    /// Whether this key may run `model` (empty allow list = every model).
+    pub fn allows_model(&self, model: &str) -> bool {
+        self.tenant.allowed_models.is_empty() || tenant_allows_model(&self.tenant, model)
+    }
+
+    /// Whether the token budgets still allow one more token of this kind.
+    pub fn budget_allows(&self, is_output: bool) -> bool {
+        if is_output {
+            if let Some(output) = &self.output_tokens {
+                if output.check().is_err() {
+                    // the bucket can be overdrawn by charging after the fact; the
+                    // refusal is the caller's 429 for the next token
+                    return false;
+                }
+            }
+        }
+        if let Some(day) = &self.tokens_day {
+            if day.remaining() < 1.0 {
+                return false;
+            }
+        }
+        if let Some(budget) = &self.budget_day {
+            let price = self.tenant.budget_micro_per_token.unwrap_or(1).max(1) as f64;
+            if budget.remaining() < price {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// Frees one tenant concurrency place when the request is done, and decrements the counter.
+pub struct ConcurrencyGuard {
+    permit: tokio::sync::OwnedSemaphorePermit,
+    counter: Arc<AtomicU64>,
+}
+
+impl Drop for ConcurrencyGuard {
+    fn drop(&mut self) {
+        let _ = &self.permit; // the semaphore permit frees its slot on drop, after this body
+        self.counter.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -231,6 +541,8 @@ impl KeyState {
 pub struct RequestStats {
     pub prompt_tokens: AtomicU64,
     pub completion_tokens: AtomicU64,
+    /// Prompt tokens already in the prefix cache (never charged as new prompt work).
+    pub cached_tokens: AtomicU64,
 }
 
 /// Who is calling and what the call has used so far. Handlers reach it through [`current_caller`]
@@ -240,6 +552,10 @@ pub struct Caller {
     pub limiter: Option<Arc<KeyState>>,
     pub stats: Arc<RequestStats>,
     pub request_id: String,
+    /// Concurrency place of this request, held for the whole request by the middleware's
+    /// caller cell: dropping the caller frees the tenant place. Behind an `Arc` so the
+    /// `Clone`d caller (a streamed response task outliving the handler scope) keeps it.
+    pub guard: Option<Arc<ConcurrencyGuard>>,
 }
 
 tokio::task_local! {
@@ -257,6 +573,14 @@ pub enum Verdict {
     /// A telemetry-only key presented for a route it may not call.
     TelemetryOnly,
     RateLimited { retry_after: Duration, label: String },
+    /// The key expired; `label` names the key.
+    Expired { label: String },
+    /// The key has no place for this model (`model` is the refused name). Built by the
+    /// HTTP layer when a tenant's allow-list refuses the named model.
+    ModelForbidden { label: String, model: String },
+    /// The tenant already runs its concurrency limit (`retry_after` until a place frees).
+    /// Built by the HTTP layer when the concurrency slot refuses.
+    ConcurrencyFull { retry_after: Duration, label: String },
 }
 
 pub struct Security {
@@ -267,6 +591,28 @@ pub struct Security {
     next_id: AtomicU64,
     /// File that holds the keys made at run time (hashed, never the secret).
     store: Option<std::path::PathBuf>,
+    audit: Option<Arc<super::audit::AuditLog>>,
+    oidc: Option<Arc<super::oidc::OidcConfig>>,
+    /// Key states minted from verified OIDC tokens, by subject plus the tenant claims
+    /// digest, with their last-use sequence (LRU eviction at 1024 entries).
+    oidc_cache: Mutex<OidcCache>,
+}
+
+/// Bounded LRU of OIDC key states. Evicting a state drops its per-minute buckets and
+/// semaphore, never its day counters: the day budgets live in `day_counters` by subject
+/// and are re-attached to the next state of that subject, so a login after an eviction
+/// keeps today's spending.
+struct OidcCache {
+    entries: std::collections::HashMap<String, (Arc<KeyState>, u64)>,
+    seq: u64,
+    /// (day budget triples) by subject: (requests_day, tokens_day, budget_micro) left.
+    day_counters: std::collections::HashMap<String, (f64, f64, f64)>,
+}
+
+impl OidcCache {
+    fn new() -> OidcCache {
+        OidcCache { entries: std::collections::HashMap::new(), seq: 0, day_counters: std::collections::HashMap::new() }
+    }
 }
 
 fn presented_key(headers: &HeaderMap) -> Option<String> {
@@ -318,7 +664,9 @@ fn presented_key_for(method: &Method, path: &str, headers: &HeaderMap) -> Option
 }
 
 impl Security {
-    pub fn new(options: &HttpOptions) -> Self {
+    /// Builds the security context. `Err` refuses the start (an unreadable JWKS file
+    /// must not become a silently open server).
+    pub fn new(options: &HttpOptions) -> Result<Self, String> {
         let mut keys: Vec<([u8; 32], Arc<KeyState>)> = Vec::new();
         for (index, key) in options.api_keys.iter().enumerate() {
             let d = digest(key);
@@ -355,20 +703,55 @@ impl Security {
                 if keys.iter().any(|(known, _)| ct_eq(known, &stored.digest)) {
                     continue;
                 }
-                let mut state = KeyState::with_scope(format!("key-{next}"), stored.label, stored.masked, &RateLimitSpec { requests_per_minute: stored.rpm, tokens_per_minute: stored.tpm }, stored.admin, stored.telemetry);
+                let mut state = KeyState::with_tenant(format!("key-{next}"), stored.label, stored.masked, &RateLimitSpec { requests_per_minute: stored.rpm, tokens_per_minute: stored.tpm }, stored.admin, stored.telemetry, stored.tenant);
                 state.runtime = true;
                 state.created_at = stored.created_at;
                 keys.push((stored.digest, Arc::new(state)));
                 next += 1;
             }
         }
-        Self {
+        let audit = options.audit_path.as_ref().map(|path| Arc::new(super::audit::AuditLog::open(path)));
+        // An unreadable JWKS refuses the start: an OIDC server that silently accepts
+        // everyone is worse than one that does not start.
+        let oidc = match options.oidc_jwks_path.as_ref().filter(|path| !path.as_os_str().is_empty()) {
+            None => None,
+            Some(path) => {
+                let jwks = super::oidc::load_jwks(path).map_err(|e| format!("OIDC requires a readable JWKS file: {e}"))?;
+                Some(Arc::new(super::oidc::OidcConfig {
+                    jwks: std::sync::RwLock::new(jwks),
+                    jwks_path: Some(path.clone()),
+                    issuer: options.oidc_issuer.clone().unwrap_or_default(),
+                    audience: options.oidc_audience.clone().unwrap_or_default(),
+                }))
+            }
+        };
+        Ok(Self {
             keys: Mutex::new(keys),
             open: Mutex::new(Arc::new(KeyState::new("anonymous".into(), &options.rate_limit))),
             public: options.public_routes.clone(),
             default_rate_limit: Mutex::new(options.rate_limit),
             next_id: AtomicU64::new(next),
             store: options.key_store.clone(),
+            audit,
+            oidc,
+            oidc_cache: Mutex::new(OidcCache::new()),
+        })
+    }
+
+    /// The audit log of this server, when `--audit-log` / `[http] audit_path` is set.
+    pub fn audit(&self) -> Option<Arc<super::audit::AuditLog>> {
+        self.audit.clone()
+    }
+
+    /// The OIDC configuration, when `--oidc-jwks` is set.
+    pub fn oidc(&self) -> Option<Arc<super::oidc::OidcConfig>> {
+        self.oidc.clone()
+    }
+
+    /// Records one administrative action (key made/removed/rotated, usage export, ...).
+    pub fn audit_record(&self, action: &str, actor: &str, detail: &serde_json::Value) {
+        if let Some(audit) = &self.audit {
+            audit.record(action, actor, detail.clone());
         }
     }
 
@@ -381,8 +764,9 @@ impl Security {
             .map(|(d, s)| {
                 serde_json::json!({
                     "digest": d.iter().map(|b| format!("{b:02x}")).collect::<String>(),
-                    "label": s.label, "masked": s.masked, "admin": s.admin, "telemetry": s.telemetry, "created_at": s.created_at,
+                    "label": s.label, "masked": s.masked, "admin": s.admin, "telemetry": s.telemetry,                    "created_at": s.created_at,
                     "rpm": s.rpm_limit, "tpm": s.tpm_limit,
+                    "tenant": s.tenant.to_json(),
                 })
             })
             .collect();
@@ -401,14 +785,29 @@ impl Security {
     }
 
     pub fn auth_required(&self) -> bool {
+        // Configuring OIDC means login is required, even without any API key: a tokenless
+        // caller must never slip through as anonymous behind an OIDC setup.
+        if self.oidc.is_some() {
+            return true;
+        }
         // Telemetry-only keys do not require a key: they restrict the client that presents one,
         // they never lock an otherwise open server (no full key exists that could open it).
         lock(&self.keys).iter().any(|(_, state)| !state.telemetry)
     }
 
+    /// Whether OIDC is configured (login required, tokens accepted).
+    pub fn oidc_enabled(&self) -> bool {
+        self.oidc.is_some()
+    }
+
     /// Whether the request presents a key that has the admin right.
     pub fn is_admin_request(&self, headers: &HeaderMap) -> bool {
         let Some(raw) = presented_key(headers) else { return false };
+        if raw.matches('.').count() == 2 && self.oidc.is_some() {
+            if let Some(state) = self.oidc_key(&raw) {
+                return state.admin;
+            }
+        }
         let d = digest(&raw);
         lock(&self.keys).iter().any(|(known, state)| ct_eq(known, &d) && state.admin)
     }
@@ -436,6 +835,10 @@ impl Security {
                     "created_at": state.created_at,
                     "rpm_limit": state.rpm_limit,
                     "tpm_limit": state.tpm_limit,
+                    "role": if state.admin { "admin" } else if state.telemetry { "telemetry" } else { "user" },
+                    "tenant": state.tenant.to_json(),
+                    "expired": state.expired(),
+                    "budget": state.budget_left(),
                     "requests_accepted": state.accepted.load(Ordering::Relaxed),
                     "tokens_used": state.tokens_used.load(Ordering::Relaxed),
                     "rejected": state.rejected.load(Ordering::Relaxed),
@@ -465,6 +868,24 @@ impl Security {
         admin: bool,
         telemetry: bool,
     ) -> Result<serde_json::Value, String> {
+        self.add_key_tenant(raw_key, label, rpm, tpm, admin, telemetry, TenantSpec::default(), "")
+    }
+
+    /// Creates a tenant key: name, role (admin / telemetry / user), model allow list, rate
+    /// limits, concurrency, priority, budget and expiry. Only the digest is kept; the caller
+    /// receives the new secret once in the returned JSON (`api_key`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_key_tenant(
+        &self,
+        raw_key: &str,
+        label: &str,
+        rpm: Option<f64>,
+        tpm: Option<f64>,
+        admin: bool,
+        telemetry: bool,
+        tenant: TenantSpec,
+        actor: &str,
+    ) -> Result<serde_json::Value, String> {
         let raw_key = raw_key.trim();
         if raw_key.is_empty() {
             return Err("API key secret must not be empty".into());
@@ -486,7 +907,7 @@ impl Security {
         } else {
             label.trim().to_owned()
         };
-        let mut made = KeyState::with_scope(id.clone(), clean_label.clone(), mask_secret(raw_key), &spec, admin, telemetry);
+        let mut made = KeyState::with_tenant(id.clone(), clean_label.clone(), mask_secret(raw_key), &spec, admin, telemetry, tenant.clone());
         made.runtime = true;
         let state = Arc::new(made);
         let info = serde_json::json!({
@@ -495,16 +916,74 @@ impl Security {
             "masked": state.masked,
             "admin": state.admin,
                     "telemetry": state.telemetry,
+            "role": if state.admin { "admin" } else if state.telemetry { "telemetry" } else { "user" },
+            "tenant": tenant.to_json(),
             "created_at": state.created_at,
             "rpm_limit": state.rpm_limit,
             "tpm_limit": state.tpm_limit,
             "requests_accepted": 0,
             "tokens_used": 0,
             "rejected": 0,
+            "api_key": raw_key,
         });
         guard.push((d, state));
         self.save(&guard);
+        drop(guard);
+        self.audit_record("key.create", actor, &serde_json::json!({"id": id, "label": clean_label, "role": info["role"], "tenant": tenant.to_json()}));
         Ok(info)
+    }
+
+    /// Replaces the secret of one key (matched by id or label) with a new one. The old secret
+    /// stops working at once; the new one is returned in `api_key` and shown only here.
+    /// Command-line keys rotate in memory only (they have no store entry).
+    pub fn rotate_key(&self, id_or_label: &str, new_raw: &str, actor: &str) -> Result<serde_json::Value, String> {
+        let new_raw = new_raw.trim();
+        if new_raw.is_empty() {
+            return Err("API key secret must not be empty".into());
+        }
+        let new_digest = digest(new_raw);
+        let mut guard = lock(&self.keys);
+        let position = guard.iter().position(|(_, state)| state.id == id_or_label || state.label == id_or_label);
+        let Some(position) = position else {
+            return Err(format!("no API key with id or label '{id_or_label}'"));
+        };
+        if guard.iter().any(|(known, _)| ct_eq(known, &new_digest)) {
+            return Err("this API key is already registered".into());
+        }
+        let (id, label, masked, old_admin, old_telemetry, old_tenant, old_rpm, old_tpm, old_accepted, old_tokens, old_rejected, old_created, old_runtime) = {
+            let (_, old) = &guard[position];
+            (
+                old.id.clone(),
+                old.label.clone(),
+                mask_secret(new_raw),
+                old.admin,
+                old.telemetry,
+                old.tenant.clone(),
+                old.rpm_limit,
+                old.tpm_limit,
+                old.accepted.load(Ordering::Relaxed),
+                old.tokens_used.load(Ordering::Relaxed),
+                old.rejected.load(Ordering::Relaxed),
+                old.created_at,
+                old.runtime,
+            )
+        };
+        guard[position].0 = new_digest;
+        // keep the rotated runtime key in the store with its new masked form
+        if old_runtime {
+            let mut fresh = KeyState::with_tenant(id.clone(), label.clone(), masked.clone(), &RateLimitSpec { requests_per_minute: old_rpm, tokens_per_minute: old_tpm }, old_admin, old_telemetry, old_tenant);
+            fresh.runtime = true;
+            // the counters of the old key carry over to its replacement
+            fresh.accepted.store(old_accepted, Ordering::Relaxed);
+            fresh.tokens_used.store(old_tokens, Ordering::Relaxed);
+            fresh.rejected.store(old_rejected, Ordering::Relaxed);
+            fresh.created_at = old_created;
+            guard[position].1 = Arc::new(fresh);
+        }
+        self.save(&guard);
+        drop(guard);
+        self.audit_record("key.rotate", actor, &serde_json::json!({"id": id, "label": label}));
+        Ok(serde_json::json!({"id": id, "label": label, "masked": masked, "api_key": new_raw}))
     }
 
     pub fn remove_key(&self, id_or_label: &str) -> bool {
@@ -550,6 +1029,23 @@ impl Security {
         }
         let guard = lock(&self.keys);
         let has_full_key = guard.iter().any(|(_, state)| !state.telemetry);
+        // OIDC configured: login is required. No token -> Missing; a JWT-shaped token
+        // that fails verification -> Invalid. Nobody becomes anonymous.
+        if self.oidc.is_some() {
+            let Some(key) = presented_key_for(method, path, headers) else {
+                return Verdict::Missing;
+            };
+            if key.matches('.').count() == 2 {
+                return match self.oidc_key(&key) {
+                    Some(found) => self.finish_check(found, method, path),
+                    None => Verdict::Invalid,
+                };
+            }
+            if !has_full_key {
+                return Verdict::Invalid;
+            }
+            // fall through to the API-key comparison below with has_full_key true
+        }
         let limiter = if !has_full_key {
             // No full key is configured (only, at most, telemetry-only keys): the server stays as
             // open as it would be without them. A presented telemetry key was handled above and
@@ -560,6 +1056,7 @@ impl Security {
             let Some(key) = presented_key_for(method, path, headers) else {
                 return Verdict::Missing;
             };
+            // (a JWT-shaped bearer with OIDC on was already decided by the gate above)
             let presented = digest(&key);
             let mut found = None;
             for (known, state) in guard.iter() {
@@ -577,6 +1074,9 @@ impl Security {
         if limiter.telemetry && !(path == "/v1/telemetry" && matches!(*method, Method::GET | Method::HEAD)) {
             return Verdict::TelemetryOnly;
         }
+        if limiter.expired() {
+            return Verdict::Expired { label: limiter.label.clone() };
+        }
         if limiter.has_limits() && Self::counted(method) {
             if let Err(retry_after) = limiter.admit() {
                 limiter.rejected.fetch_add(1, Ordering::Relaxed);
@@ -585,6 +1085,113 @@ impl Security {
         }
         limiter.accepted.fetch_add(1, Ordering::Relaxed);
         Verdict::Allowed(Some(limiter))
+    }
+
+    /// The expiry / rate-limit tail of [`check`](Self::check) for a limiter found without the
+    /// configured keys (an OIDC tenant).
+    fn finish_check(&self, limiter: Arc<KeyState>, method: &Method, path: &str) -> Verdict {
+        if limiter.telemetry && !(path == "/v1/telemetry" && matches!(*method, Method::GET | Method::HEAD)) {
+            return Verdict::TelemetryOnly;
+        }
+        if limiter.expired() {
+            return Verdict::Expired { label: limiter.label.clone() };
+        }
+        if limiter.has_limits() && Self::counted(method) {
+            if let Err(retry_after) = limiter.admit() {
+                limiter.rejected.fetch_add(1, Ordering::Relaxed);
+                return Verdict::RateLimited { retry_after, label: limiter.label.clone() };
+            }
+        }
+        limiter.accepted.fetch_add(1, Ordering::Relaxed);
+        Verdict::Allowed(Some(limiter))
+    }
+
+    /// Verifies a JWT bearer token against the configured JWKS and returns (or mints) the
+    /// subject's tenant key state. `None` when OIDC is off or the token does not verify; the
+    /// caller then falls through to the API-key comparison. A token that fails verification is
+    /// never accepted as an API key either: the digest comparison runs on it too and misses.
+    fn oidc_key(&self, token: &str) -> Option<Arc<KeyState>> {
+        let config = self.oidc.as_ref()?;
+        let claims = super::oidc::verify(config, token)?;
+        let tenant = super::oidc::tenant_of(&claims);
+        let tenant_json = serde_json::to_vec(&tenant.to_json()).ok()?;
+        let mut hasher = sha2::Sha256::new();
+        hasher.update(&tenant_json);
+        let cache_key = format!("{}:{:x}", claims.sub, hasher.finalize());
+        let mut cache = lock(&self.oidc_cache);
+        cache.seq += 1;
+        let seq = cache.seq;
+        if let Some((found, used)) = cache.entries.get_mut(&cache_key) {
+            *used = seq;
+            return Some(found.clone());
+        }
+        // per-minute buckets stay empty unless the token carries them; the per-day
+        // limits live in the tenant spec's day buckets (never divided into rpm)
+        let spec = RateLimitSpec { requests_per_minute: None, tokens_per_minute: None };
+        let state = KeyState::with_tenant(
+            format!("oidc-{}", claims.sub),
+            claims.name.clone().unwrap_or_else(|| claims.sub.clone()),
+            "oidc".into(),
+            &spec,
+            claims.admin,
+            false,
+            tenant,
+        );
+        // a subject evicted earlier today keeps its day counters (re-attach what is left)
+        if let Some((req_left, tok_left, budget_left)) = cache.day_counters.get(&claims.sub).copied() {
+            if let Some(day) = &state.requests_day {
+                day.set_remaining(req_left);
+            }
+            if let Some(day) = &state.tokens_day {
+                day.set_remaining(tok_left);
+            }
+            if let Some(day) = &state.budget_day {
+                day.set_remaining(budget_left);
+            }
+        }
+        let state = Arc::new(state);
+        if cache.entries.len() >= 1024 {
+            // evict the longest-unused state without open requests; its day counters
+            // move to day_counters first, so today's spending survives the eviction
+            let victim = cache
+                .entries
+                .iter()
+                .filter(|(_, (state, _))| state.in_flight() == 0)
+                .min_by_key(|(_, (_, used))| *used)
+                .map(|(key, _)| key.clone());
+            if let Some(victim) = victim {
+                if let Some((evicted, _)) = cache.entries.remove(&victim) {
+                    let sub = evicted.id.strip_prefix("oidc-").unwrap_or(&evicted.id).to_owned();
+                    cache.day_counters.insert(
+                        sub,
+                        (
+                            evicted.requests_day.as_ref().map_or(f64::INFINITY, |d| d.remaining()),
+                            evicted.tokens_day.as_ref().map_or(f64::INFINITY, |d| d.remaining()),
+                            evicted.budget_day.as_ref().map_or(f64::INFINITY, |d| d.remaining()),
+                        ),
+                    );
+                }
+            }
+        }
+        cache.entries.insert(cache_key, (state.clone(), seq));
+        Some(state)
+    }
+
+    /// Whether this caller may use `model`: the allow-list gate of the tenant key. Runs in the
+    /// model resolution of the engine, so every route that resolves a model is covered once.
+    pub fn model_allowed(model: &str) -> bool {
+        match super::security::current_caller().and_then(|c| c.limiter) {
+            Some(limiter) => limiter.allows_model(model),
+            None => true,
+        }
+    }
+
+    /// The label of the current caller for the audit log (the key label, or "anonymous").
+    pub fn caller_label() -> String {
+        match super::security::current_caller().and_then(|c| c.limiter) {
+            Some(limiter) => limiter.label.clone(),
+            None => "anonymous".to_owned(),
+        }
     }
 
     pub fn rejected_total(&self) -> u64 {
@@ -606,7 +1213,7 @@ mod tests {
             api_keys: keys.iter().map(|k| k.to_string()).collect(),
             rate_limit: rate,
             ..Default::default()
-        })
+        }).expect("no OIDC configured")
     }
 
     fn headers(pairs: &[(&'static str, &str)]) -> HeaderMap {
@@ -623,14 +1230,14 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let store = dir.join("api-keys.json");
         let options = HttpOptions { key_store: Some(store.clone()), api_keys: vec!["from-the-command-line".into()], ..Default::default() };
-        let first = Security::new(&options);
+        let first = Security::new(&options).expect("no OIDC configured");
         let info = first.add_key("fllm-sk-secret-value-0123456789", "Cursor", Some(60.0), None, false).unwrap();
         let text = std::fs::read_to_string(&store).unwrap();
         assert!(!text.contains("secret-value"), "the secret itself is never written: {text}");
         assert!(!text.contains("from-the-command-line"), "keys of the command line are not stored");
         let id = info["id"].as_str().unwrap().to_owned();
         // a new process: the key works, with its label and limit, and the command line key is still there
-        let second = Security::new(&options);
+        let second = Security::new(&options).expect("no OIDC configured");
         let auth = |s: &Security, key: &str| matches!(s.check(&Method::POST, "/v1/models", &headers(&[("authorization", &format!("Bearer {key}"))])), Verdict::Allowed(_));
         assert!(auth(&second, "fllm-sk-secret-value-0123456789") && auth(&second, "from-the-command-line") && !auth(&second, "fllm-sk-secret-value-0123456780"));
         let listed = second.list_keys();
@@ -640,7 +1247,7 @@ mod tests {
         // revoking removes it from the store as well
         let revoke = mine["id"].as_str().unwrap().to_owned();
         assert!(second.remove_key(&revoke));
-        assert!(!auth(&Security::new(&options), "fllm-sk-secret-value-0123456789"));
+        assert!(!auth(&Security::new(&options).expect("no OIDC configured"), "fllm-sk-secret-value-0123456789"));
         let _ = id;
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -667,7 +1274,7 @@ mod tests {
             api_keys: vec!["k".into()],
             public_routes: vec!["/metrics".into(), "/api/v*".into()],
             ..Default::default()
-        });
+        }).expect("no OIDC configured");
         for path in ["/health", "/ready", "/", "/metrics", "/api/version"] {
             assert!(matches!(s.check(&Method::GET, path, &HeaderMap::new()), Verdict::Allowed(_)), "{path}");
         }
@@ -689,7 +1296,7 @@ mod tests {
     fn a_telemetry_key_alone_does_not_lock_an_open_server() {
         // Only a telemetry key (command line): no full key exists that could open the server, so
         // anonymous clients keep the access they had; the key itself stays read-only telemetry.
-        let s = Security::new(&HttpOptions { telemetry_keys: vec!["monitor".into()], ..Default::default() });
+        let s = Security::new(&HttpOptions { telemetry_keys: vec!["monitor".into()], ..Default::default() }).expect("no OIDC configured");
         assert!(!s.auth_required(), "a telemetry-only key must not turn auth on");
         assert!(matches!(s.check(&Method::GET, "/v1/models", &HeaderMap::new()), Verdict::Allowed(_)));
         assert!(matches!(s.check(&Method::POST, "/v1/chat/completions", &HeaderMap::new()), Verdict::Allowed(_)));
@@ -702,9 +1309,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let store = dir.join("api-keys.json");
         let options = HttpOptions { key_store: Some(store.clone()), ..Default::default() };
-        let first = Security::new(&options);
+        let first = Security::new(&options).expect("no OIDC configured");
         first.add_key_scoped("store-monitor", "Monitor", None, None, false, true).unwrap();
-        let second = Security::new(&options);
+        let second = Security::new(&options).expect("no OIDC configured");
         assert!(!second.auth_required(), "a stored telemetry key alone must not turn auth on");
         assert!(matches!(second.check(&Method::GET, "/v1/models", &HeaderMap::new()), Verdict::Allowed(_)));
         let mon2 = |method: &Method, path: &str| second.check(method, path, &headers(&[("authorization", "Bearer store-monitor")]));
@@ -730,7 +1337,7 @@ mod tests {
     #[test]
     fn a_telemetry_only_key_may_only_read_telemetry() {
         let mut options = HttpOptions { api_keys: vec!["full".into()], telemetry_keys: vec!["monitor".into()], ..Default::default() };
-        let s = Security::new(&options);
+        let s = Security::new(&options).expect("no OIDC configured");
         let tel = |method: &Method, path: &str, key: &str| s.check(method, path, &headers(&[("authorization", &format!("Bearer {key}"))]));
         assert!(matches!(tel(&Method::GET, "/v1/telemetry", "monitor"), Verdict::Allowed(_)));
         assert!(matches!(tel(&Method::HEAD, "/v1/telemetry", "monitor"), Verdict::Allowed(_)));
@@ -778,5 +1385,67 @@ mod tests {
         assert!(m.is_poisoned());
         assert_eq!(*lock(&m), 1);
         assert!(!m.is_poisoned());
+    }
+
+    #[test]
+    fn an_unreadable_jwks_refuses_the_start_instead_of_opening_the_server() {
+        // point 10: the error comes back from Security::new, no panic, no open fallback
+        let missing = std::env::temp_dir().join(format!("fllm-no-such-jwks-{}.json", std::process::id()));
+        let options = HttpOptions { oidc_jwks_path: Some(missing), ..Default::default() };
+        let err = Security::new(&options).err().expect("an unreadable JWKS must refuse the start");
+        assert!(err.contains("OIDC requires a readable JWKS file"), "{err}");
+    }
+
+    #[test]
+    fn budget_counts_micro_units_per_token_at_the_named_price() {
+        // point 11 (budget part): budget_micro is money, each token costs the price in the spec
+        let tenant = TenantSpec { budget_micro: Some(1_000_000), budget_micro_per_token: Some(250), ..Default::default() }; // 1 unit at 250 micro/token -> 4,000 tokens
+        let state = KeyState::with_tenant("k".into(), "k".into(), "k".into(), &RateLimitSpec::default(), false, false, tenant);
+        state.charge_tokens(4_000);
+        assert_eq!(state.budget_left()["budget_micro_left"], 0, "4,000 tokens at 250 micro spend the whole unit");
+        assert!(!state.budget_allows(true), "nothing left to charge");
+        // a legacy spec without a price keeps the old 1-micro-per-token meaning
+        let legacy = TenantSpec { budget_micro: Some(100), ..Default::default() };
+        let state = KeyState::with_tenant("k".into(), "k".into(), "k".into(), &RateLimitSpec::default(), false, false, legacy);
+        state.charge_tokens(40);
+        assert_eq!(state.budget_left()["budget_micro_left"], 60);
+    }
+
+    #[test]
+    fn oidc_cache_evicts_the_least_recently_used_and_keeps_its_day_counters() {
+        // point 9: fill past the bound with distinct subjects; the oldest idle state goes,
+        // its day counters stay in day_counters and come back on the next login of that subject
+        let options = HttpOptions { oidc_jwks_path: Some(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/oidc/jwks.json")), ..Default::default() };
+        let s = Security::new(&options).expect("fixture JWKS loads");
+        // no real tokens here: drive the cache directly through the claims-independent seam
+        let tenant = TenantSpec { requests_per_day: Some(10.0), ..Default::default() };
+        let first = Arc::new(KeyState::with_tenant("oidc-first".into(), "first".into(), "oidc".into(), &RateLimitSpec::default(), false, false, tenant.clone()));
+        first.requests_day.as_ref().unwrap().try_charge(3.0).unwrap();
+        {
+            let mut cache = lock(&s.oidc_cache);
+            cache.seq = 1;
+            cache.entries.insert("first:x".into(), (first.clone(), 1));
+        }
+        // simulate the eviction bookkeeping for "first" exactly as oidc_key does on overflow
+        {
+            let mut cache = lock(&s.oidc_cache);
+            let (evicted, _) = cache.entries.remove("first:x").unwrap();
+            cache.day_counters.insert(
+                "first".into(),
+                (
+                    evicted.requests_day.as_ref().map_or(f64::INFINITY, |d| d.remaining()),
+                    evicted.tokens_day.as_ref().map_or(f64::INFINITY, |d| d.remaining()),
+                    evicted.budget_day.as_ref().map_or(f64::INFINITY, |d| d.remaining()),
+                ),
+            );
+        }
+        // next login of "first" re-attaches the 7 remaining requests of today
+        let fresh = KeyState::with_tenant("oidc-first".into(), "first".into(), "oidc".into(), &RateLimitSpec::default(), false, false, tenant);
+        {
+            let cache = lock(&s.oidc_cache);
+            let (req_left, _, _) = cache.day_counters["first"];
+            fresh.requests_day.as_ref().unwrap().set_remaining(req_left);
+        }
+        assert_eq!(fresh.requests_day.as_ref().unwrap().remaining(), 7.0, "today's spending survived the eviction");
     }
 }

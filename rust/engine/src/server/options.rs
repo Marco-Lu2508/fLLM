@@ -53,6 +53,8 @@ pub struct HttpOptions {
     pub shutdown_grace: Duration,
     pub tls_cert: Option<PathBuf>,
     pub tls_key: Option<PathBuf>,
+    /// `--tls-ca`: CA file; with it, clients must present a certificate (mTLS, see `server::tls`).
+    pub tls_ca: Option<PathBuf>,
     pub allow_remote_images: bool,
     pub access_log: bool,
     pub metrics_style: MetricsStyle,
@@ -60,6 +62,9 @@ pub struct HttpOptions {
     pub log_format: LogFormat,
     /// Admission limit: requests that may wait for a free sequence slot. `None`: 8 times `--max-seqs`.
     pub max_queue: Option<usize>,
+    /// How long a request may wait in the fair tenant queue before it is refused
+    /// with 429 (`--queue-timeout`; 0 = wait without a bound).
+    pub queue_timeout: Duration,
     /// Further names (besides the served model name) a request may use in its `model` field; `*` matches any suffix.
     pub model_aliases: Vec<String>,
     /// Maximum number of models concurrently marked loaded in the multi-model registry (`--max-loaded-models`).
@@ -80,6 +85,19 @@ pub struct HttpOptions {
     pub realtime_write_timeout: Duration,
     /// Keys that may only read `GET /v1/telemetry` (`--telemetry-key`); kept apart from the full keys.
     pub telemetry_keys: Vec<String>,
+    /// Append-only usage file (`--usage-log PATH`); `None`: no usage records.
+    pub usage_log: Option<PathBuf>,
+    /// Keep the prompt text in usage records (off by default; never exported).
+    pub usage_include_prompt: bool,
+    /// Append-only audit log of administrative actions (`--audit-log PATH`).
+    pub audit_path: Option<PathBuf>,
+    /// OIDC/JWT login: JWKS file, issuer and audience (`--oidc-jwks FILE`).
+    pub oidc_jwks_path: Option<PathBuf>,
+    pub oidc_issuer: Option<String>,
+    pub oidc_audience: Option<String>,
+    /// Second listener for the admin routes (`--admin-port N`): `/admin/*` and the usage and
+    /// audit reads live there alone. 0 = same listener as everything else.
+    pub admin_port: u16,
 }
 
 impl Default for HttpOptions {
@@ -99,12 +117,14 @@ impl Default for HttpOptions {
             shutdown_grace: Duration::from_secs(30),
             tls_cert: None,
             tls_key: None,
+            tls_ca: None,
             allow_remote_images: false,
             access_log: false,
             metrics_style: MetricsStyle::Both,
             log_level: None,
             log_format: LogFormat::Text,
             max_queue: None,
+            queue_timeout: Duration::from_secs(120),
             model_aliases: Vec::new(),
             max_loaded_models: 4,
             model_memory_budget_bytes: None,
@@ -115,6 +135,13 @@ impl Default for HttpOptions {
             realtime_idle_timeout: Duration::from_secs(300),
             realtime_write_timeout: Duration::from_secs(10),
             telemetry_keys: Vec::new(),
+            usage_log: None,
+            usage_include_prompt: false,
+            audit_path: None,
+            oidc_jwks_path: None,
+            oidc_issuer: None,
+            oidc_audience: None,
+            admin_port: 0,
         }
     }
 }
@@ -423,6 +450,16 @@ impl HttpOptions {
                 }
                 "tls_cert" => self.tls_cert = (!val.is_empty()).then(|| PathBuf::from(&val)),
                 "tls_key" => self.tls_key = (!val.is_empty()).then(|| PathBuf::from(&val)),
+                "tls_ca" => self.tls_ca = (!val.is_empty()).then(|| PathBuf::from(&val)),
+                "usage_log" => self.usage_log = (!val.is_empty()).then(|| PathBuf::from(&val)),
+                "usage_include_prompt" => self.usage_include_prompt = parse_bool("usage_include_prompt", &val)?,
+                "audit_path" | "audit_log" => self.audit_path = (!val.is_empty()).then(|| PathBuf::from(&val)),
+                "oidc_jwks" | "oidc_jwks_path" => self.oidc_jwks_path = (!val.is_empty()).then(|| PathBuf::from(&val)),
+                "oidc_issuer" => self.oidc_issuer = (!val.is_empty()).then(|| val.to_owned()),
+                "oidc_audience" => self.oidc_audience = (!val.is_empty()).then(|| val.to_owned()),
+                "admin_port" => {
+                    self.admin_port = val.parse().ok().filter(|n| (0u32..=65535).contains(&u32::from(*n))).ok_or("admin_port must be a port number (0 = off)")?;
+                }
                 "allow_remote_images" => self.allow_remote_images = parse_bool("allow_remote_images", &val)?,
                 "access_log" => self.access_log = parse_bool("access_log", &val)?,
                 "max_queue" => {
@@ -431,6 +468,7 @@ impl HttpOptions {
                             .map_err(|_| "max_queue must be a non-negative integer".to_owned())?,
                     );
                 }
+                "queue_timeout" => self.queue_timeout = duration("--queue-timeout", &val)?,
                 "model_alias" | "model_aliases" => {
                     self.model_aliases.extend(parse_toml_list(raw_val));
                 }
@@ -544,6 +582,20 @@ impl HttpOptions {
             }
             "--tls-cert" => self.tls_cert = Some(PathBuf::from(value(index)?)),
             "--tls-key" => self.tls_key = Some(PathBuf::from(value(index)?)),
+            "--tls-ca" => self.tls_ca = Some(PathBuf::from(value(index)?)),
+            "--usage-log" => self.usage_log = Some(PathBuf::from(value(index)?)),
+            "--usage-include-prompt" => self.usage_include_prompt = true,
+            "--audit-log" => self.audit_path = Some(PathBuf::from(value(index)?)),
+            "--oidc-jwks" => self.oidc_jwks_path = Some(PathBuf::from(value(index)?)),
+            "--oidc-issuer" => self.oidc_issuer = Some(value(index)?),
+            "--oidc-audience" => self.oidc_audience = Some(value(index)?),
+            "--admin-port" => {
+                self.admin_port = value(index)?
+                    .parse()
+                    .ok()
+                    .filter(|n| (0u32..=65535).contains(&u32::from(*n)))
+                    .ok_or("--admin-port must be a port number (0 = off)")?
+            }
             "--allow-remote-images" => self.allow_remote_images = true,
             "--access-log" => self.access_log = true,
             "--max-queue" => {
@@ -553,6 +605,7 @@ impl HttpOptions {
                         .map_err(|_| "--max-queue must be a non-negative integer".to_owned())?,
                 )
             }
+            "--queue-timeout" => self.queue_timeout = duration(&flag, &value(index)?)?,
             "--model-alias" => {
                 let alias = value(index)?;
                 self.model_aliases
@@ -631,6 +684,49 @@ impl HttpOptions {
                     .collect();
             }
         }
+        if self.usage_log.is_none() {
+            if let Ok(path) = std::env::var("FLLM_USAGE_LOG") {
+                let path = path.trim();
+                if !path.is_empty() {
+                    self.usage_log = Some(PathBuf::from(path));
+                }
+            }
+        }
+        if std::env::var("FLLM_USAGE_INCLUDE_PROMPT").is_ok_and(|v| matches!(v.trim(), "1" | "true" | "yes")) {
+            self.usage_include_prompt = true;
+        }
+        if self.audit_path.is_none() {
+            if let Ok(path) = std::env::var("FLLM_AUDIT_LOG") {
+                let path = path.trim();
+                if !path.is_empty() {
+                    self.audit_path = Some(PathBuf::from(path));
+                }
+            }
+        }
+        if self.oidc_jwks_path.is_none() {
+            if let Ok(path) = std::env::var("FLLM_OIDC_JWKS") {
+                let path = path.trim();
+                if !path.is_empty() {
+                    self.oidc_jwks_path = Some(PathBuf::from(path));
+                }
+            }
+        }
+        if self.oidc_issuer.is_none() {
+            if let Ok(issuer) = std::env::var("FLLM_OIDC_ISSUER") {
+                let issuer = issuer.trim();
+                if !issuer.is_empty() {
+                    self.oidc_issuer = Some(issuer.to_owned());
+                }
+            }
+        }
+        if self.oidc_audience.is_none() {
+            if let Ok(audience) = std::env::var("FLLM_OIDC_AUDIENCE") {
+                let audience = audience.trim();
+                if !audience.is_empty() {
+                    self.oidc_audience = Some(audience.to_owned());
+                }
+            }
+        }
         if let Ok(raw) = std::env::var("FLLM_MAX_LOADED_MODELS") {
             if let Ok(n) = raw.trim().parse::<usize>() {
                 if n > 0 {
@@ -653,7 +749,12 @@ impl HttpOptions {
             return Err("--tls-cert and --tls-key must be given together".into());
         }
         if let (Some(cert), Some(key)) = (&self.tls_cert, &self.tls_key) {
-            super::tls::acceptor(cert, key)?;
+            super::tls::acceptor_with_ca(cert, key, self.tls_ca.as_deref())?;
+        }
+        // the JWKS file must parse at start, so a typo refuses the start instead of silently
+        // turning every JWT login into a refusal later
+        if let Some(path) = &self.oidc_jwks_path {
+            super::oidc::load_jwks(path)?;
         }
         Ok(())
     }

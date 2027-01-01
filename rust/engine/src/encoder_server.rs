@@ -1226,7 +1226,7 @@ pub fn serve(model: BertEncoder, config: ServerConfig) -> Result<(), String> {
         limits,
         jobs,
     });
-    let context = crate::server::http::HttpContext::new(config.http.clone());
+    let context = crate::server::http::HttpContext::new(config.http.clone())?;
     let ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let ready_flag = ready.clone();
     let app = Router::new()

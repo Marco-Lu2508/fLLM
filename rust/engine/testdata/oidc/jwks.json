@@ -1,0 +1,12 @@
+{
+  "keys": [
+    {
+      "kty": "RSA",
+      "kid": "test-2048",
+      "n": "iz58M328HvHECSb69vRMJK7bJ8DBFcfc3wbAV_1qO-nN6fK7Diz_dICP3t2yL4ROUEUEKmg67rE6kpzNm5plGDKF2NgtvA0CHNpkesJe6UUo74nX3ky-sAsRAgRAKRIGFqSP8Uy78iA7Mg3ES_btUKc35Ytn2-x6eJU3fa7dtduHiAcwfq-SCiUSFF1LPfKFQQnA0J7DxKvi1TiEkkgAc9X3y_IRsI1_Z3BfPTPDx0Pcz19XR4KhVX-XJ71rR20JVWn5uWM_K8cwpEn6tXP2GU2eOMxsLEbGEqJzdQDBY6iDHONStzQjxMI2x7lnAr_Js2XZkA1GFplpxDqFRdq-Ow",
+      "e": "AQAB",
+      "alg": "RS256",
+      "use": "sig"
+    }
+  ]
+}

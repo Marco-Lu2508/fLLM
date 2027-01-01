@@ -924,6 +924,7 @@ dependencies = [
  "rcgen",
  "regex",
  "reqwest",
+ "ring",
  "rustls",
  "serde_json",
  "sha2",

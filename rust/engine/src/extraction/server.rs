@@ -510,7 +510,7 @@ pub(super) fn serve_until(queue: Arc<ModelQueue>, model: ExtractionModel, config
         queue: queue.clone(),
         context,
     });
-    let http_context = crate::server::http::HttpContext::new(config.http.clone());
+    let http_context = crate::server::http::HttpContext::new(config.http.clone())?;
     let ready = Arc::new(AtomicBool::new(false));
     let ready_flag = ready.clone();
     let app = Router::new()

@@ -99,6 +99,8 @@ pub mod tts;
 pub mod runtime;
 pub mod scheduler;
 pub mod server;
+/// The prefix-aware router in front of several servers (`fllm-router` binary).
+pub mod router;
 pub mod recipes;
 pub mod parquet_rows;
 pub mod recipes_cli;
