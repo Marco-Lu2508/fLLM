@@ -72,6 +72,7 @@ cat > "$APP/Contents/Info.plist" <<EOF
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>LSMinimumSystemVersion</key><string>13.0</string>
   <key>NSHighResolutionCapable</key><true/>
+  <key>NSMicrophoneUsageDescription</key><string>fLLM uses the microphone for dictation and the live conversation with your own server; the sound is sent to that server only.</string>
 </dict>
 </plist>
 EOF
@@ -99,6 +100,19 @@ the Open Anyway step.
 The app starts its server (fllm-rs, inside the app) by itself when no
 server answers, also when started from the Finder. Your chats and
 settings stay in the app's data folder.
+EOF
+# The hardened-runtime entitlement for the microphone (only used when the
+# bundle is signed with the hardened runtime; the ad-hoc sign below needs
+# no entitlements file, but a signed build must carry this or macOS ends
+# the program when the microphone is opened).
+cat > "$APP/Contents/entitlements.plist" <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>com.apple.security.device.audio-input</key><true/>
+</dict>
+</plist>
 EOF
 # ad-hoc sign the whole bundle (keeps it intact and verifiable; no identity,
 # no notarization) and verify, so a changed bundle is not reported damaged

@@ -128,6 +128,7 @@ fn router(context: Arc<http::HttpContext>) -> Router {
     Router::new()
         .route("/", get(|headers: axum::http::HeaderMap| async move { crate::webui::page(false, &headers) }))
         .route("/studio/runner.js", get(|| async { crate::webui::runner() }))
+        .route("/studio/voice-worklet.js", get(|| async { crate::webui::voice_worklet() }))
         .route("/studio/catalogue/{lang}", get(|axum::extract::Path(lang): axum::extract::Path<String>| async move { crate::webui::catalogue_response(lang.strip_suffix(".json").unwrap_or(&lang)) }))
         .route("/health", get(|| async { Json(json!({"status": "ok"})) }))
         .route("/ready", get(|| async { Json(json!({"status": "ok"})) }))

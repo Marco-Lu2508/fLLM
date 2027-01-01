@@ -202,7 +202,7 @@ jobs:
           # the small runtime libraries the AppImage bundles (the script
           # fails without them, naming each); the runner image lacks three
           sudo apt-get update -qq
-          sudo apt-get install -y -qq libxkbcommon0 libxkbcommon-x11-0 libxcursor1 libxfixes3 libxi6 libxrandr2 libxinerama1 libxrender1 libxcb-xkb1 libxcb-cursor0 libwayland-cursor0 libwayland-egl1 >/dev/null
+          sudo apt-get install -y -qq libxkbcommon0 libxkbcommon-x11-0 libxcursor1 libxfixes3 libxi6 libxrandr2 libxinerama1 libxrender1 libxcb-xkb1 libxcb-cursor0 libwayland-cursor0 libwayland-egl1 libasound2-dev >/dev/null
           version="${TAG#v}"
           mkdir -p dist-installers
           ./packaging/build-linux-installers.sh fllm-desktop "$version" dist-installers

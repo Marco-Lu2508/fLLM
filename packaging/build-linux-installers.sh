@@ -22,6 +22,9 @@
 #   libX11.so.6, libXext.so.6, libXcursor.so.1, libXfixes.so.3, libXi.so.6,
 #   libXrandr.so.2, libXinerama.so.1, libXrender.so.1 (x11-dl)
 #   libwayland-client.so.0, libwayland-cursor.so.0, libwayland-egl.so.1
+#   libasound.so.2 (cpal of the desktop app's voice features; also in the
+#   deb's Depends as libasound2t64, and bundled here because a desktop
+#   without ALSA must still start the app)
 # The deb names the Debian package of every one in Depends. The AppImage
 # carries the small ones a desktop may lack (the xkb pair, libXcursor, libXi,
 # the xcb xkb and cursor pieces) in usr/lib, found through AppRun's
@@ -54,7 +57,7 @@ mkdir -p "$APPDIR/usr/bin" "$APPDIR/usr/lib" "$APPDIR/usr/share/icons/hicolor/25
 # libXdmcp and libffi -- part of what a bare desktop has, and in the deb's
 # Depends below; the graphics drivers stay unbundled on purpose.)
 missing=""
-for lib in libxkbcommon.so.0 libxkbcommon-x11.so.0 libXcursor.so.1 libXfixes.so.3 libXi.so.6 libXrandr.so.2 libXinerama.so.1 libXrender.so.1 libxcb-xkb.so.1 libxcb-cursor.so.0 libwayland-cursor.so.0 libwayland-egl.so.1; do
+for lib in libxkbcommon.so.0 libxkbcommon-x11.so.0 libXcursor.so.1 libXfixes.so.3 libXi.so.6 libXrandr.so.2 libXinerama.so.1 libXrender.so.1 libxcb-xkb.so.1 libxcb-cursor.so.0 libwayland-cursor.so.0 libwayland-egl.so.1 libasound.so.2; do
   found=""
   for d in /usr/lib/x86_64-linux-gnu /lib/x86_64-linux-gnu /usr/lib /lib ${EXTRA_LIB_DIRS:-}; do
     if [ -e "$d/$lib" ]; then found="$d/$lib"; break; fi
@@ -140,7 +143,7 @@ Version: $DEB_VERSION
 Section: utils
 Priority: optional
 Architecture: amd64
-Depends: libc6 (>= 2.39), libvulkan1, libx11-6, libxext6, libxcursor1, libxfixes3, libxi6, libxrandr2, libxinerama1, libxrender1, libxkbcommon0, libxkbcommon-x11-0, libxcb-xkb1, libwayland-client0, libwayland-cursor0, libwayland-egl1, libegl1, libgl1, libgbm1, desktop-file-utils
+Depends: libc6 (>= 2.39), libasound2t64, libvulkan1, libx11-6, libxext6, libxcursor1, libxfixes3, libxi6, libxrandr2, libxinerama1, libxrender1, libxkbcommon0, libxkbcommon-x11-0, libxcb-xkb1, libwayland-client0, libwayland-cursor0, libwayland-egl1, libegl1, libgl1, libgbm1, desktop-file-utils
 Maintainer: Marco Lutz <marco.lutz09@gmail.com>
 Description: fLLM desktop app (native, no web view)
  The desktop app with its server: start fllm-app; when no server answers it

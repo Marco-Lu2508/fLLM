@@ -27,6 +27,24 @@ fn rec(role: Role, content: &str) -> Record {
     }
 }
 
+/// A computer without microphone and speaker: the tests never open the real ones.
+pub struct NoDevices;
+
+impl fllm_app::voice::Devices for NoDevices {
+    fn inputs(&self) -> Vec<fllm_app::voice::DeviceInfo> {
+        Vec::new()
+    }
+    fn outputs(&self) -> Vec<fllm_app::voice::DeviceInfo> {
+        Vec::new()
+    }
+    fn capture(&self, _: &str, _: std::sync::mpsc::Sender<fllm_app::voice::CaptureEvent>) -> Result<fllm_app::voice::CaptureHandle, String> {
+        Err("no input device was found".into())
+    }
+    fn play(&self, _: &str, _: fllm_app::voice::StreamShape) -> Result<fllm_app::voice::PlayerHandle, String> {
+        Err("no output device was found".into())
+    }
+}
+
 fn app_with(store: Store) -> (App, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("chats.json");
@@ -304,6 +322,13 @@ fn the_system_answer_reaches_the_settings_and_asks_once() {
 #[test]
 fn the_view_data_of_the_cards_says_what_this_computer_has() {
     let view = VoiceView {
+        inputs: &[],
+        outputs: &[],
+        asr_loaded: false,
+        tts_loaded: false,
+        server_voices: &[],
+        load_note: None,
+        loading_role: None,
         voices: &["Fred".to_string()],
         can_notify: false,
     };
@@ -312,4 +337,113 @@ fn the_view_data_of_the_cards_says_what_this_computer_has() {
     let empty = VoiceView::default();
     assert!(empty.voices.is_empty());
     assert!(!empty.can_notify);
+}
+
+fn model_with_speech(asr: bool, tts: bool, voices: &[&str]) -> ModelInfo {
+    let mut m = ModelInfo::new("m", 4096);
+    m.speech.asr_loaded = asr;
+    m.speech.tts_loaded = tts;
+    m.speech.voices = voices.iter().map(|s| s.to_string()).collect();
+    m
+}
+
+/// Dictation lands in the composer; without a loaded recogniser the
+/// button says why and offers the load instead of opening anything.
+#[test]
+fn dictation_lands_in_the_composer_and_the_missing_recogniser_is_offered() {
+    let (mut app, _dir) = app_with(store_with_answer());
+    // no recogniser: the toggle refuses with the offer text
+    let _ = app.update(Message::DictateToggle);
+    assert!(!app.composer_text().contains("Hallo Welt"), "nothing was dictated");
+    assert!(
+        app.toast().map(|t| t.contains("No recogniser is loaded")).unwrap_or(false),
+        "the offer is said: {:?}",
+        app.toast()
+    );
+    // with a recogniser: recognised text goes into the box
+    let _ = app.update(Message::Connected(Ok(model_with_speech(true, false, &[]))));
+    let _ = app.update(Message::DictationText(0, Ok("Hallo Welt".into())));
+    assert_eq!(app.composer_text(), "Hallo Welt");
+    let _ = app.update(Message::DictationText(1, Ok("second part".into())));
+    assert_eq!(app.composer_text(), "Hallo Welt second part", "a second dictation joins with a space");
+    // point 4: pieces answer in parallel and can arrive out of order;
+    // a later piece is held until its predecessor lands
+    let _ = app.update(Message::DictationText(3, Ok("fourth".into())));
+    assert_eq!(app.composer_text(), "Hallo Welt second part", "piece 3 waits for piece 2");
+    let _ = app.update(Message::DictationText(2, Ok("third".into())));
+    assert_eq!(app.composer_text(), "Hallo Welt second part third fourth", "speech order, not arrival order");
+    // a failed recognition is a message, the box stays
+    let _ = app.update(Message::DictationText(4, Err("no recogniser".into())));
+    assert!(app.composer_text().contains("Hallo Welt"));
+    assert!(app.toast().is_some());
+}
+
+/// Reading aloud with the server voice chosen but not loaded refuses with
+/// the offer; the computer voice runs only when chosen.
+#[test]
+fn reading_aloud_refuses_without_a_voice_until_one_is_chosen() {
+    let (mut app, _dir) = app_with(store_with_answer());
+    // server is the default source, no voice loaded: refused, not silent system voice
+    let err = app.read_aloud("Ein Test.").expect_err("refused without a voice");
+    assert!(err.contains("No voice is loaded"), "{err}");
+    // no speech model offers are named with size and memory
+    let (name, repo, size, mem) = app.speech_offer("asr").expect("the recogniser offer");
+    assert_eq!(name, "qwen3-asr:0.6b");
+    assert!(repo.contains("Qwen3-ASR"));
+    assert!(size > 1_000_000_000 && mem > size, "size and memory are named: {size} {mem}");
+    let (name2, _, size2, mem2) = app.speech_offer("tts").expect("the voice offer");
+    assert_eq!(name2, "qwen3-tts:0.6b");
+    assert!(size2 > 2_000_000_000 && mem2 > size2);
+    assert!(app.speech_offer("nope").is_none(), "an unknown role has no offer");
+}
+
+/// The live page draws its state, transcript, mute and text box; a socket
+/// event stream grows the transcript and closing saves a normal chat.
+#[test]
+fn the_live_page_shows_state_transcript_and_saves_a_normal_chat() {
+    let (mut app, _dir) = app_with(store_with_answer());
+    let _ = app.update(Message::Connected(Ok(model_with_speech(true, true, &["serena"]))));
+    app.voice_state_mut().set_devices(std::sync::Arc::new(NoDevices));
+    let _ = app.update(Message::LiveOpen);
+    assert_eq!(app.page(), View::Live, "the live page is open");
+    // without a device the page is open and says why
+    assert_eq!(app.voice_state().live_state, fllm_app::voice::live::LiveState::Ended);
+    assert!(app.toast().is_some(), "the reason is shown");
+    {
+        let mut ui = sim(&app);
+        ui.find("Live conversation").expect("the page title");
+        ui.find("Mute").expect("the mute button");
+        ui.find("End conversation").expect("the end button");
+        ui.find("Send").expect("the text send button");
+        save_png(&app, "live-conversation");
+    }
+    use fllm_app::voice::live::LiveEvent;
+    let _ = app.update(Message::LiveEvent(LiveEvent::UserFinal("Hallo".into())));
+    let _ = app.update(Message::LiveEvent(LiveEvent::AssistantText("Welt".into())));
+    let _ = app.update(Message::LiveEvent(LiveEvent::AssistantFinal("Welt".into())));
+    {
+        let mut ui = sim(&app);
+        ui.find("Send").expect("the page still draws");
+    }
+    let _ = app.update(Message::LiveClose);
+    assert_eq!(app.page(), View::Chat);
+    // the conversation is a normal chat now
+    let texts: Vec<String> = (0..app.message_count())
+        .filter_map(|i| app.message_text(i).map(str::to_string))
+        .collect();
+    assert!(texts.iter().any(|t| t == "Hallo"), "the user's turn is saved: {texts:?}");
+    assert!(texts.iter().any(|t| t == "Welt"), "the answer is saved: {texts:?}");
+}
+
+/// The pause and stop of a reading run are buttons, and the shortcut for
+/// dictation exists in the list the overview draws.
+#[test]
+fn the_shortcuts_cover_dictation_and_the_live_page() {
+    use fllm_app::shortcuts::SHORTCUTS;
+    assert!(SHORTCUTS.iter().any(|s| s.id == "dictate"), "dictation has a shortcut");
+    assert!(SHORTCUTS.iter().any(|s| s.id == "liveConversation"), "the live page has a shortcut");
+    assert!(
+        SHORTCUTS.iter().all(|s| s.id != "openLive"),
+        "the id is the one the dispatcher matches"
+    );
 }

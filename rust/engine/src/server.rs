@@ -15,6 +15,57 @@ use axum::{
 mod api;
 pub use api::serve_speech_only;
 
+/// The report pipe a probed voice-load replacement writes its verdict
+/// to (`FLLM_REPLACEMENT_REPORT_FD`): a raw fd inherited from the
+/// spawner. One line: `loaded --tts-model` / `loaded --asr-model` once
+/// the speech model is loaded beside the old server (before the bind),
+/// or `failed <reason>` when the load itself fails. Best effort: a
+/// missing or broken pipe never fails a start.
+pub fn replacement_report(line: &str) {
+    use std::io::Write;
+    // Portable path (Windows, macOS, Linux): the spawner handed this
+    // process its stdout as a pipe; the verdict is one line on it,
+    // flushed at once. Nothing else may write to stdout in this mode;
+    // ordinary prints are scanned past by the reader.
+    if std::env::var("FLLM_REPLACEMENT_REPORT_STDOUT").is_ok_and(|v| v == "1") {
+        let mut out = std::io::stdout().lock();
+        let _ = writeln!(out, "{line}");
+        let _ = out.flush();
+        return;
+    }
+    // Legacy inherited-fd path (unix spanners that still pass one):
+    // kept for compatibility, never used by the current spawner.
+    let Some(fd) = std::env::var("FLLM_REPLACEMENT_REPORT_FD").ok().and_then(|v| v.trim().parse::<i32>().ok()) else { return };
+    if fd < 0 { return; }
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::FromRawFd;
+        // SAFETY: fd is inherited from our spawner on purpose for this
+        // one write; we never close it (closing stays the spawner's).
+        let mut file = std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(fd) });
+        let _ = writeln!(file, "{line}");
+        let _ = file.flush();
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (fd, line);
+    }
+}
+
+/// The speech flags this process was started with, one verdict line for
+/// the report pipe: `loaded --asr-model` / `loaded --tts-model` for
+/// every speech flag present (one line each), which is exactly what
+/// the spawner's probe checks for. (The speech-only TTS server has no
+/// such flag; `serve_speech_only` reports itself.)
+fn report_loaded_flags() {
+    for flag in ["--asr-model", "--tts-model"] {
+        let present = std::env::args().any(|a| a == flag || a.starts_with(&format!("{flag}=")));
+        if present {
+            replacement_report(&format!("loaded {flag}"));
+        }
+    }
+}
+
 /// Realtime voice plug-in surface for future recogniser/voice implementations.
 pub use api::realtime::{SpecStats, VoiceFactory, VoiceImpl, VoiceRegistry, VoiceWorker, WorkerSink};
 pub(crate) mod audit;
@@ -1019,6 +1070,7 @@ fn build(runtime: &InferenceRuntime, tokenizer: TokenizerBundle, config: ServerC
     let router = Router::new()
         .route("/", get(webui).head(api::ollama_extra::head_root))
         .route("/studio/runner.js", get(|| async { crate::webui::runner() }))
+        .route("/studio/voice-worklet.js", get(|| async { crate::webui::voice_worklet() }))
         .route("/studio/catalogue/{lang}", get(catalogue))
         .route("/health", get({
             let st = state.clone();
@@ -1069,6 +1121,7 @@ fn build(runtime: &InferenceRuntime, tokenizer: TokenizerBundle, config: ServerC
         .route("/api/studio/hf-files", get(api::studio::hf_files))
         .route("/api/studio/models/pull", post(api::studio::pull_model))
         .route("/api/studio/models/load", post(api::studio::load_model))
+        .route("/api/studio/voice/load", post(api::studio::load_voice))
         .route("/api/studio/models/search", get(api::studio::search_models))
         .route("/api/studio/models/progress", get(api::studio::model_progress))
         .route("/api/studio/models/cache", delete(api::studio::delete_cached_model))
@@ -1363,6 +1416,11 @@ pub fn serve(
     };
     let Built { state, router, worker_rx, metrics, jump_forward } = build(&runtime, tokenizer, config, asr_state.clone())?;
     runtime.set_jump_forward(jump_forward);
+    // Probed voice load: the speech model is loaded beside the old
+    // server now (before the bind the old server still holds). Report
+    // it over the pipe so the old server can exit and free the port;
+    // a failed load never reaches here (build/startup aborts first).
+    report_loaded_flags();
     // Realtime speech input: the sidecar when there is one, else the main model when it is a
     // recogniser itself.
     if let Some(engine) = state.asr_engine_state() {
@@ -1409,14 +1467,32 @@ pub fn serve(
                 let listener = loop {
                     match tokio::net::TcpListener::bind(address).await {
                         Ok(listener) => break listener,
-                        Err(_) if patient && waiting_since.elapsed() < std::time::Duration::from_secs(90) => {
+                        // a probed replacement loads beside the old server and
+                        // binds only after it exits, which happens inside the
+                        // probe window: outwait that window (120 s + margin)
+                        Err(_) if patient && waiting_since.elapsed() < std::time::Duration::from_secs(180) => {
                             tokio::time::sleep(std::time::Duration::from_millis(250)).await;
                         }
                         Err(e) => return Err(format!("cannot bind HTTP listener: {e}")),
                     }
                 };
-                println!("{}", crate::version::long_version());
-                println!("fllm-rs listening on http{}://{address}", if tls { "s" } else { "" });
+                // A voice-load replacement announces itself ONLY now that
+                // it is bound and serving: the old server waits for this
+                // file (in the private report directory IT created for
+                // this load, studio.rs) before exiting, so a failed start
+                // (bad checkpoint, OOM while loading) leaves the old
+                // server running and the load is answered with the
+                // reason instead of a dead port. The speech flags of
+                // this process, one per line; a stale file cannot pass
+                // because the directory is this load's own and is
+                // removed by its spawner before use.
+                if let Some(ready) = std::env::var_os("FLLM_REPLACEMENT_READY") {
+                    let flags: Vec<String> = std::env::args().filter(|a| a.starts_with("--asr-model") || a.starts_with("--tts-model") || a == "--asr-model" || a == "--tts-model").collect();
+                    if !flags.is_empty() {
+                        let _ = std::fs::write(&ready, flags.join("\n"));
+                    }
+                }
+                { use std::io::Write as _; let mut so = std::io::stdout().lock(); let _ = writeln!(so, "{}", crate::version::long_version()); let _ = writeln!(so, "fllm-rs listening on http{}://{address}", if tls { "s" } else { "" }); }
                 if std::env::var_os("FLLM_OPEN_BROWSER").is_some() && !patient {
                     let host = if address.ip().is_unspecified() { "127.0.0.1".to_owned() } else { address.ip().to_string() };
                     open_browser(&format!("http{}://{}:{}/", if tls { "s" } else { "" }, if host.contains(':') { format!("[{host}]") } else { host }, address.port()));
@@ -1549,8 +1625,7 @@ pub fn serve_tts_only(model: Arc<crate::tts::TtsModel>, model_name: String, host
     let tls = context.options.tls_cert.is_some();
     runtime.block_on(async move {
         let listener = tokio::net::TcpListener::bind(address).await.map_err(|e| format!("cannot bind HTTP listener: {e}"))?;
-        println!("{}", crate::version::long_version());
-        println!("fllm-rs listening on http{}://{address} (speech only: Qwen3-TTS)", if tls { "s" } else { "" });
+        { use std::io::Write as _; let mut so = std::io::stdout().lock(); let _ = writeln!(so, "{}", crate::version::long_version()); let _ = writeln!(so, "fllm-rs listening on http{}://{address} (speech only: Qwen3-TTS)", if tls { "s" } else { "" }); }
         ready.store(true, Ordering::Relaxed);
         let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
         let http_ctx = context.clone();
@@ -3572,6 +3647,7 @@ async fn models(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Respo
     modalities.extend(vision.then_some("image"));
     modalities.extend(video.then_some("video"));
     modalities.extend(audio.then_some("audio"));
+    let speech = api::studio::speech_status(&state);
     let aliases = state.aliases.read().unwrap();
     let mut data: Vec<Value> = std::iter::once(&state.model_name)
         .chain(aliases.iter().filter(|alias| !alias.ends_with('*')))
@@ -3579,7 +3655,7 @@ async fn models(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Respo
             json!({"id":id,"object":"model","created":created,"owned_by":"fllm","root":state.model_name,
                    "parent":null,"max_model_len":state.max_context,
                    "limits":{"max_batched_tokens":state.max_batched_tokens,"threads":state.threads,"prefill_threads":state.prefill_threads,"num_speculative_tokens":state.num_speculative_tokens,"speculative_method":state.speculative_method,"on_device":state.on_device},
-                   "capabilities":{"vision":vision,"video":video,"audio":audio,"thinking":state.thinking.to_json()},"modalities":modalities})
+                   "capabilities":{"vision":vision,"video":video,"audio":audio,"thinking":state.thinking.to_json()},"modalities":modalities,"speech":speech})
         })
         .collect();
     // The `--asr-model` sidecar is listed under its own id with audio

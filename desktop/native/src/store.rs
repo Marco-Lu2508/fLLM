@@ -381,6 +381,38 @@ pub struct VoicePrefs {
     /// gesture: it asks while the click that sent the message still counts).
     #[serde(default)]
     pub asked: bool,
+    /// Whose voice reads aloud: the server's own voice model when loaded,
+    /// or the computer's own. The computer's voice is used only when this
+    /// says so; there is no silent fallback.
+    #[serde(default = "voice_source_server")]
+    pub source: String,
+    /// The server's preset voice name for reading aloud; empty = the
+    /// checkpoint's first preset.
+    #[serde(default)]
+    pub server_voice: String,
+    /// The microphone by name (empty = the system default).
+    #[serde(default)]
+    pub input_device: String,
+    /// The speaker by name (empty = the system default).
+    #[serde(default)]
+    pub output_device: String,
+    /// Dictation recognises through the server (`server`) or the browser's
+    /// own service is never used here: this only names the server choice.
+    /// Kept for the settings select: `server` is the only honest value.
+    #[serde(default = "voice_source_server")]
+    pub dictation_source: String,
+    /// How the microphone button works: `toggle` (tap, pause commits a
+    /// piece and it stays open) or `hold` (hold to talk, release sends).
+    #[serde(default = "dictation_toggle_default")]
+    pub dictation_mode: String,
+}
+
+fn voice_source_server() -> String {
+    "server".into()
+}
+
+fn dictation_toggle_default() -> String {
+    "toggle".into()
 }
 
 impl Default for VoicePrefs {
@@ -396,6 +428,12 @@ impl Default for VoicePrefs {
             notify: true,
             sound: false,
             asked: false,
+            source: "server".into(),
+            server_voice: String::new(),
+            input_device: String::new(),
+            output_device: String::new(),
+            dictation_source: "server".into(),
+            dictation_mode: "toggle".into(),
         }
     }
 }

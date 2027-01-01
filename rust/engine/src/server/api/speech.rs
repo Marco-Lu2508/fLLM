@@ -661,6 +661,10 @@ pub(crate) fn load_for_state(model_dir: &std::path::Path, threads: usize, kind: 
 /// rule, CORS, body limit, graceful shutdown, telemetry and metrics.
 pub fn serve_speech_only(model_dir: &std::path::Path, threads: usize, host: &str, port: u16, model_name: String, http: crate::server::options::HttpOptions, kind: crate::tts::talker::LinKind) -> Result<(), String> {
     let model = load_for_state(model_dir, threads, kind).map_err(|e| format!("loading TTS checkpoint {}: {e}", model_dir.display()))?;
+    // Probed voice load: the checkpoint is loaded beside the old server
+    // now (before the bind). Report before serving so the old server
+    // can exit and free the port.
+    crate::server::replacement_report("loaded --tts-model");
     crate::server::serve_tts_only(model, model_name, host.to_string(), port, http, threads)
 }
 

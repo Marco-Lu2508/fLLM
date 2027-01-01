@@ -421,6 +421,7 @@ test('no multiword entry equals English unless allow-listed with a reason', () =
     'all / auto', 'auto / cuda:0 / cpu', 'off / mtp / lookup', 'auto / off',
     'off / auto / DEVICE', 'auto / direct / cache', 'auto / prefill / full',
     'q4_k_m / q8_0 / iq4_xs', 'none / eagle3 / medusa', 'Authorization=Bearer ',
+    'fLLM: {0}', // the assistant's name before its words: the same in every language
   ]);
   const decode = (s) => s.replace(/&amp;/g, '&').replace(/&gt;/g, '>').replace(/&lt;/g, '<').replace(/&quot;/g, '"').replace(/&#39;/g, "'");
   for (const lang of LANGS.filter((l) => l !== 'en')) {

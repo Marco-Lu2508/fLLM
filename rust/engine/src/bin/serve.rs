@@ -469,6 +469,15 @@ fn studio_args(rest: &[String]) -> Vec<String> {
 }
 
 fn wait_for_replaced_pid() {
+    // A probed replacement (voice load) carries FLLM_REPLACEMENT_REPORT_FD
+    // instead of a pid to wait for: it loads beside the old server at
+    // once and reports over that pipe when the load is done. Never wait
+    // here - the old server only leaves after the probe passes, and the
+    // probe needs this load done first (the deadlock this branch ends).
+    if env::var_os("FLLM_REPLACEMENT_REPORT_STDOUT").is_some() || env::var_os("FLLM_REPLACEMENT_REPORT_FD").is_some() {
+        env::remove_var("FLLM_WAIT_PID");
+        return;
+    }
     let Some(pid_str) = env::var_os("FLLM_WAIT_PID") else { return };
     env::remove_var("FLLM_WAIT_PID");
     let Ok(pid) = pid_str.to_string_lossy().trim().parse::<u32>() else { return };
@@ -477,9 +486,14 @@ fn wait_for_replaced_pid() {
     }
     #[cfg(target_os = "linux")]
     {
+        // Plain model swaps only: this server exits at once there, so
+        // a short wait frees GPU memory and the port. A probed voice
+        // load never reaches here (see the report-fd guard above); the
+        // old FLLM_REPLACEMENT_WAIT_SECS budget is gone with that path.
+        let budget = 10;
         let proc_path = format!("/proc/{pid}");
         let start = std::time::Instant::now();
-        while std::path::Path::new(&proc_path).exists() && start.elapsed() < std::time::Duration::from_secs(10) {
+        while std::path::Path::new(&proc_path).exists() && start.elapsed() < std::time::Duration::from_secs(budget) {
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
     }
@@ -585,6 +599,13 @@ fn wire_expert_slots(
 /// serves the model page with the reason instead of ending, so the app never sits in front of a window that stays empty.
 fn main() {
     let result = run();
+    if let Err(error) = &result {
+        if std::env::var_os("FLLM_REPLACEMENT_REPORT_STDOUT").is_some() || std::env::var_os("FLLM_REPLACEMENT_REPORT_FD").is_some() {
+            let reason = format!("{error}");
+            let reason = reason.lines().next().unwrap_or("startup failed").trim();
+            fllm_engine::server::replacement_report(&format!("failed {reason}"));
+        }
+    }
     if let Err(error) = &result {
         if env::var_os("FLLM_STUDIO").is_some() {
             let args = env::args().collect::<Vec<_>>();

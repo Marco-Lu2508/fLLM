@@ -5,6 +5,7 @@
 , pkg-config
 , shaderc
 , vulkan-loader
+, alsa-lib
 , stdenv
 , apple-sdk_14
 }:
@@ -35,7 +36,7 @@ rustPlatform.buildRustPackage rec {
   nativeBuildInputs = [ pkg-config ]
     ++ lib.optionals stdenv.hostPlatform.isLinux [ shaderc ];
 
-  buildInputs = lib.optionals stdenv.hostPlatform.isLinux [ vulkan-loader ]
+  buildInputs = lib.optionals stdenv.hostPlatform.isLinux [ vulkan-loader alsa-lib ]
     ++ lib.optionals stdenv.hostPlatform.isDarwin [ apple-sdk_14 ];
 
   env.GLSLC = lib.optionalString stdenv.hostPlatform.isLinux "${shaderc.bin}/bin/glslc";

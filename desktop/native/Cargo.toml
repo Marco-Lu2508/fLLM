@@ -19,7 +19,7 @@ iced = { version = "0.14", features = ["tokio", "markdown", "highlighter", "svg"
 fontdb = "0.23"
 iced_graphics = "0.14"
 ttf-parser = "0.25"
-reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "multipart", "rustls-tls"] }
 futures = "0.3"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
@@ -37,6 +37,11 @@ base64 = "0.22"
 rquickjs = "0.14.0"
 # the Copy button of the connect card reads *Copied* until 1500 ms have passed (a sleep in a task)
 tokio = { version = "1", features = ["net", "io-util", "macros", "rt-multi-thread", "time"] }
+# microphone and speaker of the voice features (Apache-2.0, see THIRD_PARTY.md)
+cpal = "0.15"
+tokio-tungstenite = "0.26"
+# the audio front end (VAD, resampler, echo canceller) shared with the engine
+fllm-audio = { path = "../../rust/audio" }
 
 # the quick-entry hotkey works from any program; the tray icon is the system's (on Linux the
 # StatusNotifier of the desktop over D-Bus, which needs no GTK)
@@ -70,6 +75,15 @@ png = "0.18"
 [[bin]]
 name = "fllm-fake-engine"
 path = "tests/fake_engine.rs"
+test = false
+bench = false
+
+# the dependency-free child of the library-path test (src/lib.rs): it
+# must start on a host without the app's sound library, so it links
+# nothing of the app. Built only for the tests, never packaged.
+[[bin]]
+name = "fllm-libpath-helper"
+path = "tests/libpath_helper.rs"
 test = false
 bench = false
 

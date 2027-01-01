@@ -52,6 +52,15 @@ jobs:
           toolchain: stable
           components: clippy
 
+      # cpal (the desktop app's microphone/speaker) links ALSA on Linux:
+      # without the dev package the build fails there (the runtime library
+      # is a Depends of the deb and bundled in the AppImage instead).
+      - name: ALSA (Linux)
+        if: matrix.name == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libasound2-dev >/dev/null
+
       - name: Cache
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:

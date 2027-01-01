@@ -17,8 +17,8 @@ pub struct Shortcut {
 }
 
 /// The shortcuts of the Studio, in its order (`SHORTCUTS` of `boot.js`).
-pub const SHORTCUTS: [Shortcut; 12] = [
-    Shortcut { id: "newChat", keys: "Mod+N", desc: "New chat" },
+pub const SHORTCUTS: [Shortcut; 14] = [
+    Shortcut { id: "newChat", keys: "Mod+N", desc: "New chat (new session in Code)" },
     Shortcut { id: "search", keys: "Mod+K", desc: "Search chats and settings" },
     Shortcut { id: "focusComposer", keys: "Shift+Escape", desc: "Put the cursor in the message field" },
     Shortcut { id: "toggleSidebar", keys: "Mod+B", desc: "Show or hide the sidebar" },
@@ -30,6 +30,8 @@ pub const SHORTCUTS: [Shortcut; 12] = [
     Shortcut { id: "prevChat", keys: "Alt+ArrowUp", desc: "Previous chat in the list" },
     Shortcut { id: "regenerate", keys: "Alt+R", desc: "Regenerate the last answer" },
     Shortcut { id: "shortcuts", keys: "Mod+/", desc: "This overview (also ? outside a text field)" },
+    Shortcut { id: "dictate", keys: "Mod+Shift+D", desc: "Dictate with the microphone" },
+    Shortcut { id: "liveConversation", keys: "Alt+4", desc: "Open the live conversation" },
 ];
 
 /// Keys with a fixed meaning that no shortcut may take (`FIXED_KEYS` of `boot.js`). The overview

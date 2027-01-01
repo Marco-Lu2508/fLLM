@@ -3878,8 +3878,10 @@ mod review3_tests {
     use std::sync::Mutex as StdMutex;
     use std::time::{Duration, Instant};
 
-    /// Row 0 takes 3 s, every other row 0.1 s. With refill at concurrency 8 the whole run
-    /// takes about 3 s and rows 1.. finish before row 0 (review point 3 red test).
+    /// Row 0 answers only when the 39 other rows are finished. With refill they pass it in
+    /// the seven free places; a run that waits for row 0 before it asks for more prompts
+    /// stands still until the limit, and then row 0 is not the last one. No measured time
+    /// decides, so a busy machine gives the same result.
     struct SlowFirst {
         finished_order: std::sync::Arc<StdMutex<Vec<u64>>>,
     }
@@ -3904,9 +3906,16 @@ mod review3_tests {
                     };
                     let tx2 = tx.clone();
                     let prompt = row.get("prompt").and_then(Value::as_str).unwrap_or_default().to_owned();
+                    let finished = self.finished_order.clone();
                     handles.push(std::thread::spawn(move || {
-                        let delay = if prompt.contains("row0") { Duration::from_secs(3) } else { Duration::from_millis(100) };
-                        std::thread::sleep(delay);
+                        if prompt.contains("row0") {
+                            let limit = Instant::now() + Duration::from_secs(60);
+                            while finished.lock().unwrap().len() < 39 && Instant::now() < limit {
+                                std::thread::sleep(Duration::from_millis(2));
+                            }
+                        } else {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
                         let _ = tx2.send((index, Ok(format!("a-{index}"))));
                     }));
                     outstanding += 1;
@@ -3955,16 +3964,11 @@ mod review3_tests {
         ]});
         let dir = std::env::temp_dir().join(format!("fllm-refill-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let started = Instant::now();
         let mut opts = RunOptions::new();
         let outcome = super::run(&recipe, &host, &dir, &mut opts).unwrap();
-        let elapsed = started.elapsed();
         assert_eq!(outcome.problems, 0, "{}", std::fs::read_to_string(&outcome.problems_path).unwrap());
-        assert!(elapsed < Duration::from_millis(3200), "refill run took {elapsed:?}; a batched drain takes 3 + 4x0.1 + queue refill, over 3.4s");
         let order = gen.finished_order.lock().unwrap().clone();
         assert_eq!(order.len(), 40, "{order:?}");
-        // Review point 2, strict: ALL 39 fast rows finish before the slow row 0, and the
-        // whole run stays under 3.2 s (a batched drain needs 3 + 4x0.1 per window).
         let pos0 = order.iter().position(|&i| i == 0).unwrap();
         assert_eq!(pos0, 39, "row 0 must finish after all 39 fast rows: {order:?}");
         assert!(order[0] != 0, "{order:?}");

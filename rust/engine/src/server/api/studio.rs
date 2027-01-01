@@ -160,7 +160,8 @@ pub(in crate::server) fn build_status_json(state: &AppState) -> Value {
             "batch_build_ms": m.batch_build_ns.load(Ordering::Relaxed) as f64 / 1e6,
             "model_forward_ms": m.model_forward_ns.load(Ordering::Relaxed) as f64 / 1e6,
             "postprocess_ms": m.postprocess_ns.load(Ordering::Relaxed) as f64 / 1e6,
-        }
+        },
+        "speech": speech_status(state),
     })
 }
 
@@ -675,6 +676,7 @@ pub(in crate::server) fn models_hub_json(loaded: Value) -> Value {
             .map(|f| json!({"path": f.path.display().to_string(), "name": f.name, "size_bytes": f.size, "source": f.source}))
             .collect::<Vec<_>>(),
         "catalog": catalog,
+        "speech_offers": speech_offers(),
     })
 }
 
@@ -854,11 +856,289 @@ pub(super) fn strip_model_args(given: &[String]) -> Vec<String> {
     out
 }
 
+/// The arguments for a voice load: the chat model stays, the speech flags change.
+pub(super) fn voice_load_args(given: &[String], flag: &str, value: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < given.len() {
+        match given[i].as_str() {
+            a if a == flag => i += 2,
+            a if a.strip_prefix(flag).is_some_and(|rest| rest.starts_with('=')) => i += 1,
+            other => {
+                out.push(other.to_owned());
+                i += 1;
+            }
+        }
+    }
+    out.push(flag.to_owned());
+    out.push(value.to_owned());
+    out
+}
+
+/// Which speech models this server has loaded, for `/v1/models` and `/api/studio/status`:
+/// the recogniser (the main model with a Qwen3-ASR tower, or the `--asr-model` sidecar) and
+/// the voice output (`--tts-model`, or the main model itself). Clients offer a download and
+/// load exactly when the matching part is missing; a part that failed to load names its reason
+/// instead of reading as absent.
+pub(in crate::server) fn speech_status(state: &AppState) -> Value {
+    // the recogniser: the --asr-model sidecar when loaded, else this state carrying a tower
+    let asr_loaded = state.asr_state.is_some() || state.asr.is_some();
+    let asr_name = state.asr_state.as_ref().map(|s| s.model_name.clone()).or_else(|| state.asr.is_some().then(|| state.model_name.clone()));
+    let (tts_loaded, tts_error, voices, languages) = match &state.tts {
+        Some(Ok(model)) => {
+            let voice_names: Vec<String> = model.config.talker.speakers.keys().cloned().collect();
+            let langs: Vec<String> = model.config.talker.languages.keys().cloned().collect();
+            (true, None, voice_names, langs)
+        }
+        Some(Err(e)) => (false, Some(e.clone()), Vec::new(), Vec::new()),
+        None => (false, None, Vec::new(), Vec::new()),
+    };
+    json!({
+        "asr_loaded": asr_loaded,
+        "asr_model": asr_name,
+        "tts_loaded": tts_loaded,
+        "tts_error": tts_error,
+        "voices": voices,
+        "languages": languages,
+    })
+}
+
+/// The speech models the clients offer to download and load, with the size and memory each
+/// needs (from the real files on the Hub): the small recogniser and the voice checkpoint.
+pub(super) fn speech_offers() -> Value {
+    json!([
+        {"role": "asr", "name": "qwen3-asr:0.6b", "repo": "Qwen/Qwen3-ASR-0.6B", "size_bytes": 1_876_000_000u64, "memory_bytes": 2_200_000_000u64, "license": "Apache-2.0"},
+        {"role": "tts", "name": "qwen3-tts:0.6b", "repo": "Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice", "size_bytes": 2_500_000_000u64, "memory_bytes": 3_000_000_000u64, "license": "Apache-2.0"},
+    ])
+}
+
 fn relaunch_args_from(given: &[String], model: &str) -> Vec<String> {
     let mut out = strip_model_args(given);
     out.push("--model".into());
     out.push(model.to_owned());
     out
+}
+
+/// Kills a process by pid (a timed-out probed replacement whose handle
+/// sits in the reader thread): SIGKILL on Unix, `taskkill` on Windows.
+fn kill_pid(pid: u32) {
+    #[cfg(unix)]
+    {
+        extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        unsafe {
+            let _ = kill(pid as i32, 9);
+        }
+    }
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new("taskkill").args(["/PID", &pid.to_string(), "/F"]).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = pid;
+    }
+}
+
+/// `POST /api/studio/voice/load` with `{role: "asr" | "tts"}`: downloads the speech model for
+/// the role (the small recogniser or the voice checkpoint) and restarts this server with it
+/// loaded beside the chat model. The chat model and its downloads stay untouched; the reply
+/// goes out before the restart, so the client waits for the server to answer again.
+pub(in crate::server) async fn load_voice(Json(body): Json<Value>) -> Response {
+    let role = body.get("role").and_then(Value::as_str).unwrap_or_default().trim().to_owned();
+    let (flag, spec, need): (&str, &str, u64) = match role.as_str() {
+        "asr" => ("--asr-model", "hf://Qwen/Qwen3-ASR-0.6B", 2_200_000_000),
+        "tts" => ("--tts-model", "hf://Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice", 3_000_000_000),
+        other => {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                &format!("unknown voice role {other:?} (use asr for the recogniser or tts for the voice)"),
+            )
+        }
+    };
+    // An already-downloaded checkpoint folder may be named directly
+    // (`{"role":"tts","path":"/models/tts"}`): the load then skips the
+    // download and checks the folder itself. Nothing is downloaded from
+    // anywhere else, and the folder check below (TTS config / ASR
+    // inspect) still decides whether it can load at all.
+    let given_path = body.get("path").and_then(Value::as_str).map(str::trim).filter(|p| !p.is_empty()).map(std::path::PathBuf::from);
+    // The replacement loads beside this server before the port changes
+    // hands, so both must fit at once. When they do not, say
+    // so and offer the restart without the net (the chat model unloads
+    // first) instead of pretending the safe way would work.
+    let free = crate::catalog::available_memory_bytes();
+    let both_fit = free >= need.saturating_mul(2);
+    if free < need {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            &format!("not enough free memory on this machine to load the speech model (needs about {} MB, {} MB free)", need / 1_000_000, free / 1_000_000),
+        );
+    }
+    // The download itself runs on the downloads queue (progress, cancel,
+    // resume in the hub); this route waits for that download only, then
+    // restarts with the checkpoint beside the chat model. With `path`
+    // given, the folder is used as it stands and no download runs.
+    let queued: Result<Result<u64, String>, tokio::task::JoinError> = match &given_path {
+        Some(_) => Ok(Ok(0u64)),
+        None => tokio::task::spawn_blocking(move || super::studio_ops::enqueue_download(spec, None)).await,
+    };
+    let download_id = match queued {
+        Ok(Ok(id)) => id,
+        Ok(Err(err)) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, &err),
+        Err(e) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1800);
+    let path: Option<String> = if let Some(given) = given_path {
+        Some(given.display().to_string())
+    } else { loop {
+        if std::time::Instant::now() > deadline {
+            return api_error(StatusCode::REQUEST_TIMEOUT, "the speech model download did not finish in time; it continues in the downloads list");
+        }
+        let state = super::studio_ops::download_state(download_id);
+        match state.as_deref() {
+            Some("done") => break super::studio_ops::download_path(download_id),
+            Some("failed") => {
+                let message = super::studio_ops::download_error(download_id).unwrap_or_else(|| "the download failed".into());
+                return api_error(StatusCode::BAD_GATEWAY, &message);
+            }
+            Some(_) => tokio::time::sleep(std::time::Duration::from_secs(1)).await,
+            None => {
+                // the entry was trimmed (or never queued): fall back to resolving directly
+                break None;
+            }
+        }
+    } };
+    let path = match path {
+        Some(p) => std::path::PathBuf::from(p),
+        None => {
+            let spec_owned = spec.to_string();
+            let resolved = tokio::task::spawn_blocking(move || resolve_model(&spec_owned, None)).await;
+            match resolved {
+                Ok(Ok((path, _))) => path,
+                Ok(Err(err)) => return api_error(StatusCode::BAD_REQUEST, &err),
+                Err(e) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+            }
+        }
+    };
+    if role == "tts" && !crate::tts::loader::is_tts_dir(&path) {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            &format!("the downloaded voice is not a Qwen3-TTS checkpoint (no recognisable config.json in {})", path.display()),
+        );
+    }
+    if role == "asr" {
+        let checked = path.display().to_string();
+        let found = tokio::task::spawn_blocking(move || crate::model_inspect::inspect(&checked)).await;
+        let inspected = match found {
+            Ok(found) if found.ok => found,
+            Ok(found) => {
+                let problem = found.problem.unwrap_or_else(|| "fLLM cannot use this recogniser.".into());
+                let message = match found.fix {
+                    Some(fix) => format!("{problem} {fix}"),
+                    None => problem,
+                };
+                return api_error(StatusCode::BAD_REQUEST, &message);
+            }
+            Err(e) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+        };
+        let _ = inspected;
+    }
+    let current = std::env::args().skip(1).collect::<Vec<_>>();
+    let args = voice_load_args(&current, flag, &path.display().to_string());
+    // The way back. The replacement is started with a
+    // report pipe THIS process created for this load and hands it by
+    // fd (never a file beside the program, never a fixed name whose
+    // stale file from last time could pass for this load). It loads
+    // beside this server at once (no pid wait: this server only leaves
+    // after the report, and the report needs the load done) and writes
+    // `loaded --tts-model` / `loaded --asr-model` on the pipe once the
+    // speech model is loaded, before the bind. Only then does this
+    // process exit and free the port for the patient bind. If it fails,
+    // dies, or takes too long, this server kills and reaps it, never
+    // exited, and answers `restart_failed` with the reason - the way
+    // back, because the verdict travels on a pipe this process itself
+    // handed out for this load, not whatever its own environment
+    // happened to carry.
+    if !both_fit {
+        // Both at once do not fit: offer the restart without the net
+        // (chat model unloads first) as the only honest way, and do not
+        // start a replacement that would be OOM-killed beside this one.
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            &format!("both servers at once do not fit in memory (about {} MB free, the speech model needs about {} MB beside the chat model); free memory or restart the server by hand with the speech model so the chat model unloads first", free / 1_000_000, need / 1_000_000),
+        );
+    }
+    let report_dir = std::env::temp_dir().join(format!("fllm-voice-load-{}-{}", std::process::id(), download_id));
+    let _ = std::fs::create_dir_all(&report_dir);
+    let ready_file = report_dir.join("loaded");
+    let _ = std::fs::remove_file(&ready_file);
+    let probed = match super::studio_ops::spawn_replacement_with_ready(args.clone(), false, &ready_file) {
+        Ok(probed) => probed,
+        Err(error) => {
+            let _ = std::fs::remove_dir_all(&report_dir);
+            return api_error(StatusCode::INTERNAL_SERVER_ERROR, &error);
+        }
+    };
+    // The verdict read, bounded by a deadline, on the blocking pool
+    // so that no tokio worker waits for the whole load. spawn_blocking
+    // owns the probe; the
+    // timeout wrapper still bounds it, and on timeout the child is
+    // killed by pid so the blocked read ends.
+    let replacement_pid = probed.child.id();
+    let expected_flags: Vec<&str> = {
+        let mut v: Vec<&str> = Vec::new();
+        for f in ["--asr-model", "--tts-model"] {
+            if args.iter().any(|a| a == f || a.strip_prefix(f).is_some_and(|r| r.starts_with('='))) {
+                v.push(f);
+            }
+        }
+        if v.is_empty() { v.push(flag); }
+        v
+    };
+    let outcome = {
+        let joined = tokio::task::spawn_blocking(move || -> (Result<Vec<String>, String>, Option<super::studio_ops::ProbedReplacement>) {
+            let mut probed = probed;
+            let verdicts = probed.await_outcome_all(&expected_flags);
+            (verdicts, Some(probed))
+        });
+        let mut back_opt: Option<super::studio_ops::ProbedReplacement> = None;
+        let verdict = match tokio::time::timeout(std::time::Duration::from_secs(180), joined).await {
+            Ok(Ok((verdict, back))) => {
+                back_opt = back;
+                verdict
+            }
+            Ok(Err(e)) => Err(format!("the replacement probe failed: {e}")),
+            Err(_) => {
+                kill_pid(replacement_pid);
+                Err("the replacement did not finish loading within 180 seconds".to_string())
+            }
+        };
+        (verdict, back_opt)
+    };
+    let (outcome, mut probed_opt) = outcome;
+    match &outcome {
+        Ok(verdicts) if super::studio_ops::ProbedReplacement::accepts(verdicts, flag) => {
+            // Loaded beside this server: reply, then exit so its bind
+            // takes the port. The drain keeps its stdout pipe open for
+            // the rest of its life (its banner prints there).
+            if let Some(p) = probed_opt.as_mut() { p.drain_rest(); }
+            super::studio_ops::exit_after_reply();
+            Json(json!({"status": "restarting", "role": role, "model_path": path.display().to_string(), "download_id": download_id})).into_response()
+        }
+        Ok(other) => {
+            if let Some(mut p) = probed_opt.take() { p.discard(); }
+            let _ = std::fs::remove_dir_all(&report_dir);
+            Json(json!({"status": "restart_failed", "role": role, "error": format!("the replacement reported {other:?} without loaded {flag}; the old server keeps running")})).into_response()
+        }
+        Err(reason) => {
+            if let Some(mut p) = probed_opt.take() { p.discard(); }
+            let log_tail = std::fs::read_to_string(report_dir.join("replacement.log")).unwrap_or_default();
+            let _ = std::fs::remove_dir_all(&report_dir);
+            let tail_note = if log_tail.trim().is_empty() { String::new() } else { format!(" Replacement log tail: {}", log_tail.trim().lines().rev().take(3).collect::<Vec<_>>().join(" | ")) };
+            Json(json!({"status": "restart_failed", "role": role, "error": format!("{reason}{tail_note}; the old server keeps running")})).into_response()
+        }
+    }
 }
 
 /// `POST /api/studio/models/load` with `{model, quant?}`: gets the model (downloading it if needed), starts a new server process

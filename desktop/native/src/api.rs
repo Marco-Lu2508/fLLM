@@ -142,6 +142,40 @@ pub struct ModelInfo {
     pub vision: bool,
     /// Name, architecture, size and template, for the system prompt.
     pub detail: crate::prompts::ModelDetail,
+    /// The server's speech models (`speech` of `/v1/models`): whether the
+    /// recogniser and the voice are loaded, and the voice's preset names.
+    /// Boxed: the enum that carries this stays small.
+    pub speech: Box<SpeechInfo>,
+}
+
+/// Which speech models the server has loaded (`speech` of `/v1/models` and
+/// `/api/studio/status`). Defaults to nothing loaded, which is also what an
+/// older server without the field means.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SpeechInfo {
+    pub asr_loaded: bool,
+    pub asr_model: Option<String>,
+    pub tts_loaded: bool,
+    pub tts_error: Option<String>,
+    pub voices: Vec<String>,
+    pub languages: Vec<String>,
+}
+
+impl SpeechInfo {
+    pub fn from_json(v: Option<&serde_json::Value>) -> SpeechInfo {
+        let Some(v) = v else { return SpeechInfo::default() };
+        let list = |key: &str| -> Vec<String> {
+            v.get(key).and_then(|x| x.as_array()).map(|a| a.iter().filter_map(|s| s.as_str().map(str::to_string)).collect()).unwrap_or_default()
+        };
+        SpeechInfo {
+            asr_loaded: v.get("asr_loaded").and_then(|b| b.as_bool()).unwrap_or(false),
+            asr_model: v.get("asr_model").and_then(|s| s.as_str()).map(str::to_string),
+            tts_loaded: v.get("tts_loaded").and_then(|b| b.as_bool()).unwrap_or(false),
+            tts_error: v.get("tts_error").and_then(|s| s.as_str()).map(str::to_string),
+            voices: list("voices"),
+            languages: list("languages"),
+        }
+    }
 }
 
 impl ModelInfo {
@@ -601,11 +635,15 @@ pub async fn fetch_model(base: &str) -> Result<ModelInfo, FetchError> {
         thinking: Thinking::from_caps(caps.and_then(|c| c.get("thinking"))),
         vision: caps.and_then(|c| c.get("vision")).and_then(|b| b.as_bool()).unwrap_or(false),
         detail: crate::prompts::ModelDetail { name: id.clone(), ..Default::default() },
+        speech: Box::new(SpeechInfo::from_json(first.get("speech"))),
         id,
     };
     // name, architecture, size and template: for the system prompt; a server without the route just gives less
     if let Ok(resp) = server_request(&http, reqwest::Method::GET, base, &format!("{base}/api/studio/status")).send().await {
         if let Ok(v) = resp.json::<serde_json::Value>().await {
+            if let Some(speech) = v.get("speech") {
+                info.speech = Box::new(SpeechInfo::from_json(Some(speech)));
+            }
             if let Some(m) = v.get("model") {
                 info.detail = crate::prompts::ModelDetail {
                     name: m.get("name").and_then(|s| s.as_str()).unwrap_or(&info.id).to_string(),

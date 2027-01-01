@@ -180,6 +180,8 @@
    {
     "newChat": "Mod+N",
     "search": "Mod+K",
+    "dictate": "Mod+Shift+D",
+    "liveConversation": "Alt+4",
     "focusComposer": "Shift+Escape",
     "toggleSidebar": "Mod+B",
     "stop": "Escape",
@@ -199,6 +201,8 @@
    {
     "newChat": "Mod+J",
     "search": "Mod+K",
+    "dictate": "Mod+Shift+D",
+    "liveConversation": "Alt+4",
     "focusComposer": "Shift+Escape",
     "toggleSidebar": "Mod+B",
     "stop": "Escape",
@@ -218,6 +222,8 @@
    {
     "newChat": "Mod+J",
     "search": "Mod+K",
+    "dictate": "Mod+Shift+D",
+    "liveConversation": "Alt+4",
     "focusComposer": "Shift+Escape",
     "toggleSidebar": "Mod+B",
     "stop": "Escape",
@@ -237,6 +243,8 @@
    {
     "newChat": "Mod+N",
     "search": "Mod+K",
+    "dictate": "Mod+Shift+D",
+    "liveConversation": "Alt+4",
     "focusComposer": "Shift+Escape",
     "toggleSidebar": "Mod+B",
     "stop": "Escape",
@@ -257,6 +265,8 @@
    {
     "newChat": "Mod+J",
     "search": "Mod+K",
+    "dictate": "Mod+Shift+D",
+    "liveConversation": "Alt+4",
     "focusComposer": "Shift+Escape",
     "toggleSidebar": "Mod+B",
     "stop": "no",
@@ -275,6 +285,8 @@
    {
     "newChat": "Mod+N",
     "search": "Mod+K",
+    "dictate": "Mod+Shift+D",
+    "liveConversation": "Alt+4",
     "focusComposer": "Shift+Escape",
     "toggleSidebar": "Mod+B",
     "stop": "Escape",
@@ -297,6 +309,8 @@
    {
     "newChat": "Mod+N",
     "search": "Mod+K",
+    "dictate": "Mod+Shift+D",
+    "liveConversation": "Alt+4",
     "focusComposer": "Shift+Escape",
     "toggleSidebar": "Mod+B",
     "stop": "Escape",
@@ -319,6 +333,8 @@
    {
     "newChat": "Mod+N",
     "search": "Mod+K",
+    "dictate": "Mod+Shift+D",
+    "liveConversation": "Alt+4",
     "focusComposer": "Shift+Escape",
     "toggleSidebar": "Mod+B",
     "stop": "Escape",
@@ -341,6 +357,8 @@
    {
     "newChat": "Mod+N",
     "search": "Mod+K",
+    "dictate": "Mod+Shift+D",
+    "liveConversation": "Alt+4",
     "focusComposer": "Shift+Escape",
     "toggleSidebar": "Mod+B",
     "stop": "Escape",
@@ -363,6 +381,8 @@
    {
     "newChat": "Mod+N",
     "search": "Mod+K",
+    "dictate": "Mod+Shift+D",
+    "liveConversation": "Alt+4",
     "focusComposer": "Shift+Escape",
     "toggleSidebar": "Mod+B",
     "stop": "Escape",
@@ -385,6 +405,8 @@
    {
     "newChat": "Mod+N",
     "search": "Mod+K",
+    "dictate": "Mod+Shift+D",
+    "liveConversation": "Alt+4",
     "focusComposer": "Shift+Escape",
     "toggleSidebar": "Mod+B",
     "stop": "Escape",
@@ -407,6 +429,8 @@
    {
     "newChat": "Mod+N",
     "search": "Mod+K",
+    "dictate": "Mod+Shift+D",
+    "liveConversation": "Alt+4",
     "focusComposer": "Shift+Escape",
     "toggleSidebar": "Mod+B",
     "stop": "Escape",
@@ -429,6 +453,8 @@
    {
     "newChat": "Mod+N",
     "search": "Mod+K",
+    "dictate": "Mod+Shift+D",
+    "liveConversation": "Alt+4",
     "focusComposer": "Shift+Escape",
     "toggleSidebar": "Mod+B",
     "stop": "Escape",
@@ -451,6 +477,8 @@
    {
     "newChat": "Mod+N",
     "search": "Mod+K",
+    "dictate": "Mod+Shift+D",
+    "liveConversation": "Alt+4",
     "focusComposer": "Shift+Escape",
     "toggleSidebar": "Mod+B",
     "stop": "Escape",
@@ -473,6 +501,8 @@
    {
     "newChat": "Mod+N",
     "search": "Mod+K",
+    "dictate": "Mod+Shift+D",
+    "liveConversation": "Alt+4",
     "focusComposer": "Shift+Escape",
     "toggleSidebar": "Mod+B",
     "stop": "Escape",
@@ -495,6 +525,8 @@
    {
     "newChat": "Mod+N",
     "search": "Mod+K",
+    "dictate": "Mod+Shift+D",
+    "liveConversation": "Alt+4",
     "focusComposer": "Shift+Escape",
     "toggleSidebar": "Mod+B",
     "stop": "Escape",
@@ -517,6 +549,8 @@
    {
     "newChat": "Mod+N",
     "search": "Mod+K",
+    "dictate": "Mod+Shift+D",
+    "liveConversation": "Alt+4",
     "focusComposer": "Shift+Escape",
     "toggleSidebar": "Mod+B",
     "stop": "Escape",
@@ -532,13 +566,15 @@
    "Mod+N",
    {
     "ok": false,
-    "error": "Ctrl+N is already used for: New chat."
+    "error": "Ctrl+N is already used for: New chat (new session in Code)."
    }
   ],
   [
    {
     "newChat": "Mod+N",
     "search": "Mod+K",
+    "dictate": "Mod+Shift+D",
+    "liveConversation": "Alt+4",
     "focusComposer": "Shift+Escape",
     "toggleSidebar": "Mod+B",
     "stop": "Escape",
@@ -561,6 +597,8 @@
    {
     "newChat": "Mod+N",
     "search": "Mod+K",
+    "dictate": "Mod+Shift+D",
+    "liveConversation": "Alt+4",
     "focusComposer": "Shift+Escape",
     "toggleSidebar": "Mod+B",
     "stop": "Escape",
@@ -583,6 +621,8 @@
    {
     "newChat": "Mod+N",
     "search": "Mod+K",
+    "dictate": "Mod+Shift+D",
+    "liveConversation": "Alt+4",
     "focusComposer": "Shift+Escape",
     "toggleSidebar": "Mod+B",
     "stop": "Escape",
@@ -605,6 +645,8 @@
    {
     "newChat": "Mod+N",
     "search": "Mod+K",
+    "dictate": "Mod+Shift+D",
+    "liveConversation": "Alt+4",
     "focusComposer": "Shift+Escape",
     "toggleSidebar": "Mod+B",
     "stop": "Escape",
@@ -627,6 +669,8 @@
    {
     "newChat": "Mod+J",
     "search": "Mod+K",
+    "dictate": "Mod+Shift+D",
+    "liveConversation": "Alt+4",
     "focusComposer": "Shift+Escape",
     "toggleSidebar": "Mod+B",
     "stop": "Escape",
@@ -649,6 +693,8 @@
    {
     "newChat": "Mod+N",
     "search": "Mod+K",
+    "dictate": "Mod+Shift+D",
+    "liveConversation": "Alt+4",
     "focusComposer": "Shift+Escape",
     "toggleSidebar": "Mod+B",
     "stop": "Escape",
@@ -673,6 +719,8 @@
    {
     "newChat": "Mod+N",
     "search": "Mod+K",
+    "dictate": "Mod+Shift+D",
+    "liveConversation": "Alt+4",
     "focusComposer": "Shift+Escape",
     "toggleSidebar": "Mod+B",
     "stop": "Escape",
@@ -691,6 +739,8 @@
    {
     "newChat": "Mod+N",
     "search": "Mod+K",
+    "dictate": "Mod+Shift+D",
+    "liveConversation": "Alt+4",
     "focusComposer": "Shift+Escape",
     "toggleSidebar": "Mod+B",
     "stop": "Escape",
@@ -709,6 +759,8 @@
    {
     "newChat": "Mod+N",
     "search": "Mod+K",
+    "dictate": "Mod+Shift+D",
+    "liveConversation": "Alt+4",
     "focusComposer": "Shift+Escape",
     "toggleSidebar": "Mod+B",
     "stop": "Escape",
@@ -727,6 +779,8 @@
    {
     "newChat": "Mod+N",
     "search": "Mod+K",
+    "dictate": "Mod+Shift+D",
+    "liveConversation": "Alt+4",
     "focusComposer": "Shift+Escape",
     "toggleSidebar": "Mod+B",
     "stop": "Escape",
@@ -745,6 +799,8 @@
    {
     "newChat": "Mod+N",
     "search": "Mod+K",
+    "dictate": "Mod+Shift+D",
+    "liveConversation": "Alt+4",
     "focusComposer": "Shift+Escape",
     "toggleSidebar": "Mod+B",
     "stop": "Escape",
@@ -763,6 +819,8 @@
    {
     "newChat": "Mod+J",
     "search": "Mod+K",
+    "dictate": "Mod+Shift+D",
+    "liveConversation": "Alt+4",
     "focusComposer": "Shift+Escape",
     "toggleSidebar": "Mod+B",
     "stop": "Escape",
@@ -781,6 +839,8 @@
    {
     "newChat": "Mod+J",
     "search": "Mod+K",
+    "dictate": "Mod+Shift+D",
+    "liveConversation": "Alt+4",
     "focusComposer": "Shift+Escape",
     "toggleSidebar": "Mod+B",
     "stop": "Escape",

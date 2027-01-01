@@ -183,7 +183,7 @@ fn every_key_is_used_and_every_used_key_exists() {
     walk_files(&root.join("rust/engine/src/webui"), "js", &mut files);
     walk_files(&root.join("desktop/native/src"), "rs", &mut files);
     // the scan's own files hold no interface text; everything else is in scope
-    let skip_web = ["i18n.js", "i18n-scan.js"];
+    let skip_web = ["i18n.js", "i18n-scan.js", "voice.test.js"];
     let skip_rs = ["i18n.rs"];
     for f in &files {
         let name = f.file_name().unwrap().to_string_lossy().into_owned();
@@ -412,8 +412,11 @@ fn every_key_is_used_and_every_used_key_exists() {
     used.insert("catalogue.help".to_string());
     // code-ish literals and sentence fragments that only continue a template (leading space/dot)
     // are not catalogue keys; the JS scan applies the same CODEISH list.
+    // A fragment that comes from a page test file's own source text
+    // (it quotes the page's template literal) is dropped the same way:
+    // it contains no catalogue key, it names the page's syntax.
     used.retain(|k| {
-        let codeish = ["${NAME}", ".gguf", ".jsonl", ".safetensors", "/metrics", ".fllm/memory.md", "0 selected", "0/8 busy", "A", "CPU", "Down", "Enter", "F32"];
+        let codeish = ["${NAME}", ".gguf", ".jsonl", ".safetensors", "/metrics", ".fllm/memory.md", "0 selected", "0/8 busy", "A", "CPU", "Down", "Enter", "F32", "audio/wav", "no concatenation left inside the template: ", "${tr("];
         !codeish.contains(&k.as_str())
     });
     let have: BTreeSet<&String> = english().keys().collect();

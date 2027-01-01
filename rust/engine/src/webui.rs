@@ -174,8 +174,28 @@ pub fn page(api_key_required: bool, headers: &axum::http::HeaderMap) -> Response
     ([
         (header::CACHE_CONTROL, "no-store"),
         (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
-        (header::CONTENT_SECURITY_POLICY, "default-src 'none'; connect-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data: blob:; worker-src 'self'; font-src 'self' data:; base-uri 'none'; frame-ancestors 'none'; form-action 'none'"),
+        // script-src 'self' (not blob:) so the AudioWorklet module the
+        // voice features load (/studio/voice-worklet.js) is allowed AND
+        // every other script stays on the server's own files: a blob:
+        // worklet was refused under 'unsafe-inline' alone ("Unable to
+        // load a worklet's module") and no browser microphone worked.
+        (header::CONTENT_SECURITY_POLICY, "default-src 'none'; connect-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data: blob:; worker-src 'self'; font-src 'self' data:; base-uri 'none'; frame-ancestors 'none'; form-action 'none'"),
     ], Html(page)).into_response()
+}
+
+/// The AudioWorklet module of the voice features (dictation capture and
+/// live microphone), served as a file of the server so the page policy
+/// above can allow it with `script-src 'self'` instead of `blob:` (which
+/// it never had, so `audioWorklet.addModule` always failed and no
+/// microphone could start in any browser). Its own response carries the
+/// strict policy: it may run as a worklet and load/connect to nothing.
+pub fn voice_worklet() -> Response {
+    ([
+        (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
+        (header::CACHE_CONTROL, "no-store"),
+        (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        (header::CONTENT_SECURITY_POLICY, "default-src 'none'; script-src 'self'"),
+    ], include_str!("webui/voice-worklet.js")).into_response()
 }
 
 /// The Web Worker that runs JavaScript code blocks of the chat. It is a separate script (not a Blob) so that it carries

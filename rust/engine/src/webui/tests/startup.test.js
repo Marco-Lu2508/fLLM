@@ -20,7 +20,12 @@ const vm = require('vm');
 const dir = path.join(__dirname, '..');
 const shell = fs.readFileSync(path.join(dir, 'shell.html'), 'utf8');
 const webuiRs = fs.readFileSync(path.join(dir, '..', 'webui.rs'), 'utf8');
-const order = [...webuiRs.matchAll(/include_str!\("webui\/([a-z0-9-]+\.js)"\)/g)].map((m) => m[1]);
+// The page's own scripts, in order. The worklet module and the runner are
+// separate responses with their own globals (AudioWorkletProcessor / self),
+// so they are not part of the page bundle and never run in this sandbox;
+// the runner was already excluded this way, the worklet joins it because
+// its file is served the same way.
+const order = [...webuiRs.matchAll(/include_str!\("webui\/([a-z0-9-]+\.js)"\)/g)].map((m) => m[1]).filter((f) => f !== 'voice-worklet.js' && f !== 'runner.js');
 assert(order.length >= 30, `the SCRIPT list parsed (${order.length} scripts)`);
 
 const pageIds = new Set([...shell.matchAll(/ id="([^"]+)"/g)].map((m) => m[1]));

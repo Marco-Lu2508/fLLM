@@ -131,6 +131,8 @@ mod ui;
 mod usage_window;
 #[path = "voice.rs"]
 mod voice;
+#[path = "voice_e2e.rs"]
+mod voice_e2e;
 #[path = "web.rs"]
 mod web;
 #[path = "window_research.rs"]
@@ -144,7 +146,7 @@ mod recipes_window;
 mod dialog_dim;
 
 /// The files with a program of their own, see above.
-const OWN_PROGRAM: [&str; 5] = ["chatlist", "rich_blocks", "sessions_window", "fake_engine", "german_store"];
+const OWN_PROGRAM: [&str; 6] = ["chatlist", "rich_blocks", "sessions_window", "fake_engine", "german_store", "libpath_helper"];
 
 #[test]
 fn every_test_file_is_part_of_a_test_program() {

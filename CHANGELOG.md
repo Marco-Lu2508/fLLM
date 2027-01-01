@@ -27,6 +27,7 @@ behaviour between versions).
   untouched.
 
 ### Added
+- **Speaking with a model in the desktop app and the Studio:** dictation into the composer (tap toggle with automatic end of speech, and hold-to-talk), reading aloud with the server's voice (first sentence first, pause, stop, speed, voice choice; the computer's own voice only when chosen), and a live conversation page (listening, thinking, speaking, live transcript, interrupt by speaking, mute, a text box beside it, saved as a normal chat, reconnect after a lost connection). The server reports which speech models it has loaded (`speech` on `/v1/models` and `/api/studio/status`); a missing recogniser or voice is offered with its download size and memory and loaded through `POST /api/studio/voice/load`, with no silent use of a cloud service anywhere; a load that will not start answers with its reason and the old server keeps running, and every voice request carries the server key only to that server, never to a download host or anywhere else. In the Studio the same runs over `getUserMedia` and an AudioWorklet (HTTPS or localhost); the browser's own recognition only as an explicit choice with its privacy note. See [docs/voice.md](docs/voice.md).
 - **Running fLLM as a server for many people** ([docs/cluster.md](docs/cluster.md)): the router is now a
   library module with active health checks, a circuit breaker, session stickiness, advertised
   prefix-block routing, weighted and canary picks, a fair tenant queue with 429 + Retry-After on a

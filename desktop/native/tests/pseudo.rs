@@ -360,6 +360,10 @@ fn every_visible_text_reaches_the_lookup() {
             "Monitor" => { let _ = app.update(Message::Go(View::Monitor)); }
             "Settings" => { let _ = app.update(Message::Go(View::Settings)); }
             "Project" => { let _ = app.update(Message::Go(View::Project)); }
+            "Live" => {
+                app.voice_state_mut().set_devices(std::sync::Arc::new(crate::voice::NoDevices));
+                let _ = app.update(Message::LiveOpen);
+            }
             other => panic!("new View::{other} has no pseudo check"),
         }
         if view == "Settings" {
@@ -1659,6 +1663,7 @@ const PROTOCOL_TABLE: &[(&str, &str)] = &[
     ("monitor.rs", "of"),
     ("monitor.rs", "push"),
     // wire bodies and parsers: JSON keys, URLs, SSE field names
+    ("api.rs", "from_json"),
     ("api.rs", "from_caps"),
     ("api.rs", "fields"),
     ("api.rs", "chat_body_with_tools"),
@@ -1826,6 +1831,19 @@ const PROTOCOL_TABLE: &[(&str, &str)] = &[
     ("app.rs", "shrink_image"),
     ("app.rs", "open_link"),
     ("app.rs", "open_page"),
+    // voice load flow: routes, specs and the speech offers beside the model load
+    ("app.rs", "speech_offer"),
+    ("app.rs", "insert_dictated"),
+    ("app.rs", "ICON_MIC"),
+    ("app.rs", "ICON_PAUSE"),
+    ("app.rs", "ICON_LIVE"),
+    ("app.rs", "VOICE_MODELS_ROUTE"),
+    ("app.rs", "VOICE_PULL_ROUTE"),
+    ("app.rs", "VOICE_PROGRESS_ROUTE"),
+    ("app.rs", "VOICE_LOAD_ROUTE"),
+    ("app.rs", "VOICE_FREE_FIELD"),
+    ("app.rs", "ASR_SPEC"),
+    ("app.rs", "TTS_SPEC"),
     ("app.rs", "run"),
     ("app.rs", "window_icon"),
     // gpu probing: sysfs paths, tool names, targets
@@ -2446,6 +2464,11 @@ const EXEMPTION_TABLE: &[(&str, &str, &str, &str)] = &[
     ("shortcuts.rs", "SHORTCUTS", "Shift+Escape", "a key name, never translated"),
     ("shortcuts.rs", "SHORTCUTS", "Alt+ArrowDown", "a key name, never translated"),
     ("shortcuts.rs", "SHORTCUTS", "Alt+ArrowUp", "a key name, never translated"),
+    ("shortcuts.rs", "SHORTCUTS", "Mod+Shift+D", "a key name, never translated"),
+    ("shortcuts.rs", "SHORTCUTS", "Alt+4", "a key name, never translated"),
+    ("store.rs", "?", "voice_source_server", "a serde default function name in an attribute, never drawn"),
+    ("store.rs", "?", "dictation_toggle_default", "a serde default function name in an attribute, never drawn"),
+    ("voice_app.rs", "fmt", "live_state", "a Debug field name, never drawn"),
     ("shortcuts.rs", "FIXED_KEYS", "Shift+Enter", "a key name, never translated"),
     ("skills.rs", "VIEWS", "all-time", "a view id"),
     ("skills.rs", "finder_card", "all-time", "a view id"),

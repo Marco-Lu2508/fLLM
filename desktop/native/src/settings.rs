@@ -336,6 +336,20 @@ pub struct VoiceView<'a> {
     pub voices: &'a [String],
     /// Whether a program for system notifications is installed.
     pub can_notify: bool,
+    /// The microphones of this computer (name and rate), for the select.
+    pub inputs: &'a [crate::voice::DeviceInfo],
+    /// The speakers of this computer.
+    pub outputs: &'a [crate::voice::DeviceInfo],
+    /// Whether the server's recogniser is loaded.
+    pub asr_loaded: bool,
+    /// Whether the server's voice is loaded.
+    pub tts_loaded: bool,
+    /// The server voice's preset names (empty until loaded).
+    pub server_voices: &'a [String],
+    /// What the last speech-model load said.
+    pub load_note: Option<&'a str>,
+    /// A speech-model load is running (its role).
+    pub loading_role: Option<&'a str>,
 }
 
 /// One voice of the select: the empty one is the default voice (`<option value="">Default</option>).
@@ -1669,13 +1683,38 @@ pub fn page<'a>(
 
     // ---- the Voice and alerts pane of voice.js: dictation, reading aloud, alerts ----
     let v = &prefs.voice;
-    let dictation_note = "Dictation is not available here: this program, or the web view of the desktop app on this system, has no speech recognition, so the microphone button is hidden. Chrome, Edge and Safari have it.";
-    let dictation = column![
+    let dictation_note = if voice.asr_loaded {
+        "Dictation uses the recogniser on your server. The sound is sent to that server only, and nowhere else."
+    } else {
+        "No recogniser is loaded on the server. Load one below, or dictation stays unavailable here."
+    };
+    let input_items: Vec<VoiceChoice> = std::iter::once(VoiceChoice(String::new()))
+        .chain(voice.inputs.iter().map(|d| VoiceChoice(d.name.clone())))
+        .collect();
+    let mut dictation = column![
         setting(
             t,
             "Microphone",
             dictation_note,
-            Space::new().width(180.0).into(),
+            pick_list(
+                input_items.clone(),
+                Some(VoiceChoice(v.input_device.clone())),
+                |c: VoiceChoice| Message::VoiceInputDevice(c.0),
+            )
+            .width(220)
+            .into(),
+        ),
+        setting(
+            t,
+            "Microphone button",
+            "Tap to start and stop, or hold to talk: releasing the button sends what was said.",
+            segmented(
+                t,
+                vec![
+                    ("Tap", v.dictation_mode != "hold", Message::VoiceDictationMode("toggle".into())),
+                    ("Hold", v.dictation_mode == "hold", Message::VoiceDictationMode("hold".into())),
+                ],
+            ),
         ),
         setting(
             t,
@@ -1702,6 +1741,22 @@ pub fn page<'a>(
         ),
     ]
     .spacing(14);
+    if !voice.asr_loaded {
+        dictation = dictation.push(
+            row![
+                text(crate::i18n::tr("Load the recogniser (Qwen3-ASR 0.6B, about 1.9 GB download, about 2.2 GB memory).", &[])).size(12).color(t.muted).width(Length::Fill),
+                button(text(crate::i18n::tr("Download and load", &[])).size(13))
+                    .on_press_maybe((voice.loading_role.is_none()).then_some(Message::VoiceLoad("asr".into())))
+                    .padding([5, 12])
+                    .style(theme::secondary_button(t)),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center),
+        );
+    }
+    if let Some(note) = voice.load_note {
+        dictation = dictation.push(text(note).size(12).color(t.muted));
+    }
 
     let voice_note = if voice.voices.is_empty() {
         "This computer cannot read aloud."
@@ -1710,32 +1765,102 @@ pub fn page<'a>(
     };
     let mut voice_items: Vec<VoiceChoice> = vec![VoiceChoice(String::new())];
     voice_items.extend(voice.voices.iter().cloned().map(VoiceChoice));
-    let reading = column![
+    let output_items: Vec<VoiceChoice> = std::iter::once(VoiceChoice(String::new()))
+        .chain(voice.outputs.iter().map(|d| VoiceChoice(d.name.clone())))
+        .collect();
+    let server_voice_items: Vec<VoiceChoice> = std::iter::once(VoiceChoice(String::new()))
+        .chain(voice.server_voices.iter().cloned().map(VoiceChoice))
+        .collect();
+    let source_is_system = v.source == "system";
+    let mut reading = column![
         setting(
             t,
-            "Voice",
-            voice_note,
-            pick_list(
-                voice_items,
-                Some(VoiceChoice(v.voice.clone())),
-                |c: VoiceChoice| Message::VoiceVoice(c.0),
-            )
-            .width(180)
-            .into(),
+            "Voice source",
+            "The server's own voice model, or this computer's voice. The computer's voice is used only when you choose it here.",
+            segmented(
+                t,
+                vec![
+                    ("Server voice", !source_is_system, Message::VoiceSource("server".into())),
+                    ("Computer voice", source_is_system, Message::VoiceSource("system".into())),
+                ],
+            ),
         ),
-        setting(
+    ]
+    .spacing(14);
+    if source_is_system {
+        reading = reading.push(
+            setting(
+                t,
+                "Voice",
+                voice_note,
+                pick_list(
+                    voice_items,
+                    Some(VoiceChoice(v.voice.clone())),
+                    |c: VoiceChoice| Message::VoiceVoice(c.0),
+                )
+                .width(180)
+                .into(),
+            ),
+        );
+    } else {
+        reading = reading.push(
+            setting(
+                t,
+                "Voice",
+                if voice.tts_loaded {
+                    "The voices of the server's voice model."
+                } else {
+                    "No voice is loaded on the server yet."
+                },
+                pick_list(
+                    server_voice_items,
+                    Some(VoiceChoice(v.server_voice.clone())),
+                    |c: VoiceChoice| Message::VoiceServerVoice(c.0),
+                )
+                .width(180)
+                .into(),
+            ),
+        );
+        if !voice.tts_loaded {
+            reading = reading.push(
+                row![
+                    text(crate::i18n::tr("Load the voice (Qwen3-TTS 0.6B, about 2.5 GB download, about 3 GB memory).", &[])).size(12).color(t.muted).width(Length::Fill),
+                    button(text(crate::i18n::tr("Download and load", &[])).size(13))
+                        .on_press_maybe((voice.loading_role.is_none()).then_some(Message::VoiceLoad("tts".into())))
+                        .padding([5, 12])
+                        .style(theme::secondary_button(t)),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
+            );
+        }
+    }
+    reading = reading
+        .push(setting(
+            t,
+            "Speaker",
+            "Where the voice plays.",
+            pick_list(
+                output_items,
+                Some(VoiceChoice(v.output_device.clone())),
+                |c: VoiceChoice| Message::VoiceOutputDevice(c.0),
+            )
+            .width(220)
+            .into(),
+        ))
+        .push(setting(
             t,
             "Speed",
             "How fast the answer is read.",
             value_slider(t, 0.5..=2.0, v.rate, 0.1, Message::VoiceRate),
-        ),
-        setting(
+        ))
+        .push(setting(
             t,
             "Pitch",
             "How high the voice speaks.",
             value_slider(t, 0.5..=2.0, v.pitch, 0.1, Message::VoicePitch),
-        ),
-        setting(
+        ))
+        .push(setting(
             t,
             "Read answers automatically",
             "Reads each finished answer aloud. The speaker button under an answer reads one answer.",
@@ -1746,8 +1871,8 @@ pub fn page<'a>(
                     ("Off", !v.auto, Message::VoiceAuto(false)),
                 ],
             ),
-        ),
-        setting(
+        ))
+        .push(setting(
             t,
             "Try it",
             "Code and Markdown marks are left out when reading.",
@@ -1756,9 +1881,7 @@ pub fn page<'a>(
                 .padding([5, 12])
                 .style(theme::secondary_button(t))
                 .into(),
-        ),
-    ]
-    .spacing(14);
+        ));
 
     let notify_status = if voice.can_notify {
         String::new()

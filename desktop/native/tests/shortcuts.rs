@@ -195,13 +195,13 @@ fn a_keyboard_event_gives_the_combination_of_boot_js() {
 #[test]
 fn the_list_is_the_one_of_boot_js() {
     use fllm_app::shortcuts::{Shortcut, FIXED_KEYS, MOD_ORDER, SHORTCUTS};
-    assert_eq!(SHORTCUTS.len(), 12, "the twelve shortcuts without the Code ones");
+    assert_eq!(SHORTCUTS.len(), 14, "the fourteen shortcuts without the Code ones: the eleven of the Studio plus voice");
     assert_eq!(SHORTCUTS[0].id, "newChat");
     assert_eq!(SHORTCUTS[0].keys, "Mod+N");
     assert_eq!(
         SHORTCUTS[0].desc,
-        "New chat",
-        "what the list says about the first one"
+        "New chat (new session in Code)",
+        "what the list says about the first one (the words of boot.js)"
     );
     assert_eq!(SHORTCUTS[11].id, "shortcuts");
     // every id is unique and every default parses

@@ -6,8 +6,8 @@ pkgdesc="Standalone Rust LLM and encoder inference server and CLI"
 arch=('x86_64' 'aarch64')
 url="https://github.com/Marco-Lu2508/fLLM"
 license=('Apache-2.0')
-depends=('gcc-libs' 'glibc')
-makedepends=('cargo' 'shaderc')
+depends=('gcc-libs' 'glibc' 'alsa-lib')
+makedepends=('cargo' 'shaderc' 'alsa-lib' 'pkgconf')
 optdepends=(
   'vulkan-icd-loader: Vulkan GPU backend'
   'cuda: NVIDIA CUDA GPU backend'

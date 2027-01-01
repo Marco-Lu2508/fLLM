@@ -623,20 +623,172 @@ static TAKES_OVER: std::sync::Mutex<Option<(Vec<String>, bool)>> = std::sync::Mu
 
 /// Starts a server with `args` that takes over the port from this one. `setup`: it starts without a model.
 /// In a container the same program is started in place of this process once the reply has gone out (see [`exit_after_reply`]).
-pub(in crate::server) fn spawn_replacement(args: Vec<String>, setup: bool) -> Result<(), String> {
-    let exe = std::env::current_exe().map_err(|e| format!("cannot find the server program: {e}"))?;
-    if cfg!(unix) && in_container() {
-        *TAKES_OVER.lock().unwrap_or_else(|e| e.into_inner()) = Some((args, setup));
-        return Ok(());
+/// Queues a hub download and returns its id (the voice load waits on it).
+pub(in crate::server) fn enqueue_download(model: &str, quant: Option<String>) -> Result<u64, String> {
+    enqueue(model, quant)
+}
+
+/// The state of one queued download (`done`/`failed`/`running`/…), if listed.
+pub(in crate::server) fn download_state(id: u64) -> Option<String> {
+    queue().iter().find(|d| d.id == id).map(|d| d.state.to_string())
+}
+
+/// The local path a finished download produced.
+pub(in crate::server) fn download_path(id: u64) -> Option<String> {
+    queue().iter().find(|d| d.id == id && d.state == "done").map(|d| d.path.clone()).filter(|p| !p.is_empty())
+}
+
+/// The failure message of a queued download.
+pub(in crate::server) fn download_error(id: u64) -> Option<String> {
+    queue().iter().find(|d| d.id == id).map(|d| d.message.clone()).filter(|m| !m.is_empty())
+}
+
+/// Starts a replacement whose `loaded` report goes to `ready_file` (the
+/// voice-load rollback probe of studio.rs hands out a private path per
+/// load; the shared beside-the-program file stays for plain model swaps,
+/// which have no probe).
+pub(in crate::server) fn spawn_replacement_with_ready(args: Vec<String>, setup: bool, ready_file: &std::path::Path) -> Result<ProbedReplacement, String> {
+    match spawn_replacement_inner(args, setup, Some(ready_file))? {
+        Some(probed) => Ok(probed),
+        None => Err("the replacement was not started (container exec path)".into()),
     }
+}
+
+pub(in crate::server) fn spawn_replacement(args: Vec<String>, setup: bool) -> Result<(), String> {
+    spawn_replacement_inner(args, setup, None).map(|_| ())
+}
+
+/// A probed replacement (voice load): the child, its report pipe read
+/// end, and the report directory it was handed. The replacement writes
+/// one verdict line on the pipe once its speech model is loaded beside
+/// this server (before the bind); `loaded --tts-model` and friends.
+pub(in crate::server) struct ProbedReplacement {
+    pub child: std::process::Child,
+    pub report: std::fs::File,
+    #[allow(dead_code)]
+    pub report_dir: std::path::PathBuf,
+    /// Drains the child's stdout for the rest of its life: after the
+    /// verdicts the child keeps printing its banner to stdout, and a
+    /// closed pipe would panic it with a broken pipe instead of
+    /// serving. Detached on purpose (EOF ends it with the child).
+    pub drain: Option<std::thread::JoinHandle<()>>,
+}
+
+impl ProbedReplacement {
+    /// Whether the verdicts carried the flag this load asked for.
+    /// The verdicts this load accepts: every `loaded ...` line the
+    /// replacement writes names one speech flag that is present; the
+    /// load passes when its own flag is among them (recogniser first,
+    /// then voice: both flags present, both lines written; the second
+    /// load must not fail on the first line). Pure, for the tests.
+    pub fn accepts(verdicts: &[String], flag: &str) -> bool {
+        let want = format!("loaded {flag}");
+        verdicts.iter().any(|v| v.trim() == want)
+    }
+
+    /// Reads lines until one verdict per expected flag has been seen
+    /// or EOF: both lines of a two-flag start arrive, in argument
+    /// order, and the caller accepts when its flag is among them.
+    /// One buffered reader for the whole wait: a fresh buffer per
+    /// verdict would drop bytes the pipe already delivered past the
+    /// first line (the second load would wait for a line already
+    /// read and discarded).
+    pub fn await_outcome_all(&mut self, flags: &[&str]) -> Result<Vec<String>, String> {
+        use std::io::{BufRead, BufReader};
+        let mut reader = BufReader::new(match self.report.try_clone() {
+            Ok(r) => r,
+            Err(e) => return Err(format!("cannot read the replacement report pipe: {e}")),
+        });
+        let mut found: Vec<String> = Vec::new();
+        let mut last_noise = String::new();
+        while found.len() < flags.len() {
+            let mut line = String::new();
+            match reader.read_line(&mut line) {
+                Ok(0) => {
+                    let tail = if last_noise.trim().is_empty() { String::new() } else { format!(" (last output: {})", last_noise.trim()) };
+                    return Err(format!("the replacement ended without reporting (exit: {}){tail}", self.child.try_wait().ok().flatten().map(|st| st.to_string()).unwrap_or_else(|| "still running".into())));
+                }
+                Ok(_) => {
+                    let verdict = line.trim().to_owned();
+                    if let Some(reason) = verdict.strip_prefix("failed ") {
+                        return Err(reason.trim().to_owned());
+                    }
+                    if verdict.starts_with("loaded ") {
+                        if !found.contains(&verdict) {
+                            found.push(verdict);
+                        }
+                    } else if !verdict.is_empty() {
+                        last_noise = verdict;
+                    }
+                }
+                Err(e) => return Err(format!("reading the replacement report failed: {e}")),
+            }
+        }
+        Ok(found)
+    }
+
+    /// Starts draining the report pipe to its end (called once the
+    /// verdicts are in): every later line the child prints goes to
+    /// the replacement log instead of a closed pipe.
+    pub fn drain_rest(&mut self) {
+        use std::io::{Read, Write};
+        let Ok(mut src) = self.report.try_clone() else { return };
+        let log_path = self.report_dir.join("replacement.log");
+        self.drain = std::thread::Builder::new().name("fllm-replacement-drain".into()).spawn(move || {
+            let Ok(mut log) = std::fs::OpenOptions::new().create(true).append(true).open(&log_path) else { return };
+            let mut buf = [0u8; 8192];
+            loop {
+                match src.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let _ = log.write_all(&buf[..n]);
+                    }
+                }
+            }
+        }).ok();
+    }
+
+    /// Kills and reaps a failed replacement so nothing of it lingers
+    /// beside this server.
+    pub fn discard(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        if let Some(h) = self.drain.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+fn spawn_replacement_inner(args: Vec<String>, setup: bool, ready_file: Option<&std::path::Path>) -> Result<Option<ProbedReplacement>, String> {
+    let exe = std::env::current_exe().map_err(|e| format!("cannot find the server program: {e}"))?;
+    if cfg!(unix) && in_container() && ready_file.is_none() {
+        *TAKES_OVER.lock().unwrap_or_else(|e| e.into_inner()) = Some((args, setup));
+        return Ok(None);
+    }
+    // A probed load (ready_file given) must NOT take the container
+    // exec path: there the replacement only starts when this process
+    // exits on its own, so the probe would wait for a report from a
+    // process that cannot run yet - a deadlock that always times out.
+    // In a container the probed replacement therefore starts beside
+    // this one (its bind still waits for this pid), writes its report,
+    // and this process then exits; exec-on-exit stays for plain model
+    // swaps, which have no probe.
     let mut command = std::process::Command::new(exe);
     command
         .args(args)
         .env("FLLM_REPLACE_SERVER", "1")
         .env("FLLM_STUDIO", "1")
-        .env("FLLM_WAIT_PID", std::process::id().to_string())
         // the desktop app watches its server through this pipe, so the new server keeps it
         .stdin(if std::env::var_os("FLLM_EXIT_ON_STDIN_EOF").is_some() { std::process::Stdio::inherit() } else { std::process::Stdio::null() });
+    // A probed replacement (voice load) loads beside this server at
+    // once: it does NOT wait for this pid, because this pid only leaves
+    // after the probe passes, and the probe needs the load done. The
+    // patient bind still waits for the port once this server exits.
+    // A plain model swap keeps the pid wait: this server exits at once
+    // there, so waiting costs nothing and frees GPU memory first.
+    if ready_file.is_none() {
+        command.env("FLLM_WAIT_PID", std::process::id().to_string());
+    }
     if setup {
         command.env("FLLM_STUDIO_SETUP", "1");
     } else {
@@ -645,8 +797,88 @@ pub(in crate::server) fn spawn_replacement(args: Vec<String>, setup: bool) -> Re
     if let Some(dir) = crate::hub::saved_models_dir() {
         command.env("FLLM_MODELS_DIR", dir);
     }
-    command.spawn().map(|_| ()).map_err(|e| format!("cannot start the new server: {e}"))
+    // The report channel for a probed load is the child's own stdout
+    // pipe (portable: Windows, macOS and Linux alike; no raw fd, no
+    // pipe2, no inheritance flags). The child writes exactly one
+    // verdict line there and nothing else to stdout in this mode:
+    // its ordinary output goes to the replacement log above... (stdout
+    // is the pipe here, so ordinary prints land in the pipe too and
+    // the reader scans lines for the verdict, see `await_outcome_all`.)
+    let mut report_read: Option<std::fs::File> = None;
+    match ready_file {
+        Some(file) => {
+            command.env("FLLM_REPLACEMENT_REPORT_STDOUT", "1");
+            command.env("FLLM_REPLACEMENT_READY", file);
+            command.env("FLLM_REPLACE_SERVER", "1");
+            command.stdout(std::process::Stdio::piped());
+        }
+        None => {
+            if let Ok(exe) = std::env::current_exe() {
+                if let Some(dir) = exe.parent() {
+                    command.env("FLLM_REPLACEMENT_READY", dir.join("fllm-replacement.ready"));
+                    command.env("FLLM_REPLACE_SERVER", "1");
+                }
+            }
+        }
+    }
+    // A probed replacement's stderr goes beside its report file:
+    // when it dies before binding, the spawner names that log in the
+    // failure instead of answering a bare timeout. Its stdout is the
+    // report pipe set above and must stay a pipe.
+    if let Some(file) = ready_file {
+        if let Some(dir) = file.parent() {
+            if let Ok(log) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("replacement.log")) {
+                let err_log = log.try_clone().unwrap_or_else(|_| std::fs::File::open(std::path::Path::new(if cfg!(windows) { "NUL" } else { "/dev/null" })).expect("null device"));
+                command.stderr(err_log);
+            }
+        }
+    }
+    // marker before the spawn target runs: separates "never spawned"
+    // from "spawned and died before printing" in a failed probe
+    if let Some(file) = ready_file {
+        if let Some(dir) = file.parent() {
+            let _ = std::fs::write(dir.join("spawned"), format!("pid-wait env set, exe={}", std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default()));
+        }
+    }
+    let mut child = command.spawn().map_err(|e| format!("cannot start the new server: {e}"))?;
+    // The child's stdout pipe read end: EOF means the replacement is
+    // gone; the verdict line is scanned out of it by `await_outcome_all`.
+    if ready_file.is_some() {
+        if let Some(out) = child.stdout.take() {
+            // ChildStdout is a File on unix (FromRawFd) and wraps a
+            // handle on Windows (FromRawHandle); both conversions are
+            // std's own for the pipe end taken from the spawn above.
+            #[cfg(unix)]
+            {
+                use std::os::unix::io::{FromRawFd, IntoRawFd};
+                let fd = out.into_raw_fd();
+                // SAFETY: the pipe end came from the spawn just above.
+                report_read = Some(unsafe { std::fs::File::from_raw_fd(fd) });
+            }
+            #[cfg(not(unix))]
+            {
+                use std::os::windows::io::{FromRawHandle, IntoRawHandle};
+                let handle = out.into_raw_handle();
+                // SAFETY: handle from the spawn just above.
+                report_read = Some(unsafe { std::fs::File::from_raw_handle(handle) });
+            }
+        }
+    }
+    Ok(match report_read {
+        Some(read) => {
+            let report_dir = ready_file.and_then(|f| f.parent()).map(|d| d.to_path_buf()).unwrap_or_default();
+            Some(ProbedReplacement { child, report: read, report_dir, drain: None })
+        }
+        None => {
+            // plain swap (or the container path returned earlier): the
+            // caller never waits on a report here; keep the child so
+            // it is not reaped early, drop the handle like before
+            let _ = &mut child;
+            None
+        }
+    })
 }
+
 
 /// Ends this process shortly after the reply has gone out. In a container the new server replaces it instead (same process id, so the
 /// container keeps running); if that fails the process ends and the restart policy of the container starts it again.

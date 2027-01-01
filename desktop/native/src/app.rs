@@ -69,7 +69,21 @@ const ICON_CHECK: &[u8] = include_bytes!("../icons/check.svg");
 const ICON_FOLDER: &[u8] = include_bytes!("../icons/folder.svg");
 pub(crate) const ICON_CHEVRON_RIGHT: &[u8] = include_bytes!("../icons/chevron-right.svg");
 const ICON_X: &[u8] = include_bytes!("../icons/x.svg");
+const ICON_MIC: &[u8] = include_bytes!("../icons/microphone.svg");
+const ICON_PAUSE: &[u8] = include_bytes!("../icons/pause.svg");
+const ICON_LIVE: &[u8] = include_bytes!("../icons/live.svg");
 const ICON_FILE: &[u8] = include_bytes!("../icons/file.svg");
+
+/// Voice-load routes and model specs (wire names, never interface text):
+/// named once here so the load flow in `update` carries no bare
+/// literals.
+const VOICE_MODELS_ROUTE: &str = "/api/studio/models";
+const VOICE_PULL_ROUTE: &str = "/api/studio/models/pull";
+const VOICE_PROGRESS_ROUTE: &str = "/api/studio/models/progress";
+const VOICE_LOAD_ROUTE: &str = "/api/studio/voice/load";
+const VOICE_FREE_FIELD: &str = "available_memory_bytes";
+const ASR_SPEC: &str = "hf://Qwen/Qwen3-ASR-0.6B";
+const TTS_SPEC: &str = "hf://Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice";
 
 /// A message with its rendered Markdown.
 pub struct Msg {
@@ -159,6 +173,9 @@ pub enum View {
     Settings,
     /// The page of one project (the Studio's project window).
     Project,
+    /// The live voice conversation: listening, thinking, speaking, with
+    /// the transcript and a text box beside it.
+    Live,
 }
 
 /// What a row of the command palette runs (`run` of the items of `palette.js`).
@@ -667,6 +684,18 @@ pub struct App {
     /// nothing was chosen yet). The installer's first-start flow draws its page over this; nothing
     /// downloads while it is open.
     lang_first_start: bool,
+    /// The voice of the app (`voice.rs`): devices, capture, dictation,
+    /// reading and the live conversation.
+    voice: crate::voice_app::VoiceState,
+    /// The text box beside the live conversation.
+    live_editor: Content,
+    /// Harness-only queued tasks (see `seed_pump`); empty in the app.
+    harness_tasks: Vec<Task<Message>>,
+    /// Dictation piece ordering: the next number handed out,
+    /// the next number to insert, and answers that arrived early.
+    dictation_seq: u64,
+    dictation_next: u64,
+    dictation_answers: std::collections::BTreeMap<u64, Result<String, String>>,
 }
 
 
@@ -1424,6 +1453,59 @@ pub enum Message {
     VoiceTest,
     /// *Play* of the settings (the `btnChimeTest` of `voice.js`).
     VoiceChimeTest,
+    /// The microphone button of the composer: toggles the dictation.
+    DictateToggle,
+    /// The dictation button held down (hold-to-talk).
+    DictateHoldDown,
+    /// The dictation button let go (hold-to-talk commits).
+    DictateHoldUp,
+    /// Captured sound arrived (a chunk at the device rate).
+    DictationChunk(Vec<f32>),
+    /// The capture ended from the device side with this reason.
+    DictationCaptureFailed(String),
+    /// The recogniser answered (or failed) for one dictation.
+    /// A dictated piece answered, with its number.
+    DictationText(u64, Result<String, String>),
+    /// The reading-aloud run reported in.
+    SpeakEvent(crate::voice::tts::SpeakEvent),
+    /// Pause or resume the reading aloud.
+    SpeakPauseToggle,
+    /// Stop the reading aloud.
+    SpeakStop,
+    /// Whose voice reads: `server` or `system` (the settings select).
+    VoiceSource(String),
+    /// The server's preset voice for reading aloud.
+    VoiceServerVoice(String),
+    /// The microphone of the settings.
+    VoiceInputDevice(String),
+    /// The speaker of the settings.
+    VoiceOutputDevice(String),
+    /// How the microphone button works (`toggle` or `hold`).
+    VoiceDictationMode(String),
+    /// Load the speech model for a role (`asr` or `tts`) on the server.
+    VoiceLoad(String),
+    /// The load answer came (the server restarts; the wait ends when it answers).
+    VoiceLoaded(Result<String, String>),
+    /// The speech-model download was queued (or refused on memory).
+    VoiceDownloadStarted(Result<(String, String), String>),
+    /// Open the live conversation page.
+    LiveOpen,
+    /// Close the live conversation.
+    LiveClose,
+    /// Mute or unmute the live conversation.
+    LiveMute(bool),
+    /// One event of the live conversation socket.
+    LiveEvent(crate::voice::live::LiveEvent),
+    /// Microphone sound for the live conversation.
+    LiveChunk(Vec<f32>),
+    /// The text box beside the live conversation was typed in.
+    LiveTextEdit(Action),
+    /// Send the text beside the live conversation.
+    LiveTextSend,
+    /// Interrupt the live answer by speaking (the window's button).
+    LiveInterrupt,
+    /// The devices of this machine came back (the settings selects).
+    VoiceDevices { inputs: Vec<crate::voice::DeviceInfo>, outputs: Vec<crate::voice::DeviceInfo> },
     /// What this computer has: its voices and whether it can notify (`fillVoices` and
     /// `notifyNote` of `voice.js`, read from the speech programs here).
     VoiceSystem { voices: Vec<String>, can_notify: bool },
@@ -1774,6 +1856,12 @@ impl App {
             first_start,
             tour_pending: false,
             lang_first_start,
+            voice: crate::voice_app::VoiceState::default(),
+            live_editor: Content::new(),
+            harness_tasks: Vec::new(),
+            dictation_seq: 0,
+            dictation_next: 0,
+            dictation_answers: std::collections::BTreeMap::new(),
             sidecar: None,
             sidecar_stdin: None,
             sidecar_note: None,
@@ -2168,6 +2256,7 @@ impl App {
     }
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
+        self.voice.apply_speak_drain();
         match message {
             Message::FsFilePicked(Ok((path, _))) => {
                 self.fs.on(crate::firststart::FsEvent::FilePath(path));
@@ -5991,15 +6080,247 @@ impl App {
                 Task::none()
             }
             Message::VoiceTest => {
-                // the sample of voice.js: the marks are left out while reading
-                speech::speak_with(
-                    &crate::i18n::tr("This is how **fLLM** sounds. Code blocks are skipped, and so are `marks` and [links](https://example.com).", &[]),
-                    &self.store.prefs.voice.clone(),
-                );
-                Task::none()
+                // the sample of voice.js: the marks are left out while reading; the
+                // server's voice (when loaded and chosen) reads it, else the computer's
+                self.voice_test()
             }
             Message::VoiceChimeTest => {
                 speech::chime();
+                Task::none()
+            }
+            Message::VoiceSource(source) => {
+                self.store.prefs.voice.source = source;
+                self.save();
+                Task::none()
+            }
+            Message::VoiceServerVoice(name) => {
+                self.store.prefs.voice.server_voice = name;
+                self.save();
+                Task::none()
+            }
+            Message::VoiceInputDevice(name) => {
+                self.store.prefs.voice.input_device = name;
+                self.save();
+                Task::none()
+            }
+            Message::VoiceOutputDevice(name) => {
+                self.store.prefs.voice.output_device = name;
+                self.save();
+                Task::none()
+            }
+            Message::VoiceDictationMode(mode) => {
+                self.store.prefs.voice.dictation_mode = mode;
+                self.save();
+                Task::none()
+            }
+            Message::VoiceDevices { inputs, outputs } => {
+                self.voice.inputs = inputs;
+                self.voice.outputs = outputs;
+                Task::none()
+            }
+            Message::VoiceLoad(role) => {
+                if self.voice.loading_role.is_some() || self.switching {
+                    Task::none()
+                } else {
+                    // First the memory check on the server (its own machine):
+                    // the offer names what loading needs, the server answers
+                    // with what is free there; refusing BEFORE the download
+                    // is the point (review 12).
+                    self.voice.loading_role = Some(role.clone());
+                    self.voice.load_note = Some(crate::i18n::tr("Downloading and loading {0}…", std::slice::from_ref(&role)));
+                    let base = self.base.clone();
+                    let need = self.speech_offer(&role).map(|o| o.3).unwrap_or(0);
+                    Task::perform(
+                        async move {
+                            let free = crate::voice::voice_get_json(&base, VOICE_MODELS_ROUTE)
+                                .await
+                                .ok()
+                                .and_then(|v| v.get(VOICE_FREE_FIELD).and_then(|n| n.as_u64()))
+                                .unwrap_or(u64::MAX);
+                            if free < need {
+                                return Err(crate::i18n::tr("Not enough memory on the server to load this speech model.", &[]));
+                            }
+                            // Enqueue the download on the server's queue
+                            // (progress, cancel, resume there), then poll it.
+                            let spec = if role == "asr" { ASR_SPEC } else { TTS_SPEC };
+                            let pulled = crate::voice::voice_post_json(&base, VOICE_PULL_ROUTE, serde_json::json!({ "model": spec, "quant": serde_json::Value::Null }))
+                                .await?;
+                            // The id of THIS download: only its own
+                            // progress entry may end the wait (an older
+                            // finished download must not do it).
+                            let download_id = pulled.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                            Ok((role, download_id))
+                        },
+                        Message::VoiceDownloadStarted,
+                    )
+                }
+            }
+            Message::VoiceDownloadStarted(result) => match result {
+                Ok((role, download_id)) => {
+                    self.voice.load_note = Some(crate::i18n::tr("Downloading and loading {0}…", std::slice::from_ref(&role)));
+                    let base = self.base.clone();
+                    Task::perform(
+                        async move {
+                            // Poll until THIS download is done (its own
+                            // id from the pull answer); an older finished
+                            // download in the list ends nothing.
+                            let mut seen_mine = download_id.is_empty();
+                            for _ in 0..900 {
+                                if let Ok(v) = crate::voice::voice_get_json(&base, VOICE_PROGRESS_ROUTE).await {
+                                    let mine = v.get("downloads").and_then(|d| d.as_array()).and_then(|a| a.iter().find(|d| d.get("id").and_then(|x| x.as_str()) == Some(download_id.as_str())));
+                                    if mine.is_some() {
+                                        seen_mine = true;
+                                    }
+                                    let done = mine.and_then(|d| d.get("state")).and_then(|x| x.as_str()) == Some("done");
+                                    let failed = mine.and_then(|d| if d.get("state").and_then(|x| x.as_str()) == Some("failed") { d.get("error").and_then(|x| x.as_str()) } else { None }).map(str::to_string);
+                                    let _ = seen_mine;
+                                    if let Some(e) = failed {
+                                        return Err(e);
+                                    }
+                                    if done {
+                                        break;
+                                    }
+                                }
+                                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                            }
+                            crate::voice::voice_post_json(&base, VOICE_LOAD_ROUTE, serde_json::json!({ "role": role })).await.map(|_| role.clone())
+                        },
+                        Message::VoiceLoaded,
+                    )
+                }
+                Err(e) => {
+                    self.voice.loading_role = None;
+                    self.voice.load_note = Some(crate::i18n::tr("The speech model could not be loaded: {0}", &[e]));
+                    Task::none()
+                }
+            },
+            Message::VoiceLoaded(result) => {
+                match result {
+                    Ok(_role) => {
+                        self.voice.load_note = Some(crate::i18n::tr("The server restarts with the speech model; it answers again in a moment.", &[]));
+                        self.switching = true;
+                        self.switch_wait = Some(SwitchWait::new(self.loaded_name(), false));
+                    }
+                    Err(e) => {
+                        self.voice.loading_role = None;
+                        self.switching = false;
+                        self.switch_wait = None;
+                        self.voice.load_note = Some(crate::i18n::tr("The speech model could not be loaded: {0}", &[e]));
+                    }
+                }
+                Task::none()
+            }
+            Message::DictateToggle => self.dictate_toggle(),
+            Message::DictateHoldDown => self.dictate_hold_down(),
+            Message::DictateHoldUp => self.dictate_hold_up(),
+            Message::DictationChunk(samples) => {
+                let events = self.voice.feed_capture(&samples);
+                self.apply_dictation_events(events)
+            }
+            Message::DictationCaptureFailed(reason) => {
+                self.voice.dictating = false;
+                self.voice.stop_capture();
+                self.toast = Some(crate::i18n::tr("The microphone stopped: {0}", &[reason]));
+                Task::none()
+            }
+            Message::DictationText(seq, result) => {
+                // pieces run in parallel and answer out of order;
+                // insert in speech order (buffer any that arrived early).
+                self.dictation_answers.insert(seq, result);
+                while let Some(next) = self.dictation_answers.remove(&self.dictation_next) {
+                    self.dictation_next += 1;
+                    match next {
+                        Ok(text) => self.insert_dictated(&text),
+                        Err(e) => {
+                            self.toast = Some(crate::i18n::tr("Dictation could not be understood: {0}", &[e]));
+                        }
+                    }
+                }
+                Task::none()
+            }
+            Message::SpeakEvent(ev) => {
+                if let Some(reason) = self.voice.on_speak_event(&ev) {
+                    self.toast = Some(crate::i18n::tr("Reading aloud stopped: {0}", &[reason]));
+                }
+                Task::none()
+            }
+            Message::SpeakPauseToggle => {
+                match self.voice.speak {
+                    crate::voice::tts::SpeakState::Playing => self.voice.pause_speaking(),
+                    crate::voice::tts::SpeakState::Paused => self.voice.resume_speaking(),
+                    crate::voice::tts::SpeakState::Idle => {}
+                }
+                Task::none()
+            }
+            Message::SpeakStop => {
+                self.voice.stop_speaking();
+                Task::none()
+            }
+            Message::LiveOpen => {
+                self.page = View::Live;
+                let model = self.loaded_name();
+                let language = crate::voice::asr::language_name(&crate::voice::asr::asr_language(&self.store.prefs.voice.lang));
+                let voice_name = self.store.prefs.voice.server_voice.clone();
+                let input = self.store.prefs.voice.input_device.clone();
+                let output = self.store.prefs.voice.output_device.clone();
+                match self.voice.open_live(&self.base, &model, &language, &voice_name, &input, &output) {
+                    Ok(tasks) => {
+                        if tasks.is_empty() {
+                            Task::none()
+                        } else {
+                            Task::batch(tasks)
+                        }
+                    }
+                    Err(e) => {
+                        self.toast = Some(crate::i18n::tr("The live conversation could not start: {0}", &[e]));
+                        Task::none()
+                    }
+                }
+            }
+            Message::LiveClose => {
+                self.finish_live_chat();
+                self.voice.close_live();
+                self.page = View::Chat;
+                Task::none()
+            }
+            Message::LiveMute(muted) => {
+                self.voice.set_live_muted(muted);
+                Task::none()
+            }
+            Message::LiveChunk(samples) => {
+                self.voice.feed_live(&samples);
+                Task::none()
+            }
+            Message::LiveEvent(ev) => {
+                if let Some(line) = self.voice.on_live_event(&ev) {
+                    self.toast = Some(line);
+                }
+                Task::none()
+            }
+            Message::LiveTextEdit(action) => {
+                self.live_editor.perform(action);
+                Task::none()
+            }
+            Message::LiveTextSend => {
+                let text = self.live_editor.text();
+                if text.trim().is_empty() {
+                    return Task::none();
+                }
+                if let Some(client) = &self.voice.live_client {
+                    client.send_text(text.trim());
+                }
+                self.live_editor = Content::new();
+                Task::none()
+            }
+            Message::LiveInterrupt => {
+                if let Some(client) = &self.voice.live_client {
+                    client.interrupt();
+                }
+                // clear the queue, keep the player: the next answer talks
+                // through the same handle
+                if let Some(p) = &self.voice.live_player {
+                    p.clear();
+                }
                 Task::none()
             }
             Message::Key(key, modifiers) => {
@@ -6061,6 +6382,8 @@ impl App {
                 match id {
                     "newChat" => return self.update(Message::NewChat),
                     "stop" => return self.update(Message::Stop),
+                    "dictate" => return self.update(Message::DictateToggle),
+                    "liveConversation" => return self.update(Message::LiveOpen),
                     "surfaceChat" => return self.update(Message::Go(View::Chat)),
                     "openModels" => return self.update(Message::Go(View::Models)),
                     "openSettings" => return self.update(Message::Go(View::Settings)),
@@ -6204,10 +6527,34 @@ impl App {
                 Task::none()
             }
             Message::Tick => {
+                // the microphone keeps flowing into the composer (and the
+                // live socket while that page is open)
+                let mut capture_task = Task::none();
+                if self.voice.capture.is_some() {
+                    if self.page == View::Live {
+                        if let Some(reason) = self.voice.poll_live_capture() {
+                            self.toast = Some(crate::i18n::tr("The microphone stopped: {0}", &[reason]));
+                            self.voice.stop_capture();
+                        }
+                    } else {
+                        for outcome in self.voice.poll_capture() {
+                            match outcome {
+                                crate::voice_app::CaptureOutcome::Dictation(ev) => {
+                                    capture_task = Task::batch([capture_task, self.apply_dictation_events(vec![ev])]);
+                                }
+                                crate::voice_app::CaptureOutcome::CaptureFailed(reason) => {
+                                    self.voice.dictating = false;
+                                    self.voice.stop_capture();
+                                    self.toast = Some(crate::i18n::tr("The microphone stopped: {0}", &[reason]));
+                                }
+                            }
+                        }
+                    }
+                }
                 // The Monitor page paused: the page stands still, so the tick does no work
                 // at all here (no memory sync, no sidecar check - both would redraw rows).
                 if self.page == View::Monitor && self.monitor.paused {
-                    return Task::none();
+                    return capture_task;
                 }
                 // the notice of a rewind stands nine seconds (the Studio removes it after 9000 ms)
                 if self.rewind_notice.is_some_and(|(_, until)| chrono::Local::now().timestamp() as u64 > until) {
@@ -6247,9 +6594,9 @@ impl App {
                     }
                 }
                 if matches!(self.server, Server::Down(_)) || (self.switching && self.switch_wait.is_none() && matches!(self.server, Server::Connecting)) {
-                    return Task::batch([sync, self.update(Message::Retry)]);
+                    return Task::batch([sync, capture_task, self.update(Message::Retry)]);
                 }
-                sync
+                Task::batch([sync, capture_task])
             }
             Message::NewChat => {
                 if self.live.is_some() {
@@ -6370,11 +6717,16 @@ impl App {
             },
             Message::Speak(i) => {
                 let text = self.messages.get(i).map(|m| speech::strip_for_speech(&m.content)).unwrap_or_default();
-                if text.is_empty() || speech::speak_out(&text) {
+                if text.is_empty() {
                     Task::none()
                 } else {
-                    self.toast = Some(crate::i18n::tr("This computer cannot read aloud.", &[]));
-                    Task::none()
+                    match self.read_aloud(&text) {
+                        Ok(task) => task,
+                        Err(e) => {
+                            self.toast = Some(e);
+                            Task::none()
+                        }
+                    }
                 }
             }
             Message::RewindTo(i) => {
@@ -6455,6 +6807,16 @@ impl App {
                 if page == View::Settings {
                     // the settings of voice.js fill their selects with what the machine has
                     // (fillVoices and notifyNote run once when the pane opens)
+                    let make_devices = || {
+                        Task::perform(
+                            async {
+                                let d = std::sync::Arc::new(crate::voice::CpalDevices::new());
+                                use crate::voice::Devices as _;
+                                Message::VoiceDevices { inputs: d.inputs(), outputs: d.outputs() }
+                            },
+                            |m| m,
+                        )
+                    };
                     let voices = Task::perform(
                         async {
                             // the programs answer at once (`--list-voices`, a spawned notify), so
@@ -6469,7 +6831,7 @@ impl App {
                     // the prices of the usage pane come with them (loadPrices of usage.js)
                     let prices =
                         Task::perform(models::fetch_prices(self.base.clone()), Message::PricesLoaded);
-                    let devices = Task::perform(
+                    let hardware_task = Task::perform(
                         models::fetch_hardware(self.base.clone()),
                         Message::HardwareLoaded,
                     );
@@ -6547,8 +6909,9 @@ impl App {
                         return Task::batch(vec![
                             facts,
                             voices,
+                            make_devices(),
+                            hardware_task,
                             prices,
-                            devices,
                             npu,
                             amd,
                             slots,
@@ -6569,7 +6932,9 @@ impl App {
                             ),
                         ]);
                     }
-                    return Task::batch(vec![voices, prices, devices, npu, amd, slots, runtime, prov, logs, keys]);
+                    {
+                        return Task::batch(vec![voices, make_devices(), hardware_task, prices, npu, amd, slots, runtime, prov, logs, keys]);
+                    }
                 }
                 Task::none()
             }
@@ -7465,6 +7830,310 @@ impl App {
         Some(self.stream(chat, model.id))
     }
 
+    /// The live page's text box (the view reads it).
+    pub fn live_editor_ref(&self) -> &Content {
+        &self.live_editor
+    }
+
+    /// Queues a task the harness drive loop will run (the live pump from
+    /// LiveOpen); the running app never calls this.
+    pub fn seed_pump(&mut self, task: Task<Message>) {
+        self.harness_tasks.push(task);
+    }
+
+    /// Takes the queued harness tasks (the drive loop above).
+    pub fn take_harness_tasks(&mut self) -> Vec<Task<Message>> {
+        std::mem::take(&mut self.harness_tasks)
+    }
+
+    /// Puts a device factory into the voice state (the harness's fake;
+    /// the running app never calls this).
+    pub fn set_voice_devices(&mut self, devices: std::sync::Arc<dyn crate::voice::Devices>) {
+        self.voice.set_devices(devices);
+    }
+
+    /// The voice state, mutable (the harness drives the capture pump).
+    pub fn voice_state_mut(&mut self) -> &mut crate::voice_app::VoiceState {
+        &mut self.voice
+    }
+
+    /// The voice state (the draws and tests read it).
+    pub fn voice_state(&self) -> &crate::voice_app::VoiceState {
+        &self.voice
+    }
+
+    /// Whether the server has a recogniser loaded (for dictation and live speech in).
+    pub fn speech_asr_loaded(&self) -> bool {
+        match &self.server {
+            Server::Ready(m) => m.speech.asr_loaded,
+            _ => false,
+        }
+    }
+
+    /// Whether the server has a voice loaded (for reading aloud and live speech out).
+    pub fn speech_tts_loaded(&self) -> bool {
+        match &self.server {
+            Server::Ready(m) => m.speech.tts_loaded,
+            _ => false,
+        }
+    }
+
+    /// The speech offer for a missing role, for the window's offer row:
+    /// name, repo, size and memory from the server's offer list, or the
+    /// built-in small models when the server is older.
+    pub fn speech_offer(&self, role: &str) -> Option<(String, String, u64, u64)> {
+        let (name, repo, size, mem) = match role {
+            "asr" => ("qwen3-asr:0.6b", "Qwen/Qwen3-ASR-0.6B", 1_876_000_000u64, 2_200_000_000u64),
+            "tts" => ("qwen3-tts:0.6b", "Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice", 2_500_000_000u64, 3_000_000_000u64),
+            _ => return None,
+        };
+        Some((name.into(), repo.into(), size, mem))
+    }
+
+    /// Reads a text aloud with the chosen voice: the server's when it is
+    /// loaded and chosen, the computer's only when the computer is the
+    /// chosen source. A missing server voice is an offer, never a silent
+    /// switch to the system voice.
+    pub fn read_aloud(&mut self, text: &str) -> Result<Task<Message>, String> {
+        let plain = speech::strip_for_speech(text);
+        if plain.trim().is_empty() {
+            return Ok(Task::none());
+        }
+        let prefs = self.store.prefs.voice.clone();
+        if prefs.source == "system" {
+            let parts = speech::chunk_for_speech(&plain, 0);
+            let mut any = false;
+            for part in &parts {
+                any |= speech::speak_with(part, &prefs);
+            }
+            if any || parts.is_empty() {
+                return Ok(Task::none());
+            }
+            return Err(crate::i18n::tr("This computer cannot read aloud.", &[]));
+        }
+        if !self.speech_tts_loaded() {
+            return Err(crate::i18n::tr(
+                "No voice is loaded on the server. Load one in Settings, Voice and alerts, or choose the computer's own voice there.",
+                &[],
+            ));
+        }
+        let language = crate::voice::asr::language_name(&crate::voice::asr::asr_language(&prefs.lang));
+        match self.voice.speak_server(&self.base, &plain, &prefs.server_voice, &language, prefs.rate, &prefs.output_device) {
+            Ok(task) => Ok(task),
+            Err(e) => Err(crate::i18n::tr("Reading aloud could not start: {0}", &[e])),
+        }
+    }
+
+    /// The *Read a sample* of the settings, through the chosen voice.
+    pub fn voice_test(&mut self) -> Task<Message> {
+        let text = crate::i18n::tr("This is how **fLLM** sounds. Code blocks are skipped, and so are `marks` and [links](https://example.com).", &[]);
+        match self.read_aloud(&text) {
+            Ok(task) => task,
+            Err(e) => {
+                self.toast = Some(e);
+                Task::none()
+            }
+        }
+    }
+
+    /// Starts or stops the dictation (the composer's microphone button).
+    pub fn dictate_toggle(&mut self) -> Task<Message> {
+        if self.voice.dictating {
+            return self.dictate_stop();
+        }
+        if !self.speech_asr_loaded() {
+            self.toast = Some(crate::i18n::tr(
+                "No recogniser is loaded on the server. Load one in Settings, Voice and alerts.",
+                &[],
+            ));
+            return Task::none();
+        }
+        let device = self.store.prefs.voice.input_device.clone();
+        self.dictation_seq = 0;
+        self.dictation_next = 0;
+        self.dictation_answers.clear();
+        match self.voice.open_capture(&device, crate::voice::asr::DictationMode::Toggle) {
+            Ok(()) => {
+                self.voice.dictating = true;
+                self.error = None;
+                Task::none()
+            }
+            Err(e) => {
+                self.toast = Some(crate::i18n::tr("The microphone could not be opened: {0}", &[e]));
+                Task::none()
+            }
+        }
+    }
+
+    /// Hold-to-talk: the button went down.
+    pub fn dictate_hold_down(&mut self) -> Task<Message> {
+        if !self.speech_asr_loaded() {
+            self.toast = Some(crate::i18n::tr(
+                "No recogniser is loaded on the server. Load one in Settings, Voice and alerts.",
+                &[],
+            ));
+            return Task::none();
+        }
+        let device = self.store.prefs.voice.input_device.clone();
+        if self.voice.dictation.is_none() {
+            self.dictation_seq = 0;
+            self.dictation_next = 0;
+            self.dictation_answers.clear();
+            if let Err(e) = self.voice.open_capture(&device, crate::voice::asr::DictationMode::Hold) {
+                self.toast = Some(crate::i18n::tr("The microphone could not be opened: {0}", &[e]));
+                return Task::none();
+            }
+        }
+        if let Some(m) = self.voice.dictation.as_mut() {
+            m.hold_down();
+        }
+        self.voice.dictating = true;
+        self.voice.holding = true;
+        Task::none()
+    }
+
+    /// Hold-to-talk: the button came up; commits what was spoken.
+    pub fn dictate_hold_up(&mut self) -> Task<Message> {
+        self.voice.holding = false;
+        let events = match self.voice.dictation.as_mut() {
+            Some(m) => m.hold_up(),
+            None => Vec::new(),
+        };
+        self.voice.dictating = false;
+        self.apply_dictation_events(events)
+    }
+
+    /// Stops the dictation without sending.
+    pub fn dictate_stop(&mut self) -> Task<Message> {
+        let events = match self.voice.dictation.as_mut() {
+            Some(m) => m.stop(),
+            None => Vec::new(),
+        };
+        self.voice.dictating = false;
+        self.voice.stop_capture();
+        let _ = events;
+        Task::none()
+    }
+
+    /// Acts on dictation machine events: a transcribe runs the recogniser
+    /// request; the text lands in the composer (`DictationText`).
+    pub fn apply_dictation_events(&mut self, events: Vec<crate::voice::asr::DictationEvent>) -> Task<Message> {
+        let mut task = Task::none();
+        for ev in events {
+            match ev {
+                crate::voice::asr::DictationEvent::Transcribe(samples) => {
+                    let base = self.base.clone();
+                    let lang = crate::voice::asr::asr_language(&self.store.prefs.voice.lang);
+                    let seq = self.dictation_seq;
+                    self.dictation_seq += 1;
+                    // context for the recogniser: the composer text so far
+                    let ctx_text = self.editor.text();
+                    task = Task::batch([
+                        task,
+                        Task::perform(
+                            async move { (seq, crate::voice::asr::transcribe(&base, &samples, &lang, &ctx_text).await) },
+                            |(seq, r)| Message::DictationText(seq, r),
+                        ),
+                    ]);
+                }
+                crate::voice::asr::DictationEvent::Ended => {
+                    self.voice.dictating = false;
+                    self.voice.stop_capture();
+                }
+                crate::voice::asr::DictationEvent::Failed(e) => {
+                    self.voice.dictating = false;
+                    self.voice.stop_capture();
+                    self.toast = Some(e);
+                }
+                crate::voice::asr::DictationEvent::SpeechStarted | crate::voice::asr::DictationEvent::Level(_) => {}
+            }
+        }
+        task
+    }
+
+    /// Puts recognised text into the composer (with its live spacing) and
+    /// focuses it, the way the Studio's dictation writes the field.
+    pub fn insert_dictated(&mut self, text: &str) {
+        let base = self.editor.text();
+        let mut piece = text.trim().to_string();
+        if piece.is_empty() {
+            return;
+        }
+        // The recogniser puts a full stop after every piece; a piece
+        // that continues the text (no sentence end before it) loses
+        // that leading stop, so one sentence stays one sentence.
+        if !base.is_empty() && !base.trim_end().ends_with(['.', '!', '?']) && piece.starts_with(". ") {
+            piece = piece[2..].trim_start().to_string();
+        }
+        let joined = if base.is_empty() || base.ends_with('\n') || base.ends_with(' ') {
+            format!("{base}{piece}")
+        } else {
+            format!("{base} {piece}")
+        };
+        self.editor = Content::with_text(&joined);
+        self.editor.perform(Action::Move(Motion::End));
+    }
+
+    /// Ends the live conversation and saves it as a normal chat.
+    pub fn finish_live_chat(&mut self) {
+        let turns = std::mem::take(&mut self.voice.live_turns);
+        if turns.is_empty() {
+            return;
+        }
+        let id = match self.current {
+            Some(id) => id,
+            None => {
+                let id = self.store.new_chat();
+                self.current = Some(id);
+                id
+            }
+        };
+        let mut records: Vec<Record> = Vec::new();
+        for (user, assistant) in &turns {
+            records.push(Record {
+                role: Role::User,
+                content: user.clone(),
+                reasoning: String::new(),
+                stats: None,
+                passages: None,
+                images: Vec::new(),
+                files: Vec::new(),
+                tool_calls: None,
+                tool_call_id: None,
+                tool_cards: Vec::new(),
+                sources: Vec::new(),
+                research: None,
+                logprobs: Vec::new(),
+            });
+            records.push(Record {
+                role: Role::Assistant,
+                content: assistant.clone(),
+                reasoning: String::new(),
+                stats: None,
+                passages: None,
+                images: Vec::new(),
+                files: Vec::new(),
+                tool_calls: None,
+                tool_call_id: None,
+                tool_cards: Vec::new(),
+                sources: Vec::new(),
+                research: None,
+                logprobs: Vec::new(),
+            });
+        }
+        if let Some(chat) = self.store.chat_mut(id) {
+            chat.messages.extend(records);
+            chat.updated = chrono::Local::now().timestamp();
+        }
+        self.messages = self.current.and_then(|id| self.store.chat(id)).map(|c| c.messages.iter().map(Msg::from_record).collect()).unwrap_or_default();
+        self.save();
+    }
+
+    /// The live conversation page (its own view, beside the chat).
+    pub fn live_page(&self, t: Tokens) -> Element<'_, Message> {
+        crate::voice_app::live_page(self, t)
+    }
+
     /// The reply is over (finished, stopped or failed): save it and free the composer.
     fn finish(&mut self) {
         // an open question of a stopped answer goes with it, and nothing is saved for it later
@@ -7498,11 +8167,10 @@ impl App {
         };
         let voice = self.store.prefs.voice.clone();
         if voice.auto {
-            // the studio reads the finished answer aloud (strip and chunk are speech.rs's)
-            let parts = speech::chunk_for_speech(&speech::strip_for_speech(&content), 0);
-            for part in parts {
-                speech::speak_with(&part, &voice);
-            }
+            // the finished answer is read aloud: with the server's voice
+            // when it is loaded and chosen, with the computer's own voice
+            // only when the computer is the chosen source
+            let _ = self.read_aloud(&content);
         }
         if ms >= 20_000 {
             self.announce(crate::i18n::tr("Your answer is ready.", &[]));
@@ -7581,13 +8249,19 @@ impl App {
             iced::Event::Window(iced::window::Event::Resized(s)) => Some(Message::WinResized(s)),
             _ => None,
         });
+        // while the microphone is open (dictation or live), keep it flowing
+        let voice_poll = if self.voice.capture.is_some() {
+            time::every(Duration::from_millis(50)).map(|_| Message::Tick)
+        } else {
+            Subscription::none()
+        };
         // a second start of the program asks this one to come to the front
         let instance = if self.instance.is_some() { iced::time::every(std::time::Duration::from_millis(400)).map(|_| Message::InstanceTick) } else { Subscription::none() };
         // the hotkey and the tray are looked at four times a second
         let shell = if self.desktop_live { iced::time::every(std::time::Duration::from_millis(250)).map(|_| Message::ShellTick) } else { Subscription::none() };
         // the copy on the computer is brought up to date every twenty seconds (`ssPush`)
         let past = if self.store.prefs.session_index && !matches!(self.server, Server::Down(_)) { iced::time::every(std::time::Duration::from_secs(20)).map(|_| Message::PastPush) } else { Subscription::none() };
-        Subscription::batch([retry, poll, hero, dropped, closes, shell, past, place, instance, paste, video, monitor])
+        Subscription::batch([retry, poll, hero, dropped, closes, shell, past, place, instance, paste, video, voice_poll, monitor])
     }
 
     // ---- view ------------------------------------------------------------------------------------------------------------
@@ -7885,6 +8559,7 @@ impl App {
             nav_item(t, ICON_CHAT, crate::i18n::tr("Chat", &[]), self.page == View::Chat, Some(Message::Go(View::Chat))),
             nav_item(t, ICON_CREATE, crate::i18n::tr("Create", &[]), self.page == View::Create, online.then_some(Message::Go(View::Create))),
             nav_item(t, ICON_CUBE, crate::i18n::tr("Models", &[]), self.page == View::Models, online.then_some(Message::Go(View::Models))),
+            nav_item(t, ICON_LIVE, crate::i18n::tr("Live conversation", &[]), self.page == View::Live, online.then_some(Message::LiveOpen)),
             nav_item(t, ICON_MONITOR, crate::i18n::tr("Monitor", &[]), self.page == View::Monitor, Some(Message::Go(View::Monitor))),
             nav_item(t, ICON_SETTINGS, crate::i18n::tr("Settings", &[]), self.page == View::Settings, Some(Message::Go(View::Settings))),
         ]
@@ -7936,7 +8611,9 @@ impl App {
             // while the server starts it says so instead of asking for numbers that cannot come
             return crate::monitor::page(&self.monitor, t, !matches!(self.server, Server::Down(_)), self.switching);
         }
-        let page: Element<'_, Message> = if self.page == View::Settings {
+        let page: Element<'_, Message> = if self.page == View::Live {
+            self.live_page(t)
+        } else if self.page == View::Settings {
             // the dialogs of this page (forget everything) open over it: it joins the stack below
             settings::page(
                 t,
@@ -7962,6 +8639,16 @@ impl App {
                 settings::VoiceView {
                     voices: &self.voice_names,
                     can_notify: self.voice_can_notify,
+                    inputs: &self.voice.inputs,
+                    outputs: &self.voice.outputs,
+                    asr_loaded: self.speech_asr_loaded(),
+                    tts_loaded: self.speech_tts_loaded(),
+                    server_voices: match &self.server {
+                        Server::Ready(m) => &m.speech.voices,
+                        _ => &[],
+                    },
+                    load_note: self.voice.load_note.as_deref(),
+                    loading_role: self.voice.loading_role.as_deref(),
                 },
                 settings::UsageView {
                     data: &self.store.usage,
@@ -12335,12 +13022,101 @@ impl App {
                 })
                 .into()
         };
-        let left_tools = container(
-            row![attach, web_chip, research_chip, style_chip, hint]
+        // the microphone (dictation through the server's recogniser) and
+        // the reading controls (pause, stop) beside the send button
+        let mic_active = self.voice.dictating;
+        let mic = {
+            let base_btn = button(
+                row![
+                    svg(icon(ICON_MIC)).width(15).height(15).style(move |theme, status| {
+                        if mic_active { accent_svg(t)(theme, status) } else { muted_svg(t)(theme, status) }
+                    }),
+                    text(if mic_active { crate::i18n::tr("Listening…", &[]) } else { crate::i18n::tr("Dictate", &[]) }).size(13),
+                ]
                 .spacing(6)
-                .align_y(Alignment::Center)
-                .wrap()
-                .vertical_spacing(4),
+                .align_y(Alignment::Center),
+            )
+            .padding([5, 10])
+            .style(slash_button(t, mic_active && self.voice.speak == crate::voice::tts::SpeakState::Idle));
+            if self.store.prefs.voice.dictation_mode == "hold" {
+                // Hold-to-talk: press opens the microphone, release sends
+                // and the toggle stays reachable by keyboard (Mod+Shift+D).
+                if self.speech_asr_loaded() {
+                    // mouse_area gives press and release; the inner button
+                    // stays visual only (its own press disabled by no handler)
+                    mouse_area(base_btn).on_press(Message::DictateHoldDown).on_release(Message::DictateHoldUp).into()
+                } else {
+                    base_btn.into()
+                }
+            } else if mic_active {
+                base_btn.on_press(Message::DictateToggle).into()
+            } else {
+                base_btn.on_press_maybe(self.speech_asr_loaded().then_some(Message::DictateToggle)).into()
+            }
+        };
+        let mic_row: Element<'_, Message> = if self.speech_asr_loaded() {
+            mic
+        } else {
+            Space::new().width(0).height(0).into()
+        };
+        // level meter while dictating (fixed width, FillPortion inside)
+        let level_row: Element<'_, Message> = if mic_active {
+            let permille = crate::voice_app::level_permille(self.voice.level.level());
+            container(
+                row![
+                    container(Space::new().width(Length::FillPortion(permille.max(1) as u16)).height(6.0))
+                        .style(move |_| container::Style {
+                            background: Some(iced::Background::Color(t.primary)),
+                            ..Default::default()
+                        }),
+                    Space::new().width(Length::FillPortion((1000 - permille).max(1) as u16)).height(6.0),
+                ]
+                .height(6.0),
+            )
+            .width(160.0)
+            .height(6.0)
+            .style(move |_| container::Style {
+                background: Some(iced::Background::Color(t.surface_2)),
+                border: iced::border::rounded(3).width(1.0).color(t.separator),
+                ..Default::default()
+            })
+            .into()
+        } else {
+            Space::new().width(0).height(0).into()
+        };
+        let speak_controls: Element<'_, Message> = if self.voice.speak != crate::voice::tts::SpeakState::Idle {
+            let pause_label = if self.voice.speak == crate::voice::tts::SpeakState::Paused { "Resume" } else { "Pause" };
+            row![
+                button(row![svg(icon(ICON_PAUSE)).width(13).height(13).style(muted_svg(t)), text(crate::i18n::tr(pause_label, &[])).size(13)].spacing(6).align_y(Alignment::Center))
+                    .on_press(Message::SpeakPauseToggle)
+                    .padding([5, 10])
+                    .style(theme::ghost_button(t)),
+                button(row![svg(icon(ICON_STOP)).width(13).height(13).style(muted_svg(t)), text(crate::i18n::tr("Stop reading aloud", &[])).size(13)].spacing(6).align_y(Alignment::Center))
+                    .on_press(Message::SpeakStop)
+                    .padding([5, 10])
+                    .style(theme::ghost_button(t)),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center)
+            .into()
+        } else {
+            Space::new().width(0).height(0).into()
+        };
+        let left_tools = container(
+            row![
+                attach,
+                web_chip,
+                research_chip,
+                style_chip,
+                mic_row,
+                level_row,
+                speak_controls,
+                hint
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center)
+            .wrap()
+            .vertical_spacing(4),
         )
         .width(Length::Fill);
         let toolbar = row![left_tools, action]

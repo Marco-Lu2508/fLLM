@@ -27,6 +27,7 @@
     $('navNewChat').addEventListener('click', startNewChat);
     $('navCreate').addEventListener('click', () => switchSurface('create'));
     $('navHub').addEventListener('click', () => switchSurface('hub'));
+    if ($('navLive')) $('navLive').addEventListener('click', () => { if (typeof window.fllmOpenLive === 'function') window.fllmOpenLive(); else switchSurface('live'); });
     $('navMonitor').addEventListener('click', () => switchSurface('monitor'));
     $('navSettings').addEventListener('click', () => switchSurface('settings'));
     $('btnGenGoHub').addEventListener('click', () => switchSurface('hub'));
@@ -127,6 +128,8 @@
     const SHORTCUTS = [
       { id: 'newChat', keys: 'Mod+N', desc: 'New chat (new session in Code)' },
       { id: 'search', keys: 'Mod+K', desc: 'Search chats and settings' },
+      { id: 'dictate', keys: 'Mod+Shift+D', desc: 'Dictate with the microphone' },
+      { id: 'liveConversation', keys: 'Alt+4', desc: 'Open the live conversation' },
       { id: 'focusComposer', keys: 'Shift+Escape', desc: 'Put the cursor in the message field' },
       { id: 'toggleSidebar', keys: 'Mod+B', desc: 'Show or hide the sidebar' },
       { id: 'stop', keys: 'Escape', desc: 'Stop the answer, close a window' },

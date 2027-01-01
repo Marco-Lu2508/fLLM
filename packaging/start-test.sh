@@ -9,6 +9,9 @@
 # error shipped once). scripts/check-shell.py runs bash -n over it.
 set -euo pipefail
 apt-get update -qq
+# NOTE: libasound is deliberately NOT installed here: the AppImage bundles
+# libasound.so.2 and the deb Depends on libasound2t64, so this clean container
+# proves the app still starts on a machine without ALSA from the system.
 apt-get install -y -qq curl xvfb procps libvulkan1 mesa-vulkan-drivers >/dev/null
 # the checks below are worthless without their tools (a missing
 # pgrep reads as "ended"): fail here, naming what is missing
