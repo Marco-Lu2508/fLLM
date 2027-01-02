@@ -9,6 +9,14 @@
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 
+// amd_hip_fp16.h declares __ldg(const __half*) and __ldg(const __half2*) inside an unnamed namespace. The sources here open an
+// unnamed namespace of their own, and unqualified lookup for `__ldg` then stops at that namespace, so the float / int / ...
+// overloads that hip_ldg.h declares at global scope are never considered ("no matching function for call to '__ldg'" with
+// ROCm 6.4). Bring the global overloads into the unnamed namespace as well.
+namespace {
+using ::__ldg;
+}
+
 #define FLLM_HIP 1
 
 #define cudaStream_t hipStream_t
