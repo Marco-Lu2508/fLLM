@@ -41,7 +41,7 @@
       const tpm = parseFloat($('inpKeyTpm').value) || null;
       const res = await apiFetch('/api/studio/keys', { method: 'POST', body: { label, rpm, tpm, admin: $('chkKeyAdmin').checked } });
       const data = await res.json();
-      if (!res.ok) { toast(data.error?.message || 'The key could not be created'); return; }
+      if (!res.ok) { toast(data.error?.message || tr('The key could not be created')); return; }
       state.apiKey = data.secret;
       localStorage.setItem(STORAGE.apiKey, state.apiKey);
       $('newKeySecretText').textContent = data.secret;
@@ -52,7 +52,7 @@
       $('chkKeyAdmin').checked = false;
       refreshApiKeys();
       updateCliAndSdkSnippets();
-      toast(`API key "${data.key.label}" created`);
+      toast(tr('API key "{0}" created', data.key.label));
     });
     $('btnCopyNewKey').addEventListener('click', async () => {
       try { await navigator.clipboard.writeText($('newKeySecretText').textContent); toast(tr('API key copied')); } catch { toast(tr('The browser did not allow copying. Select the key and copy it by hand.')); }
@@ -139,7 +139,7 @@
       const src = state.status?.model?.name || '';
       if (!src) { toast(tr('Load a model first; an alias points to the loaded model.')); return; }
       const res = await apiFetch('/api/copy', { method: 'POST', body: { source: src, destination: dest } });
-      if (res.ok) { $('inpNewAlias').value = ''; toast(`Alias "${dest}" added`); refreshStudioStatus(); }
+      if (res.ok) { $('inpNewAlias').value = ''; toast(tr('Alias "{0}" added', dest)); refreshStudioStatus(); }
     });
     $('providerAliasesList').addEventListener('click', async (e) => {
       const del = e.target.closest('[data-del-alias]');

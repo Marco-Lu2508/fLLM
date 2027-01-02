@@ -284,23 +284,22 @@
     // ---- projects -------------------------------------------------------------------
     const prjUsed = (project) => (project.docs || []).reduce((s, d) => s + d.text.length, 0);
 
-    /** Joins a pure block's error/note parts for display: numbers formatted, words through tr(). */
-    function prjPartsText(parts) {
-      const nums = parts.filter((x) => typeof x === 'number');
-      const key = parts.map((x) => (typeof x === 'number' ? '{0}' : x)).join('');
-      return tr(key, ...nums.map((n) => uiFormatNumber(n)));
+    /** Joins a pure block's error/note for display: the catalogue key of prjFitDoc filled with its values, the file name among them. */
+    function prjPartsText(fit) {
+      const values = (fit.values || []).map((v) => (typeof v === 'number' ? uiFormatNumber(v) : v));
+      return tr(fit.key, ...values);
     }
 
     /** Can this document go into the project knowledge? Cuts it to the room left, or refuses with the reason. */
     function prjFitDoc(projects, project, name, text) {
       const t = String(text || '');
-      if (!t.trim()) return { errorParts: [name, ' has no readable text.'] };
+      if (!t.trim()) return { errorKey: '{0} has no readable text.', errorValues: [name] };
       const roomProject = PRJ_LIMITS.project - prjUsed(project);
       const roomTotal = PRJ_LIMITS.total - projects.reduce((s, p) => s + prjUsed(p), 0);
-      if (roomProject < PRJ_LIMITS.minRoom) return { errorParts: [name, ' was not added: the knowledge of this project is full (', PRJ_LIMITS.project, ' characters). Remove a document first.'] };
-      if (roomTotal < PRJ_LIMITS.minRoom) return { errorParts: [name, ' was not added: the browser storage kept for projects is full (', PRJ_LIMITS.total, ' characters in all projects). Remove a document first.'] };
+      if (roomProject < PRJ_LIMITS.minRoom) return { errorKey: '{0} was not added: the knowledge of this project is full ({1} characters). Remove a document first.', errorValues: [name, PRJ_LIMITS.project] };
+      if (roomTotal < PRJ_LIMITS.minRoom) return { errorKey: '{0} was not added: the browser storage kept for projects is full ({1} characters in all projects). Remove a document first.', errorValues: [name, PRJ_LIMITS.total] };
       const room = Math.min(PRJ_LIMITS.doc, roomProject, roomTotal);
-      if (t.length > room) return { text: t.slice(0, room), noteParts: [name, ' is long: only its first ', room, ' characters are kept in the project.'] };
+      if (t.length > room) return { text: t.slice(0, room), noteKey: '{0} is long: only its first {1} characters are kept in the project.', noteValues: [name, room] };
       return { text: t };
     }
 
@@ -352,7 +351,7 @@
     }
     function prjWrite(key, value, what) {
       try { localStorage.setItem(key, JSON.stringify(value)); return true; } catch {
-        toast(`The browser storage is full: ${what} could not be saved. Delete old chats or documents, or export them first.`);
+        toast(tr('The browser storage is full: {0} could not be saved. Delete old chats or documents, or export them first.', what));
         return false;
       }
     }
@@ -402,8 +401,8 @@
       const mig = asstMigrate(customPresets(), P.assistants, prjRead(PRJ_KEYS.migrated, []) || []);
       if (mig.added || mig.done.length) {
         P.assistants = mig.assistants;
-        prjWrite(PRJ_KEYS.assistants, P.assistants, 'the migrated assistants');
-        prjWrite(PRJ_KEYS.migrated, mig.done, 'the migrated assistants');
+        prjWrite(PRJ_KEYS.assistants, P.assistants, tr('the migrated assistants'));
+        prjWrite(PRJ_KEYS.migrated, mig.done, tr('the migrated assistants'));
       }
       P.projects = (prjRead(PRJ_KEYS.projects, []) || []).filter((p) => p && typeof p.id === 'string').map((p) => ({
         id: p.id, name: String(p.name || 'Project').slice(0, PRJ_LIMITS.name), instructions: String(p.instructions || '').slice(0, PRJ_LIMITS.instructions),
@@ -418,8 +417,8 @@
       P.prompts = (Array.isArray(prjRead(PRJ_KEYS.prompts, [])) ? prjRead(PRJ_KEYS.prompts, []) : []).filter((p) => p && p.title && typeof p.text === 'string')
         .map((p) => ({ id: String(p.id || uid('pr')), title: String(p.title).slice(0, PRJ_LIMITS.promptTitle), text: p.text.slice(0, PRJ_LIMITS.promptText) })).slice(0, PRJ_LIMITS.prompts);
     }
-    const prjSaveProjects = () => prjWrite(PRJ_KEYS.projects, state.prj.projects, 'the projects');
-    const prjSavePersonal = () => { const ok = prjWrite(PRJ_KEYS.personal, state.prj.personal, 'your personalization'); if (ok) memSyncSoon(); return ok; };
+    const prjSaveProjects = () => prjWrite(PRJ_KEYS.projects, state.prj.projects, tr('the projects'));
+    const prjSavePersonal = () => { const ok = prjWrite(PRJ_KEYS.personal, state.prj.personal, tr('your personalization')); if (ok) memSyncSoon(); return ok; };
 
     // ---- server copy of the memory (memory.json next to studio.json) --------------------------------
     let memSyncTimer = null;
@@ -448,15 +447,15 @@
         const list = memSanitize(doc && doc.memories, () => uid('mem'));
         if (list.length) {
           state.prj.personal.memories = list;
-          prjWrite(PRJ_KEYS.personal, state.prj.personal, 'your personalization');
+          prjWrite(PRJ_KEYS.personal, state.prj.personal, tr('your personalization'));
           memSynced = JSON.stringify(memDoc());
           memRender();
-          toast(`${list.length} remembered fact${list.length === 1 ? '' : 's'} restored from the copy on this computer.`);
+          toast(trPlural('facts.restored', list.length));
         }
       } catch { /* no server copy */ }
     }
-    const prjSavePrompts = () => prjWrite(PRJ_KEYS.prompts, state.prj.prompts, 'the prompt library');
-    const asstSaveList = () => prjWrite(PRJ_KEYS.assistants, state.prj.assistants, 'the assistants');
+    const prjSavePrompts = () => prjWrite(PRJ_KEYS.prompts, state.prj.prompts, tr('the prompt library'));
+    const asstSaveList = () => prjWrite(PRJ_KEYS.assistants, state.prj.assistants, tr('the assistants'));
 
     // ---- assistants -----------------------------------------------------------------
     const asstAll = () => [...asstBuiltins(BUILTIN_PRESETS, ASST_META), ...state.prj.assistants];
@@ -475,9 +474,9 @@
     function asstRender() {
       const cur = asstEffectiveId();
       const a = cur ? asstById(cur) : null;
-      $('presetLabel').textContent = a ? a.name : 'Custom';
+      $('presetLabel').textContent = a ? tr(a.name) : tr('Custom');
       $('presetBadge').innerHTML = asstBadge(a || { icon: 'pen', color: 'patina' });
-      $('btnPresets').title = tr("Assistant: {0}. Click to choose another.", a ? a.name : 'custom instructions');
+      $('btnPresets').title = tr("Assistant: {0}. Click to choose another.", a ? a.name : tr('custom instructions'));
       $('presetItems').innerHTML = asstAll().map((x) => `
         <div class="as-row ${x.id === cur ? 'active' : ''}" data-preset="${escapeHtml(x.id)}" title="${escapeHtml(x.system ? tr(x.system) : tr('No instructions'))}">
           ${asstBadge(x)}
@@ -503,7 +502,7 @@
           state.selectedModel = a.model;
           $('activeModelLabel').textContent = a.model;
         } else if (!opts.silent) {
-          toast(`The model "${a.model}" of this assistant is not available here; the current model stays.`);
+          toast(tr('The model "{0}" of this assistant is not available here; the current model stays.', a.model));
         }
       }
       const t = currentThread();
@@ -511,11 +510,11 @@
       asstRender();
       prjRenderStarters();
       updateContextMeter();
-      if (!opts.silent) toast(`Assistant "${a.name}" selected`);
+      if (!opts.silent) toast(tr('Assistant "{0}" selected', a.name));
     }
 
     async function asstSaveCurrent() {
-      const name = await askDialog({ title: 'Save as assistant', text: 'Saves the current instructions and sampling values as a new assistant.', input: '', ok: 'Save' });
+      const name = await askDialog({ title: tr('Save as assistant'), text: tr('Saves the current instructions and sampling values as a new assistant.'), input: '', ok: tr('Save') });
       if (!name) return;
       const s = getSampler();
       const a = asstSanitize({ name, system: s.system_prompt, temperature: s.temperature, top_p: s.top_p, top_k: s.top_k, model: '' }, prjMakeId('as'));
@@ -528,21 +527,21 @@
       if (t) { t.preset = a.id; saveThreads(); }
       asstRender();
       prjRenderStarters();
-      toast(`Assistant "${a.name}" saved`);
+      toast(tr('Assistant "{0}" saved', a.name));
     }
 
     // editor
     const asEd = { id: null, icon: 'bot', color: 'patina' };
     function asstEditorPaint() {
       $('asIconRow').innerHTML = ASST_ICONS.map((i) => `<button type="button" class="as-pick ${i === asEd.icon ? 'active' : ''}" data-as-icon="${i}">${prjIcon(ASST_PATHS[i])}</button>`).join('');
-      $('asColorRow').innerHTML = ACCENT_COLORS.map((c) => `<button type="button" class="accent-swatch ${c.value === asEd.color ? 'active' : ''}" data-as-color="${c.value}" title="${c.name}" style="background:${c.thumb};"></button>`).join('');
+      $('asColorRow').innerHTML = ACCENT_COLORS.map((c) => `<button type="button" class="accent-swatch ${c.value === asEd.color ? 'active' : ''}" data-as-color="${c.value}" title="${escapeHtml(tr(c.name))}" style="background:${c.thumb};"></button>`).join('');
     }
     function asstOpenEditor(a) {
       const copy = a && a.builtin;
       asEd.id = a && !copy ? a.id : null;
       asEd.icon = a ? a.icon : 'bot';
       asEd.color = a ? a.color : 'patina';
-      $('asTitle').textContent = !a ? 'New assistant' : copy ? `Copy of "${a.name}"` : 'Edit assistant';
+      $('asTitle').textContent = !a ? tr('New assistant') : copy ? tr('Copy of "{0}"', a.name) : tr('Edit assistant');
       $('asName').value = a ? (copy ? `${a.name} (copy)` : a.name) : '';
       $('asSystem').value = a ? a.system : '';
       $('asTemp').value = a ? a.temperature : 0.7;
@@ -579,11 +578,11 @@
       if (state.preset === a.id || asEd.id === null) asstApply(a.id, { silent: true });
       asstRender();
       prjRenderStarters();
-      toast(`Assistant "${a.name}" saved`);
+      toast(tr('Assistant "{0}" saved', a.name));
     }
     async function asstEditorDelete() {
       const a = asstById(asEd.id);
-      if (!a || !(await askDialog({ title: 'Delete assistant?', text: `"${a.name}" will be deleted. Chats that used it keep their instructions.`, ok: 'Delete', danger: true }))) return;
+      if (!a || !(await askDialog({ title: tr('Delete assistant?'), text: tr('"{0}" will be deleted. Chats that used it keep their instructions.', a.name), ok: tr('Delete'), danger: true }))) return;
       state.prj.assistants = state.prj.assistants.filter((x) => x.id !== a.id);
       asstSaveList();
       if (state.preset === a.id) { state.preset = null; localStorage.removeItem(PRJ_KEYS.current); }
@@ -595,7 +594,7 @@
       const r = asstParseImport(text, prjMakeId('as'));
       if (r.error) { toast(r.error); return; }
       state.prj.assistants.push(r.assistant);
-      if (asstSaveList()) { asstRender(); toast(`Assistant "${r.assistant.name}" imported`); }
+      if (asstSaveList()) { asstRender(); toast(tr('Assistant "{0}" imported', r.assistant.name)); }
     }
 
     $('btnPresets').addEventListener('click', (e) => { e.stopPropagation(); $('modelDropdownMenu').classList.remove('open'); $('presetMenu').classList.toggle('open'); });
@@ -629,7 +628,7 @@
       const id = asstEffectiveId();
       const a = (id && asstById(id)) || { name: 'Assistant', starters: [] };
       $('starterPills').innerHTML = asstStarters(a).map((s) => { const shown = tr(s); return `<button class="starter-pill" data-prompt="${escapeHtml(shown)}"><span>${escapeHtml(shown.length > 110 ? `${shown.slice(0, 108)}…` : shown)}</span></button>`; }).join('') +
-        (id && !asstById(id).builtin ? `<button class="starter-pill starter-edit" data-action="edit-starters" title="" + tr("Edit the suggestions of this assistant") + "><span>` + tr("Edit suggestions") + `</span></button>` : '');
+        (id && !asstById(id).builtin ? `<button class="starter-pill starter-edit" data-action="edit-starters" title="${escapeHtml(tr('Edit the suggestions of this assistant'))}" aria-label="${escapeHtml(tr('Edit the suggestions of this assistant'))}"><span>` + tr("Edit suggestions") + `</span></button>` : '');
     }
     $('starterPills').addEventListener('click', (e) => {
       if (e.target.closest('[data-action="edit-starters"]')) asstOpenEditor(asstById(asstEffectiveId()));
@@ -652,20 +651,20 @@
       box.innerHTML = P.projects.map((p) => {
         const chats = prjChatsOf(p.id).filter((t) => !t.archived);
         const open = P.open.has(p.id);
-        return `<div class="prj-row" data-pid="${p.id}" data-drop="project" title="" + tr("Open the project page. Drop a chat here to move it into the project.") + ">
-            <button class="prj-chev ${open ? 'open' : ''}" data-prj-toggle="${p.id}" title="${open ? tr("Hide") : tr("Show")} the chats">${prjIcon(PRJ_SVG.chevron)}</button>
+        return `<div class="prj-row" data-pid="${p.id}" data-drop="project" title="${escapeHtml(tr('Open the project page. Drop a chat here to move it into the project.'))}">
+            <button class="prj-chev ${open ? 'open' : ''}" data-prj-toggle="${p.id}" title="${escapeHtml(open ? tr('Hide the chats') : tr('Show the chats'))}" aria-label="${escapeHtml(open ? tr('Hide the chats') : tr('Show the chats'))}">${prjIcon(PRJ_SVG.chevron)}</button>
             <span class="prj-name">${prjIcon(PRJ_SVG.folder)}<span>${escapeHtml(p.name)}</span></span>
             <span class="prj-count">${chats.length}</span>
             <div class="thread-row-actions">
-              <button class="btn-icon btn-icon-xs" data-prj-ren="${p.id}" title="" + tr("Rename") + ">${prjIcon(PRJ_SVG.edit)}</button>
-              <button class="btn-icon btn-icon-xs" data-prj-del="${p.id}" title="" + tr("Delete the project") + ">${prjIcon(PRJ_SVG.x)}</button>
+              <button class="btn-icon btn-icon-xs" data-prj-ren="${p.id}" title="${escapeHtml(tr('Rename'))}" aria-label="${escapeHtml(tr('Rename'))}">${prjIcon(PRJ_SVG.edit)}</button>
+              <button class="btn-icon btn-icon-xs" data-prj-del="${p.id}" title="${escapeHtml(tr('Delete the project'))}" aria-label="${escapeHtml(tr('Delete the project'))}">${prjIcon(PRJ_SVG.x)}</button>
             </div>
-          </div>${open ? (chats.map(prjThreadRow).join('') || '<div class="thread-empty prj-empty">No chats yet</div>') : ''}`;
+          </div>${open ? (chats.map(prjThreadRow).join('') || ('<div class="thread-empty prj-empty">' + tr('No chats yet') + '</div>')) : ''}`;
       }).join('');
     }
 
     async function prjCreate() {
-      const name = await askDialog({ title: 'New project', text: 'A project groups chats and gives them shared instructions and documents.', input: '', ok: 'Create' });
+      const name = await askDialog({ title: tr('New project'), text: tr('A project groups chats and gives them shared instructions and documents.'), input: '', ok: tr('Create') });
       if (!name) return;
       const p = { id: uid('prj'), name: name.slice(0, PRJ_LIMITS.name), instructions: '', docs: [], createdAt: Date.now(), updatedAt: Date.now() };
       state.prj.projects.push(p);
@@ -674,7 +673,7 @@
     }
     async function prjRename(id) {
       const p = prjById(id);
-      const name = p && await askDialog({ title: 'Rename project', input: p.name, ok: 'Rename' });
+      const name = p && await askDialog({ title: tr('Rename project'), input: p.name, ok: tr('Rename') });
       if (!name) return;
       p.name = name.slice(0, PRJ_LIMITS.name);
       prjSaveProjects();
@@ -686,7 +685,7 @@
       const p = prjById(id);
       if (!p) return;
       const n = prjChatsOf(id).length;
-      if (!(await askDialog({ title: 'Delete project?', text: `"${p.name}" and its ${p.docs.length} document${p.docs.length === 1 ? '' : 's'} will be deleted. Its ${n} chat${n === 1 ? '' : 's'} stay in your list.`, ok: 'Delete', danger: true }))) return;
+      if (!(await askDialog({ title: tr('Delete project?'), text: tr('"{0}" will be deleted, including its {1} documents and its {2} chats. The chats stay in your chat list.', p.name, uiFormatNumber(p.docs.length), uiFormatNumber(n)), ok: tr('Delete'), danger: true }))) return;
       state.threads.forEach((t) => { if (t.project === id) t.project = null; });
       state.prj.projects = state.prj.projects.filter((x) => x.id !== id);
       ragIndexCache.clear();
@@ -707,7 +706,7 @@
       prjRenderSidebar();
       renderThreadList();
       updateChatChrome();
-      if (n) toast(projectId ? `${n} chat${n === 1 ? '' : 's'} moved to "${prjById(projectId)?.name}"` : `${n} chat${n === 1 ? '' : 's'} taken out of the project`);
+      if (n) toast(projectId ? trPlural('chats.moved', n, prjById(projectId)?.name) : trPlural('chats.taken_out', n));
     }
 
     /** A small dialog to choose a project; resolves with its id, '' for "no project" or null when cancelled. */
@@ -739,12 +738,12 @@
       $('prjDocs').innerHTML = p.docs.length ? p.docs.map((d) => `
         <div class="prj-doc">${prjIcon('<path d="M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5z"/><path d="M14 2v6h6"/>')}
           <span class="prj-doc-name" title="${escapeHtml(d.name)}">${escapeHtml(d.name)}</span>
-          <span class="prj-doc-size">${formatBytes(d.text.length)}${d.pages ? `, ${d.pages} pages` : ''}</span>
-          <button class="btn-icon btn-icon-xs" data-prj-rmdoc="${d.id}" title="" + tr("Remove from the project") + ">${prjIcon(PRJ_SVG.x)}</button>
+          <span class="prj-doc-size">${formatBytes(d.text.length)}${d.pages ? ', ' + trPlural('project.pages.word', d.pages) : ''}</span>
+          <button class="btn-icon btn-icon-xs" data-prj-rmdoc="${d.id}" title="${escapeHtml(tr('Remove from the project'))}" aria-label="${escapeHtml(tr('Remove from the project'))}">${prjIcon(PRJ_SVG.x)}</button>
         </div>`).join('') : '<div class="thread-empty">' + tr("No documents yet. Add files that every chat of this project should be able to search.") + '</div>';
       const chats = prjChatsOf(p.id);
       $('prjChats').innerHTML = chats.length ? chats.map((t) => `
-        <button class="nav-item" data-prj-chat="${t.id}"><span class="prj-chat-title">${escapeHtml(t.title)}</span><span class="quant-chip" style="margin-left:auto;">${t.archived ? 'archived · ' : ''}${uiFormatDate(t.updatedAt)}</span></button>`).join('')
+        <button class="nav-item" data-prj-chat="${t.id}"><span class="prj-chat-title">${escapeHtml(t.title)}</span><span class="quant-chip" style="margin-left:auto;">${t.archived ? tr('archived') + ' · ' : ''}${uiFormatDate(t.updatedAt)}</span></button>`).join('')
         : '<div class="thread-empty">' + tr("No chats in this project yet.") + '</div>';
     }
 
@@ -766,30 +765,30 @@
         let text;
         let pages;
         try {
-          if (file.type.startsWith('image/')) { toast(`${file.name}: images cannot be searched. Add text, PDF or Office files.`); continue; }
+          if (file.type.startsWith('image/')) { toast(tr('{0}: images cannot be searched. Add text, PDF or Office files.', file.name)); continue; }
           if (RAG_SERVER_EXT.test(file.name)) {
-            toast(`Reading ${file.name}...`);
+            toast(tr('Reading {0}...', file.name));
             const doc = await ragExtract(file);
             text = doc.text;
             pages = doc.pages;
           } else if (file.size > MAX_TEXT_ATTACHMENT) {
-            toast(`${file.name} is too large (more than ${formatBytes(MAX_TEXT_ATTACHMENT)}).`);
+            toast(tr('{0} is too large (more than {1}).', file.name, formatBytes(MAX_TEXT_ATTACHMENT)));
             continue;
           } else {
             text = await file.text();
-            if (text.includes('\u0000')) { toast(`${file.name} is not a text file.`); continue; }
+            if (text.includes('\u0000')) { toast(tr('{0} is not a text file.', file.name)); continue; }
           }
         } catch (e) { toast(e.message); continue; }
         const fit = prjFitDoc(state.prj.projects, p, file.name, text);
-        if (fit.errorParts) { toast(prjPartsText(fit.errorParts)); continue; }
-        if (fit.noteParts) toast(prjPartsText(fit.noteParts));
+        if (fit.errorKey) { toast(prjPartsText({ key: fit.errorKey, values: fit.errorValues })); continue; }
+        if (fit.noteKey) toast(prjPartsText({ key: fit.noteKey, values: fit.noteValues }));
         const doc = { id: uid('pdoc'), name: file.name, text: fit.text, pages, chars: fit.text.length, addedAt: Date.now() };
         p.docs.push(doc);
         p.updatedAt = Date.now();
         if (!prjSaveProjects()) { p.docs.pop(); continue; }
         ragIndexCache.clear();
         prjRenderPage();
-        toast(`${file.name} added to "${p.name}"`);
+        toast(tr('{0} added to "{1}"', file.name, p.name));
       }
     }
     $('prjAddDocs').addEventListener('click', () => $('prjFileInput').click());
@@ -891,7 +890,7 @@
         return true;
       }
       if (action === 'project') {
-        prjPick('Move the chat to a project').then((id) => { if (id !== null) prjMove([t.id], id); });
+        prjPick(tr('Move the chat to a project')).then((id) => { if (id !== null) prjMove([t.id], id); });
         return true;
       }
       if (action === 'personal') {
@@ -946,7 +945,7 @@
     function prjBulkPaint() {
       const P = state.prj;
       $('bulkBar').style.display = P.selectMode ? '' : 'none';
-      $('bulkCount').textContent = `${P.selected.size} selected`;
+      $('bulkCount').textContent = tr('{0} selected', P.selected.size);
       $('btnSelectMode').classList.toggle('active', P.selectMode);
       $('sidebarMain').classList.toggle('select-mode', P.selectMode);
     }
@@ -963,18 +962,18 @@
       if (!b || !ids.length) { if (b) toast(tr('Select some chats first.')); return; }
       const action = b.dataset.bulk;
       if (action === 'move') {
-        const id = await prjPick(`Move ${ids.length} chat${ids.length === 1 ? '' : 's'} to a project`);
+        const id = await prjPick(tr('Move {0} to a project', trPlural('project.chats.word', ids.length)));
         if (id !== null) { prjMove(ids, id); prjSetSelectMode(false); }
       } else if (action === 'archive') {
         const picked = state.threads.filter((t) => ids.includes(t.id));
         const archive = picked.some((t) => !t.archived);
         picked.forEach((t) => { t.archived = archive; if (archive) t.pinned = false; });
         saveThreads(); prjSetSelectMode(false); updateChatChrome();
-        toast(`${picked.length} chat${picked.length === 1 ? '' : 's'} ${archive ? tr("archived") : tr("restored")}`);
+        toast(trPlural(archive ? 'chats.archived' : 'chats.restored', picked.length));
       } else if (action === 'export') {
         download(`fllm-chats-selected-${new Date().toISOString().slice(0, 10)}.json`, 'application/json', JSON.stringify(state.threads.filter((t) => ids.includes(t.id)), null, 2));
       } else if (action === 'delete') {
-        if (!(await askDialog({ title: `Delete ${ids.length} chat${ids.length === 1 ? '' : 's'}?`, text: 'They will be deleted for good. Export them first if you want to keep them.', ok: 'Delete', danger: true }))) return;
+        if (!(await askDialog({ title: tr('Delete {0}?', trPlural('project.chats.word', ids.length)), text: tr('They will be deleted for good. Export them first if you want to keep them.'), ok: tr('Delete'), danger: true }))) return;
         state.threads = state.threads.filter((t) => !ids.includes(t.id));
         if (ids.includes(state.activeThreadId)) state.activeThreadId = null;
         saveThreads(); prjSetSelectMode(false); renderChatArea();
@@ -1014,7 +1013,7 @@
       else if (z.dataset.drop === 'pin') {
         state.threads.forEach((t) => { if (ids.includes(t.id)) { t.pinned = true; t.archived = false; } });
         saveThreads(); renderThreadList(); prjRenderSidebar();
-        toast(ids.length === 1 ? 'Chat pinned' : `${ids.length} chats pinned`);
+        toast(trPlural('chats.pinned', ids.length));
       }
     });
 
@@ -1032,7 +1031,7 @@
       const r = memAdd(P.personal.memories, text, Date.now(), prjMakeId('mem'));
       if (r.status === 'duplicate') { toast(tr('Already remembered.')); return; }
       if (r.status === 'secret') { toast(tr('That looks like a password, key or card number. It is not saved to memory.')); return; }
-      if (r.status === 'full') { toast(`The memory is full (${PRJ_LIMITS.memories} entries). Delete some in Settings > Personalization.`); return; }
+      if (r.status === 'full') { toast(tr('The memory is full ({0} entries). Delete some in Settings > Personalization.', PRJ_LIMITS.memories)); return; }
       if (r.status !== 'added') return;
       P.personal.memories = r.list;
       if (prjSavePersonal()) { memRender(); toast(tr('Remembered. See Settings > Personalization.')); updateContextMeter(); }
@@ -1058,7 +1057,7 @@
       const node = t?.nodes[b.closest('[data-node]')?.dataset.node];
       if (!node) return;
       if (!state.prj.personal.useMemory) { toast(tr('Memory is switched off in Settings > Personalization.')); return; }
-      const text = await askDialog({ title: 'Remember', text: 'This is added to the instructions of every chat. Edit it first if you like. Memories stay in this browser.', input: messageText(node).replace(/\s+/g, ' ').trim().slice(0, 300), ok: 'Remember' });
+      const text = await askDialog({ title: tr('Remember'), text: tr('This is added to the instructions of every chat. Edit it first if you like. Memories stay in this browser.'), input: messageText(node).replace(/\s+/g, ' ').trim().slice(0, 300), ok: tr('Remember') });
       if (text) memRemember(text);
     });
 
@@ -1073,8 +1072,8 @@
       spRenderSize();
       const model = state.status?.model || {};
       $('spInfo').textContent = window.fllmRemoteSelected && window.fllmRemoteSelected()
-        ? 'The selected model runs at an external provider: the full prompt is used and it does not say that the model runs locally.'
-        : `Model family: ${spFamily(model)}. Size: ${spSize(model)}${spSize(model) === 'compact' ? ' (small model or small context)' : ''}. Lines about tools appear when web access, memory or chat search are on.`;
+        ? tr('The selected model runs at an external provider: the full prompt is used and it does not say that the model runs locally.')
+        : tr('Model family: {0}. Size: {1}{2}. Lines about tools appear when web access, memory or chat search are on.', spFamily(model), spSize(model), spSize(model) === 'compact' ? tr(' (small model or small context)') : '');
     }
     function spRenderSize() {
       const model = state.status?.model || {};
@@ -1093,30 +1092,41 @@
     $('spMode').addEventListener('change', () => { spSaveStored({ mode: $('spMode').value, text: $('spText').value }); spRender(); updateContextMeter(); });
     $('spText').addEventListener('input', () => { spSaveStored({ mode: $('spMode').value, text: $('spText').value.slice(0, SP_LIMITS.custom) }); $('spPreview').value = spForChat(currentThread()); updateContextMeter(); });
 
+    /** The title of a memory row as one sentence: category, saved date, changed date. */
+    function memTitle(m) {
+      const cat = m.category ? tr(m.category) : '';
+      const saved = tr('saved {0}', m.createdAt ? uiFormatDate(m.createdAt) : tr('earlier'));
+      const changed = m.updatedAt && m.updatedAt !== m.createdAt ? tr(', changed {0}', uiFormatDate(m.updatedAt)) : '';
+      if (cat && changed) return tr('{0}: {1}{2}', cat, saved, changed);
+      if (cat) return tr('{0}: {1}', cat, saved);
+      if (changed) return tr('{0}{1}', saved, changed);
+      return saved;
+    }
+
     function memRender() {
       const P = state.prj;
       spRender();
       const per = P.personal;
       if (document.activeElement !== $('memAbout')) $('memAbout').value = per.about;
-      $('memAboutCount').textContent = `${per.about.length} / ${PRJ_LIMITS.about}`;
+      $('memAboutCount').textContent = tr('{0} of {1} characters', uiFormatNumber(per.about.length), uiFormatNumber(PRJ_LIMITS.about));
       $('chkUseAbout').checked = per.useAbout;
       $('chkUseMemory').checked = per.useMemory;
       const sel = memSelect(per.memories, PRJ_LIMITS.memoryPrompt);
       $('memUsage').textContent = per.memories.length
-        ? `${per.memories.length} of ${PRJ_LIMITS.memories} entries. ${sel.dropped ? `The ${sel.dropped} oldest do not fit into the ${uiFormatNumber(PRJ_LIMITS.memoryPrompt)} characters sent to the model and are skipped.` : 'All of them are sent to the model.'}`
+        ? tr('{0} of {1} entries. {2}', per.memories.length, PRJ_LIMITS.memories, sel.dropped ? tr('The {0} oldest do not fit into the {1} characters sent to the model and are skipped.', sel.dropped, uiFormatNumber(PRJ_LIMITS.memoryPrompt)) : tr('All of them are sent to the model.'))
         : tr("Nothing remembered yet.");
       $('memList').innerHTML = per.memories.map((m) => `
-        <div class="mem-row"><input type="text" class="ui-input" maxlength="${PRJ_LIMITS.memory}" data-mem-edit="${m.id}" value="${escapeHtml(m.text)}" title="${escapeHtml(`${m.category ? `${m.category}, ` : ''}saved ${m.createdAt ? uiFormatDate(m.createdAt) : 'earlier'}${m.updatedAt && m.updatedAt !== m.createdAt ? `, changed ${uiFormatDate(m.updatedAt)}` : ''}`)}">
-          ${m.category ? `<span class="quant-chip">${escapeHtml(m.category)}</span>` : ''}<button class="btn-icon btn-icon-xs" data-mem-del="${m.id}" title="" + tr("Delete") + ">${prjIcon(PRJ_SVG.x)}</button></div>`).join('');
+        <div class="mem-row"><input type="text" class="ui-input" maxlength="${PRJ_LIMITS.memory}" data-mem-edit="${m.id}" value="${escapeHtml(m.text)}" title="${escapeHtml(memTitle(m))}">
+          ${m.category ? `<span class="quant-chip">${escapeHtml(tr(m.category))}</span>` : ''}<button class="btn-icon btn-icon-xs" data-mem-del="${m.id}" title="${escapeHtml(tr('Delete'))}" aria-label="${escapeHtml(tr('Delete'))}">${prjIcon(PRJ_SVG.x)}</button></div>`).join('');
       $('plibList').innerHTML = P.prompts.length ? P.prompts.map((p) => `
-        <div class="plib-row"><input type="text" class="ui-input" maxlength="${PRJ_LIMITS.promptTitle}" data-plib-title="${p.id}" value="${escapeHtml(p.title)}" placeholder="Title">
-          <textarea class="ui-textarea" rows="2" maxlength="${PRJ_LIMITS.promptText}" data-plib-text="${p.id}" placeholder="Prompt">${escapeHtml(p.text)}</textarea>
-          <button class="btn-icon btn-icon-xs" data-plib-del="${p.id}" title="" + tr("Delete") + ">${prjIcon(PRJ_SVG.x)}</button></div>`).join('')
+        <div class="plib-row"><input type="text" class="ui-input" maxlength="${PRJ_LIMITS.promptTitle}" data-plib-title="${p.id}" value="${escapeHtml(p.title)}" placeholder="${escapeHtml(tr('Title'))}">
+          <textarea class="ui-textarea" rows="2" maxlength="${PRJ_LIMITS.promptText}" data-plib-text="${p.id}" placeholder="${escapeHtml(tr('Prompt'))}">${escapeHtml(p.text)}</textarea>
+          <button class="btn-icon btn-icon-xs" data-plib-del="${p.id}" title="${escapeHtml(tr('Delete'))}" aria-label="${escapeHtml(tr('Delete'))}">${prjIcon(PRJ_SVG.x)}</button></div>`).join('')
         : '<div class="thread-empty">' + tr("No saved prompts yet.") + '</div>';
     }
     $('memAbout').addEventListener('input', () => {
       state.prj.personal.about = $('memAbout').value.slice(0, PRJ_LIMITS.about);
-      $('memAboutCount').textContent = `${state.prj.personal.about.length} / ${PRJ_LIMITS.about}`;
+      $('memAboutCount').textContent = tr('{0} of {1} characters', uiFormatNumber(state.prj.personal.about.length), uiFormatNumber(PRJ_LIMITS.about));
       prjSavePersonal();
       updateContextMeter();
     });
@@ -1146,15 +1156,15 @@
     });
     $('memClear').addEventListener('click', async () => {
       if (!state.prj.personal.memories.length) return;
-      if (!(await askDialog({ title: 'Forget everything?', text: 'All remembered facts will be deleted.', ok: 'Delete all', danger: true }))) return;
+      if (!(await askDialog({ title: tr('Forget everything?'), text: tr('All remembered facts will be deleted.'), ok: tr('Delete all'), danger: true }))) return;
       state.prj.personal.memories = [];
       prjSavePersonal(); memRender(); updateContextMeter();
     });
 
     // prompt library
     $('plibAdd').addEventListener('click', () => {
-      if (state.prj.prompts.length >= PRJ_LIMITS.prompts) { toast(`The library holds at most ${PRJ_LIMITS.prompts} prompts.`); return; }
-      state.prj.prompts.push({ id: uid('pr'), title: `Prompt ${state.prj.prompts.length + 1}`, text: '' });
+      if (state.prj.prompts.length >= PRJ_LIMITS.prompts) { toast(tr('The library holds at most {0} prompts.', PRJ_LIMITS.prompts)); return; }
+      state.prj.prompts.push({ id: uid('pr'), title: tr('Prompt {0}', state.prj.prompts.length + 1), text: '' });
       prjSavePrompts(); memRender();
     });
     $('plibList').addEventListener('change', (e) => {

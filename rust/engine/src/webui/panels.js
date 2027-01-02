@@ -122,16 +122,16 @@
       const mt = data.metrics || {};
       const nf = (value, digits = 1) => new Intl.NumberFormat(uiLocaleTag(), { maximumFractionDigits: digits }).format(value);
       const params = Number(m.parameters || 0);
-      const size = params >= 1e9 ? `${nf(params / 1e9)} billion parameters` : params > 0 ? `${nf(params / 1e6, 0)} million parameters` : '';
-      const facts = [size, m.quantization, m.max_context ? `${nf(m.max_context, 0)} tokens of context` : ''].filter(Boolean);
+      const size = params >= 1e9 ? tr('{0} billion parameters', nf(params / 1e9)) : params > 0 ? tr('{0} million parameters', nf(params / 1e6, 0)) : '';
+      const facts = [size, m.quantization, m.max_context ? tr('{0} tokens of context', nf(m.max_context, 0)) : ''].filter(Boolean);
       if (data.setup) {
         $('welcomeHeading').textContent = tr("No model loaded");
         const plan = startPlan(state.modelsHub, data.last_model);
-        $('welcomeSub').textContent = !state.modelsHub ? 'Looking for models on this computer ...'
+        $('welcomeSub').textContent = !state.modelsHub ? tr('Looking for models on this computer ...')
           : plan.mode === 'load' ? tr("A model on this computer is ready. Nothing to download.") : tr("Download one, or choose a model file you already have.");
         renderHeroStart();
       } else {
-        $('welcomeHeading').textContent = state.selectedModel || m.name || 'Ready';
+        $('welcomeHeading').textContent = state.selectedModel || m.name || tr('Ready');
         $('welcomeSub').textContent = tr("Running locally on this computer{0}.", facts.length ? ': ' + facts.join(', ') : '');
       }
 
@@ -189,21 +189,21 @@
 
         const m = data.model || {};
         if (!state.selectedModel) state.selectedModel = m.name || '';
-        $('activeModelLabel').textContent = state.setup ? 'Choose a model' : state.selectedModel;
+        $('activeModelLabel').textContent = state.setup ? tr('Choose a model') : state.selectedModel;
         $('activeQuantChip').textContent = m.quantization || 'GGUF';
         $('activeQuantChip').style.display = state.setup ? 'none' : '';
         // where the model runs: the device it was started on, or the one the automatic choice picks (npu.js)
         const where = runningDevice(m.load_options?.device, state.hardware, data.config?.active_cpu_tier);
-        $('footerSimdLabel').textContent = state.setup ? 'No model loaded' : where.label;
-        $('footerSimdLabel').title = state.setup ? 'Pick a model on the Models page to start.' : where.title;
+        $('footerSimdLabel').textContent = state.setup ? tr('No model loaded') : where.label;
+        $('footerSimdLabel').title = state.setup ? tr('Pick a model on the Models page to start.') : where.title;
         if (!state.hardware && !state.hardwareError && !hardwareFetching) {
           hardwareFetching = true; // the footer shows the processor until the report arrives, then the device
           apiFetch('/api/studio/hardware').then((r) => (r.ok ? r.json() : null)).then((hw) => { if (hw) { state.hardware = hw; refreshStudioStatus(); } }).catch(() => {}).finally(() => { hardwareFetching = false; });
         }
         // a mixture-of-experts model whose experts are read from the file: how much of them is cached and how much is read per token
         const es = m.expert_streaming;
-        const expertNote = es ? ` · experts: ${es.mode}${es.streaming ? `, ${Math.round((es.hit_ratio || 0) * 100)}% cached, ${Math.round((es.read_bytes_per_token || 0) / 1048576)} MB read/token` : ''}` : '';
-        $('footerSlotsLabel').textContent = `${data.metrics?.slots_running || 0}/${data.metrics?.slots_total || 8} busy${expertNote}`;
+        const expertNote = es ? tr(' · experts: {0}{1}', es.mode, es.streaming ? tr(', {0}% cached, {1} MB read/token', Math.round((es.hit_ratio || 0) * 100), Math.round((es.read_bytes_per_token || 0) / 1048576)) : '') : '';
+        $('footerSlotsLabel').textContent = tr('{0}/{1} busy{2}', data.metrics?.slots_running || 0, data.metrics?.slots_total || 8, expertNote);
         $('settingsVersionBadge').textContent = `fllm-rs ${data.version || '0.1.2'}`;
         $('genBuildInfoText').textContent = data.build_info || '';
         $('serverEndpointUrlText').textContent = `${window.location.origin}/v1`;
@@ -221,8 +221,8 @@
         $('providerModelFacts').innerHTML = state.setup ? `
           <div class="app-card-item"><div class="app-item-info"><div class="app-item-title">` + tr("Model") + `</div><div class="app-item-desc">` + tr("No local model loaded yet. Open Models to load one.") + `</div></div></div>
         ` : `
-          <div class="app-card-item"><div class="app-item-info"><div class="app-item-title">Model</div><div class="app-item-desc mono">${escapeHtml(m.arch)} · ${escapeHtml(m.parameter_size)} (${uiFormatNumber(Number(m.parameters || 0))} parameters) · ${formatBytes(m.size_bytes)}</div></div><span class="quant-chip">${escapeHtml(m.quantization)}</span></div>
-          <div class="app-card-item"><div class="app-item-info"><div class="app-item-title">Conversation length</div><div class="app-item-desc mono">${m.max_context} tokens now (the model was trained for ${m.trained_context}) · ${m.vocab_size} known word pieces</div></div></div>
+          <div class="app-card-item"><div class="app-item-info"><div class="app-item-title">${escapeHtml(tr("Model"))}</div><div class="app-item-desc mono">${escapeHtml(m.arch)} · ${escapeHtml(m.parameter_size)} (${escapeHtml(tr('{0} parameters', uiFormatNumber(Number(m.parameters || 0))))} · ${formatBytes(m.size_bytes)}</div></div><span class="quant-chip">${escapeHtml(m.quantization)}</span></div>
+          <div class="app-card-item"><div class="app-item-info"><div class="app-item-title">${escapeHtml(tr("Conversation length"))}</div><div class="app-item-desc mono">${escapeHtml(tr('{0} tokens now (the model was trained for {1}) · {2} known word pieces', m.max_context, m.trained_context, m.vocab_size))}</div></div></div>
         `;
         $('providerAliasesList').innerHTML = (m.aliases || []).map((a) => `
           <span class="backend-chip">${escapeHtml(a)} <button data-del-alias="${escapeHtml(a)}" style="color:var(--destructive);margin-left:4px;">✕</button></span>
@@ -277,7 +277,7 @@
                   <td class="mono tabular">${k.requests_accepted}</td>
                   <td class="mono tabular">${k.tokens_used}</td>
                   <td class="mono tabular">${k.rejected}</td>
-                  <td><button class="btn btn-xs btn-destructive" data-revoke-key="${escapeHtml(k.id)}">Revoke</button></td>
+                  <td><button class="btn btn-xs btn-destructive" data-revoke-key="${escapeHtml(k.id)}">${escapeHtml(tr('Revoke'))}</button></td>
                 </tr>
               `).join('')}
             </tbody>
@@ -287,6 +287,12 @@
     }
 
     // --- Hardware & SIMD ---
+    /** The CPU description the server sends ("6 threads, avx2"): a known shape, translated as one sentence. */
+    function cpuDescText(desc) {
+      const m = String(desc || '').match(/^(\d+) threads, (.+)$/);
+      return m ? tr('{0} threads, {1}', m[1], m[2]) : String(desc || '');
+    }
+
     async function refreshHardware(withBench = false) {
       try {
         const [hwRes, slotsRes] = await Promise.all([
@@ -302,9 +308,9 @@
           const usedPct = totalB > 0 ? ((totalB - freeB) / totalB) * 100 : 0;
           const tiers = hw.supported_cpu_tiers || [];
           $('hwRamDesc').textContent = (hw.measured_cpu_bandwidth_gbs
-            ? `Instruction set: ${hw.active_cpu_tier}. Measured memory bandwidth: ${Number(hw.measured_cpu_bandwidth_gbs).toFixed(1)} GB/s.`
-            : `Instruction set: ${hw.active_cpu_tier} (available: ${tiers.join(', ')}).`) + ` ${hw.threads} threads.`;
-          $('hwRamText').textContent = `${formatBytes(freeB)} free of ${formatBytes(totalB)}`;
+            ? tr('Instruction set: {0}. Measured memory bandwidth: {1} GB/s.', hw.active_cpu_tier, Number(hw.measured_cpu_bandwidth_gbs).toFixed(1))
+            : tr('Instruction set: {0} (available: {1}).', hw.active_cpu_tier, tiers.join(', '))) + tr(' {0} threads.', hw.threads);
+          $('hwRamText').textContent = tr('{0} free of {1}', formatBytes(freeB), formatBytes(totalB));
           $('hwRamProgress').style.width = `${Math.min(100, Math.max(2, usedPct)).toFixed(0)}%`;
           const sel = $('selSimdTierCap');
           const wanted = ['auto', ...tiers];
@@ -321,9 +327,9 @@
           const usable = mergeDevices(devs.filter((d) => d.backend === 'cpu' || Number(d.total_memory_bytes) > 0), target);
           const chosen = usable.find((d) => (d.members || []).some((m) => m.id === hw.auto_choice));
           $('hwChoiceText').textContent = hw.split
-            ? `The model is split over ${hw.split.stages.length} stage(s) (tensor-parallel ${hw.split.tensor_parallel} x pipeline-parallel ${hw.split.pipeline_parallel}): ${hw.split.stages.map((s) => `${(s.devices || []).join(' + ')}${s.layers ? ` layers ${s.layers[0]}-${s.layers[1] - 1}` : ''}`).join(' | ')}.`
+            ? tr('The model is split over {0} stage(s) (tensor-parallel {1} x pipeline-parallel {2}): {3}.', hw.split.stages.length, hw.split.tensor_parallel, hw.split.pipeline_parallel, hw.split.stages.map((s) => `${(s.devices || []).join(' + ')}${s.layers ? tr(' layers {0}-{1}', s.layers[0], s.layers[1] - 1) : ''}`).join(' | '))
             : chosen
-            ? `With the automatic choice fLLM runs models on: ${chosen.name} (${chosen.backend === 'cpu' ? 'the processor' : deviceBackendLabel(chosen)}). The processor is the fallback.`
+            ? tr('With the automatic choice fLLM runs models on: {0} ({1}). The processor is the fallback.', chosen.name, chosen.backend === 'cpu' ? tr('the processor') : deviceBackendLabel(chosen))
             : tr("The processor runs the models: no usable graphics device was found.");
           $('hwDevicesGrid').innerHTML = usable.map((d) => {
             const role = deviceRole(d, loadDev, hw.auto_choice, !state.setup);
@@ -334,19 +340,19 @@
                 <div>
                   <div style="font-weight:600;color:var(--foreground);">${escapeHtml(d.name)}</div>
                   <div style="margin-top:6px;display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
-                    ${role === 'running' ? `<span class="quant-chip role-chip">runs the model${loadDev === 'auto' ? ' (automatic choice)' : ''}</span>` : (role === 'auto' ? '<span class="quant-chip role-chip">' + tr("automatic choice") + '</span>' : '')}
-                    ${d.split ? `<span class="quant-chip" style="color:var(--primary);">stage ${Number(d.split.stage) + 1}: ${d.split.layers ? `layers ${d.split.layers[0]}-${d.split.layers[1] - 1}` : 'layers'}${d.split.share != null ? ` (${(Number(d.split.share) * 100).toFixed(0)} % of the model)` : ''}</span>` : ''}
-                    <span class="backend-chip"><span class="backend-chip-dot"></span>${escapeHtml(deviceBackendLabel(d))}</span>
-                    ${d.description ? `<span class="quant-chip">${escapeHtml(String(d.description).replace(/\bthreads\b/, 'threads'))}</span>` : ''}
+                    ${role === 'running' ? `<span class="quant-chip role-chip">${escapeHtml(tr('runs the model{0}', loadDev === 'auto' ? tr(' (automatic choice)') : ''))}</span>` : (role === 'auto' ? '<span class="quant-chip role-chip">' + tr("automatic choice") + '</span>' : '')}
+                    ${d.split ? `<span class="quant-chip" style="color:var(--primary);">${escapeHtml(tr('stage {0}: {1}{2}', Number(d.split.stage) + 1, d.split.layers ? tr('layers {0}-{1}', d.split.layers[0], d.split.layers[1] - 1) : tr('layers'), d.split.share != null ? tr(' ({0} % of the model)', (Number(d.split.share) * 100).toFixed(0)) : ''))}</span>` : ''}
+                    <span class="backend-chip"><span class="backend-chip-dot"></span>${escapeHtml(tr(deviceBackendLabel(d)))}</span>
+                    ${d.description ? `<span class="quant-chip">${escapeHtml(cpuDescText(d.description))}</span>` : ''}
                     ${d.unified_memory ? '<span class="quant-chip">' + tr("shares system memory") + '</span>' : ''}
                   </div>
-                  ${(d.others || []).length ? `<details class="device-notes"><summary>Also reachable through ${(d.others || []).length === 1 ? 'another backend' : `${d.others.length} other backends`}</summary><div class="app-item-desc">${d.others.map((o) => `${escapeHtml(o.label)} (${escapeHtml(o.id)})`).join(', ')}. The same chip, listed once per driver interface. The card shows the one the model runs on, or the one fLLM prefers.</div></details>` : ''}
-                  ${d.notes ? `<details class="device-notes"><summary>Technical notes</summary><div class="app-item-desc">${escapeHtml(d.notes)}</div></details>` : ''}
+                  ${(d.others || []).length ? `<details class="device-notes"><summary>${escapeHtml((d.others || []).length === 1 ? tr('Also reachable through another backend') : tr('Also reachable through {0} other backends', (d.others || []).length))}</summary><div class="app-item-desc">${d.others.map((o) => `${escapeHtml(o.label)} (${escapeHtml(o.id)})`).join(', ')}. ${escapeHtml(tr('The same chip, listed once per driver interface. The card shows the one the model runs on, or the one fLLM prefers.'))}</div></details>` : ''}
+                  ${d.notes ? `<details class="device-notes"><summary>${escapeHtml(tr('Technical notes'))}</summary><div class="app-item-desc">${escapeHtml(tr(d.notes))}</div></details>` : ''}
                 </div>
-                <span class="mono tabular" style="font-size:12px;white-space:nowrap;">${mem.known ? `${formatBytes(d.free_memory_bytes)} free of ${formatBytes(d.total_memory_bytes)}` : 'memory not reported'}</span>
+                <span class="mono tabular" style="font-size:12px;white-space:nowrap;">${mem.known ? escapeHtml(tr('{0} free of {1}', formatBytes(d.free_memory_bytes), formatBytes(d.total_memory_bytes))) : escapeHtml(tr('memory not reported'))}</span>
               </div>
               ${gpuCheckHtml(d)}
-              ${mem.known ? `<div class="mem-bar is-${mem.level}" role="img" aria-label="${mem.pct}% of the memory is in use"><i style="width:${Math.max(2, mem.pct)}%"></i></div>` : ''}
+              ${mem.known ? `<div class="mem-bar is-${mem.level}" role="img" aria-label="${escapeHtml(tr('{0}% of the memory is in use', mem.pct))}"><i style="width:${Math.max(2, mem.pct)}%"></i></div>` : ''}
             </div>
           `; }).join('');
         }

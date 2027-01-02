@@ -4,6 +4,7 @@
     // ==========================================================================
     const MD = (() => {
       const esc = (s) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+      const L = (k) => (typeof tr === 'function' ? tr(k) : k); // this file also runs alone in tests, without the bundle lookup
 
       // ---- highlighter -------------------------------------------------------
       const KEYWORDS = {
@@ -204,7 +205,7 @@
       /** Math as a styled span; the plain source in a chip when it cannot be typeset. */
       function mathSpan(src, display) {
         const html = texToHtml(src, display);
-        if (html === null) return `<span class="math-inline" title="Shown as source: not a supported LaTeX expression">${esc(src)}</span>`;
+        if (html === null) return `<span class="math-inline" title="${esc(L('Shown as source: not a supported LaTeX expression'))}">${esc(src)}</span>`;
         return `<span class="tex${display ? ' tex-display' : ''}">${html}</span>`;
       }
 
@@ -251,8 +252,8 @@
         let extra = '';
         try { extra = closed ? hooks.actions(lang, info || '', code, id) || '' : ''; } catch { extra = ''; }
         return `<div class="code-card${closed ? '' : ' is-open'}" data-lang="${esc(String(lang || '').toLowerCase())}"><div class="code-card-header"><span>${label}</span>` +
-          `<span class="code-card-actions">${extra}<button class="btn btn-xs btn-ghost" data-wrap-code="${id}" title="Toggle line wrapping">Wrap</button>` +
-          `<button class="btn btn-xs btn-ghost" data-copy-code="${id}">Copy</button></span></div>` +
+          `<span class="code-card-actions">${extra}<button class="btn btn-xs btn-ghost" data-wrap-code="${id}" title="${esc(L('Toggle line wrapping'))}">${esc(L('Wrap'))}</button>` +
+          `<button class="btn btn-xs btn-ghost" data-copy-code="${id}">${esc(L('Copy'))}</button></span></div>` +
           `<pre id="${id}"><code>${highlight(code, lang)}</code></pre></div>`;
       }
 

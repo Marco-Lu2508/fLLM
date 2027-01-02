@@ -499,7 +499,7 @@
             <div id="createPane-image" style="display:flex;flex-direction:column;gap:12px;">
               <div class="app-card">
                 <div class="app-card-title" data-i18n="Pure-Rust Image Generation (Diffusers Checkpoint Required)">Pure-Rust Image Generation (Diffusers Checkpoint Required)</div>
-                <p class="app-item-desc" data-i18n-parts="Runs natively inside {0} without Python. Accepts a diffusers directory, a single {1} (ComfyUI/BFL/FP8), or a {2} file (local path, {3}, or {4}). Family is auto-detected from tensor names & shapes; missing encoders/VAE use documented ungated defaults."><span>Runs natively inside </span><code>fllm-rs</code><span> without Python. Accepts a diffusers directory, a single </span><code>.safetensors</code><span> (ComfyUI/BFL/FP8), or a </span><code>.gguf</code><span> file (local path, </span><code>owner/repo:file</code><span>, or </span><code>hf://owner/repo/file</code><span>). Family is auto-detected from tensor names &amp; shapes; missing encoders/VAE use documented ungated defaults.</span></p>
+                <p class="app-item-desc" data-i18n-parts="Runs natively inside {0} without Python. Accepts a diffusers directory, a single {1} (ComfyUI/BFL/FP8), or a {2} file (local path, {3}, or {4}). Family is auto-detected from tensor names & shapes; missing encoders/VAE use documented ungated defaults."><code>fllm-rs</code><code>.safetensors</code><code>.gguf</code><code>owner/repo:file</code><code>hf://owner/repo/file</code></p>
                 <div style="display:flex;flex-direction:column;gap:8px;margin-top:8px;">
                   <input type="text" id="imgPrompt" class="ui-input" placeholder="Prompt: cinematic mountain lake at golden hour, volumetric mist" data-i18n-placeholder="Prompt: cinematic mountain lake at golden hour, volumetric mist">
                   <input type="text" id="imgNegPrompt" class="ui-input" placeholder="Negative prompt (optional; ignored when CFG scale is 0)" data-i18n-placeholder="Negative prompt (optional; ignored when CFG scale is 0)">
@@ -551,7 +551,7 @@
             <div id="createPane-video" style="display:none;flex-direction:column;gap:12px;">
               <div class="app-card">
                 <div class="app-card-title" data-i18n="Pure-Rust Video Generation (Wan2.1 / Wan2.2 / A14B)">Pure-Rust Video Generation (Wan2.1 / Wan2.2 / A14B)</div>
-                <p class="app-item-desc" data-i18n-parts="Runs real Wan checkpoints through {0} ({1}). APNG plays inline in the browser; MJPEG AVI is downloadable."><span>Runs real Wan checkpoints through </span><code>POST /v1/videos/generations</code><span> (</span><code>UMT5-XXL + WanTransformer3DModel + UniPC + causal 3D AutoencoderKLWan</code><span>). APNG plays inline in the browser; MJPEG AVI is downloadable.</span></p>
+                <p class="app-item-desc" data-i18n-parts="Runs real Wan checkpoints through {0} ({1}). APNG plays inline in the browser; MJPEG AVI is downloadable."><code>POST /v1/videos/generations</code><code>UMT5-XXL + WanTransformer3DModel + UniPC + causal 3D AutoencoderKLWan</code></p>
                 <div style="display:flex;flex-direction:column;gap:8px;margin-top:8px;">
                   <input type="text" id="vidPrompt" class="ui-input" placeholder="Describe the video motion and scene..." data-i18n-placeholder="Describe the video motion and scene...">
                   <input type="text" id="vidNegPrompt" class="ui-input" placeholder="Negative prompt (optional)" data-i18n-placeholder="Negative prompt (optional)">
@@ -654,7 +654,7 @@
             <div id="createPane-recipes" style="display:none;flex-direction:column;gap:12px;">
               <div class="app-card">
                 <div class="app-card-title" data-i18n="Fine-Tuning Data Recipes (.jsonl Export)">Fine-Tuning Data Recipes (.jsonl Export)</div>
-                <p class="app-item-desc" data-i18n-parts="Format curated {0} lines, {1} blocks, or imported documents (PDF, DOCX, CSV, JSON, MD, TXT) into Unsloth/TRL-ready ChatML, Alpaca, or ShareGPT {2} datasets."><span>Format curated </span><code>user&lt;TAB&gt;assistant</code><span> lines, </span><code>Q:/A:</code><span> blocks, or imported documents (PDF, DOCX, CSV, JSON, MD, TXT) into Unsloth/TRL-ready ChatML, Alpaca, or ShareGPT </span><code>.jsonl</code><span> datasets.</span></p>
+                <p class="app-item-desc" data-i18n-parts="Format curated {0} lines, {1} blocks, or imported documents (PDF, DOCX, CSV, JSON, MD, TXT) into Unsloth/TRL-ready ChatML, Alpaca, or ShareGPT {2} datasets."><code>user&lt;TAB&gt;assistant</code><code>Q:/A:</code><code>.jsonl</code></p>
                 <div style="display:flex;flex-direction:column;gap:8px;margin-top:8px;">
                   <input type="text" id="recipeSystemPrompt" class="ui-input" value="You are a helpful assistant." placeholder="System prompt for formatted training examples" data-i18n-placeholder="System prompt for formatted training examples">
                   <div class="create-grid-recipe">
@@ -770,7 +770,7 @@
 
             <div class="app-card" id="localFileCard">
               <div class="app-card-title" data-i18n="Add a model">Add a model</div>
-              <p class="app-item-desc"><span data-i18n-parts="Already have one? Choose a GGUF file, a Hugging Face model folder (config.json with .safetensors files), or type a Hugging Face name such as {0}. Files stay where they are; fLLM shows what it found before anything is loaded."><span>Already have one? Choose a GGUF file, a Hugging Face model folder (config.json with .safetensors files), or type a Hugging Face name such as </span><code>owner/name</code><span>. Files stay where they are; fLLM shows what it found before anything is loaded.</span></span></p>
+              <p class="app-item-desc"><span data-i18n-parts="Already have one? Choose a GGUF file, a Hugging Face model folder (config.json with .safetensors files), or type a Hugging Face name such as {0}. Files stay where they are; fLLM shows what it found before anything is loaded."><code>owner/name</code></span></p>
               <div style="display:flex;gap:8px;flex-wrap:wrap;">
                 <input type="text" id="localPathInput" class="ui-input mono" style="flex:1;min-width:240px;" placeholder="C:\Models\model.gguf, a model folder, or owner/name" autocomplete="off" aria-label="Path or Hugging Face name of a model" data-i18n-aria-label="Path or Hugging Face name of a model" data-i18n-placeholder="C:\Models\model.gguf, a model folder, or owner/name">
                 <button class="btn btn-outline" id="btnBrowseLocal" data-i18n="Choose…">Choose…</button>
@@ -798,7 +798,7 @@
               <div class="app-card-header">
                 <div>
                   <h2 style="font-size:15px;font-weight:600;color:var(--foreground);" data-i18n="Find and download models">Find and download models</h2>
-                  <p class="app-item-desc"><span data-i18n-parts="Search Hugging Face for GGUF models, or paste a repository such as {0} or a link."><span>Search Hugging Face for GGUF models, or paste a repository such as </span><code>owner/name</code><span> or a link.</span></span></p>
+                  <p class="app-item-desc"><span data-i18n-parts="Search Hugging Face for GGUF models, or paste a repository such as {0} or a link."><code>owner/name</code></span></p>
                 </div>
               </div>
               <div style="display:flex;gap:8px;flex-wrap:wrap;">
@@ -1088,7 +1088,7 @@
                 </div>
                 <div class="app-card-item column">
                   <div class="app-item-info">
-                    <div class="app-item-title" data-i18n-parts="Settings file ({0})"><span>Settings file (</span><code>fllm.toml</code><span>)</span></div>
+                    <div class="app-item-title" data-i18n-parts="Settings file ({0})"><code>fllm.toml</code></div>
                   </div>
                   <div class="code-card" style="width:100%;margin:0;">
                     <div class="code-card-header"><span data-i18n="toml">toml</span><button class="btn btn-xs btn-ghost" id="btnCopyTomlCmd" data-i18n="Copy">Copy</button></div>
@@ -1167,7 +1167,7 @@
                 <div class="app-card-item column">
                   <div class="app-item-info">
                     <div class="app-item-title" data-i18n="Saved prompts">Saved prompts</div>
-                    <div class="app-item-desc" data-i18n-parts="Type {0} in the message box to list them, pick one with the arrow keys and Enter, or keep typing to filter by title."><span>Type </span><span class="mono">/</span><span> in the message box to list them, pick one with the arrow keys and Enter, or keep typing to filter by title.</span></div>
+                    <div class="app-item-desc" data-i18n-parts="Type {0} in the message box to list them, pick one with the arrow keys and Enter, or keep typing to filter by title."><span class="mono">/</span></div>
                   </div>
                   <div class="plib-list" id="plibList"></div>
                   <button class="btn btn-sm btn-secondary" id="plibAdd" data-i18n="Add a prompt">Add a prompt</button>
@@ -1413,7 +1413,7 @@
               <div class="app-card">
                 <details id="detailsPrometheusLog">
                   <summary style="cursor:pointer;font-weight:500;font-size:13.5px;display:flex;align-items:center;justify-content:space-between;">
-                    <span data-i18n-parts="Server statistics ({0})"><span>Server statistics (</span><code>/metrics</code><span>)</span></span>
+                    <span data-i18n-parts="Server statistics ({0})"><code>/metrics</code></span>
                     <button type="button" class="btn btn-xs btn-outline" id="btnRefreshMetrics" data-i18n="Refresh">Refresh</button>
                   </summary>
                   <div class="code-card" style="margin-top:10px;">
@@ -1494,7 +1494,7 @@
                   <div class="fallback-title" id="hwFallbackTitle"></div>
                   <div class="app-item-desc" id="hwFallbackText"></div>
                   <div class="app-item-desc" id="hwFallbackLines"></div>
-                  <details class="device-notes"><summary data-i18n="Details">Details</summary><div class="app-item-desc mono" id="hwFallbackDetail"></div><div class="app-item-desc" data-i18n-parts="Run {0} in a terminal, or press “Test this GPU” below, to see in one line whether the card does the work."><span>Run </span><code>fllm-rs doctor --gpu</code><span> in a terminal, or press “Test this GPU” below, to see in one line whether the card does the work.</span></div></details>
+                  <details class="device-notes"><summary data-i18n="Details">Details</summary><div class="app-item-desc mono" id="hwFallbackDetail"></div><div class="app-item-desc" data-i18n-parts="Run {0} in a terminal, or press “Test this GPU” below, to see in one line whether the card does the work."><code>fllm-rs doctor --gpu</code></div></details>
               </div>
               <p class="app-item-desc" id="hwChoiceText"></p>
                 <div id="hwDevicesGrid" style="display:flex;flex-direction:column;gap:10px;"></div>
@@ -1581,7 +1581,7 @@
                   <pre id="jinjaOutputPre" class="ui-textarea mono" style="font-size:11.5px;white-space:pre-wrap;overflow:auto;max-height:220px;margin:0;"></pre>
                 </div>
                 <div style="margin-top:8px;display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
-                  <input type="text" id="jinjaKwargsInput" class="ui-input mono" style="flex:1;min-width:200px;font-size:11.5px;" placeholder='Optional chat_template_kwargs JSON (e.g. {"enable_thinking":true})'>
+                  <input type="text" id="jinjaKwargsInput" class="ui-input mono" style="flex:1;min-width:200px;font-size:11.5px;" placeholder='Optional chat_template_kwargs JSON (e.g. {"enable_thinking":true})' data-i18n-placeholder='Optional chat_template_kwargs JSON (e.g. {"enable_thinking":true})'>
                   <button class="btn btn-sm btn-secondary" id="btnRenderTokens" title="Render prompt text + exact token IDs using /v1/chat/completions/render" data-i18n="Render IDs" data-i18n-title="Render prompt text + exact token IDs using /v1/chat/completions/render">Render IDs</button>
                   <button class="btn btn-sm btn-primary" id="btnRenderJinja" data-i18n="Show the text">Show the text</button>
                 </div>
@@ -1641,7 +1641,7 @@
                 <div class="app-card-item column">
                   <div class="app-item-title" data-i18n="HTTP headers for a remote server (NAME=value, one per line)">HTTP headers for a remote server (NAME=value, one per line)</div>
                   <textarea id="mcpHeaders" class="ui-input mono" rows="2" placeholder="Authorization=Bearer ${MY_TOKEN}" data-i18n-placeholder="Authorization=Bearer ${MY_TOKEN}"></textarea>
-                  <div class="app-item-desc" data-i18n-parts="A value may reference an environment variable as {0}, so a token does not have to be written into the file."><span>A value may reference an environment variable as </span><code>${NAME}</code><span>, so a token does not have to be written into the file.</span></div>
+                  <div class="app-item-desc" data-i18n-parts="A value may reference an environment variable as {0}, so a token does not have to be written into the file."><code>${NAME}</code></div>
                 </div>
                 <div style="display:flex;gap:6px;margin-top:8px;">
                   <button class="btn btn-sm btn-primary" id="btnMcpSave" data-i18n="Save and start">Save and start</button>
@@ -1713,7 +1713,7 @@
             <div class="settings-pane" id="spane-skills">
               <div class="app-card">
                 <div class="app-card-title" data-i18n="Skills">Skills</div>
-                <p class="app-item-desc" style="margin-bottom:8px;">A skill is a saved procedure (a Markdown file): when a task matches one, the model reads it with the skill tool and follows it.</p>
+                <p class="app-item-desc" style="margin-bottom:8px;" data-i18n="A skill is a saved procedure (a Markdown file): when a task matches one, the model reads it with the skill tool and follows it.">A skill is a saved procedure (a Markdown file): when a task matches one, the model reads it with the skill tool and follows it.</p>
                 <div id="skList"></div>
                 <div class="app-item-desc" id="skFolderInfo" style="margin-top:8px;"></div>
               </div>
@@ -1721,7 +1721,7 @@
                 <div class="app-card-title" data-i18n="Write a skill">Write a skill</div>
                 <div class="app-card-item column">
                   <div style="display:flex;gap:8px;">
-                    <input type="text" id="skName" class="ui-input mono" placeholder="name (lowercase, dashes)" autocomplete="off" style="flex:1;">
+                    <input type="text" id="skName" class="ui-input mono" placeholder="name (lowercase, dashes)" data-i18n-placeholder="name (lowercase, dashes)" autocomplete="off" style="flex:1;">
                   </div>
                 </div>
                 <div class="app-card-item column">
@@ -1735,7 +1735,7 @@
 
               <div class="app-card">
                 <div class="app-card-title" data-i18n="Scheduled tasks">Scheduled tasks</div>
-                <p class="app-item-desc" style="margin-bottom:8px;">A task runs a prompt on a schedule as a chat answer and keeps the last results here. <strong>Tasks run only while the app is running</strong>; a run that was missed while it was closed is not made up.</p>
+                <p class="app-item-desc" style="margin-bottom:8px;" data-i18n-parts="A task runs a prompt on a schedule as a chat answer and keeps the last results here. {0}; a run that was missed while it was closed is not made up.">A task runs a prompt on a schedule as a chat answer and keeps the last results here. <strong data-i18n="Tasks run only while the app is running">Tasks run only while the app is running</strong>; a run that was missed while it was closed is not made up.</p>
                 <div class="app-item-desc" id="scNote" style="margin-bottom:8px;"></div>
                 <div id="scList"></div>
               </div>
@@ -1755,9 +1755,9 @@
                   <div class="app-item-desc" id="scPreview"></div>
                   <div class="app-item-desc" data-i18n="Also accepted: &quot;every 2 hours&quot;, &quot;hourly at :15&quot;, or a cron line (minute hour day month weekday). Local time.">Also accepted: "every 2 hours", "hourly at :15", or a cron line (minute hour day month weekday). Local time.</div>
                 </div>
-                <div class="app-card-item column"><div class="app-item-title" data-i18n="Also send the result to (webhook, ntfy or Telegram)">Also send the result to (webhook, ntfy or Telegram)</div><input type="text" id="scDeliver" class="ui-input mono" placeholder="webhook:https://... | ntfy:https://ntfy.host/topic | telegram:CHAT_ID" autocomplete="off"><div class="app-item-desc">Empty: only here. Telegram needs the bot token in FLLM_TELEGRAM_TOKEN on the server; the token is never stored in the task. The last result shows whether the delivery worked.</div></div>
-                <div class="app-card-item"><div class="app-item-title">Desktop notification when a result is ready</div><label class="ui-switch"><input type="checkbox" id="scNotify"><span class="ui-switch-track"></span></label></div>
-                <div class="app-card-item"><div class="app-item-title">Enabled</div><label class="ui-switch"><input type="checkbox" id="scEnabled" checked><span class="ui-switch-track"></span></label></div>
+                <div class="app-card-item column"><div class="app-item-title" data-i18n="Also send the result to (webhook, ntfy or Telegram)">Also send the result to (webhook, ntfy or Telegram)</div><input type="text" id="scDeliver" class="ui-input mono" placeholder="webhook:https://... | ntfy:https://ntfy.host/topic | telegram:CHAT_ID" autocomplete="off"><div class="app-item-desc" data-i18n="Empty: only here. Telegram needs the bot token in FLLM_TELEGRAM_TOKEN on the server; the token is never stored in the task. The last result shows whether the delivery worked.">Empty: only here. Telegram needs the bot token in FLLM_TELEGRAM_TOKEN on the server; the token is never stored in the task. The last result shows whether the delivery worked.</div></div>
+                <div class="app-card-item"><div class="app-item-title" data-i18n="Desktop notification when a result is ready">Desktop notification when a result is ready</div><label class="ui-switch"><input type="checkbox" id="scNotify"><span class="ui-switch-track"></span></label></div>
+                <div class="app-card-item"><div class="app-item-title" data-i18n="Enabled">Enabled</div><label class="ui-switch"><input type="checkbox" id="scEnabled" checked><span class="ui-switch-track"></span></label></div>
                 <div style="display:flex;gap:6px;margin-top:8px;">
                   <button class="btn btn-sm btn-primary" id="btnScSave" data-i18n="Save task">Save task</button>
                   <button class="btn btn-sm btn-ghost" id="btnScClear" data-i18n="Clear">Clear</button>
@@ -1766,9 +1766,9 @@
 
               <div class="app-card">
                 <div class="app-card-title" data-i18n="Search of past chats">Search of past chats</div>
-                <p class="app-item-desc" style="margin-bottom:8px;">Chats are searched by their words (saved sessions of the removed Code page are searched too, as long as their files are there). A text copy is also kept in the Studio folder on this computer, so they can still be found after the browser storage was cleared. Temporary chats are never copied.</p>
-                <div class="app-card-item"><div class="app-item-title">Keep a searchable copy on this computer</div><label class="ui-switch"><input type="checkbox" id="chkSessionIndex" checked><span class="ui-switch-track"></span></label></div>
-                <input type="text" id="ssQuery" class="ui-input" placeholder="Search chats and code sessions" autocomplete="off" style="margin-top:8px;">
+                <p class="app-item-desc" style="margin-bottom:8px;" data-i18n="Chats are searched by their words (saved sessions of the removed Code page are searched too, as long as their files are there). A text copy is also kept in the Studio folder on this computer, so they can still be found after the browser storage was cleared. Temporary chats are never copied.">Chats are searched by their words (saved sessions of the removed Code page are searched too, as long as their files are there). A text copy is also kept in the Studio folder on this computer, so they can still be found after the browser storage was cleared. Temporary chats are never copied.</p>
+                <div class="app-card-item"><div class="app-item-title" data-i18n="Keep a searchable copy on this computer">Keep a searchable copy on this computer</div><label class="ui-switch"><input type="checkbox" id="chkSessionIndex" checked><span class="ui-switch-track"></span></label></div>
+                <input type="text" id="ssQuery" class="ui-input" placeholder="Search chats" data-i18n-placeholder="Search chats" autocomplete="off" style="margin-top:8px;">
                 <div id="ssResults"></div>
                 <div class="app-item-desc" id="ssInfo" style="margin-top:8px;"></div>
                 <div style="display:flex;gap:6px;margin-top:8px;">
@@ -1792,7 +1792,7 @@
                 <div class="app-card-item">
                   <div class="app-item-info">
                     <div class="app-item-title" data-i18n="Other names">Other names</div>
-                    <div class="app-item-desc"><span data-i18n-parts="Apps that ask for a name like {0} get this model."><span>Apps that ask for a name like </span><code>gpt-4o-mini</code><span> get this model.</span></span></div>
+                    <div class="app-item-desc" data-i18n-parts="Apps that ask for a name like {0} get this model."><code>gpt-4o-mini</code></div>
                   </div>
                   <div class="app-item-actions">
                     <input type="text" id="inpNewAlias" class="ui-input mono" style="width:160px;" placeholder="e.g. claude-3-sonnet" data-i18n-placeholder="e.g. claude-3-sonnet">
@@ -1823,7 +1823,7 @@
       <input type="text" class="search-dialog-input" id="searchModalInput" role="combobox" aria-expanded="true" aria-controls="searchModalResults" aria-autocomplete="list" autocomplete="off" spellcheck="false" placeholder="Type a command, or search chats and settings" data-i18n-placeholder="Type a command, or search chats and settings">
       <div class="search-results" id="searchModalResults" role="listbox" aria-label="Results" data-i18n-aria-label="Results"></div>
       <div class="palette-foot">
-        <span class="palette-help" data-i18n-parts="{0} {1} to move, {2} to open, {3} to close"><kbd>Up</kbd> <kbd>Down</kbd><span> to move, </span><kbd>Enter</kbd><span> to open, </span><kbd>Esc</kbd><span> to close</span></span>
+        <span class="palette-help" data-i18n-parts="{0} {1} to move, {2} to open, {3} to close"><kbd>Up</kbd><kbd>Down</kbd><kbd>Enter</kbd><kbd>Esc</kbd></span>
         <span id="searchModalCount" aria-live="polite"></span>
       </div>
     </div>
@@ -1833,7 +1833,7 @@
   <div class="modal-backdrop" id="dialogModal">
     <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="dialogTitle">
       <h3 id="dialogTitle"></h3>
-      <p id="dialogText"></p>
+      <p id="dialogText" style="white-space:pre-line;overflow-wrap:anywhere;"></p>
       <input type="text" class="ui-input" id="dialogInput" style="display:none;">
       <div class="dialog-actions">
         <button class="btn btn-ghost" id="dialogCancel" data-dialog-cancel data-i18n="Cancel">Cancel</button>
@@ -2052,7 +2052,7 @@
   <div class="modal-backdrop" id="modelPickerModal">
     <div class="dialog mp-dialog" role="dialog" aria-modal="true" aria-labelledby="mpTitle">
       <h3 id="mpTitle" data-i18n="Choose a model">Choose a model</h3>
-      <p class="app-item-desc" data-i18n-parts="A {0} file (the first part of a split file is enough), a Hugging Face model folder with config.json and .safetensors files, or a Hugging Face name like {1} or {2}."><span>A </span><b>.gguf</b><span> file (the first part of a split file is enough), a Hugging Face model folder with config.json and .safetensors files, or a Hugging Face name like </span><span class="mono">owner/name</span><span> or </span><span class="mono">owner/name:Q4_K_M</span><span>.</span></p>
+      <p class="app-item-desc" data-i18n-parts="A {0} file (the first part of a split file is enough), a Hugging Face model folder with config.json and .safetensors files, or a Hugging Face name like {1} or {2}."><b>.gguf</b><span class="mono">owner/name</span><span class="mono">owner/name:Q4_K_M</span></p>
       <div class="mp-path">
         <input type="text" class="ui-input mono" id="mpPath" data-autofocus autocomplete="off" spellcheck="false" placeholder="Path, folder or owner/name" aria-label="Path, folder or Hugging Face name" data-i18n-aria-label="Path, folder or Hugging Face name" data-i18n-placeholder="Path, folder or owner/name">
         <button class="btn btn-outline" id="mpCheck" data-i18n="Check">Check</button>

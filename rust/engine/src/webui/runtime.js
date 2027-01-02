@@ -30,7 +30,7 @@
 
       function show(data) {
         pane.querySelector('#rtTurbo').checked = Boolean(data.turbo);
-        say(data.turbo ? 'Turbo is on: no questions.' : '');
+        say(data.turbo ? tr('Turbo is on: no questions.') : '');
         document.body.dataset.turbo = data.turbo ? '1' : '0';
       }
 
@@ -47,7 +47,7 @@
         try {
           const res = await apiFetch('/api/studio/runtime', { method: 'POST', body });
           const data = await res.json().catch(() => ({}));
-          if (!res.ok) { say((data.error && data.error.message) || 'Could not save it.'); return; }
+          if (!res.ok) { say((data.error && data.error.message) || tr('Could not save it.')); return; }
           show(data);
           if (typeof window.fllmRuntimeChanged === 'function') window.fllmRuntimeChanged(data);
           say(tr("Saved."));
@@ -57,7 +57,7 @@
       }
 
       pane.querySelector('#rtTurbo').addEventListener('change', async (e) => {
-        if (e.target.checked && !await confirmDialog('Turbo removes every permission question. Continue?')) {
+        if (e.target.checked && !await confirmDialog(tr('Turbo removes every permission question. Continue?'))) {
           e.target.checked = false;
           return;
         }

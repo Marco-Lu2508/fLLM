@@ -82,19 +82,19 @@
           const avi = item.avi_file ? `<a class="btn btn-xs btn-ghost" href="/api/studio/media/file/${encodeURIComponent(item.avi_file)}" download="${escapeHtml(item.avi_file)}">AVI</a>` : '';
           const thumb = file && !isAvi
             ? `<img src="/api/studio/media/file/${encodeURIComponent(file)}" alt="${escapeHtml(item.prompt || file)}" style="width:100%;height:140px;object-fit:cover;border-radius:var(--r-sm);background:var(--surface-2);">`
-            : `<div style="width:100%;height:140px;border-radius:var(--r-sm);background:var(--surface-2);display:flex;align-items:center;justify-content:center;color:var(--muted-foreground);font-size:12px;" class="mono">MJPEG AVI (${escapeHtml(String(item.num_frames || ''))}f)</div>`;
+            : `<div style="width:100%;height:140px;border-radius:var(--r-sm);background:var(--surface-2);display:flex;align-items:center;justify-content:center;color:var(--muted-foreground);font-size:12px;" class="mono">${escapeHtml(tr('MJPEG AVI ({0}f)', item.num_frames || ''))}</div>`;
           return `
             <div style="border:1px solid var(--border);border-radius:var(--r-md);padding:10px;display:flex;flex-direction:column;gap:6px;">
               ${thumb}
               <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;">
-                <span class="quant-chip">${isVideo ? 'VIDEO' : 'IMAGE'}</span>
+                <span class="quant-chip">${isVideo ? escapeHtml(tr('VIDEO')) : escapeHtml(tr('IMAGE'))}</span>
                 <span class="mono" style="font-size:11px;color:var(--muted-foreground);">${escapeHtml(item.device || 'cpu')} · ${escapeHtml(String(Math.round(item.elapsed_ms || item.stage_ms?.total_ms || 0)))}ms</span>
               </div>
               <div class="app-item-title" style="font-size:12.5px;line-height:1.35;">${escapeHtml((item.prompt || '').slice(0, 96))}</div>
               <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:auto;">
                 <a class="btn btn-xs btn-outline" href="/api/studio/media/file/${encodeURIComponent(file)}" download="${file}">${extLabel}</a>
                 ${avi}
-                <button class="btn btn-xs btn-ghost" data-del-media="${file}" style="color:var(--destructive);margin-left:auto;">Delete</button>
+                <button class="btn btn-xs btn-ghost" data-del-media="${file}" style="color:var(--destructive);margin-left:auto;">${escapeHtml(tr("Delete"))}</button>
               </div>
             </div>
           `;
@@ -156,7 +156,7 @@
               if (progBar) progBar.style.width = `${pct}%`;
               progTxt.textContent = tr("Denoising step {0}/{1} ({2}%)", st.step, st.total_steps, pct);
             } else if (st.stage) {
-              progTxt.textContent = `Stage: ${st.stage}`;
+              progTxt.textContent = tr('Stage: {0}', st.stage);
             }
           }
         } catch {}
@@ -192,7 +192,7 @@
           : `<div class="app-item-desc">${tr('MJPEG AVI saved ({0} frames @ {1} fps). Download to play in a media player, or select <b>APNG</b> for inline browser playback.', escapeHtml(String(item.num_frames || num_frames)), escapeHtml(String(item.fps || fps)))}</div>`;
         const reused = item.steps_reused ? tr(' · {0} passes from the step cache', item.steps_reused) : '';
         const fallbacks = Array.isArray(item.cpu_fallbacks) && item.cpu_fallbacks.length
-          ? ` · cpu_fallbacks=[${item.cpu_fallbacks.join(', ')}]`
+          ? tr(' · cpu_fallbacks=[{0}]', item.cpu_fallbacks.join(', '))
           : '';
         const totalMs = Math.round(item.stage_ms?.total_ms || 0);
         if (progBar) progBar.style.width = '100%';
@@ -270,19 +270,19 @@
         if (!res.ok) throw new Error(data.error?.message || `HTTP ${res.status}`);
         const item = (data.data || [])[0] || {};
         const imgSrc = item.b64_json ? `data:image/png;base64,${item.b64_json}` : (item.url || '');
-        const pngLink = item.url ? `<a class="btn btn-sm btn-outline" href="${escapeHtml(item.url)}" download="${escapeHtml(item.file || 'image.png')}">Download PNG</a>` : '';
+        const pngLink = item.url ? `<a class="btn btn-sm btn-outline" href="${escapeHtml(item.url)}" download="${escapeHtml(item.file || 'image.png')}">${escapeHtml(tr("Download PNG"))}</a>` : '';
         const fallbacks = Array.isArray(item.cpu_fallbacks) && item.cpu_fallbacks.length
-          ? ` · cpu_fallbacks=[${item.cpu_fallbacks.join(', ')}]`
+          ? tr(' · cpu_fallbacks=[{0}]', item.cpu_fallbacks.join(', '))
           : '';
-        const reused = item.steps_reused ? ` · ${item.steps_reused} passes from the step cache` : '';
+        const reused = item.steps_reused ? tr(' · {0} passes from the step cache', item.steps_reused) : '';
         const filesUsed = Array.isArray(item.files_used) && item.files_used.length
-          ? `<div class="mono" style="font-size:11px;color:var(--muted-foreground);">files_used: ${escapeHtml(item.files_used.join(' · '))}</div>`
+          ? `<div class="mono" style="font-size:11px;color:var(--muted-foreground);">${escapeHtml(tr('files_used: {0}', item.files_used.join(' · ')))}</div>`
           : '';
         out.innerHTML = `
           <div style="display:flex;flex-direction:column;gap:8px;align-items:flex-start;">
-            ${imgSrc ? `<img src="${imgSrc}" alt="Generated image" style="max-width:100%;border-radius:var(--r-md);border:1px solid var(--border);">` : ''}
+            ${imgSrc ? `<img src="${imgSrc}" alt="${escapeHtml(tr('Generated image'))}" style="max-width:100%;border-radius:var(--r-md);border:1px solid var(--border);">` : ''}
             <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-              <span class="mono" style="font-size:12px;">${escapeHtml(item.family || '')} · quant=${escapeHtml(item.weight_quant || 'f32')} · device=${escapeHtml(item.device || 'cpu')} · seed=${escapeHtml(String(item.seed ?? ''))}${escapeHtml(fallbacks)}${escapeHtml(reused)} · ${escapeHtml(String(item.elapsed_ms || 0))}ms</span>
+              <span class="mono" style="font-size:12px;">${escapeHtml(tr('{0} · quant={1} · device={2} · seed={3}{4}{5} · {6}ms', item.family || '', item.weight_quant || 'f32', item.device || 'cpu', String(item.seed ?? ''), fallbacks, reused, String(item.elapsed_ms || 0)))}</span>
               ${pngLink}
             </div>
             ${filesUsed}
@@ -300,8 +300,8 @@
     function setArenaSideOutput(side, text) {
       const el = $(`arenaOut${side}`);
       if (!el) return;
-      if ($('chkArenaMarkdown')?.checked && typeof renderMarkdown === 'function') {
-        el.innerHTML = renderMarkdown(text || '');
+      if ($('chkArenaMarkdown')?.checked && typeof MD !== 'undefined' && MD && typeof MD.render === 'function') {
+        el.innerHTML = MD.render(text || '');
       } else {
         el.textContent = text || '';
       }
@@ -320,8 +320,8 @@
       const modelB = $('arenaModelB').value.trim() || state.status?.model?.name || 'active-model';
       const tempA = parseFloat($('arenaTempA').value);
       const tempB = parseFloat($('arenaTempB').value);
-      $('arenaMetaA').textContent = blind ? 'Hidden model A — running...' : `Running Side A (${modelA})...`;
-      $('arenaMetaB').textContent = blind ? 'Hidden model B — running...' : `Running Side B (${modelB})...`;
+      $('arenaMetaA').textContent = blind ? tr('Hidden model A — running...') : tr('Running Side {0} ({1})...', 'A', modelA);
+      $('arenaMetaB').textContent = blind ? tr('Hidden model B — running...') : tr('Running Side {0} ({1})...', 'B', modelB);
       $('arenaOutA').textContent = '';
       $('arenaOutB').textContent = '';
 
@@ -358,12 +358,12 @@
           if (v.ttft > 0) timingBits.push(`TTFT ${Math.round(v.ttft)}ms`);
           else timingBits.push(`${v.dt}ms`);
           $(`arenaMeta${side}`).textContent = blind
-            ? `Blind ${side} · ${timingBits.join(' · ')}`
+            ? tr('Blind {0} · {1}', side, timingBits.join(' · '))
             : `${v.model} (T=${v.temperature}) · ${timingBits.join(' · ')}`;
           setArenaSideOutput(side, v.msg);
         } else {
           $(`arenaMeta${side}`).textContent = tr("Side {0} error", side);
-          $(`arenaOut${side}`).textContent = r.reason?.message || 'Request failed';
+          $(`arenaOut${side}`).textContent = r.reason?.message || tr('Request failed');
         }
       }
       btn.disabled = false;
@@ -383,8 +383,8 @@
             <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:4px 8px;border:1px solid var(--border);border-radius:var(--r-sm);margin-bottom:4px;">
               <span class="mono" style="font-size:12px;">${escapeHtml(d.name)} (${d.examples} rows · ${formatBytes(d.bytes)})</span>
               <span style="display:flex;gap:6px;">
-                <a class="btn btn-xs btn-outline" href="/api/studio/tune/datasets/${encodeURIComponent(d.name)}" download="${escapeHtml(d.name)}">Download</a>
-                <button type="button" class="btn btn-xs btn-ghost" data-del-dataset="${escapeHtml(d.name)}" style="color:var(--destructive);">Delete</button>
+                <a class="btn btn-xs btn-outline" href="/api/studio/tune/datasets/${encodeURIComponent(d.name)}" download="${escapeHtml(d.name)}">${escapeHtml(tr("Download"))}</a>
+                <button type="button" class="btn btn-xs btn-ghost" data-del-dataset="${escapeHtml(d.name)}" style="color:var(--destructive);">${escapeHtml(tr("Delete"))}</button>
               </span>
             </div>`).join('');
       } catch {}
@@ -422,7 +422,7 @@
         if ($('recipeDownloadBtn')) $('recipeDownloadBtn').style.display = jsonl ? '' : 'none';
         refreshDatasets();
       } catch (e) {
-        toast(e.message || 'Recipe build failed');
+        toast(e.message || tr('Recipe build failed'));
       }
     }
 
@@ -497,10 +497,10 @@
           const text = (data.text || '').trim();
           if (text) {
             $('recipeRawText').value = $('recipeRawText').value.trim() ? `${$('recipeRawText').value.trim()}\n\n${text}` : text;
-            toast(`Imported ${file.name} (${uiFormatNumber(text.length)} chars)`);
+            toast(tr('Imported {0} ({1} chars)', file.name, uiFormatNumber(text.length)));
           }
         } catch (err) {
-          toast(err.message || 'Could not extract document');
+          toast(err.message || tr('Could not extract document'));
         } finally {
           e.target.value = '';
         }
@@ -701,7 +701,7 @@
       const tokens = data.tokens_known_rows > 0
         ? tr("{0} tokens in total, {1} per row on average; {2} rows ({3}) are over {4} tokens", data.total_tokens, Math.round(data.mean_tokens || 0), data.rows_over_max_tokens, `${Math.round((data.share_over_max_tokens || 0) * 100)}%`, data.max_tokens)
         : tr("No model is loaded, so token counts use characters: {0} characters in {1} rows", data.characters, data.rows);
-      if (meta) meta.textContent = `${data.rows} rows` + (data.bad_lines ? `, ${data.bad_lines} bad` : '') + ` · ${tokens}`;
+      if (meta) meta.textContent = trPlural('recipe.rows.line', data.rows, data.bad_lines ? tr(', {0} bad', data.bad_lines) : '') + ` · ${tokens}`;
       recipeLoadRows();
     }
 

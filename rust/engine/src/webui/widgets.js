@@ -239,21 +239,21 @@
         const link = target.closest && target.closest('a[href]');
         if (field) {
           const readOnly = field.readOnly || field.disabled;
-          list.push({ label: 'Cut', key: 'Ctrl+X', off: readOnly || !text, run: () => { navigator.clipboard.writeText(text); field.focus(); document.execCommand('delete'); } });
-          list.push({ label: 'Copy', key: 'Ctrl+C', off: !text, run: () => navigator.clipboard.writeText(text) });
-          list.push({ label: 'Paste', key: 'Ctrl+V', off: readOnly, run: () => paste(field) });
-          list.push({ label: 'Select all', key: 'Ctrl+A', run: () => { field.focus(); field.select ? field.select() : document.execCommand('selectAll'); } });
+          list.push({ label: tr('Cut'), key: 'Ctrl+X', off: readOnly || !text, run: () => { navigator.clipboard.writeText(text); field.focus(); document.execCommand('delete'); } });
+          list.push({ label: tr('Copy'), key: 'Ctrl+C', off: !text, run: () => navigator.clipboard.writeText(text) });
+          list.push({ label: tr('Paste'), key: 'Ctrl+V', off: readOnly, run: () => paste(field) });
+          list.push({ label: tr('Select all'), key: 'Ctrl+A', run: () => { field.focus(); field.select ? field.select() : document.execCommand('selectAll'); } });
           return list;
         }
-        if (text) list.push({ label: 'Copy', key: 'Ctrl+C', run: () => navigator.clipboard.writeText(text) });
+        if (text) list.push({ label: tr('Copy'), key: 'Ctrl+C', run: () => navigator.clipboard.writeText(text) });
         const own = rowActions(target);
         if (own.length && list.length) list.push({ separator: true });
         list.push(...own);
         if (own.length && !text) return list;
-        if (link) list.push({ label: 'Copy link', run: () => navigator.clipboard.writeText(link.href) });
+        if (link) list.push({ label: tr('Copy link'), run: () => navigator.clipboard.writeText(link.href) });
         const block = target.closest && target.closest('pre, .msg-assistant-prose, .msg-user-bubble, .tool-cmd, td');
-        if (block && !text) list.push({ label: block.tagName === 'PRE' ? 'Copy code' : 'Copy text', run: () => navigator.clipboard.writeText(block.innerText.trim()) });
-        if (block) list.push({ label: 'Select all text here', run: () => { const r = document.createRange(); r.selectNodeContents(block); const s = window.getSelection(); s.removeAllRanges(); s.addRange(r); } });
+        if (block && !text) list.push({ label: block.tagName === 'PRE' ? tr('Copy code') : tr('Copy text'), run: () => navigator.clipboard.writeText(block.innerText.trim()) });
+        if (block) list.push({ label: tr('Select all text here'), run: () => { const r = document.createRange(); r.selectNodeContents(block); const s = window.getSelection(); s.removeAllRanges(); s.addRange(r); } });
         return list;
       }
 

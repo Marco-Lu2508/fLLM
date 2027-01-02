@@ -240,28 +240,54 @@ pub fn parse_args(text: &str) -> Option<Value> {
     None
 }
 
+/// The label of a card as its catalogue key with the values apart (`ctLabel`): the key is
+/// looked up when the card is drawn, so the same words stand here as in the Studio and a
+/// language change also changes cards saved earlier. An unknown tool keeps its name as key.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LabelParts {
+    pub key: String,
+    #[serde(default)]
+    pub values: Vec<String>,
+}
+
+impl LabelParts {
+    pub fn new(key: &str, values: Vec<String>) -> Self {
+        LabelParts { key: key.to_string(), values }
+    }
+    /// The finished English label, for the fixtures that compare with the Studio word for word.
+    pub fn english(&self) -> String {
+        crate::i18n::tr_in("en", &self.key, &self.values)
+    }
+}
+
 /// What the label of a card says while the tool runs and when it is done (`ctLabel`).
-pub fn label(name: &str, args: &Value, done: bool) -> String {
+pub fn label(name: &str, args: &Value, done: bool) -> LabelParts {
     let arg = |k: &str| args.get(k).and_then(Value::as_str).unwrap_or("").to_string();
     match name {
-        "web_search" => format!("{}: {}", if done { "Searched" } else { "Searching" }, short(&arg("query"), 80)),
+        "web_search" => LabelParts::new(if done { "Searched: {0}" } else { "Searching: {0}" }, vec![short(&arg("query"), 80)]),
         "web_fetch" => {
             let url = arg("url");
             let bare = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://")).unwrap_or(&url);
-            format!("{}: {}", if done { "Read" } else { "Reading" }, short(bare, 80))
+            LabelParts::new(if done { "Read: {0}" } else { "Reading: {0}" }, vec![short(bare, 80)])
         }
-        "memory" => if done { "Memory".to_string() } else { "Updating memory".to_string() },
-        "search_chats" => format!("{}: {}", if done { "Searched your chats" } else { "Searching your chats" }, short(&arg("query"), 60)),
+        "memory" => LabelParts::new(if done { "Memory" } else { "Updating memory" }, Vec::new()),
+        "search_chats" => LabelParts::new(
+            if done { "Searched your chats: {0}" } else { "Searching your chats: {0}" },
+            vec![short(&arg("query"), 60)],
+        ),
         "skill" => {
             let name = arg("name");
             if done {
-                format!("Skill: {}", short(&name, 60))
+                LabelParts::new("Skill: {0}", vec![short(&name, 60)])
             } else {
-                format!("Using a skill: {}", short(format!("{} {}", arg("action"), name).trim(), 60))
+                LabelParts::new("Using a skill: {0}", vec![short(format!("{} {}", arg("action"), name).trim(), 60)])
             }
         }
-        "schedule" => format!("{}: {}", if done { "Scheduled" } else { "Scheduling" }, short(&arg("name"), 60)),
-        _ => name.to_string(),
+        "schedule" => LabelParts::new(
+            if done { "Schedule: {0}" } else { "Setting up a schedule: {0}" },
+            vec![short(&arg("name"), 60)],
+        ),
+        _ => LabelParts::new(name, Vec::new()),
     }
 }
 
@@ -292,14 +318,40 @@ pub struct Outcome {
     pub card: Card,
 }
 
-/// The card of a call under the answer.
+/// The card of a call under the answer. Label and detail keep their catalogue key and
+/// values apart until the window draws them; `detail` holds a finished text (an error of
+/// the model, the first line of a skill answer) as it stands.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Card {
-    pub label: String,
+    pub label: LabelParts,
     pub status: &'static str,
     pub detail: Option<String>,
+    pub detail_key: Option<String>,
+    pub detail_count: Option<i64>,
+    pub detail_values: Vec<String>,
     pub change: Option<Change>,
     pub quiet: bool,
+}
+
+impl Card {
+    /// A card with a finished detail text (`fail` of the Studio).
+    pub fn with_detail(label: LabelParts, status: &'static str, detail: String) -> Self {
+        Card { label, status, detail: Some(detail), detail_key: None, detail_count: None, detail_values: Vec::new(), change: None, quiet: false }
+    }
+    /// A card whose detail is a catalogue key with values apart.
+    pub fn with_detail_key(label: LabelParts, status: &'static str, key: &str, count: Option<i64>, values: Vec<String>) -> Self {
+        Card { label, status, detail: None, detail_key: Some(key.to_string()), detail_count: count, detail_values: values, change: None, quiet: false }
+    }
+    /// The finished English detail, for the fixtures that compare with the Studio word for word.
+    pub fn english_detail(&self) -> Option<String> {
+        if let Some(key) = &self.detail_key {
+            return Some(match self.detail_count {
+                Some(n) => crate::i18n::tr_plural_in("en", key, n, &self.detail_values),
+                None => crate::i18n::tr_in("en", key, &self.detail_values),
+            });
+        }
+        self.detail.clone()
+    }
 }
 
 /// What the memory of the window gives back when the model calls the tool.
@@ -340,7 +392,7 @@ pub struct Env {
 /// `ctRunTool`).
 pub async fn run<F: Fetcher>(name: &str, raw_args: &str, env: &mut Env, fetcher: &F) -> Outcome {
     let parsed = parse_args(raw_args);
-    let label_of = |parsed: Option<&Value>, done: bool| -> String {
+    let label_of = |parsed: Option<&Value>, done: bool| -> LabelParts {
         // the Studio passes the empty object when the arguments are unusable (a || {})
         match parsed {
             Some(a) => label(name, a, done),
@@ -349,14 +401,14 @@ pub async fn run<F: Fetcher>(name: &str, raw_args: &str, env: &mut Env, fetcher:
     };
     // the Studio's fail(): the text is also the detail of the card
     let fail_with = |parsed: Option<&Value>, text: String| Outcome {
-        card: Card { label: label_of(parsed, true), status: "error", detail: Some(text.clone()), change: None, quiet: false },
+        card: Card::with_detail(label_of(parsed, true), "error", text.clone()),
         text,
     };
     if !matches!(name, "web_search" | "web_fetch" | "memory" | "search_chats" | "skill") {
         // the Studio's own branch: the detail of the card is the literal "unknown tool"
         return Outcome {
             text: format!("Error: unknown tool '{name}'."),
-            card: Card { label: name.to_string(), status: "error", detail: Some("unknown tool".into()), change: None, quiet: false },
+            card: Card::with_detail_key(LabelParts::new(name, Vec::new()), "error", "unknown tool", None, Vec::new()),
         };
     }
     let Some(args) = parsed else {
@@ -414,7 +466,7 @@ pub async fn run<F: Fetcher>(name: &str, raw_args: &str, env: &mut Env, fetcher:
         if hits.is_empty() {
             return Outcome {
                 text: format!("No results for \"{query}\". Try other keywords or answer without the web."),
-                card: Card { label: label_of(Some(&args), true), status: "done", detail: Some("no results".into()), change: None, quiet: false },
+                card: Card::with_detail_key(label_of(Some(&args), true), "done", "no results", None, Vec::new()),
             };
         }
         let mut lines: Vec<String> = Vec::new();
@@ -430,8 +482,7 @@ pub async fn run<F: Fetcher>(name: &str, raw_args: &str, env: &mut Env, fetcher:
             room(),
         );
         spend(&text, &mut env.budget);
-        let detail = format!("{} result{}", hits.len(), if hits.len() == 1 { "" } else { "s" });
-        return Outcome { text, card: Card { label: label_of(Some(&args), true), status: "done", detail: Some(detail), change: None, quiet: false } };
+        return Outcome { text, card: Card::with_detail_key(label_of(Some(&args), true), "done", "{0} result", Some(hits.len() as i64), Vec::new()) };
     }
 
     if name == "web_fetch" {
@@ -474,7 +525,7 @@ pub async fn run<F: Fetcher>(name: &str, raw_args: &str, env: &mut Env, fetcher:
         spend(&text, &mut env.budget);
         return Outcome {
             text,
-            card: Card { label: label_of(Some(&args), true), status: "done", detail: Some(format!("{} characters", page.chars().count())), change: None, quiet: false },
+            card: Card::with_detail_key(label_of(Some(&args), true), "done", "{0} characters", Some(page.chars().count() as i64), Vec::new()),
         };
     }
 
@@ -488,25 +539,26 @@ pub async fn run<F: Fetcher>(name: &str, raw_args: &str, env: &mut Env, fetcher:
         let refused = text.starts_with("Not saved");
         let quiet = args.get("action").and_then(Value::as_str).map(|a| a.eq_ignore_ascii_case("list")).unwrap_or(false) || text == "Already remembered.";
         let status = if refused || text.starts_with("Error") { "error" } else { "done" };
+        let parts = if refused {
+            LabelParts::new("Memory: not saved (looks like a secret)", Vec::new())
+        } else if quiet {
+            LabelParts::new("Memory checked", Vec::new())
+        } else {
+            LabelParts::new("Memory: {0}", vec![short(&run.text, 80)])
+        };
         return Outcome {
             text,
-            card: Card {
-                label: if refused { "Memory: not saved (looks like a secret)".into() } else if quiet { "Memory checked".into() } else { format!("Memory: {}", short(&run.text, 80)) },
-                status,
-                detail: None,
-                change: None,
-                quiet: quiet && !refused,
-            },
+            card: Card { label: parts, status, detail: None, detail_key: None, detail_count: None, detail_values: Vec::new(), change: None, quiet: quiet && !refused },
         };
     };
-    let label_text = match change.kind.as_str() {
-        "add" => format!("Saved to memory: {}", change.after.as_ref().map(|m| m.text.clone()).unwrap_or_default()),
-        "update" => format!("Updated memory: {}", change.after.as_ref().map(|m| m.text.clone()).unwrap_or_default()),
-        _ => format!("Removed from memory: {}", change.before.as_ref().map(|m| m.text.clone()).unwrap_or_default()),
+    let parts = match change.kind.as_str() {
+        "add" => LabelParts::new("Saved to memory: {0}", vec![short(&change.after.as_ref().map(|m| m.text.clone()).unwrap_or_default(), 140)]),
+        "update" => LabelParts::new("Updated memory: {0}", vec![short(&change.after.as_ref().map(|m| m.text.clone()).unwrap_or_default(), 140)]),
+        _ => LabelParts::new("Removed from memory: {0}", vec![short(&change.before.as_ref().map(|m| m.text.clone()).unwrap_or_default(), 140)]),
     };
     Outcome {
         text,
-        card: Card { label: short(&label_text, 140), status: "done", detail: None, change: Some(change), quiet: false },
+        card: Card { label: parts, status: "done", detail: None, detail_key: None, detail_count: None, detail_values: Vec::new(), change: Some(change), quiet: false },
     }
 }
 
@@ -599,11 +651,11 @@ pub fn sounds_like_a_schedule(text: &str) -> bool {
 /// the texts are the page's, so the model hears the same words in both windows.
 async fn run_skill<F: Fetcher>(args: &Value, fetcher: &F) -> Outcome {
     let fail = |text: String| Outcome {
-        card: Card { label: label("skill", args, true), status: "error", detail: None, change: None, quiet: false },
+        card: Card { label: label("skill", args, true), status: "error", detail: None, detail_key: None, detail_count: None, detail_values: Vec::new(), change: None, quiet: false },
         text,
     };
     let ok = |text: String| Outcome {
-        card: Card { label: label("skill", args, true), status: "done", detail: None, change: None, quiet: false },
+        card: Card { label: label("skill", args, true), status: "done", detail: None, detail_key: None, detail_count: None, detail_values: Vec::new(), change: None, quiet: false },
         text,
     };
     let problem = skill_check(args);
@@ -800,7 +852,9 @@ mod tests {
                         ];
                         for (i, want) in case["outputs"].as_array().expect("labels").iter().enumerate() {
                             let name = if i < 2 { "web_search" } else { "web_fetch" };
-                            assert_eq!(label(name, &pairs[i].0, pairs[i].1), *want, "label {i}");
+                            let got = label(name, &pairs[i].0, pairs[i].1);
+                            assert_eq!(got.key, want["key"], "label key {i}");
+                            assert_eq!(json!(got.values), want["values"], "label values {i}");
                         }
                     }
                     "sources" => {
@@ -891,10 +945,10 @@ mod tests {
         let fetcher = SpecFetcher { spec: spec.clone() };
         let out = run(name, &args, &mut env, &fetcher).await;
         assert_eq!(out.text, case["out"]["text"], "text of {name} {args}");
-        assert_eq!(out.card.label, case["out"]["card"]["label"], "label of {name} {args}");
+        assert_eq!(out.card.label.english(), case["out"]["card"]["label"], "label of {name} {args}");
         assert_eq!(out.card.status, case["out"]["card"]["status"], "status of {name} {args}");
         if let Some(detail) = case["out"]["card"]["detail"].as_str() {
-            assert_eq!(out.card.detail.as_deref(), Some(detail), "detail of {name} {args}");
+            assert_eq!(out.card.english_detail().as_deref(), Some(detail), "detail of {name} {args}");
         }
         assert_eq!(json!(env.budget.left), case["after"]["left"], "budget after {name} {args}");
         let want_sources = case["after"]["sources"].clone();

@@ -47,6 +47,12 @@
       nav.insertBefore(box, nav.firstChild);
       const input = box.querySelector('input');
       const empty = box.querySelector('#settingsSearchEmpty');
+      window.__fllmRebuildQueue = window.__fllmRebuildQueue || [];
+      window.__fllmRebuildQueue.push(() => {
+        input.placeholder = tr('Search settings');
+        input.setAttribute('aria-label', tr('Search settings'));
+        empty.textContent = tr('No setting matches.');
+      });
       let pages = [];
       let lastQuery = '';
 

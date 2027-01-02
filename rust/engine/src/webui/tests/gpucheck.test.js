@@ -9,7 +9,10 @@ const src = fs.readFileSync(path.join(__dirname, '..', 'gpucheck.js'), 'utf8');
 const begin = src.indexOf('// @pure-begin');
 const end = src.indexOf('// @pure-end');
 assert(begin >= 0 && end > begin, 'pure block markers not found in gpucheck.js');
-const L = new Function(`${src.slice(begin, end)}\nreturn { fallbackNotice, gpuVerdictLine };`)();
+const L = new Function('tr', 'uiFormatNumber', `${src.slice(begin, end)}\nreturn { fallbackNotice, gpuVerdictLine };`)(
+  (key, ...vals) => String(key).replace(/\{(\d+)\}/g, (_, i) => String(vals[Number(i)] ?? `{${i}}`)),
+  (n) => new Intl.NumberFormat('en-US').format(n),
+);
 
 let n = 0;
 const test = (name, fn) => { fn(); n++; console.log(`ok - ${name}`); };

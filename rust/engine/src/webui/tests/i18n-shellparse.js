@@ -50,6 +50,43 @@ function repeatedIds(html) {
   return [...new Set(ids.filter((id, i) => ids.indexOf(id) !== i))].sort();
 }
 
+function partsProblems(html) {
+  // Every data-i18n-parts element: the number of {n} places in its key must equal the number of
+  // its value children, and no child may be a plain text span that carries words (the fragment
+  // that stayed English and shifted the values). A plain span with a class or style is a value.
+  const bad = [];
+  for (const el of parseElements(html)) {
+    const km = el.attrs.match(/\bdata-i18n-parts="([^"]*)"/);
+    if (!km) continue;
+    const key = decodeEntitiesStr(km[1]);
+    const places = new Set([...key.matchAll(/\{(\d+)\}/g)].map((m) => Number(m[1])));
+    const inner = el.inner;
+    const childTags = [...inner.matchAll(/<([A-Za-z][\w-]*)([^>]*)>([^<]*)/g)].filter((cm) => !cm[2].startsWith('/'));
+    const values = [];
+    for (const cm of childTags) {
+      const tag = cm[1].toLowerCase();
+      const attrs = cm[2] || '';
+      const text = (cm[3] || '').trim();
+      // a directly nested block (the outer span wrapper) is not a value child itself; its
+      // children are judged one level down where the parser sees them as the same inner span
+      if (tag === 'span' && !/\bclass=|\bstyle=|\bdata-i18n/.test(attrs) && text.length > 0) {
+        bad.push(`plain text <span> child "${text.slice(0, 40)}" in "${key.slice(0, 50)}"`);
+      } else {
+        values.push(tag);
+      }
+    }
+    const maxPlace = places.size ? Math.max(...places) + 1 : 0;
+    if (maxPlace !== values.length) {
+      bad.push(`key "${key.slice(0, 50)}" has ${places.size} places (max ${maxPlace}) but ${values.length} value children`);
+    }
+  }
+  return bad;
+}
+
+function decodeEntitiesStr(s) {
+  return s.replace(/&amp;/g, '&').replace(/&gt;/g, '>').replace(/&lt;/g, '<').replace(/&quot;/g, '"').replace(/&#39;/g, "'");
+}
+
 /** Ids that `getElementById('x')` or `$('x')` name in the page scripts and that neither the shell nor a script creates. */
 function missingIds(html) {
   const dir = path.dirname(shellPath);
@@ -81,4 +118,4 @@ function annotatedWithChildren(html) {
   return bad;
 }
 
-module.exports = { parseElements, repeatedIds, missingIds, annotatedWithChildren, shellPath };
+module.exports = { parseElements, repeatedIds, missingIds, annotatedWithChildren, partsProblems, shellPath };

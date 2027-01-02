@@ -172,11 +172,18 @@ fn every_key_is_used_and_every_used_key_exists() {
         _ => shell_raw,
     };
     for cap in shell.split("data-i18n").skip(1) {
-        if let Some(start) = cap.find('"') {
-            if let Some(end) = cap[start + 1..].find('"') {
-                let k = decode(&cap[start + 1..start + 1 + end]);
-                if !k.is_empty() { used.insert(k); }
-            }
+        // both quote forms: a placeholder whose text carries double quotes is single-quoted
+        let first_dq = cap.find('"');
+        let first_sq = cap.find('\'');
+        let (start, q) = match (first_dq, first_sq) {
+            (Some(d), Some(s)) if s < d => (s, '\''),
+            (Some(d), _) => (d, '"'),
+            (None, Some(s)) => (s, '\''),
+            (None, None) => continue,
+        };
+        if let Some(end) = cap[start + 1..].find(q) {
+            let k = decode(&cap[start + 1..start + 1 + end]);
+            if !k.is_empty() { used.insert(k); }
         }
     }
     let mut files = Vec::new();
@@ -189,7 +196,7 @@ fn every_key_is_used_and_every_used_key_exists() {
         let name = f.file_name().unwrap().to_string_lossy().into_owned();
         if skip_web.contains(&name.as_str()) || skip_rs.contains(&name.as_str()) { continue; }
         let src = std::fs::read_to_string(f).unwrap_or_default();
-        for pat in ["tr(\"", "trPlural(\"", "tr_plural(\"", "tr('"] {
+        for pat in ["tr(\"", "trPlural(\"", "tr_plural(\"", "tr('", "trPlural('"] {
             let mut rest = src.as_str();
             while let Some(i) = rest.find(pat) {
                 let tail = &rest[i + pat.len()..];
@@ -220,6 +227,18 @@ fn every_key_is_used_and_every_used_key_exists() {
                 }
                 if key.len() >= 2 && key.chars().any(|c| c.is_alphabetic()) { used.insert(key); }
                 rest = &rest[i + pat.len()..];
+            }
+        }
+        // markdown.js wraps the lookup in a local L() so the file also runs alone in its test
+        if name == "markdown.js" {
+            let mut rest = src.as_str();
+            while let Some(i) = rest.find("L('") {
+                let tail = &rest[i + 3..];
+                if let Some(j) = tail.find('\'') {
+                    let key = &tail[..j];
+                    if key.len() >= 2 && key.chars().any(|c| c.is_alphabetic()) { used.insert(key.to_string()); }
+                }
+                rest = &rest[i + 3..];
             }
         }
         let mut rest = src.as_str();
@@ -410,6 +429,38 @@ fn every_key_is_used_and_every_used_key_exists() {
         }
     }
     used.insert("catalogue.help".to_string());
+    // Server-written sentences the page translates at its display site (tr(note) in connect.js,
+    // tr(data.note) in skills.js, tr(d.notes) in panels.js) and the preset names the server
+    // sends (tr(t.name) in providers.js): their literals live in Rust, not in a web script.
+    // The same list as SERVER_SENTENCES in rust/engine/src/webui/tests/i18n-scan.js.
+    for k in [
+        "Claude Code (Anthropic Messages API): environment variables or .claude/settings.local.json",
+        "Codex CLI (OpenAI Responses API): a profile file with the provider",
+        "OpenCode (OpenAI-compatible): opencode.json",
+        "Aider (OpenAI-compatible): .aider.conf.yml and a model metadata file",
+        "Continue (VS Code, JetBrains): config.yaml with a chat and an autocomplete model",
+        "Cline, Roo Code, Kilo Code (VS Code extensions): the three fields to fill in",
+        "pi coding agent (OpenAI-compatible): models.json in ~/.pi/agent, our fllm provider",
+        "Hermes Agent (OpenAI-compatible): a named fllm provider in ~/.hermes/config.yaml",
+        "OpenClaw (OpenAI-compatible): models.providers.fllm in ~/.openclaw/openclaw.json",
+        "oh-my-pi (omp, OpenAI-compatible): an fllm provider in ~/.omp/agent/models.yml",
+        "OpenAI Python/JS SDK and anything that reads OPENAI_BASE_URL",
+        "Anthropic Python/JS SDK and anything that reads ANTHROPIC_BASE_URL",
+        "Tasks run only while the app is running; a run missed while it was closed is not made up.",
+        "Claude Code sends the tool list and instructions of a full coding session (about 12,000 tokens, more with MCP servers or long CLAUDE.md files), so start the server with --ctx 32768 or more.",
+        "Requests for any claude-* model name that the server does not serve are answered by the loaded model.",
+        "A key in the file is stored in clear text; the environment lines keep it out of the file.",
+        "Other OpenAI-compatible service",
+        "Ollama server",
+        "LM Studio server",
+        "vLLM server",
+        "llama.cpp server",
+        "Ollama Cloud",
+        "Google Gemini",
+        "x86: FP16 means F16C conversion; BF16 and AMX are not probed",
+    ] {
+        used.insert(k.to_string());
+    }
     // code-ish literals and sentence fragments that only continue a template (leading space/dot)
     // are not catalogue keys; the JS scan applies the same CODEISH list.
     // A fragment that comes from a page test file's own source text
@@ -481,6 +532,14 @@ fn model_prompt_is_byte_identical_in_every_interface_language() {
         assert_eq!(fllm_app::tools::defs(flags, true).to_string(), en_defs_small, "compact tool schemas differ in {lang}");
     }
     fllm_app::i18n::set_language_here("en");
+    // The model-text builders of tools.rs (defs, skill/schedule definitions and the answers
+    // the model gets) reach for no catalogue; the card labels and details are interface
+    // text and go through english()/the drawn card, so they are not part of this gate.
     let tsrc = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/tools.rs")).unwrap();
-    assert!(!tsrc.contains("i18n::tr"), "tools.rs must not call the lookup");
+    for gate in ["pub fn defs(", "pub fn skill_def(", "pub fn schedule_def(", "pub fn skill_check(", "pub fn schedule_check(", "async fn run_skill"] {
+        let at = tsrc.find(gate).unwrap_or_else(|| panic!("{gate} not found in tools.rs"));
+        let body = &tsrc[at..];
+        let end = body.find("\n///").unwrap_or(body.len().min(6000));
+        assert!(!body[..end].contains("i18n::tr"), "tools.rs {gate} must not call the lookup");
+    }
 }

@@ -164,15 +164,17 @@ const project = (id, docs) => ({ id, name: id, instructions: '', docs });
 test('a project document is cut to the room left and refused when a limit is hit', () => {
   const p = project('p', []);
   assert.deepStrictEqual(L.prjFitDoc([p], p, 'a.txt', 'hello'), { text: 'hello' });
-  assert(L.prjFitDoc([p], p, 'a.txt', '   ').errorParts.join('').includes('no readable text'));
+  assert.strictEqual(L.prjFitDoc([p], p, 'a.txt', '   ').errorKey, '{0} has no readable text.');
+  assert.deepStrictEqual(L.prjFitDoc([p], p, 'a.txt', '   ').errorValues, ['a.txt']);
   const big = L.prjFitDoc([p], p, 'big.txt', 'x'.repeat(L.PRJ_LIMITS.doc + 10));
   assert.strictEqual(big.text.length, L.PRJ_LIMITS.doc);
-  assert(big.noteParts.join('').includes('big.txt'));
+  assert.deepStrictEqual(big.noteValues, ['big.txt', big.noteValues[1]]);
+  assert(big.noteKey.includes('is long'))
   const nearlyFull = project('q', [doc('1', 'old', 'y'.repeat(L.PRJ_LIMITS.project - 1000))]);
-  assert(L.prjFitDoc([nearlyFull], nearlyFull, 'n.txt', 'z'.repeat(5000)).errorParts.join('').includes('project is full'));
+  assert(L.prjFitDoc([nearlyFull], nearlyFull, 'n.txt', 'z'.repeat(5000)).errorKey.includes('project is full'));
   const others = [1, 2, 3].map((i) => project(`o${i}`, [doc('d', 'd', 'y'.repeat(1200000))])); // 3.6M in all projects
   const fresh = project('f', []);
-  assert(L.prjFitDoc([...others, fresh], fresh, 'f.txt', 'z'.repeat(5000)).errorParts.join('').includes('browser storage'));
+  assert(L.prjFitDoc([...others, fresh], fresh, 'f.txt', 'z'.repeat(5000)).errorKey.includes('browser storage'));
 });
 
 test('the documents searched for a chat: its project first, then its own', () => {

@@ -181,7 +181,7 @@
       const res = await apiFetch(path, body === undefined ? { method } : { method, body });
       let data = {};
       try { data = await res.json(); } catch { /* no body */ }
-      if (!res.ok) throw new Error((data.error && data.error.message) || `Request failed (${res.status})`);
+      if (!res.ok) throw new Error((data.error && data.error.message) || tr('Request failed ({0})', res.status));
       return data;
     }
 
@@ -288,7 +288,7 @@
         try {
           await skRequest('POST', '/api/studio/skills', { name, content: textEl.value });
           skCache = null;
-          toast(`Skill "${name}" saved`);
+          toast(tr('Skill "{0}" saved', name));
           skRefreshPane();
           done({ saved: true, name });
         } catch (e) { toast(e.message); }
@@ -304,7 +304,7 @@
      */
     window.fllmSkillPropose = async ({ messages, transcript } = {}) => {
       const text = transcript || skTranscript(messages);
-      if (!text.trim()) return { saved: false, error: 'There is nothing to learn from yet.' };
+      if (!text.trim()) return { saved: false, error: tr('There is nothing to learn from yet.') };
       try {
         const ep = window.fllmChatEndpoint(state.selectedModel);
         const res = await apiFetch(ep.url, {
@@ -315,18 +315,18 @@
           }),
         });
         const data = await res.json();
-        if (!res.ok) throw new Error((data.error && data.error.message) || `Request failed (${res.status})`);
+        if (!res.ok) throw new Error((data.error && data.error.message) || tr('Request failed ({0})', res.status));
         const parsed = skParseProposal(data.choices && data.choices[0] && data.choices[0].message && data.choices[0].message.content);
-        if (parsed.error) { toast(parsed.error); return { saved: false, error: parsed.error }; }
+        if (parsed.error) { toast(tr(parsed.error)); return { saved: false, error: parsed.error }; }
         return await window.fllmSkillShowProposal(parsed);
       } catch (e) {
-        toast(`Could not write a skill: ${e.message}`);
+        toast(tr('Could not write a skill: {0}', e.message));
         return { saved: false, error: e.message };
       }
     };
 
     // ---- the pane: skills --------------------------------------------------------------------------------------
-    const skTemplate = () => skCompose({ name: 'my-skill', description: 'What this skill does, in one sentence', when: 'When to use it', body: '# Title\n\n1. First step\n2. Second step\n\n## Pitfalls\n- \n' });
+    const skTemplate = () => skCompose({ name: 'my-skill', description: tr('What this skill does, in one sentence'), when: tr('When to use it'), body: `# ${tr('Title')}\n\n1. ${tr('First step')}\n2. ${tr('Second step')}\n\n## ${tr('Pitfalls')}\n- \n` });
 
     // other panes (the library) can ask for a reload after installing a skill
     window.fllmSkillsReload = () => { try { if (typeof skRefreshPane === 'function') skRefreshPane(); } catch { /* the pane is closed */ } };
@@ -342,11 +342,11 @@
           <div class="app-card-item column" style="border-bottom:1px solid var(--border);padding-bottom:8px;">
             <div style="display:flex;gap:8px;align-items:center;">
               <span class="app-item-title">${escapeHtml(s.name)}</span><span class="quant-chip">${escapeHtml(s.scope)}</span><span style="flex:1"></span>
-              <button class="btn btn-xs btn-ghost" data-sk-edit="${escapeHtml(s.name)}" data-sk-scope="${escapeHtml(s.scope)}">Edit</button>
-              <button class="btn btn-xs btn-ghost" data-sk-del="${escapeHtml(s.name)}" data-sk-scope="${escapeHtml(s.scope)}">Delete</button>
+              <button class="btn btn-xs btn-ghost" data-sk-edit="${escapeHtml(s.name)}" data-sk-scope="${escapeHtml(s.scope)}">${escapeHtml(tr("Edit"))}</button>
+              <button class="btn btn-xs btn-ghost" data-sk-del="${escapeHtml(s.name)}" data-sk-scope="${escapeHtml(s.scope)}">${escapeHtml(tr("Delete"))}</button>
             </div>
-            <div class="app-item-desc">${escapeHtml(s.description)}${s.when ? ` <em>Use when: ${escapeHtml(s.when)}</em>` : ''}</div>
-          </div>`).join('') : '<div class="app-item-desc">No skills yet. Write one below, or let the model propose one after a long task.</div>';
+            <div class="app-item-desc">${escapeHtml(s.description)}${s.when ? ' <em>' + escapeHtml(tr('Use when: {0}', s.when)) + '</em>' : ''}</div>
+          </div>`).join('') : '<div class="app-item-desc">' + tr('No skills yet. Write one below, or let the model propose one after a long task.') + '</div>';
       } catch (e) { box.textContent = e.message; }
     }
 
@@ -372,7 +372,7 @@
     }
 
     async function skDelete(name) {
-      if (!(await askDialog({ title: `Delete the skill "${name}"?`, text: 'The file is removed from disk.', ok: 'Delete', danger: true }))) return;
+      if (!(await askDialog({ title: tr('Delete the skill "{0}"?', name), text: tr('The file is removed from disk.'), ok: tr('Delete'), danger: true }))) return;
       try {
         await skRequest('DELETE', `/api/studio/skills?${skQuery({ name })}`);
         skCache = null;
@@ -397,22 +397,22 @@
       if (!box) return;
       try {
         const data = await skRequest('GET', '/api/studio/schedule');
-        $('scNote').textContent = data.clock_running ? data.note : 'The scheduler starts when a model is loaded. Tasks can be defined now.';
+        $('scNote').textContent = data.clock_running ? tr(data.note) : tr('The scheduler starts when a model is loaded. Tasks can be defined now.');
         box.innerHTML = data.tasks.length ? data.tasks.map((t) => `
           <div class="app-card-item column" data-sc="${escapeHtml(t.id)}" style="border-bottom:1px solid var(--border);padding-bottom:8px;">
             <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
               <span class="app-item-title">${escapeHtml(t.name)}</span>
-              <span class="quant-chip">${escapeHtml(t.when)}</span><span class="quant-chip">${t.mode === 'agent' ? 'agent' : t.mode === 'learn' ? 'removed (consolidate)' : 'chat'}</span>
+              <span class="quant-chip">${escapeHtml(t.when)}</span><span class="quant-chip">${t.mode === 'agent' ? tr('agent') : t.mode === 'learn' ? tr('removed (consolidate)') : tr('chat')}</span>
               ${t.deliver ? `<span class="quant-chip">${escapeHtml(String(t.deliver).split(':')[0])}</span>` : ''}${t.enabled ? '' : '<span class="quant-chip">off</span>'}${t.running ? '<span style="color:var(--primary);font-size:12px;">running</span>' : ''}
               <span style="flex:1"></span>
-              <button class="btn btn-xs btn-ghost" data-sc-act="run">Run now</button>
-              <button class="btn btn-xs btn-ghost" data-sc-act="results">Results</button>
-              <button class="btn btn-xs btn-ghost" data-sc-act="edit">Edit</button>
-              <button class="btn btn-xs btn-ghost" data-sc-act="remove">Delete</button>
+              <button class="btn btn-xs btn-ghost" data-sc-act="run">${escapeHtml(tr("Run now"))}</button>
+              <button class="btn btn-xs btn-ghost" data-sc-act="results">${escapeHtml(tr("Results"))}</button>
+              <button class="btn btn-xs btn-ghost" data-sc-act="edit">${escapeHtml(tr("Edit"))}</button>
+              <button class="btn btn-xs btn-ghost" data-sc-act="remove">${escapeHtml(tr("Delete"))}</button>
             </div>
-            <div class="app-item-desc">${t.next_run ? `Next run: ${escapeHtml(scWhen(t.next_run))}. ` : ''}${t.last ? `Last run: ${escapeHtml(scWhen(t.last.time))} (${t.last.ok ? 'ok' : 'failed'}${t.last.delivery ? `; delivery ${escapeHtml(t.last.delivery)}` : ''}).` : tr('Has not run yet.')}${t.mode === 'agent' ? ` Folder: <code>${escapeHtml(t.folder)}</code>` : ''}</div>
+            <div class="app-item-desc">${t.next_run ? escapeHtml(tr('Next run: {0}. ', scWhen(t.next_run))) : ''}${t.last ? escapeHtml(tr('Last run: {0} ({1}{2}).', scWhen(t.last.time), tr(t.last.ok ? 'ok' : 'failed'), t.last.delivery ? tr('; delivery {0}', t.last.delivery) : '')) : tr('Has not run yet.')}${t.mode === 'agent' ? ' ' + escapeHtml(tr('Folder:')) + ' <code>' + escapeHtml(t.folder) + '</code>' : ''}</div>
             <div class="sc-results" style="display:none;"></div>
-          </div>`).join('') : '<div class="app-item-desc">No scheduled tasks yet.</div>';
+          </div>`).join('') : '<div class="app-item-desc">' + tr('No scheduled tasks yet.') + '</div>';
         window.__scTasks = data.tasks;
         clearTimeout(scTimer);
         const pane = $('spane-skills');
@@ -426,8 +426,8 @@
       try {
         const data = await skRequest('GET', `/api/studio/schedule/results?${skQuery({ id })}`);
         out.innerHTML = data.results.length ? data.results.map((r) => `
-          <details style="margin-top:6px;"><summary class="app-item-desc" style="cursor:pointer;">${escapeHtml(scWhen(r.time))} - ${r.ok ? 'ok' : 'failed'} (${r.seconds}s)</summary>
-          <pre style="white-space:pre-wrap;max-height:300px;overflow:auto;">${escapeHtml(r.text)}</pre></details>`).join('') : '<div class="app-item-desc">No results yet.</div>';
+          <details style="margin-top:6px;"><summary class="app-item-desc" style="cursor:pointer;">${escapeHtml(scWhen(r.time))} - ${escapeHtml(tr(r.ok ? 'ok' : 'failed'))} (${r.seconds}s)</summary>
+          <pre style="white-space:pre-wrap;max-height:300px;overflow:auto;">${escapeHtml(r.text)}</pre></details>`).join('') : '<div class="app-item-desc">' + tr('No results yet.') + '</div>';
         out.style.display = 'block';
       } catch (e) { toast(e.message); }
     }
@@ -440,7 +440,7 @@
       $('scNotify').checked = t ? t.notify : false;
       $('scDeliver').value = t ? (t.deliver || '') : '';
       $('scEnabled').checked = t ? t.enabled : true;
-      $('scFormTitle').textContent = t ? 'Edit the task' : 'New task';
+      $('scFormTitle').textContent = t ? tr('Edit the task') : tr('New task');
       scPreview();
     }
 
@@ -449,7 +449,7 @@
       const out = $('scPreview');
       if (!when) { out.textContent = ''; return; }
       const r = await scCheckWhen(when);
-      out.textContent = r.ok ? `Next runs: ${r.next.map(scWhen).join('; ')}` : r.error;
+      out.textContent = r.ok ? tr('Next runs: {0}', r.next.map(scWhen).join('; ')) : r.error;
       out.style.color = r.ok ? '' : 'var(--destructive,#d33)';
     }
 
@@ -476,7 +476,7 @@
         if (!data.results.length) return;
         localStorage.setItem(SC_SEEN, String(Math.max(...data.results.map((r) => r.time))));
         for (const r of data.results.slice(0, 3)) {
-          toast(`Scheduled task "${r.task_name}" ${r.ok ? 'finished' : 'failed'}`);
+          toast(tr('Scheduled task "{0}" {1}', r.task_name, tr(r.ok ? 'finished' : 'failed')));
           if (r.notify && typeof Notification !== 'undefined' && Notification.permission === 'granted') {
             try { new Notification(r.task_name, { body: String(r.text).slice(0, 160) }); } catch { /* not allowed here */ }
           }
@@ -498,8 +498,8 @@
       if (problem) return `Error: ${problem}`;
       const check = await scCheckWhen(args.when);
       if (!check.ok) return `Error: ${check.error}`;
-      const summary = [`Name: ${args.name}`, `When: ${args.when} (first run ${scWhen(check.next[0])})`, `Mode: ${args.mode === 'agent' ? `agent in ${args.folder} (read-only)` : 'chat answer'}`, `Prompt: ${String(args.prompt).slice(0, 400)}`, 'It runs only while the app is open.'].join('\n');
-      const ok = await askDialog({ title: 'Schedule this task?', text: summary, ok: 'Schedule' });
+      const summary = [tr('Name: {0}', args.name), tr('When: {0} (first run {1})', args.when, scWhen(check.next[0])), tr('Mode: {0}', args.mode === 'agent' ? tr('agent in {0} (read-only)', args.folder) : tr('chat answer')), tr('Prompt: {0}', String(args.prompt).slice(0, 400)), tr('It runs only while the app is open.')].join('\n');
+      const ok = await askDialog({ title: tr('Schedule this task?'), text: summary, ok: tr('Schedule task') });
       if (!ok) return 'The user declined to schedule the task.';
       try {
         await skRequest('POST', '/api/studio/schedule', { name: args.name, prompt: args.prompt, when: args.when, mode: args.mode || 'chat', folder: args.folder || '', notify: args.notify === true, deliver: String(args.deliver || '') });
@@ -542,7 +542,7 @@
           try { await skRequest('POST', '/api/studio/schedule/run', { id }); toast(tr('Task started')); setTimeout(scRefreshPane, 400); } catch (err) { toast(err.message); }
         }
         if (btn.dataset.scAct === 'remove') {
-          if (!(await askDialog({ title: `Delete the task "${task ? task.name : ''}"?`, text: 'Its saved results are deleted too.', ok: 'Delete', danger: true }))) return;
+          if (!(await askDialog({ title: tr('Delete the task "{0}"?', task ? task.name : ''), text: tr('Its saved results are deleted too.'), ok: tr('Delete'), danger: true }))) return;
           try { await skRequest('DELETE', `/api/studio/schedule?${skQuery({ id })}`); scRefreshPane(); } catch (err) { toast(err.message); }
         }
       });

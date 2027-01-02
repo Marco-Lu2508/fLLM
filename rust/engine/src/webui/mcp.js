@@ -9,7 +9,7 @@
       const res = await apiFetch(path, body === undefined ? { method } : { method, body });
       let data = {};
       try { data = await res.json(); } catch (e) { /* no body */ }
-      if (!res.ok) throw new Error((data.error && data.error.message) || `Request failed (${res.status})`);
+      if (!res.ok) throw new Error((data.error && data.error.message) || tr('Request failed ({0})', res.status));
       return data;
     }
 
@@ -27,17 +27,17 @@
         return `<div class="app-card-item column" data-mcp="${escapeHtml(s.name)}" style="border-bottom:1px solid var(--border);padding-bottom:10px;">
           <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
             <span class="app-item-title">${escapeHtml(s.name)}</span>
-            <span style="color:${color};font-size:12px;">${escapeHtml(s.state)}${s.state === 'ready' ? ` - ${s.tool_count} tool${s.tool_count === 1 ? '' : 's'}` : ''}</span>
+            <span style="color:${color};font-size:12px;">${escapeHtml(s.state)}${s.state === 'ready' ? ' - ' + escapeHtml(trPlural('mcp.tools.count', s.tool_count)) : ''}</span>
             <span style="flex:1"></span>
-            <button class="btn btn-xs btn-ghost" data-mcp-act="resources">Resources</button>
-            <button class="btn btn-xs btn-ghost" data-mcp-act="restart">Restart</button>
-            <button class="btn btn-xs btn-ghost" data-mcp-act="edit">Edit</button>
-            <button class="btn btn-xs btn-ghost" data-mcp-act="remove">Remove</button>
+            <button class="btn btn-xs btn-ghost" data-mcp-act="resources">${escapeHtml(tr("Resources"))}</button>
+            <button class="btn btn-xs btn-ghost" data-mcp-act="restart">${escapeHtml(tr("Restart"))}</button>
+            <button class="btn btn-xs btn-ghost" data-mcp-act="edit">${escapeHtml(tr("Edit"))}</button>
+            <button class="btn btn-xs btn-ghost" data-mcp-act="remove">${escapeHtml(tr("Remove"))}</button>
           </div>
           <div class="app-item-desc mono" style="word-break:break-all;">${escapeHtml(line)}</div>
           ${s.message ? `<div class="app-item-desc" style="color:var(--destructive,#d33);">${escapeHtml(s.message)}</div>` : ''}
-          ${tools ? `<details><summary class="app-item-desc" style="cursor:pointer;">Tools</summary><ul style="margin:6px 0 0 18px;">${tools}</ul></details>` : ''}
-          ${s.stderr ? `<details><summary class="app-item-desc" style="cursor:pointer;">Error output of the server</summary><pre style="max-height:160px;overflow:auto;">${escapeHtml(s.stderr)}</pre></details>` : ''}
+          ${tools ? `<details><summary class="app-item-desc" style="cursor:pointer;">${escapeHtml(tr("Tools"))}</summary><ul style="margin:6px 0 0 18px;">${tools}</ul></details>` : ''}
+          ${s.stderr ? `<details><summary class="app-item-desc" style="cursor:pointer;">${escapeHtml(tr("Error output of the server"))}</summary><pre style="max-height:160px;overflow:auto;">${escapeHtml(s.stderr)}</pre></details>` : ''}
           <div class="app-item-desc mcp-resources" data-mcp-resources="${escapeHtml(s.name)}"></div>
         </div>`;
       }).join('');
@@ -47,7 +47,7 @@
       try {
         const data = await mcpRequest('GET', '/api/studio/mcp/servers');
         mcpServers = data.servers || [];
-        $('mcpFileInfo').textContent = `Saved in ${data.config_file}` + (data.config_error ? ` - problem: ${data.config_error}` : '');
+        $('mcpFileInfo').textContent = tr('Saved in {0}', data.config_file) + (data.config_error ? tr('. Problem: {0}', data.config_error) : '');
         mcpRender();
         clearTimeout(mcpTimer);
         const pane = $('spane-mcp');
@@ -78,10 +78,10 @@
       $('mcpArgs').value = (s.args || []).join('\n');
       // the values stay on disk (they often are secrets): a name without a value keeps the saved value
       $('mcpEnv').value = (s.env_keys || []).map((k) => `${k}=`).join('\n');
-      $('mcpEnvHint').textContent = s.env_keys && s.env_keys.length ? 'Saved values are not shown. A variable left without a value keeps its saved value.' : '';
+      $('mcpEnvHint').textContent = s.env_keys && s.env_keys.length ? tr('Saved values are not shown. A variable left without a value keeps its saved value.') : '';
       // headers are not secret on the page (they may hold one): they are read back as they are
       $('mcpHeaders').value = (s.headers || []).map(([k, v]) => `${k}=${v}`).join('\n');
-      $('mcpFormTitle').textContent = `Edit ${s.name}`;
+      $('mcpFormTitle').textContent = tr('Edit {0}', s.name);
       $('mcpName').scrollIntoView({ block: 'center' });
     }
 
@@ -104,7 +104,7 @@
         const t = line.trim();
         if (!t) continue;
         const i = t.indexOf('=');
-        if (i < 1) { toast(`Environment line "${t}" needs the form NAME=value`); return; }
+        if (i < 1) { toast(tr('Environment line "{0}" needs the form NAME=value', t)); return; }
         const key = t.slice(0, i).trim();
         const value = t.slice(i + 1);
         env[key] = value === '' && mcpEditing && (mcpEditing.env_keys || []).includes(key) ? null : value;
@@ -121,7 +121,7 @@
       };
       try {
         await mcpRequest('POST', '/api/studio/mcp/servers', body);
-        toast(`Saved ${body.name}`);
+        toast(tr('Saved {0}', body.name));
         mcpClearForm();
         mcpRefresh();
       } catch (e) {
@@ -150,11 +150,11 @@
               const data = await mcpRequest('POST', '/api/studio/mcp/resources', { server: name });
               const items = data.resources || [];
               box.innerHTML = items.length
-                ? `<details open><summary style="cursor:pointer;">${items.length} resource(s)</summary><ul style="margin:6px 0 0 18px;">` +
+                ? `<details open><summary style="cursor:pointer;">${escapeHtml(trPlural('mcp.resources.count', items.length))}</summary><ul style="margin:6px 0 0 18px;">` +
                   items.map((r) => `<li><code>${escapeHtml(r.uri)}</code> <span class="app-item-desc">${escapeHtml(r.name || '')}${r.mime_type ? ' [' + escapeHtml(r.mime_type) + ']' : ''} ${escapeHtml(r.description || '')}</span>` +
-                    ` <button class="btn btn-xs btn-ghost" data-mcp-resource-read="${escapeHtml(r.uri)}">Read</button></li>`).join('') +
+                    ` <button class="btn btn-xs btn-ghost" data-mcp-resource-read="${escapeHtml(r.uri)}">${escapeHtml(tr("Read"))}</button></li>`).join('') +
                   '</ul></details>'
-                : 'This server publishes no resources.';
+                : tr('This server publishes no resources.');
             } catch (err) {
               box.textContent = err.message;
             }
@@ -164,7 +164,7 @@
           const box = row.querySelector('[data-mcp-resources]');
           const pre = box.querySelector('pre') || document.createElement('pre');
           pre.style.cssText = 'max-height:220px;overflow:auto;margin:6px 0 0;';
-          pre.textContent = 'Reading ...';
+          pre.textContent = tr('Reading ...');
           if (!pre.parentNode) box.appendChild(pre);
           try {
             const data = await mcpRequest('POST', '/api/studio/mcp/resource', { server: name, uri: readBtn.dataset.mcpResourceRead });
@@ -179,7 +179,7 @@
           mcpRefresh();
         }
         if (btn && btn.dataset.mcpAct === 'remove') {
-          if (!await confirmDialog(`Remove the MCP server "${name}"?`)) return;
+          if (!await confirmDialog(tr('Remove the MCP server "{0}"?', name))) return;
           await mcpRequest('DELETE', '/api/studio/mcp/servers', { name });
           mcpRefresh();
         }
@@ -198,12 +198,12 @@
       card.className = 'app-card';
       card.innerHTML =
         '<div class="app-card-title">' + tr('Find servers') + '</div>' +
-        '<div class="app-item-desc" style="margin-bottom:8px;">Search the <a href="#" data-mcp-site="https://registry.modelcontextprotocol.io/">official MCP registry</a> or <a href="#" data-mcp-site="https://smithery.ai/servers">Smithery</a>. ' +
-        '“Use” fills in the form below; read the command, fill in the values it asks for, and save. Anybody can publish to these lists: only run what you trust.</div>' +
-        '<div style="display:flex;gap:6px;flex-wrap:wrap;"><select id="mcpRegSource" class="ui-select"><option value="official">Official registry</option><option value="smithery">Smithery</option></select>' +
-        '<input class="ui-input" id="mcpRegQ" placeholder="Search (for example github, postgres, files)" style="flex:1;min-width:220px;" autocomplete="off"><button class="btn btn-sm" id="mcpRegGo">Search</button></div>' +
+        '<div class="app-item-desc" style="margin-bottom:8px;">' + escapeHtml(tr('Search the {0} or {1}.', '<a href="#" data-mcp-site="https://registry.modelcontextprotocol.io/">official MCP registry</a>', '<a href="#" data-mcp-site="https://smithery.ai/servers">Smithery</a>')).replace('&lt;a', '<a').replace('&gt;', '>') + ' ' +
+        escapeHtml(tr('“Use” fills in the form below; read the command, fill in the values it asks for, and save. Anybody can publish to these lists: only run what you trust.')) + '</div>' +
+        '<div style="display:flex;gap:6px;flex-wrap:wrap;"><select id="mcpRegSource" class="ui-select"><option value="official">' + tr('Official registry') + '</option><option value="smithery">' + tr('Smithery') + '</option></select>' +
+        '<input class="ui-input" id="mcpRegQ" placeholder="' + tr('Search (for example github, postgres, files)') + '" style="flex:1;min-width:220px;" autocomplete="off"><button class="btn btn-sm" id="mcpRegGo">' + tr('Search') + '</button></div>' +
         '<div id="mcpRegList" style="margin-top:8px;"></div>' +
-        '<div style="margin-top:6px;"><button class="btn btn-sm btn-ghost" id="mcpRegMore" style="display:none;">Show more</button></div>' +
+        '<div style="margin-top:6px;"><button class="btn btn-sm btn-ghost" id="mcpRegMore" style="display:none;">' + tr('Show more') + '</button></div>' +
         '<div class="app-item-desc mono" id="mcpRegStatus" style="margin-top:8px;font-size:11px;white-space:pre-wrap;"></div>';
       form.parentElement.insertBefore(card, form);
       const say = (t) => { card.querySelector('#mcpRegStatus').textContent = t || ''; };
@@ -212,39 +212,56 @@
       let next = null;
       let found = [];
 
+      // the card is built before the catalogue of a saved language arrives: refresh its texts on a switch
+      const mcpRegStatic = () => {
+        card.querySelector('.app-card-title').textContent = tr('Find servers');
+        const desc = card.querySelector('.app-item-desc');
+        const regA = '<a href="#" data-mcp-site="https://registry.modelcontextprotocol.io/">' + tr('official MCP registry') + '</a>';
+        const regB = '<a href="#" data-mcp-site="https://smithery.ai/servers">' + tr('Smithery') + '</a>';
+        desc.innerHTML = tr('Search the {0} or {1}.', regA, regB) + ' ' + escapeHtml(tr('“Use” fills in the form below; read the command, fill in the values it asks for, and save. Anybody can publish to these lists: only run what you trust.'));
+        card.querySelector('#mcpRegQ').placeholder = tr('Search (for example github, postgres, files)');
+        card.querySelector('#mcpRegGo').textContent = tr('Search');
+        card.querySelector('#mcpRegMore').textContent = tr('Show more');
+        const src = card.querySelector('#mcpRegSource');
+        src.options[0].textContent = tr('Official registry');
+        src.options[1].textContent = tr('Smithery');
+      };
+      window.__fllmRebuildQueue = window.__fllmRebuildQueue || [];
+      window.__fllmRebuildQueue.push(mcpRegStatic);
+
       card.addEventListener('click', async (e) => {
         const site = e.target.closest('[data-mcp-site]');
         if (site) {
           e.preventDefault();
           const r = await apiFetch('/api/studio/open-url', { method: 'POST', body: { url: site.dataset.mcpSite } });
-          if (!r.ok) toast((await r.json().catch(() => ({}))).error?.message || 'Could not open URL.');
+          if (!r.ok) toast((await r.json().catch(() => ({}))).error?.message || tr('Could not open URL.'));
         }
       });
 
       const row = (s, index) =>
         '<div style="border-bottom:1px solid var(--border);padding:8px 0;">' +
-        '<div class="app-item-title" style="font-size:12px;">' + escapeHtml(s.title) + (s.verified ? ' <span class="quant-chip">verified</span>' : '') + (s.version ? ' <span class="app-item-desc">' + escapeHtml(s.version) + '</span>' : '') + '</div>' +
+        '<div class="app-item-title" style="font-size:12px;">' + escapeHtml(s.title) + (s.verified ? ' <span class="quant-chip">' + tr('verified') + '</span>' : '') + (s.version ? ' <span class="app-item-desc">' + escapeHtml(s.version) + '</span>' : '') + '</div>' +
         '<div class="app-item-desc">' + escapeHtml(s.description || '') + '</div>' +
         '<div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:4px;">' +
-        (s.candidates.length ? s.candidates.map((c, k) => '<button class="btn btn-xs btn-secondary" data-mcp-use="' + index + ':' + k + '">Use: ' + escapeHtml(c.label) + '</button>').join('') : '<span class="app-item-desc">fLLM cannot run this one yet (no npm, Python or container package and no HTTP address).</span>') +
+        (s.candidates.length ? s.candidates.map((c, k) => '<button class="btn btn-xs btn-secondary" data-mcp-use="' + index + ':' + k + '">' + escapeHtml(tr('Use: {0}', c.label)) + '</button>').join('') : '<span class="app-item-desc">' + tr('fLLM cannot run this one yet (no npm, Python or container package and no HTTP address).') + '</span>') +
         '</div></div>';
 
       async function search(append) {
-        say('Searching ...');
+        say(tr('Searching ...'));
         if (!append) { found = []; list.innerHTML = ''; next = null; }
         try {
           const params = new URLSearchParams({ source: card.querySelector('#mcpRegSource').value, q: card.querySelector('#mcpRegQ').value.trim() });
           if (append && next) params.set('cursor', next);
           const res = await apiFetch('/api/studio/mcp/registry?' + params.toString());
           const data = await res.json().catch(() => ({}));
-          if (!res.ok) { say((data.error && data.error.message) || 'The registry did not answer.'); return; }
+          if (!res.ok) { say((data.error && data.error.message) || tr('The registry did not answer.')); return; }
           found = found.concat(data.servers || []);
           next = data.next || null;
           list.innerHTML = found.map(row).join('');
           more.style.display = next ? '' : 'none';
-          say(found.length ? `${found.length} servers.` : 'Nothing found.');
+          say(found.length ? trPlural('mcp.servers.count', found.length) : tr('Nothing found.'));
         } catch (err) {
-          say('The registry did not answer: ' + ((err && err.message) || err));
+          say(tr('The registry did not answer: {0}', (err && err.message) || err));
         }
       }
       card.querySelector('#mcpRegGo').addEventListener('click', () => search(false));
@@ -265,16 +282,16 @@
           $('mcpUrl').value = c.url;
           // a header value with {placeholders} is a template: the person replaces them
           $('mcpHeaders').value = (c.headers || []).map((h) => `${h.name}=${h.value || ''}`).join('\n');
-          for (const h of c.headers || []) if (h.required || /\{[^}]+\}/.test(h.value || '')) notes.push(`${h.name}: ${h.description || 'fill this in'}`);
+          for (const h of c.headers || []) if (h.required || /\{[^}]+\}/.test(h.value || '')) notes.push(`${h.name}: ${h.description || tr('fill this in')}`);
         } else {
           $('mcpCommand').value = c.command;
           $('mcpArgs').value = (c.args || []).join('\n');
           // optional variables with no value are left out (an empty value is not the same as none)
           $('mcpEnv').value = (c.env || []).filter((v) => v.required || v.value).map((v) => `${v.name}=${v.value || ''}`).join('\n');
-          for (const v of c.env || []) if (v.required) notes.push(`${v.name}: ${v.description || 'fill this in'}`);
-          if ((c.args || []).some((a) => /^<.+>$/.test(a))) notes.push('replace the <...> arguments with real values');
+          for (const v of c.env || []) if (v.required) notes.push(`${v.name}: ${v.description || tr('fill this in')}`);
+          if ((c.args || []).some((a) => /^<.+>$/.test(a))) notes.push(tr('replace the <...> arguments with real values'));
         }
         $('mcpFormTitle').scrollIntoView({ behavior: 'smooth', block: 'start' });
-        say(`Filled in the form below with “${server.title}”. ${notes.length ? 'Still to do: ' + notes.join('; ') + '. ' : ''}Check it, then press Save.`);
+        say(tr('Filled in the form below with “{0}”. {1}Check it, then press Save.', server.title, notes.length ? tr('Still to do: {0}. ', notes.join('; ')) : ''));
       });
     })();

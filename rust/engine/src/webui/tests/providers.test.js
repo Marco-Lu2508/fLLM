@@ -9,8 +9,9 @@ const src = fs.readFileSync(path.join(__dirname, '..', 'providers.js'), 'utf8');
 const begin = src.indexOf('// @pure-begin');
 const end = src.indexOf('// @pure-end');
 assert(begin >= 0 && end > begin, 'pure block markers not found in providers.js');
-const L = new Function(`${src.slice(begin, end)}
-return { providerPresetGroups, providerKeyLink, providerTestSummary, remoteModelId, parseRemoteModelId, mergeModelEntries, resolveSelection, modelLabel, cleanRemoteRequest, chatEndpoint };`)();
+const fillTr = (key, ...vals) => String(key).replace(/\{(\d+)\}/g, (_, i) => String(vals[Number(i)] ?? `{${i}}`));
+const L = new Function('tr', `${src.slice(begin, end)}
+return { providerPresetGroups, providerKeyLink, providerTestSummary, remoteModelId, parseRemoteModelId, mergeModelEntries, resolveSelection, modelLabel, cleanRemoteRequest, chatEndpoint };`)(fillTr);
 
 let n = 0;
 const test = (name, fn) => { fn(); n++; console.log(`ok - ${name}`); };

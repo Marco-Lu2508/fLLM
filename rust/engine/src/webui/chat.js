@@ -11,7 +11,7 @@
     function newThread(title) {
       const now = Date.now();
       return {
-        id: uid('thr'), title: title || 'New chat', autoTitle: true, createdAt: now, updatedAt: now, pinned: false, system: null,
+        id: uid('thr'), title: title || tr('New chat'), autoTitle: true, createdAt: now, updatedAt: now, pinned: false, system: null,
         nodes: { [ROOT]: { id: ROOT, role: 'root', children: [], active: 0 } },
       };
     }
@@ -132,7 +132,7 @@
     function ensureActiveThread(firstText) {
       let t = currentThread();
       if (!t) {
-        t = newThread((firstText || 'New chat').replace(/\s+/g, ' ').slice(0, 48));
+        t = newThread((firstText || tr('New chat')).replace(/\s+/g, ' ').slice(0, 48));
         t.system = $('txtSystemPrompt').value.trim() || null;
         t.preset = state.preset || null;
         prjOnNewThread(t); // projects.js: join the project the chat was started from
@@ -167,10 +167,10 @@
     function dayGroup(ts) {
       const day = (d) => new Date(d).setHours(0, 0, 0, 0);
       const diff = Math.round((day(Date.now()) - day(ts)) / 86400000);
-      if (diff <= 0) return 'Today';
-      if (diff === 1) return 'Yesterday';
-      if (diff < 8) return 'Last 7 days';
-      return 'Older';
+      if (diff <= 0) return tr('Today');
+      if (diff === 1) return tr('Yesterday');
+      if (diff < 8) return tr('Last 7 days');
+      return tr('Older');
     }
 
     function renderThreadList() {
@@ -185,13 +185,13 @@
       }
       const groups = [];
       const pinned = list.filter((t) => t.pinned);
-      if (pinned.length) groups.push(['Pinned', pinned]);
+      if (pinned.length) groups.push([tr('Pinned'), pinned]);
       for (const t of list.filter((x) => !x.pinned)) {
         const name = dayGroup(t.updatedAt);
         const g = groups.find((x) => x[0] === name);
         if (g) g[1].push(t); else groups.push([name, [t]]);
       }
-      if (view.archived.length) groups.push(['Archived', view.archived]);
+      if (view.archived.length) groups.push([tr('Archived'), view.archived]);
       const icon = (d) => `<svg viewBox="0 0 24 24" class="icon icon-sm">${d}</svg>`;
       container.innerHTML = groups.map(([name, items]) => `
         <div class="thread-group">${escapeHtml(name)}</div>
@@ -200,10 +200,10 @@
             <input type="checkbox" class="sel-box" ${state.prj.selected.has(t.id) ? 'checked' : ''} tabindex="-1">
             <span class="thread-row-title">${t.pinned ? icon('<path d="M12 17v5"/><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"/>') : ''}${escapeHtml(t.title)}</span>
             <div class="thread-row-actions">
-              <button class="btn-icon btn-icon-xs" data-pin-tid="${t.id}" title="${t.pinned ? tr("Unpin") : tr("Pin")}">${icon('<path d="M12 17v5"/><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"/>')}</button>
-              <button class="btn-icon btn-icon-xs" data-ren-tid="${t.id}" title="" + tr("Rename") + ">${icon('<path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/>')}</button>
-              <button class="btn-icon btn-icon-xs" data-arch-tid="${t.id}" title="${t.archived ? tr("Unarchive") : tr("Archive")}">${icon('<rect width="20" height="5" x="2" y="3" rx="1"/><path d="M4 8v11a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8"/><path d="M10 12h4"/>')}</button>
-              <button class="btn-icon btn-icon-xs" data-del-tid="${t.id}" title="" + tr("Delete") + ">${icon('<path d="M18 6 6 18"/><path d="m6 6 12 12"/>')}</button>
+              <button class="btn-icon btn-icon-xs" data-pin-tid="${t.id}" title="${escapeHtml(t.pinned ? tr("Unpin") : tr("Pin"))}" aria-label="${escapeHtml(t.pinned ? tr("Unpin") : tr("Pin"))}">${icon('<path d="M12 17v5"/><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"/>')}</button>
+              <button class="btn-icon btn-icon-xs" data-ren-tid="${t.id}" title="${escapeHtml(tr("Rename"))}" aria-label="${escapeHtml(tr("Rename"))}">${icon('<path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/>')}</button>
+              <button class="btn-icon btn-icon-xs" data-arch-tid="${t.id}" title="${escapeHtml(t.archived ? tr("Unarchive") : tr("Archive"))}" aria-label="${escapeHtml(t.archived ? tr("Unarchive") : tr("Archive"))}">${icon('<rect width="20" height="5" x="2" y="3" rx="1"/><path d="M4 8v11a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8"/><path d="M10 12h4"/>')}</button>
+              <button class="btn-icon btn-icon-xs" data-del-tid="${t.id}" title="${escapeHtml(tr("Delete"))}" aria-label="${escapeHtml(tr("Delete"))}">${icon('<path d="M18 6 6 18"/><path d="m6 6 12 12"/>')}</button>
             </div>
           </div>`).join('')}
       `).join('') + prjArchiveToggleHtml(view.archivedCount, q);
@@ -270,13 +270,13 @@
       const parent = t.nodes[node.parent];
       if (!parent || parent.children.length < 2) return '';
       const i = parent.children.indexOf(node.id);
-      return `<span class="branch-nav"><button class="btn-icon btn-icon-xs" data-branch="${node.id}" data-dir="-1" ${i === 0 ? 'disabled' : ''} title="" + tr("Previous version") + ">${svgIcon('prev')}</button>` +
+      return `<span class="branch-nav"><button class="btn-icon btn-icon-xs" data-branch="${node.id}" data-dir="-1" ${i === 0 ? 'disabled' : ''} title="${escapeHtml(tr("Previous version"))}" aria-label="${escapeHtml(tr("Previous version"))}">${svgIcon('prev')}</button>` +
         `<span class="tabular">${i + 1} / ${parent.children.length}</span>` +
-        `<button class="btn-icon btn-icon-xs" data-branch="${node.id}" data-dir="1" ${i === parent.children.length - 1 ? 'disabled' : ''} title="" + tr("Next version") + ">${svgIcon('next')}</button></span>`;
+        `<button class="btn-icon btn-icon-xs" data-branch="${node.id}" data-dir="1" ${i === parent.children.length - 1 ? 'disabled' : ''} title="${escapeHtml(tr("Next version"))}" aria-label="${escapeHtml(tr("Next version"))}">${svgIcon('next')}</button></span>`;
     }
 
     function attachmentsHtml(m) {
-      const imgs = (m.images || []).map((src) => `<img src="${src}" alt="Image" class="msg-img">`).join('');
+      const imgs = (m.images || []).map((src) => `<img src="${src}" alt="${escapeHtml(tr("Image"))}" class="msg-img">`).join('');
       const files = (m.files || []).map((f) => `<span class="file-chip" title="${escapeHtml(f.name)}">${svgIcon('file')}<span>${escapeHtml(f.name)}</span></span>`).join('');
       return imgs || files ? `<div class="msg-attachments">${imgs}${files}</div>` : '';
     }
@@ -285,11 +285,11 @@
       if (!state.showSpeed || !m.telemetry) return '';
       const tel = m.telemetry;
       const bits = [];
-      if (tel.tokPerSec) bits.push(`${tel.tokPerSec} tokens/s`);
-      if (tel.tokens) bits.push(`${tel.tokens} tokens`);
-      if (tel.ttftMs) bits.push(`first token after ${tel.ttftMs} ms`);
-      if (tel.promptPerSec) bits.push(`prompt ${tel.promptPerSec} tokens/s`);
-      if (m.finish === 'length') bits.push('stopped at the length limit');
+      if (tel.tokPerSec) bits.push(tr('{0} tokens/s', uiFormatNumber(tel.tokPerSec)));
+      if (tel.tokens) bits.push(tr('{0} tokens', uiFormatNumber(tel.tokens)));
+      if (tel.ttftMs) bits.push(tr('first token after {0} ms', uiFormatNumber(tel.ttftMs)));
+      if (tel.promptPerSec) bits.push(tr('prompt {0} tokens/s', uiFormatNumber(tel.promptPerSec)));
+      if (m.finish === 'length') bits.push(tr('stopped at the length limit'));
       return bits.length ? `<span class="speed-chip">${bits.map(escapeHtml).join('  ·  ')}</span>` : '';
     }
 
@@ -311,7 +311,7 @@
       if (!Array.isArray(m.logprobs) || !m.logprobs.length) return '';
       return `<div class="logprobs-wrap">${m.logprobs.map((lp) => {
         const p = Math.exp(Number(lp.logprob || 0));
-        return `<span class="lp-tok" style="background:hsla(${Math.round(p * 130)},70%,42%,0.22);" title="Probability ${(p * 100).toFixed(1)}%">${escapeHtml(lp.token)}</span>`;
+        return `<span class="lp-tok" style="background:hsla(${Math.round(p * 130)},70%,42%,0.22);" title="${escapeHtml(tr('Probability {0}%', uiFormatNumber(Math.round(p * 1000) / 10)))}">${escapeHtml(lp.token)}</span>`;
       }).join('')}</div>`;
     }
 
@@ -323,10 +323,10 @@
             ${ragChipsHtml(node)}
             <div class="msg-actions-bar">
               ${branchNav(t, node)}
-              <button class="btn-icon btn-icon-xs" data-act="copy" title="" + tr("Copy") + ">${svgIcon('copy')}</button>
-              <button class="btn-icon btn-icon-xs" data-act="edit" title="" + tr("Edit and resend") + ">${svgIcon('edit')}</button>
-              <button class="btn-icon btn-icon-xs" data-act="rewind" title="" + tr("Rewind: the conversation ends at this message. Nothing is deleted, Undo brings the rest back.") + ">${svgIcon('rewind')}</button>
-              <button class="btn-icon btn-icon-xs" data-act="delete" title="" + tr("Delete this message and everything after it") + ">${svgIcon('trash')}</button>
+              <button class="btn-icon btn-icon-xs" data-act="copy" title="${escapeHtml(tr("Copy"))}" aria-label="${escapeHtml(tr("Copy"))}">${svgIcon('copy')}</button>
+              <button class="btn-icon btn-icon-xs" data-act="edit" title="${escapeHtml(tr("Edit and resend"))}" aria-label="${escapeHtml(tr("Edit and resend"))}">${svgIcon('edit')}</button>
+              <button class="btn-icon btn-icon-xs" data-act="rewind" title="${escapeHtml(tr("Rewind: the conversation ends at this message. Nothing is deleted, Undo brings the rest back."))}" aria-label="${escapeHtml(tr("Rewind: the conversation ends at this message. Nothing is deleted, Undo brings the rest back."))}">${svgIcon('rewind')}</button>
+              <button class="btn-icon btn-icon-xs" data-act="delete" title="${escapeHtml(tr("Delete this message and everything after it"))}" aria-label="${escapeHtml(tr("Delete this message and everything after it"))}">${svgIcon('trash')}</button>
             </div>
           </div>`;
       }
@@ -339,11 +339,11 @@
           ${researchSlotsHtml(node, 'bottom')}
           <div class="msg-actions-bar">
             ${branchNav(t, node)}
-            <button class="btn-icon btn-icon-xs" data-act="copy" title="" + tr("Copy the answer as plain text") + ">${svgIcon('copy')}</button>
+            <button class="btn-icon btn-icon-xs" data-act="copy" title="${escapeHtml(tr("Copy the answer as plain text"))}" aria-label="${escapeHtml(tr("Copy the answer as plain text"))}">${svgIcon('copy')}</button>
             ${assistantExtraActions(node, isLast)}
-            <button class="btn-icon btn-icon-xs" data-act="regen" title="" + tr("Regenerate (the old answer stays as a version)") + ">${svgIcon('redo')}</button>
-            <button class="btn-icon btn-icon-xs" data-act="rewind" title="" + tr("Rewind: the conversation ends at this answer. Nothing is deleted, Undo brings the rest back.") + ">${svgIcon('rewind')}</button>
-            <button class="btn-icon btn-icon-xs" data-act="delete" title="" + tr("Delete the answer") + ">${svgIcon('trash')}</button>
+            <button class="btn-icon btn-icon-xs" data-act="regen" title="${escapeHtml(tr("Regenerate (the old answer stays as a version)"))}" aria-label="${escapeHtml(tr("Regenerate (the old answer stays as a version)"))}">${svgIcon('redo')}</button>
+            <button class="btn-icon btn-icon-xs" data-act="rewind" title="${escapeHtml(tr("Rewind: the conversation ends at this answer. Nothing is deleted, Undo brings the rest back."))}" aria-label="${escapeHtml(tr("Rewind: the conversation ends at this answer. Nothing is deleted, Undo brings the rest back."))}">${svgIcon('rewind')}</button>
+            <button class="btn-icon btn-icon-xs" data-act="delete" title="${escapeHtml(tr("Delete the answer"))}" aria-label="${escapeHtml(tr("Delete the answer"))}">${svgIcon('trash')}</button>
             <span class="msg-stats" data-stats>${statsHtml(node)}</span>
           </div>
         </div>`;
@@ -609,14 +609,14 @@
       const res = await apiFetch(ep.url, { method: 'POST', body: ep.transform(body), headers, signal });
       if (!res.ok) {
         const err = await res.json().catch(() => ({}));
-        const failure = new Error(err.error?.message || `The server answered with error ${res.status}`);
+        const failure = new Error(err.error?.message || tr('The server answered with error {0}', res.status));
         failure.status = res.status;
         throw failure;
       }
       const calls = [];
       let finish = '';
       await readEventStream(res, (chunk) => {
-        if (chunk.error) aNode.error = chunk.error.message || 'The provider reported an error.'; // providers hook
+        if (chunk.error) aNode.error = chunk.error.message || tr('The provider reported an error.'); // providers hook
         const choice = chunk.choices?.[0];
         const delta = choice?.delta;
         if (delta) {
@@ -778,7 +778,7 @@
       const wrap = $('messagesColumn').querySelector(`[data-node="${nodeId}"]`);
       if (!node || !wrap || state.abortController) return;
       wrap.innerHTML = `<div class="msg-edit"><textarea class="ui-textarea" rows="3">${escapeHtml(node.content)}</textarea>` +
-        `<div class="msg-edit-actions"><button class="btn btn-ghost btn-sm" data-edit-cancel>Cancel</button><button class="btn btn-primary btn-sm" data-edit-save="${nodeId}">Send</button></div></div>`;
+        `<div class="msg-edit-actions"><button class="btn btn-ghost btn-sm" data-edit-cancel>${escapeHtml(tr("Cancel"))}</button><button class="btn btn-primary btn-sm" data-edit-save="${nodeId}">${escapeHtml(tr("Send"))}</button></div></div>`;
       const ta = wrap.querySelector('textarea');
       ta.style.height = `${Math.min(ta.scrollHeight + 4, 320)}px`;
       ta.focus();
@@ -792,7 +792,7 @@
     async function deleteMessage(nodeId) {
       const t = currentThread();
       if (!t || state.abortController) return;
-      const ok = await askDialog({ title: 'Delete the message?', text: 'The message and everything after it in this version will be deleted.', ok: 'Delete', danger: true });
+      const ok = await askDialog({ title: tr('Delete the message?'), text: tr('The message and everything after it in this version will be deleted.'), ok: tr('Delete'), danger: true });
       if (!ok) return;
       removeSubtree(t, nodeId);
       saveThreads();
@@ -807,8 +807,8 @@
     // ---- attachments ------------------------------------------------------------
     function renderAttachments() {
       $('attachmentsRow').innerHTML = ragDocsChipsHtml() + state.attachments.map((a, i) => (a.kind === 'image'
-        ? `<div class="att-item"><img src="${a.dataUrl}" alt="${escapeHtml(a.name)}"><button class="att-remove" data-rm-att="${i}" title="" + tr("Remove") + ">✕</button></div>`
-        : `<div class="file-chip removable" title="${escapeHtml(a.name)} (${formatBytes(a.size)})${a.kind === 'doc' ? ': too long for the context, the passages that match your question are used' : ''}">${svgIcon('file')}<span>${escapeHtml(a.name)}</span><button class="att-x" data-rm-att="${i}" title="" + tr("Remove") + ">✕</button></div>`)).join('');
+        ? `<div class="att-item"><img src="${a.dataUrl}" alt="${escapeHtml(a.name)}"><button class="att-remove" data-rm-att="${i}" title="${escapeHtml(tr("Remove"))}" aria-label="${escapeHtml(tr("Remove"))}">✕</button></div>`
+        : `<div class="file-chip removable" title="${escapeHtml(a.name)} (${formatBytes(a.size)})${a.kind === 'doc' ? escapeHtml(tr(': too long for the context, the passages that match your question are used')) : ''}">${svgIcon('file')}<span>${escapeHtml(a.name)}</span><button class="att-x" data-rm-att="${i}" title="${escapeHtml(tr("Remove"))}" aria-label="${escapeHtml(tr("Remove"))}">✕</button></div>`)).join('');
     }
 
     function shrinkImage(file) {
@@ -836,7 +836,7 @@
     async function addFiles(fileList) {
       for (const file of Array.from(fileList || [])) {
         if (file.type.startsWith('image/')) {
-          try { state.attachments.push({ kind: 'image', name: file.name || 'Image', dataUrl: await shrinkImage(file) }); } catch { toast(`${file.name}: the image could not be read`); }
+          try { state.attachments.push({ kind: 'image', name: file.name || 'Image', dataUrl: await shrinkImage(file) }); } catch { toast(tr('{0}: the image could not be read', file.name)); }
         } else if (RAG_SERVER_EXT.test(file.name)) {
           toast(`Reading ${file.name}...`);
           try {
@@ -844,10 +844,10 @@
             ragPlace(file.name, doc.text, file.size, { pages: doc.pages, truncated: doc.truncated });
           } catch (e) { toast(e.message); }
         } else if (file.size > MAX_TEXT_ATTACHMENT) {
-          toast(`${file.name} is too large (more than ${formatBytes(MAX_TEXT_ATTACHMENT)}).`);
+          toast(tr('{0} is too large (more than {1}).', file.name, formatBytes(MAX_TEXT_ATTACHMENT)));
         } else {
           const text = await file.text();
-          if (text.includes('\u0000')) { toast(`${file.name} is not a text file.`); continue; }
+          if (text.includes('\u0000')) { toast(tr('{0} is not a text file.', file.name)); continue; }
           ragPlace(file.name, text, file.size);
         }
       }
@@ -897,7 +897,7 @@
       if (!t) { toast(tr('Open a chat first.')); return; }
       if (prjChatAction(action, t)) return; // projects.js: archive, move to a project, personalization
       if (action === 'rename') {
-        const name = await askDialog({ title: 'Rename chat', input: t.title, ok: 'Rename' });
+        const name = await askDialog({ title: tr('Rename chat'), input: t.title, ok: tr('Rename') });
         if (name) { t.title = name.slice(0, 80); t.autoTitle = false; saveThreads(); renderThreadList(); }
       } else if (action === 'pin') {
         t.pinned = !t.pinned; saveThreads(); renderThreadList(); updateChatChrome();
@@ -915,7 +915,7 @@
     async function deleteThread(id) {
       const t = state.threads.find((x) => x.id === id);
       if (!t) return;
-      if (!(await askDialog({ title: 'Delete chat?', text: `"${t.title}" will be deleted for good.`, ok: 'Delete', danger: true }))) return;
+      if (!(await askDialog({ title: tr('Delete chat?'), text: tr('"{0}" will be deleted for good.', t.title), ok: tr('Delete'), danger: true }))) return;
       state.threads = state.threads.filter((x) => x.id !== id);
       if (state.activeThreadId === id) state.activeThreadId = null;
       saveThreads();
@@ -937,7 +937,7 @@
       }
       saveThreads();
       renderThreadList();
-      toast(added ? `${added} chat${added === 1 ? '' : 's'} imported` : 'No chats were found in the file.');
+      toast(added ? trPlural('chats.imported', added) : tr('No chats were found in the file.'));
     }
 
     // ---- slash commands ----------------------------------------------------------------
@@ -993,7 +993,7 @@
       if (ren) {
         e.stopPropagation();
         const t = state.threads.find((x) => x.id === ren.dataset.renTid);
-        const name = t && await askDialog({ title: 'Rename chat', input: t.title, ok: 'Rename' });
+        const name = t && await askDialog({ title: tr('Rename chat'), input: t.title, ok: tr('Rename') });
         if (name) { t.title = name.slice(0, 80); t.autoTitle = false; saveThreads(); renderThreadList(); }
         return;
       }
@@ -1042,7 +1042,7 @@
       const t = currentThread();
       const node = t?.nodes[id];
       if (!node) return;
-      if (act.dataset.act === 'copy') { await navigator.clipboard.writeText(node.role === 'assistant' ? plainTextOf(node.id, messageText(node)) : messageText(node)); toast('Copied'); }
+      if (act.dataset.act === 'copy') { await navigator.clipboard.writeText(node.role === 'assistant' ? plainTextOf(node.id, messageText(node)) : messageText(node)); toast(tr('Copied')); }
       else if (act.dataset.act === 'edit') startEditing(id);
       else if (act.dataset.act === 'regen') await regenerate(id);
       else if (act.dataset.act === 'delete') await deleteMessage(id);
@@ -1139,7 +1139,7 @@
         if (!el.value.trim()) { $('liveTokenCounter').textContent = ''; return; }
         try {
           const r = await apiFetch('/tokenize', { method: 'POST', body: { content: el.value } });
-          if (r.ok) $('liveTokenCounter').textContent = `${((await r.json()).tokens || []).length} / ${max} tokens`;
+          if (r.ok) $('liveTokenCounter').textContent = tr('{0} / {1} tokens', ((await r.json()).tokens || []).length, max);
         } catch { $('liveTokenCounter').textContent = tr("about {0} / {1} tokens", estimateTokens(el.value), max); }
       }, 250);
     });
@@ -1158,7 +1158,7 @@
       const text = e.clipboardData?.getData('text/plain') || '';
       if (text.length > PASTE_AS_FILE) {
         e.preventDefault();
-        ragPlace('Pasted text.txt', text, text.length);
+        ragPlace(tr('Pasted text.txt'), text, text.length);
         renderAttachments();
         toast(tr('Long text attached as a file'));
       }
@@ -1201,7 +1201,7 @@
     });
     $('btnDeleteAllThreads').addEventListener('click', async () => {
       if (!state.threads.length) return;
-      if (!(await askDialog({ title: 'Delete all chats?', text: `${state.threads.length} chats will be deleted for good. Export them first if you want to keep them.`, ok: 'Delete all', danger: true }))) return;
+      if (!(await askDialog({ title: tr('Delete all chats?'), text: tr('{0} chats will be deleted for good. Export them first if you want to keep them.', uiFormatNumber(state.threads.length)), ok: tr('Delete all'), danger: true }))) return;
       state.threads = [];
       state.activeThreadId = null;
       saveThreads();

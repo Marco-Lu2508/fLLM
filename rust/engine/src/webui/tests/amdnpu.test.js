@@ -9,7 +9,7 @@ const src = fs.readFileSync(path.join(__dirname, '..', 'amdnpu.js'), 'utf8');
 const begin = src.indexOf('// @pure-begin');
 const end = src.indexOf('// @pure-end');
 assert(begin >= 0 && end > begin, 'pure block markers not found in amdnpu.js');
-const L = new Function(`${src.slice(begin, end)}
+const L = new Function(`const tr = (k, ...a) => a.length && typeof k === 'string' ? k.replace(/\\{(\\d+)\\}/g, (_, i) => String(a[Number(i)] ?? '')) : k;\n${src.slice(begin, end)}
 return { amdNpuModel };`)();
 
 let n = 0;
@@ -60,7 +60,7 @@ test('the installed models come first and the first of them is chosen', () => {
   assert.strictEqual(m.selected, 'llama3.1:8b');
   assert.strictEqual(m.start, true);
   assert.strictEqual(m.pull, false);
-  assert.strictEqual(m.models[2].label, 'gemma3:4b (not downloaded)');
+  assert.deepStrictEqual({ labelKey: m.models[2].labelKey, labelValues: m.models[2].labelValues }, { labelKey: '{0} (not downloaded)', labelValues: ['gemma3:4b'] });
 });
 
 test('a model that is not downloaded offers the download, not the start', () => {

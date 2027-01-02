@@ -354,14 +354,14 @@
             // download in the list must not restart the server before
             // the speech model itself is there.
             const mine = downloadId ? (prog.downloads || []).find((d) => d.id === downloadId) : null;
-            if (mine && mine.state === 'failed') { toast(tr('The speech model could not be loaded: {0}', mine.error || 'download failed')); return; }
+            if (mine && mine.state === 'failed') { toast(tr('The speech model could not be loaded: {0}', mine.error || tr('download failed'))); return; }
             if (mine && mine.state === 'done') done = true;
           }
-          if (!done) { toast(tr('The speech model could not be loaded: {0}', 'download did not finish')); return; }
+          if (!done) { toast(tr('The speech model could not be loaded: {0}', tr('download did not finish'))); return; }
           const res = await apiFetch('/api/studio/voice/load', { method: 'POST', body: { role } });
           const data = await res.json().catch(() => ({}));
           if (!res.ok) { toast(tr('The speech model could not be loaded: {0}', (data.error && data.error.message) || res.status)); return; }
-          if (data.status === 'restart_failed') { toast(tr('The speech model could not be loaded: {0}', data.error || 'the new server did not start')); return; }
+          if (data.status === 'restart_failed') { toast(tr('The speech model could not be loaded: {0}', data.error || tr('the new server did not start'))); return; }
           toast(tr('The server restarts with the speech model; it answers again in a moment.'));
           let tries = 0;
           const wait = setInterval(async () => {
@@ -371,7 +371,7 @@
               if (st.ok) {
                 clearInterval(wait);
                 await refreshSpeechInfo();
-                if (typeof showVoicePane === 'function') showVoicePane();
+                if (typeof window.showVoicePane === 'function') window.showVoicePane();
                 updateVoiceButtons();
               }
             } catch { /* still restarting */ }
@@ -852,19 +852,19 @@
         };
         r.onerror = (ev) => {
           const messages = {
-            'not-allowed': 'The microphone is blocked. Allow it for this page in the browser or system settings.',
-            'service-not-allowed': 'Speech recognition is not allowed here. Check the privacy settings of the browser or system.',
-            'audio-capture': 'No microphone was found.',
-            network: 'The speech service of the browser could not be reached. Most browsers need an internet connection for it.',
-            'language-not-supported': 'This browser cannot recognize the chosen language.',
+            'not-allowed': tr('The microphone is blocked. Allow it for this page in the browser or system settings.'),
+            'service-not-allowed': tr('Speech recognition is not allowed here. Check the privacy settings of the browser or system.'),
+            'audio-capture': tr('No microphone was found.'),
+            network: tr('The speech service of the browser could not be reached. Most browsers need an internet connection for it.'),
+            'language-not-supported': tr('This browser cannot recognize the chosen language.'),
           };
-          if (ev.error !== 'no-speech' && ev.error !== 'aborted') toast(messages[ev.error] || `Dictation stopped (${ev.error}).`);
+          if (ev.error !== 'no-speech' && ev.error !== 'aborted') toast(messages[ev.error] || tr('Dictation stopped ({0}).', ev.error));
         };
         r.onend = () => { if (recognition === r) { recognition = null; VS.recognition = null; micButton.classList.remove('recording'); } };
         recognition = r; VS.recognition = r;
         micButton.classList.add('recording');
         field.focus();
-        try { r.start(); } catch (e) { recognition = null; VS.recognition = null; micButton.classList.remove('recording'); toast(`Dictation could not start: ${e.message}`); }
+        try { r.start(); } catch (e) { recognition = null; VS.recognition = null; micButton.classList.remove('recording'); toast(tr('Dictation could not start: {0}', e.message)); }
       }
       function updateVoiceButtons() {
         const secure = window.isSecureContext && navigator.mediaDevices && navigator.mediaDevices.getUserMedia;
@@ -924,7 +924,7 @@
           if (!t) return;
           if (user) t.messages.push({ role: 'user', content: user });
           if (assistant) t.messages.push({ role: 'assistant', content: assistant });
-          if (!t.title || t.title === 'New chat') t.title = user ? user.slice(0, 60) : t.title;
+          if (!t.title || t.title === tr('New chat')) t.title = user ? user.slice(0, 60) : t.title;
           saveThreadsNow();
           renderThreadList();
         } catch { /* threads live in chat.js; a failure here loses only the save */ }
@@ -1096,13 +1096,13 @@
         if (role) {
           if (offer) {
             offer.style.display = '';
-            offer.innerHTML = offerRow(role, tr(role === 'asr'
-              ? 'Load the recogniser (Qwen3-ASR 0.6B, about 1.9 GB download, about 2.2 GB memory).'
-              : 'Load the voice (Qwen3-TTS 0.6B, about 2.5 GB download, about 3 GB memory).'));
+            offer.innerHTML = offerRow(role, role === 'asr'
+              ? tr('Load the recogniser (Qwen3-ASR 0.6B, about 1.9 GB download, about 2.2 GB memory).')
+              : tr('Load the voice (Qwen3-TTS 0.6B, about 2.5 GB download, about 3 GB memory).'));
           }
-          toast(tr(role === 'asr'
-            ? 'No recogniser is loaded on the server. Load one in Settings, Voice and alerts.'
-            : 'No voice is loaded on the server. Load one in Settings, Voice and alerts, or choose the computer\'s own voice there.'));
+          toast(role === 'asr'
+            ? tr('No recogniser is loaded on the server. Load one in Settings, Voice and alerts.')
+            : tr("No voice is loaded on the server. Load one in Settings, Voice and alerts, or choose the computer's own voice there."));
           return;
         }
         if (offer) offer.style.display = 'none';
@@ -1218,7 +1218,7 @@
         const last = t && pathOf(t).filter((n) => n.role === 'assistant').pop();
         const finished = last && last.finish && !last.error && last.content;
         if (finished && settings.auto) window.fllmSpeak(last.content);
-        if (finished && ms >= 20000) announce('Your answer is ready.');
+        if (finished && ms >= 20000) announce(tr('Your answer is ready.'));
       });
     
       // ---- settings page: Voice and alerts ----
@@ -1363,7 +1363,7 @@
         });
         $$('chkNotifySound').addEventListener('change', (e) => { settings.sound = e.target.checked; save(); });
         $$('btnChimeTest').addEventListener('click', chime);
-        $$('btnVoiceTest').addEventListener('click', () => window.fllmSpeak('This is how **fLLM** sounds. Code blocks are skipped, and so are `marks` and [links](https://example.com).'));
+        $$('btnVoiceTest').addEventListener('click', () => window.fllmSpeak(tr('This is how **fLLM** sounds. Code blocks are skipped, and so are `marks` and [links](https://example.com).')));
         button.addEventListener('click', show);
         show();
       }
@@ -1404,7 +1404,7 @@
         $('tourBody').innerHTML = tourBody();
         $('tourDots').innerHTML = STEPS.map((_, i) => `<span class="${i === tour.step ? 'on' : ''}"></span>`).join('');
         $('tourDots').setAttribute('role', 'img');
-        $('tourDots').setAttribute('aria-label', `Step ${tour.step + 1} of ${STEPS.length}`);
+        $('tourDots').setAttribute('aria-label', tr('Step {0} of {1}', tour.step + 1, STEPS.length));
         $('tourBack').style.visibility = tour.step ? 'visible' : 'hidden';
         $('tourNext').textContent = tour.step === STEPS.length - 1 ? tr("Get started") : tr("Next");
         $('tourSkip').style.visibility = tour.step === STEPS.length - 1 ? 'hidden' : 'visible';

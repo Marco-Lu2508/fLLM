@@ -12,9 +12,20 @@ const pure = (file) => {
   assert(b >= 0 && e > b, `pure block markers not found in ${file}`);
   return src.slice(b, e);
 };
-const L = new Function(`const CT_MAX_ROUNDS = 5; const CT_MAX_CALLS = 4;\n${pure('projects.js')}\n${pure('tools.js')}
+// The two draw helpers stand just after the pure block (the block must not call the lookup);
+// the test loads them with it and gives them the same stub lookup the block's tests use.
+const drawn = (() => {
+  const src = fs.readFileSync(path.join(__dirname, '..', 'tools.js'), 'utf8');
+  const at = src.indexOf('// @pure-end');
+  const chunk = src.slice(at, src.indexOf('// ---- what is offered', at));
+  return chunk.slice(chunk.indexOf('/** The drawn label'), chunk.lastIndexOf('}') + 1);
+})();
+const L = new Function('tr', 'trPlural', `const CT_MAX_ROUNDS = 5; const CT_MAX_CALLS = 4;\n${pure('projects.js')}\n${pure('tools.js')}\n${drawn}
 return { PRJ_LIMITS, memSecret, memAdd, memToolApply, memUndo, memSelect, memSanitize, ctDefs, ctParseArgs, ctTextCalls, ctBudget, ctClip,
-  ctChatSearch, ctRunTool, ctLoop };`)();
+  ctChatSearch, ctRunTool, ctLoop, ctLabelOf, trCardLabel, trCardDetail };`)(
+  (key, ...vals) => String(key).replace(/\{(\d+)\}/g, (_, i) => String(vals[Number(i)] ?? `{${i}}`)),
+  (key, n, ...vals) => String(key).replace(/\{(\d+)\}/g, (_, i) => String(i === '0' ? n : (vals[Number(i) - 1] ?? `{${i}}`))),
+);
 
 let n = 0;
 const queue = [];
@@ -184,7 +195,10 @@ test('web_search: numbered results, sources, a compact card, budget', async () =
   const r = await L.ctRunTool({ name: 'web_search', args: '{"query":"rust version"}' }, e);
   assert(r.text.includes('[1] Rust 1.90 (https://blog.rust-lang.org/a)'));
   assert(!r.text.includes('javascript:'));
-  assert.strictEqual(r.card.label, 'Searched: rust version');
+  assert.deepStrictEqual({ labelKey: r.card.labelKey, labelValues: r.card.labelValues }, { labelKey: 'Searched: {0}', labelValues: ['rust version'] });
+  assert.strictEqual(L.trCardLabel(r.card), 'Searched: rust version');
+  assert.deepStrictEqual({ detailKey: r.card.detailKey, detailCount: r.card.detailCount }, { detailKey: '{0} result', detailCount: 1 });
+  assert.strictEqual(L.trCardDetail(r.card), '1 result');
   assert.strictEqual(r.card.status, 'done');
   assert.deepStrictEqual(e.sources.map((s) => s.n), [1]);
   assert.strictEqual(e.calls[0].body.query, 'rust version');
@@ -224,10 +238,12 @@ test('memory and search_chats through ctRunTool', async () => {
   const memory = { apply: (args) => { const r = L.memToolApply(list, args, 5, makeId); list = r.list; return r; } };
   const e = env({}, { memory });
   const saved = await L.ctRunTool({ name: 'memory', args: '{"action":"add","text":"Name is Sam"}' }, e);
-  assert.strictEqual(saved.card.label, 'Saved to memory: Name is Sam');
+  assert.deepStrictEqual({ labelKey: saved.card.labelKey, labelValues: saved.card.labelValues }, { labelKey: 'Saved to memory: {0}', labelValues: ['Name is Sam'] });
+  assert.strictEqual(L.trCardLabel(saved.card), 'Saved to memory: Name is Sam');
   assert.strictEqual(saved.card.change.kind, 'add');
   const secret = await L.ctRunTool({ name: 'memory', args: '{"action":"add","text":"password: swordfish99"}' }, e);
   assert.strictEqual(secret.card.status, 'error');
+  assert.strictEqual(secret.card.labelKey, 'Memory: not saved (looks like a secret)');
   assert.strictEqual(list.length, 1);
   assert((await L.ctRunTool({ name: 'memory', args: '{"action":"add","text":"x"}' }, env({}))).text.includes('switched off'));
   const denied = await L.ctRunTool({ name: 'search_chats', args: '{"query":"lisbon"}' }, env({}, { chats: { allow: async () => false, search: () => { throw new Error('must not search'); } } }));
@@ -340,6 +356,52 @@ test('loop with the real tools and a faked fetch: search, read, answer', async (
   assert.deepStrictEqual(e.calls.map((c) => c.url), ['/api/studio/web/search', '/api/studio/web/fetch']);
   assert(rec.requests[2].messages.some((m) => m.role === 'tool' && m.content.includes('The answer is 42.')));
   assert.strictEqual(e.sources.length, 1);
+});
+
+test('tool cards: key and values apart, drawn in the language of now, old cards still drawn', async () => {
+  // the stub lookup reads the key itself, so the drawn text is the English catalogue text;
+  // what matters is that the value arrives through the placeholder, not glued into the key
+  const e = env({ '/api/studio/web/search': json({ ok: true, results: [] }), '/api/studio/web/fetch': json({ ok: true, url: 'https://a.example/p', text: 'x'.repeat(1234) }) });
+  const search = await L.ctRunTool({ name: 'web_search', args: '{"query":"rust version"}' }, e);
+  assert.strictEqual(L.trCardLabel(search.card), 'Searched: rust version');
+  assert.strictEqual(search.card.detailKey, 'no results');
+  assert.strictEqual(L.trCardDetail(search.card), 'no results');
+  const fetched = await L.ctRunTool({ name: 'web_fetch', args: '{"url":"https://a.example/p"}' }, e);
+  assert.strictEqual(L.trCardLabel(fetched.card), 'Read: a.example/p');
+  assert.deepStrictEqual({ detailKey: fetched.card.detailKey, detailCount: fetched.card.detailCount }, { detailKey: '{0} characters', detailCount: 1234 });
+  assert.strictEqual(L.trCardDetail(fetched.card), '1234 characters'); // the stub passes the count as it stands; the page formats it
+  const unknown = await L.ctRunTool({ name: 'format_disk', args: '{}' }, e);
+  assert.strictEqual(L.trCardDetail(unknown.card), 'unknown tool');
+  assert.strictEqual(L.trCardLabel(unknown.card), 'format_disk');
+  assert.strictEqual(L.trCardLabel({ label: 'Searched: rust version' }), 'Searched: rust version', 'a card of an older version shows its finished text');
+  assert.strictEqual(L.trCardDetail({ detail: 'Error: the page could not be read' }), 'Error: the page could not be read');
+  // the text for the model is byte for byte the one of before
+  assert(search.text.startsWith('No results for "rust version".'));
+  const chats = env({}, { chats: { allow: async () => true, search: () => [{ id: 'a', title: 'Trip', updatedAt: 0, snippets: ['User: Lisbon?'] }, { id: 'b', title: 'More', updatedAt: 0, snippets: ['x'] }] } });
+  const found = await L.ctRunTool({ name: 'search_chats', args: '{"query":"lisbon"}' }, chats);
+  assert.strictEqual(found.card.detailKey, 'project.chats.word');
+  assert.strictEqual(found.card.detailPlural, true);
+  assert.strictEqual(L.trCardDetail(found.card), 'project.chats.word'); // the stub has no catalogue; the form is picked by trPlural on the page
+});
+
+test('a task that was not saved never looks scheduled', async () => {
+  const before = global.window;
+  global.window = {};
+  const run = async (answer, check) => {
+    global.window.fllmScheduleToolRun = async () => { if (answer instanceof Error) throw answer; return answer; };
+    global.window.fllmScheduleCheckArgs = () => check || '';
+    return L.ctRunTool({ name: 'schedule', args: '{"name":"Tea","prompt":"Say hello","when":"daily at 08:30"}' }, env({}));
+  };
+  const saved = await run('Scheduled "Tea" (daily at 08:30). Next run: soon.');
+  assert.deepStrictEqual([L.trCardLabel(saved.card), saved.card.status, L.trCardDetail(saved.card)], ['Schedule: Tea', 'done', 'When: daily at 08:30']);
+  assert.strictEqual(saved.text, 'Scheduled "Tea" (daily at 08:30). Next run: soon.', 'the model still reads the whole answer');
+  const declined = await run('The user declined to schedule the task.');
+  assert.deepStrictEqual([L.trCardLabel(declined.card), declined.card.status, L.trCardDetail(declined.card)], ['Setting up a schedule: Tea', 'error', 'you declined']);
+  assert.strictEqual(declined.text, 'The user declined to schedule the task.');
+  for (const failed of [await run('Error: no such time'), await run('', 'no such time'), await run(new Error('no such time'))]) {
+    assert.deepStrictEqual([L.trCardLabel(failed.card), failed.card.status, failed.text], ['Setting up a schedule: Tea', 'error', 'Error: no such time']);
+  }
+  if (before === undefined) delete global.window; else global.window = before;
 });
 
 (async () => {

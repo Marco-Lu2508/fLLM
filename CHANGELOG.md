@@ -297,6 +297,19 @@ behaviour between versions).
   `docs/speculative-decoding.md`.
 - **Recurrent-state checkpoints at better places, kept across a restart, and slot files.** A chat whose last message is edited now resumes at the last block boundary before it (the server passes it as a hint that never changes a result, computed only for models with recurrent layers), a long prompt also keeps spread checkpoints and one a chunk before its end, and eviction bounds each prompt's share of the budget (a quarter) before touching other chats' newest checkpoints. Checkpoints of unsalted requests join the KV disk tier through the spill thread (versioned file with a payload checksum, model identity inside, own budget `FLLM_STATE_DISK_BYTES`, headers only at startup); a gone, broken or foreign file falls back to a full read. `POST /slots/{id}?action=save|restore|erase` (llama.cpp shape, `--slot-save-path`, off without it) saves a slot prompt cache with its state; completion answers name their `id_slot` and an `id_slot` in the request pins the slot; salted prompts are refused by name. A slot is assigned at admission (the hinted `id_slot` when free, otherwise a free slot; a busy hinted slot waits behind the running request, as in llama.cpp), `id_slot` outside `0..max_seqs` is refused, and beam/cache answers name no slot; a lost or broken state file no longer loses a KV block, the spill queue is bounded in bytes with drops counted, a failed state write corrects the disk index at once, and a normal stop flushes the queued state writes (30 s limit, logged). Measured on LFM2-350M Q8_0 (release, CPU, three alternating rounds against origin/main): a short edited last message 0.14-0.23 s against 3.7-3.9 s, a long one (220 words) 0.79-1.02 s against 4.2-4.7 s (5248 against 2864 tokens skipped); a cold 6000-word prompt takes 22.7 s on both, so the extra checkpoint targets do not slow a prompt down; after a restart with a disk tier the same edited prompt skips 2384 tokens in 0.90 s.
 ### Fixed
+- **Studio tooltips and untranslated texts.** 27 icon buttons whose `title` attribute was destroyed by a typing
+  mistake show their tooltip again and carry an `aria-label`, and about ninety further visible texts (footer and
+  hero lines, engine and MCP status lines, model and provider lists, skills and schedule panes, palette count,
+  toasts) now go through the translation lookup with plural forms where a count is named. Switching the interface
+  language redraws the projects sidebar, hero, footer and group title as well. The source scan in
+  `webui/tests` now catches both forms, so a new bare text turns the test red.
+- **Tool cards speak the language of the interface.** The cards above an answer ("Searched: ...", "5 results", "Saved to
+  memory: ...") stayed English in every language, in the Studio and in the desktop app, because the value was glued into
+  the text before the lookup. Key and values are now stored apart and looked up when the card is drawn, so a change of the
+  language also changes earlier answers; cards saved by older versions are shown as they were. The errors of "write a
+  skill" and the starters of the translator are translated too. A scheduled task you decline, or that fails, is no longer
+  shown as scheduled in the Studio, its question puts name, time and prompt on lines of their own, and about 27 single words (Load, Ready, Enabled, Logs, ...) that were still English in
+  eight languages are translated; a test now finds single words as well.
 - **A node that dies and is started again rejoins its parallel group, and the server answers again by itself.** The
   leader publishes its current attempt number in its rendezvous store (which lives as long as the leader's process); a
   follower that starts, or is started again after its death, reads that number and joins exactly that attempt, in any

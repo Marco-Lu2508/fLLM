@@ -170,7 +170,7 @@
         const slice = texts.slice(i, i + 32);
         const res = await apiFetch('/api/studio/embed', { method: 'POST', body: { input: slice } });
         const data = await res.json().catch(() => ({}));
-        if (!res.ok) throw new Error((data.error && data.error.message) || 'The embeddings server did not answer.');
+        if (!res.ok) throw new Error((data.error && data.error.message) || tr('The embeddings server did not answer.'));
         for (const vector of data.vectors || []) out.push(vector);
       }
       return out;
@@ -238,14 +238,14 @@
         const used = t.docs.reduce((s, d) => s + d.text.length, 0);
         const room = Math.min(RAG_MAX_DOC_CHARS, RAG_MAX_CHAT_CHARS - used);
         if (room < 2000) {
-          toast(`${p.name} was not added: the documents of this chat already use the storage limit (${uiFormatNumber(RAG_MAX_CHAT_CHARS)} characters). Remove one first.`);
+          toast(tr('{0} was not added: the documents of this chat already use the storage limit ({1} characters). Remove one first.', p.name, uiFormatNumber(RAG_MAX_CHAT_CHARS)));
           continue;
         }
         if (text.length > room) {
           text = text.slice(0, room);
-          toast(`${p.name} is long: only its first ${uiFormatNumber(room)} characters are kept in this chat.`);
+          toast(tr('{0} is long: only its first {1} characters are kept in this chat.', p.name, uiFormatNumber(room)));
         } else if (p.truncated) {
-          toast(`${p.name} is very long: only the first part was read.`);
+          toast(tr('{0} is very long: only the first part was read.', p.name));
         }
         t.docs.push({ id: uid('doc'), name: p.name, text, pages: p.pages, chars: text.length });
       }
@@ -263,9 +263,9 @@
 
     // ---- the web ------------------------------------------------------------------------
     function ragWebError(status, detail) {
-      if (status === 404) return 'Web search is not available: this server has no web tools (the route was not found).';
-      if (status === 403) return `Web access is blocked${detail ? `: ${detail}` : ' by this server'}.`;
-      return `Web search failed${detail ? `: ${detail}` : ` (error ${status})`}.`;
+      if (status === 404) return tr('Web search is not available: this server has no web tools (the route was not found).');
+      if (status === 403) return tr('Web access is blocked{0}.', detail ? `: ${detail}` : tr(' by this server'));
+      return tr('Web search failed{0}.', detail ? `: ${detail}` : tr(' (error {0})', status));
     }
 
     async function ragErrorDetail(res) {
@@ -285,7 +285,7 @@
       setBusy(true);
       try {
         if (hasDocs) {
-          node.ctxStatus = 'Searching the documents';
+          node.ctxStatus = tr('Searching the documents');
           renderChatArea();
           const index = ragThreadIndex(t);
           const k = ragPassageCount();
@@ -336,7 +336,7 @@
 
     function ragNames(names) {
       const unique = [...new Set(names)];
-      return unique.length > 2 ? `${unique.slice(0, 2).join(', ')} and ${unique.length - 2} more` : unique.join(' and ');
+      return unique.length > 2 ? tr('{0} and {1} more', unique.slice(0, 2).join(', '), unique.length - 2) : unique.join(tr(' and '));
     }
 
     /** Chips under a user message: what was searched and which passages were used. */
@@ -345,12 +345,12 @@
       if (node.ctxStatus) out.push(`<div class="rag-chip busy">${escapeHtml(node.ctxStatus)}...</div>`);
       if (node.passages && node.passages.length) {
         const p = node.passages;
-        out.push(`<details class="rag-chip"><summary>Using ${p.length} passage${p.length === 1 ? '' : 's'} from ${escapeHtml(ragNames(p.map((x) => x.doc)))}</summary>` +
-          `<div class="rag-list">${p.map((x) => `<div class="rag-passage"><b>${escapeHtml(x.doc)}, chunk ${x.n}/${x.m}</b><span>${escapeHtml(ragSnippet(x.text))}</span></div>`).join('')}</div></details>`);
+        out.push(`<details class="rag-chip"><summary>${escapeHtml(trPlural('Using {0} passage from {1}', p.length, ragNames(p.map((x) => x.doc))))}</summary>` +
+          `<div class="rag-list">${p.map((x) => `<div class="rag-passage"><b>${escapeHtml(x.doc)}, ${escapeHtml(tr('chunk {0}/{1}', x.n, x.m))}</b><span>${escapeHtml(ragSnippet(x.text))}</span></div>`).join('')}</div></details>`);
       }
       const w = node.web;
       if (w && w.passages && w.passages.length) {
-        out.push(`<details class="rag-chip"><summary>Using ${w.passages.length} passage${w.passages.length === 1 ? '' : 's'} from the web</summary>` +
+        out.push(`<details class="rag-chip"><summary>${escapeHtml(trPlural('Using {0} passage from the web', w.passages.length))}</summary>` +
           `<div class="rag-list">${w.passages.map((x) => `<div class="rag-passage"><b>[${x.n}] ${escapeHtml(x.title)}</b><span>${escapeHtml(ragSnippet(x.text))}</span></div>`).join('')}</div></details>`);
       }
       if (w && w.error) out.push(`<div class="rag-chip warn">${escapeHtml(w.error)}</div>`);
@@ -362,13 +362,13 @@
       const w = t.nodes[node.parent]?.web;
       if (!w || !w.sources || !w.sources.length || !(w.passages || []).length) return '';
       const links = w.sources.map((s) => `<a href="${escapeHtml(s.url)}" target="_blank" rel="noopener noreferrer" title="${escapeHtml(s.url)}">[${s.n}] ${escapeHtml(s.title)}</a>`).join('');
-      return `<div class="rag-sources"><span>Sources</span>${links}</div>`;
+      return `<div class="rag-sources"><span>${escapeHtml(tr("Sources"))}</span>${links}</div>`;
     }
 
     /** Chips above the composer for the documents of this chat. */
     function ragDocsChipsHtml() {
       const t = currentThread();
-      return (t?.docs || []).map((d) => `<div class="file-chip removable doc-chip" title="${escapeHtml(d.name)}: ${uiFormatNumber(d.chars)} characters${d.pages ? `, ${d.pages} pages` : ''}. Searched for every question in this chat.">${svgIcon('file')}<span>${escapeHtml(d.name)}</span><button class="att-x" data-rm-doc="${d.id}" title="Remove the document from this chat">✕</button></div>`).join('');
+      return (t?.docs || []).map((d) => `<div class="file-chip removable doc-chip" title="${escapeHtml(tr('{0}: {1} characters{2}. Searched for every question in this chat.', d.name, uiFormatNumber(d.chars), d.pages ? tr(', {0} pages', d.pages) : ''))}">${svgIcon('file')}<span>${escapeHtml(d.name)}</span><button class="att-x" data-rm-doc="${d.id}" title="${escapeHtml(tr('Remove the document from this chat'))}" aria-label="${escapeHtml(tr('Remove the document from this chat'))}">✕</button></div>`).join('');
     }
 
     // ---- reading files ---------------------------------------------------------------------------
@@ -377,11 +377,11 @@
 
     /** Text of a document through the server (PDF, DOCX, XLSX, EPUB, HTML). */
     async function ragExtract(file) {
-      if (file.size > RAG_MAX_UPLOAD) throw new Error(`${file.name} is too large (more than 50 MB).`);
+      if (file.size > RAG_MAX_UPLOAD) throw new Error(tr('{0} is too large (more than 50 MB).', file.name));
       const res = await apiFetch(`/api/studio/extract?name=${encodeURIComponent(file.name)}`, { method: 'POST', body: file, headers: { 'Content-Type': 'application/octet-stream' } });
       if (!res.ok) {
         const detail = await ragErrorDetail(res);
-        throw new Error(res.status === 404 ? 'This server cannot read documents (the extract route was not found).' : (detail || `The server could not read ${file.name} (error ${res.status}).`));
+        throw new Error(res.status === 404 ? tr('This server cannot read documents (the extract route was not found).') : (detail || tr('The server could not read {0} (error {1}).', file.name, res.status)));
       }
       return res.json();
     }
@@ -393,7 +393,7 @@
         state.attachments.push({ kind: 'text', name, text, size });
       } else {
         state.attachments.push({ kind: 'doc', name, text, size, pages: extra.pages, truncated: extra.truncated });
-        toast(`${name} is too long for the context: the passages that match your question are used.`);
+        toast(tr('{0} is too long for the context: the passages that match your question are used.', name));
       }
     }
 
@@ -458,11 +458,11 @@
         try {
           const res = await apiFetch('/api/studio/embeddings', { method: 'POST', body: { url: input.value.trim() } });
           const data = await res.json().catch(() => ({}));
-          if (!res.ok) { say((data.error && data.error.message) || 'Could not save it.'); return; }
+          if (!res.ok) { say((data.error && data.error.message) || tr('Could not save it.')); return; }
           state.embedUrl = data.url || '';
           // indexes built so far hold no vectors yet
           for (const entry of ragIndexCache.values()) { entry.index.vecs = null; entry.index.vecsFailed = null; }
-          say(data.configured ? 'Saved. The next question searches hybrid.' : 'Saved. Keyword search only.');
+          say(data.configured ? tr('Saved. The next question searches hybrid.') : tr('Saved. Keyword search only.'));
         } catch (e) {
           say(tr("Could not save it: {0}", ((e && e.message) || e)));
         }
@@ -473,10 +473,10 @@
         try {
           const res = await apiFetch('/api/studio/embed', { method: 'POST', body: { input: ['the quick brown fox', 'a fast brown fox'] } });
           const data = await res.json().catch(() => ({}));
-          if (!res.ok) { say((data.error && data.error.message) || 'The server did not answer.'); return; }
+          if (!res.ok) { say((data.error && data.error.message) || tr('The server did not answer.')); return; }
           const vectors = data.vectors || [];
           const close = vectors.length === 2 ? ragCosine(vectors[0], vectors[1]) : 0;
-          say(`${vectors.length} vector(s), ${data.dims || 0} numbers each${data.model ? ', model ' + data.model : ''}. Similarity of two similar sentences: ${close.toFixed(3)}.`);
+          say(tr('{0} vector(s), {1} numbers each{2}. Similarity of two similar sentences: {3}.', vectors.length, data.dims || 0, data.model ? tr(', model {0}', data.model) : '', close.toFixed(3)));
         } catch (e) {
           say(tr("The server did not answer: {0}", ((e && e.message) || e)));
         }

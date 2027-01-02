@@ -49,7 +49,7 @@
       finder.querySelector('#skFindWeb').addEventListener('click', async (e) => {
         e.preventDefault();
         const r = await apiFetch('/api/studio/open-url', { method: 'POST', body: { url: 'https://www.skills.sh/' } });
-        if (!r.ok) toast((await r.json().catch(() => ({}))).error?.message || 'Could not open URL.');
+        if (!r.ok) toast((await r.json().catch(() => ({}))).error?.message || tr('Could not open URL.'));
       });
 
       async function showRepo() {
@@ -60,14 +60,14 @@
         try {
           const res = await apiFetch('/api/studio/skills/github?repo=' + encodeURIComponent(repo));
           const data = await res.json().catch(() => ({}));
-          if (!res.ok) { fsay((data.error && data.error.message) || 'Could not read the repository.'); return; }
+          if (!res.ok) { fsay((data.error && data.error.message) || tr('Could not read the repository.')); return; }
           const skills = data.skills || [];
-          fsay(skills.length ? `${skills.length} skill${skills.length === 1 ? '' : 's'} in ${data.repo}${data.truncated ? ' (the list is cut off)' : ''}.` : `${data.repo} has no SKILL.md files.`);
+          fsay(skills.length ? trPlural('{0} skill{1} in {2}', skills.length, data.repo, data.truncated ? tr(' (the list is cut off)') : '') : tr('{0} has no SKILL.md files.', data.repo));
           flist.innerHTML = skills.map((k) =>
             '<div style="display:flex;gap:8px;align-items:flex-start;border-bottom:1px solid var(--border);padding:6px 0;">' +
             '  <div style="flex:1;"><div class="app-item-title" style="font-size:12px;">' + escapeHtml(k.name) + '</div>' +
             '    <div class="app-item-desc">' + escapeHtml(k.description || k.path) + '</div></div>' +
-            '  <button class="btn btn-xs ' + (k.installed ? 'btn-ghost' : 'btn-secondary') + '" data-gh-install="' + escapeHtml(k.url) + '" data-gh-name="' + escapeHtml(k.name) + '"' + (k.installed ? ' disabled' : '') + '>' + (k.installed ? 'installed' : 'Install') + '</button>' +
+            '  <button class="btn btn-xs ' + (k.installed ? 'btn-ghost' : 'btn-secondary') + '" data-gh-install="' + escapeHtml(k.url) + '" data-gh-name="' + escapeHtml(k.name) + '"' + (k.installed ? ' disabled' : '') + '>' + (k.installed ? tr('installed') : tr('Install')) + '</button>' +
             '</div>').join('');
         } catch (err) {
           fsay(tr("Could not read the repository: {0}", ((err && err.message) || err)));
@@ -83,15 +83,15 @@
           const view = finder.querySelector('#skDirView').value;
           const res = await apiFetch('/api/studio/skills/directory?q=' + encodeURIComponent(q) + '&view=' + encodeURIComponent(view));
           const data = await res.json().catch(() => ({}));
-          if (!res.ok) { dsay((data.error && data.error.message) || 'The directory did not answer.'); return; }
+          if (!res.ok) { dsay((data.error && data.error.message) || tr('The directory did not answer.')); return; }
           if (!data.configured) { dsay(tr("Save a Vercel token first.")); return; }
           const skills = data.skills || [];
-          dsay(skills.length ? `${skills.length} skills from skills.sh.` : 'Nothing found.');
+          dsay(skills.length ? tr('{0} skills from skills.sh.', skills.length) : tr('Nothing found.'));
           dlist.innerHTML = skills.map((k) =>
             '<div style="display:flex;gap:8px;align-items:flex-start;border-bottom:1px solid var(--border);padding:6px 0;">' +
             '  <div style="flex:1;"><div class="app-item-title" style="font-size:12px;">' + escapeHtml(k.name) + '</div>' +
-            '    <div class="app-item-desc">' + escapeHtml(k.id) + (k.installs ? ' · ' + uiFormatNumber(Number(k.installs)) + ' installs' : '') + '</div></div>' +
-            '  <button class="btn btn-xs ' + (k.installed ? 'btn-ghost' : 'btn-secondary') + '" data-dir-install="' + escapeHtml(k.id) + '"' + (k.installed ? ' disabled' : '') + '>' + (k.installed ? 'installed' : 'Install') + '</button>' +
+            '    <div class="app-item-desc">' + escapeHtml(k.id) + (k.installs ? ' · ' + escapeHtml(tr('{0} installs', uiFormatNumber(Number(k.installs)))) : '') + '</div></div>' +
+            '  <button class="btn btn-xs ' + (k.installed ? 'btn-ghost' : 'btn-secondary') + '" data-dir-install="' + escapeHtml(k.id) + '"' + (k.installed ? ' disabled' : '') + '>' + (k.installed ? tr('installed') : tr('Install')) + '</button>' +
             '</div>').join('');
         } catch (err) {
           dsay(tr("The directory did not answer: {0}", ((err && err.message) || err)));
@@ -102,9 +102,9 @@
       async function saveToken(token) {
         const res = await apiFetch('/api/studio/skills/directory/token', { method: 'POST', body: { token } });
         const data = await res.json().catch(() => ({}));
-        if (!res.ok) { dsay((data.error && data.error.message) || 'Could not save it.'); return; }
+        if (!res.ok) { dsay((data.error && data.error.message) || tr('Could not save it.')); return; }
         finder.querySelector('#skTok').value = '';
-        dsay(token ? 'Token saved.' : 'Token removed.');
+        dsay(token ? tr('Token saved.') : tr('Token removed.'));
         if (token) searchDirectory();
       }
       finder.querySelector('#skTokSave').addEventListener('click', () => { const t = finder.querySelector('#skTok').value.trim(); if (t) saveToken(t); });
@@ -116,11 +116,11 @@
         try {
           const res = await apiFetch('/api/studio/skills/directory/install', { method: 'POST', body: { id: btn.dataset.dirInstall } });
           const data = await res.json().catch(() => ({}));
-          if (!res.ok) { dsay((data.error && data.error.message) || 'Could not install it.'); return; }
+          if (!res.ok) { dsay((data.error && data.error.message) || tr('Could not install it.')); return; }
           btn.textContent = tr("installed");
           btn.disabled = true;
           const audits = (data.audits || []).map((a) => `${a.provider}: ${a.status}${a.risk ? ' (' + a.risk + ')' : ''}`).join(', ');
-          dsay(`Installed ${data.name}.${audits ? ' Security audits: ' + audits + '.' : ''} It is in your skills folder and can be edited there.`);
+          dsay(audits ? tr('Installed {0} with audits. It is in your skills folder and can be edited there.', data.name) + ' ' + tr('Security audits: {0}', audits) + '.' : tr('Installed {0}. It is in your skills folder and can be edited there.', data.name));
           await load();
           if (typeof window.fllmSkillsReload === 'function') window.fllmSkillsReload();
         } catch (err) {
@@ -133,14 +133,14 @@
       flist.addEventListener('click', async (e) => {
         const btn = e.target.closest('[data-gh-install]');
         if (!btn || btn.disabled) return;
-        fsay(`Installing ${btn.dataset.ghName} ...`);
+        fsay(tr('Installing {0} ...', btn.dataset.ghName));
         try {
           const res = await apiFetch('/api/studio/skills/import', { method: 'POST', body: { url: btn.dataset.ghInstall, name: btn.dataset.ghName } });
           const data = await res.json().catch(() => ({}));
-          if (!res.ok) { fsay((data.error && data.error.message) || 'Could not install it.'); return; }
+          if (!res.ok) { fsay((data.error && data.error.message) || tr('Could not install it.')); return; }
           btn.textContent = tr("installed");
           btn.disabled = true;
-          fsay(`Installed ${data.name}. It is in your skills folder now and can be edited there. Extra files of the skill (scripts, references) are not copied.`);
+          fsay(tr('Installed {0}. It is in your skills folder now and can be edited there. Extra files of the skill (scripts, references) are not copied.', data.name));
           await load();
           if (typeof window.fllmSkillsReload === 'function') window.fllmSkillsReload();
         } catch (err) {
@@ -160,8 +160,8 @@
             '<div style="display:flex;gap:8px;align-items:flex-start;border-bottom:1px solid var(--border);padding:6px 0;" data-lib="' + escapeHtml(s.name) + '">' +
             '  <div style="flex:1;">' +
             '    <div class="app-item-title" style="font-size:12px;">' + escapeHtml(s.name) + '</div>' +
-            '    <div class="app-item-desc">' + escapeHtml(s.description) + '</div>' +
-            '    <div class="app-item-desc" style="font-size:11px;opacity:.75;">when: ' + escapeHtml(s.when) + '</div>' +
+            '    <div class="app-item-desc">' + escapeHtml(tr(s.description)) + '</div>' +
+            '    <div class="app-item-desc" style="font-size:11px;opacity:.75;">' + escapeHtml(tr('when: {0}', s.when)) + '</div>' +
             '  </div>' +
             '  <button class="btn btn-xs ' + (s.installed ? 'btn-ghost' : 'btn-secondary') + '" data-lib-install="' + escapeHtml(s.name) + '"' + (s.installed ? ' disabled' : '') + '>' +
             (s.installed ? tr('installed') : tr('Install')) + '</button>' +
@@ -176,12 +176,12 @@
         const btn = e.target.closest('[data-lib-install]');
         if (!btn || btn.disabled) return;
         const name = btn.dataset.libInstall;
-        say(`Installing ${name} ...`);
+        say(tr('Installing {0} ...', name));
         try {
           const res = await apiFetch('/api/studio/skills/library', { method: 'POST', body: { name } });
           const data = await res.json().catch(() => ({}));
-          if (!res.ok) { say((data.error && data.error.message) || 'Could not install it.'); return; }
-          say(`Installed ${name}. It is in your skills folder now and can be edited there.`);
+          if (!res.ok) { say((data.error && data.error.message) || tr('Could not install it.')); return; }
+          say(tr('Installed {0}. It is in your skills folder now and can be edited there.', name));
           await load();
           if (typeof window.fllmSkillsReload === 'function') window.fllmSkillsReload();
         } catch (err) {
@@ -196,9 +196,9 @@
         try {
           const res = await apiFetch('/api/studio/skills/import', { method: 'POST', body: { url } });
           const data = await res.json().catch(() => ({}));
-          if (!res.ok) { say((data.error && data.error.message) || 'Could not import it.'); return; }
+          if (!res.ok) { say((data.error && data.error.message) || tr('Could not import it.')); return; }
           card.querySelector('#skImportUrl').value = '';
-          say(`Imported ${data.name} (${data.bytes} bytes).`);
+          say(tr('Imported {0} ({1} bytes).', data.name, uiFormatNumber(Number(data.bytes || 0))));
           await load();
           if (typeof window.fllmSkillsReload === 'function') window.fllmSkillsReload();
         } catch (err) {

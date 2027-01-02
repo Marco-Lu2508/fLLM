@@ -17,13 +17,13 @@
       if (!facts || !facts.ok) return [];
       const size = Number(facts.size_bytes || 0);
       const gb = (n) => (n >= 1073741824 ? `${(n / 1073741824).toFixed(1)} GB` : `${Math.max(1, Math.round(n / 1048576))} MB`);
-      const fit = facts.fits === true ? 'Fits into the free memory' : facts.fits === false ? 'May not fit into the free memory' : '';
+      const fit = facts.fits === true ? tr('Fits into the free memory') : facts.fits === false ? tr('May not fit into the free memory') : '';
       return [
         ['Format', facts.format],
-        ['Size', size ? `${gb(size)}${facts.files > 1 ? ` in ${facts.files} files` : ''}` : ''],
+        ['Size', size ? (facts.files > 1 ? tr('{0} in {1} files', gb(size), uiFormatNumber(facts.files)) : gb(size)) : ''],
         ['Architecture', facts.architecture],
         ['Quantization', facts.quantization],
-        ['Context length', facts.context_length ? `${Number(facts.context_length).toLocaleString('en-US')} tokens` : ''],
+        ['Context length', facts.context_length ? tr('{0} tokens', uiFormatNumber(Number(facts.context_length))) : ''],
         ['Memory', fit],
       ].filter((row) => row[1]);
     }
@@ -63,9 +63,11 @@
     function estimateText(e) {
       if (!e) return '';
       const gb = (n) => `${(n / 1073741824).toFixed(1)} GB`;
-      const kv = e.kv === null ? 'conversation memory unknown' : `conversation memory ${gb(e.kv)} (${e.context.toLocaleString('en-US')} tokens x ${e.seqs} chat${e.seqs > 1 ? 's' : ''})`;
-      const verdict = { fits: 'fits', tight: 'tight, may fail with other programs open', too_big: 'does not fit: lower the context, use a smaller memory type or a smaller quantization', unknown: 'free memory unknown' }[e.status];
-      return `About ${gb(e.total)} needed: model ${gb(e.weights)}, ${kv}, margin ${gb(e.margin)}. Free: ${e.free ? gb(e.free) : 'unknown'}, so it ${verdict}.${e.overTrained ? ' The context is longer than the model was trained for.' : ''}`;
+      const kv = e.kv === null ? tr('conversation memory unknown') : trPlural('conversation memory {1} ({2} tokens × {0} chat)', e.seqs, gb(e.kv), uiFormatNumber(e.context));
+      const verdict = { fits: tr('fits'), tight: tr('tight, may fail with other programs open'), too_big: tr('does not fit: lower the context, use a smaller memory type or a smaller quantization'), unknown: tr('free memory unknown') }[e.status];
+      let out = tr('About {0} needed: model {1}, {2}, margin {3}. Free: {4}, so it {5}.', gb(e.total), gb(e.weights), kv, gb(e.margin), e.free ? gb(e.free) : tr('unknown'), verdict);
+      if (e.overTrained) out += tr(' The context is longer than the model was trained for.');
+      return out;
     }
     // @pure-end
 
@@ -77,7 +79,7 @@
       const ok = Boolean(mp.facts && mp.facts.ok) && !mp.busy;
       mpEl('mpAdd').disabled = !ok || mp.facts.kind === 'repo';
       mpEl('mpLoad').disabled = !ok;
-      mpEl('mpLoad').textContent = mp.facts && mp.facts.kind === 'repo' ? 'Download and load' : 'Load';
+      mpEl('mpLoad').textContent = mp.facts && mp.facts.kind === 'repo' ? tr('Download and load') : tr('Load');
     }
 
     function mpRender() {
@@ -87,12 +89,12 @@
       if (!facts) { box.innerHTML = ''; mpSetButtons(); return; }
       let html = '';
       if (facts.problem) {
-        html += `<div class="mp-problem" role="alert"><b>${escapeHtml(facts.problem)}</b>${facts.fix ? `<span>${escapeHtml(facts.fix)}</span>` : ''}</div>`;
+        html += `<div class="mp-problem" role="alert"><b>${escapeHtml(tr(facts.problem))}</b>${facts.fix ? `<span>${escapeHtml(tr(facts.fix))}</span>` : ''}</div>`;
       }
       if (facts.ok) {
-        html += `<div class="mp-found"><div class="mp-title">${escapeHtml(facts.title || '')}</div><dl class="mp-facts">${factRows(facts).map(([k, v]) => `<dt>${escapeHtml(k)}</dt><dd class="mono">${escapeHtml(v)}</dd>`).join('')}</dl>`;
-        html += `<p class="app-item-desc mp-mtp">${escapeHtml(mtpSummary(facts))}</p>`;
-        for (const note of facts.notes || []) html += `<p class="app-item-desc">${escapeHtml(note)}</p>`;
+        html += `<div class="mp-found"><div class="mp-title">${escapeHtml(facts.title || '')}</div><dl class="mp-facts">${factRows(facts).map(([k, v]) => `<dt>${escapeHtml(tr(k))}</dt><dd class="mono">${escapeHtml(tr(v))}</dd>`).join('')}</dl>`;
+        html += `<p class="app-item-desc mp-mtp">${escapeHtml(tr(mtpSummary(facts)))}</p>`;
+        for (const note of facts.notes || []) html += `<p class="app-item-desc">${escapeHtml(tr(note))}</p>`;
         html += '</div>';
       }
       if ((facts.candidates || []).length) {
@@ -111,9 +113,9 @@
       try {
         const res = await apiFetch('/api/studio/models/inspect', { method: 'POST', body: { path: value } });
         const data = await res.json().catch(() => ({}));
-        mp.facts = res.ok ? data : { ok: false, kind: 'not_a_model', problem: data.error?.message || 'The model could not be checked.', fix: 'Try again, or restart fLLM if this keeps happening.' };
+        mp.facts = res.ok ? data : { ok: false, kind: 'not_a_model', problem: data.error?.message || tr('The model could not be checked.'), fix: tr('Try again, or restart fLLM if this keeps happening.') };
       } catch (e) {
-        mp.facts = { ok: false, kind: 'not_a_model', problem: `The model could not be checked: ${e.message}`, fix: 'The server may be restarting. Try again in a moment.' };
+        mp.facts = { ok: false, kind: 'not_a_model', problem: tr('The model could not be checked: {0}', e.message), fix: tr('The server may be restarting. Try again in a moment.') };
       }
       mp.busy = false;
       mpRender();
@@ -129,13 +131,13 @@
         if (!res.ok) { list.innerHTML = `<p class="app-item-desc">${escapeHtml(data.error?.message || tr('The folder could not be read.'))}</p>`; return; }
         mp.dir = data.path;
         const roots = (data.roots || []).map((r) => `<button type="button" class="btn btn-xs btn-ghost" data-mp-dir="${escapeHtml(r.path)}">${escapeHtml(r.label)}</button>`).join('');
-        const up = data.parent ? `<button type="button" class="mp-entry" data-mp-dir="${escapeHtml(data.parent)}"><span aria-hidden="true">..</span><span>Up one folder</span></button>` : '';
+        const up = data.parent ? `<button type="button" class="mp-entry" data-mp-dir="${escapeHtml(data.parent)}"><span aria-hidden="true">..</span><span>${escapeHtml(tr('Up one folder'))}</span></button>` : '';
         const rows = (data.entries || []).map((e) => e.kind === 'folder'
-          ? `<button type="button" class="mp-entry" data-mp-dir="${escapeHtml(e.path)}"><span aria-hidden="true">/</span><span class="mp-name">${escapeHtml(e.name)}</span>${e.model_folder ? '<span class="quant-chip">model folder</span>' : ''}</button>`
+          ? `<button type="button" class="mp-entry" data-mp-dir="${escapeHtml(e.path)}"><span aria-hidden="true">/</span><span class="mp-name">${escapeHtml(e.name)}</span>${e.model_folder ? `<span class="quant-chip">${escapeHtml(tr('model folder'))}</span>` : ''}</button>`
           : `<button type="button" class="mp-entry" data-mp-pick="${escapeHtml(e.path)}"><span aria-hidden="true">&middot;</span><span class="mp-name">${escapeHtml(e.name)}</span><span class="app-item-desc">${escapeHtml(e.format)}, ${escapeHtml(formatBytes(e.size_bytes))}</span></button>`).join('');
         list.innerHTML = `<div class="mp-roots">${roots}</div><div class="mp-here mono" title="${escapeHtml(data.path)}">${escapeHtml(data.path)}</div>`
-          + `<div class="mp-entries">${up}${rows || '<p class="app-item-desc">No folders or model files here.</p>'}${data.truncated ? '<p class="app-item-desc">Only the first entries are shown.</p>' : ''}</div>`
-          + '<button type="button" class="btn btn-sm btn-secondary" id="mpUseFolder">Use this folder</button>';
+          + `<div class="mp-entries">${up}${rows || `<p class="app-item-desc">${escapeHtml(tr('No folders or model files here.'))}</p>`}${data.truncated ? `<p class="app-item-desc">${escapeHtml(tr('Only the first entries are shown.'))}</p>` : ''}</div>`
+          + '<button type="button" class="btn btn-sm btn-secondary" id="mpUseFolder">' + tr('Use this folder') + '</button>';
       } catch (e) {
         list.innerHTML = `<p class="app-item-desc">${escapeHtml(tr('The folder could not be read: {0}', e.message))}</p>`;
       }
@@ -189,7 +191,7 @@
     async function mpAddCurrent(quiet) {
       const res = await apiFetch('/api/studio/models/local', { method: 'POST', body: { path: mp.facts.path } });
       const d = await res.json().catch(() => ({}));
-      if (!res.ok) { if (!quiet) toast(d.error?.message || 'The model could not be added.'); return null; }
+      if (!res.ok) { if (!quiet) toast(d.error?.message || tr('The model could not be added.')); return null; }
       if (!quiet) toast(tr('Model added'));
       refreshHub();
       return d.added && d.added[0];

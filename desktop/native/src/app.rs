@@ -3423,7 +3423,7 @@ impl App {
                         *slot = Some((
                             String::new(),
                             TOOL_WEB_FAILED.to_string(),
-                            crate::memory::ToolCard { label: "Web".into(), status: "error".into(), change: None, undone: false, quiet: false },
+                            crate::memory::ToolCard { label: "Web".into(), label_key: None, label_values: Vec::new(), detail_key: None, detail_count: None, detail_values: Vec::new(), status: "error".into(), change: None, undone: false, quiet: false },
                         ));
                     }
                 }
@@ -7602,13 +7602,12 @@ impl App {
         let Some(ask) = self.schedule_asks.remove(at) else {
             return Task::none();
         };
-        let card = crate::memory::ToolCard {
-            label: tools::label("schedule", &ask.args, saved),
-            status: if saved { "done".into() } else { "error".into() },
-            change: None,
-            undone: false,
-            quiet: false,
-        };
+        let card = crate::memory::ToolCard::parts(
+            tools::label("schedule", &ask.args, saved),
+            if saved { "done" } else { "error" },
+            None,
+            false,
+        );
         if let Some(entry) = self.tool_hold.get_mut(ask.slot) {
             *entry = Some((ask.call_id, text, card));
         }
@@ -7675,7 +7674,7 @@ impl App {
         for (index, (id, name, raw_args)) in jobs.into_iter().enumerate() {
             if (name == "schedule" && !flags.schedule) || (name == "skill" && !flags.skills) {
                 // this chat did not offer the tool (a private or temporary chat, a small model)
-                let card = crate::memory::ToolCard { label: name.clone(), status: "error".into(), change: None, undone: false, quiet: false };
+                let card = crate::memory::ToolCard { label: name.clone(), label_key: None, label_values: Vec::new(), detail_key: None, detail_count: None, detail_values: Vec::new(), status: "error".into(), change: None, undone: false, quiet: false };
                 self.tool_hold.push(Some((id, format!("Error: unknown tool '{name}'."), card)));
                 continue;
             }
@@ -7685,7 +7684,7 @@ impl App {
                 let args = tools::parse_args(&raw_args).unwrap_or(serde_json::json!({}));
                 let problem = tools::schedule_check(&args);
                 if !problem.is_empty() {
-                    let card = crate::memory::ToolCard { label: tools::label("schedule", &args, false), status: "error".into(), change: None, undone: false, quiet: false };
+                    let card = crate::memory::ToolCard::parts(tools::label("schedule", &args, false), "error", None, false);
                     self.tool_hold.push(Some((id, format!("Error: {problem}"), card)));
                 } else {
                     self.schedule_serial += 1;
@@ -7723,13 +7722,10 @@ impl App {
                         self.save();
                     }
                 }
-                let card = crate::memory::ToolCard {
-                    label: outcome.card.label,
-                    status: outcome.card.status.to_string(),
-                    change: outcome.card.change,
-                    undone: false,
-                    quiet: outcome.card.quiet,
-                };
+                let mut card = crate::memory::ToolCard::parts(outcome.card.label.clone(), outcome.card.status, outcome.card.change.clone(), outcome.card.quiet);
+                card.detail_key = outcome.card.detail_key.clone();
+                card.detail_count = outcome.card.detail_count;
+                card.detail_values = outcome.card.detail_values.clone();
                 self.tool_hold.push(Some((id, outcome.text, card)));
             } else {
                 self.tool_hold.push(None);
@@ -7757,13 +7753,10 @@ impl App {
                 for (index, id, name, raw_args) in jobs {
                     let outcome = tools::run(&name, &raw_args, &mut env, &fetcher).await;
                     skills_changed |= name == "skill" && outcome.card.status == "done";
-                    let card = crate::memory::ToolCard {
-                        label: outcome.card.label,
-                        status: outcome.card.status.to_string(),
-                        change: outcome.card.change,
-                        undone: false,
-                        quiet: outcome.card.quiet,
-                    };
+                    let mut card = crate::memory::ToolCard::parts(outcome.card.label.clone(), outcome.card.status, outcome.card.change.clone(), outcome.card.quiet);
+                    card.detail_key = outcome.card.detail_key.clone();
+                    card.detail_count = outcome.card.detail_count;
+                    card.detail_values = outcome.card.detail_values.clone();
                     results.push((index, id, outcome.text, card));
                 }
                 ToolRoundResult { results, budget_left: env.budget.left, sources: env.sources, skills_changed }
@@ -9533,10 +9526,8 @@ impl App {
         let count = self.palette_rows.len();
         let count_text = if count == 0 {
             crate::i18n::tr("No results", &[])
-        } else if count == 1 {
-            crate::i18n::tr("{0} result", &[count.to_string()])
         } else {
-            crate::i18n::tr("{0} results", &[count.to_string()])
+            crate::i18n::tr_plural("{0} result", count as i64, &[])
         };
         body.push(
             row![
@@ -12624,7 +12615,7 @@ impl App {
                 }
                 for (ci, card) in m.tool_cards.iter().enumerate() {
                     let mut line = row![
-                        text(card.label.clone()).size(12).color(if card.status == "error" { t.danger } else { t.muted }),
+                        text(card.drawn_label()).size(12).color(if card.status == "error" { t.danger } else { t.muted }),
                     ]
                     .spacing(8)
                     .align_y(Alignment::Center);
@@ -13793,7 +13784,7 @@ mod tests {
         assert_eq!(tool_answers(&app), [("c1".to_string(), DECLINED.to_string())]);
         assert!(app.live.is_some() && app.schedule_asks.is_empty());
         let card = &app.messages.iter().find(|m| !m.tool_cards.is_empty()).expect("the card").tool_cards[0];
-        assert!(card.label.starts_with("Scheduling") && card.status == "error", "a declined task is not shown as scheduled: {card:?}");
+        assert!(card.drawn_label().starts_with("Setting up a schedule") && card.status == "error", "a declined task is not shown as scheduled: {card:?}");
     }
 
     #[test]
@@ -13820,7 +13811,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         for user_first in [false, true] {
             let mut app = after_calls(dir.path(), "remind me every day", &[("w", "web_search", r#"{"query":"tea"}"#), ("c", "schedule", TEA)]);
-            let card = crate::memory::ToolCard { label: "Web".into(), status: "done".into(), change: None, undone: false, quiet: false };
+            let card = crate::memory::ToolCard { label: "Web".into(), label_key: None, label_values: Vec::new(), detail_key: None, detail_count: None, detail_values: Vec::new(), status: "done".into(), change: None, undone: false, quiet: false };
             let web = Message::ToolRound(ToolRoundResult {
                 results: vec![(0, "w".into(), "found".into(), card)], budget_left: 1000, sources: Vec::new(), skills_changed: false,
             });

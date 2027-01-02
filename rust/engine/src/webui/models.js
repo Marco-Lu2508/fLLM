@@ -7,7 +7,7 @@
 
     /** One line about the computer: processor, graphics cards and the memory a model can use. */
     function describeComputer(hw, hub) {
-      if (!hw && state.hardwareError) return `The hardware could not be read: ${state.hardwareError}`;
+      if (!hw && state.hardwareError) return tr('The hardware could not be read: {0}', state.hardwareError);
       const devices = hw?.devices || [];
       const names = [];
       for (const d of devices.filter((x) => x.backend === 'cpu')) names.unshift(d.name);
@@ -17,7 +17,8 @@
         if (!names.includes(label)) names.push(label);
       }
       const usable = Number(hub?.available_memory_bytes || 0);
-      return `${names.join(' · ') || 'Unknown processor'} · ${usable ? `${formatBytes(usable)} usable for a model` : 'memory unknown'}`;
+      const tail = usable ? tr('{0} usable for a model', formatBytes(usable)) : tr('memory unknown');
+      return `${names.join(' · ') || tr('Unknown processor')} · ${tail}`;
     }
 
 
@@ -62,7 +63,7 @@
       $('modelDropdownMoreHead').style.display = rows.length ? '' : 'none';
       $('modelDropdownMore').style.display = rows.length ? '' : 'none';
       $('modelDropdownMore').innerHTML = rows.slice(0, 12).map((r) => `
-        <button class="nav-item" data-menu-load="${escapeHtml(r.ref)}" data-label="${escapeHtml(r.name)}" data-key="${escapeHtml(r.key)}" title="" + tr("Restart the server with this model") + ">
+        <button class="nav-item" data-menu-load="${escapeHtml(r.ref)}" data-label="${escapeHtml(r.name)}" data-key="${escapeHtml(r.key)}" title="${escapeHtml(tr('Restart the server with this model'))}">
           <span class="mono" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;">${escapeHtml(r.name)}</span>
           <span class="quant-chip" style="margin-left:auto;">${formatBytes(r.size)}</span>
         </button>`).join('');
@@ -79,7 +80,7 @@
       const free = Number(state.modelsHub?.available_memory_bytes || 0);
       if (!bytes || !free) return '';
       const ok = bytes * 1.15 < free;
-      return `<span class="fit ${ok ? 'fit-ok' : 'fit-no'}" title="${ok ? tr("Should fit into the memory that is free") : tr("May not fit into the memory that is free")}">${ok ? tr("fits in memory") : 'may not fit'}</span>`;
+      return `<span class="fit ${ok ? 'fit-ok' : 'fit-no'}" title="${escapeHtml(ok ? tr("Should fit into the memory that is free") : tr("May not fit into the memory that is free"))}">${ok ? tr("fits in memory") : tr("may not fit")}</span>`;
     }
 
     function renderRecommended(hub) {
@@ -90,29 +91,30 @@
         return v ? { ...e, recommended_quant: v.quant, estimated_bytes: v.estimated_bytes } : e;
       });
       $('recommendedCards').innerHTML = picks.length ? `
-        <p class="app-item-desc" style="margin-top:12px;">Models that run well here:</p>
+        <p class="app-item-desc" style="margin-top:12px;">${escapeHtml(tr("Models that run well here:"))}</p>
         ${picks.map((entry) => `
         <div class="catalog-row">
           <div class="catalog-name">
             <strong>${escapeHtml(entry.display_name)}</strong>
-            <span class="quant-chip">${escapeHtml(entry.recommended_quant)}</span>${entry.vision ? '<span class="quant-chip">' + 'vision' + '</span>' : ''}
-            ${entry.installed ? '<span class="quant-chip">' + tr("on this computer") + '</span>' : `<small class="mono">about ${(Number(entry.estimated_bytes || 0) / 1073741824).toFixed(1)} GB</small>`}
+            <span class="quant-chip">${escapeHtml(entry.recommended_quant)}</span>${entry.vision ? '<span class="quant-chip">' + tr("vision") + '</span>' : ''}
+            ${entry.installed ? '<span class="quant-chip">' + tr("on this computer") + '</span>' : `<small class="mono">${escapeHtml(tr('about {0} GB', (Number(entry.estimated_bytes || 0) / 1073741824).toFixed(1)))}</small>`}
           </div>
           <div class="app-item-actions">
             ${entry.installed
-              ? `<button class="btn btn-sm btn-primary" data-load="${escapeHtml(entry.installed.ref)}" data-label="${escapeHtml(entry.display_name)}" data-key="${escapeHtml(baseName(entry.installed.path))}">Load</button>`
-              : `<button class="btn btn-sm btn-primary" data-download="${escapeHtml(entry.id)}" data-quant="${escapeHtml(entry.recommended_quant)}" data-then-load="1">Download and start</button>`}
+              ? `<button class="btn btn-sm btn-primary" data-load="${escapeHtml(entry.installed.ref)}" data-label="${escapeHtml(entry.display_name)}" data-key="${escapeHtml(baseName(entry.installed.path))}">${escapeHtml(tr("Load"))}</button>`
+              : `<button class="btn btn-sm btn-primary" data-download="${escapeHtml(entry.id)}" data-quant="${escapeHtml(entry.recommended_quant)}" data-then-load="1">${escapeHtml(tr("Download and start"))}</button>`}
           </div>
         </div>`).join('')}` : '';
     }
 
     function renderHub() {
       const hub = state.modelsHub || {};
-      $('computerSummary').textContent = describeComputer(state.hardware, hub);
+      $('computerSummary').textContent = tr(describeComputer(state.hardware, hub));
       renderRecommended(hub);
       const m = state.status?.model || hub.loaded || {};
       const lo = m.load_options || {};
-      const shownOptions = lo.device ? `device: ${lo.device} · GPU layers: ${lo.gpu_layers} · threads: ${lo.threads} · conversation memory: ${lo.kv_cache_type} · chats at once: ${m.max_sequences || lo.max_seqs}${lo.speculative && lo.speculative !== 'auto' ? ` · speculative decoding: ${lo.speculative}` : ''}` : '';
+      let shownOptions = lo.device ? tr('device: {0} · GPU layers: {1} · threads: {2} · conversation memory: {3} · chats at once: {4}', String(lo.device), String(lo.gpu_layers), String(lo.threads), String(lo.kv_cache_type), String(m.max_sequences || lo.max_seqs)) : '';
+      if (shownOptions && lo.speculative && lo.speculative !== 'auto') shownOptions = tr('{0} · speculative decoding: {1}', shownOptions, String(lo.speculative));
       $('loadedModelHubItem').innerHTML = `
         <div class="app-card-item">
           <div class="app-item-info">
@@ -122,7 +124,7 @@
           </div>
           <div class="app-item-actions">
             <button class="btn btn-sm btn-primary" data-use-model="1">` + tr("Chat") + `</button>
-            <button class="btn btn-sm btn-outline" data-unload="1" title="" + tr("Stops the model and frees its memory") + ">` + tr("Unload") + `</button>
+            <button class="btn btn-sm btn-outline" data-unload="1" title="${escapeHtml(tr('Stops the model and frees its memory'))}">` + tr("Unload") + `</button>
           </div>
         </div>`;
 
@@ -134,8 +136,8 @@
             <div class="app-item-desc mono">${formatBytes(l.size_bytes)} · ${escapeHtml(l.path)}</div>
           </div>
           <div class="app-item-actions">
-            <button class="btn btn-sm btn-secondary" data-load="${escapeHtml(l.path)}" data-label="${escapeHtml(l.name)}" data-key="${escapeHtml(l.name)}">Load</button>
-            <button class="btn btn-sm btn-ghost" data-del-local="${escapeHtml(l.path)}" title="" + tr("Takes it off this list; the file stays on disk") + ">Remove</button>
+            <button class="btn btn-sm btn-secondary" data-load="${escapeHtml(l.path)}" data-label="${escapeHtml(l.name)}" data-key="${escapeHtml(l.name)}">${escapeHtml(tr("Load"))}</button>
+            <button class="btn btn-sm btn-ghost" data-del-local="${escapeHtml(l.path)}" title="${escapeHtml(tr('Takes it off this list; the file stays on disk'))}"></button>
           </div>
         </div>`).join('');
       const cachedHtml = local + (cached.length ? cached.map((c) => `
@@ -145,8 +147,8 @@
             <div class="app-item-desc mono">${formatBytes(c.size_bytes)} · ${escapeHtml(c.path)}</div>
           </div>
           <div class="app-item-actions">
-            <button class="btn btn-sm btn-secondary" data-load="${escapeHtml(c.name)}" data-key="${escapeHtml(baseName(c.path))}" title="" + tr("Restart the server with this model") + ">Load</button>
-            <button class="btn btn-sm btn-ghost" data-del-cache="${escapeHtml(c.name)}">Delete</button>
+            <button class="btn btn-sm btn-secondary" data-load="${escapeHtml(c.name)}" data-key="${escapeHtml(baseName(c.path))}" title="${escapeHtml(tr('Restart the server with this model'))}">${escapeHtml(tr("Load"))}</button>
+            <button class="btn btn-sm btn-ghost" data-del-cache="${escapeHtml(c.name)}">${escapeHtml(tr("Delete"))}</button>
           </div>
         </div>`).join('') : '');
 
@@ -157,11 +159,11 @@
             <div class="app-item-desc mono">${formatBytes(f.size_bytes)} · ${escapeHtml(f.path)}</div>
           </div>
           <div class="app-item-actions">
-            <button class="btn btn-sm btn-secondary" data-load="${escapeHtml(f.path)}" data-label="${escapeHtml(f.name)}" data-key="${escapeHtml(f.name)}">Load</button>
-            <button class="btn btn-sm btn-ghost" data-add-found="${escapeHtml(f.path)}" title="" + tr("Keeps it in this list; the file stays where it is") + ">Add to my models</button>
+            <button class="btn btn-sm btn-secondary" data-load="${escapeHtml(f.path)}" data-label="${escapeHtml(f.name)}" data-key="${escapeHtml(f.name)}">${escapeHtml(tr("Load"))}</button>
+            <button class="btn btn-sm btn-ghost" data-add-found="${escapeHtml(f.path)}" title="${escapeHtml(tr('Keeps it in this list; the file stays where it is'))}"></button>
           </div>
         </div>`).join('');
-      const foundBlock = found ? `<p class="app-item-desc" style="margin-top:12px;">Found on this computer (the files stay where they are):</p>${found}` : '';
+      const foundBlock = found ? `<p class="app-item-desc" style="margin-top:12px;">${escapeHtml(tr("Found on this computer (the files stay where they are):"))}</p>${found}` : '';
       $('cachedModelsHubList').innerHTML = (cachedHtml || foundBlock) ? `${cachedHtml}${foundBlock}` : '<p class="app-item-desc">' + tr("No models on this computer yet. Download one below or add a file you already have.") + '</p>';
 
       const q = ($('hubSearchInput').value || '').toLowerCase().trim();
@@ -175,17 +177,17 @@
         <div class="catalog-row">
           <div class="catalog-name">
             <strong>${escapeHtml(entry.display_name)}</strong>
-            <span class="quant-chip">${escapeHtml(entry.architecture)}</span>${entry.vision ? '<span class="quant-chip">' + 'vision' + '</span>' : ''}
-            ${entry.installed ? '<span class="quant-chip">' + tr("on this computer") + '</span>' : `<small class="mono">${escapeHtml(entry.recommended_quant)}, about ${(Number(entry.estimated_bytes || 0) / 1073741824).toFixed(1)} GB ${fitBadge(entry.estimated_bytes)}</small>`}
+            <span class="quant-chip">${escapeHtml(entry.architecture)}</span>${entry.vision ? '<span class="quant-chip">' + tr("vision") + '</span>' : ''}
+            ${entry.installed ? '<span class="quant-chip">' + tr("on this computer") + '</span>' : `<small class="mono">${escapeHtml(entry.recommended_quant)}, ${escapeHtml(tr('about {0} GB', (Number(entry.estimated_bytes || 0) / 1073741824).toFixed(1)))} ${fitBadge(entry.estimated_bytes)}</small>`}
           </div>
           <div class="app-item-actions">
-            <button class="btn btn-sm btn-outline" data-inspect="${escapeHtml(entry.default_repo || entry.gguf_repo || '')}">Files</button>
+            <button class="btn btn-sm btn-outline" data-inspect="${escapeHtml(entry.default_repo || entry.gguf_repo || '')}">${escapeHtml(tr("Files"))}</button>
             ${entry.installed
-              ? `<button class="btn btn-sm btn-secondary" data-load="${escapeHtml(entry.installed.ref)}" data-label="${escapeHtml(entry.display_name)}" data-key="${escapeHtml(baseName(entry.installed.path))}">Load</button>`
-              : `<button class="btn btn-sm btn-ghost" data-download="${escapeHtml(entry.id)}" data-quant="${escapeHtml(entry.recommended_quant)}">Download</button>
-            <button class="btn btn-sm btn-secondary" data-download="${escapeHtml(entry.id)}" data-quant="${escapeHtml(entry.recommended_quant)}" data-then-load="1">Download and load</button>`}
+              ? `<button class="btn btn-sm btn-secondary" data-load="${escapeHtml(entry.installed.ref)}" data-label="${escapeHtml(entry.display_name)}" data-key="${escapeHtml(baseName(entry.installed.path))}">${escapeHtml(tr("Load"))}</button>`
+              : `<button class="btn btn-sm btn-ghost" data-download="${escapeHtml(entry.id)}" data-quant="${escapeHtml(entry.recommended_quant)}">${escapeHtml(tr("Download"))}</button>
+            <button class="btn btn-sm btn-secondary" data-download="${escapeHtml(entry.id)}" data-quant="${escapeHtml(entry.recommended_quant)}" data-then-load="1">${escapeHtml(tr("Download and load"))}</button>`}
           </div>
-        </div>`).join('') + (tooLarge ? `<p class="app-item-desc" style="margin-top:10px;"><button class="btn btn-sm btn-ghost" data-toggle-large="1">${state.showLarge ? tr("Hide") : tr("Show")} ${tooLarge} models that are too large for this computer</button></p>` : '');
+        </div>`).join('') + (tooLarge ? `<p class="app-item-desc" style="margin-top:10px;"><button class="btn btn-sm btn-ghost" data-toggle-large="1">${escapeHtml(state.showLarge ? tr('Hide {0} models that are too large for this computer', tooLarge) : tr('Show {0} models that are too large for this computer', tooLarge))}</button></p>` : '');
     }
 
     // ---- search and files -------------------------------------------------------------------------
@@ -204,12 +206,12 @@
       box.innerHTML = '<div class="app-item-desc">' + tr("Searching Hugging Face ...") + '</div>';
       const res = await apiFetch(`/api/studio/models/search?q=${encodeURIComponent(text)}`);
       const data = await res.json().catch(() => ({}));
-      if (!res.ok) { box.innerHTML = `<div class="msg-error">${escapeHtml(data.error?.message || 'The search failed.')}</div>`; return; }
+      if (!res.ok) { box.innerHTML = `<div class="msg-error">${escapeHtml(data.error?.message || tr('The search failed.'))}</div>`; return; }
       const found = data.results || [];
       box.innerHTML = found.length ? `<div class="result-list">${found.map((r) => `
         <div class="catalog-row">
-          <div class="catalog-name"><strong class="mono">${escapeHtml(r.id)}</strong><small>${nf(r.downloads)} downloads · ${nf(r.likes)} likes</small></div>
-          <div class="app-item-actions"><button class="btn btn-sm btn-secondary" data-inspect="${escapeHtml(r.id)}">Files</button></div>
+          <div class="catalog-name"><strong class="mono">${escapeHtml(r.id)}</strong><small>${escapeHtml(tr('{0} downloads · {1} likes', nf(r.downloads), nf(r.likes)))}</small></div>
+          <div class="app-item-actions"><button class="btn btn-sm btn-secondary" data-inspect="${escapeHtml(r.id)}">${escapeHtml(tr("Files"))}</button></div>
         </div>`).join('')}</div>` : '<div class="app-item-desc">' + tr("Nothing found. Try other words.") + '</div>';
     }
 
@@ -220,20 +222,20 @@
       box.innerHTML = `<div class="app-item-desc">${escapeHtml(tr('Reading the files of {0} ...', repo))}</div>`;
       const res = await apiFetch(`/api/studio/hf-files?repo=${encodeURIComponent(repo)}`);
       const data = await res.json().catch(() => ({}));
-      if (!res.ok) { box.innerHTML = `<div class="msg-error">${escapeHtml(data.error?.message || 'The repository could not be read.')}</div>`; return; }
+      if (!res.ok) { box.innerHTML = `<div class="msg-error">${escapeHtml(data.error?.message || tr('The repository could not be read.'))}</div>`; return; }
       const files = data.gguf_files || [];
-      const fitMark = (fits) => (fits === true ? '<span class="fit fit-ok" title="" + tr("Should fit into the memory that is free") + ">' + tr("fits in memory") + '</span>'
-        : fits === false ? '<span class="fit fit-no" title="" + tr("May not fit into the memory that is free") + ">' + tr("may not fit") + '</span>' : '');
+      const fitMark = (fits) => (fits === true ? '<span class="fit fit-ok" title="' + escapeHtml(tr("Should fit into the memory that is free")) + '">' + tr("fits in memory") + '</span>'
+        : fits === false ? '<span class="fit fit-no" title="' + escapeHtml(tr("May not fit into the memory that is free")) + '">' + tr("may not fit") + '</span>' : '');
       box.innerHTML = (files.length ? `
-        <div class="app-item-desc" id="hfCard" style="margin-bottom:10px;white-space:pre-wrap;">Reading the model card ...</div>
-        <div class="table-scroll"><table class="app-table"><thead><tr><th>${escapeHtml(repo)}</th><th>Quality</th><th>Size</th><th></th></tr></thead><tbody>
+        <div class="app-item-desc" id="hfCard" style="margin-bottom:10px;white-space:pre-wrap;">${escapeHtml(tr("Reading the model card ..."))}</div>
+        <div class="table-scroll"><table class="app-table"><thead><tr><th>${escapeHtml(repo)}</th><th>${escapeHtml(tr("Quality"))}</th><th>${escapeHtml(tr("Size"))}</th><th></th></tr></thead><tbody>
           ${files.map((f) => `<tr>
             <td class="mono">${escapeHtml(f.filename)} ${fitMark(f.fits)}</td>
             <td class="mono">${f.quant ? `<span class="quant-chip">${escapeHtml(f.quant)}</span>` : ''}</td>
             <td class="mono tabular">${formatBytes(f.size_bytes)}</td>
             <td class="nowrap">
-              <button class="btn btn-xs btn-secondary" data-download="hf://${escapeHtml(repo)}/${escapeHtml(f.filename)}">Download</button>
-              <button class="btn btn-xs btn-primary" data-download="hf://${escapeHtml(repo)}/${escapeHtml(f.filename)}" data-then-load="1">Download and load</button>
+              <button class="btn btn-xs btn-secondary" data-download="hf://${escapeHtml(repo)}/${escapeHtml(f.filename)}">${escapeHtml(tr("Download"))}</button>
+              <button class="btn btn-xs btn-primary" data-download="hf://${escapeHtml(repo)}/${escapeHtml(f.filename)}" data-then-load="1">${escapeHtml(tr("Download and load"))}</button>
             </td></tr>`).join('')}
         </tbody></table></div>` : '<div class="app-item-desc">' + tr("This repository has no GGUF files.") + '</div>');
       if (files.length) {
@@ -263,19 +265,20 @@
     function renderDownloads() {
       const list = state.downloads || [];
       $('downloadsCard').style.display = list.length ? '' : 'none';
-      const label = { queued: 'Waiting', running: 'Downloading', paused: 'Paused', failed: 'Failed', done: 'Done' };
+      const label = { queued: tr('Waiting'), running: tr('Downloading'), paused: tr('Paused'), failed: tr('Failed'), done: tr('Done') };
       $('downloadList').innerHTML = list.map((d) => {
         const pct = d.total ? Math.min(100, (d.written / d.total) * 100) : 0;
         const running = d.state === 'running';
+        const eta = d.eta_seconds ? tr(' · about {0} left', fmtDuration(d.eta_seconds)) : '';
         const detail = running && d.file
-          ? `${d.total ? `${pct.toFixed(0)}% · ` : ''}${formatBytes(d.written)}${d.total ? ` of ${formatBytes(d.total)}` : ''} · ${Number(d.mb_per_s || 0).toFixed(1)} MB/s${d.eta_seconds ? ` · about ${fmtDuration(d.eta_seconds)} left` : ''}`
-          : running ? (d.attempt > 1 ? `Connection lost, continuing (attempt ${d.attempt} of ${d.max_attempts}) ...` : 'Starting ...')
+          ? (d.total ? tr('{0}% · {1} of {2} · {3} MB/s', uiFormatNumber(Math.round(pct)), formatBytes(d.written), formatBytes(d.total), uiFormatNumber(Number(d.mb_per_s || 0))) : `${formatBytes(d.written)} · ${uiFormatNumber(Number(d.mb_per_s || 0))} MB/s`) + eta
+          : running ? (d.attempt > 1 ? tr('Connection lost, continuing (attempt {0} of {1}) ...', uiFormatNumber(Number(d.attempt)), uiFormatNumber(Number(d.max_attempts || 0))) : tr('Starting ...'))
           : d.state === 'failed' ? d.error : '';
         const buttons = [];
-        if (d.state === 'running' || d.state === 'queued') buttons.push(['pause', 'Pause']);
-        if (d.state === 'paused') buttons.push(['resume', 'Resume']);
-        if (d.state === 'failed') buttons.push(['resume', 'Try again']);
-        buttons.push(d.state === 'done' || d.state === 'failed' ? ['clear', 'Remove from list'] : ['cancel', 'Cancel']);
+        if (d.state === 'running' || d.state === 'queued') buttons.push(['pause', tr('Pause')]);
+        if (d.state === 'paused') buttons.push(['resume', tr('Resume')]);
+        if (d.state === 'failed') buttons.push(['resume', tr('Try again')]);
+        buttons.push(d.state === 'done' || d.state === 'failed' ? ['clear', tr('Remove from list')] : ['cancel', tr('Cancel')]);
         return `<div class="app-card-item column">
           <div style="display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap;width:100%;">
             <div class="app-item-info"><div class="app-item-title mono">${escapeHtml(d.model)}${d.quant ? ` <span class="quant-chip">${escapeHtml(d.quant)}</span>` : ''}</div>
@@ -311,7 +314,7 @@
     async function downloadModel(spec, quant, thenLoad) {
       const res = await apiFetch('/api/studio/models/pull', { method: 'POST', body: { model: spec, quant: quant || '' } });
       const started = await res.json().catch(() => ({}));
-      if (!res.ok) { toast(started.error?.message || 'The download could not be started.'); return false; }
+      if (!res.ok) { toast(started.error?.message || tr('The download could not be started.')); return false; }
       toast(tr('Added to the downloads'));
       await fetchDownloads().catch(() => {});
       renderDownloads();
@@ -322,7 +325,7 @@
         await sleep(900);
         const entry = (await fetchDownloads().catch(() => state.downloads)).find((d) => d.id === started.id);
         if (!entry) return false; // cancelled
-        if (entry.state === 'failed') { toast(entry.error || 'The download failed.'); return false; }
+        if (entry.state === 'failed') { toast(entry.error || tr('The download failed.')); return false; }
         if (entry.state === 'done') { await refreshHub(); await loadModel(entry.reference || spec, spec, baseName(entry.model_path)); return true; }
       }
     }
@@ -414,7 +417,7 @@
             if (sawDown || done(d) || d.setup_error) { location.reload(); return; }
           }
         } catch { sawDown = true; }
-        $('switchText').textContent = sawDown ? waiting : 'Stopping the old server ...';
+        $('switchText').textContent = sawDown ? waiting : tr('Stopping the old server ...');
       }
       $('switchTitle').textContent = tr("The server did not come back");
       $('switchText').textContent = tr("Check the terminal where fLLM runs. If it stopped, start it again, then reload this page.");
@@ -439,9 +442,9 @@
       mtpOption.disabled = false;
       mtpOption.textContent = tr("Multi-token prediction (models with built-in heads)");
       if (!facts || !facts.ok) { box.style.display = 'none'; box.innerHTML = ''; return; }
-      const rows = factRows(facts).map(([k, v]) => `<dt>${escapeHtml(k)}</dt><dd class="mono">${escapeHtml(v)}</dd>`).join('');
+      const rows = factRows(facts).map(([k, v]) => `<dt>${escapeHtml(tr(k))}</dt><dd class="mono">${escapeHtml(tr(v))}</dd>`).join('');
       const usable = facts.mtp === true && !facts.speculation_blocked;
-      box.innerHTML = `<dl class="mp-facts">${rows}</dl><p class="app-item-desc mp-mtp">${escapeHtml(mtpSummary(facts))}</p>`
+      box.innerHTML = `<dl class="mp-facts">${rows}</dl><p class="app-item-desc mp-mtp">${escapeHtml(tr(mtpSummary(facts)))}</p>`
         + (usable ? '<button type="button" class="btn btn-sm btn-secondary" id="btnUseMtp">' + tr("Use the prediction heads") + '</button>' : '');
       box.style.display = '';
       if (facts.mtp === false || facts.speculation_blocked) {
@@ -497,7 +500,7 @@
               $('autoTuneReason').style.display = '';
             }
           } catch (err) {
-            toast(err.message || 'Auto-tune failed.');
+            toast(err.message || tr('Auto-tune failed.'));
           } finally {
             $('btnAutoTuneLoad').disabled = false;
           }
@@ -526,7 +529,7 @@
           $('loadOptionsOk').disabled = false;
           $('loadOptionsOk').textContent = tr("Load");
           if (res.ok) break;
-          $('loadOptionsError').textContent = data.error?.message || 'The model could not be loaded.';
+          $('loadOptionsError').textContent = data.error?.message || tr('The model could not be loaded.');
           $('loadOptionsError').style.display = '';
         }
       } finally {
@@ -537,7 +540,7 @@
       $('switchTitle').textContent = tr("Switching model");
       $('switchText').textContent = tr("The server restarts with the new model ...");
       $('switchOverlay').classList.add('open');
-      await waitForRestart((d) => d.model?.name !== before, 'Loading the model ...');
+      await waitForRestart((d) => d.model?.name !== before, tr('Loading the model ...'));
     }
 
     /**
@@ -555,10 +558,10 @@
       if (!res.ok) {
         sessionStorage.removeItem('fllm.pendingSend');
         $('switchOverlay').classList.remove('open');
-        toast((await res.json().catch(() => ({}))).error?.message || 'The model could not be loaded.');
+        toast((await res.json().catch(() => ({}))).error?.message || tr('The model could not be loaded.'));
         return false;
       }
-      await waitForRestart((d) => !d.setup, 'Loading the model ...');
+      await waitForRestart((d) => !d.setup, tr('Loading the model ...'));
       return true;
     }
     window.fllmLoadLastModelFor = loadLastModelFor;
@@ -571,22 +574,22 @@
       const res = await apiFetch('/api/studio/models/load', { method: 'POST', body: { model: reference } });
       if (!res.ok) {
         $('switchOverlay').classList.remove('open');
-        toast((await res.json().catch(() => ({}))).error?.message || 'The model could not be loaded.');
+        toast((await res.json().catch(() => ({}))).error?.message || tr('The model could not be loaded.'));
         return false;
       }
-      await waitForRestart((d) => !d.setup, 'Loading the model ...');
+      await waitForRestart((d) => !d.setup, tr('Loading the model ...'));
       return true;
     };
 
     async function unloadModel() {
-      const ok = await askDialog({ title: 'Unload the model?', text: 'The model is removed from memory. You can load it again from Models.', ok: 'Unload' });
+      const ok = await askDialog({ title: tr('Unload the model?'), text: tr('The model is removed from memory. You can load it again from Models.'), ok: tr('Unload') });
       if (!ok) return;
       const res = await apiFetch('/api/studio/models/unload', { method: 'POST' });
-      if (!res.ok) { toast((await res.json().catch(() => ({}))).error?.message || 'The model could not be unloaded.'); return; }
+      if (!res.ok) { toast((await res.json().catch(() => ({}))).error?.message || tr('The model could not be unloaded.')); return; }
       $('switchTitle').textContent = tr("Unloading the model");
       $('switchText').textContent = tr("The server restarts without a model ...");
       $('switchOverlay').classList.add('open');
-      await waitForRestart((d) => Boolean(d.setup), 'Almost done ...');
+      await waitForRestart((d) => Boolean(d.setup), tr('Almost done ...'));
     }
 
     // ---- Hugging Face account ------------------------------------------------------------------------------
@@ -595,7 +598,7 @@
         const d = await (await apiFetch('/api/studio/hf-account')).json();
         $('hfAccountText').textContent = d.signed_in
           ? tr('Signed in as {0}{1}.', d.name, d.source === 'environment' ? tr(' (token from the environment)') : '')
-          : (d.error ? `The saved token does not work: ${d.error}` : tr("Not signed in. Public models need no account."));
+          : (d.error ? tr('The saved token does not work: {0}', d.error || '') : tr("Not signed in. Public models need no account."));
         $('btnHfSignOut').style.display = d.signed_in && d.source === 'saved' ? '' : 'none';
       } catch { $('hfAccountText').textContent = tr("The account could not be checked."); }
     }
@@ -608,13 +611,13 @@
         const canInstall = Boolean(d.installer);
         $('updateCard').style.display = d.newer ? '' : 'none';
         if (d.newer) {
-          $('updateText').textContent = tr("Version {0} is available (you have {1}).{2}", d.latest, d.current, canInstall ? '' : ' There is no installer for this system yet; open the release page.');
+          $('updateText').textContent = tr("Version {0} is available (you have {1}).{2}", d.latest, d.current, canInstall ? '' : tr(' There is no installer for this system yet; open the release page.'));
           $('btnUpdateInstall').style.display = canInstall ? '' : 'none';
         }
         const i = d.install || {};
-        $('updateProgress').textContent = i.state === 'downloading' ? `Downloading ${formatBytes(i.written)}${i.total ? ` of ${formatBytes(i.total)}` : ''} ...`
-          : i.state === 'started' ? 'The installer has started. Close fLLM and follow its steps.'
-          : i.state === 'failed' ? `Failed: ${i.error}` : '';
+        $('updateProgress').textContent = i.state === 'downloading' ? tr('Downloading {0} of {1} ...', formatBytes(i.written), formatBytes(i.total || 0))
+          : i.state === 'started' ? tr('The installer has started. Close fLLM and follow its steps.')
+          : i.state === 'failed' ? tr('Failed: {0}', i.error) : '';
         return i.state;
       } catch { return 'idle'; }
     }
@@ -634,7 +637,7 @@
     async function browse(kind) {
       const res = await apiFetch('/api/studio/pick-file', { method: 'POST', body: { kind } });
       const d = await res.json().catch(() => ({}));
-      if (!res.ok) { toast(d.error?.message || 'The file dialog could not be opened.'); return null; }
+      if (!res.ok) { toast(d.error?.message || tr('The file dialog could not be opened.')); return null; }
       return d.path || null;
     }
     $('btnBrowseLocal').addEventListener('click', () => window.fllmChooseModel($('localPathInput').value));
@@ -648,17 +651,17 @@
         $('chkLoadOnStart').checked = Boolean(d.load_on_start);
         $('modelsDirActive').textContent = tr("Models in use now: {0}", d.models_dir_active);
         if ($('dataDirActive')) $('dataDirActive').textContent = tr("Settings and notes: {0}", d.data_dir);
-        $('inpModelsDir').placeholder = d.models_dir_default ? `Default: ${d.models_dir_default}` : 'Default folder';
+        $('inpModelsDir').placeholder = d.models_dir_default ? tr('Default: {0}', d.models_dir_default) : tr('Default folder');
       } catch { /* the server is restarting */ }
     }
     async function saveSettings(body, message) {
       const res = await apiFetch('/api/studio/settings', { method: 'POST', body });
       const d = await res.json().catch(() => ({}));
-      if (!res.ok) { toast(d.error?.message || 'The setting could not be saved.'); return; }
+      if (!res.ok) { toast(d.error?.message || tr('The setting could not be saved.')); return; }
       toast(message);
       loadModelSettings();
     }
-    $('btnSaveModelsDir').addEventListener('click', () => saveSettings({ models_dir: $('inpModelsDir').value }, 'Models folder saved. New downloads go there.'));
+    $('btnSaveModelsDir').addEventListener('click', () => saveSettings({ models_dir: $('inpModelsDir').value }, tr('Models folder saved. New downloads go there.')));
     $('btnBrowseModelsDir').addEventListener('click', async () => {
       const path = await browse('folder');
       if (path) $('inpModelsDir').value = path;
@@ -684,7 +687,7 @@
       if (pane === 'logs') refreshLogs();
     });
 
-    $('btnSpeedTest').addEventListener('click', async () => {
+    const benchSpeedTest = async () => {
       if (state.setup) { toast(tr('Load a model first.')); return; }
       const button = $('btnSpeedTest');
       const out = $('speedTestResult');
@@ -697,7 +700,7 @@
           messages: [{ role: 'user', content: `${text}\nNow write a short story about a fox.` }],
         } });
         const d = await res.json().catch(() => ({}));
-        if (!res.ok) throw new Error(d.error?.message || 'The test failed.');
+        if (!res.ok) throw new Error(d.error?.message || tr('The test failed.'));
         const t = d.timings || {};
         if (!state.hardware) { try { state.hardware = await (await apiFetch('/api/studio/hardware')).json(); } catch { /* shown without the device name */ } }
         const device = state.status?.model?.load_options?.device || 'auto';
@@ -709,7 +712,8 @@
       } catch (e) {
         out.textContent = tr("The speed test failed: {0}", e.message);
       } finally { button.disabled = false; }
-    });
+    };
+    $('btnSpeedTest').addEventListener('click', benchSpeedTest);
     $('btnBrowseConvSrc')?.addEventListener('click', async () => {
       const path = await browse('model');
       if (path && $('convSourceInput')) $('convSourceInput').value = path;
@@ -724,10 +728,10 @@
           const s = await r.json();
           if (stEl) {
             stEl.textContent = s.status === 'done'
-              ? `Done (${s.architecture || s.quant}): ${s.tensors} tensors · ${formatBytes(s.bytes_written || 0)} -> ${s.output}`
+              ? tr('Done ({0}): {1} tensors · {2} -> {3}', s.architecture || s.quant, s.tensors, formatBytes(s.bytes_written || 0), s.output)
               : s.status === 'error'
-                ? `Error: ${s.error || 'conversion failed'}`
-                : `Running (${s.quant}): ${s.source} -> ${s.output} ...`;
+                ? tr('Error: {0}', s.error || tr('conversion failed'))
+                : tr('Running ({0}): {1} -> {2} ...', s.quant, s.source, s.output);
           }
           if (!s.running) {
             if ($('btnStartConvert')) $('btnStartConvert').disabled = false;
@@ -751,7 +755,7 @@
         if (!res.ok) throw new Error(d.error?.message || `HTTP ${res.status}`);
         pollConvertJob();
       } catch (e) {
-        if ($('convStatusText')) $('convStatusText').textContent = `Error: ${e.message}`;
+        if ($('convStatusText')) $('convStatusText').textContent = tr('Error: {0}', e.message);
         $('btnStartConvert').disabled = false;
       }
     });
@@ -759,9 +763,9 @@
     $('btnHfSave').addEventListener('click', async () => {
       const res = await apiFetch('/api/studio/hf-account', { method: 'POST', body: { token: $('hfTokenInput').value } });
       const d = await res.json().catch(() => ({}));
-      if (!res.ok) { toast(d.error?.message || 'The token was not accepted.'); return; }
+      if (!res.ok) { toast(d.error?.message || tr('The token was not accepted.')); return; }
       $('hfTokenInput').value = '';
-      toast(d.signed_in ? `Signed in as ${d.name}` : 'Signed out');
+      toast(d.signed_in ? tr('Signed in as {0}', d.name) : tr('Signed out'));
       refreshAccount();
     });
     $('btnHfSignOut').addEventListener('click', async () => {
@@ -773,7 +777,7 @@
     $('btnUpdatePage').addEventListener('click', () => openPage(state.update?.page || 'https://github.com/Marco-Lu2508/fLLM/releases'));
     $('btnUpdateInstall').addEventListener('click', async () => {
       const res = await apiFetch('/api/studio/update/install', { method: 'POST' });
-      if (!res.ok) { toast((await res.json().catch(() => ({}))).error?.message || 'The download could not be started.'); return; }
+      if (!res.ok) { toast((await res.json().catch(() => ({}))).error?.message || tr('The download could not be started.')); return; }
       while ((await checkUpdate()) === 'downloading') await sleep(800);
     });
     $('btnSearchHf').addEventListener('click', searchHf);
@@ -784,7 +788,7 @@
       const dlAction = e.target.closest('[data-dl-action]');
       if (dlAction) {
         const res = await apiFetch('/api/studio/models/downloads', { method: 'POST', body: { id: Number(dlAction.dataset.dlId), action: dlAction.dataset.dlAction } });
-        if (!res.ok) toast((await res.json().catch(() => ({}))).error?.message || 'That did not work.');
+        if (!res.ok) toast((await res.json().catch(() => ({}))).error?.message || tr('That did not work.'));
         await fetchDownloads().catch(() => {});
         renderDownloads();
         pollDownloads();
@@ -803,9 +807,9 @@
       if (delLocal) { await apiFetch('/api/studio/models/local', { method: 'DELETE', body: { path: delLocal.dataset.delLocal } }); refreshHub(); return; }
       const del = e.target.closest('[data-del-cache]');
       if (del) {
-        if (!(await askDialog({ title: 'Delete this download?', text: `${del.dataset.delCache} is removed from the model cache.`, ok: 'Delete', danger: true }))) return;
+        if (!(await askDialog({ title: tr('Delete this download?'), text: tr('{0} is removed from the model cache.', del.dataset.delCache), ok: tr('Delete'), danger: true }))) return;
         const res = await apiFetch('/api/studio/models/cache', { method: 'DELETE', body: { name: del.dataset.delCache } });
         if (res.ok) { toast(tr('Deleted from the cache')); refreshHub(); }
-        else toast((await res.json().catch(() => ({}))).error?.message || 'Could not delete it.');
+        else toast((await res.json().catch(() => ({}))).error?.message || tr('Could not delete it.'));
       }
     });

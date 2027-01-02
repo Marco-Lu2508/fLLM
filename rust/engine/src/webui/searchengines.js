@@ -42,7 +42,7 @@
         list.innerHTML = engines.map((e, i) =>
           '<div style="display:flex;gap:8px;align-items:center;border-bottom:1px solid var(--border);padding:4px 0;" data-engine="' + i + '">' +
           '  <span class="app-item-title" style="font-size:12px;">' + escapeHtml(e.name || e.kind) + '</span>' +
-          '  <span class="app-item-desc mono" style="font-size:11px;">' + escapeHtml(e.kind) + (e.url ? ' · ' + escapeHtml(e.url) : '') + (e.key ? ' · key set' : '') + '</span>' +
+          '  <span class="app-item-desc mono" style="font-size:11px;">' + escapeHtml(e.kind) + (e.url ? ' · ' + escapeHtml(e.url) : '') + (e.key ? tr(' · key set') : '') + '</span>' +
           '  <span style="flex:1"></span>' +
           '  <button class="btn btn-xs btn-ghost" data-engine-remove="' + i + '">' + tr("Remove") + '</button>' +
           '</div>').join('');
@@ -54,7 +54,7 @@
           const data = await res.json();
           engines = (data.engines || []).map((e) => ({ kind: e.kind, name: e.name, url: e.url, key: e.key }));
           render();
-          say(`${engines.length} engine(s) · saved in ${data.file}`);
+          say(trPlural('engines.line', engines.length, data.file));
         } catch (e) {
           say(tr("Could not read the engines: {0}", ((e && e.message) || e)));
         }
@@ -85,7 +85,7 @@
         try {
           const res = await apiFetch('/api/studio/search/engines', { method: 'POST', body: { engines } });
           const data = await res.json().catch(() => ({}));
-          if (!res.ok) { say((data.error && data.error.message) || 'Could not save the engines.'); return; }
+          if (!res.ok) { say((data.error && data.error.message) || tr('Could not save the engines.')); return; }
           engines = (data.engines || []).map((e) => ({ kind: e.kind, name: e.name, url: e.url, key: e.key }));
           render();
           say(tr("Saved. The next search uses these engines."));

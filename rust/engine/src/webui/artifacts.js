@@ -133,7 +133,7 @@
 
     // ---- state and helpers ---------------------------------------------------------
     const ART = { open: false, famId: null, ver: 0, tab: 'preview', threadId: null, count: 0, sig: '', large: false, fixed: null };
-    const KIND_LABEL = { html: 'HTML page', svg: 'SVG image', markdown: 'Markdown document', csv: 'Table (CSV)', code: 'Code' };
+    const KIND_LABEL = { html: tr('HTML page'), svg: tr('SVG image'), markdown: tr('Markdown document'), csv: tr('Table (CSV)'), code: tr('Code') };
     const RUN_TIMEOUT_MS = 5000;
 
     Object.assign(ICON, {
@@ -284,7 +284,7 @@
         frame.className = 'art-frame';
         frame.setAttribute('sandbox', 'allow-scripts');
         frame.setAttribute('referrerpolicy', 'no-referrer');
-        frame.setAttribute('title', 'Preview');
+        frame.setAttribute('title', tr('Preview'));
         frame.srcdoc = previewDocument(fam.kind, v.code);
         body.appendChild(frame);
       } else if (fam.kind === 'markdown') {
@@ -338,7 +338,7 @@
     }
 
     document.addEventListener('keydown', (e) => {
-      if (e.key === 'Escape' && ART.large) { ART.large = false; $('artPanel').classList.remove('is-large'); $('artPanel').querySelector('[data-art="large"]').textContent = 'Larger'; }
+      if (e.key === 'Escape' && ART.large) { ART.large = false; $('artPanel').classList.remove('is-large'); $('artPanel').querySelector('[data-art="large"]').textContent = tr('Larger'); }
     });
 
     // ---- JavaScript runner ------------------------------------------------------------
@@ -358,7 +358,7 @@
     function runBlock(btn) {
       const card = btn.closest('.code-card');
       if (!card) return;
-      if (RUNS.has(card)) { stopRun(card, 'Stopped'); return; }
+      if (RUNS.has(card)) { stopRun(card, tr('Stopped')); return; }
       const code = $(btn.dataset.runCode)?.textContent ?? '';
       let out = card.querySelector('.run-out');
       if (!out) { out = document.createElement('div'); out.className = 'run-out'; card.appendChild(out); }
@@ -376,9 +376,9 @@
         return;
       }
       const t0 = performance.now();
-      const run = { worker, timer: setTimeout(() => stopRun(card, `Stopped after ${RUN_TIMEOUT_MS / 1000} s (time limit)`), RUN_TIMEOUT_MS) };
+      const run = { worker, timer: setTimeout(() => stopRun(card, tr('Stopped after {0} s (time limit)', RUN_TIMEOUT_MS / 1000)), RUN_TIMEOUT_MS) };
       RUNS.set(card, run);
-      btn.textContent = 'Stop';
+      btn.textContent = tr('Stop');
       const addLine = (cls, text) => {
         const line = document.createElement('span');
         line.className = `run-line ${cls}`;
@@ -393,13 +393,13 @@
         if (m.error) addLine('is-error', m.error);
         else if (m.value !== undefined) addLine('is-value', `-> ${m.value}`);
         stopRun(card, null);
-        status.textContent = `${m.error ? 'Failed' : 'Done'} in ${Math.round(performance.now() - t0)} ms`;
+        status.textContent = tr(m.error ? 'Failed in {0} ms' : 'Done in {0} ms', Math.round(performance.now() - t0));
         status.classList.toggle('is-warn', Boolean(m.error));
       };
       worker.onerror = (e) => {
         e.preventDefault();
-        addLine('is-error', e.message || 'The worker failed.');
-        stopRun(card, 'Failed');
+        addLine('is-error', e.message || tr('The worker failed.'));
+        stopRun(card, tr('Failed'));
       };
       worker.postMessage({ code });
     }
@@ -408,10 +408,10 @@
     /** Extra buttons for the action bar of an answer (called from chat.js). */
     function assistantExtraActions(node, isLast) {
       const btn = (act, icon, title, on) => `<button class="btn-icon btn-icon-xs${on ? ' is-on' : ''}" data-act="${act}" title="${escapeHtml(title)}">${icon}</button>`;
-      let h = btn('copy-md', '<span class="act-text">MD</span>', 'Copy as Markdown', false);
-      if (typeof window.fllmSpeak === 'function') h += btn('speak', svgIcon('speak'), 'Read aloud', false);
-      h += btn('up', svgIcon('up'), node.rating === 'up' && node.ratingNote ? `Good answer: ${node.ratingNote}` : 'Good answer', node.rating === 'up');
-      h += btn('down', svgIcon('down'), node.rating === 'down' && node.ratingNote ? `Bad answer: ${node.ratingNote}` : 'Bad answer', node.rating === 'down');
+      let h = btn('copy-md', '<span class="act-text">MD</span>', tr('Copy as Markdown'), false);
+      if (typeof window.fllmSpeak === 'function') h += btn('speak', svgIcon('speak'), tr('Read aloud'), false);
+      h += btn('up', svgIcon('up'), node.rating === 'up' && node.ratingNote ? tr('Good answer: {0}', node.ratingNote) : tr('Good answer'), node.rating === 'up');
+      h += btn('down', svgIcon('down'), node.rating === 'down' && node.ratingNote ? tr('Bad answer: {0}', node.ratingNote) : tr('Bad answer'), node.rating === 'down');
       if (isLast && node.finish === 'length' && !node.streaming) h += btn('continue', `${svgIcon('more')}<span class="copied-label">${tr("Continue")}</span>`, tr("The answer was cut by the length limit: continue it"), false);
       return h;
     }
@@ -489,7 +489,7 @@
     async function toggleTemporary() {
       const t = currentThread();
       if (t && t.temporary) {
-        if (pathOf(t).length && !(await askDialog({ title: 'Close the temporary chat?', text: 'It was never saved and will be deleted now.', ok: 'Close it', danger: true }))) return;
+        if (pathOf(t).length && !(await askDialog({ title: tr('Close the temporary chat?'), text: tr('It was never saved and will be deleted now.'), ok: tr('Close it'), danger: true }))) return;
         startNewChat();
       } else if (state.tempNext && !t) {
         state.tempNext = false;

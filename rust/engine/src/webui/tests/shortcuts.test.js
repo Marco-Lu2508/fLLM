@@ -9,8 +9,9 @@ const src = fs.readFileSync(path.join(__dirname, '..', 'boot.js'), 'utf8');
 const begin = src.indexOf('// @pure-begin');
 const end = src.indexOf('// @pure-end');
 assert(begin >= 0 && end > begin, 'pure block markers not found in boot.js');
-const S = new Function(`${src.slice(begin, end)}
-return { SHORTCUTS, FIXED_KEYS, parseCombo, normCombo, comboFromEvent, formatCombo, effectiveCombos, checkCombo, shortcutFor };`)();
+const fillTr = (key, ...vals) => String(key).replace(/\{(\d+)\}/g, (_, i) => String(vals[Number(i)] ?? `{${i}}`));
+const S = new Function('tr', `${src.slice(begin, end)}
+return { SHORTCUTS, FIXED_KEYS, parseCombo, normCombo, comboFromEvent, formatCombo, effectiveCombos, checkCombo, shortcutFor };`)(fillTr);
 
 let n = 0;
 const test = (name, fn) => { fn(); n++; console.log(`ok - ${name}`); };
@@ -86,6 +87,16 @@ test('rebinding frees the old key and takes the new one', () => {
   assert.strictEqual(S.shortcutFor(c, 'Mod+Shift+P'), 'search');
   assert(S.checkCombo(c, 'newChat', 'Mod+K').ok); // the old key of search is free now
   assert(!S.checkCombo(c, 'newChat', 'Mod+Shift+P').ok);
+});
+
+test('every description is a catalogue key and the Code page is gone from them', () => {
+  // boot.js renders tr(s.desc) / tr(f.desc); a description that is no key stays English in every
+  // language. The Code page was removed, so no description may name it.
+  const en = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'i18n', 'en.json'), 'utf8'));
+  for (const s of [...S.SHORTCUTS, ...S.FIXED_KEYS]) {
+    assert(s.desc in en, `no catalogue key for "${s.desc}"`);
+    assert(!/Code/.test(s.desc), `"${s.desc}" names the removed Code page`);
+  }
 });
 
 console.log(`${n} tests passed`);

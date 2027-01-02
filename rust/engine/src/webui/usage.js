@@ -89,14 +89,14 @@
         const t = totals();
         const rows = Object.entries(usage.byModel).sort((a, b) => (b[1].prompt + b[1].completion) - (a[1].prompt + a[1].completion));
         pane.querySelector('#usageTotals').textContent = tr("{0} in / {1} out in {2} answer(s)", fmtTokens(t.prompt), fmtTokens(t.completion), t.calls) +
-          (t.priced ? ` · about ${fmtMoney(t.cost)}` : ' · no prices entered, so no dollar amount');
+          (t.priced ? tr(' · about {0}', fmtMoney(t.cost)) : tr(' · no prices entered, so no dollar amount'));
         pane.querySelector('#usageTable').innerHTML = rows.length
           ? '<table class="tabular" style="width:100%;"><thead><tr><th>' + tr("Model") + '</th><th>' + tr("Answers") + '</th><th>' + tr("Input") + '</th><th>' + tr("Output") + '</th><th>' + tr("Cost") + '</th></tr></thead><tbody>' +
             rows.map(([model, entry]) => {
               const c = costOf(model, entry);
               return `<tr><td class="mono">${escapeHtml(model)}</td><td>${entry.calls}</td><td>${fmtTokens(entry.prompt)}</td><td>${fmtTokens(entry.completion)}</td><td>${fmtMoney(c)}</td></tr>`;
             }).join('') +
-            `</tbody><tfoot><tr><th>All</th><th>${t.calls}</th><th>${fmtTokens(t.prompt)}</th><th>${fmtTokens(t.completion)}</th><th>${fmtMoney(t.priced ? t.cost : null)}</th></tr></tfoot></table>`
+            `</tbody><tfoot><tr><th>${escapeHtml(tr("All"))}</th><th>${t.calls}</th><th>${fmtTokens(t.prompt)}</th><th>${fmtTokens(t.completion)}</th><th>${fmtMoney(t.priced ? t.cost : null)}</th></tr></tfoot></table>`
           : '<div class="app-item-desc">' + tr("Nothing counted yet in this browser. Ask something in Chat.") + '</div>';
         renderPrices();
       }
@@ -105,10 +105,10 @@
         if (!pane) return;
         pane.querySelector('#priceRows').innerHTML = prices.map((row, i) =>
           '<div class="app-card-item" data-price="' + i + '" style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">' +
-          '  <input class="ui-input mono" data-f="pattern" value="' + attr(row.pattern || '') + '" placeholder="model pattern, e.g. gpt-6*" style="width:200px;">' +
-          '  <input class="ui-input mono" data-f="input_per_million" type="number" min="0" step="0.01" value="' + (row.input_per_million ?? 0) + '" style="width:110px;" title="Dollars per million input tokens">' +
-          '  <input class="ui-input mono" data-f="output_per_million" type="number" min="0" step="0.01" value="' + (row.output_per_million ?? 0) + '" style="width:110px;" title="Dollars per million output tokens">' +
-          '  <input class="ui-input" data-f="note" value="' + attr(row.note || '') + '" placeholder="note (optional)" style="flex:1;min-width:140px;">' +
+          '  <input class="ui-input mono" data-f="pattern" value="' + attr(row.pattern || '') + '" placeholder="' + attr(tr('model pattern, e.g. gpt-6*')) + '" style="width:200px;">' +
+          '  <input class="ui-input mono" data-f="input_per_million" type="number" min="0" step="0.01" value="' + (row.input_per_million ?? 0) + '" style="width:110px;" title="' + attr(tr('Dollars per million input tokens')) + '">' +
+          '  <input class="ui-input mono" data-f="output_per_million" type="number" min="0" step="0.01" value="' + (row.output_per_million ?? 0) + '" style="width:110px;" title="' + attr(tr('Dollars per million output tokens')) + '">' +
+          '  <input class="ui-input" data-f="note" value="' + attr(row.note || '') + '" placeholder="' + attr(tr('note (optional)')) + '" style="flex:1;min-width:140px;">' +
           '  <button class="btn btn-sm btn-ghost" data-action="remove-price">' + tr("Remove") + '</button>' +
           '</div>').join('') || '<div class="app-item-desc">' + tr("No price rows. Local models need none.") + '</div>';
       }
@@ -145,7 +145,7 @@
         try {
           const res = await apiFetch('/api/studio/prices', { method: 'POST', body: { prices: rows } });
           const data = await res.json();
-          if (!res.ok) { say(data.error && data.error.message ? data.error.message : 'Could not save the prices.'); return; }
+          if (!res.ok) { say(data.error && data.error.message ? data.error.message : tr('Could not save the prices.')); return; }
           prices = Array.isArray(data.prices) ? data.prices : [];
           renderPrices();
           renderUsage();
@@ -219,8 +219,8 @@
         const t = totals();
         return {
           ...t,
-          text: `${fmtTokens(t.prompt)} in / ${fmtTokens(t.completion)} out in ${t.calls} answer(s)` +
-            (t.priced ? `, about ${fmtMoney(t.cost)}` : ' (no prices entered)'),
+          text: tr('{0} in / {1} out in {2} answer(s)', fmtTokens(t.prompt), fmtTokens(t.completion), t.calls) +
+            (t.priced ? tr(', about {0}', fmtMoney(t.cost)) : tr(' (no prices entered)')),
         };
       };
       window.fllmUsageReset = () => { usage = { byModel: {}, since: new Date().toISOString() }; save(); renderUsage(); };

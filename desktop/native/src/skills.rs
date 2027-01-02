@@ -514,7 +514,7 @@ pub fn schedule_window<'a>(t: Tokens, summary: String, ok: Message, cancel: Mess
                     .on_press(cancel)
                     .padding([6, 12])
                     .style(theme::ghost_button(t)),
-                button(text(crate::i18n::tr("Schedule", &[])).size(13))
+                button(text(crate::i18n::tr("Schedule task", &[])).size(13))
                     .on_press(ok)
                     .padding([6, 12])
                     .style(theme::primary_button(t)),

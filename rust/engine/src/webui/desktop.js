@@ -38,14 +38,14 @@
       pane.id = 'spane-desktop';
       pane.innerHTML =
         '<div class="app-card"><div class="app-card-title">' + tr('Desktop app') + '</div>' +
-        item('Keep running in the tray', 'Closing the window hides it instead of quitting. Quit from the tray icon.', toggle('chkDesktopTray')) +
-        item('Start fLLM when I sign in', 'Starts the app when you sign in to this computer.', toggle('chkDesktopAutostart')) +
-        item('Quick entry hotkey', 'Works from any program: brings fLLM to the front with a new chat. Click the field and press the keys; it needs Ctrl, Alt or Cmd. It does not work on some Linux desktops (Wayland).',
-          '<input type="text" readonly class="ui-input mono" id="inpQuickEntry" style="width:170px;" placeholder="Off"> <button class="btn btn-sm btn-ghost" id="btnQuickEntryClear">Off</button> <button class="btn btn-sm btn-ghost" id="btnQuickEntryDefault">Default</button>') +
-        item('Graphics backends', '<span id="desktopVariantDesc">Which build of the server runs. Automatic picks the best one for this computer. Takes effect when the server restarts.</span>',
+        item(tr('Keep running in the tray'), tr('Closing the window hides it instead of quitting. Quit from the tray icon.'), toggle('chkDesktopTray')) +
+        item(tr('Start fLLM when I sign in'), tr('Starts the app when you sign in to this computer.'), toggle('chkDesktopAutostart')) +
+        item(tr('Quick entry hotkey'), tr('Works from any program: brings fLLM to the front with a new chat. Click the field and press the keys; it needs Ctrl, Alt or Cmd. It does not work on some Linux desktops (Wayland).'),
+          '<input type="text" readonly class="ui-input mono" id="inpQuickEntry" style="width:170px;" placeholder="' + tr('Off') + '"> <button class="btn btn-sm btn-ghost" id="btnQuickEntryClear">' + tr('Off') + '</button> <button class="btn btn-sm btn-ghost" id="btnQuickEntryDefault">' + tr('Default') + '</button>') +
+        item(tr('Graphics backends'), '<span id="desktopVariantDesc">' + tr('Which build of the server runs. Automatic picks the best one for this computer. Takes effect when the server restarts.') + '</span>',
           '<select class="ui-input" id="selDesktopVariant" style="width:230px;"></select>') +
-        item('Server log', '<span class="mono" id="desktopLogFolder"></span>', '<button class="btn btn-sm btn-secondary" id="btnDesktopLogs">Open log folder</button>') +
-        item('Server', 'Stops the server and starts it again. The page reloads when it is ready.', '<button class="btn btn-sm btn-secondary" id="btnDesktopRestart">Restart server</button>') +
+        item(tr('Server log'), '<span class="mono" id="desktopLogFolder"></span>', '<button class="btn btn-sm btn-secondary" id="btnDesktopLogs">' + tr('Open log folder') + '</button>') +
+        item(tr('Server'), tr('Stops the server and starts it again. The page reloads when it is ready.'), '<button class="btn btn-sm btn-secondary" id="btnDesktopRestart">' + tr('Restart server') + '</button>') +
         '<div class="app-card-item"><div class="app-item-desc" id="desktopStatus"></div></div></div>';
       content.appendChild(pane);
 
@@ -63,10 +63,10 @@
           `<option value="${v.name}"${v.installed ? '' : ' disabled'}>${v.label}${v.installed ? '' : ' (' + tr('not installed') + ')'}</option>`).join('');
         sel.value = s.variant || 'auto';
         sel.disabled = vs.filter((v) => v.installed).length < 2;
-        const env = s.variantFromEnv ? ` The environment variable FLLM_DESKTOP_VARIANT=${s.variantFromEnv} overrides this choice.` : '';
-        const running = s.activeVariantLabel ? ` Running now: ${s.activeVariantLabel}.` : '';
+        const env = s.variantFromEnv ? tr(' The environment variable FLLM_DESKTOP_VARIANT={0} overrides this choice.', s.variantFromEnv) : '';
+        const running = s.activeVariantLabel ? tr(' Running now: {0}.', s.activeVariantLabel) : '';
         pane.querySelector('#desktopVariantDesc').textContent =
-          (vs.length && sel.disabled ? 'This installation holds one server build only.' : 'Which build of the server runs. Automatic picks the best one for this computer. Takes effect when the server restarts.') + running + env;
+          (vs.length && sel.disabled ? tr('This installation holds one server build only.') : tr('Which build of the server runs. Automatic picks the best one for this computer. Takes effect when the server restarts.')) + running + env;
         // the hardware card of the settings names the variant too
         const choice = document.getElementById('hwChoiceText');
         if (choice) {
@@ -77,11 +77,11 @@
             line.className = 'app-item-desc';
             choice.insertAdjacentElement('afterend', line);
           }
-          line.textContent = s.activeVariantLabel ? `Server build: ${s.activeVariantLabel}.${s.variantNote ? ' ' + s.variantNote : ''}` : '';
+          line.textContent = s.activeVariantLabel ? tr('Server build: {0}.{1}', s.activeVariantLabel, s.variantNote ? ' ' + s.variantNote : '') : '';
         }
       }).catch(fail);
       pane.querySelector('#selDesktopVariant').addEventListener('change', (e) => {
-        call('set_variant', { value: e.target.value }).then(() => status('Restart the server to use the new choice.')).catch((err) => { fail(err); refresh(); });
+        call('set_variant', { value: e.target.value }).then(() => status(tr('Restart the server to use the new choice.'))).catch((err) => { fail(err); refresh(); });
       });
       // quick entry: the field records a key combination in the form the app understands ("Ctrl+Alt+Space")
       let defaultQuickEntry = '';
@@ -94,7 +94,7 @@
         else if (key === ' ') key = 'Space';
         else if (key.length === 1) key = key.toUpperCase();
         const mods = [e.ctrlKey && 'Ctrl', e.altKey && 'Alt', e.shiftKey && 'Shift', e.metaKey && 'Super'].filter(Boolean);
-        if (!e.ctrlKey && !e.altKey && !e.metaKey) { status('Use at least one of Ctrl, Alt or Cmd.'); return ''; }
+        if (!e.ctrlKey && !e.altKey && !e.metaKey) { status(tr('Use at least one of Ctrl, Alt or Cmd.')); return ''; }
         return [...mods, key].join('+');
       };
       pane.querySelector('#inpQuickEntry').addEventListener('keydown', (e) => {

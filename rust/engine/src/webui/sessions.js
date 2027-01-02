@@ -218,7 +218,7 @@
         <button class="nav-item" data-ss-hit="${i}" style="text-align:left;height:auto;padding:6px 8px;">
           <span class="search-title">${escapeHtml(h.title || '(untitled)')}<small>${escapeHtml(h.snippet)}</small></span>
           <span class="quant-chip" style="margin-left:auto;">${h.kind}${h.source === 'server' ? ' - copy' : ''}</span>
-        </button>`).join('') : '<div class="app-item-desc">Nothing found.</div>';
+        </button>`).join('') : '<div class="app-item-desc">' + escapeHtml(tr('Nothing found.')) + '</div>';
       out._hits = hits;
     }
 
@@ -234,7 +234,7 @@
       $('chkSessionIndex').addEventListener('change', (e) => { localStorage.setItem(SS_ON_KEY, e.target.checked ? 'true' : 'false'); window.fllmSessionIndexInfo(); if (e.target.checked) ssPush(); });
       $('btnSessionIndexNow').addEventListener('click', async () => { const n = await window.fllmSessionIndexNow(); toast(trPlural('sessions.count', n)); window.fllmSessionIndexInfo(); });
       $('btnSessionIndexClear').addEventListener('click', async () => {
-        if (!(await askDialog({ title: 'Delete the copy?', text: 'The text copy of your chats on this computer is deleted. The chats in the browser stay.', ok: 'Delete the copy', danger: true }))) return;
+        if (!(await askDialog({ title: tr('Delete the copy?'), text: tr('The text copy of your chats on this computer is deleted. The chats in the browser stay.'), ok: tr('Delete the copy'), danger: true }))) return;
         try { await apiFetch('/api/studio/sessions/index?all=1', { method: 'DELETE' }); localStorage.removeItem(SS_SENT_KEY); toast(tr('Copy deleted')); } catch (err) { toast(err.message); }
         window.fllmSessionIndexInfo();
       });

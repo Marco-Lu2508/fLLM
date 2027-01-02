@@ -19,12 +19,25 @@ and `two`/`many` for Hebrew). The native app reads the same files
 
 Tests prove it: `node rust/engine/src/webui/tests/i18n.test.js` and the
 native `i18n` tests check that no key is missing, unused, differently
-placeholdered or empty, and a source scan
-(`rust/engine/src/webui/tests/i18n-scan.js`) finds every widget string
-and web text node that bypasses the lookup, apart from a short reviewed
-allow list. Files that are being removed (the coding agent, learning,
-browser and computer use) are listed by the scan as pending, not as
-translated.
+placeholdered or empty. A source scan
+(`rust/engine/src/webui/tests/i18n-scan.js`) checks the other way round:
+every literal of two or more English words in the web scripts must be an
+argument of the lookup (`tr()`/`trPlural()`, or of a display helper whose
+own body passes its argument to the lookup), wherever it stands, in a
+variable, a ternary, an object field, a glued string or a template hole.
+The arguments of the dialogs, toasts, `say()` and the text, title,
+placeholder and aria-label sinks need the lookup in the expression
+itself. What is not interface text is excused by name only: the file and
+the exact object or function whose literals the model reads (system
+prompts, tool descriptions and results), tables whose texts a named
+display line looks up (the scan checks that the line stands there), and
+ids that hold document data or program output. The broken
+`title="" + tr(...)` attribute form is red as well. A browser walk
+(`scripts/studio-language-check.py`) opens the dialogs, forms and
+failures in English and in the chosen languages and fails on any text
+that stayed English; a step whose element is missing is an error. A
+switch of the interface language redraws everything that was drawn
+before the catalogue arrived, including cards built at start-up.
 
 German is written informally ("du"). The other languages were
 translated with the same care, but native speakers have not checked

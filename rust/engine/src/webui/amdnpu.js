@@ -11,18 +11,18 @@
     function amdNpuText(s, serving, problems) {
       const running = serving.state === 'running' ? serving.model : '';
       if (s.state === 'flm_missing') return 'An AMD NPU was found. fLLM runs models on it through FastFlowLM, which you install yourself (a free download).';
-      if (s.state === 'needs_attention') return `FastFlowLM reports a problem with the NPU setup: ${problems.join('; ') || 'see the details'}`;
-      if (serving.state === 'running') return `Running ${running} on the NPU. Pick "AMD NPU (FastFlowLM) · ${running}" in the model list of the chat.`;
-      if (serving.state === 'starting') return `Starting ${serving.model} on the NPU ... (the first start of a model can take a few minutes)`;
-      if (serving.state === 'failed') return `${serving.model} did not start.`;
+      if (s.state === 'needs_attention') return tr('FastFlowLM reports a problem with the NPU setup: {0}', problems.join('; ') || 'see the details');
+      if (serving.state === 'running') return tr('Running {0} on the NPU. Pick "AMD NPU (FastFlowLM) · {0}" in the model list of the chat.', running);
+      if (serving.state === 'starting') return tr('Starting {0} on the NPU ... (the first start of a model can take a few minutes)', serving.model);
+      if (serving.state === 'failed') return tr('{0} did not start.', serving.model);
       return 'Ready. Choose a model and run it on the NPU.';
     }
 
     /** The status line of fLLM's own (native) XDNA kernels: `n` is the "native" object of the API state. Empty when the build has none. */
     function amdNpuNativeText(n) {
       if (!n || !n.compiled) return '';
-      if (n.available) return 'Native fLLM kernels: ready. Start the server with FLLM_NPU_HOST=1 and the long prompts of any model run on the NPU, the rest on the processor (or choose NPU under Advanced when you load a model).';
-      return `Native fLLM kernels: not available${n.reason ? ` (${n.reason})` : ''}. FastFlowLM, below, does not need them.`;
+      if (n.available) return tr('Native fLLM kernels: ready. Start the server with FLLM_NPU_HOST=1 and the long prompts of any model run on the NPU, the rest on the processor (or choose NPU under Advanced when you load a model).');
+      return n.reason ? tr('Native fLLM kernels: not available ({0}). FastFlowLM, below, does not need them.', n.reason) : tr('Native fLLM kernels: not available. FastFlowLM, below, does not need them.');
     }
 
     /**
@@ -54,14 +54,14 @@
         install: s.state === 'flm_missing' ? (flm.install || null) : null,
         problems,
         version: flm.version || null,
-        models: models.map((m) => ({ tag: m.tag, label: m.tag + (m.installed ? '' : ' (not downloaded)'), installed: !!m.installed })),
+        models: models.map((m) => ({ tag: m.tag, labelKey: m.installed ? '{0}' : '{0} (not downloaded)', labelValues: [m.tag], installed: !!m.installed })),
         selected: tag,
         start: ready && !!picked && picked.installed && !downloading && running !== tag && starting !== tag,
         stop: !!running || !!starting,
         pull: ready && !!picked && !picked.installed && !downloading,
         cancelPull: downloading,
         busy: !!starting || downloading,
-        pullText: downloading ? `Downloading ${pull.model}: ${pull.line || '...'}` : (pull.line === 'done' && pull.model ? `${pull.model} downloaded.` : ''),
+        pullText: downloading ? tr('Downloading {0}: {1}', pull.model, pull.line || '...') : (pull.line === 'done' && pull.model ? tr('{0} downloaded.', pull.model) : ''),
         error,
         note: AMD_NPU_NOTE,
       };
@@ -101,9 +101,9 @@
       card.style.display = m.visible ? '' : 'none';
       if (!m.visible) return;
       amdNpuChosen = m.selected;
-      $('amdNpuSummary').textContent = m.summary;
+      $('amdNpuSummary').textContent = tr(m.summary);
       $('amdNpuSummary').style.color = m.tone === 'good' ? 'var(--primary)' : '';
-      $('amdNpuNative').textContent = m.nativeText;
+      $('amdNpuNative').textContent = tr(m.nativeText);
       $('amdNpuNative').style.display = m.nativeText ? '' : 'none';
       $('amdNpuNative').style.color = m.nativeReady ? 'var(--primary)' : '';
       $('amdNpuHardware').innerHTML = m.hardware.map((h) => `<div class="app-item-desc">${escapeHtml(h.label)}${h.problem ? ` - ${escapeHtml(h.problem)}` : ''}</div>`).join('');
@@ -113,24 +113,24 @@
       $('amdNpuProblems').innerHTML = m.problems.map((p) => `<div class="msg-error" style="margin:4px 0;">${escapeHtml(p)}</div>`).join('');
       const select = $('amdNpuModel');
       select.style.display = m.models.length ? '' : 'none';
-      select.innerHTML = m.models.map((o) => `<option value="${escapeHtml(o.tag)}">${escapeHtml(o.label)}</option>`).join('');
+      select.innerHTML = m.models.map((o) => `<option value="${escapeHtml(o.tag)}">${escapeHtml(tr(o.labelKey, ...(o.labelValues || [])))}</option>`).join('');
       select.value = m.selected;
       $('amdNpuStart').style.display = m.start ? '' : 'none';
       $('amdNpuStop').style.display = m.stop ? '' : 'none';
       $('amdNpuPull').style.display = m.pull ? '' : 'none';
       $('amdNpuCancelPull').style.display = m.cancelPull ? '' : 'none';
-      $('amdNpuPullText').textContent = m.pullText;
+      $('amdNpuPullText').textContent = tr(m.pullText);
       $('amdNpuPullText').style.display = m.pullText ? '' : 'none';
       $('amdNpuError').textContent = m.error || '';
       $('amdNpuError').style.display = m.error ? '' : 'none';
-      $('amdNpuNote').textContent = m.note;
+      $('amdNpuNote').textContent = tr(m.note);
     }
 
     async function amdNpuAction(action) {
       try {
         const res = await apiFetch('/api/studio/npu/amd', { method: 'POST', body: { action, model: amdNpuChosen } });
         const data = await res.json().catch(() => ({}));
-        if (!res.ok) { toast((data.error && data.error.message) || 'The NPU action failed.'); return; }
+        if (!res.ok) { toast((data.error && data.error.message) || tr('The NPU action failed.')); return; }
         amdNpuState = data;
         renderAmdNpuCard();
       } catch { toast(tr('The NPU action failed.')); }

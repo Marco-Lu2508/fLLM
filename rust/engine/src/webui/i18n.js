@@ -162,7 +162,11 @@ function applyUiLanguage() {
   document.title = tr('fLLM Studio');
   document.querySelectorAll('[data-i18n-parts]').forEach((el) => {
     const key = el.getAttribute('data-i18n-parts');
-    const parts = [...el.children];
+    // Only children that are no plain text span count as values ({0}, {1}, ...). A span that
+    // carries words is part of the sentence and comes from the translation; cloning it would
+    // keep its English on a translated page and shift every value after it by one.
+    const isValueChild = (n) => !(n.tagName === 'SPAN' && !n.className && !n.getAttribute('style') && !n.getAttribute('data-i18n') && n.textContent.trim().length > 0);
+    const parts = [...el.children].filter(isValueChild);
     const tpl = tr(key);
     // split the translation at {0} {1} ... and re-insert the original children in order
     const re = /\{(\d+)\}/g;

@@ -146,7 +146,7 @@
         <button
           type="button"
           class="accent-swatch ${col.value === state.accent ? 'active' : ''}"
-          title="${col.name}"
+          title="${escapeHtml(tr(col.name))}"
           data-accent="${col.value}"
           style="background:${col.thumb};"
         ></button>
@@ -166,7 +166,7 @@
       $('navMonitor').classList.toggle('active', surfaceName === 'monitor');
       $('navSettings').classList.toggle('active', surfaceName === 'settings');
       if ($('navLive')) $('navLive').classList.toggle('active', surfaceName === 'live');
-      $('threadGroupTitle').textContent = 'Chats';
+      $('threadGroupTitle').textContent = tr('Chats');
       renderThreadList();
 
       if (surfaceName === 'chat') setTimeout(() => $('chatTextarea').focus(), 30);

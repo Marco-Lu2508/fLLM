@@ -9,7 +9,13 @@ const src = fs.readFileSync(path.join(__dirname, '..', 'modelpicker.js'), 'utf8'
 const begin = src.indexOf('// @pure-begin');
 const end = src.indexOf('// @pure-end');
 assert(begin >= 0 && end > begin, 'pure block markers not found in modelpicker.js');
-const { mtpSummary, factRows, cleanPathText, kvBitsPerElement, loadEstimate, estimateText } = new Function(`${src.slice(begin, end)}\nreturn { mtpSummary, factRows, cleanPathText, kvBitsPerElement, loadEstimate, estimateText };`)();
+const fill = (key, ...vals) => String(key).replace(/\{(\d+)\}/g, (_, i) => String(vals[Number(i)] ?? `{${i}}`));
+const { mtpSummary, factRows, cleanPathText, kvBitsPerElement, loadEstimate, estimateText } = new Function('tr', 'trPlural', 'uiFormatNumber', `${src.slice(begin, end)}\nreturn { mtpSummary, factRows, cleanPathText, kvBitsPerElement, loadEstimate, estimateText };`)(
+  // English identity with placeholder fill: the pure block returns keys, models.js tr()s them
+  fill,
+  (key, n, ...vals) => fill(key, n, ...vals),
+  (n) => new Intl.NumberFormat('en-US').format(n),
+);
 
 let n = 0;
 const test = (name, fn) => { fn(); n++; console.log(`ok - ${name}`); };

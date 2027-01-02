@@ -52,11 +52,24 @@ pub struct Change {
 }
 
 /// One line under an answer: what the memory tool did, with the undo of a change (the Studio's
-/// tool card of a node).
+/// tool card of a node). The label is kept as its catalogue key with the values apart
+/// (`label_key`/`label_values`, the `tools::LabelParts` of the call); a card saved by an older
+/// version holds only the finished text in `label` and shows it as it stands. The detail is
+/// drawn the same way (`detail_key` with `detail_count` for a plural key).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ToolCard {
     #[serde(default)]
     pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub label_values: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail_count: Option<i64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub detail_values: Vec<String>,
     /// `done` or `error`.
     #[serde(default)]
     pub status: String,
@@ -66,6 +79,43 @@ pub struct ToolCard {
     pub undone: bool,
     #[serde(default)]
     pub quiet: bool,
+}
+
+impl ToolCard {
+    /// A card from the parts a call made.
+    pub fn parts(label: crate::tools::LabelParts, status: &str, change: Option<Change>, quiet: bool) -> Self {
+        ToolCard {
+            label: String::new(),
+            label_key: Some(label.key),
+            label_values: label.values,
+            detail_key: None,
+            detail_count: None,
+            detail_values: Vec::new(),
+            status: status.to_string(),
+            change,
+            undone: false,
+            quiet,
+        }
+    }
+
+    /// The drawn label in the current language; an old card shows its finished text.
+    pub fn drawn_label(&self) -> String {
+        match &self.label_key {
+            Some(key) => crate::i18n::tr(key, &self.label_values),
+            None => self.label.clone(),
+        }
+    }
+
+    /// The drawn detail in the current language (empty for a card without one).
+    pub fn drawn_detail(&self) -> String {
+        match &self.detail_key {
+            Some(key) => match self.detail_count {
+                Some(n) => crate::i18n::tr_plural(key, n, &self.detail_values),
+                None => crate::i18n::tr(key, &self.detail_values),
+            },
+            None => String::new(),
+        }
+    }
 }
 
 /// What the tool answered, and what it changed.

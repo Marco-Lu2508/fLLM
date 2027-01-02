@@ -48,11 +48,30 @@ function mockEnv(spec) {
   return { apiFetch, signal: null, budget, sources, memory, chats: { allow: () => false, search: () => [] } };
 }
 
+// The English words of a { key, values } detail (the Rust port compares its english_detail()
+// with these; a plural detail uses the one/other form of English).
+const englishOf = (key, values, count) => {
+  const text = count !== undefined && count !== null ? (count === 1 ? key : key.replace('result', 'results').replace(/chat$/, 'chats')) : key;
+  const withCount = count !== undefined && count !== null ? text.replace('{0}', String(count)) : text;
+  return withCount.replace(/\{(\d+)\}/g, (_, i) => String(values[Number(i)] ?? `{${i}}`));
+};
+
 async function run(name, args, spec) {
   const env = mockEnv(spec || {});
   const call = { name, args: typeof args === 'string' ? args : JSON.stringify(args) };
   const out = await ctRunTool(call, env);
-  return { name, args, spec: spec || {}, out, after: { left: env.budget.left, sources: env.sources } };
+  // the card as the Rust port sees it: the English words of its key and values, and the
+  // key with values beside them, so both sides are compared (words and key shape)
+  const card = { ...out.card };
+  card.labelKey = out.card.labelKey;
+  card.labelValues = out.card.labelValues;
+  card.label = out.card.labelKey ? String(out.card.labelKey).replace(/\{(\d+)\}/g, (_, i) => String((out.card.labelValues || [])[Number(i)] ?? `{${i}}`)) : (out.card.label || '');
+  if (out.card.detailKey) {
+    card.detail = englishOf(out.card.detailKey, out.card.detailValues || [], out.card.detailCount);
+    delete card.detailKey; delete card.detailValues; delete card.detailCount; delete card.detailPlural;
+  }
+  delete card.labelKey; delete card.labelValues;
+  return { name, args, spec: spec || {}, out: { text: out.text, card }, after: { left: env.budget.left, sources: env.sources } };
 }
 
 // ---- fixtures ------------------------------------------------------------------------------

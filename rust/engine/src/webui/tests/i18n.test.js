@@ -132,6 +132,37 @@ test('the source scan finds every bypass (allow list is the only exception)', ()
   assert.deepStrictEqual(web, [], 'web bypass');
 });
 
+test('no script names a function the bundle does not define, typeof guards included', () => {
+  // Two panes used names that exist nowhere (monitorSlotStateWord, ws) and no test saw it, because
+  // the names sat on data paths the tests never drew; the arena Markdown switch did the same behind
+  // a typeof guard. Small own check over the joined scripts in SCRIPT order (acorn is not in the
+  // repository): collect every top-level declaration of every part, then demand that every
+  // `typeof NAME === 'function'` / `typeof NAME !== 'undefined'` guard names one of them, and that
+  // no template text names `word is not defined` / `NAME is not defined` as product output.
+  const rs = fs.readFileSync(path.join(dir, '..', 'webui.rs'), 'utf8');
+  const order = [...rs.matchAll(/include_str!\("webui\/([a-z0-9-]+\.js)"\)/g)].map((m) => m[1]);
+  const declared = new Set();
+  const parts = [];
+  for (const f of order) {
+    const src = read(f);
+    parts.push([f, src]);
+    for (const m of src.matchAll(/(?:^|\n)\s*(?:async\s+)?function\s+([A-Za-z_$][\w$]*)\s*\(/g)) declared.add(m[1]);
+    for (const m of src.matchAll(/(?:^|\n)\s*(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=/g)) declared.add(m[1]);
+    for (const m of src.matchAll(/(?:^|\n)\s*class\s+([A-Za-z_$][\w$]*)/g)) declared.add(m[1]);
+  }
+  const BROWSER_GLOBALS = new Set(['window', 'document', 'navigator', 'location', 'localStorage', 'sessionStorage', 'Notification', 'SpeechSynthesisUtterance', 'speechSynthesis', 'AudioContext', 'webkitAudioContext', 'MediaRecorder', 'getUserMedia', 'fetch', 'WebSocket', 'EventSource', 'URL', 'Blob', 'FormData', 'Image', 'Audio', 'File', 'FileReader', 'DOMParser', 'XMLSerializer', 'ResizeObserver', 'IntersectionObserver', 'MutationObserver']);
+  const bad = [];
+  for (const [f, src] of parts) {
+    for (const m of src.matchAll(/\btypeof\s+([A-Za-z_$][\w$]*)\s*(?:===|!==|==|!=)\s*(?:'function'|'undefined')/g)) {
+      if (!declared.has(m[1]) && !BROWSER_GLOBALS.has(m[1])) bad.push(`${f}: typeof ${m[1]} guards a name no script defines`);
+    }
+    for (const m of src.matchAll(/([A-Za-z_$][\w$]*) is not defined/g)) {
+      bad.push(`${f}: text names "${m[1]} is not defined"`);
+    }
+  }
+  assert.deepStrictEqual(bad, [], `names no script defines:\n${bad.join('\n')}`);
+});
+
 test('shell.html annotates leaves only and uses every id once', () => {
   const parse = require(path.join(__dirname, 'i18n-shellparse.js'));
   const html = fs.readFileSync(parse.shellPath, 'utf8');
@@ -140,13 +171,26 @@ test('shell.html annotates leaves only and uses every id once', () => {
   assert.deepStrictEqual(parse.repeatedIds(html), [], 'ids that occur more than once');
   // Every id the page scripts look up directly is in the shell or is made by a script.
   assert.deepStrictEqual(parse.missingIds(html), [], 'ids the scripts look up and nothing creates');
+  assert.deepStrictEqual(parse.partsProblems(html), [], 'data-i18n-parts children do not match the places of their key');
 });
 
 test('every catalogue key is used and every used key exists', () => {
   const scan = require(path.join(__dirname, 'i18n-scan.js'));
   const used = scan.usedKeys();
   const have = new Set(enKeys);
-  const unused = [...have].filter((k) => !used.has(k)).sort();
+  // One key of main is not called anywhere (the older conversation-memory form); it stays in the
+  // catalogues so no key of main is lost, and it is named here instead of weakening the check.
+  // The six built-in skill descriptions are the same: the server sends them from its skill files
+  // (server/api/skills.rs LIBRARY) and the card hands the value to tr() (tr(s.description) in
+  // skilllibrary.js), so no literal in webui/*.js spells them. Named here by their text.
+  const UNUSED_OK = new Set(['{0} results',
+    // the plural key of the tool cards and the palette: the one form stands in the code
+    // (trPlural('{0} result', n)), the other form is its catalogue partner
+    'conversation memory {0} ({1} tokens x {2} chat{3})',
+    'Add tests that would have caught the bug', 'Find the cause of a failure instead of guessing',
+    'Review the current diff like a reviewer who has to approve it', 'Turn a range of commits into release notes',
+    'Write a commit message from the staged diff', 'Write or review a SQL query without breaking data']);
+  const unused = [...have].filter((k) => !used.has(k) && !UNUSED_OK.has(k)).sort();
   const missing = [...used].filter((k) => !have.has(k)).sort();
   assert.deepStrictEqual(unused, [], `unused catalogue keys: ${unused.slice(0, 5).join('; ')}`);
   assert.deepStrictEqual(missing, [], `keys used in code/page but missing: ${missing.slice(0, 5).join('; ')}`);
@@ -204,6 +248,9 @@ test('the end punctuation of a translation matches its key (the shifted-block gu
     'A pattern is matched against the model name; the longest match wins, ': 'fragment, Japanese closes the sentence',
     'Already have one? Choose a GGUF file, a Hugging Face model folder (config.json with .safetensors files), or type a Hugging Face name such as': 'fragment, Korean continues with a colon',
     'Apps that ask for a name like': 'fragment, Korean continues with a colon',
+    'mcp.servers.count': 'a count whose English value carries no end dot while the translations close the sentence',
+    '{0} skill{1} in {2}': 'the key ends with placeholders; the translations close the sentence with a dot',
+    ': too long for the context, the passages that match your question are used': 'a suffix glued after a file name in code; CJK and Korean close it as a sentence',
     'Keeps it in this list; the file stays where it is': 'Japanese/Korean/Hebrew close the sentence with a dot',
     'Runs natively inside': 'fragment, Japanese/Korean continue with a colon',
     'Runs real Wan checkpoints through': 'fragment, Japanese/Korean continue with a colon',
@@ -323,9 +370,40 @@ test('no catalogue key is a sentence fragment (one key per sentence, parts over 
     'Graphics cards of': 'a heading prefix naming whose cards follow',
     'Server up for': 'a duration label prefix, the time follows it',
     'and {0} more': 'the tail of a list whose count is the subject',
+    ' (automatic choice)': 'a trailing tag on the running-device line',
+    ' (small model or small context)': 'a trailing tag on the model size line',
+    ' ({0} % of the model)': 'a trailing tag on the stage share',
+    ' - problem: {0}': 'a trailing tag on the saved-in line',
+    ' Running now: {0}.': 'a trailing sentence on the server-build line',
+    ' The environment variable FLLM_DESKTOP_VARIANT={0} overrides this choice.': 'a trailing sentence on the server-build line',
+    ' layers {0}-{1}': 'a trailing tag on the split-stage line',
+    ' {0} threads.': 'a trailing tag on the instruction-set line',
+    ' · experts: {0}{1}': 'a trailing tag on the busy-slots line',
+    ', changed {0}': 'a trailing tag on the memory-entry date line',
+    ', key saved': 'a trailing tag on the provider kind line',
+    ', no key': 'a trailing tag on the provider kind line',
+    ', this computer or network': 'a trailing tag on the provider kind line',
+    ', {0} bad': 'a trailing tag on the research summary line',
+    ', {0} pages': 'a trailing tag on the document size line',
+    ', {0}% cached, {1} MB read/token': 'a trailing tag on the experts line',
+    ': too long for the context, the passages that match your question are used': 'a suffix glued after a document name in code',
+    '; delivery {0}': 'a trailing tag on the last-run line',
+    'Next run: {0}. ': 'the head of the task line; the space joins the following sentence',
+    'about {0} GB': 'a size approximation prefix, one word followed by a number',
+    '{0}, ': 'the category prefix of the memory-entry date line; the space joins the date',
     'in': 'the direction word of the network line (in/out)',
     'layers on the card,': 'the first half of a two-part layers line',
     'layers on the processor,': 'the second half of a two-part layers line',
+    ' · about {0} left': 'a trailing ETA tag on the download line; the time is the only word of its own',
+    'Cline, Roo Code, Kilo Code (VS Code extensions): the three fields to fill in': 'a tool description label; "in" is the particle of "to fill in", not a glued preposition',
+    '. Problem: {0}': 'a trailing tag after the saved-in line; the dot closes the sentence before it',
+    ' and ': 'the join word between two names in ragNames; the names themselves order the sentence',
+    ' (error {0})': 'a trailing tag on the web-search failure line',
+    ' Low and Medium stop the thinking after about 512 and 2048 tokens and let the model answer.': 'a trailing sentence on the thinking chip title',
+    ' Sent as the reasoning effort; models that cannot think may refuse it.': 'a trailing sentence on the thinking chip title',
+    ' There is no installer for this system yet; open the release page.': 'a trailing sentence on the version line',
+    ' by this server': 'a trailing tag on the blocked web access line',
+    ', model {0}': 'a trailing tag on the embeddings test line',
     'of': 'the ratio word of the clock line (x of peak)'
   };
   const bad = [];
@@ -378,6 +456,9 @@ test('no multiword entry equals English unless allow-listed with a reason', () =
     'Tie', 'Top K', 'Top P', 'Min P', 'Top-k', 'Top-p', 'Typical P', 'ShareGPT (conversations)',
     'AMD (HIP)', 'NVIDIA (CUDA)', // product names for the two GPU builds, spelled the same in every language
     '{0} MB', '{0} ms', // a size/time with no words of its own, spelled the same in every language
+    'Name: {0}', // the same word in German
+    'Skill: {0}', // the product spells the word Skill in German too ('Skill gespeichert')
+    'Prompt: {0}', // the same word in Spanish and Portuguese
     '{0} (error {1})', // error is the same word in Spanish
     '{0} ({1})', '{0} · {1}', // two values joined: the same in every language
     'NPU (experimental)', 'Tokens: {0}\nIDs: [{1}]\n\n{2}', // the same words in Spanish
@@ -387,7 +468,8 @@ test('no multiword entry equals English unless allow-listed with a reason', () =
     '{0} tokens/s · {1} tokens{2}', ' · prompt {0} tokens/s', // unit lines: tokens per second reads the same in these languages
     // endpoint and format labels: the same wire text in every language
     'Format (apng / avi)', 'Format (chatml | alpaca | sharegpt)', 'Quant (auto/q4_k/q8_0/bf16/f32)',
-    'Mirostat (0/1/2)', 'Authorization=Bearer ${MY_TOKEN}', 'GET /props (llama.cpp Server Properties)',
+    'Mirostat (0/1/2)', 'MJPEG AVI ({0}f)', 'Blind {0} · {1}', 'files_used: {0}', '{0} / {1}', '{0} s', // format and field names: identical in every language
+    'Authorization=Bearer ${MY_TOKEN}', 'GET /props (llama.cpp Server Properties)',
     'GET /v1/models (Models List)', 'POST /api/chat (Ollama Chat)', 'POST /v1/chat/completions (OpenAI Chat)',
     'POST /v1/embeddings (Embeddings)', 'POST /v1/messages (Anthropic Messages)', 'POST /v1/rerank (Document Reranker)',
     'POST /v1/responses (OpenAI Responses)', 'POST /v1/chat/completions/render (Template & Token IDs)',
@@ -410,6 +492,8 @@ test('no multiword entry equals English unless allow-listed with a reason', () =
     'HD 1024×1024', 'HD 1280×704 · 33f', 'Standard 832×480 · 17f', 'text_encoder (Qwen3-4B / clip_l)', 'vae (ae.safetensors)', 'Portrait 512×768', // "Portrait" is the same word in French
     // "tokens" and "bytes" are the same unit words in Spanish and Portuguese
     '{0} tokens · {1} bytes',
+    ', {0} pages', 'project.pages.word', // page/pages are the same words in French
+    'Error: {0}', 'project.chats.word', '{0} tokens', '{0} / {1} tokens', ' {0} threads.', // error/chat/tokens are the same words in Spanish; threads is the loanword in Portuguese
     '{0} s  {1}', '{0} {1}', '{0}: {1} ({2})', // second/unit formats: identical in every language
     // shell program names and a command template: identical by definition
     'bash / zsh', 'cmd', 'fllm-rs connect TOOL',
@@ -421,6 +505,10 @@ test('no multiword entry equals English unless allow-listed with a reason', () =
     'all / auto', 'auto / cuda:0 / cpu', 'off / mtp / lookup', 'auto / off',
     'off / auto / DEVICE', 'auto / direct / cache', 'auto / prefill / full',
     'q4_k_m / q8_0 / iq4_xs', 'none / eagle3 / medusa', 'Authorization=Bearer ',
+    'Ollama Cloud', 'Google Gemini', // product names, spelled the same in every language
+    '{0} threads, {1}', // the thread count reads the same in German, French and Portuguese
+    '. Problem: {0}', '{0}: {1}{2}', '{0}{1}', // punctuation/format tags: the same in German
+    ' (error {0})', 'prompt {0} tokens/s', '{0} tokens/s', // the same words in Spanish
     'fLLM: {0}', // the assistant's name before its words: the same in every language
   ]);
   const decode = (s) => s.replace(/&amp;/g, '&').replace(/&gt;/g, '>').replace(/&lt;/g, '<').replace(/&quot;/g, '"').replace(/&#39;/g, "'");
@@ -439,6 +527,24 @@ test('no multiword entry equals English unless allow-listed with a reason', () =
   }
 });
 
+
+test('a single word left in English shows in the languages of another script', () => {
+  // In Japanese, Hebrew, Russian, Korean and Chinese an entry equal to its English key is untranslated, one word
+  // or many, unless it is a name, a format, a command or an address.
+  const NAMES = new Set(['Anthropic', 'Ollama', 'Ollama Cloud', 'Brave', 'DuckDuckGo', 'SearXNG', 'Wikipedia', 'Smithery', 'Google Gemini', 'Markdown', 'Mirostat', 'PowerShell',
+    'Turbo', 'Top K', 'Top P', 'Min P', 'Top-k', 'Top-p', 'Min-p', 'Typical P', 'Typical-p', 'Esc', 'admin', 'auto', 'bash', 'cmd', 'npx', 'toml', 'cURL', 'OpenAI Python', 'OpenAI TypeScript',
+    'OpenAI-compatible', 'Claude Code CLI', 'AMD (HIP)', 'AMD ROCm', 'NVIDIA (CUDA)', 'NVIDIA CUDA', 'Intel SYCL', 'PCIe', 'LoRA', 'fLLM',
+    'Shell']); // Chinese writes the word Shell
+  const bad = [];
+  for (const lang of ['ja', 'he', 'ru', 'ko', 'zh']) {
+    const cat = flat(cats[lang]);
+    for (const [key, value] of Object.entries(cat)) {
+      if (value !== key || NAMES.has(key)) continue;
+      if (/^[A-Z][a-z]{2,}([ -]?[A-Za-z/]+)?( ?\.\.\.|…)?$/.test(key)) bad.push(`${lang}: "${key}"`);
+    }
+  }
+  assert.deepStrictEqual(bad, [], `still English:\n${bad.join('\n')}`);
+});
 
 test('values a user types and texts the model reads stay out of the translation', () => {
   const typed = { 'auto (or all, or a number)': /auto.*\ball\b/, 'auto (0.90)': /^auto \(0\.90\)$/ };

@@ -286,6 +286,18 @@ async function drawWithData() {
     const box = elById('skList');
     assert.ok(box.innerHTML.includes('deploy-app'), `drawn: ${box.innerHTML || box.textContent}`);
   });
+  test('the arena Markdown switch renders through the page renderer', () => {
+    const md = elById('chkArenaMarkdown');
+    const out = elById('arenaOutA');
+    if (!md || !out) return; // the test DOM only fabricates ids the shell has; both are in shell.html
+    md.checked = true;
+    vm.runInContext(`setArenaSideOutput('A', '# Title\\n\\n- one\\n- two')`, sandbox);
+    assert.ok(/<h1>Title<\/h1>/.test(out.innerHTML), `arena output: ${out.innerHTML}`);
+    assert.ok(/<li>one<\/li>/.test(out.innerHTML), `arena list: ${out.innerHTML}`);
+    md.checked = false;
+    vm.runInContext(`setArenaSideOutput('A', '# Title')`, sandbox);
+    assert.strictEqual(out.textContent, '# Title', 'without the switch the text stays plain');
+  });
 }
 
 // let the start-up promises (refreshStudioStatus().then(...)) settle, then judge

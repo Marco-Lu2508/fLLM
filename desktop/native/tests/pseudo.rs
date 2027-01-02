@@ -2372,6 +2372,7 @@ const EXEMPTION_TABLE: &[(&str, &str, &str, &str)] = &[
     ("store.rs", "?", "default_accent", "a serde default path"),
     ("providers.rs", "?", "skip_nulls", "a serde helper path"),
     ("memory.rs", "?", "Option::is_none", "a fn pointer in a table"),
+    ("memory.rs", "?", "Vec::is_empty", "a serde skip path on the card detail values, never drawn"),
     ("amdnpu.rs", "?", "camelCase", "a serde rename rule, decides json keys"),
     ("store.rs", "?", "default_temperature", "a serde default path"),
     ("store.rs", "?", "default_top_p", "a serde default path"),

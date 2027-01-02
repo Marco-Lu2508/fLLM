@@ -123,6 +123,8 @@ mod tokenizer_window;
 mod tour;
 #[path = "tour_once.rs"]
 mod tour_once;
+#[path = "toolcards_window.rs"]
+mod toolcards_window;
 #[path = "tour_window.rs"]
 mod tour_window;
 #[path = "ui.rs"]

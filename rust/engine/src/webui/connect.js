@@ -13,8 +13,8 @@
       card.className = 'app-card';
       card.style.marginTop = '12px';
       card.innerHTML =
-        '<div class="app-card-title">' + tr("Connect a coding tool") + '</div>' +
-        '<p class="app-item-desc" style="margin-bottom:10px;">' + tr("Pick your tool: you get the exact settings for this server and the model that is loaded now. The same text comes from {0} in a terminal, which can also write the files for you ({1}).", '<span class="mono">' + tr("fllm-rs connect TOOL") + '</span>', '<span class="mono">' + tr("--write") + '</span>') + '</p>' +
+        '<div class="app-card-title" data-ct-static="title">' + tr("Connect a coding tool") + '</div>' +
+        '<p class="app-item-desc" style="margin-bottom:10px;" data-ct-static="intro">' + tr("Pick your tool: you get the exact settings for this server and the model that is loaded now. The same text comes from {0} in a terminal, which can also write the files for you ({1}).", '<span class="mono">' + tr("fllm-rs connect TOOL") + '</span>', '<span class="mono">' + tr("--write") + '</span>') + '</p>' +
         '<div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin-bottom:10px;">' +
         '  <select class="ui-select" id="ctTool" style="width:auto;"></select>' +
         '  <select class="ui-select" id="ctShell" style="width:auto;"><option value="powershell">' + tr("PowerShell") + '</option><option value="sh">' + tr("bash / zsh") + '</option><option value="cmd">' + tr("cmd") + '</option></select>' +
@@ -61,7 +61,7 @@
           const p = document.createElement('div');
           p.className = 'app-item-desc';
           p.style.margin = '4px 0';
-          p.textContent = note;
+          p.textContent = tr(note);
           out.appendChild(p);
         });
         const env = (loaded.env && loaded.env[shellSelect.value]) || [];
@@ -83,7 +83,7 @@
             loaded.tools.forEach((t) => {
               const o = document.createElement('option');
               o.value = t.id;
-              o.textContent = t.id + ' - ' + t.what;
+              o.textContent = t.id + ' - ' + tr(t.what);
               toolSelect.appendChild(o);
             });
             toolSelect.value = 'claude-code';
@@ -96,6 +96,13 @@
 
       toolSelect.addEventListener('change', load);
       shellSelect.addEventListener('change', render);
+      // built before a saved language's catalogue arrives: refresh the static texts on a switch
+      window.__fllmRebuildQueue = window.__fllmRebuildQueue || [];
+      window.__fllmRebuildQueue.push(() => {
+        card.querySelector('[data-ct-static="title"]').textContent = tr('Connect a coding tool');
+        card.querySelector('[data-ct-static="intro"]').innerHTML = tr('Pick your tool: you get the exact settings for this server and the model that is loaded now. The same text comes from {0} in a terminal, which can also write the files for you ({1}).', '<span class="mono">' + tr('fllm-rs connect TOOL') + '</span>', '<span class="mono">' + tr('--write') + '</span>');
+        load();
+      });
       // the card is built when the pane is first shown, so the page start does not wait for it
       const nav = document.querySelector('#settingsMenuNav [data-spane="claude-code"]');
       let started = false;

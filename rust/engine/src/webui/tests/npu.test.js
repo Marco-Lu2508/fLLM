@@ -250,7 +250,7 @@ test('different chips and very different memory sizes do not merge', () => {
 test('the device choice and the role use the merged cards', () => {
   const c = L.deviceChoices({ devices: dup }, null, 'auto');
   assert.deepStrictEqual(c.map((x) => x.value), ['auto', 'cpu', 'vulkan:0']);
-  assert.strictEqual(c[2].label, 'Intel(R) Graphics (Vulkan)');
+  assert.deepStrictEqual({ labelKey: c[2].labelKey, labelValues: c[2].labelValues }, { labelKey: '{0} ({1})', labelValues: ['Intel(R) Graphics', 'Vulkan'] });
   const g = L.mergeDevices(dup, 'auto')[1];
   assert.strictEqual(L.deviceRole(g, 'auto', 'wgpu-vulkan:0', true), 'running');
   assert.strictEqual(L.deviceRole(g, 'cpu', 'wgpu-vulkan:0', true), '');

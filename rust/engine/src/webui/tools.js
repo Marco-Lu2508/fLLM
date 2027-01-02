@@ -156,25 +156,38 @@
       return hits.sort((a, b) => b.score - a.score || b.updatedAt - a.updatedAt).slice(0, limit || 4);
     }
 
+    // A label as { key, values }: the key is a catalogue entry, the values are the arguments
+    // of the call. The card saves both apart and looks the key up only when it is drawn, so
+    // a language change also changes cards of answers written earlier.
     const ctLabel = {
-      web_search: (a, done) => `${done ? 'Searched' : 'Searching'}: ${ctShort(a.query, 80)}`,
-      web_fetch: (a, done) => `${done ? 'Read' : 'Reading'}: ${ctShort(String(a.url || '').replace(/^https?:\/\//, ''), 80)}`,
-      memory: (a, done) => (done ? 'Memory' : 'Updating memory'),
-      search_chats: (a, done) => `${done ? 'Searched your chats' : 'Searching your chats'}: ${ctShort(a.query, 60)}`,
-      skill: (a, done) => `${done ? 'Skill' : 'Using a skill'}: ${ctShort(`${a.action || ''} ${a.name || ''}`.trim(), 60)}`,
-      schedule: (a, done) => `${done ? 'Schedule' : 'Setting up a schedule'}: ${ctShort(a.name || a.prompt, 60)}`,
+      web_search: (a, done) => ({ key: done ? 'Searched: {0}' : 'Searching: {0}', values: [ctShort(a.query, 80)] }),
+      web_fetch: (a, done) => ({ key: done ? 'Read: {0}' : 'Reading: {0}', values: [ctShort(String(a.url || '').replace(/^https?:\/\//, ''), 80)] }),
+      memory: (a, done) => ({ key: done ? 'Memory' : 'Updating memory', values: [] }),
+      search_chats: (a, done) => ({ key: done ? 'Searched your chats: {0}' : 'Searching your chats: {0}', values: [ctShort(a.query, 60)] }),
+      skill: (a, done) => ({ key: done ? 'Skill: {0}' : 'Using a skill: {0}', values: [ctShort(`${done ? '' : `${a.action || ''} `}${a.name || ''}`.trim(), 60)] }),
+      schedule: (a, done) => ({ key: done ? 'Schedule: {0}' : 'Setting up a schedule: {0}', values: [ctShort(a.name || a.prompt, 60)] }),
     };
+
+    /** { labelKey, labelValues } for a call's arguments, or the tool name itself. */
+    function ctLabelOf(name, a, done) {
+      if (!ctLabel[name]) return { labelKey: name, labelValues: [] };
+      const made = ctLabel[name](a || {}, done);
+      return { labelKey: made.key, labelValues: made.values };
+    }
 
     /**
      * Runs one tool call. env: { apiFetch, signal, budget: { per, left }, sources: [], memory: { apply(args) }, chats: { allow(), search(query) } }.
-     * Returns { text (for the model), card: { label, status: 'done' | 'error', detail?, change? } }.
+     * Returns { text (for the model), card: { labelKey, labelValues, status: 'done' | 'error', detailKey?, detailValues?, change? } }.
+     * The label and detail keep their catalogue key and values apart; the text for the model
+     * is unchanged. A finished detail text (an error of the model, the first line of a skill
+     * answer) stays in detail as it stands.
      */
     async function ctRunTool(call, env) {
       const name = call.name;
       const args = ctParseArgs(call.args);
-      const label = (a, done) => (ctLabel[name] ? ctLabel[name](a || {}, done) : name);
-      const fail = (text) => ({ text, card: { label: label(args, true), status: 'error', detail: text } });
-      if (!ctLabel[name]) return { text: `Error: unknown tool '${name}'.`, card: { label: name, status: 'error', detail: 'unknown tool' } };
+      const label = (a, done) => ctLabelOf(name, a, done);
+      const fail = (text) => ({ text, card: { ...label(args, true), status: 'error', detail: text } });
+      if (!ctLabel[name]) return { text: `Error: unknown tool '${name}'.`, card: { labelKey: name, labelValues: [], status: 'error', detailKey: 'unknown tool', detailValues: [] } };
       if (args === null) return fail(`Error: the arguments of ${name} are not valid JSON. Call it again with a JSON object such as ${CT_EXAMPLE[name]}.`);
       const room = () => Math.min(env.budget.per, env.budget.left);
       const spend = (text) => { env.budget.left -= text.length; return text; };
@@ -196,13 +209,13 @@
         }
         if (json.ok === false) return fail(`Error: ${json.error || 'the web search failed'}`);
         const results = (json.results || []).filter((r) => /^https?:\/\//i.test(r.url || ''));
-        if (!results.length) return { text: `No results for "${query}". Try other keywords or answer without the web.`, card: { label: label(args, true), status: 'done', detail: 'no results' } };
+        if (!results.length) return { text: `No results for "${query}". Try other keywords or answer without the web.`, card: { ...label(args, true), status: 'done', detailKey: 'no results', detailValues: [] } };
         const lines = results.map((r) => {
           const n = ctSourceNumber(env.sources, r.url, r.title, false);
           return `[${n}] ${ctShort(r.title, 120) || r.url} (${r.url})\n${ctShort(r.snippet, 300)}`;
         });
         const text = spend(ctClip(`Search results for "${query}". Cite sources as [n].\n\n${lines.join('\n\n')}`, room()));
-        return { text, card: { label: label(args, true), status: 'done', detail: `${results.length} result${results.length === 1 ? '' : 's'}` } };
+        return { text, card: { ...label(args, true), status: 'done', detailKey: '{0} result', detailCount: results.length, detailValues: [], detailPlural: true } };
       }
 
       if (name === 'web_fetch') {
@@ -222,7 +235,7 @@
         if (!page) return fail('Error: the page has no readable text.');
         const n = ctSourceNumber(env.sources, json.url || url, ctHost(url), true);
         const text = spend(ctClip(`[${n}] ${json.url || url}\n${page}`, room()));
-        return { text, card: { label: label(args, true), status: 'done', detail: `${page.length.toLocaleString('en-US')} characters` } };
+        return { text, card: { ...label(args, true), status: 'done', detailKey: '{0} characters', detailCount: page.length, detailValues: [], detailPlural: true } };
       }
 
       if (name === 'memory') {
@@ -232,10 +245,19 @@
         if (!c) {
           const refused = r.text.startsWith('Not saved');
           const quiet = String(args.action || '').toLowerCase() === 'list' || r.text === 'Already remembered.';
-          return { text: r.text, card: { label: refused ? 'Memory: not saved (looks like a secret)' : (quiet ? 'Memory checked' : `Memory: ${ctShort(r.text, 80)}`), status: refused || r.text.startsWith('Error') ? 'error' : 'done', quiet: quiet && !refused } };
+          const card = refused
+            ? { labelKey: 'Memory: not saved (looks like a secret)', labelValues: [] }
+            : quiet
+              ? { labelKey: 'Memory checked', labelValues: [] }
+              : { labelKey: 'Memory: {0}', labelValues: [ctShort(r.text, 80)] };
+          return { text: r.text, card: { ...card, status: refused || r.text.startsWith('Error') ? 'error' : 'done', quiet: quiet && !refused } };
         }
-        const labelText = c.kind === 'add' ? `Saved to memory: ${c.after.text}` : c.kind === 'update' ? `Updated memory: ${c.after.text}` : `Removed from memory: ${c.before.text}`;
-        return { text: r.text, card: { label: ctShort(labelText, 140), status: 'done', change: c } };
+        const card = c.kind === 'add'
+          ? { labelKey: 'Saved to memory: {0}', labelValues: [ctShort(c.after.text, 140)] }
+          : c.kind === 'update'
+            ? { labelKey: 'Updated memory: {0}', labelValues: [ctShort(c.after.text, 140)] }
+            : { labelKey: 'Removed from memory: {0}', labelValues: [ctShort(c.before.text, 140)] };
+        return { text: r.text, card: { ...card, status: 'done', change: c } };
       }
 
       // skills and scheduled tasks (skills.js): they check their own arguments and the schedule asks the user first
@@ -244,13 +266,18 @@
         const check = name === 'skill' ? window.fllmSkillCheckArgs : window.fllmScheduleCheckArgs;
         if (!run) return fail(`Error: the tool ${name} is not available.`);
         const problem = check ? check(args) : '';
-        if (problem) return fail(`Error: ${problem}`);
+        // a task that was not saved keeps the label of the attempt, so it never looks scheduled (as in the desktop app)
+        const unsaved = (text) => ({ text, card: { ...label(args, name === 'skill'), status: 'error', detail: text } });
+        if (problem) return unsaved(`Error: ${problem}`);
         try {
           const text = String(await run(args, {}));
-          return { text: ctClip(text, room()), card: { label: label(args, true), status: 'done', detail: ctShort(text.split('\n')[0], 80) } };
+          if (text.startsWith('Error: ')) return unsaved(text);
+          if (text.startsWith('The user declined')) return { text, card: { ...label(args, false), status: 'error', detailKey: 'you declined', detailValues: [] } };
+          if (name === 'schedule') return { text, card: { ...label(args, true), status: 'done', detailKey: 'When: {0}', detailValues: [ctShort(args.when, 60)] } };
+          return { text: ctClip(text, room()), card: { ...label(args, true), status: 'done', detail: ctShort(text.split('\n')[0], 80) } };
         } catch (e) {
           if (e.name === 'AbortError') throw e;
-          return fail(`Error: ${e.message}`);
+          return unsaved(`Error: ${e.message}`);
         }
       }
 
@@ -259,9 +286,9 @@
       if (!query) return fail('Error: "query" is required.');
       if (!(await env.chats.allow())) return fail('The user did not allow searching their earlier chats. Say so and continue without it.');
       const hits = env.chats.search(query);
-      if (!hits.length) return { text: `No earlier chat matches "${query}".`, card: { label: label(args, true), status: 'done', detail: 'nothing found' } };
+      if (!hits.length) return { text: `No earlier chat matches "${query}".`, card: { ...label(args, true), status: 'done', detailKey: 'nothing found', detailValues: [] } };
       const text = spend(ctClip(hits.map((h, i) => `${i + 1}. "${h.title}" (${h.updatedAt ? new Date(h.updatedAt).toISOString().slice(0, 10) : 'earlier'})\n${h.snippets.join('\n')}`).join('\n\n'), room()));
-      return { text, card: { label: label(args, true), status: 'done', detail: `${hits.length} chat${hits.length === 1 ? '' : 's'}` } };
+      return { text, card: { ...label(args, true), status: 'done', detailKey: 'project.chats.word', detailCount: hits.length, detailValues: [], detailPlural: true } };
     }
 
     /**
@@ -293,6 +320,20 @@
       }
     }
     // @pure-end
+
+    /** The drawn label of a card, looked up now. A card of an older version holds only the
+     * finished English text in label; it is shown as it stands. */
+    function trCardLabel(c) {
+      if (c.labelKey) return tr(c.labelKey, ...(c.labelValues || []));
+      return c.label || c.name || '';
+    }
+
+    /** The drawn detail (the title of the card), looked up now. */
+    function trCardDetail(c) {
+      if (c.detailKey) return c.detailPlural ? trPlural(c.detailKey, c.detailCount, ...(c.detailValues || [])) : tr(c.detailKey, ...(c.detailValues || []));
+      return c.detail || '';
+    }
+
 
     // ---- what is offered in a chat ------------------------------------------------------------------------
     /** Which tools chat `t` (null: a chat about to start) is offered. Also read by prompts.js to describe them. */
@@ -353,7 +394,7 @@
         chats: {
           allow: async () => {
             if (t.chatSearch === undefined) {
-              t.chatSearch = Boolean(await askDialog({ title: 'Search your earlier chats?', text: 'The assistant wants to look through your earlier chats on this computer to answer you. Allow this in this chat?', ok: 'Allow' }));
+              t.chatSearch = Boolean(await askDialog({ title: tr('Search your earlier chats?'), text: tr('The assistant wants to look through your earlier chats on this computer to answer you. Allow this in this chat?'), ok: tr('Allow') }));
               saveThreads();
             }
             return t.chatSearch;
@@ -392,12 +433,12 @@
         return { content: splitReasoning(aNode.content).answer, calls: calls.filter((c) => c.name) };
       };
       const run = async (call) => {
-        const card = { id: uid('tc'), name: call.name, label: (ctLabel[call.name] || (() => call.name))(ctParseArgs(call.args) || {}, false), status: 'running' };
+        const card = { id: uid('tc'), name: call.name, ...ctLabelOf(call.name, ctParseArgs(call.args) || {}, false), status: 'running' };
         aNode.tools.push(card);
         ctPaint(aNode);
         let out;
         try {
-          out = names.includes(call.name) ? await ctRunTool(call, env) : { text: `Error: the tool '${call.name}' is not available. Available tools: ${names.join(', ')}.`, card: { label: call.name, status: 'error' } };
+          out = names.includes(call.name) ? await ctRunTool(call, env) : { text: `Error: the tool '${call.name}' is not available. Available tools: ${names.join(', ')}.`, card: { labelKey: call.name, labelValues: [], status: 'error' } };
         } catch (e) {
           card.status = 'error';
           throw e;
@@ -411,11 +452,11 @@
       try {
         await ctLoop({ messages: apiMessages(t, userId), tools: offered, stream, run, isStopped: () => signal.aborted });
       } finally {
-        aNode.tools = (aNode.tools || []).map((c) => (c.status === 'running' ? { ...c, status: 'error', detail: 'stopped' } : c));
+        aNode.tools = (aNode.tools || []).map((c) => (c.status === 'running' ? { ...c, status: 'error', detailKey: 'stopped', detailValues: [] } : c));
         if (!aNode.tools.length) aNode.tools = undefined;
       }
       if (!signal.aborted && !splitReasoning(aNode.content).answer && !aNode.error) {
-        aNode.error = aNode.finish === 'length' ? 'The model ran out of tokens before it wrote an answer. Raise Max tokens in Sampling.' : 'The model did not write an answer.';
+        aNode.error = aNode.finish === 'length' ? tr('The model ran out of tokens before it wrote an answer. Raise Max tokens in Sampling.') : tr('The model did not write an answer.');
       }
     }
 
@@ -432,9 +473,9 @@
       const cards = (m.tools || []).filter((c) => !c.quiet);
       if (!cards.length) return '';
       return `<div class="tool-cards">${cards.map((c) => `
-        <div class="tool-card is-${c.status}${c.undone ? ' undone' : ''}" title="${escapeHtml(tr(c.detail || ''))}">
+        <div class="tool-card is-${c.status}${c.undone ? ' undone' : ''}" title="${escapeHtml(trCardDetail(c))}">
           <svg viewBox="0 0 24 24" class="icon icon-sm">${CT_ICON[c.name] || CT_ICON.web_search}</svg>
-          <span class="tool-card-label">${escapeHtml(c.undone ? `${c.label} (${tr('undone')})` : c.label)}</span>
+          <span class="tool-card-label">${escapeHtml(c.undone ? `${trCardLabel(c)} (${tr('undone')})` : trCardLabel(c))}</span>
           ${c.status === 'running' ? '<span class="tool-card-spin"></span>' : ''}
           ${c.change && !c.undone && !m.streaming ? `<button class="tool-card-undo" data-ct-undo="${escapeHtml(c.id)}">${tr('Undo')}</button>` : ''}
         </div>`).join('')}</div>`;

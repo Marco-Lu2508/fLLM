@@ -126,8 +126,8 @@
     // A key combination is a text such as "Mod+Shift+K": Mod is Ctrl (Cmd on macOS), then Ctrl (macOS only), Alt, Shift, and one key.
     // @pure-begin
     const SHORTCUTS = [
-      { id: 'newChat', keys: 'Mod+N', desc: 'New chat (new session in Code)' },
-      { id: 'search', keys: 'Mod+K', desc: 'Search chats and settings' },
+      { id: 'newChat', keys: 'Mod+N', desc: 'New chat' },
+      { id: 'search', keys: 'Mod+K', desc: 'Search chats' },
       { id: 'dictate', keys: 'Mod+Shift+D', desc: 'Dictate with the microphone' },
       { id: 'liveConversation', keys: 'Alt+4', desc: 'Open the live conversation' },
       { id: 'focusComposer', keys: 'Shift+Escape', desc: 'Put the cursor in the message field' },
@@ -212,17 +212,17 @@
     function checkCombo(combos, id, text) {
       const combo = normCombo(text);
       const p = parseCombo(combo);
-      if (!p) return { ok: false, error: 'Press a key combination.' };
+      if (!p) return { ok: false, error: tr('Press a key combination.') };
       const named = p.key.length > 1;
       if (!p.mods.length && !(named && !['Enter', 'Tab', 'Space', 'Backspace', 'Delete'].includes(p.key))) {
-        return { ok: false, error: 'Use at least one of Ctrl, Alt or Cmd with the key, so typing is not disturbed.' };
+        return { ok: false, error: tr('Use at least one of Ctrl, Alt or Cmd with the key, so typing is not disturbed.') };
       }
-      if (p.mods.length === 1 && p.mods[0] === 'Shift' && !named) return { ok: false, error: 'Shift alone is used for typing capital letters.' };
+      if (p.mods.length === 1 && p.mods[0] === 'Shift' && !named) return { ok: false, error: tr('Shift alone is used for typing capital letters.') };
       for (const f of FIXED_KEYS) {
-        if (normCombo(f.keys) === combo) return { ok: false, error: `${formatCombo(combo, false)} is fixed: ${f.desc}.` };
+        if (normCombo(f.keys) === combo) return { ok: false, error: tr('{0} is fixed: {1}.', formatCombo(combo, false), tr(f.desc)) };
       }
       for (const s of SHORTCUTS) {
-        if (s.id !== id && combos[s.id] === combo) return { ok: false, error: `${formatCombo(combo, false)} is already used for: ${s.desc}.` };
+        if (s.id !== id && combos[s.id] === combo) return { ok: false, error: tr('{0} is already used for: {1}.', formatCombo(combo, false), tr(s.desc)) };
       }
       return { ok: true, combo };
     }
@@ -254,11 +254,11 @@
       $('shortcutsBody').innerHTML =
         SHORTCUTS.map((s) => {
           const changed = Boolean(shortcutOverrides[s.id]);
-          return `<tr data-sc="${s.id}"><td>${escapeHtml(s.desc)}</td>
-            <td class="sc-keys">${shortcutCapture === s.id ? '<span class="sc-wait">Press the new keys (Esc cancels)</span>' : keyChip(shortcutCombos[s.id])}</td>
-            <td class="sc-actions"><button class="btn btn-xs btn-ghost" data-sc-change="${s.id}">${shortcutCapture === s.id ? 'Cancel' : 'Change'}</button>${changed ? `<button class="btn btn-xs btn-ghost" data-sc-reset="${s.id}">Reset</button>` : ''}</td></tr>`;
+          return `<tr data-sc="${s.id}"><td>${escapeHtml(tr(s.desc))}</td>
+            <td class="sc-keys">${shortcutCapture === s.id ? `<span class="sc-wait">${escapeHtml(tr('Press the new keys (Esc cancels)'))}</span>` : keyChip(shortcutCombos[s.id])}</td>
+            <td class="sc-actions"><button class="btn btn-xs btn-ghost" data-sc-change="${s.id}">${escapeHtml(shortcutCapture === s.id ? tr('Cancel') : tr('Change'))}</button>${changed ? `<button class="btn btn-xs btn-ghost" data-sc-reset="${s.id}">${escapeHtml(tr('Reset'))}</button>` : ''}</td></tr>`;
         }).join('') +
-        FIXED_KEYS.filter((f) => f.keys !== '?').map((f) => `<tr class="sc-fixed"><td>${escapeHtml(f.desc)}</td><td class="sc-keys">${keyChip(f.keys)}</td><td></td></tr>`).join('');
+        FIXED_KEYS.filter((f) => f.keys !== '?').map((f) => `<tr class="sc-fixed"><td>${escapeHtml(tr(f.desc))}</td><td class="sc-keys">${keyChip(f.keys)}</td><td></td></tr>`).join('');
       $('shortcutsMessage').textContent = shortcutMessage;
       $('btnShortcutsReset').style.display = Object.keys(shortcutOverrides).length ? '' : 'none';
     }
@@ -271,7 +271,7 @@
     function closeShortcuts() { shortcutCapture = null; $('helpModal').classList.remove('open'); }
     $('helpClose').addEventListener('click', closeShortcuts);
     $('helpModal').addEventListener('click', (e) => { if (e.target === $('helpModal')) closeShortcuts(); });
-    $('btnShortcutsReset').addEventListener('click', () => { shortcutOverrides = {}; shortcutMessage = 'All shortcuts are back to their defaults.'; saveShortcuts(); renderShortcutsPanel(); });
+    $('btnShortcutsReset').addEventListener('click', () => { shortcutOverrides = {}; shortcutMessage = tr('All shortcuts are back to their defaults.'); saveShortcuts(); renderShortcutsPanel(); });
     $('shortcutsBody').addEventListener('click', (e) => {
       const change = e.target.closest('[data-sc-change]');
       const reset = e.target.closest('[data-sc-reset]');
@@ -332,7 +332,7 @@
         shortcutOverrides[shortcutCapture] = result.combo;
         shortcutCapture = null;
         saveShortcuts();
-        shortcutMessage = 'Saved.';
+        shortcutMessage = tr('Saved.');
         renderShortcutsPanel();
         return;
       }
@@ -369,8 +369,24 @@
     uiBootCatalogue();
     const langHost = document.getElementById('uiLangPickerHost');
     if (langHost) langHost.appendChild(uiLanguageSelect('selUiLang'));
-    window.__fllmRedrawForLanguage = () => { renderThreadList(); renderChatArea(); };
-    window.__fllmRebuildPanesForLanguage = () => { for (const f of (window.__fllmRebuildQueue || [])) { try { f(); } catch (e) { console.warn('[i18n] pane rebuild failed', e); } } };
+    window.__fllmRedrawForLanguage = () => {
+      // Everything drawn before the catalogue arrived must be drawn again in the new language:
+      // the thread list and chat, the projects sidebar, the hero and footer, the group title
+      // and the shortcuts panel. Panes built by other scripts rebuild through the queue below.
+      $('threadGroupTitle').textContent = tr('Chats');
+      renderThreadList();
+      renderChatArea();
+      if (typeof prjRenderSidebar === 'function') prjRenderSidebar();
+      if (typeof prjBulkPaint === 'function') prjBulkPaint();
+      if (typeof asstRender === 'function') asstRender();
+      if (typeof memRender === 'function') memRender();
+      if (state.status) refreshStudioStatus();
+      if (typeof renderShortcutsPanel === 'function') renderShortcutsPanel();
+      if (typeof applyAppearance === 'function') applyAppearance(); // accent names are titles
+      const langHost2 = document.getElementById('uiLangPickerHost');
+      const langSel = langHost2 && langHost2.querySelector('select');
+      if (langSel) langSel.setAttribute('aria-label', tr('Language'));
+    };
     window.__fllmRebuildPanesForLanguage = () => { for (const f of (window.__fllmRebuildQueue || [])) { try { f(); } catch (e) { console.warn('[i18n] pane rebuild failed', e); } } };
     // panes built by other scripts before boot.js held the saved language already, but boot's own
     // first applyUiLanguage must also rebuild what was drawn before the catalogue landed
@@ -393,6 +409,6 @@
         sendChatPrompt();
       }, 400);
     });
-    setTimeout(() => { state.updateChecked = true; checkUpdate().then(() => { if (state.update?.newer) toast(`Version ${state.update.latest} is available: see Models.`); }); }, 4000);
+    setTimeout(() => { state.updateChecked = true; checkUpdate().then(() => { if (state.update?.newer) toast(tr('Version {0} is available: see Models.', state.update.latest)); }); }, 4000);
     if (window.matchMedia('(max-width: 760px)').matches) toggleSidebar(); // on a phone the rail would cover the page
     setInterval(() => { if (!document.hidden) refreshStudioStatus(); }, 2000); // a hidden tab asks nothing

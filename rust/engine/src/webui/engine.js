@@ -27,7 +27,7 @@
       const toggle = (id) => `<label class="ui-switch"><input type="checkbox" id="${id}"><span class="ui-switch-track"></span></label>`;
       pane.innerHTML =
         '<div class="app-card"><div class="app-card-title">' + tr("Answers that were given before") + '</div>' +
-        row('', tr("Remember identical answers"), tr("When the same request with temperature 0 comes again, the saved answer is returned at once instead of being computed again. Requests with a temperature above 0, with images, tools or streaming never use it."), select('engOutputCache', [['exact', 'On'], ['off', 'Off']])) +
+        row('', tr("Remember identical answers"), tr("When the same request with temperature 0 comes again, the saved answer is returned at once instead of being computed again. Requests with a temperature above 0, with images, tools or streaming never use it."), select('engOutputCache', [['exact', tr('On')], ['off', tr('Off')]])) +
         row('', tr("Memory for saved answers"), tr("The cache never grows beyond this size; the oldest answers go first."), number('engCacheMb', 1) + ' <span class="app-item-desc">MB</span>') +
         row('', tr("Keep answers for (seconds)"), tr("After this time a saved answer is dropped."), number('engCacheTtl', 1)) +
         row('', tr("Who shares saved answers"), tr("“Everyone” shares one cache. “Per key and user” keeps the answers of each API key (and the user field of the request) apart; a request that has neither is not saved. Use it when several people use the server."), select('engCacheScope', [['global', tr("Everyone")], ['tenant', tr("Per key and user")], ['off', tr("Nobody (no saving)")]])) +
@@ -37,11 +37,11 @@
         '<div class="app-card" style="margin-top:12px;"><div class="app-card-title">' + tr("Speed and memory") + '</div>' +
         row('', tr("Share the start of prompts"), tr("Requests that begin with the same text (a system prompt, a long document) reuse the work already done for it. Turn it off if people on this server must not share anything."), toggle('engPrefixCache')) +
         row('', tr("Remember the start of a conversation (Qwen3.5, Mamba, RWKV)"), tr("Models with recurrent layers cannot point at old work like other models, so they read the whole conversation again on every message. With this on, the server keeps a copy of the model’s state at the end of each prompt and continues from it when the next prompt starts the same way. Automatic: on. Turn it off to save memory."), toggle('engStateCache')) +
-        row('', tr("Memory for those copies"), tr("One copy of a 9B model takes about 100 MB. The oldest copy goes first when the limit is reached."), number('engStateMb', 1) + ' <span class=\"app-item-desc\">MB</span>') +
+        row('', tr("Memory for those copies"), tr("One copy of a 9B model takes about 100 MB. The oldest copy goes first when the limit is reached."), number('engStateMb', 1) + ' <span class="app-item-desc">MB</span>') +
         row('', tr("Compress resting state (StateTier)"), tr("Keeps the idle copies rounded to 8 bits, so 3 to 4 times as many fit. An answer that continues from a rounded copy can differ from one that read the whole conversation. Off (the default): the copies are exact."), toggle('engStateTier')) +
         '<div class=\"app-item-desc mono\" id=\"engStateStats\" style=\"padding:8px 4px 0;font-size:11px;\"></div>' +
         row('', tr("Separate this installation"), tr("A text that keeps the shared prompt blocks of this server apart from those of another server. Leave it empty unless you run several."), '<input type="text" id="engPrefixSalt" class="ui-input mono" style="width:min(180px,100%);" autocomplete="off">') +
-        row('', tr("When memory runs out"), tr("“Recompute” drops the work of a waiting request and does it again later (saves memory). “Move to RAM” keeps it in the main memory (faster to continue, needs RAM)."), select('engPreemption', [['recompute', 'Recompute'], ['swap', 'Move to RAM']])) +
+        row('', tr("When memory runs out"), tr("“Recompute” drops the work of a waiting request and does it again later (saves memory). “Move to RAM” keeps it in the main memory (faster to continue, needs RAM)."), select('engPreemption', [['recompute', tr('Recompute')], ['swap', tr('Move to RAM')]])) +
         '</div>' +
         '<div class="app-card" style="margin-top:12px;"><div class="app-card-title">' + tr("Prompt blocks on disk") + '</div>' +
         row('', tr("Keep shared prompt blocks on disk"), tr("A folder where the work done for long shared prompts (system prompts, documents) is saved, so a restart does not have to redo it. Empty means off. Use a fast disk; the folder is never read from another program."), '<input type="text" id="engKvDir" class="ui-input mono" style="width:min(260px,100%);flex:1 1 180px;" placeholder="' + tr("off (type a full folder path)") + '" autocomplete="off">') +
@@ -94,9 +94,9 @@
           const data = await res.json();
           const cache = data.output_cache || {};
           el('engCacheStats').textContent = tr("now: {0} saved answers, {1} · answered from the cache {2} times, computed {3} times, {4} prompt tokens saved", cache.entries ?? 0, formatBytes(cache.bytes || 0), cache.hits ?? 0, cache.misses ?? 0, cache.saved_prompt_tokens ?? 0) +
-            (data.coalescing ? ` · identical requests shared: ${data.coalescing.followers ?? 0}` : '');
+            (data.coalescing ? tr(' · identical requests shared: {0}', data.coalescing.followers ?? 0) : '');
           const t = data.telemetry || {};
-          el('engOtelStats').textContent = t.enabled ? `sending traces · ${t.sent ?? 0} batches sent, ${t.dropped ?? 0} dropped` : 'telemetry is off';
+          el('engOtelStats').textContent = t.enabled ? tr('sending traces · {0} batches sent, {1} dropped', t.sent ?? 0, t.dropped ?? 0) : tr('telemetry is off');
           el('engDrain').checked = Boolean(data.draining);
           el('engCacheClear').disabled = false;
           el('engDrain').disabled = false;
@@ -113,7 +113,7 @@
           const res = await apiFetch('/admin/kv-tier');
           if (!res.ok) throw new Error(String(res.status));
           const t = await res.json();
-          el('engKvStats').textContent = t.enabled === false ? 'The disk copy is off.' : `now: ${t.dir ? `${formatBytes(t.used_bytes || 0)} of ${formatBytes(t.max_bytes || 0)} on disk` : 'no folder'}${t.ram_max_bytes ? ` · ${formatBytes(t.ram_used_bytes || 0)} of ${formatBytes(t.ram_max_bytes)} in memory (${t.ram_blocks ?? 0} blocks, ${t.ram_hits ?? 0} read from there)` : ''} · ${t.hits ?? 0} blocks read back, ${t.spills ?? 0} written, ${t.drops ?? 0} skipped`;
+          el('engKvStats').textContent = t.enabled === false ? tr('The disk copy is off.') : tr('now: {0}{1} · {2} blocks read back, {3} written, {4} skipped', t.dir ? tr('{0} of {1} on disk', formatBytes(t.used_bytes || 0), formatBytes(t.max_bytes || 0)) : tr('no folder'), t.ram_max_bytes ? tr(' · {0} of {1} in memory ({2} blocks, {3} read from there)', formatBytes(t.ram_used_bytes || 0), formatBytes(t.ram_max_bytes), t.ram_blocks ?? 0, t.ram_hits ?? 0) : '', t.hits ?? 0, t.spills ?? 0, t.drops ?? 0);
           el('engKvClear').disabled = false;
           el('engPrefixClear').disabled = false;
           try {
@@ -122,8 +122,8 @@
             const st = pdata?.state_checkpoints || pdata;
             const tierLabel = st?.tier ? ` · tier=${st.tier}` : '';
             const ratioLabel = Number(st?.compression_ratio) > 0 ? ` · ${Number(st.compression_ratio).toFixed(2)}× compressed` : '';
-            el('engStateStats').textContent = !st ? '' : st.enabled === false ? 'This model does not need copies of its state (or they are off).'
-              : `now: ${st.entries ?? 0} copies, ${formatBytes(st.bytes || 0)}${st.budget_bytes ? ` of ${formatBytes(st.budget_bytes)}` : ''}${ratioLabel}${tierLabel} · ${st.hits ?? 0} hits`;
+            el('engStateStats').textContent = !st ? '' : st.enabled === false ? tr('This model does not need copies of its state (or they are off).')
+              : tr('now: {0} copies, {1}{2}{3}{4} · {5} hits', st.entries ?? 0, formatBytes(st.bytes || 0), st.budget_bytes ? tr(' of {0}', formatBytes(st.budget_bytes)) : '', ratioLabel, tierLabel, st.hits ?? 0);
           } catch { el('engStateStats').textContent = ''; }
         } catch {
           el('engKvStats').textContent = tr("Load a model to see the live numbers.");
@@ -140,7 +140,7 @@
           saved = data.values || {};
           fill(saved);
           const env = data.set_by_environment || [];
-          say(env.length ? `Set by the environment of the server and not changeable here: ${env.join(', ')}.` : '');
+          say(env.length ? tr('Set by the environment of the server and not changeable here: {0}.', env.join(', ')) : '');
         } catch (e) {
           say(tr("Could not read the settings: {0}", ((e && e.message) || e)));
         }
@@ -152,10 +152,10 @@
         try {
           const res = await apiFetch('/api/studio/engine', { method: 'POST', body });
           const data = await res.json().catch(() => ({}));
-          if (!res.ok) { say((data.error && data.error.message) || 'Could not save it.'); return false; }
+          if (!res.ok) { say((data.error && data.error.message) || tr('Could not save it.')); return false; }
           saved = data.values || {};
           el('engRestart').style.display = '';
-          say(message || 'Saved. The changes take effect when the server restarts.');
+          say(message || tr('Saved. The changes take effect when the server restarts.'));
           return true;
         } catch (e) {
           say(tr("Could not save it: {0}", ((e && e.message) || e)));
@@ -165,10 +165,10 @@
 
       el('engSave').addEventListener('click', () => save(collect()));
       el('engReset').addEventListener('click', async () => {
-        if (!await confirmDialog('Set every option on this page back to its default?')) return;
+        if (!await confirmDialog(tr('Set every option on this page back to its default?'))) return;
         const body = {};
         for (const key of Object.keys(FIELDS)) body[key] = typeof defaults[key] === 'boolean' ? defaults[key] : (typeof defaults[key] === 'number' ? defaults[key] : String(defaults[key] ?? ''));
-        if (await save(body, 'Back to the defaults. They take effect when the server restarts.')) fill(defaults);
+        if (await save(body, tr('Back to the defaults. They take effect when the server restarts.'))) fill(defaults);
       });
       el('engRestart').addEventListener('click', async () => {
         $('switchTitle').textContent = tr("Restarting");
@@ -176,30 +176,30 @@
         $('switchOverlay').classList.add('open');
         const res = await apiFetch('/api/studio/restart', { method: 'POST' });
         if (!res.ok) { $('switchOverlay').classList.remove('open'); say(tr("The server could not be restarted.")); return; }
-        await waitForRestart(() => true, 'Starting the server ...');
+        await waitForRestart(() => true, tr('Starting the server ...'));
       });
       el('engCacheClear').addEventListener('click', async () => {
         const res = await apiFetch('/admin/cache', { method: 'DELETE' });
         const data = await res.json().catch(() => ({}));
-        toast(res.ok ? `${data.cleared ?? 0} saved answers removed.` : 'The cache could not be emptied.');
+        toast(res.ok ? trPlural('cache.answers_removed', data.cleared ?? 0) : tr('The cache could not be emptied.'));
         live();
       });
       el('engKvClear').addEventListener('click', async () => {
-        if (!await confirmDialog('Delete every prompt block that is saved on disk?')) return;
+        if (!await confirmDialog(tr('Delete every prompt block that is saved on disk?'))) return;
         const res = await apiFetch('/admin/kv-tier', { method: 'DELETE' });
         const data = await res.json().catch(() => ({}));
-        toast(res.ok ? `${data.removed ?? 0} blocks deleted.` : 'The blocks could not be deleted.');
+        toast(res.ok ? trPlural('cache.blocks_deleted', data.removed ?? 0) : tr('The blocks could not be deleted.'));
         liveKv();
       });
       el('engPrefixClear').addEventListener('click', async () => {
         const res = await apiFetch('/admin/prefix-cache', { method: 'DELETE' });
         const data = await res.json().catch(() => ({}));
-        toast(res.ok ? `${data.dropped ?? 0} shared prompts forgotten.` : 'The cache could not be emptied.');
+        toast(res.ok ? trPlural('cache.prompts_forgotten', data.dropped ?? 0) : tr('The cache could not be emptied.'));
       });
       el('engDrain').addEventListener('change', async (e) => {
         const res = await apiFetch('/admin/drain', { method: e.target.checked ? 'POST' : 'DELETE' });
         if (!res.ok) { e.target.checked = !e.target.checked; toast(tr('The server did not accept that.')); }
-        else toast(e.target.checked ? 'The server takes no new requests.' : 'The server takes requests again.');
+        else toast(e.target.checked ? tr('The server takes no new requests.') : tr('The server takes requests again.'));
       });
 
       button.addEventListener('click', load);

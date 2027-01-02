@@ -190,7 +190,7 @@
         delete body.response_format;
         res = await apiFetch('/v1/chat/completions', { method: 'POST', body, signal });
       }
-      if (!res.ok) throw new Error((await ragErrorDetail(res)) || `The server answered with error ${res.status}`);
+      if (!res.ok) throw new Error((await ragErrorDetail(res)) || tr('The server answered with error {0}', res.status));
       const data = await res.json();
       return researchClean(data.choices?.[0]?.message?.content || '');
     }
@@ -236,9 +236,9 @@
       if (r.notice) return `<div class="research-progress warn">${escapeHtml(r.notice)}</div>`;
       if (r.running) {
         const count = r.total ? ` (${r.done}/${r.total})` : '';
-        return `<div class="research-progress busy"><b>Research</b> · round ${r.round} of ${RESEARCH_MAX_ROUNDS} · step ${r.step} of ${r.steps}: ${escapeHtml(r.phase)}${count}</div>`;
+        return `<div class="research-progress busy"><b>${escapeHtml(tr("Research"))}</b> · ${escapeHtml(tr('round {0} of {1} · step {2} of {3}: {4}', r.round, RESEARCH_MAX_ROUNDS, r.step, r.steps, tr(r.phase))) }${count}</div>`;
       }
-      return r.stopped ? '<div class="research-progress warn">Research stopped.</div>' : '';
+      return r.stopped ? '<div class="research-progress warn">' + tr('Research stopped.') + '</div>' : '';
     }
 
     function researchLogHtml(node) {
@@ -248,15 +248,15 @@
       const ok = pages.filter((p) => p.ok).length;
       const bad = pages.length - ok;
       const secs = r.running ? Math.round((performance.now() - r.t0) / 1000) : r.seconds;
-      const summary = `Research log · ${r.queries.length} ${r.queries.length === 1 ? 'query' : 'queries'}, ${ok} ${ok === 1 ? 'page' : 'pages'} read${bad ? `, ${bad} failed` : ''}, ${secs || 0} s`;
-      const queries = r.queries.length ? `<div class="research-sec"><b>Queries</b><ol>${r.queries.map((q) => `<li>${escapeHtml(q)}</li>`).join('')}</ol></div>` : '';
-      const list = pages.length ? `<div class="research-sec"><b>Pages</b>${pages.map((p) => {
+      const summary = trPlural('research.log.line', r.queries.length, trPlural('research.pages', ok), bad ? tr(', {0} failed', bad) : '', secs || 0);
+      const queries = r.queries.length ? `<div class="research-sec"><b>${escapeHtml(tr("Queries"))}</b><ol>${r.queries.map((q) => `<li>${escapeHtml(q)}</li>`).join('')}</ol></div>` : '';
+      const list = pages.length ? `<div class="research-sec"><b>${escapeHtml(tr("Pages"))}</b>${pages.map((p) => {
         const head = `${p.n ? `[${p.n}] ` : ''}<a href="${escapeHtml(p.url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(p.title)}</a>${p.date ? ` <span class="research-date">${escapeHtml(p.date)}</span>` : ''}`;
-        if (!p.ok) return `<div class="research-page fail">${head}<span>${escapeHtml(p.error || 'failed')}</span></div>`;
-        return `<details class="research-page"><summary>${head}${p.snippetOnly ? ' <span class="research-date">search snippet only</span>' : ''}</summary><pre>${escapeHtml(p.notes || '(nothing relevant)')}</pre></details>`;
+        if (!p.ok) return `<div class="research-page fail">${head}<span>${escapeHtml(p.error || tr('failed'))}</span></div>`;
+        return `<details class="research-page"><summary>${head}${p.snippetOnly ? ' <span class="research-date">' + escapeHtml(tr('search snippet only')) + '</span>' : ''}</summary><pre>${escapeHtml(p.notes || tr('(nothing relevant)'))}</pre></details>`;
       }).join('')}</div>` : '';
-      const failures = (r.failures || []).length ? `<div class="research-sec"><b>Problems</b><ul>${r.failures.map((f) => `<li>${escapeHtml(f)}</li>`).join('')}</ul></div>` : '';
-      const events = r.events.length ? `<div class="research-sec"><b>Steps</b><ul>${r.events.map((e) => `<li><span class="research-date">${e.s} s</span> ${escapeHtml(e.text)}</li>`).join('')}</ul></div>` : '';
+      const failures = (r.failures || []).length ? `<div class="research-sec"><b>${escapeHtml(tr("Problems"))}</b><ul>${r.failures.map((f) => `<li>${escapeHtml(f)}</li>`).join('')}</ul></div>` : '';
+      const events = r.events.length ? `<div class="research-sec"><b>${escapeHtml(tr("Steps"))}</b><ul>${r.events.map((e) => `<li><span class="research-date">${escapeHtml(tr('{0} s', e.s))}</span> ${escapeHtml(e.text)}</li>`).join('')}</ul></div>` : '';
       return `<details class="research-log" ${r.logOpen ? 'open' : ''}><summary>${escapeHtml(summary)}</summary>${queries}${list}${failures}${events}</details>`;
     }
 
@@ -320,7 +320,7 @@
       let first = null;
       let chunks = 0;
       const res = await apiFetch('/v1/chat/completions', { method: 'POST', body, signal });
-      if (!res.ok) throw new Error((await ragErrorDetail(res)) || `The server answered with error ${res.status}`);
+      if (!res.ok) throw new Error((await ragErrorDetail(res)) || tr('The server answered with error {0}', res.status));
       await readEventStream(res, (chunk) => {
         const choice = chunk.choices?.[0];
         const delta = choice?.delta;
@@ -356,7 +356,7 @@
         } finally { researchPhase(node, 'searching the web', ++done, queries.length); }
       }, signal);
       const picks = selectUrls(results, { limit: wanted, seen });
-      researchEvent(r, `Round ${r.round}: ${results.reduce((s, x) => s + x.length, 0)} results, ${picks.length} new pages chosen.`);
+      researchEvent(r, tr('Round {0}: {1} results, {2} new pages chosen.', r.round, results.reduce((s, x) => s + x.length, 0), picks.length));
       if (!picks.length) return [];
       picks.forEach((p) => seen.add(p.key));
 
@@ -427,14 +427,14 @@
       renderChatArea();
       const signal = controller.signal;
       const fallback = async (why) => {
-        r.notice = `Research could not run: ${why} The model answers on its own instead.`;
-        researchEvent(r, `Fell back to a normal answer: ${why}`);
+        r.notice = tr('Research could not run: {0} The model answers on its own instead.', why);
+        researchEvent(r, tr('Fell back to a normal answer: {0}', why));
         researchPaint(node);
         await researchStream(node, apiMessages(t, userNode.id), signal, { plain: true });
       };
       try {
         const today = new Date().toISOString().slice(0, 10);
-        researchEvent(r, 'Planning the search queries.');
+        researchEvent(r, tr('Planning the search queries.'));
         let queries = [];
         try {
           queries = parsePlan(await researchChat([{ role: 'system', content: `${RESEARCH_PLAN_SYSTEM} Today is ${today}.` }, { role: 'user', content: question }], { signal, maxTokens: 300, schema: RESEARCH_PLAN_SCHEMA }));
@@ -442,7 +442,7 @@
           if (e.name === 'AbortError') throw e;
           r.failures.push(`Planning: ${e.message}`);
         }
-        if (!queries.length) { queries = [question.slice(0, 200)]; researchEvent(r, 'The plan was unreadable: the question itself is searched.'); }
+        if (!queries.length) { queries = [question.slice(0, 200)]; researchEvent(r, tr('The plan was unreadable: the question itself is searched.')); }
         r.queries.push(...queries);
 
         const seen = new Set();
@@ -469,8 +469,8 @@
             r.failures.push(`Reflection: ${e.message}`);
           }
           const fresh = verdict.queries.filter((q) => !r.queries.some((x) => x.toLowerCase() === q.toLowerCase()));
-          if (verdict.enough || !fresh.length) { researchEvent(r, 'The notes are enough.'); break; }
-          researchEvent(r, `Gaps found, one more round: ${fresh.join('; ')}`);
+          if (verdict.enough || !fresh.length) { researchEvent(r, tr('The notes are enough.')); break; }
+          researchEvent(r, tr('Gaps found, one more round: {0}', fresh.join('; ')));
           r.queries.push(...fresh);
           roundQueries = fresh;
         }
@@ -488,7 +488,7 @@
             const fixed = estimateTokens(system) + estimateTokens(question) + 60;
             const budget = noteBudget(list, researchCtx(), fixed, estimateTokens);
             if (budget.needsCondense) {
-              researchEvent(r, `Notes take ${budget.total} of ${budget.limit} allowed tokens: condensing.`);
+              researchEvent(r, tr('Notes take {0} of {1} allowed tokens: condensing.', budget.total, budget.limit));
               const order = list.map((x, i) => i).sort((a, b) => list[b].text.length - list[a].text.length);
               let total = budget.total;
               let done = 0;
@@ -504,13 +504,13 @@
               }, signal);
             }
             const fit = fitNotes(list, budget.limit, estimateTokens);
-            if (fit.cut) researchEvent(r, `Notes were cut to fit the context${fit.dropped ? ` and ${fit.dropped} were left out` : ''}.`);
+            if (fit.cut) researchEvent(r, fit.dropped ? tr('Notes were cut to fit the context and {0} were left out.', fit.dropped) : tr('Notes were cut to fit the context.'));
             list = fit.notes;
             const keep = new Set(list.map((x) => x.n));
             usable.forEach((p) => { if (!keep.has(p.n)) p.n = 0; });
             r.step = 5;
             researchPhase(node, 'writing the report', 0, 0);
-            researchEvent(r, 'Writing the report.');
+            researchEvent(r, tr('Writing the report.'));
             const notesText = list.map((x) => `[${x.n}] ${usable[x.n - 1].title} (${usable[x.n - 1].url})\n${x.text}`).join('\n\n');
             await researchStream(node, [{ role: 'system', content: system }, { role: 'user', content: `Question: ${question}\n\nNotes:\n\n${notesText}\n\nWrite the report.` }], signal);
             node.content += researchSourcesMarkdown(r.pages);
@@ -522,7 +522,7 @@
       } finally {
         r.running = false;
         r.seconds = Math.round((performance.now() - r.t0) / 1000);
-        researchEvent(r, r.stopped ? 'Stopped.' : 'Done.');
+        researchEvent(r, r.stopped ? tr('Stopped.') : tr('Done.'));
         node.streaming = false;
         state.abortController = null;
         setBusy(false);

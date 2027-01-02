@@ -64,17 +64,18 @@
 
     /** The line shown after "Test connection": the models that were found, as many as fit. */
     function providerTestSummary(r) {
-      if (!r || !r.ok) return (r && r.error) || 'The test failed.';
+      if (!r || !r.ok) return (r && r.error) || tr('The test failed.');
       const models = Array.isArray(r.models) ? r.models : [];
       const count = Number.isFinite(r.count) ? r.count : models.length;
-      if (!count) return 'Connected, but the service lists no models for this key.';
+      if (!count) return tr('Connected, but the service lists no models for this key.');
       const shown = models.slice(0, 8).join(', ');
-      return `Connected. ${count} model${count === 1 ? '' : 's'} found${shown ? `: ${shown}${count > 8 ? ` and ${count - 8} more` : ''}` : ''}.`;
+      const tail = shown ? `: ${shown}${count > 8 ? tr(' and {0} more', count - 8) : ''}` : '';
+      return tr('Connected. {0} model{1} found{2}.', count, count === 1 ? '' : 's', tail);
     }
 
     /** What the label of the picker shows for a selection. */
     function modelLabel(selected, remoteModels) {
-      if (!selected) return 'Choose a model';
+      if (!selected) return tr('Choose a model');
       const r = parseRemoteModelId(selected);
       if (!r) return selected;
       const known = (remoteModels || []).find((m) => m.provider === r.provider && m.id === r.model);
@@ -132,7 +133,7 @@
       if (!isRemoteSelected()) return false;
       $('ctxFill').style.width = '0%';
       $('ctxFill').parentElement.parentElement.classList.remove('is-high');
-      $('ctxText').textContent = `${uiFormatNumber(Number(used || 0))} tokens`;
+      $('ctxText').textContent = tr('{0} tokens', uiFormatNumber(Number(used || 0)));
       return true;
     };
 
@@ -153,7 +154,7 @@
       const rows = entries.filter((e) => e.remote);
       if (rows.length) {
         box.insertAdjacentHTML('beforeend', `<div id="provPickerItems" style="max-height:260px;overflow:auto;">
-          <div class="app-item-desc" style="padding:6px 10px 2px;">Other providers</div>${rows.map((e) => `
+          <div class="app-item-desc" style="padding:6px 10px 2px;">${escapeHtml(tr("Other providers"))}</div>${rows.map((e) => `
           <button class="nav-item ${e.active ? 'active' : ''}" data-pick-model="${escapeHtml(e.id)}">
             <svg viewBox="0 0 24 24" class="icon icon-sm" style="color:var(--muted-foreground);"><path d="M18 10h-1.26A8 8 0 1 0 9 20h9a5 5 0 0 0 0-10z"/></svg>
             <span class="mono">${escapeHtml(e.label)}</span>
@@ -169,7 +170,7 @@
       const res = await apiFetch(path, body === undefined ? { method } : { method, body });
       let data = {};
       try { data = await res.json(); } catch (e) { /* no body */ }
-      if (!res.ok) throw new Error((data.error && data.error.message) || `Request failed (${res.status})`);
+      if (!res.ok) throw new Error((data.error && data.error.message) || tr('Request failed ({0})', res.status));
       return data;
     }
 
@@ -200,12 +201,12 @@
         <div class="app-card-item column" data-prov="${escapeHtml(p.id)}" style="border-bottom:1px solid var(--border);padding-bottom:10px;">
           <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
             <span class="app-item-title">${escapeHtml(p.name)}</span>
-            <span class="app-item-desc">${escapeHtml(p.kind)}${p.local ? ', this computer or network' : ''}${p.has_key ? ', key saved' : ', no key'}${p.models.length ? `, ${p.models.length} model${p.models.length === 1 ? '' : 's'}` : ''}</span>
+            <span class="app-item-desc">${escapeHtml(p.kind)}${p.local ? escapeHtml(tr('(this computer or network)')) : ''} · ${p.has_key ? escapeHtml(tr('key saved')) : escapeHtml(tr('no key'))}${p.models.length ? ' · ' + escapeHtml(trPlural('providers.models.count', p.models.length)) : ''}</span>
             <span style="flex:1"></span>
-            <label class="app-item-desc" style="display:flex;gap:4px;align-items:center;"><input type="checkbox" data-prov-act="toggle" ${p.enabled ? 'checked' : ''}> On</label>
-            <button class="btn btn-xs btn-ghost" data-prov-act="test">Test and refresh models</button>
-            <button class="btn btn-xs btn-ghost" data-prov-act="edit">Edit</button>
-            <button class="btn btn-xs btn-ghost" data-prov-act="remove">Remove</button>
+            <label class="app-item-desc" style="display:flex;gap:4px;align-items:center;"><input type="checkbox" data-prov-act="toggle" ${p.enabled ? 'checked' : ''}> ${escapeHtml(tr("On"))}</label>
+            <button class="btn btn-xs btn-ghost" data-prov-act="test">${escapeHtml(tr("Test and refresh models"))}</button>
+            <button class="btn btn-xs btn-ghost" data-prov-act="edit">${escapeHtml(tr("Edit"))}</button>
+            <button class="btn btn-xs btn-ghost" data-prov-act="remove">${escapeHtml(tr("Remove"))}</button>
           </div>
           <div class="app-item-desc mono" style="word-break:break-all;">${escapeHtml(p.base_url)}</div>
         </div>`).join('');
@@ -213,7 +214,7 @@
 
     function provRenderPresets() {
       const [cloud, network] = providerPresetGroups(provState.presets);
-      const button = (t) => `<button class="btn btn-xs btn-outline" data-prov-preset="${escapeHtml(t.id)}">${escapeHtml(t.name)}</button>`;
+      const button = (t) => `<button class="btn btn-xs btn-outline" data-prov-preset="${escapeHtml(t.id)}">${escapeHtml(tr(t.name))}</button>`;
       $('provPresets').innerHTML = cloud.items.map(button).join('');
       $('provPresetsNet').innerHTML = network.items.map(button).join('');
       $('provNetwork').style.display = network.items.length ? '' : 'none';
@@ -232,7 +233,7 @@
         const data = await provRequest('GET', '/api/studio/providers');
         provState.providers = data.providers || [];
         provState.presets = data.presets || [];
-        $('provFileInfo').textContent = `Saved in ${data.config_file}`;
+        $('provFileInfo').textContent = tr('Saved in {0}', data.config_file);
         provRender();
         provRenderPresets();
       } catch (e) {
@@ -261,10 +262,10 @@
       $('provUrl').value = p.base_url;
       $('provLocal').checked = p.local;
       $('provKey').value = '';
-      $('provKey').placeholder = p.has_key ? '(saved - leave empty to keep it)' : 'sk-...';
+      $('provKey').placeholder = p.has_key ? tr('(saved - leave empty to keep it)') : 'sk-...';
       $('provClearKey').checked = false;
       $('provClearKeyRow').style.display = p.has_key ? '' : 'none';
-      $('provFormTitle').textContent = `Edit ${p.name}`;
+      $('provFormTitle').textContent = tr('Edit {0}', p.name);
       $('provName').scrollIntoView({ block: 'center' });
     }
 
@@ -283,7 +284,7 @@
     }
 
     async function provTest(body) {
-      provShow('Testing...', true);
+      provShow(tr('Testing...'), true);
       try {
         const r = await provRequest('POST', '/api/studio/providers/test', body);
         provShow(providerTestSummary(r), Boolean(r.ok));
@@ -298,7 +299,7 @@
       const body = provFormBody();
       try {
         const r = await provRequest('POST', '/api/studio/providers', body);
-        toast(`Saved ${body.name}`);
+        toast(tr('Saved {0}', body.name));
         provClearForm();
         await provTest({ id: r.provider.id });
         await provRefresh();
@@ -312,10 +313,10 @@
     $('btnProvCancel').addEventListener('click', provClearForm);
     $('btnProvTestForm').addEventListener('click', () => provTest(provFormBody()));
     $('btnProvRefreshModels').addEventListener('click', async () => {
-      provShow('Refreshing the model lists...', true);
+      provShow(tr('Refreshing the model lists...'), true);
       await provLoadModels(true);
       await provRefresh();
-      provShow(provState.errors.length ? provState.errors.map((x) => `${x.provider_name}: ${x.error}`).join('\n') : `${provState.models.length} models from ${provState.providers.filter((p) => p.enabled).length} provider(s).`, !provState.errors.length);
+      provShow(provState.errors.length ? provState.errors.map((x) => `${x.provider_name}: ${x.error}`).join('\n') : trPlural('providers.models.from_line', provState.models.length, provState.providers.filter((p) => p.enabled).length), !provState.errors.length);
     });
     $('settingsMenuNav').addEventListener('click', (e) => {
       if (e.target.closest('[data-spane="providers"]')) provRefresh();
@@ -330,7 +331,7 @@
       $('provUrl').value = t.base_url;
       $('provLocal').checked = Boolean(t.local);
       provShowKeyLink(t);
-      $('provKey').placeholder = t.local ? '(usually no key)' : 'Paste the key here';
+      $('provKey').placeholder = t.local ? tr('(usually no key)') : tr('Paste the key here');
       $(t.base_url ? 'provKey' : 'provUrl').focus();
     });
     $('provList').addEventListener('click', async (e) => {
@@ -348,7 +349,7 @@
           provLoadModels(false);
         }
         if (btn.dataset.provAct === 'remove') {
-          if (!await confirmDialog('Remove this provider and its saved key?')) return;
+          if (!await confirmDialog(tr('Remove this provider and its saved key?'))) return;
           await provRequest('DELETE', '/api/studio/providers', { id });
           await provRefresh();
           provLoadModels(false);

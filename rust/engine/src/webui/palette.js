@@ -91,27 +91,27 @@
       function commands() {
         const t = currentThread();
         const out = [
-          { id: 'new', kind: 'Command', title: 'New chat', hint: key('newChat'), keywords: 'start conversation', run: () => SHORTCUT_ACTIONS.newChat() },
-          { id: 'chat', kind: 'Command', title: 'Go to Chat', hint: key('surfaceChat'), run: () => surfaceTab('chat') },
+          { id: 'new', kind: 'Command', title: tr('New chat'), hint: key('newChat'), keywords: 'start conversation', run: () => SHORTCUT_ACTIONS.newChat() },
+          { id: 'chat', kind: 'Command', title: tr('Go to Chat'), hint: key('surfaceChat'), run: () => surfaceTab('chat') },
           { id: 'create', kind: 'Command', title: tr("Open Create Studio"), keywords: 'image video arena compare dataset recipe jsonl', run: () => switchSurface('create') },
-          { id: 'models', kind: 'Command', title: 'Open Models', hint: key('openModels'), keywords: 'download hugging face gguf catalog load convert quantize', run: () => switchSurface('hub') },
+          { id: 'models', kind: 'Command', title: tr('Open Models'), hint: key('openModels'), keywords: 'download hugging face gguf catalog load convert quantize', run: () => switchSurface('hub') },
           { id: 'monitor', kind: 'Command', title: tr('Open Monitor'), keywords: 'monitor telemetry gpu cpu memory speed requests live', run: () => switchSurface('monitor') },
-          { id: 'settings', kind: 'Command', title: 'Open Settings', hint: key('openSettings'), run: () => switchSurface('settings') },
+          { id: 'settings', kind: 'Command', title: tr('Open Settings'), hint: key('openSettings'), run: () => switchSurface('settings') },
           { id: 'theme', kind: 'Command', title: document.documentElement.classList.contains('dark') ? tr("Switch to the light theme") : tr("Switch to the dark theme"), keywords: 'appearance colors mode',
             run: () => { const sel = $('selThemeMode'); sel.value = document.documentElement.classList.contains('dark') ? 'light' : 'dark'; sel.dispatchEvent(new Event('change')); } },
-          { id: 'sidebar', kind: 'Command', title: 'Show or hide the sidebar', hint: key('toggleSidebar'), run: toggleSidebar },
-          { id: 'shortcuts', kind: 'Command', title: 'Keyboard shortcuts', hint: key('shortcuts'), keywords: 'keys hotkeys', run: openShortcuts },
-          { id: 'tour', kind: 'Command', title: 'Show the welcome tour', run: () => $('btnShowTour').click() },
+          { id: 'sidebar', kind: 'Command', title: tr('Show or hide the sidebar'), hint: key('toggleSidebar'), run: toggleSidebar },
+          { id: 'shortcuts', kind: 'Command', title: tr('Keyboard shortcuts'), hint: key('shortcuts'), keywords: 'keys hotkeys', run: openShortcuts },
+          { id: 'tour', kind: 'Command', title: tr('Show the welcome tour'), run: () => $('btnShowTour').click() },
         ];
         if (t && state.surface === 'chat') {
           out.splice(1, 0,
-            { id: 'regen', kind: 'Command', title: 'Regenerate the last answer', hint: key('regenerate'), keywords: 'again retry', run: regenerateLast },
-            { id: 'export-md', kind: 'Command', title: 'Export this chat as Markdown', keywords: 'save download', run: () => chatAction('export-md') },
-            { id: 'export-json', kind: 'Command', title: 'Export this chat as JSON', keywords: 'save download backup', run: () => chatAction('export-json') });
+            { id: 'regen', kind: 'Command', title: tr('Regenerate the last answer'), hint: key('regenerate'), keywords: 'again retry', run: regenerateLast },
+            { id: 'export-md', kind: 'Command', title: tr('Export this chat as Markdown'), keywords: 'save download', run: () => chatAction('export-md') },
+            { id: 'export-json', kind: 'Command', title: tr('Export this chat as JSON'), keywords: 'save download backup', run: () => chatAction('export-json') });
         }
         document.querySelectorAll('#settingsMenuNav [data-spane]').forEach((b) => {
           const label = b.textContent.trim();
-          if (label) out.push({ id: `pane-${b.dataset.spane}`, kind: 'Setting', title: `Settings: ${label}`, run: goSettings(b.dataset.spane) });
+          if (label) out.push({ id: `pane-${b.dataset.spane}`, kind: 'Setting', title: tr('Settings: {0}', label), run: goSettings(b.dataset.spane) });
         });
         return out;
       }
@@ -143,19 +143,19 @@
       }
 
       function render() {
-        const labelOf = { Command: 'Commands', Chat: 'Chats', 'Code session': 'Code sessions', Setting: 'Settings' };
+        const labelOf = { Command: tr('Commands'), Chat: tr('Chats'), 'Code session': tr('Code session'), Setting: tr('Settings') };
         const html = [];
         let lastKind = '';
         items.forEach((it, i) => {
-          if (it.kind !== lastKind) { lastKind = it.kind; html.push(`<div class="palette-group" role="presentation">${labelOf[it.kind] || it.kind}</div>`); }
+          if (it.kind !== lastKind) { lastKind = it.kind; html.push(`<div class="palette-group" role="presentation">${labelOf[it.kind] || tr(it.kind)}</div>`); }
           html.push(`<div class="palette-item${i === active ? ' is-active' : ''}" role="option" id="pal-${i}" aria-selected="${i === active}" data-sres="${i}">` +
             `<span class="search-title">${escapeHtml(it.title)}${it.sub ? `<small>${escapeHtml(it.sub)}</small>` : ''}</span>` +
             (it.hint ? `<kbd class="palette-key">${escapeHtml(it.hint)}</kbd>` : '') + '</div>');
         });
-        list.innerHTML = items.length ? html.join('') : `<div class="thread-empty" role="presentation">Nothing found for "${escapeHtml(input.value.trim())}".</div>`;
+        list.innerHTML = items.length ? html.join('') : `<div class="thread-empty" role="presentation">${escapeHtml(tr('Nothing found for "{0}".', input.value.trim()))}</div>`;
         list._items = items;
         input.setAttribute('aria-activedescendant', active >= 0 ? `pal-${active}` : '');
-        $('searchModalCount').textContent = items.length ? `${items.length} result${items.length === 1 ? '' : 's'}` : 'No results';
+        $('searchModalCount').textContent = items.length ? trPlural('palette.results.count', items.length) : tr('No results');
         const row = active >= 0 ? $(`pal-${active}`) : null;
         if (row) row.scrollIntoView({ block: 'nearest' });
       }
@@ -170,7 +170,7 @@
           window.fllmSessionSearch(q.toLowerCase(), { limit: 8 }).then((hits) => {
             if (mine !== stamp || !modal.classList.contains('open')) return;
             sessionHits = (hits || []).map((h, n) => ({
-              id: `hit-${n}-${h.threadId || h.title}`, kind: h.kind === 'code' ? tr("Code session") : tr("Chat"), title: h.title || 'Untitled', sub: h.snippet || '',
+              id: `hit-${n}-${h.threadId || h.title}`, kind: h.kind === 'code' ? tr("Code session") : tr("Chat"), title: h.title || tr('Untitled'), sub: h.snippet || '',
               run: () => { if (h.threadId && state.threads.some((t) => t.id === h.threadId)) openThread(h.threadId); else toast(tr('This chat is only in the search index of the app, not in this browser.')); },
             }));
             const keep = active >= 0 && items[active] ? items[active].id : '';

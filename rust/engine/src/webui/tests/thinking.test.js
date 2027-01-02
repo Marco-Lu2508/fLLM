@@ -9,8 +9,10 @@ const src = fs.readFileSync(path.join(__dirname, '..', 'sampler.js'), 'utf8');
 const begin = src.indexOf('// @pure-begin');
 const end = src.indexOf('// @pure-end');
 assert(begin >= 0 && end > begin, 'pure block markers not found in sampler.js');
-const T = new Function(`${src.slice(begin, end)}
-return { thinkingCapsOf, thinkingLevelFor, nextThinkingLevel, thinkingRequestFields, thinkingChipView, speculativeNote };`)();
+const T = new Function('tr', `${src.slice(begin, end)}
+return { thinkingCapsOf, thinkingLevelFor, nextThinkingLevel, thinkingRequestFields, thinkingChipView, speculativeNote };`)(
+  (key, ...vals) => String(key).replace(/\{(\d+)\}/g, (_, i) => String(vals[Number(i)] ?? `{${i}}`)),
+);
 
 let n = 0;
 const test = (name, fn) => { fn(); n++; console.log(`ok - ${name}`); };

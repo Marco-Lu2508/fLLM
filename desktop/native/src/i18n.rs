@@ -384,6 +384,46 @@ pub fn tr_plural(key: &str, n: i64, rest: &[String]) -> String {
     fill(text, &values)
 }
 
+/// Translates `key` in one fixed language (the fixtures compare the English words here
+/// without depending on the language the window thread happens to carry).
+pub fn tr_in(lang: &str, key: &str, values: &[String]) -> String {
+    if lang == "pseudo" {
+        let known = english().contains_key(key);
+        let text = if known { format!("\u{27e6}{key}\u{27e7}") } else { format!("\u{27e6}?{key}\u{27e7}") };
+        return if values.is_empty() { text } else { fill(&text, values) };
+    }
+    let text = catalogue(lang)
+        .and_then(|c| c.get(key))
+        .and_then(|e| entry_text(e, "other"))
+        .or_else(|| english().get(key).and_then(|e| entry_text(e, "other")))
+        .unwrap_or(key);
+    if values.is_empty() {
+        text.to_string()
+    } else {
+        fill(text, values)
+    }
+}
+
+/// The plural form of `key` in one fixed language; `{0}` is the count.
+pub fn tr_plural_in(lang: &str, key: &str, n: i64, rest: &[String]) -> String {
+    if lang == "pseudo" {
+        let known = english().contains_key(key);
+        let text = if known { format!("\u{27e6}{key}\u{27e7}") } else { format!("\u{27e6}?{key}\u{27e7}") };
+        let mut values = vec![format_number(lang, n)];
+        values.extend(rest.iter().cloned());
+        return fill(&text, &values);
+    }
+    let category = plural_category(lang, n);
+    let text = catalogue(lang)
+        .and_then(|c| c.get(key))
+        .and_then(|e| entry_text(e, category))
+        .or_else(|| english().get(key).and_then(|e| entry_text(e, category)))
+        .unwrap_or(key);
+    let mut values = vec![format_number(lang, n)];
+    values.extend(rest.iter().cloned());
+    fill(text, &values)
+}
+
 /// The flat text of a key in a language (for settings rows that were drawn before the language changed).
 pub fn text_in(lang: &str, key: &str) -> String {
     catalogue(lang)

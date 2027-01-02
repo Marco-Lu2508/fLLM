@@ -16,6 +16,8 @@
     ];
 
     const NPU_VENDOR_NAMES = { intel: 'Intel', amd: 'AMD', qualcomm: 'Qualcomm', other: 'Unknown maker' };
+    // Values returned by the card model below are English sentences; the card shows them through
+    // tr(), so the model stays testable without a catalogue.
 
     const NPU_SUMMARIES = {
       not_in_build: 'This build of fLLM has no NPU support.',
@@ -37,7 +39,7 @@
       const total = Number(p.total_bytes || 0);
       const done = Number(p.done_bytes || 0);
       const percent = total > 0 ? Math.min(100, Math.round((done / total) * 100)) : 0;
-      const detail = total > 0 ? ` (${npuMegabytes(done)} of ${npuMegabytes(total)} MB)` : '';
+      const detail = total > 0 ? tr(' ({0} of {1} MB)', npuMegabytes(done), npuMegabytes(total)) : '';
       return { visible: true, percent, text: `${labels[p.phase] || 'Working'}${detail}` };
     }
 
@@ -52,12 +54,12 @@
       const runtime = npu.runtime || {};
       let summary = NPU_SUMMARIES[npu.state] || npu.state_text || '';
       if (npu.state === 'runtime_missing') {
-        const mb = setup.download_bytes ? ` (a download of about ${Math.round(setup.download_bytes / 1e6)} MB)` : '';
-        summary = `An Intel NPU was found. The runtime that drives it (OpenVINO ${setup.pinned_version || ''}${mb}) is not installed yet.`;
+        const mb = setup.download_bytes ? tr(' (a download of about {0} MB)', String(Math.round(setup.download_bytes / 1e6))) : '';
+        summary = tr('An Intel NPU was found. The runtime that drives it (OpenVINO {0}{1}) is not installed yet.', setup.pinned_version || '', mb);
       }
-      if (npu.state === 'ready' && runtime.version) summary = `Ready (experimental), OpenVINO ${runtime.version}. Choose NPU under Advanced when you load a model; long prompts then run on it.`;
+      if (npu.state === 'ready' && runtime.version) summary = tr('Ready (experimental), OpenVINO {0}. Choose NPU under Advanced when you load a model; long prompts then run on it.', runtime.version);
       const dev = (npu.devices || [])[0];
-      if (npu.state === 'ready' && dev && dev.full_name) summary += ` ${dev.full_name}${dev.architecture ? ` (platform ${dev.architecture})` : ''}.`;
+      if (npu.state === 'ready' && dev && dev.full_name) summary += ` ${dev.full_name}${dev.architecture ? tr(' (platform {0})', dev.architecture) : ''}.`;
       if (npu.state === 'unsupported_hardware' && (npu.hardware || []).some((h) => h.vendor === 'amd')) {
         summary = 'An AMD NPU was found. fLLM drives it with its own kernels (long prompts) or through FastFlowLM: see the AMD NPU card below.';
       }
@@ -70,8 +72,8 @@
       const busy = !!progress.busy;
       const retry = progress.phase === 'failed' || progress.phase === 'cancelled';
       const canInstall = !busy && (npu.state === 'runtime_missing');
-      const megabytes = setup.download_bytes ? ` (about ${Math.round(setup.download_bytes / 1e6)} MB)` : '';
-      const button = canInstall ? { action: 'install', label: retry ? 'Try again' : `Install the runtime${megabytes}` } : null;
+      const megabytes = setup.download_bytes ? tr(' (about {0} MB)', String(Math.round(setup.download_bytes / 1e6))) : '';
+      const button = canInstall ? { action: 'install', label: retry ? tr('Try again') : megabytes ? tr('Install the runtime{0}', megabytes) : tr('Install the runtime') } : null;
       let error = null;
       if (progress.phase === 'failed' && progress.error) error = progress.error;
       else if (runtime.error && npu.state !== 'ready') error = runtime.error;
@@ -166,19 +168,19 @@
       const groups = mergeDevices(usable, current);
       for (const d of groups) {
         if (out.some((o) => o.value === d.id)) continue;
-        out.push({ value: d.id, label: `${d.name} (${deviceBackendLabel(d)})`, warning: null });
+        out.push({ value: d.id, labelKey: '{0} ({1})', labelValues: [d.name, deviceBackendLabel(d)], warning: null });
       }
       // the same chip through another vendor interface (for example CUDA and Vulkan) can be chosen too; the generic entries are not offered
       for (const d of groups) {
         for (const o of d.others) {
           if (o.api === 'wgpu' || out.some((x) => x.value === o.id)) continue;
-          out.push({ value: o.id, label: `${d.name} (${deviceBackendLabel(o)}, other backend)`, warning: null, alternative: true });
+          out.push({ value: o.id, labelKey: '{0} ({1}, other backend)', labelValues: [d.name, deviceBackendLabel(o)], warning: null, alternative: true });
         }
       }
       if (npu && npu.state === 'ready') out.push({ value: 'npu', label: 'NPU (experimental)', warning: npu.warning || NPU_WARNING });
       const wanted = String(current || '').toLowerCase();
       if (wanted && !out.some((o) => o.value === wanted)) {
-        out.push({ value: wanted, label: `${wanted} (current)`, warning: wanted.startsWith('npu') ? NPU_WARNING : null });
+        out.push({ value: wanted, labelKey: '{0} (current)', labelValues: [wanted], warning: wanted.startsWith('npu') ? NPU_WARNING : null });
       }
       return out;
     }
@@ -244,7 +246,7 @@
     function renderNpuCard() {
       if (!$('npuCard')) return;
       const m = npuCardModel(state.npu);
-      $('npuSummary').textContent = m.summary;
+      $('npuSummary').textContent = tr(m.summary);
       $('npuSummary').style.color = m.tone === 'good' ? 'var(--primary)' : '';
       $('npuOffload').textContent = m.offload;
       $('npuOffload').style.display = m.offload ? '' : 'none';
@@ -258,17 +260,17 @@
         </div>`).join('');
       $('npuProgressWrap').style.display = m.progress.visible ? '' : 'none';
       $('npuProgress').style.width = `${m.progress.percent}%`;
-      $('npuProgressText').textContent = m.progress.text;
+      $('npuProgressText').textContent = tr(m.progress.text);
       $('npuProgressText').style.display = m.progress.visible ? '' : 'none';
       $('npuError').textContent = m.error || '';
       $('npuError').style.display = m.error ? '' : 'none';
       $('npuSetupBtn').style.display = m.button ? '' : 'none';
-      if (m.button) $('npuSetupBtn').textContent = m.button.label;
+      if (m.button) $('npuSetupBtn').textContent = tr(m.button.label);
       $('npuCancelBtn').style.display = m.cancel ? '' : 'none';
       $('npuRemoveBtn').style.display = m.remove ? '' : 'none';
-      $('npuExplain').innerHTML = m.explanation.map((t) => `<p class="app-item-desc">${escapeHtml(t)}</p>`).join('');
+      $('npuExplain').innerHTML = m.explanation.map((t) => `<p class="app-item-desc">${escapeHtml(tr(t))}</p>`).join('');
       $('npuFormats').innerHTML = m.formats.map((f) => `
-        <div class="app-item-desc" style="margin-top:6px;"><b>${escapeHtml(f.title)}</b></div>
+        <div class="app-item-desc" style="margin-top:6px;"><b>${escapeHtml(tr(f.title))}</b></div>
         <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:4px;">${f.items.map((i) => `<span class="quant-chip">${escapeHtml(i)}</span>`).join('')}</div>`).join('');
     }
 
@@ -276,7 +278,7 @@
       try {
         const res = await apiFetch('/api/studio/npu/setup', { method, body });
         const data = await res.json().catch(() => ({}));
-        if (!res.ok) { toast(data.error?.message || 'The NPU action failed.'); return; }
+        if (!res.ok) { toast(data.error?.message || tr('The NPU action failed.')); return; }
         state.npu = data;
         renderNpuCard();
       } catch { toast(tr('The NPU action failed.')); }
@@ -286,7 +288,7 @@
     $('npuSetupBtn')?.addEventListener('click', () => npuSetupAction('POST', { action: 'install' }));
     $('npuCancelBtn')?.addEventListener('click', () => npuSetupAction('POST', { action: 'cancel' }));
     $('npuRemoveBtn')?.addEventListener('click', async () => {
-      if (await confirmDialog('Remove the OpenVINO runtime? The NPU cannot be used until it is installed again.')) npuSetupAction('DELETE');
+      if (await confirmDialog(tr('Remove the OpenVINO runtime? The NPU cannot be used until it is installed again.'))) npuSetupAction('DELETE');
     });
 
     // The card refreshes when the Hardware pane is shown (the pane gets the class "active").
@@ -304,7 +306,7 @@
       try { state.npu = await (await apiFetch('/api/studio/npu')).json(); } catch { /* no NPU entry */ }
       const current = saved || state.status?.model?.load_options?.device || 'auto';
       const choices = deviceChoices(state.hardware, state.npu, current);
-      select.innerHTML = choices.map((c) => `<option value="${escapeHtml(c.value)}">${escapeHtml(c.label)}</option>`).join('');
+      select.innerHTML = choices.map((c) => `<option value="${escapeHtml(c.value)}">${escapeHtml(c.labelKey ? tr(c.labelKey, ...(c.labelValues || [])) : tr(c.label))}</option>`).join('');
       select.value = choices.some((c) => c.value === String(current).toLowerCase()) ? String(current).toLowerCase() : 'auto';
       showDeviceWarning();
     }
@@ -314,7 +316,7 @@
       const warning = $('optDeviceWarning');
       if (!select || !warning) return;
       const isNpu = select.value === 'npu' || select.value.startsWith('npu:');
-      warning.textContent = isNpu ? (state.npu?.warning || NPU_WARNING) : '';
+      warning.textContent = isNpu ? tr(state.npu?.warning || NPU_WARNING) : '';
       warning.style.display = isNpu ? '' : 'none';
     }
     $('optDevice')?.addEventListener('change', showDeviceWarning);
