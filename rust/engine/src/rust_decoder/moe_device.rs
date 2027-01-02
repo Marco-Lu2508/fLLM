@@ -80,6 +80,17 @@ impl RustDecoder {
         if let Some(latent) = dev.latent.as_ref() {
             return self.moe_device_latent(stream, scratch, layer_idx, dm, fast, dev, latent, x, rows);
         }
+        // the expert-parallel all-to-all dispatch on the device (FP32 grouped shape; every other shape keeps
+        // the loud start refusal in `parallel::group`)
+        if !stream.act_dtype().is_narrow() && self.moe_alltoall_device_fits(dm, dev) {
+            return self.moe_device_alltoall(stream, scratch, layer_idx, dm, fast, dev, x, rows);
+        }
+        // EP + all-to-all was asked for but this shape cannot dispatch on the device: fail loudly here rather
+        // than silently taking the all-reduce combine below (the group start and the layer load refuse the
+        // config- and backend-level cases; this covers the runtime shapes, narrow activations and slots).
+        if self.par.as_ref().is_some_and(|p| p.tp_size() > 1 && p.cfg.expert_parallel && p.cfg.ep_dispatch == crate::parallel::EpDispatch::AllToAll && p.ep_tp_size() == 1) {
+            return Err("--ep-dispatch alltoall: this layer's shape does not fit the device dispatch (FP32 grouped tables, no latent space, no zero experts, softmax router, no shared-expert gate, no hot-expert slots); refusing the silent all-reduce combine, use --ep-dispatch allreduce or --device cpu".into());
+        }
         // small batches through the per-slot decode kernels when the formats allow it; larger batches through the grouped GEMM
         let decode_cap = moe_decode_max_rows(cfg.experts, cfg.used, &fast.kinds);
         // a backend without grouped products (Vulkan) takes the per-pair decode kernels for every batch size
@@ -389,127 +400,33 @@ impl RustDecoder {
                 .map_err(err)?;
             temps.push(act);
         } else {
-            let block = moe_block_for(pairs, local_experts);
-            let (sorted, blocks, post) = moe_sort_bytes(pairs, local_experts, block);
-            let mut sort = MoeSort {
-                sorted: scratch.acquire(sorted).map_err(err)?,
-                block_expert: scratch.acquire(blocks).map_err(err)?,
-                post: scratch.acquire(post).map_err(err)?,
+            self.moe_grouped_compute(
+                stream,
+                scratch,
+                xe,
+                &ids,
+                Some(&weights),
+                cfg.input_scaled,
                 pairs,
-                block,
-                max_blocks: blocks / 4,
-            };
-            let _ = slot_layer;
-            stream.moe_align(&ids, &mut sort, 0, local_experts).map_err(err)?;
-            // Llama 4 scales the expert input by the router score; every other model scales the output (in the combination)
-            let input_weights = cfg.input_scaled.then_some(&weights);
-            let mut act = scratch.acquire(pairs * ff * 4).map_err(err)?;
-            let fuse = fast.gate.is_some()
-                && fast.kinds[0] == fast.kinds[1]
-                && fast.gate_bias.is_some() == fast.up_bias.is_some()
-                && fast.same_gate_up_scales
-                && matches!(
-                    mode,
-                    GluMode::Swiglu | GluMode::Geglu | GluMode::SwigluOai(..) | GluMode::Clamped(crate::backend::ClampedGlu::Situ(..))
-                );
-            if let (true, Some(gate_tbl)) = (fuse, gate_tbl) {
-                let glu = match mode {
-                    GluMode::Swiglu => MoeGlu { mode: 0, alpha: 0.0, limit: 0.0 },
-                    GluMode::Geglu => MoeGlu { mode: 1, alpha: 0.0, limit: 0.0 },
-                    GluMode::SwigluOai(alpha, limit) => MoeGlu { mode: 2, alpha, limit },
-                    GluMode::Clamped(crate::backend::ClampedGlu::Situ(alpha, limit)) => MoeGlu { mode: 3, alpha, limit },
-                    GluMode::Clamped(_) | GluMode::Act(_) | GluMode::Plain(_) => {
-                        return Err("the fused expert kernels have no clamped or custom activation".into());
-                    }
-                };
-                stream
-                    .moe_grouped_linear(MoeGrouped {
-                        out: &mut act,
-                        x: xe,
-                        table: gate_tbl,
-                        table_up: up_tbl,
-                        bias: gate_bias_tbl,
-                        bias_up: up_bias_tbl,
-                        w_scales: gate_scales_tbl.or(up_scales_tbl),
-                        input_weights,
-                        sort: &sort,
-                        quant_type: fast.kinds[0],
-                        rows: ff,
-                        cols: width,
-                        x_div: k,
-                        glu: Some(glu),
-                    })
-                    .map_err(err)?;
-            } else if let Some(gate_tbl) = gate_tbl {
-                let mut gate = scratch.acquire(pairs * ff * 4).map_err(err)?;
-                let mut up = scratch.acquire(pairs * ff * 4).map_err(err)?;
-                for (out, table, bias, w_scales, quant) in [
-                    (&mut gate, gate_tbl, &gate_bias_tbl, &gate_scales_tbl, fast.kinds[0]),
-                    (&mut up, up_tbl.expect("up table"), &up_bias_tbl, &up_scales_tbl, fast.kinds[1]),
-                ] {
-                    stream
-                        .moe_grouped_linear(MoeGrouped {
-                            out,
-                            x: xe,
-                            table,
-                            table_up: None,
-                            bias: bias.as_ref().copied(),
-                            bias_up: None,
-                            w_scales: w_scales.as_ref().copied(),
-                            input_weights,
-                            sort: &sort,
-                            quant_type: quant,
-                            rows: ff,
-                            cols: width,
-                            x_div: k,
-                            glu: None,
-                        })
-                        .map_err(err)?;
-                }
-                Self::device_glu(stream, mode, &mut act, &gate, &up)?;
-                temps.extend([gate, up]);
-            } else {
-                let mut up = scratch.acquire(pairs * ff * 4).map_err(err)?;
-                stream
-                    .moe_grouped_linear(MoeGrouped {
-                        out: &mut up,
-                        x: xe,
-                        table: up_tbl.expect("up table"),
-                        table_up: None,
-                        bias: up_bias_tbl,
-                        bias_up: None,
-                        w_scales: up_scales_tbl,
-                        input_weights,
-                        sort: &sort,
-                        quant_type: fast.kinds[1],
-                        rows: ff,
-                        cols: width,
-                        x_div: k,
-                        glu: None,
-                    })
-                    .map_err(err)?;
-                stream.activation(&mut act, &up, plain_act).map_err(err)?;
-                temps.push(up);
-            }
-            stream
-                .moe_grouped_linear(MoeGrouped {
-                    out: &mut y,
-                    x: &act,
-                    table: down_tbl.expect("down table"),
-                    table_up: None,
-                    bias: down_bias_tbl,
-                    bias_up: None,
-                    w_scales: down_scales_tbl,
-                    input_weights: None,
-                    sort: &sort,
-                    quant_type: fast.kinds[2],
-                    rows: width,
-                    cols: ff,
-                    x_div: 1,
-                    glu: None,
-                })
-                .map_err(err)?;
-            temps.extend([act, sort.sorted, sort.block_expert, sort.post]);
+                k,
+                width,
+                ff,
+                local_experts,
+                mode,
+                plain_act,
+                fast,
+                gate_tbl,
+                up_tbl,
+                down_tbl,
+                gate_bias_tbl,
+                up_bias_tbl,
+                down_bias_tbl,
+                gate_scales_tbl,
+                up_scales_tbl,
+                down_scales_tbl,
+                &mut y,
+                &mut temps,
+            )?;
         }
         if saved_act.is_narrow() && !native_f16 {
             stream.set_act_dtype(saved_act);
@@ -594,6 +511,408 @@ impl RustDecoder {
             scratch.recycle(b);
         }
         Ok(())
+    }
+
+    /// The grouped expert products shared by `moe_device_rows` and the expert-parallel device dispatch: sort the
+    /// pairs by expert, run the gate/up products (fused or separate), the GLU and the down product into `y`
+    /// (pairs x width). `input_scaled` applies the router score to the inputs inside the kernels (Llama 4); the
+    /// dispatch passes `false` because it pre-scales the packed rows.
+    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::type_complexity)]
+    fn moe_grouped_compute(
+        &self,
+        stream: &mut dyn Stream,
+        scratch: &mut BufferPool,
+        xe: &crate::backend::DeviceBuffer,
+        ids: &crate::backend::DeviceBuffer,
+        weights: Option<&crate::backend::DeviceBuffer>,
+        input_scaled: bool,
+        pairs: usize,
+        k: usize,
+        width: usize,
+        ff: usize,
+        local_experts: usize,
+        mode: GluMode,
+        plain_act: i32,
+        fast: &DeviceMoeFast,
+        gate_tbl: Option<&crate::backend::DeviceBuffer>,
+        up_tbl: Option<&crate::backend::DeviceBuffer>,
+        down_tbl: Option<&crate::backend::DeviceBuffer>,
+        gate_bias_tbl: Option<&crate::backend::DeviceBuffer>,
+        up_bias_tbl: Option<&crate::backend::DeviceBuffer>,
+        down_bias_tbl: Option<&crate::backend::DeviceBuffer>,
+        gate_scales_tbl: Option<&crate::backend::DeviceBuffer>,
+        up_scales_tbl: Option<&crate::backend::DeviceBuffer>,
+        down_scales_tbl: Option<&crate::backend::DeviceBuffer>,
+        y: &mut crate::backend::DeviceBuffer,
+        temps: &mut Vec<crate::backend::DeviceBuffer>,
+    ) -> Result<(), String> {
+        let err = |e: crate::backend::BackendError| e.to_string();
+        let block = moe_block_for(pairs, local_experts);
+        let (sorted, blocks, post) = moe_sort_bytes(pairs, local_experts, block);
+        let mut sort = MoeSort {
+            sorted: scratch.acquire(sorted).map_err(err)?,
+            block_expert: scratch.acquire(blocks).map_err(err)?,
+            post: scratch.acquire(post).map_err(err)?,
+            pairs,
+            block,
+            max_blocks: blocks / 4,
+        };
+        stream.moe_align(ids, &mut sort, 0, local_experts).map_err(err)?;
+        // Llama 4 scales the expert input by the router score; every other model scales the output (in the combination)
+        let input_weights = input_scaled.then_some(weights).flatten();
+        let mut act = scratch.acquire(pairs * ff * 4).map_err(err)?;
+        let fuse = fast.gate.is_some()
+            && fast.kinds[0] == fast.kinds[1]
+            && fast.gate_bias.is_some() == fast.up_bias.is_some()
+            && fast.same_gate_up_scales
+            && matches!(
+                mode,
+                GluMode::Swiglu | GluMode::Geglu | GluMode::SwigluOai(..) | GluMode::Clamped(crate::backend::ClampedGlu::Situ(..))
+            );
+        if let (true, Some(gate_tbl)) = (fuse, gate_tbl) {
+            let glu = match mode {
+                GluMode::Swiglu => MoeGlu { mode: 0, alpha: 0.0, limit: 0.0 },
+                GluMode::Geglu => MoeGlu { mode: 1, alpha: 0.0, limit: 0.0 },
+                GluMode::SwigluOai(alpha, limit) => MoeGlu { mode: 2, alpha, limit },
+                GluMode::Clamped(crate::backend::ClampedGlu::Situ(alpha, limit)) => MoeGlu { mode: 3, alpha, limit },
+                GluMode::Clamped(_) | GluMode::Act(_) | GluMode::Plain(_) => {
+                    return Err("the fused expert kernels have no clamped or custom activation".into());
+                }
+            };
+            stream
+                .moe_grouped_linear(MoeGrouped {
+                    out: &mut act,
+                    x: xe,
+                    table: gate_tbl,
+                    table_up: up_tbl,
+                    bias: gate_bias_tbl,
+                    bias_up: up_bias_tbl,
+                    w_scales: gate_scales_tbl.or(up_scales_tbl),
+                    input_weights,
+                    sort: &sort,
+                    quant_type: fast.kinds[0],
+                    rows: ff,
+                    cols: width,
+                    x_div: k,
+                    glu: Some(glu),
+                })
+                .map_err(err)?;
+        } else if let Some(gate_tbl) = gate_tbl {
+            let mut gate = scratch.acquire(pairs * ff * 4).map_err(err)?;
+            let mut up = scratch.acquire(pairs * ff * 4).map_err(err)?;
+            for (out, table, bias, w_scales, quant) in [
+                (&mut gate, gate_tbl, gate_bias_tbl, gate_scales_tbl, fast.kinds[0]),
+                (&mut up, up_tbl.expect("up table"), up_bias_tbl, up_scales_tbl, fast.kinds[1]),
+            ] {
+                stream
+                    .moe_grouped_linear(MoeGrouped {
+                        out,
+                        x: xe,
+                        table,
+                        table_up: None,
+                        bias,
+                        bias_up: None,
+                        w_scales,
+                        input_weights,
+                        sort: &sort,
+                        quant_type: quant,
+                        rows: ff,
+                        cols: width,
+                        x_div: k,
+                        glu: None,
+                    })
+                    .map_err(err)?;
+            }
+            Self::device_glu(stream, mode, &mut act, &gate, &up)?;
+            temps.extend([gate, up]);
+        } else {
+            let mut up = scratch.acquire(pairs * ff * 4).map_err(err)?;
+            stream
+                .moe_grouped_linear(MoeGrouped {
+                    out: &mut up,
+                    x: xe,
+                    table: up_tbl.expect("up table"),
+                    table_up: None,
+                    bias: up_bias_tbl,
+                    bias_up: None,
+                    w_scales: up_scales_tbl,
+                    input_weights,
+                    sort: &sort,
+                    quant_type: fast.kinds[1],
+                    rows: ff,
+                    cols: width,
+                    x_div: k,
+                    glu: None,
+                })
+                .map_err(err)?;
+            stream.activation(&mut act, &up, plain_act).map_err(err)?;
+            temps.push(up);
+        }
+        stream
+            .moe_grouped_linear(MoeGrouped {
+                out: y,
+                x: &act,
+                table: down_tbl.expect("down table"),
+                table_up: None,
+                bias: down_bias_tbl,
+                bias_up: None,
+                w_scales: down_scales_tbl,
+                input_weights: None,
+                sort: &sort,
+                quant_type: fast.kinds[2],
+                rows: width,
+                cols: ff,
+                x_div: 1,
+                glu: None,
+            })
+            .map_err(err)?;
+        temps.extend([act, sort.sorted, sort.block_expert, sort.post]);
+        Ok(())
+    }
+
+    /// Whether the expert-parallel device dispatch (`--ep-dispatch alltoall` on a GPU backend) can run this
+    /// layer: FP32 activations, grouped products, no latent space, no hot-expert slots, no zero experts, a
+    /// softmax router and no shared-expert gate (the gate scale joins in the combination, which the dispatch
+    /// does by scattering). Everything else keeps the loud refusal in `parallel::group`.
+    pub(super) fn moe_alltoall_device_fits(&self, dm: &DeviceMoe, dev: &DeviceMoeDevice) -> bool {
+        let Some(par) = &self.par else { return false };
+        par.cfg.expert_parallel
+            && par.cfg.ep_dispatch == crate::parallel::EpDispatch::AllToAll
+            && par.tp_size() > 1
+            && par.ep_tp_size() == 1
+            && par.tp.device().is_some()
+            && dev.latent.is_none()
+            && dev.grouped
+            && dm.slots.is_none()
+            && !dev.route.sigmoid
+            && self.cfg.moe.as_ref().is_some_and(|m| m.zero_experts == 0 && m.latent.is_none())
+    }
+
+    /// The expert-parallel device dispatch for one chunk of rows: route on the device, download only the ids
+    /// and weights (routing metadata, the same round trip the decode split already takes — one device sync per
+    /// MoE layer), pack the tokens by expert owner on the device (`gather_rows`), exchange activations and
+    /// i32 ids with device all-to-alls (the received ids stay on the card for the grouped compute), compute
+    /// the received tokens grouped, exchange the results back and scatter them into the output (the routing
+    /// weight multiplies the expert output, like the host dispatch). Activations never touch host memory, and
+    /// the only device sync on this path is the routing-metadata download. Shapes outside
+    /// `moe_alltoall_device_fits` are refused by the caller.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn moe_device_alltoall(
+        &self,
+        stream: &mut dyn Stream,
+        scratch: &mut BufferPool,
+        layer_idx: usize,
+        dm: &DeviceMoe,
+        fast: &DeviceMoeFast,
+        dev: &DeviceMoeDevice,
+        x: &crate::backend::DeviceBuffer,
+        rows: usize,
+    ) -> Result<Option<crate::backend::DeviceBuffer>, String> {
+        let (Some(cfg), Some(mode)) = (self.cfg.moe.as_ref(), self.device_glu_mode(layer_idx)) else {
+            return Ok(None);
+        };
+        if !self.moe_alltoall_device_fits(dm, dev) {
+            return Ok(None);
+        }
+        let par = self.par.as_ref().expect("checked above");
+        let group = par.tp.device().expect("checked above");
+        let err = |e: crate::backend::BackendError| e.to_string();
+        let hidden = self.cfg.hidden;
+        let ff = fast.ff;
+        let experts = cfg.experts;
+        let k = cfg.used;
+        let tp = par.tp_size();
+        let rank = par.tp_rank;
+        let pairs = rows * k;
+        // route on the device (the same prologue as `moe_device_rows`)
+        let mut logits = scratch.acquire(rows * experts * 4).map_err(err)?;
+        stream
+            .quantized_linear(&mut logits, x, &fast.router, fast.router.bias.as_ref())
+            .map_err(err)?;
+        let mut ids = scratch.acquire(pairs * 4).map_err(err)?;
+        let mut weights = scratch.acquire(pairs * 4).map_err(err)?;
+        stream.moe_route_ex(&logits, dev.bias.as_ref(), &mut ids, &mut weights, rows, experts, k, &dev.route).map_err(err)?;
+        scratch.recycle(logits);
+        // routing metadata to the host: who owns each chosen expert, and in which order to pack
+        let mut both_h = vec![0u8; pairs * 8];
+        stream.download(&mut both_h[..pairs * 4], &ids).map_err(err)?;
+        stream.download(&mut both_h[pairs * 4..], &weights).map_err(err)?;
+        let ids_h: Vec<i32> = both_h[..pairs * 4].as_chunks::<4>().0.iter().map(|c| i32::from_le_bytes(*c)).collect();
+        let w_h: Vec<f32> = both_h[pairs * 4..].as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect();
+        if par.cfg.expert_rebalance {
+            let mut routed: Vec<Vec<(usize, f32)>> = vec![Vec::new(); experts];
+            for (pair, &e) in ids_h.iter().enumerate() {
+                if e >= 0 && (e as usize) < experts {
+                    routed[e as usize].push((pair / k.max(1), w_h[pair]));
+                }
+            }
+            self.count_expert_route(layer_idx, &routed);
+        }
+        scratch.recycle(ids);
+        scratch.recycle(weights);
+        // owner of every served token (contiguous deal, or the installed placement's replica under rebalance)
+        let owner_of = |e: usize, t: usize| self.expert_owner_for_token(e, t);
+        // packed order: by owner, then token, then slot (the order the replies come back in)
+        let mut pack_token: Vec<i32> = Vec::with_capacity(pairs);
+        let mut pack_w: Vec<f32> = Vec::with_capacity(pairs);
+        let mut pack_expert: Vec<i32> = Vec::with_capacity(pairs);
+        let mut send_rows = vec![0usize; tp];
+        for (owner, count) in send_rows.iter_mut().enumerate() {
+            for t in 0..rows {
+                for j in 0..k {
+                    let e = ids_h[t * k + j].max(0) as usize;
+                    if owner_of(e, t) == owner {
+                        pack_token.push(t as i32);
+                        pack_w.push(w_h[t * k + j]);
+                        pack_expert.push(e as i32);
+                        *count += 1;
+                    }
+                }
+            }
+        }
+        let packed_rows = pack_token.len();
+        // counts (rows per rank) over the host communicator: metadata only
+        let recv_rows = par.tp.exchange_counts(&send_rows).map_err(|e| e.to_string())?;
+        let recv_pairs: usize = recv_rows.iter().sum();
+        // pack the activations on the device: unscaled rows (the weight multiplies the expert output at the
+        // combine below), except for input-scaled routers (Llama 4), whose semantics scale the input instead
+        let mut packed = scratch.acquire(packed_rows * hidden * 4).map_err(err)?;
+        if packed_rows > 0 {
+            stream.gather_rows(&mut packed, x, &pack_token, cfg.input_scaled.then_some(pack_w.as_slice()), hidden).map_err(err)?;
+        }
+        // the packed expert ids ride along as i32 on the device (4-byte elements, exchanged bit-exact and
+        // consumed by the grouped compute as-is: no host round trip for the received ids)
+        let mut packed_ids = scratch.acquire(packed_rows * 4).map_err(err)?;
+        if packed_rows > 0 {
+            stream.upload(&mut packed_ids, cast_i32_to_u8(&pack_expert)).map_err(err)?;
+        }
+        let send_elems: Vec<usize> = send_rows.iter().map(|&n| n * hidden).collect();
+        let recv_elems: Vec<usize> = recv_rows.iter().map(|&n| n * hidden).collect();
+        let mut received = scratch.acquire(recv_pairs * hidden * 4).map_err(err)?;
+        let mut received_ids = scratch.acquire(recv_pairs * 4).map_err(err)?;
+        // the exchange itself: ordered on this stream, no host staging of activations
+        if !stream
+            .device_all_to_all(&packed, &send_elems, &mut received, &recv_elems, group)
+            .map_err(err)?
+        {
+            return Err("the backend stream cannot all-to-all on the device, but expert parallelism asked for the all-to-all dispatch: refusing the silent host-staged dispatch; use --ep-dispatch allreduce".into());
+        }
+        if !stream.device_all_to_all(&packed_ids, &send_rows, &mut received_ids, &recv_rows, group).map_err(err)? {
+            return Err("the backend stream cannot all-to-all the dispatch ids on the device: refusing the silent host-staged dispatch; use --ep-dispatch allreduce".into());
+        }
+        scratch.recycle(packed);
+        scratch.recycle(packed_ids);
+        // the received ids stay on the card: the buffer the exchange filled is the grouped compute's id input
+        let recv_ids = received_ids;
+        // compute the received tokens grouped (k = 1: every received row is one pair; the routing weight has
+        // not touched these rows — it multiplies the expert output at the scatter below)
+        let mut replies = scratch.acquire(recv_pairs * hidden * 4).map_err(err)?;
+        let mut temps: Vec<crate::backend::DeviceBuffer> = Vec::new();
+        if recv_pairs > 0 {
+            self.moe_grouped_compute(
+                stream,
+                scratch,
+                &received,
+                &recv_ids,
+                None,
+                false,
+                recv_pairs,
+                1,
+                hidden,
+                ff,
+                experts,
+                mode,
+                act_code(self.cfg.activation),
+                fast,
+                fast.gate.as_ref(),
+                Some(&fast.up),
+                Some(&fast.down),
+                fast.gate_bias.as_ref(),
+                fast.up_bias.as_ref(),
+                fast.down_bias.as_ref(),
+                fast.gate_scales.as_ref(),
+                fast.up_scales.as_ref(),
+                fast.down_scales.as_ref(),
+                &mut replies,
+                &mut temps,
+            )?;
+        }
+        for b in temps {
+            scratch.recycle(b);
+        }
+        scratch.recycle(recv_ids);
+        scratch.recycle(received);
+        // results back to the token owners (counts are the receive counts, mirrored)
+        let mut back = scratch.acquire(packed_rows * hidden * 4).map_err(err)?;
+        if (packed_rows > 0 || recv_pairs > 0)
+            && !stream.device_all_to_all(&replies, &recv_elems, &mut back, &send_elems, group).map_err(err)?
+        {
+            return Err("the backend stream cannot all-to-all the dispatch results on the device: refusing the silent host-staged dispatch; use --ep-dispatch allreduce".into());
+        }
+        scratch.recycle(replies);
+        // combine on this rank: the shared expert (replicated under the all-to-all dispatch) first, then the
+        // routed replies scattered per used-slot (indices are distinct inside one slot's subset)
+        let plain_act = act_code(self.cfg.activation);
+        let shared_mode = self.dense_glu_mode(layer_idx).unwrap_or(mode);
+        let mut out = match dm.shared.as_ref() {
+            Some(sh) => {
+                let sh_mode = if sh.gate.is_some() { shared_mode } else { GluMode::Plain(plain_act) };
+                let sh_buf = Self::gated_run(stream, scratch, sh_mode, &ExpertSrc::Device(sh), x, rows)?;
+                match dev.shared_gate.as_ref() {
+                    // the gated shared expert joins scaled by sigmoid(g . x) per token: one combine with k = 1
+                    // (the scale buffer is the per-token weight) applies it before the routed replies scatter in
+                    Some(g) => {
+                        let mut scale = scratch.acquire(rows * 4).map_err(err)?;
+                        stream.moe_gate_scale(&mut scale, x, g, rows, hidden).map_err(err)?;
+                        let mut gated = scratch.acquire(rows * hidden * 4).map_err(err)?;
+                        stream.moe_combine_ex(&mut gated, &sh_buf, Some(&scale), None, None, rows, 1, hidden).map_err(err)?;
+                        scratch.recycle(scale);
+                        scratch.recycle(sh_buf);
+                        gated
+                    }
+                    None => sh_buf,
+                }
+            }
+            None => {
+                let mut z = scratch.acquire(rows * hidden * 4).map_err(err)?;
+                stream.zero_buffer(&mut z).map_err(err)?;
+                z
+            }
+        };
+        // replies arrive by owner segment, pack order inside (token, slot): rebuild each slot's token list on the host
+        for j in 0..k {
+            let (mut idx, mut offs, mut slot_w) = (Vec::new(), Vec::new(), Vec::new());
+            for owner in 0..tp {
+                let mut at = send_rows[..owner].iter().sum::<usize>();
+                for t in 0..rows {
+                    for jj in 0..k {
+                        let e = ids_h[t * k + jj].max(0) as usize;
+                        if owner_of(e, t) == owner {
+                            if jj == j {
+                                idx.push(t as i32);
+                                offs.push(at * hidden);
+                                slot_w.push(w_h[t * k + jj]);
+                            }
+                            at += 1;
+                        }
+                    }
+                }
+            }
+            if !idx.is_empty() {
+                // scatter_add_rows adds whole rows of the reply buffer; the slot's rows are not contiguous in
+                // `back`, so gather this slot's rows into a scratch first (device-side, no host copy). The routing
+                // weight multiplies the expert output here (input-scaled routers already scaled the packed input).
+                let mut slot_rows = scratch.acquire(idx.len() * hidden * 4).map_err(err)?;
+                let src_idx: Vec<i32> = offs.iter().map(|&o| (o / hidden) as i32).collect();
+                stream.gather_rows(&mut slot_rows, &back, &src_idx, None, hidden).map_err(err)?;
+                stream.scatter_add_rows(&mut out, &slot_rows, &idx, (!cfg.input_scaled).then_some(slot_w.as_slice()), hidden).map_err(err)?;
+                scratch.recycle(slot_rows);
+            }
+        }
+        scratch.recycle(back);
+        let _ = rank;
+        Ok(Some(out))
     }
 
     /// A mixture-of-experts layer with latent-space experts (Nemotron-H, Kimi K3) for `rows` tokens, F32 activations: the router reads `x`, the experts the

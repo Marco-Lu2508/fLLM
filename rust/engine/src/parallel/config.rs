@@ -12,6 +12,41 @@ pub enum EpDispatch {
     AllToAll,
 }
 
+impl EpDispatch {
+    pub fn name(&self) -> &'static str {
+        match self {
+            EpDispatch::AllReduce => "allreduce",
+            EpDispatch::AllToAll => "alltoall",
+        }
+    }
+
+    /// Traffic in bytes of one MoE layer for `tokens` tokens at the given widths, for the dispatch choice:
+    /// the all-reduce combine moves every token's output once around the ring; the all-to-all moves every
+    /// (token, expert) activation there and back. The smaller one wins; for few tokens per step that is the
+    /// all-reduce (its traffic does not grow with the number of experts used per token).
+    pub fn traffic_bytes(&self, tokens: usize, used: usize, hidden: usize, group: usize) -> u64 {
+        let t = tokens as u64 * hidden as u64 * 4;
+        match self {
+            // ring all-reduce: 2 (n-1)/n of the buffer crosses the fabric
+            EpDispatch::AllReduce => 2 * t * (group as u64 - 1) / (group.max(1) as u64),
+            // there and back, (n-1)/n of it crosses ranks on average
+            EpDispatch::AllToAll => 2 * t * used as u64 * (group as u64 - 1) / (group.max(1) as u64),
+        }
+    }
+
+    /// The cheaper dispatch for a step of `tokens` tokens, with both byte counts (the all-reduce unless the
+    /// all-to-all moves strictly less; ties keep the all-reduce, whose latency is one collective).
+    pub fn choose(tokens: usize, used: usize, hidden: usize, group: usize) -> (EpDispatch, u64, u64) {
+        let ar = EpDispatch::AllReduce.traffic_bytes(tokens, used, hidden, group);
+        let a2a = EpDispatch::AllToAll.traffic_bytes(tokens, used, hidden, group);
+        if a2a < ar {
+            (EpDispatch::AllToAll, ar, a2a)
+        } else {
+            (EpDispatch::AllReduce, ar, a2a)
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct ParallelConfig {
     pub tp: usize,
@@ -39,6 +74,19 @@ pub struct ParallelConfig {
     pub split_ratio: Vec<f64>,
     /// `--tensor-parallel auto`: the size of the tensor-parallel groups is chosen from the devices (`group::auto_tensor_parallel`).
     pub tp_auto: bool,
+    /// `--enable-attention-dp N`: the `N` ranks of a tensor-parallel group split into `tp / N` attention tensor-parallel ranks
+    /// and `N` attention data-parallel replicas. The attention weights of every replica are replicated (the same heads on
+    /// `N` ranks), each replica serves a slice of the sequences (its own KV cache), and the feed-forward of a stage is
+    /// tensor-parallel over the whole group. 1: no data parallelism (the default).
+    pub attention_dp: usize,
+    /// `--hybrid-ep N`: expert tensor parallelism `N` inside every expert-parallel group (experts are dealt over
+    /// `tp / N` groups, each expert's projections are cut `N` ways and joined with an all-reduce of that sub-group).
+    pub hybrid_ep: usize,
+    /// `--expert-rebalance`: when expert parallelism runs whole experts (`--ep-dispatch alltoall`), count router
+    /// decisions between steps and, once a window of at least 1024 routed tokens is available, plan a placement
+    /// with `ceil(experts / tp)` slots per rank and move whole experts to it. The placement only changes between
+    /// steps; tokens are unchanged. Other expert layouts refuse the switch by name.
+    pub expert_rebalance: bool,
 }
 
 impl Default for ParallelConfig {
@@ -57,6 +105,9 @@ impl Default for ParallelConfig {
             stage_ranges: Vec::new(),
             split_ratio: Vec::new(),
             tp_auto: false,
+            attention_dp: 1,
+            hybrid_ep: 1,
+            expert_rebalance: false,
         }
     }
 }
@@ -88,6 +139,67 @@ impl ParallelConfig {
     /// Device ordinal of local rank `local`.
     pub fn device_of(&self, local: usize) -> usize {
         self.devices.get(local).copied().unwrap_or(local)
+    }
+
+    /// Attention tensor-parallel size of a stage group (`tp / attention_dp`); 1 when attention data parallelism is off and
+    /// the heads are replicated per replica is another name for the same thing only in that case.
+    pub fn attn_tp(&self) -> usize {
+        if self.attention_dp <= 1 {
+            self.tp
+        } else {
+            (self.tp / self.attention_dp.max(1)).max(1)
+        }
+    }
+
+    /// Attention data-parallel size (1 = off).
+    pub fn attn_dp(&self) -> usize {
+        self.attention_dp.max(1)
+    }
+
+    /// Data-parallel replica of a world rank inside its stage group (0 without attention data parallelism).
+    pub fn dp_rank_of(&self, rank: usize) -> usize {
+        if self.attention_dp <= 1 {
+            0
+        } else {
+            self.tp_rank_of(rank) / self.attn_tp().max(1)
+        }
+    }
+
+    /// Attention tensor rank inside its replica group (the world tensor rank without attention data parallelism).
+    pub fn attn_rank_of(&self, rank: usize) -> usize {
+        if self.attention_dp <= 1 {
+            self.tp_rank_of(rank)
+        } else {
+            self.tp_rank_of(rank) % self.attn_tp().max(1)
+        }
+    }
+
+    /// Expert-parallel group of a world rank: experts are dealt over `tp / hybrid_ep` groups.
+    pub fn ep_group_of(&self, rank: usize) -> usize {
+        if self.hybrid_ep <= 1 {
+            self.tp_rank_of(rank)
+        } else {
+            self.tp_rank_of(rank) / self.hybrid_ep.max(1)
+        }
+    }
+
+    /// Expert tensor rank inside its expert-parallel group.
+    pub fn ep_rank_of(&self, rank: usize) -> usize {
+        if self.hybrid_ep <= 1 {
+            0
+        } else {
+            self.tp_rank_of(rank) % self.hybrid_ep.max(1)
+        }
+    }
+
+    /// Experts of one expert-parallel group (contiguous ranges, the first groups take the remainder).
+    pub fn ep_range(&self, total: usize, rank: usize) -> std::ops::Range<usize> {
+        let groups = if self.hybrid_ep <= 1 { self.tp.max(1) } else { (self.tp / self.hybrid_ep.max(1)).max(1) };
+        let group = self.ep_group_of(rank);
+        let base = total / groups.max(1);
+        let extra = total % groups.max(1);
+        let start = group * base + group.min(extra);
+        start..start + base + usize::from(group < extra)
     }
 
     /// Pipeline stage of a world rank (stage-major numbering keeps a tensor-parallel group on neighbouring devices).
@@ -170,6 +282,50 @@ impl ParallelConfig {
         if self.expert_parallel && self.tp == 1 {
             return Err("--expert-parallel distributes experts over the tensor-parallel group: it needs --tensor-parallel-size of 2 or more".into());
         }
+        if self.attention_dp < 1 {
+            return Err("--enable-attention-dp needs a size of 1 or more".into());
+        }
+        if self.attention_dp > 1 {
+            if !self.tp.is_multiple_of(self.attention_dp) || self.tp / self.attention_dp == 0 {
+                return Err(format!(
+                    "--enable-attention-dp {} needs a tensor-parallel size that is a multiple of it (got tensor-parallel {} x pipeline-parallel {})",
+                    self.attention_dp, self.tp, self.pp
+                ));
+            }
+            if self.attention_dp > self.tp {
+                return Err(format!("--enable-attention-dp {} is larger than the tensor-parallel size {}", self.attention_dp, self.tp));
+            }
+        }
+        if self.hybrid_ep < 1 {
+            return Err("--hybrid-ep needs a size of 1 or more".into());
+        }
+        if self.hybrid_ep > 1 {
+            if !self.expert_parallel {
+                return Err("--hybrid-ep cuts every expert inside its expert-parallel group: it needs --expert-parallel".into());
+            }
+            if !self.tp.is_multiple_of(self.hybrid_ep) || self.tp / self.hybrid_ep == 0 {
+                return Err(format!(
+                    "--hybrid-ep {} needs a tensor-parallel size that is a multiple of it (expert-parallel over {}, got tensor-parallel {})",
+                    self.hybrid_ep,
+                    self.tp / self.hybrid_ep.max(1),
+                    self.tp
+                ));
+            }
+        }
+        if self.expert_rebalance {
+            if !self.expert_parallel {
+                return Err("--expert-rebalance moves whole experts between ranks: it needs --expert-parallel".into());
+            }
+            if self.tp < 2 {
+                return Err("--expert-rebalance needs a tensor-parallel group of at least 2 ranks".into());
+            }
+            if self.hybrid_ep != 1 {
+                return Err("--expert-rebalance is refused with --hybrid-ep: hybrid experts are cut inside a group, so a whole expert cannot move until the cut experts can be reassembled".into());
+            }
+            if self.ep_dispatch != EpDispatch::AllToAll {
+                return Err("--expert-rebalance is refused with --ep-dispatch allreduce: the all-reduce path computes each expert on its contiguous owner for every token; use --ep-dispatch alltoall".into());
+            }
+        }
         Ok(())
     }
 
@@ -193,12 +349,16 @@ impl ParallelConfig {
                 | "--master-port"
                 | "--pipeline-microbatches"
                 | "--tensor-split"
+                | "--enable-attention-dp"
+                | "--attention-dp"
+                | "--hybrid-ep"
+                | "--expert-rebalance"
         )
     }
 
     /// Whether `flag` is followed by a value.
     pub fn takes_value(flag: &str) -> bool {
-        !matches!(flag, "--expert-parallel" | "--enable-expert-parallel")
+        !matches!(flag, "--expert-parallel" | "--enable-expert-parallel" | "--expert-rebalance")
     }
 
     /// Apply one command-line flag (`value` is `None` for the switches).
@@ -237,6 +397,9 @@ impl ParallelConfig {
                     .map_err(|_| "invalid --master-port".to_owned())?
             }
             "--pipeline-microbatches" => self.microbatches = number(flag)?,
+            "--enable-attention-dp" | "--attention-dp" => self.attention_dp = number(flag)?,
+            "--hybrid-ep" => self.hybrid_ep = number(flag)?,
+            "--expert-rebalance" => self.expert_rebalance = true,
             "--tensor-split" => {
                 let list = value.ok_or("--tensor-split needs a list such as 3,1")?;
                 self.split_ratio = list
@@ -299,6 +462,9 @@ impl ParallelConfig {
             "tensor_parallel": self.tp,
             "pipeline_parallel": self.pp,
             "expert_parallel": self.expert_parallel,
+            "attention_dp": self.attention_dp.max(1),
+            "attn_tp": self.attn_tp(),
+            "hybrid_ep": self.hybrid_ep.max(1),
             "total_layers": total,
             "stages": stages,
         }))
@@ -306,11 +472,14 @@ impl ParallelConfig {
 
     pub fn describe(&self) -> String {
         format!(
-            "tensor-parallel {} x pipeline-parallel {} = {} ranks{}{}",
+            "tensor-parallel {} x pipeline-parallel {} = {} ranks{}{}{}{}{}",
             self.tp,
             self.pp,
             self.world_size(),
             if self.expert_parallel { ", expert-parallel" } else { "" },
+            if self.attention_dp > 1 { format!(", attention-dp {} (attn-tp {})", self.attention_dp, self.attn_tp()) } else { String::new() },
+            if self.hybrid_ep > 1 { format!(", hybrid-ep {} (expert-tp {})", self.hybrid_ep, self.hybrid_ep) } else { String::new() },
+            if self.expert_rebalance { ", expert-rebalance".to_owned() } else { String::new() },
             if self.rendezvous.nnodes > 1 { format!(", node {} of {}", self.rendezvous.node_rank, self.rendezvous.nnodes) } else { String::new() }
         )
     }
@@ -429,7 +598,7 @@ mod tests {
     #[test]
     fn two_nodes_each_host_half_of_the_ranks() {
         let mut c = ParallelConfig { tp: 4, pp: 2, ..Default::default() };
-        c.rendezvous = RendezvousConfig { nnodes: 2, node_rank: 1, master_addr: "10.0.0.1".into(), master_port: 29500 };
+        c.rendezvous = RendezvousConfig { nnodes: 2, node_rank: 1, master_addr: "10.0.0.1".into(), master_port: 29500, attempt: crate::comm::tcp::AttemptId { epoch: 0, number: 0 } };
         assert!(c.validate().is_ok());
         assert_eq!(c.local_world_size(), 4);
         assert_eq!(c.world_rank(2), 6);

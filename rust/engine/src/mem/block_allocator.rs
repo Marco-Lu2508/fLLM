@@ -42,21 +42,74 @@ pub struct BlockAllocator {
     pub num_blocks: usize,
     pub refcounts: Vec<usize>,
     pub free_blocks: Vec<usize>,
+    /// Attention-data-parallel segments: when non-empty, free blocks live per replica segment
+    /// (segment r holds the ids `[r * ceil(num_blocks / segments), min((r + 1) * per, num_blocks))`).
+    pub segments: Vec<Vec<usize>>,
+    /// Blocks per replica segment (`ceil(num_blocks / segments.len())`, 0 without segments).
+    pub per_replica: usize,
 }
 
 impl BlockAllocator {
     pub fn new(num_blocks: i64) -> Result<Self, AllocatorError> {
+        Self::with_replicas(num_blocks, 1)
+    }
+
+    /// An allocator whose blocks are split into `replicas` disjoint segments for attention data parallelism:
+    /// a sequence only ever draws blocks from its own replica's segment, so each rank's pool holds one segment.
+    pub fn with_replicas(num_blocks: i64, replicas: usize) -> Result<Self, AllocatorError> {
         if num_blocks < 0 {
             return Err(AllocatorError::Value(
                 "num_blocks must be nonnegative".to_owned(),
             ));
         }
         let count = num_blocks as usize;
+        let replicas = replicas.max(1);
+        let per_replica = count.div_ceil(replicas);
+        let mut segments: Vec<Vec<usize>> = Vec::new();
+        let mut free_blocks: Vec<usize> = Vec::new();
+        if replicas > 1 {
+            for r in 0..replicas {
+                let start = r * per_replica;
+                let end = ((r + 1) * per_replica).min(count);
+                let seg: Vec<usize> = (start.min(count)..end).rev().collect();
+                free_blocks.extend_from_slice(&seg);
+                segments.push(seg);
+            }
+        } else {
+            free_blocks = (0..count).rev().collect();
+        }
         Ok(Self {
             num_blocks: count,
             refcounts: vec![0; count],
-            free_blocks: (0..count).rev().collect(),
+            free_blocks,
+            segments,
+            per_replica: if replicas > 1 { per_replica } else { 0 },
         })
+    }
+
+    /// The replica segment a block id belongs to (0 without segments).
+    pub fn segment_of(&self, bid: usize) -> usize {
+        bid.checked_div(self.per_replica.max(1)).unwrap_or(0) * usize::from(self.per_replica != 0)
+    }
+
+    /// Free blocks of one replica segment (the whole pool without segments).
+    pub fn available_for(&self, replica: usize) -> usize {
+        if self.segments.is_empty() {
+            self.free_blocks.len()
+        } else {
+            self.segments.get(replica).map_or(0, Vec::len)
+        }
+    }
+
+    /// Allocate from one replica's segment (the global free list without segments).
+    pub fn alloc_for(&mut self, replica: usize) -> Result<usize, AllocatorError> {
+        if self.segments.is_empty() {
+            return self.alloc();
+        }
+        let seg = self.segments.get_mut(replica).ok_or_else(|| AllocatorError::Value(format!("replica {replica} is outside the segmented pool")))?;
+        let bid = seg.pop().ok_or_else(|| AllocatorError::Memory(format!("no free KV blocks in replica {replica}'s segment")))?;
+        self.refcounts[bid] = 1;
+        Ok(bid)
     }
 
     fn check_block_id(&self, bid: i64) -> Result<usize, AllocatorError> {
@@ -70,7 +123,11 @@ impl BlockAllocator {
     }
 
     pub fn available(&self) -> usize {
-        self.free_blocks.len()
+        if self.segments.is_empty() {
+            self.free_blocks.len()
+        } else {
+            self.segments.iter().map(Vec::len).sum()
+        }
     }
 
     pub fn alloc(&mut self) -> Result<usize, AllocatorError> {
@@ -101,7 +158,14 @@ impl BlockAllocator {
         }
         self.refcounts[index] -= 1;
         if self.refcounts[index] == 0 {
-            self.free_blocks.push(index);
+            if self.segments.is_empty() {
+                self.free_blocks.push(index);
+            } else {
+                let seg = self.segment_of(index);
+                if let Some(s) = self.segments.get_mut(seg) {
+                    s.push(index);
+                }
+            }
         }
         Ok(())
     }
@@ -148,10 +212,18 @@ pub struct BlockManager {
     pub block_size: usize,
     pub tables: HashMap<i64, SequenceBlocks>,
     pub block_hashes: HashMap<usize, i64>,
+    /// Attention-data-parallel replica of each sequence (0 without segments): a sequence only ever draws blocks
+    /// from its replica's segment and only ever claims cached blocks of its own segment.
+    pub seq_replica: HashMap<i64, usize>,
 }
 
 impl BlockManager {
     pub fn new(num_blocks: i64, block_size: i64) -> Result<Self, AllocatorError> {
+        Self::with_replicas(num_blocks, block_size, 1)
+    }
+
+    /// A block manager whose pool is split into `replicas` segments (attention data parallelism).
+    pub fn with_replicas(num_blocks: i64, block_size: i64, replicas: usize) -> Result<Self, AllocatorError> {
         // Match Python constructor order: block_size is checked before allocator capacity.
         if block_size <= 0 {
             return Err(AllocatorError::Value(
@@ -159,11 +231,21 @@ impl BlockManager {
             ));
         }
         Ok(Self {
-            allocator: BlockAllocator::new(num_blocks)?,
+            allocator: BlockAllocator::with_replicas(num_blocks, replicas)?,
             block_size: block_size as usize,
             tables: HashMap::new(),
             block_hashes: HashMap::new(),
+            seq_replica: HashMap::new(),
         })
+    }
+
+    /// The data-parallel replica of a sequence (0 without segments); set at admission, kept for its whole life.
+    pub fn replica_of(&self, seq_id: i64) -> usize {
+        self.seq_replica.get(&seq_id).copied().unwrap_or(0)
+    }
+
+    pub fn set_replica(&mut self, seq_id: i64, replica: usize) {
+        self.seq_replica.insert(seq_id, replica);
     }
 
     pub fn new_table(&mut self, seq_id: i64) -> Result<(), AllocatorError> {
@@ -200,14 +282,28 @@ impl BlockManager {
     }
 
     pub fn append_block(&mut self, seq_id: i64) -> Result<usize, AllocatorError> {
-        // Keep Python's operation order: allocate first, then resolve the table.
-        let bid = self.allocator.alloc()?;
+        // Keep Python's operation order: allocate first, then resolve the table. Under segmented pools the
+        // block comes from the sequence's own replica segment.
+        let bid = if self.allocator.segments.is_empty() {
+            self.allocator.alloc()?
+        } else {
+            self.allocator.alloc_for(self.replica_of(seq_id))?
+        };
         self.get_table_mut(seq_id)?.blocks.push(bid);
         Ok(bid)
     }
 
     pub fn claim_block_for(&mut self, seq_id: i64, bid: i64) -> Result<(), AllocatorError> {
-        // Keep Python's operation order, including ref acquisition before table lookup.
+        // Keep Python's operation order, including ref acquisition before table lookup. Under segmented pools
+        // a sequence may only claim cached blocks of its own replica segment (placement chose the segment by
+        // the cached prefix, so this guard only fires on a placement bug — loud, never a wrong-segment read).
+        if !self.allocator.segments.is_empty() && bid >= 0 && self.allocator.segment_of(bid as usize) != self.replica_of(seq_id) {
+            return Err(AllocatorError::Value(format!(
+                "sequence {seq_id} (replica {}) cannot claim block {bid} of replica {}",
+                self.replica_of(seq_id),
+                self.allocator.segment_of(bid as usize)
+            )));
+        }
         self.allocator.inc_ref(bid)?;
         self.get_table_mut(seq_id)?.blocks.push(bid as usize);
         Ok(())

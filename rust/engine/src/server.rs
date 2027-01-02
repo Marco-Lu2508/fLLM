@@ -116,9 +116,19 @@ struct Metrics {
     /// Milliseconds since `started` at which the worker loop last made progress (it also wakes once a second when idle).
     heartbeat_ms: AtomicU64,
     worker_panics: AtomicU64,
-    /// A parallel group error ended the group for good: `/health` and
-    /// `/ready` go red at once and the worker loop stops the process.
+    /// A parallel group error ended the group: `/health` and `/ready` go red at once with
+    /// `Retry-After` while the supervisor relaunches it (`restart_parallel_group`); only when the
+    /// restart budget is spent does the worker loop stop the process.
     group_dead: AtomicBool,
+    /// A supervised group restart is in flight on the worker thread: new requests get 503 with
+    /// `Retry-After` at once (`group_unavailable`) instead of queueing behind a worker that
+    /// cannot read its queue until the group is back.
+    group_restarting: AtomicBool,
+    /// The named cause of the group's death, repeated in the 503 of new requests.
+    /// The worker's runtime writes into the same slot while it restarts the group.
+    group_dead_cause: Arc<std::sync::Mutex<Option<String>>>,
+    /// Seconds until the current supervised restart attempt (the `Retry-After` of a dead group's 503).
+    restart_after_secs: AtomicU64,
     queue_rejections: AtomicU64,
     /// How long the worker may go without progress before `/ready` reports 503 (`WORKER_STALL_MS`).
     stall_ms: AtomicU64,
@@ -880,6 +890,9 @@ fn build_state(
         heartbeat_ms: AtomicU64::new(0),
         worker_panics: AtomicU64::new(0),
         group_dead: AtomicBool::new(false),
+        group_restarting: AtomicBool::new(false),
+        group_dead_cause: Arc::default(),
+        restart_after_secs: AtomicU64::new(5),
         queue_rejections: AtomicU64::new(0),
         stall_ms: AtomicU64::new(WORKER_STALL_MS),
         #[cfg(test)]
@@ -1652,6 +1665,19 @@ fn listen_address(host: &str, port: u16) -> Result<SocketAddr, String> {
         .ok_or_else(|| format!("invalid listen address: {host}"))
 }
 
+/// Set when a shutdown is requested (Ctrl-C / SIGTERM, first press): a supervised group restart
+/// in flight on the worker thread checks it between attempts and ends, so the server stops
+/// within seconds in that state instead of after the rendezvous wait (which the leader waits out
+/// without a limit when `FLLM_PAR_RENDEZVOUS_SECS` is unset). The relaunched group waits are the
+/// same for the first launch: a restart attempt already inside `launch` still finishes its
+/// rendezvous wait, but no further attempt is started.
+static RESTART_ABORTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether a shutdown has been requested while a supervised group restart runs.
+pub(crate) fn restart_aborted() -> bool {
+    RESTART_ABORTED.load(Ordering::Relaxed)
+}
+
 /// Completes on the first SIGINT/SIGTERM (or when the worker has stopped, or `POST /admin/exit`
 /// fires `exit`); a second SIGINT ends the process at once.
 async fn shutdown_signal(mut shutdown: tokio::sync::oneshot::Receiver<()>, exit: Arc<tokio::sync::Notify>, rt_state: Arc<api::realtime::RealtimeState>) {
@@ -1690,6 +1716,9 @@ async fn shutdown_signal(mut shutdown: tokio::sync::oneshot::Receiver<()>, exit:
         _ = exit.notified() => {},
     }
     api::mcp::shutdown();
+    // a restart in flight on the worker thread stops within seconds instead of waiting out the
+    // rendezvous (the leader waits without a limit for a missing node when no limit is set)
+    RESTART_ABORTED.store(true, Ordering::Relaxed);
     rt_state.begin_shutdown();
     crate::backend::npu::flm::shutdown();
     tracing::info!("shutdown requested; finishing requests in flight (press Ctrl-C again to stop immediately)");
@@ -1740,6 +1769,7 @@ fn run_worker_loop(
     use std::panic::{catch_unwind, AssertUnwindSafe};
     let mut outputs = std::collections::HashMap::<String, GenerationTx>::new();
     runtime.attach_metrics(metrics.observability.clone());
+    runtime.share_group_cause(metrics.group_dead_cause.clone());
     let mut previous_stats = crate::runtime::BatchStats::default();
     let mut consecutive_panics = 0u32;
     let beat = |metrics: &Metrics| {
@@ -1747,8 +1777,42 @@ fn run_worker_loop(
             .heartbeat_ms
             .store(metrics.started.elapsed().as_millis() as u64, Ordering::Relaxed)
     };
-    loop {
+    'worker: loop {
         beat(&metrics);
+        // A group that died while idle (the heartbeat aborted its fabric: a rank stopped answering) must
+        // turn /health 503 within seconds and relaunch under supervision — not wait for the next request
+        // to fail. This runs at least once a second on the idle wake above and every busy iteration.
+        // While the restart runs on this thread, the HTTP threads refuse new requests at once with
+        // 503 and Retry-After (`submit_request_admitted` reads `group_restarting`), and the
+        // restart checks the shutdown flag between attempts, so Ctrl-C / SIGTERM ends the server
+        // within seconds instead of after the rendezvous wait.
+        if runtime.group_dead() {
+            metrics.group_dead.store(true, Ordering::Relaxed);
+            metrics.restart_after_secs.store(1, Ordering::Relaxed);
+            let cause = runtime.group_dead_cause().unwrap_or_else(|| "parallel group dead".to_owned());
+            *metrics.group_dead_cause.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(cause);
+            metrics.group_restarting.store(true, Ordering::Relaxed);
+            match runtime.restart_parallel_group() {
+                Ok(crate::runtime::GroupRestart::Restarted) => {
+                    eprintln!("[fllm-rs] parallel group relaunched under supervision; serving continues");
+                    metrics.group_dead.store(false, Ordering::Relaxed);
+                    metrics.group_restarting.store(false, Ordering::Relaxed);
+                    *metrics.group_dead_cause.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+                    consecutive_panics = 0;
+                    continue;
+                }
+                Ok(crate::runtime::GroupRestart::Shutdown) => {
+                    // a requested shutdown (Ctrl-C / SIGTERM) ended the restart wait:
+                    // stop the worker loop here (the HTTP side is already shutting down),
+                    // exit code 0, not a spent restart
+                    eprintln!("[fllm-rs] shutdown requested while the parallel group was away; stopping");
+                    break 'worker;
+                }
+                Err(restart_error) => {
+                    return Err(format!("the parallel group failed and its supervised restart is spent (restart error: {restart_error})"));
+                }
+            }
+        }
         let (running, waiting, free, total, hits) = runtime.metrics_snapshot();
         metrics.observability.snapshot(running, waiting, free, total, hits);
         metrics.slots_running.store(running as u64, Ordering::Relaxed);
@@ -1968,10 +2032,38 @@ fn run_worker_loop(
                     let _ = catch_unwind(AssertUnwindSafe(|| runtime.cancel_request(&request_id)));
                 }
                 if runtime.group_dead() {
-                    // the parallel group is gone for good: /health and /ready
-                    // turn red and the process ends, so a supervisor restarts it
+                    // The parallel group is gone (a rank died, or its heartbeat stopped answering):
+                    // the requests in flight already failed above with the named error; /health and
+                    // /ready turn red at once with Retry-After while the supervisor relaunches the
+                    // group in-process, new requests are refused at once with 503, and the same
+                    // server keeps answering afterwards. Only when the restart budget is spent
+                    // does the process end, so an outer supervisor can take over.
                     metrics.group_dead.store(true, Ordering::Relaxed);
-                    return Err(format!("the parallel group failed and cannot continue; stopping (last error: {error})"));
+                    metrics.restart_after_secs.store(1, Ordering::Relaxed);
+                    runtime.name_group_dead(&error);
+                    let cause = runtime.group_dead_cause().unwrap_or_else(|| error.clone());
+                    *metrics.group_dead_cause.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(cause);
+                    metrics.group_restarting.store(true, Ordering::Relaxed);
+                    match runtime.restart_parallel_group() {
+                        Ok(crate::runtime::GroupRestart::Restarted) => {
+                            eprintln!("[fllm-rs] parallel group relaunched under supervision; serving continues");
+                            metrics.group_dead.store(false, Ordering::Relaxed);
+                            metrics.group_restarting.store(false, Ordering::Relaxed);
+                            *metrics.group_dead_cause.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+                            consecutive_panics = 0;
+                            continue;
+                        }
+                        Ok(crate::runtime::GroupRestart::Shutdown) => {
+                            // a requested shutdown (Ctrl-C / SIGTERM) ended the restart wait:
+                            // stop the worker loop here (the HTTP side is already shutting down),
+                            // exit code 0, not a spent restart
+                            eprintln!("[fllm-rs] shutdown requested while the parallel group was away; stopping");
+                            break 'worker;
+                        }
+                        Err(restart_error) => {
+                            return Err(format!("the parallel group failed and its supervised restart is spent (restart error: {restart_error}; last error: {error})"));
+                        }
+                    }
                 }
                 consecutive_panics += 1;
                 if consecutive_panics >= 3 {
@@ -2666,10 +2758,20 @@ async fn health() -> Json<Value> {
 }
 
 /// `/health` of the main router: never "ok" with a dead parallel group —
-/// a supervisor reading /health must restart the process, not keep routing to it.
+/// a supervisor reading /health must restart the process, not keep routing to it. While the group is
+/// being relaunched under supervision the same server answers 503 with `Retry-After`; the dead
+/// group's named cause (the rank that was lost, with how often) rides along, so a node in a
+/// crash loop is named here as well as in the log.
 async fn health_app(state: &AppState) -> Response {
     if state.metrics.group_dead.load(Ordering::Relaxed) {
-        return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"status": "dead", "reason": "parallel group failed"}))).into_response();
+        let after = state.metrics.restart_after_secs.load(Ordering::Relaxed).max(1).to_string();
+        let cause = state.metrics.group_dead_cause.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [(axum::http::header::RETRY_AFTER, after)],
+            Json(json!({"status": "dead", "reason": "parallel group restarting", "cause": cause})),
+        )
+            .into_response();
     }
     Json(json!({"status": "ok"})).into_response()
 }
@@ -2682,8 +2784,18 @@ async fn ready_check(State(state): State<Arc<AppState>>) -> Response {
     let serving = state.ready.load(Ordering::Relaxed) && !state.draining.load(Ordering::Relaxed) && !state.metrics.group_dead.load(Ordering::Relaxed);
     let responsive = idle_ms < state.metrics.stall_ms.load(Ordering::Relaxed);
     let status = if serving && responsive { StatusCode::OK } else { StatusCode::SERVICE_UNAVAILABLE };
-    let reason = if state.draining.load(Ordering::Relaxed) { "draining" } else if !serving { "starting or shutting down" } else if !responsive { "worker not responding" } else { "ready" };
-    (
+    let reason = if state.metrics.group_dead.load(Ordering::Relaxed) {
+        "parallel group restarting"
+    } else if state.draining.load(Ordering::Relaxed) {
+        "draining"
+    } else if !serving {
+        "starting or shutting down"
+    } else if !responsive {
+        "worker not responding"
+    } else {
+        "ready"
+    };
+    let mut response = (
         status,
         Json(json!({
             "status": if status == StatusCode::OK { "ready" } else { "not_ready" },
@@ -2693,7 +2805,13 @@ async fn ready_check(State(state): State<Arc<AppState>>) -> Response {
             "worker_panics": state.metrics.worker_panics.load(Ordering::Relaxed),
         })),
     )
-        .into_response()
+        .into_response();
+    if state.metrics.group_dead.load(Ordering::Relaxed) {
+        if let Ok(value) = state.metrics.restart_after_secs.load(Ordering::Relaxed).max(1).to_string().parse() {
+            response.headers_mut().insert(axum::http::header::RETRY_AFTER, value);
+        }
+    }
+    response
 }
 
 /// Active health check (vLLM v0.35 parity): runs a 1-token generation probe against the scheduler.
@@ -6833,6 +6951,29 @@ fn submit_request_admitted(
     beam: Option<crate::beam::BeamParams>,
     admission: Admission,
 ) -> Result<GenerationRx, Response> {
+    // A parallel group that is dead and being relaunched on the worker thread cannot read its
+    // queue until it is back: refuse at once with 503 and Retry-After (like /health) instead of
+    // queueing the request behind a worker that may wait minutes for a missing node to return.
+    if state.metrics.group_restarting.load(Ordering::Relaxed) {
+        let cause = state
+            .metrics
+            .group_dead_cause
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+            .unwrap_or_else(|| "parallel group restarting".to_owned());
+        let after = state.metrics.restart_after_secs.load(Ordering::Relaxed).max(1);
+        let mut response = api_error_with(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &format!("the parallel group is restarting ({cause}); retry later"),
+            Some("group_restarting"),
+            None,
+        );
+        if let Ok(value) = after.to_string().parse() {
+            response.headers_mut().insert(axum::http::header::RETRY_AFTER, value);
+        }
+        return Err(response);
+    }
     if prompt.is_empty() {
         return Err(api_error(
             StatusCode::BAD_REQUEST,
@@ -6952,7 +7093,7 @@ fn submit_request_admitted(
 fn generation_error(message: &str) -> Response {
     let status = if message.starts_with(crate::beam::REFUSED) {
         StatusCode::BAD_REQUEST
-    } else if message.starts_with(crate::beam::BUSY) {
+    } else if message.starts_with(crate::beam::BUSY) || message.contains("parallel group is restarting") {
         StatusCode::SERVICE_UNAVAILABLE
     } else if message.contains("exceeded its timeout") {
         StatusCode::REQUEST_TIMEOUT

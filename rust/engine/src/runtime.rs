@@ -141,6 +141,16 @@ pub enum MtpSource {
     Discovered(Vec<String>),
 }
 
+/// How a supervised group relaunch ended ([`InferenceRuntime::restart_parallel_group`]):
+/// the group is back and serving, or a requested shutdown (Ctrl-C / SIGTERM)
+/// ended the wait, which the caller answers with a clean stop (exit code 0,
+/// one plain line) instead of an error.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GroupRestart {
+    Restarted,
+    Shutdown,
+}
+
 pub struct InferenceRuntime {
     pub model: GgufModel,
     /// Typed `--kv-resident` option (no environment bridge): request plus
@@ -167,6 +177,24 @@ pub struct InferenceRuntime {
     /// every later step would fail the same way, so the server stops (a supervisor
     /// restarts it) instead of answering "ok" with a dead group.
     group_dead: std::sync::atomic::AtomicBool,
+    /// A supervised group restart is in flight on the worker thread (`restart_parallel_group`):
+    /// the HTTP threads answer 503 with `Retry-After` for new requests instead of queueing them
+    /// behind a worker that cannot read its queue until the group is back. Set before the restart,
+    /// cleared when a decoder attaches (or the restart is spent and the process ends).
+    group_restarting: std::sync::atomic::AtomicBool,
+    /// The named cause of the group's death, for the 503 of new requests while it restarts.
+    /// Shared with the server's metrics ([`Self::share_group_cause`]), so `/health` shows a
+    /// cause that is found out while the worker thread is inside the restart.
+    group_dead_cause: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+    /// The failure rule of the supervised restarts of this process (see
+    /// `parallel::group::FailureBook`): own failures count against the
+    /// budget, losses of other ranks do not. It lives on the runtime so
+    /// the count survives between two losses of the group.
+    group_failures: std::sync::Mutex<crate::parallel::group::FailureBook>,
+    /// How the parallel group was launched (`attach_compute`): device string and config, for a supervised
+    /// relaunch after a lost rank (`restart_parallel_group`). `None` on a single decoder.
+    par_device: Option<String>,
+    par_cfg: Option<crate::parallel::config::ParallelConfig>,
     /// First KV blocks with an outstanding group snapshot: taken at candidate
     /// build, released after the verdict; anything left at round start belongs to a
     /// sequence that ended, was cancelled or was preempted and is released then.
@@ -433,6 +461,11 @@ impl InferenceRuntime {
             draft_q: Default::default(),
             held_firsts: Default::default(),
             group_dead: std::sync::atomic::AtomicBool::new(false),
+            group_restarting: std::sync::atomic::AtomicBool::new(false),
+            group_dead_cause: std::sync::Arc::default(),
+            group_failures: std::sync::Mutex::new(crate::parallel::group::FailureBook::new()),
+            par_device: None,
+            par_cfg: None,
             beams: Default::default(),
             beam_seq: Default::default(),
             beam_outbox: Default::default(),
@@ -790,6 +823,12 @@ impl InferenceRuntime {
     /// thread: see `RustDecoder::resize_expert_slots` (the free figure comes from
     /// the model's backend, asked there at the moment of the resize).
     pub fn resize_expert_slots(&self, target_free_bytes: u64, reserve_mib: u64) -> Result<crate::rust_decoder::ElasticOutcome, crate::rust_decoder::ElasticRefused> {
+        if crate::parallel::config::global().is_some() {
+            return Err(crate::rust_decoder::ElasticRefused::from_parts(
+                400,
+                "elastic VRAM resize is refused in a parallel group: each rank owns its own slot pool and free figure, and a leader-only resize would desynchronise the pools; resize every rank together with a coordinated resize, or run one rank".into(),
+            ));
+        }
         match self.decoder.as_ref() {
             Some(decoder) => decoder.resize_expert_slots(target_free_bytes, reserve_mib),
             None => Err(crate::rust_decoder::ElasticRefused::from_parts(
@@ -2372,6 +2411,9 @@ impl InferenceRuntime {
     /// Suffix-match speculation across the conversation and recent generations (`--speculative suffix`). It combines
     /// with a draft model or the MTP block: the draft policy then picks the source per round.
     pub fn enable_suffix(&mut self, tokens: usize, config: crate::speculative::SuffixConfig) -> Result<(), String> {
+        if crate::parallel::config::global().is_some() {
+            return Err("suffix speculation is refused in a parallel group: the draft engines keep per-token state on the leader's decoder only, and the workers would verify a different stream; run the group without --speculative, or one rank".into());
+        }
         if self.policy_conflict() || self.suffix.is_some() {
             return Err("speculative methods are mutually exclusive".into());
         }
@@ -2451,6 +2493,9 @@ impl InferenceRuntime {
     /// (`MtpSource`). Discovered candidates are tried best-first (see `mtp_candidate_rank`); the first that
     /// fits this model's architecture, width, vocabulary and layer number is used, the rest are ignored.
     pub fn enable_mtp_source(&mut self, depth: usize, source: MtpSource) -> Result<(), String> {
+        if crate::parallel::config::global().is_some() {
+            return Err("MTP speculation is refused in a parallel group: the NextN block's KV and recurrent state live on the leader's decoder only, and the workers would verify a different stream; run the group without --speculative, or one rank".into());
+        }
         if self.policy_conflict() || self.mtp.is_some() {
             return Err("speculative methods are mutually exclusive".into());
         }
@@ -2546,6 +2591,9 @@ impl InferenceRuntime {
     }
 
     pub fn enable_draft(&mut self, model: GgufModel, tokens: usize) -> Result<(), String> {
+        if crate::parallel::config::global().is_some() {
+            return Err("a draft model is refused in a parallel group: it runs on the leader's decoder only, and the workers would verify a different stream; run the group without --speculative, or one rank".into());
+        }
         let target = &self.model.mapping().index().metadata;
         let draft = &model.mapping().index().metadata;
         for key in [
@@ -2576,6 +2624,9 @@ impl InferenceRuntime {
         method: crate::speculative::SpeculativeMethod,
         tokens: usize,
     ) -> Result<(), String> {
+        if crate::parallel::config::global().is_some() {
+            return Err("a speculative head is refused in a parallel group: it reads the leader's hidden states only, and the workers would verify a different stream; run the group without --speculative, or one rank".into());
+        }
         if self.draft.is_some() || self.mtp.is_some() || self.suffix.is_some() || self.spec_head.is_some() || self.dspine.is_some() || self.scheduler.cfg.speculative_lookup > 0 {
             return Err("speculative methods are mutually exclusive".into());
         }
@@ -2592,6 +2643,9 @@ impl InferenceRuntime {
 
     /// Enable DSpine (`DSpineDraftModel`) or DFlash (`DFlashDraftModel`) parallel speculative draft model.
     pub fn enable_dspine(&mut self, model: GgufModel, tokens: Option<usize>) -> Result<(), String> {
+        if crate::parallel::config::global().is_some() {
+            return Err("DSpine/DFlash speculation is refused in a parallel group: the draft block runs on the leader's decoder only, and the workers would verify a different stream; run the group without --speculative, or one rank".into());
+        }
         if self.draft.is_some()
             || self.mtp.is_some()
             || self.suffix.is_some()
@@ -2651,6 +2705,38 @@ impl InferenceRuntime {
         if let Some(dec) = self.decoder.as_mut() {
             dec.set_kv_resident_complete_fits(self.kv_resident_complete_fits);
         }
+        // remember how the group was launched, so a lost rank can be relaunched under supervision
+        // (`restart_parallel_group`); a single decoder leaves these unset
+        self.par_device = Some(device.to_owned());
+        self.par_cfg = crate::parallel::config::global().filter(|c| c.is_parallel());
+        self.attach_launched_decoder(true)
+    }
+
+    /// Everything `attach_compute` does with a freshly loaded decoder, split out so a supervised restart
+    /// can attach a relaunched group decoder the same way: segment the KV pool for attention DP, recompute
+    /// the host/fork choices, and (only on the first attach) attach the draft/MTP/DSpine engines.
+    fn attach_launched_decoder(&mut self, attach_extras: bool) -> Result<(), String> {
+        let device = self.par_device.clone().unwrap_or_default();
+        // attention data parallelism: split the block pool into replica segments now (before any sequence is
+        // admitted): every sequence is placed on one replica and only ever draws blocks from its segment
+        if let Some(dp) = self.decoder.as_ref().and_then(|d| d.par_ctx()).map(|p| p.attn_dp()).filter(|&dp| dp > 1) {
+            if !self.scheduler.bm.tables.is_empty() || !self.scheduler.sequences.is_empty() {
+                return Err("attention data parallelism cannot be switched on after sequences were admitted".into());
+            }
+            let pool_blocks = self.model.pool_blocks();
+            let mut bm = crate::mem::block_allocator::BlockManager::with_replicas(pool_blocks as i64, self.scheduler.cfg.block_size as i64, dp).map_err(|e| e.to_string())?;
+            if pool_blocks >= 2 {
+                let null_block = pool_blocks - 1;
+                let seg = bm.allocator.segment_of(null_block);
+                if let Some(s) = bm.allocator.segments.get_mut(seg) {
+                    s.retain(|&b| b != null_block);
+                }
+                bm.allocator.refcounts[null_block] = 1;
+            }
+            self.scheduler.bm = bm;
+            self.scheduler.cfg.attention_dp = dp;
+            eprintln!("[fllm-rs] attention data parallelism x{dp}: the KV pool is split into {dp} replica segments; requests are placed by cached prefix, free blocks and load");
+        }
         // the host CPU runs the model unless an accelerator backend took it (`auto` falls back to the CPU on machines without a usable GPU);
         // a parallel group keeps the KV of every layer on the rank that runs it, so block copies on rank 0 alone would be wrong
         self.shared_choices_cpu = self.decoder.as_ref().is_some_and(|decoder| !decoder.uses_accelerator() && !decoder.is_parallel());
@@ -2674,17 +2760,252 @@ impl InferenceRuntime {
             // their own functions.
             eprintln!("[fllm-rs] the KV disk/memory tier stays off for a model split over several devices (blocks live per stage); the in-memory prefix cache still applies");
         }
-        if let Some(draft) = &mut self.draft {
-            draft.attach_compute(device)?;
-        }
-        if let Some(mtp) = &mut self.mtp {
-            mtp.attach_compute(&self.model, device)?;
-        }
-        if let Some(dspine) = &mut self.dspine {
-            let shared = self.decoder.as_ref().and_then(|d| d.accelerator_backend());
-            dspine.attach_compute(device, shared)?;
+        if attach_extras {
+            if let Some(draft) = &mut self.draft {
+                draft.attach_compute(&device)?;
+            }
+            if let Some(mtp) = &mut self.mtp {
+                mtp.attach_compute(&self.model, &device)?;
+            }
+            if let Some(dspine) = &mut self.dspine {
+                let shared = self.decoder.as_ref().and_then(|d| d.accelerator_backend());
+                dspine.attach_compute(&device, shared)?;
+            }
         }
         Ok(())
+    }
+
+    /// Relaunch a dead parallel group under supervision and keep serving on
+    /// it: the dead decoder is dropped (which ends the group), the scheduler
+    /// built over the dead group's KV pool is dropped whole (see
+    /// `reset_scheduler_for_relaunch`), and
+    /// `parallel::group::supervised_attempt` relaunches the group with
+    /// backoff under a fresh attempt identity (minted by the leader-side
+    /// counter that lives for the life of this process, so no identity is
+    /// ever published twice), closing and clearing the dead attempt before
+    /// the new one is visible, so a follower that is started again joins
+    /// exactly the attempt the leader waits in. While it runs, new requests
+    /// get 503 (`group_unavailable`) from the HTTP threads instead of
+    /// queueing behind this thread. Only a complete group that then died
+    /// counts against the restart limit (`FLLM_PAR_RESTARTS`); a place
+    /// where the group stayed healthy for the reset window (see
+    /// `parallel::group`) starts the counter over. Returns the distinct
+    /// [`GroupRestart::Shutdown`] when a requested shutdown (Ctrl-C /
+    /// SIGTERM) ends the wait, so the caller stops cleanly with exit code 0
+    /// instead of reporting the restart as spent.
+    pub fn restart_parallel_group(&mut self) -> Result<GroupRestart, String> {
+        let (Some(device), Some(cfg)) = (self.par_device.clone(), self.par_cfg.clone()) else {
+            return Err("no parallel group was launched by attach_compute; nothing to restart".into());
+        };
+        self.group_restarting.store(true, std::sync::atomic::Ordering::Relaxed);
+        // the loss that brought us here: the dead group's abort cause,
+        // read before its decoder is dropped. It is the one loss the
+        // relaunch loop below never sees (a relaunched group that attaches
+        // answers Ok), so note it on the book here — counted only when it
+        // is this node's own rank, named here and in /health otherwise.
+        if let Some(cause) = self.decoder.as_ref().and_then(|d| d.par_ctx()).and_then(|par| par.control.abort_cause()) {
+            let own = crate::parallel::group::own_ranks(&cfg);
+            let failure = crate::parallel::group::failure_of(&cause);
+            let mut book = self.group_failures.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let wait = book.note(&failure, &own, true);
+            let spent = book.own_failures();
+            let (restarts_now, _) = crate::parallel::group::restart_policy_pub();
+            if wait.is_zero() {
+                if let Some(rank) = failure.rank {
+                    let count = book.losses_of(rank);
+                    eprintln!("[fllm-rs] parallel group lost ({cause}); rank {rank} was lost {count} time(s) in this process; relaunching at once, it costs this node no restart");
+                    drop(book);
+                    *self.group_dead_cause.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(format!("rank {rank} lost ({count} time(s) in this process): {cause}"));
+                }
+            } else if spent > restarts_now {
+                drop(book);
+                self.group_restarting.store(false, std::sync::atomic::Ordering::Relaxed);
+                *self.group_dead_cause.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(cause.clone());
+                return Err(format!("the parallel group failed {spent} times and is not restarted again: {cause}"));
+            } else {
+                eprintln!("[fllm-rs] parallel group failed ({cause}); restarting it in {} ms (own failures {spent}/{restarts_now})", wait.as_millis());
+                drop(book);
+                *self.group_dead_cause.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(cause);
+                std::thread::sleep(wait);
+            }
+        }
+        self.decoder = None;
+        self.reset_scheduler_for_relaunch();
+        self.group_dead.store(false, std::sync::atomic::Ordering::Relaxed);
+        let model = self.model.duplicate()?;
+        let (restarts, backoff_ms) = crate::parallel::group::restart_policy_pub();
+        let own = crate::parallel::group::own_ranks(&cfg);
+        let mut attached = false;
+        let mut last_error: String;
+        loop {
+            if crate::server::restart_aborted() {
+                let shutdown = GroupRestart::Shutdown;
+                self.group_restarting.store(false, std::sync::atomic::Ordering::Relaxed);
+                return Ok(shutdown);
+            }
+            // a group that completed its mesh hands its decoder to the
+            // closure below, which records the completion on this
+            // process's book before attaching: health is measured from
+            // the moment a group was complete, never from a wait before it
+            let outcome = crate::parallel::group::supervised_attempt(&model, &device, &cfg, |decoder| {
+                self.group_failures.lock().unwrap_or_else(std::sync::PoisonError::into_inner).note_completed();
+                self.decoder = Some(decoder);
+                match self.attach_launched_decoder(false) {
+                    Ok(()) => {
+                        attached = true;
+                        Ok(())
+                    }
+                    Err(e) => {
+                        self.decoder = None;
+                        Err(e)
+                    }
+                }
+            });
+            match outcome {
+                Ok(()) if attached => {
+                    self.group_restarting.store(false, std::sync::atomic::Ordering::Relaxed);
+                    *self.group_dead_cause.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+                    return Ok(GroupRestart::Restarted);
+                }
+                Ok(()) => {
+                    last_error = "the relaunched group attached no decoder".into();
+                    let mut book = self.group_failures.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let wait = book.note(&crate::parallel::group::failure_of(&last_error), &own, true);
+                    let spent = book.own_failures();
+                    drop(book);
+                    if spent > restarts {
+                        break;
+                    }
+                    eprintln!("[fllm-rs] parallel group failed ({last_error}); restarting it in {} ms (own failures {spent}/{restarts})", wait.as_millis());
+                    std::thread::sleep(wait);
+                }
+                Err(crate::comm::tcp::StartOutcome::Permanent(message)) => {
+                    last_error = message;
+                    break;
+                }
+                Err(crate::comm::tcp::StartOutcome::NeverJoined(message)) => {
+                    // never joined (a node is missing): the next attempt publishes a new
+                    // identity and the leader waits again; nothing was tried, so the
+                    // restart limit is untouched. The sleep is sliced so a shutdown
+                    // request (Ctrl-C / SIGTERM) ends the server within seconds instead
+                    // of after the rendezvous wait.
+                    last_error = message;
+                    eprintln!("[fllm-rs] parallel group rendezvous did not complete ({last_error}); publishing a new attempt and waiting for the missing node");
+                    if crate::server::restart_aborted() {
+                        self.group_restarting.store(false, std::sync::atomic::Ordering::Relaxed);
+                        return Ok(GroupRestart::Shutdown);
+                    }
+                    let backoff = std::time::Duration::from_millis(backoff_ms.min(250));
+                    let slept = std::time::Instant::now();
+                    while slept.elapsed() < backoff {
+                        if crate::server::restart_aborted() {
+                            break;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                    }
+                    if crate::server::restart_aborted() {
+                        self.group_restarting.store(false, std::sync::atomic::Ordering::Relaxed);
+                        return Ok(GroupRestart::Shutdown);
+                    }
+                }
+                Err(crate::comm::tcp::StartOutcome::JoinedThenDied(message)) => {
+                    last_error = message.clone();
+                    let failure = crate::parallel::group::failure_of(&message);
+                    let mut book = self.group_failures.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let wait = book.note(&failure, &own, true);
+                    let spent = book.own_failures();
+                    if wait.is_zero() {
+                        // another rank was lost: no count, no wait — follow
+                        // at once, and name the rank in the 503 and the log
+                        if let Some(rank) = failure.rank {
+                            let count = book.losses_of(rank);
+                            let named = format!("rank {rank} lost ({count} time(s) in this process): {message}");
+                            eprintln!("[fllm-rs] parallel group lost ({message}); rank {rank} was lost {count} time(s) in this process; relaunching at once, it costs this node no restart");
+                            drop(book);
+                            *self.group_dead_cause.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(named);
+                            continue;
+                        }
+                        eprintln!("[fllm-rs] parallel group lost ({message}); relaunching at once, it costs this node no restart");
+                        drop(book);
+                        continue;
+                    }
+                    if spent > restarts {
+                        break;
+                    }
+                    eprintln!("[fllm-rs] parallel group failed ({last_error}); restarting it in {} ms (own failures {spent}/{restarts})", wait.as_millis());
+                    drop(book);
+                    std::thread::sleep(wait);
+                }
+            }
+        }
+        self.group_restarting.store(false, std::sync::atomic::Ordering::Relaxed);
+        *self.group_dead_cause.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(last_error.clone());
+        Err(format!("the parallel group failed {} times and is not restarted again: {last_error}", self.group_failures.lock().unwrap_or_else(std::sync::PoisonError::into_inner).own_failures()))
+    }
+
+    /// Everything a relaunched group needs fresh, because the relaunched ranks' KV memory is
+    /// empty: the block manager (reference counts of the aborted requests included, so the pool
+    /// is whole again after every failure, with or without attention data parallelism), the
+    /// prefix cache and its block hashes (a hit would skip exactly the computation the new ranks
+    /// still owe and answer from zeros), the waiting/running queues, the slot bookkeeping, the
+    /// state-checkpoint indexes, the pins and the per-sequence side tables (deadlines ride on the
+    /// sequences). `attach_launched_decoder` then re-segments the pool for attention DP.
+    fn reset_scheduler_for_relaunch(&mut self) {
+        let pool_blocks = self.model.pool_blocks();
+        let block_size = self.scheduler.cfg.block_size;
+        let pc = crate::mem::prefix_cache::PrefixCache::new(pool_blocks as i64, true, true).ok();
+        let mut bm_result = crate::mem::block_allocator::BlockManager::new(pool_blocks as i64, block_size as i64);
+        // the last block of the pool is never handed to a sequence (the padding rows of the
+        // decoder's graphs write there): reserve it exactly as the constructor does, or the
+        // relaunched pool would be one block larger than a fresh start and hand that block out
+        if let Ok(bm) = bm_result.as_mut() {
+            if pool_blocks >= 2 {
+                let null_block = pool_blocks - 1;
+                bm.allocator.free_blocks.retain(|&b| b != null_block);
+                bm.allocator.refcounts[null_block] = 1;
+            }
+        }
+        match bm_result {
+            Ok(bm) => {
+                let mut fresh = crate::scheduler::Scheduler::new(self.scheduler.cfg.clone(), bm, pc, self.scheduler.max_model_len);
+                // keep the counters a restart does not reset (metrics continuity); the pool and
+                // every index over it are new
+                fresh.prefix_cache_hits = self.scheduler.prefix_cache_hits;
+                fresh.preemptions = self.scheduler.preemptions;
+                fresh.wait_times = std::mem::take(&mut self.scheduler.wait_times);
+                fresh.state_cache_hits = self.scheduler.state_cache_hits;
+                fresh.state_cache_tokens = self.scheduler.state_cache_tokens;
+                self.scheduler = fresh;
+            }
+            Err(e) => {
+                eprintln!("[fllm-rs] cannot rebuild the KV block pool for the relaunch ({e}); keeping the old scheduler");
+            }
+        }
+        self.pending_logits.clear();
+        self.pending_choices.clear();
+        self.constraints.clear();
+        self.draft_q.clear();
+        self.held_firsts.clear();
+        self.beams.clear();
+        self.beam_seq.clear();
+        self.beam_outbox.clear();
+        self.beam_results.clear();
+        self.beam_failures.clear();
+        self.plain_round = None;
+        self.spec_pending.clear();
+        self.image_embeddings.clear();
+        self.mrope_positions.clear();
+        self.deepstack.clear();
+        self.visible_lengths.clear();
+        self.swap_store.clear();
+        self.state_on_disk.clear();
+        self.state_pending_on_disk.clear();
+        self.kv_warmed = false;
+        self.reload_memory_only = false;
+        // the spill thread's in-flight writes name blocks of the dead pool; the spill queue is
+        // drained by the next round (the tier is off in a group, so nothing is queued)
+        self.spill_sent = 0;
+        self.kv_reloaded = 0;
     }
     pub(crate) fn decoder(
         slot: &Option<crate::rust_decoder::RustDecoder>,
@@ -3535,6 +3856,44 @@ impl InferenceRuntime {
         self.decoder.as_ref().and_then(|d| d.par_ctx()).is_some_and(|par| par.control.aborted())
     }
 
+    /// Whether a supervised group restart is in flight on the worker thread: new requests get
+    /// 503 with `Retry-After` instead of queueing behind a worker that cannot read its queue
+    /// until the group is back (the HTTP threads read this flag; it needs no lock).
+    pub fn group_restarting(&self) -> bool {
+        self.group_restarting.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The named cause of the group's death, for the 503 of new requests while it restarts.
+    pub fn group_dead_cause(&self) -> Option<String> {
+        self.group_dead_cause.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+    }
+
+    /// Keep the cause of a dead group in `slot` from now on (the server hands in the one its
+    /// HTTP threads read).
+    pub(crate) fn share_group_cause(&mut self, slot: std::sync::Arc<std::sync::Mutex<Option<String>>>) {
+        self.group_dead_cause = slot;
+    }
+
+    /// Mark the group dead with its cause (called by the worker loop when a step fails or the
+    /// heartbeat aborts the fabric), so the 503 of new requests names why the group is away.
+    pub fn name_group_dead(&self, cause: &str) {
+        let mut slot = self.group_dead_cause.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if slot.is_none() {
+            *slot = Some(cause.to_owned());
+        }
+    }
+
+    /// End the live group at once (abort the control fabric, which wakes every rank's wait with
+    /// the named cause): used when a shutdown is requested during a supervised restart or a
+    /// request timeout, so the worker thread stops between steps instead of waiting for a
+    /// rendezvous that the other node may never answer. The decoder itself stays attached (the
+    /// restart drops and relaunches it); a no-op without a parallel decoder.
+    pub fn abort_live_group(&self, cause: &str) {
+        if let Some(par) = self.decoder.as_ref().and_then(|d| d.par_ctx()) {
+            par.control.abort_with(&format!("rank {}: {cause}", par.rank));
+        }
+    }
+
     pub fn step(&mut self) -> Result<Vec<TokenEvent>, String> {
         // Block-diffusion sessions run their own loop (block-shaped KV writes the scheduler step cannot express),
         // but they never starve the scheduler: when scheduler requests are active, one scheduler round and one
@@ -4358,6 +4717,10 @@ impl InferenceRuntime {
             decoder.set_row_positions3(positions3);
             decoder.set_row_deepstack((!levels.is_empty()).then_some(levels));
             decoder.set_row_visible_lengths(visible_lengths);
+            // attention-data-parallel replica of every row (the sequence's placement, kept for its whole life)
+            let row_replicas = (self.scheduler.cfg.attention_dp > 1)
+                .then(|| rows.iter().map(|row| self.scheduler.bm.replica_of(row.sequence_id) as u32).collect::<Vec<u32>>());
+            decoder.set_row_replicas(row_replicas);
             let crowded_decode_only = step.prefill.is_empty()
                 && step.verify.is_empty()
                 && self.scheduler.cfg.speculative_max_running > 0
@@ -4383,6 +4746,7 @@ impl InferenceRuntime {
                 },
             );
             decoder.set_row_positions3(None);
+            decoder.set_row_replicas(None);
             decoder.set_row_deepstack(None);
             decoder.set_row_visible_lengths(None);
             dspine_tapped = if self.dspine.is_some() && !crowded_decode_only {
@@ -5823,6 +6187,53 @@ mod tests {
             let _ = plain.step().unwrap();
         }
         assert_eq!(plain.busy_cap(), 0, "an unraised piece must never be capped");
+    }
+
+    #[test]
+    fn relaunch_reset_gives_every_block_back_and_empties_the_prefix_cache() {
+        // Twenty requests die mid-flight (the parallel-group failure: sequences cleared, tables
+        // cleared, reference counts stranded). The relaunch reset rebuilds the block manager and
+        // the prefix cache whole: free blocks equal the pool start after every failure, and no
+        // prefix entry survives to answer from the relaunched ranks' empty KV memory.
+        let dir = std::env::temp_dir().join(format!("fllm-relaunch-reset-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tiny.gguf");
+        crate::tiny_model::write_gguf(&path, &crate::tiny_model::Options::default()).unwrap();
+        let model = crate::GgufModel::load(path.to_str().unwrap(), 256, 4, 2).unwrap();
+        let mut runtime = InferenceRuntime::new(model, 4, 128, vec![0]).unwrap();
+        runtime.attach_compute("cpu").unwrap();
+        let prompt: Vec<i64> = (0..40i64).map(|i| i % 97 + 3).collect();
+        // a first finished request fills the prefix cache
+        runtime.submit("warm".into(), prompt.clone(), 1, 0.0).unwrap();
+        let mut guard = 0;
+        while runtime.active_requests() > 0 && guard < 20_000 {
+            guard += 1;
+            let _ = runtime.step().unwrap();
+        }
+        assert!(runtime.scheduler.pc.as_ref().is_some_and(|pc| !pc.is_empty()), "the warm request must fill the prefix cache");
+        let mut fresh = InferenceRuntime::new(crate::GgufModel::load(path.to_str().unwrap(), 256, 4, 2).unwrap(), 4, 128, vec![0]).unwrap();
+        fresh.attach_compute("cpu").unwrap();
+        let whole_pool = fresh.available_blocks();
+        assert!(whole_pool > 0);
+        for round in 0..20 {
+            // a request that allocates blocks and is then dropped the way a group death drops it:
+            // sequences and tables cleared, reference counts stranded
+            let req = format!("doomed-{round}");
+            runtime.submit(req.clone(), prompt.clone(), 8, 0.0).unwrap();
+            for _ in 0..3 {
+                let _ = runtime.step().unwrap();
+            }
+            runtime.scheduler.sequences.clear();
+            runtime.scheduler.requests.clear();
+            runtime.scheduler.bm.tables.clear();
+            runtime.scheduler.running.clear();
+            runtime.reset_scheduler_for_relaunch();
+            // the pool is whole again (every block but the null block free), the same after
+            // every failure: nothing is stranded by an aborted request
+            assert_eq!(runtime.available_blocks(), whole_pool, "free blocks after failure {round} differ from a fresh pool");
+            assert_eq!(runtime.scheduler.pc.as_ref().map(|pc| pc.len()), Some(0), "the prefix cache must be empty after the relaunch reset (round {round})");
+            assert!(runtime.scheduler.sequences.is_empty() && runtime.scheduler.waiting.is_empty() && runtime.scheduler.running.is_empty());
+        }
     }
 
     #[test]

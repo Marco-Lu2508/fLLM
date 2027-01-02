@@ -126,4 +126,7 @@ impl Communicator for P2pComm {
     fn abort(&self) {
         self.host.abort();
     }
+    fn abort_with(&self, cause: &str) {
+        self.host.abort_with(cause);
+    }
 }

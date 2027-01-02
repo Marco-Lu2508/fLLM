@@ -6,11 +6,13 @@ use super::local::{run_ranks, LocalComm};
 use super::{CommResult, Communicator};
 use std::sync::Arc;
 
-pub const HELP: &str = "usage: fllm-rs selftest-comm [--ranks N]\n\
+pub const HELP: &str = "usage: fllm-rs selftest-comm [--ranks N] [--cards N] [--require-device N]\n\
 Checks all-reduce, all-gather, reduce-scatter, broadcast, all-to-all (uneven splits) and send/recv with exact expected results:\n\
 first on the host-memory communicator (N threads, default 4), then, in a CUDA build with at least two GPUs and libnccl installed,\n\
 through NCCL (RCCL in a HIP build) with one rank on host slices and device buffers, with all visible GPUs when there are two or more,
-and the custom one-shot all-reduce kernel (also with several ranks sharing GPU 0).";
+and the custom one-shot all-reduce kernel (also with several ranks sharing GPU 0).\n\
+--cards N limits the device part to the first N cards. --require-device N refuses (exit != 0) unless at least N cards\n\
+took part in the multi-rank device checks AND the one-shot peer path ran — a node check must not pass on the host part alone.";
 
 fn value(rank: usize, i: usize) -> f32 {
     ((rank + 1) * (i % 7 + 1)) as f32
@@ -238,11 +240,18 @@ fn check_custom(host: &Arc<dyn Communicator>, device: usize) -> CommResult<usize
 }
 
 #[cfg(feature = "cuda")]
-fn gpu_part() -> Result<(), String> {
-    let count = super::cuda_ffi::device_count()?;
+fn gpu_part(require: usize, cards: Option<usize>) -> Result<(), String> {
+    let visible = super::cuda_ffi::device_count()?;
+    let count = cards.map_or(visible, |n| n.min(visible));
     if count == 0 {
+        if require > 0 {
+            return Err(format!("--require-device {require}: no GPU visible (0 cards took part)"));
+        }
         println!("SKIP  gpu collectives: no GPU visible");
         return Ok(());
+    }
+    if count < require {
+        return Err(format!("--require-device {require}: only {count} card(s) took part (visible: {visible})"));
     }
     // the one-shot kernel, with N ranks sharing device 0 (no second GPU needed: this exercises the flag protocol and the kernel)
     for ranks in [1usize, 2, 4, 8] {
@@ -253,6 +262,9 @@ fn gpu_part() -> Result<(), String> {
     let lib = match super::nccl::NcclLib::open() {
         Ok(lib) => lib,
         Err(e) => {
+            if require > 0 {
+                return Err(format!("--require-device {require}: {} unavailable: {e}", super::nccl::LIB_LABEL));
+            }
             println!("SKIP  {}: {e}", super::nccl::LIB_LABEL);
             return Ok(());
         }
@@ -287,19 +299,37 @@ fn gpu_part() -> Result<(), String> {
     let results = run_ranks(&world, |rank, host| check_custom(&host, rank));
     match results {
         Ok(r) => println!("PASS  custom one-shot all-reduce across {count} GPUs (peer access): {} checks per rank, exact", r[0]),
-        Err(e) => println!("SKIP  custom one-shot all-reduce across {count} GPUs: {e}"),
+        Err(e) => {
+            if require > 0 {
+                return Err(format!("--require-device {require}: the one-shot peer path did not run across {count} GPUs: {e}"));
+            }
+            println!("SKIP  custom one-shot all-reduce across {count} GPUs: {e}");
+        }
+    }
+    if require > 0 {
+        println!("REQUIRED-DEVICE: PASS ({count} cards took part, {} multi-rank exact, one-shot peer path ran)", super::nccl::LIB_LABEL);
     }
     Ok(())
 }
 
 pub fn run(args: &[String]) -> Result<(), String> {
     let mut ranks = 4usize;
+    let mut require = 0usize;
+    let mut cards: Option<usize> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--ranks" => {
                 i += 1;
                 ranks = args.get(i).and_then(|v| v.parse().ok()).ok_or("--ranks needs a number")?;
+            }
+            "--cards" => {
+                i += 1;
+                cards = Some(args.get(i).and_then(|v| v.parse().ok()).ok_or("--cards needs a number")?);
+            }
+            "--require-device" => {
+                i += 1;
+                require = args.get(i).and_then(|v| v.parse().ok()).ok_or("--require-device needs a number")?;
             }
             "--help" | "-h" => {
                 println!("{HELP}");
@@ -315,9 +345,15 @@ pub fn run(args: &[String]) -> Result<(), String> {
         println!("PASS  local ({n} ranks): {} collective checks per rank, exact", counts[0]);
     }
     #[cfg(feature = "cuda")]
-    gpu_part()?;
+    gpu_part(require, cards)?;
     #[cfg(not(feature = "cuda"))]
-    println!("SKIP  nccl / rccl: this build has no GPU support");
+    {
+        let _ = &cards;
+        if require > 0 {
+            return Err(format!("--require-device {require}: this build has no GPU support (no cuda/hip feature), so no card can take part"));
+        }
+        println!("SKIP  nccl / rccl: this build has no GPU support");
+    }
     Ok(())
 }
 

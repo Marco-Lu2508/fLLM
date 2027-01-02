@@ -187,6 +187,13 @@ impl NcclComm {
         lib.check(&format!("ncclCommInitRank (rank {rank} of {size}, device {device})"), unsafe {
             (lib.comm_init_rank)(&mut comm, size as c_int, id, rank as c_int)
         })?;
+        if rank == 0 && size > 1 {
+            // the peer matrix at start-up: which card pairs talk directly (NVLink/Infinity Fabric) and which go through host memory
+            match super::topology::report() {
+                Ok(text) => eprintln!("[fllm-rs] device topology for {LIB_LABEL} group of {size}:\n{text}"),
+                Err(e) => eprintln!("[fllm-rs] device topology unavailable: {e}"),
+            }
+        }
         let custom = if size > 1 && super::oneshot::enabled_by_env() {
             match super::oneshot::CustomAllReduce::connect(host, device, super::oneshot::max_bytes_from_env()) {
                 Ok(c) => {
@@ -437,5 +444,8 @@ impl Communicator for NcclComm {
     }
     fn abort(&self) {
         self.host.abort();
+    }
+    fn abort_with(&self, cause: &str) {
+        self.host.abort_with(cause);
     }
 }

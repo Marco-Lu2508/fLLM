@@ -2386,6 +2386,18 @@ pub struct RustDecoder {
     row_deepstack: std::sync::Mutex<Option<Arc<DeepstackLevels>>>,
     /// Custom visible lengths per row in attention (bidirectional image attention, prefix-LM mask).
     row_visible_lengths: std::sync::Mutex<Option<Vec<usize>>>,
+    /// Attention-data-parallel replica of every row of the next forward pass (set by the runtime when the group
+    /// runs with `--enable-attention-dp`): this rank computes attention and KV only for its own replica's rows.
+    row_replicas: std::sync::Mutex<Option<Vec<u32>>>,
+    /// Expert placement (`--expert-rebalance`): the full placement (one sorted expert list per tensor rank,
+    /// all `None` until the first install) and the router-decision window it is planned from. The placement
+    /// is installed between steps; routing reads it through this lock for the one step in flight.
+    expert_placement: std::sync::Mutex<Option<Vec<Vec<u32>>>>,
+    expert_load_window: std::sync::Mutex<crate::parallel::eplb::ExpertLoad>,
+    expert_window_tokens: std::sync::atomic::AtomicU64,
+    /// Start of this rank's replica segment in the global KV pool (0 without attention data parallelism):
+    /// block ids are rebased by it in `par_forward` so the local pool is the segment only.
+    dp_pool_offset: usize,
     /// DeepSeek-V4 attention and hyper-connection weights.
     v4: Option<Box<deepseek4::V4Model>>,
     nemo: Option<Box<nemochonk::NemoModel>>,
@@ -2604,6 +2616,62 @@ fn qk_norm_cpu(x: &mut [f32], weight: Option<&[f32]>, bias: Option<&[f32]>, eps:
     } else {
         rms(x, weight, eps);
     }
+}
+
+/// Whole-row RMS norm of one parallel rank: `x` holds this rank's slice of every row, and the row statistics are
+/// reduced over the attention ranks of one replica first. `weight` is this rank's slice of the full norm weight.
+/// With a bias the mean is reduced as well and every rank adds only its own bias slice, so the joined row is
+/// complete after the attention sum.
+fn par_qk_norm_cpu(
+    decoder: &RustDecoder,
+    x: &mut [f32],
+    weight: Option<&[f32]>,
+    bias: Option<&[f32]>,
+    eps: f32,
+    slice: usize,
+) -> Result<(), String> {
+    let Some(weight) = weight else { return Ok(()) };
+    let Some(par) = decoder.par.as_ref() else {
+        qk_norm_cpu(x, Some(weight), bias, eps);
+        return Ok(());
+    };
+    if par.attn_tp() == 1 {
+        qk_norm_cpu(x, Some(weight), bias, eps);
+        return Ok(());
+    }
+    par_shard::par_row_norm(par, x, weight, bias, eps, slice)
+}
+
+/// The joined query/key norm (one norm over the whole projected vector) of a parallel rank: the statistics are
+/// reduced over the attention ranks and the weight and bias are the whole norm's, so every rank applies the same
+/// joined norm to its slice. Runs where the single-device code calls the per-head norm with the full width.
+fn par_qk_norm_joined(
+    decoder: &RustDecoder,
+    x: &mut [f32],
+    weight: Option<&[f32]>,
+    bias: Option<&[f32]>,
+    eps: f32,
+    slice: usize,
+) -> Result<(), String> {
+    par_qk_norm_cpu(decoder, x, weight, bias, eps, slice)
+}
+
+/// Slice the rows of `x` (`rows x width`) to this rank's column slice of a column-cut output projection, so the
+/// projection sees only its part (the branch sum joins the ranks afterwards). No-op without tensor parallelism.
+fn par_slice_columns(decoder: &RustDecoder, x: &[f32], width: usize) -> Vec<f32> {
+    let Some(par) = decoder.par.as_ref() else { return x.to_vec() };
+    let tp = par.tp_size();
+    if tp == 1 || !width.is_multiple_of(tp) {
+        return x.to_vec();
+    }
+    let part = width / tp;
+    let start = par.tp_rank * part;
+    let rows = x.len() / width.max(1);
+    let mut out = vec![0.0f32; rows * part];
+    for r in 0..rows {
+        out[r * part..(r + 1) * part].copy_from_slice(&x[r * width + start..r * width + start + part]);
+    }
+    out
 }
 
 /// Splits Persimmon's fused `attn_qkv` projection into separate Q / K / V projections. The HF
@@ -3028,10 +3096,108 @@ impl RustDecoder {
 
     /// One rank of a parallel group: only this rank's pipeline stage is loaded, and every projection is cut to this rank's share.
     pub(crate) fn load_sharded(model: &GgufModel, device: &str, par: Arc<crate::parallel::ParCtx>) -> Result<Self, String> {
-        let decoder = Self::load_layers_ex(model, device, None, Some(par.clone()))?;
+        // attention data parallelism: this rank's KV pool holds only its replica's segment of the global pool
+        // (segment boundaries match the segmented block allocator on the leader exactly)
+        let mut scaled;
+        let mut dp_offset = 0usize;
+        let model: &GgufModel = if par.attn_dp() > 1 {
+            let global = model.pool_blocks();
+            let per = global.div_ceil(par.attn_dp());
+            dp_offset = par.dp_rank() * per;
+            let seg_len = per.min(global.saturating_sub(dp_offset)).max(model.table_stride());
+            scaled = model.duplicate()?;
+            scaled.set_pool_blocks(seg_len);
+            &scaled
+        } else {
+            model
+        };
+        let mut decoder = Self::load_layers_ex(model, device, None, Some(par.clone()))?;
+        decoder.dp_pool_offset = dp_offset;
         let (recurrent, checkpoints, rwkv7) = decoder.local_group_caps();
-        par.exchange_start(recurrent, checkpoints, rwkv7)?;
+        par.exchange_start(recurrent, checkpoints, rwkv7, Self::model_identity(model), &Self::model_path_label(model))?;
         Ok(decoder)
+    }
+
+    /// Identity of the model file every rank must have loaded: a hash over *all* metadata, the whole tensor
+    /// table (names, shapes, types, payload lengths) and a sample of every tensor's bytes (head, middle and
+    /// tail windows). Two files that differ in any weight byte window, in quantization, or in any metadata key
+    /// get different identities; two copies of the same file (wherever mounted, however sharded) agree.
+    /// (`ParCtx::exchange_start` refuses a mismatch by name.)
+    fn model_identity(model: &GgufModel) -> u64 {
+        let mapping = model.mapping();
+        let index = mapping.index();
+        let mut hash = 0xcbf29ce484222325u64;
+        let mut mix = |bytes: &[u8]| {
+            for &b in bytes {
+                hash ^= b as u64;
+                hash = hash.wrapping_mul(0x100000001b3);
+            }
+        };
+        // all metadata, in key order (a map's iteration order must not matter)
+        let mut keys: Vec<&String> = index.metadata.keys().collect();
+        keys.sort();
+        for key in keys {
+            mix(key.as_bytes());
+            mix(format!("{:?}", index.metadata[key]).as_bytes());
+        }
+        mix(&index.tensors.len().to_le_bytes());
+        for tensor in &index.tensors {
+            mix(tensor.name.as_bytes());
+            mix(&tensor.type_id.to_le_bytes());
+            mix(&tensor.payload_len.to_le_bytes());
+            for d in &tensor.dimensions {
+                mix(&d.to_le_bytes());
+            }
+            // Sampled windows over every tensor's bytes: 64 bytes every 4 KiB for files up to 8 GiB, every
+            // 1 MiB above that (a 660 GB model then samples about 660,000 windows / 42 MB instead of its whole
+            // weight store). The tensor table itself (names, shapes, type ids, payload lengths) and all metadata
+            // are hashed in full, so a requantization or a revision change flips the identity even when no sampled
+            // weight byte differs. The residue is exact: a changed region that lies entirely between two sampled
+            // windows is not seen (for files up to 8 GiB that means a change confined to one inter-window gap of
+            // under 4 KiB; above 8 GiB, under 1 MiB), and a change confined to alignment padding between tensor
+            // payloads is not sampled either. The head, middle and tail windows of every tensor are always
+            // included. The Hub's SHA-256, when the download supplied one, is verified against the whole file by
+            // the downloader (`hub::checked_file`); it is not threaded into this start-up identity, so this sampled
+            // identity is a start-up refusal for different files, not a cryptographic hash.
+            if let Ok(bytes) = mapping.tensor_bytes(&tensor.name) {
+                let file_len = index.file_len.max(1);
+                let step: u64 = if file_len > 8 * 1024 * 1024 * 1024 { 1024 * 1024 } else { 4 * 1024 };
+                let mut window = |at: u64| {
+                    if at < bytes.len() as u64 {
+                        let s = at as usize;
+                        let e = ((at + 64).min(bytes.len() as u64)) as usize;
+                        mix(tensor.name.as_bytes());
+                        mix(&(tensor.data_offset + at).to_le_bytes());
+                        mix(&bytes[s..e]);
+                    }
+                };
+                window(0);
+                window(bytes.len() as u64 / 2);
+                window(bytes.len().saturating_sub(64) as u64);
+                let mut at = step;
+                while at < bytes.len() as u64 {
+                    window(at);
+                    at += step;
+                }
+            }
+        }
+        hash
+    }
+
+    /// Test access: the identity `exchange_start` compares (`model_identity` above).
+    #[cfg(test)]
+    pub(crate) fn model_identity_for_test(model: &GgufModel) -> u64 {
+        Self::model_identity(model)
+    }
+
+    /// The file path(s) behind this rank's model, for the mismatch error (`exchange_start` names both files).
+    fn model_path_label(model: &GgufModel) -> String {
+        let paths = model.mapping().paths();
+        if paths.is_empty() {
+            "<in-memory model>".to_owned()
+        } else {
+            paths.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(" + ")
+        }
     }
 
     /// Hybrid architectures whose NextN block is a plain attention layer (no recurrent state of its own).
@@ -3540,7 +3706,7 @@ impl RustDecoder {
                         if let Some(ctx) = &par {
                             if ctx.cfg.expert_parallel
                                 && ctx.tp_size() > 1
-                                && !crate::parallel::ParCtx::expert_range(moe.experts, ctx.tp_size(), ctx.tp_rank).contains(&e)
+                                && !ctx.my_experts(moe.experts).contains(&e)
                             {
                                 return Ok(par_shard::placeholder_expert());
                             }
@@ -4232,6 +4398,7 @@ impl RustDecoder {
             }
             None => None,
         };
+        let expert_load_shape = (layers.len(), layers.iter().find_map(|l| match &l.ffn { Ffn::Moe(m) => Some(m.experts.len()), _ => None }).unwrap_or(0));
         let mut decoder = Self {
             ngram,
             ngram_store: std::sync::Mutex::new(NgramStore::default()),
@@ -4342,6 +4509,11 @@ impl RustDecoder {
             row_positions3: std::sync::Mutex::new(None),
             row_deepstack: std::sync::Mutex::new(None),
             row_visible_lengths: std::sync::Mutex::new(None),
+            row_replicas: std::sync::Mutex::new(None),
+            expert_placement: std::sync::Mutex::new(None),
+            expert_load_window: std::sync::Mutex::new(crate::parallel::eplb::ExpertLoad::new(expert_load_shape.0, expert_load_shape.1)),
+            expert_window_tokens: std::sync::atomic::AtomicU64::new(0),
+            dp_pool_offset: 0,
             v4,
             nemo,
             inkling,
@@ -5803,7 +5975,8 @@ impl RustDecoder {
         // thread pool (`Linear::forward_experts`), instead of one expert at a time with all
         // threads on a single row. Falls back to the per-expert loop when an expert does not
         // qualify for the fused queue (plain experts, post-expert norms, input scaling).
-        let fused_ok = tokens == 1 && moe.latent.is_none() && moe.post_expert_norm.is_none() && !cfg.input_scaled;
+        let fused_ok = tokens == 1 && moe.latent.is_none() && moe.post_expert_norm.is_none() && !cfg.input_scaled
+            && self.par.as_ref().is_none_or(|p| p.tp_size() == 1);
         if fused_ok {
             let mut members: Vec<(&Linear, &Linear, &Linear)> = Vec::new();
             let mut weights: Vec<f32> = Vec::new();
@@ -6142,15 +6315,92 @@ impl RustDecoder {
         // a device-pointer all-reduce (NCCL / RCCL, or the one-shot kernel) on the compute stream: no copy through host memory
         if let Some(par) = self.par.as_ref().filter(|p| p.tp_size() > 1 && p.device_collectives_enabled()) {
             if let Some(group) = par.tp.device() {
-                if stream.device_all_reduce(buf, len, group).map_err(err)? {
+                let started = std::time::Instant::now();
+                let done = stream.device_all_reduce(buf, len, group).map_err(err)?;
+                par.timings.add_collective(started);
+                if done {
                     return Ok(());
                 }
+                // the communicator promised device collectives but this stream cannot run them: staging through
+                // host memory would be a slow silent path, so the step fails loudly instead (the start check in
+                // `parallel::group` refuses the same setup before any weight is loaded)
+                return Err(format!(
+                    "the backend stream cannot all-reduce on the device, but the tensor-parallel group runs with device collectives ({} traffic): refusing the silent host-staged reduction; use --distributed-backend local or FLLM_HOST_ALLREDUCE=1 for the host path",
+                    par.tp.backend()
+                ));
             }
         }
         let mut host = vec![0.0f32; len];
         stream.download(cast_f32_to_u8_mut(&mut host), buf).map_err(err)?;
         self.par_tp_reduce(&mut host)?;
         stream.upload(buf, cast_f32_to_u8(&host)).map_err(err)
+    }
+
+    /// Sum `buf` over the attention ranks of this replica (attention data parallelism on the device: the same
+    /// reduction the host path takes with `par_attn_reduce`, here as a device-pointer all-reduce). Loud error
+    /// when the group promises device collectives but the stream cannot run them.
+    fn device_attn_reduce(&self, stream: &mut dyn crate::backend::Stream, buf: &mut crate::backend::DeviceBuffer, len: usize) -> Result<(), String> {
+        let err = |e: crate::backend::BackendError| e.to_string();
+        let Some(par) = self.par.as_ref().filter(|p| p.attn_tp() > 1) else { return Ok(()) };
+        let Some(group) = par.attn.device() else {
+            let mut host = vec![0.0f32; len];
+            stream.download(cast_f32_to_u8_mut(&mut host), buf).map_err(err)?;
+            par.attn.all_reduce(&mut host).map_err(|e| e.to_string())?;
+            return stream.upload(buf, cast_f32_to_u8(&host)).map_err(err);
+        };
+        let started = std::time::Instant::now();
+        let done = stream.device_all_reduce(buf, len, group).map_err(err)?;
+        par.timings.add_collective(started);
+        if done {
+            Ok(())
+        } else {
+            Err(format!(
+                "the backend stream cannot all-reduce on the device, but the attention group runs with device collectives ({} traffic): refusing the silent host-staged reduction; use --distributed-backend local or FLLM_HOST_ALLREDUCE=1 for the host path",
+                par.attn.backend()
+            ))
+        }
+    }
+
+    /// Gather every replica's branch rows into `buf` (attention data parallelism on the device: the same gather
+    /// the host path takes with `par_dp_gather`, here as a device-pointer all-gather over the data-parallel
+    /// group followed by an on-device row pick). `rows` is the full row count, `width` the row width in
+    /// floats, `reps[r]` the owning replica of row `r`.
+    fn device_dp_gather(&self, stream: &mut dyn crate::backend::Stream, scratch: &mut crate::backend::BufferPool, buf: &mut crate::backend::DeviceBuffer, reps: &[u32], width: usize) -> Result<(), String> {
+        let err = |e: crate::backend::BackendError| e.to_string();
+        let Some(par) = self.par.as_ref().filter(|p| p.attn_dp() > 1) else { return Ok(()) };
+        let rows = reps.len();
+        if rows == 0 || width == 0 {
+            return Ok(());
+        }
+        let dp = par.attn_dp();
+        let len = rows * width;
+        // this replica's block inside the gathered buffer is its own full-width branch (foreign rows zero)
+        let Some(group) = par.dp.device() else {
+            // no device group: the host all-gather over the DP group, then upload (same values, staged)
+            let mut host = vec![0.0f32; len];
+            stream.download(cast_f32_to_u8_mut(&mut host), buf).map_err(err)?;
+            self.par_dp_gather(&mut host, reps, width)?;
+            return stream.upload(buf, cast_f32_to_u8(&host)).map_err(err);
+        };
+        let mut gathered = scratch.acquire(dp * len * 4).map_err(err)?;
+        let started = std::time::Instant::now();
+        let done = stream.device_all_gather(buf, len, &mut gathered, group).map_err(err)?;
+        par.timings.add_collective(started);
+        if !done {
+            return Err(format!(
+                "the backend stream cannot all-gather on the device, but the data-parallel group runs with device collectives ({} traffic): refusing the silent host-staged gather; use --distributed-backend local or FLLM_HOST_ALLREDUCE=1 for the host path",
+                par.dp.backend()
+            ));
+        }
+        // pick each row from its owner's block: every rank's buffer is full-width (foreign rows zero), so row r
+        // sits at position r inside its owner's block
+        let idx: Vec<i32> = reps.iter().enumerate().map(|(r, &d)| (d as usize * rows + r) as i32).collect();
+        let mut picked = scratch.acquire(len * 4).map_err(err)?;
+        stream.gather_rows(&mut picked, &gathered, &idx, None, width).map_err(err)?;
+        scratch.recycle(gathered);
+        stream.copy_buffer(buf, &picked).map_err(err)?;
+        scratch.recycle(picked);
+        Ok(())
     }
 
     /// First layer whose cache is the first layer of this decoder's device KV pool: the start of the stage when the model is split into
@@ -6192,6 +6442,7 @@ impl RustDecoder {
             deepstack: self.row_deepstack().map(|levels| (*levels).clone()),
             visible_lengths: self.row_visible_lengths(),
             layer_tap: tap,
+            replicas: self.row_replicas().unwrap_or_default(),
         }
     }
 
@@ -6211,6 +6462,16 @@ impl RustDecoder {
 
     fn row_visible_lengths(&self) -> Option<Vec<usize>> {
         self.row_visible_lengths.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+    }
+
+    /// Attention-data-parallel replica of every row of the next forward pass (see `row_replicas`); the caller
+    /// clears it afterwards.
+    pub fn set_row_replicas(&self, replicas: Option<Vec<u32>>) {
+        *self.row_replicas.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = replicas;
+    }
+
+    fn row_replicas(&self) -> Option<Vec<u32>> {
+        self.row_replicas.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
     }
 
     fn row_deepstack(&self) -> Option<Arc<DeepstackLevels>> {
@@ -6858,9 +7119,22 @@ impl RustDecoder {
         }
         match &layer.ffn {
             // the all-to-all combine of expert parallelism exchanges tokens between the ranks on the host (the other combines run the
-            // experts on the device and add the partial results of the group)
-            Ffn::Moe(_) if self.par.as_ref().is_some_and(|p| p.tp_size() > 1 && p.cfg.expert_parallel && p.cfg.ep_dispatch == crate::parallel::EpDispatch::AllToAll) => {
-                Some("all-to-all expert dispatch of a tensor-parallel group")
+            // experts on the device and add the partial results of the group).
+            // The device all-to-all dispatch (`moe_device_alltoall`) handles the fitting shapes (FP32 grouped,
+            // no latent space, no zero experts, softmax router); the rest keep the host reason here and are
+            // refused at group start (`parallel::group`) or at layer load, never silently host-staged.
+            Ffn::Moe(moe) if self.par.as_ref().is_some_and(|p| p.tp_size() > 1 && p.cfg.expert_parallel && p.cfg.ep_dispatch == crate::parallel::EpDispatch::AllToAll) => {
+                let cfg_moe = cfg.moe.as_ref();
+                let fits = cfg_moe.is_some_and(|m| m.latent.is_none() && m.zero_experts == 0 && !matches!(m.gating, crate::config::Gating::Sigmoid)) && moe.latent.is_none();
+                if fits {
+                    if moe.post_expert_norm.is_some() || moe.shared_norm.is_some() {
+                        Some("per-expert or shared-expert output RMS norm (Ergo)")
+                    } else {
+                        None
+                    }
+                } else {
+                    Some("all-to-all expert dispatch of a tensor-parallel group (latent/zero/sigmoid shapes keep the host dispatch and are refused on GPU groups)")
+                }
             }
             Ffn::Moe(moe) => {
                 if moe.post_expert_norm.is_some() || moe.shared_norm.is_some() {
@@ -8059,11 +8333,15 @@ impl RustDecoder {
                     // zero experts need `moe_zero_fold` next to the device routing
                     let device_moe = backend.moe_device_available()
                         && (self.cfg.moe.as_ref().is_none_or(|m| m.zero_experts == 0) || backend.create_stream().is_ok_and(|s| s.supports_moe_zero()));
+                    // Expert-parallel ranks hold disjoint subsets of whole experts: upload only mine, the rest
+                    // stay holes in the tables (the device all-to-all dispatch routes tokens to their owners).
+                    let ep_disjoint = self.par.as_ref().is_some_and(|p| p.tp_size() > 1 && p.cfg.expert_parallel && p.cfg.ep_dispatch == crate::parallel::EpDispatch::AllToAll && p.ep_tp_size() == 1);
                     let linear_quant = |l: &Linear| {
                         l.packed_weights()
                             .map_or(crate::backend::QuantType::F32, |(k, _)| crate::backend::QuantType::from_gguf_type_id(k))
                     };
                     let use_grouped_expert_layout = self.device_routing_ok(moe, device_moe)
+                        && !ep_disjoint
                         && moe.experts.first().is_some_and(|e0| {
                             let plain = e0.gate.is_none();
                             let ks = [
@@ -8108,10 +8386,18 @@ impl RustDecoder {
                     // not budget. The resident set of a layer comes from the shared policy, built once
                     // when the first eligible layer is uploaded (`gpu_expert_layer_slots`).
                     let slot_layer = gpu_expert_slots(self.layers.len()).is_some() && self.moe_slots_ok(moe, i);
+                    let ep_mine: Vec<usize> = if ep_disjoint {
+                        self.par.as_ref().map(|p| p.my_experts(moe.experts.len()).collect()).unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
                     let helper_layer = slot_layer && self.helper_backend.is_some() && self.helper_layer_ok(moe, i);
                     let slot_resident: Vec<usize> = if slot_layer { self.gpu_expert_layer_slots(i, moe) } else { Vec::new() };
                     let upload_only: &dyn Fn(usize) -> bool = if slot_layer {
                         let set = &slot_resident;
+                        &move |e: usize| set.contains(&e)
+                    } else if ep_disjoint {
+                        let set = &ep_mine;
                         &move |e: usize| set.contains(&e)
                     } else {
                         &|_| true
@@ -8230,9 +8516,14 @@ impl RustDecoder {
                     };
                     // The slot tables of a slotted layer (`LayerSlots`): built below, once the fast
                     let fast = if self.device_routing_ok(moe, device_moe) && (moe.shared.is_none() || shared.is_some()) {
+                        // Expert-parallel disjoint subsets read like slotted layers here: this rank uploaded only
+                        // its own experts, the foreign ones are holes in the tables (the grouped kernels skip them,
+                        // and the all-to-all dispatch never routes a token to a hole).
+                        let ep_disjoint = self.par.as_ref().is_some_and(|p| p.tp_size() > 1 && p.cfg.expert_parallel && p.cfg.ep_dispatch == crate::parallel::EpDispatch::AllToAll && p.ep_tp_size() == 1);
+                        let hole_layer = slot_layer || ep_disjoint;
                         // A slotted layer uploads only its resident experts: the fast tables judge the
                         // present ones (the grouped kernels then skip the null entries of the missing).
-                        let all: Option<Vec<&DeviceExpert>> = if slot_layer {
+                        let all: Option<Vec<&DeviceExpert>> = if hole_layer {
                             let present: Vec<&DeviceExpert> = experts.iter().filter_map(|e| e.as_ref()).collect();
                             if present.is_empty() { None } else { Some(present) }
                         } else {
@@ -8310,7 +8601,7 @@ impl RustDecoder {
                                         (gates_o, ups_o, downs_o)
                                     };
                                     let gate_tbl = if !plain {
-                                        if slot_layer {
+                                        if hole_layer {
                                             backend.upload_pointer_table_opt(&hole_gates).map(Some)
                                         } else {
                                             backend.upload_pointer_table(&gates).map(Some)
@@ -8320,8 +8611,8 @@ impl RustDecoder {
                                     };
                                     let tables = (
                                         gate_tbl,
-                                        if slot_layer { backend.upload_pointer_table_opt(&hole_ups) } else { backend.upload_pointer_table(&ups) },
-                                        if slot_layer { backend.upload_pointer_table_opt(&hole_downs) } else { backend.upload_pointer_table(&downs) },
+                                        if hole_layer { backend.upload_pointer_table_opt(&hole_ups) } else { backend.upload_pointer_table(&ups) },
+                                        if hole_layer { backend.upload_pointer_table_opt(&hole_downs) } else { backend.upload_pointer_table(&downs) },
                                     );
                                     let bias_table = |ws: &[&crate::backend::DeviceWeight]| {
                                         if !ws.is_empty() && ws.iter().all(|w| w.bias.is_some()) {
@@ -8330,7 +8621,7 @@ impl RustDecoder {
                                             Ok(None)
                                         }
                                     };
-                                    let biases = if slot_layer {
+                                    let biases = if hole_layer {
                                         let hole_bias = |sel: fn(&DeviceExpert) -> Option<&crate::backend::DeviceWeight>| -> Result<Option<crate::backend::DeviceBuffer>, String> {
                                             let entries: Vec<Option<&crate::backend::DeviceWeight>> = experts.iter().map(|e| e.as_ref().and_then(sel)).collect();
                                             if entries.iter().all(|x| x.is_none()) || entries.iter().any(|x| x.is_some_and(|w| w.bias.is_none())) {
@@ -8386,9 +8677,13 @@ impl RustDecoder {
                                                 None
                                             },
                                         }),
-                                        _ => None,
+                                        _ => {
+                                            eprintln!("[fllm-rs] debug ep-a2a layer {i}: tables/biases build failed");
+                                            None
+                                        }
                                     }
                                 } else {
+                                    eprintln!("[fllm-rs] debug ep-a2a layer {i}: gate failed same={same} dims={dims} dp4a={dp4a} grouped={grouped} present={}", list.len());
                                     None
                                 }
                             }
@@ -8476,6 +8771,24 @@ impl RustDecoder {
                         return Err(format!(
                             "layer {i}: latent-space experts need the device MoE path (grouped expert tables) on this backend; leave FLLM_LATENT unset to run them on the host"
                         ));
+                    }
+                    // EP all-to-all on the device: refuse at load when this backend's device entry cannot run the
+                    // dispatch (ungrouped tables, a shared-expert gate, or hot-expert slots), instead of failing
+                    // the first step or silently staging through host memory.
+                    if self.par.as_ref().is_some_and(|p| p.tp_size() > 1 && p.cfg.expert_parallel && p.cfg.ep_dispatch == crate::parallel::EpDispatch::AllToAll && p.ep_tp_size() == 1) && backend.moe_device_available() {
+                        let dev = fast.as_ref().and_then(|f| f.device.as_ref());
+                        let why = match dev {
+                            None => "the backend built no device expert entry for this layer".to_owned(),
+                            Some(d) if !d.grouped => "its expert tables are not grouped".to_owned(),
+                            Some(d) if d.latent.is_some() => "it is a latent-space MoE layer".to_owned(),
+                            Some(_) if slot_layer => "it runs with hot-expert slots".to_owned(),
+                            Some(_) => String::new(),
+                        };
+                        if !why.is_empty() {
+                            return Err(format!(
+                                "layer {i}: --ep-dispatch alltoall needs the grouped device expert tables on this backend (no hot-expert slots, no shared-expert gate, FP32 activations); {why}. Use --ep-dispatch allreduce or --device cpu"
+                            ));
+                        }
                     }
                     // The pool tables of a slotted layer: one entry per expert (null when missing).
                     // The resident weights move into the global slot pool first (allocated once here,
@@ -10144,6 +10457,95 @@ impl RustDecoder {
                 _ => None,
             };
             if std_qkv.is_some() || dev_layer.mla.is_some() {
+                let dp_replicas: Option<Vec<u32>> = self.row_replicas().filter(|r| r.len() == rows);
+                let dp_local: Option<Vec<usize>> = match (&self.par, &dp_replicas) {
+                    (Some(par), Some(reps)) if par.attn_dp() > 1 => {
+                        if recording {
+                            return Err("attention data parallelism on the device cannot be captured in a graph".into());
+                        }
+                        if self.kv_resident_on() {
+                            return Err("attention data parallelism with the KV-resident cache is not supported on the device path yet".into());
+                        }
+                        if positions3.is_some() || deepstack.is_some() {
+                            return Err("media row settings (positions3 / DeepStack) are not supported with attention data parallelism yet".into());
+                        }
+                        if layer.moa.is_some()
+                            || layer.value_moe.is_some()
+                            || layer.zaya.is_some()
+                            || layer.diff.is_some()
+                            || layer.indexer.is_some()
+                            || layer.output_gate
+                            || layer.kv_shared
+                            || layer.k_eq_v
+                            || dev_layer.moa.is_some()
+                            || dev_layer.value_moe.is_some()
+                            || dev_layer.zaya.is_some()
+                            || dev_layer.q_low.is_some()
+                            || dev_layer.par_mamba.is_some()
+                            || dev_layer.dsa.is_some()
+                        {
+                            return Err(format!(
+                                "layer {i}: attention data parallelism on the device does not partition this layer kind yet (mixture-of-heads, value experts, ZAYA, diff, sparse indexer, output gate, shared KV, low-rank query or a parallel mixer branch); run the group without --enable-attention-dp"
+                            ));
+                        }
+                        let me = par.dp_rank() as u32;
+                        Some(reps.iter().enumerate().filter(|(_, r)| **r == me).map(|(row, _)| row).collect())
+                    }
+                    _ => None,
+                };
+                // Attention data parallelism partition on the device: this rank computes QKV, attention and the
+                // KV write only for its own replica's rows. The normed input is gathered on the device into a
+                // compact buffer and the row settings (positions, slots, tables, lengths) are compacted on the
+                // host; the attention output is scattered back to full rows below, before the output projection.
+                let mut dp_saved_normed: Option<crate::backend::DeviceBuffer> = None;
+                let rows = if let Some(local) = &dp_local {
+                    let c = local.len();
+                    let mut compact_buf = scratch.acquire(c * hidden * 4).map_err(err)?;
+                    if c > 0 {
+                        let idx32: Vec<i32> = local.iter().map(|&r| r as i32).collect();
+                        stream.gather_rows(&mut compact_buf, &normed_buf, &idx32, None, hidden).map_err(err)?;
+                    }
+                    dp_saved_normed = Some(std::mem::replace(&mut normed_buf, compact_buf));
+                    if let Some(par) = &self.par {
+                        par.timings.attn_rows.fetch_add(c as u64, std::sync::atomic::Ordering::Relaxed);
+                        let blocks: u64 = local.iter().map(|&r| (lengths[r] as usize).div_ceil(self.block_size) as u64).sum();
+                        par.timings.kv_blocks.fetch_add(blocks, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    c
+                } else {
+                    rows
+                };
+                let tables_c: Vec<i64>;
+                let lengths_c: Vec<i64>;
+                let vis_c: Option<Vec<i64>>;
+                let positions: Vec<usize> = if let Some(local) = &dp_local {
+                    local.iter().map(|&r| positions[r]).collect()
+                } else {
+                    positions.clone()
+                };
+                let slots: Vec<usize> = if let Some(local) = &dp_local {
+                    local.iter().map(|&r| slots[r]).collect()
+                } else {
+                    slots.clone()
+                };
+                let tables: &[i64] = if let Some(local) = &dp_local {
+                    tables_c = local.iter().flat_map(|&r| tables[r * stride..(r + 1) * stride].iter().copied()).collect();
+                    &tables_c
+                } else {
+                    tables
+                };
+                let lengths: &[i64] = if let Some(local) = &dp_local {
+                    lengths_c = local.iter().map(|&r| lengths[r]).collect();
+                    &lengths_c
+                } else {
+                    lengths
+                };
+                let vis_i64: Option<Vec<i64>> = if let Some(local) = &dp_local {
+                    vis_c = vis_i64.as_ref().map(|v| local.iter().map(|&r| v[r]).collect());
+                    vis_c
+                } else {
+                    vis_i64.clone()
+                };
                 // the latent cache has its own buffers (device_mla_latent); these stay placeholders there
                 let lat = self.mla_latent && dev_layer.mla.is_some();
                 let (q_bytes, k_bytes, v_bytes) = if lat {
@@ -10818,7 +11220,27 @@ impl RustDecoder {
                     debug_sum(&mut **stream, "kqv_out-0", &attn_buf);
                 }
 
-                let mut out_buf = scratch.acquire(rows * hidden * 4).map_err(err)?;
+                // attention data parallelism: scatter the compacted attention output back to full rows (foreign
+                // rows zero) so the output projection below runs at full width exactly as on the host path
+                if let Some(local) = &dp_local {
+                    let full_rows = dp_replicas.as_ref().map_or(rows, |r| r.len());
+                    let elem = if stream.act_dtype().is_narrow() { 2 } else { 4 };
+                    if rows > 0 {
+                        let width = attn_buf.size / (rows * elem);
+                        let mut full = scratch.acquire(full_rows * width * elem).map_err(err)?;
+                        stream.zero_buffer(&mut full).map_err(err)?;
+                        let idx32: Vec<i32> = local.iter().map(|&r| r as i32).collect();
+                        stream.scatter_add_rows(&mut full, &attn_buf, &idx32, None, width).map_err(err)?;
+                        scratch.recycle(std::mem::replace(&mut attn_buf, full));
+                    } else {
+                        let width = layer_heads * dv;
+                        let mut full = scratch.acquire(full_rows * width * elem).map_err(err)?;
+                        stream.zero_buffer(&mut full).map_err(err)?;
+                        scratch.recycle(std::mem::replace(&mut attn_buf, full));
+                    }
+                }
+                let out_rows = if dp_local.is_some() { dp_replicas.as_ref().map_or(rows, |r| r.len()) } else { rows };
+                let mut out_buf = scratch.acquire(out_rows * hidden * 4).map_err(err)?;
                 let out_w = dev_layer.out.as_ref().ok_or("attention layer without a device output projection")?;
                 // the feed-forward norm (and the activation format of its first GEMM) can join the residual add of the output projection
                 let ffn_target = if cfg.gated_norm_rank == 0 && cfg.attn_res.is_none() && dev_layer.zaya.is_none() && dev_layer.moa.is_none() && !tp && hc_dev.is_none() && q4_dev.is_none() && dev_layer.par_mamba.is_none() && dev_layer.post_attn_norm.is_none() && dev_layer.laurel.is_none() && !parallel && !matches!(layer.ffn, Ffn::None) && matches!(cfg.norm, NormKind::Rms) && dev_layer.ffn_norm_b.is_none() && self.groups == 1 {
@@ -10869,7 +11291,14 @@ impl RustDecoder {
                         )
                         .map_err(err)?;
                     }
-                    if tp {
+                    if dp_local.is_some() {
+                        // attention sums over this replica's attention ranks only, then the branch rows are
+                        // gathered from their owners over the data-parallel group (the host path's order)
+                        self.device_attn_reduce(&mut **stream, &mut out_buf, out_rows * hidden)?;
+                        if let Some(reps) = &dp_replicas {
+                            self.device_dp_gather(&mut **stream, &mut scratch, &mut out_buf, reps, hidden)?;
+                        }
+                    } else if tp {
                         self.device_tp_reduce(&mut **stream, &mut out_buf, rows * hidden)?;
                     }
                     if i == 0 {
@@ -10964,6 +11393,10 @@ impl RustDecoder {
                 scratch.recycle(v_buf);
                 scratch.recycle(attn_buf);
                 scratch.recycle(out_buf);
+                if let Some(saved) = dp_saved_normed.take() {
+                    // restore the full-width normed input for the code after this block (FFN norm reuse)
+                    scratch.recycle(std::mem::replace(&mut normed_buf, saved));
+                }
             } else if let (Some(dd), Some(shape)) = (&dev_layer.delta, &delta_shape) {
                 if delta_plan.is_none() {
                     delta_plan = Some(self.delta_plan(shape, tables, lengths)?);
@@ -13161,7 +13594,8 @@ impl RustDecoder {
             start = end;
         }
         drop(store);
-        out_projection.forward(&out)
+        let sliced = par_slice_columns(self, &out, value_dim);
+        out_projection.forward(&sliced)
     }
 
     /// LFM2: project [B,C,x], convolve B*x causally, then project C*conv(B*x).
@@ -13245,7 +13679,10 @@ impl RustDecoder {
             state.len += 1;
         }
         drop(store);
-        projection.forward(&output)
+        // under tensor parallelism the output projection is cut by columns: every rank projects only its slice of
+        // the convolution output (the branch sum joins them afterwards)
+        let sliced = par_slice_columns(self, &output, hidden);
+        projection.forward(&sliced)
     }
 
     /// ZAYA: `(embedding + bias) * scale` on every row (no-op for other models).
@@ -13511,7 +13948,8 @@ impl RustDecoder {
             }
         }
         drop(store);
-        projection.forward(&mixed)
+        let sliced = par_slice_columns(self, &mixed, hidden);
+        projection.forward(&sliced)
     }
 
     /// RecurrentGemma's recurrent block for a batch of tokens (the rows of one sequence in order): `out(gelu(y(x)) * rglru(conv(x(x))))`. The state of a sequence
@@ -14044,8 +14482,13 @@ impl RustDecoder {
             return false;
         };
         // the ranks of a tensor-parallel group hold shards (or a subset) of the experts: their routing runs on the host, where the
-        // routes to experts of other ranks are dropped
-        if self.par.as_ref().is_some_and(|p| p.tp_size() > 1) {
+        // routes to experts of other ranks are dropped. The one exception is expert parallelism with the all-to-all
+        // dispatch: there every rank holds a disjoint subset of whole experts, the dispatch routes on the device and
+        // sends each token to its experts' owner, so no foreign expert is ever computed locally.
+        if self.par.as_ref().is_some_and(|p| {
+            p.tp_size() > 1
+                && !(p.cfg.expert_parallel && p.cfg.ep_dispatch == crate::parallel::EpDispatch::AllToAll && p.ep_tp_size() == 1)
+        }) {
             return false;
         }
         if device {
@@ -14264,6 +14707,11 @@ impl RustDecoder {
         // path would stream the missing ones beside them and double-count the resident ones. Declining
         // here makes the caller fall through to the host reference, which computes the whole layer once.
         if dev.is_some_and(|d| d.slots.is_some()) {
+            return Ok(None);
+        }
+        // Under the all-to-all dispatch every rank holds the whole shared expert. This path computes it on each
+        // rank and then adds the ranks up, which would count it once per rank; the host runs the dispatch itself.
+        if self.par.as_ref().is_some_and(|p| p.tp_size() > 1 && p.cfg.expert_parallel && p.cfg.ep_dispatch == crate::parallel::EpDispatch::AllToAll && p.ep_tp_size() == 1) {
             return Ok(None);
         }
         let Some(mode) = self.device_glu_mode(layer_idx) else {
@@ -14835,6 +15283,21 @@ impl RustDecoder {
 
     /// Which tokens go to which expert, with their weights: `routed[expert] = [(token, weight)]`.
     fn moe_route(&self, moe: &Moe, input: &[f32]) -> Result<Vec<Vec<(usize, f32)>>, String> {
+        let routed = self.moe_route_local(moe, input)?;
+        Ok(routed)
+    }
+
+    /// Routing plus the parallel filters: expert-parallel ranks drop the experts another rank holds. Attention
+    /// data parallelism does not filter tokens here: the feed-forward is cut over the whole stage group (or its
+    /// experts are dealt over it), so every rank must contribute its part for every token — the replica partition
+    /// applies to the attention branch and its KV cache only.
+    fn moe_route_local(&self, moe: &Moe, input: &[f32]) -> Result<Vec<Vec<(usize, f32)>>, String> {
+        let mut routed = self.moe_route_inner(moe, input)?;
+        self.par_filter_routes(&mut routed);
+        Ok(routed)
+    }
+
+    fn moe_route_inner(&self, moe: &Moe, input: &[f32]) -> Result<Vec<Vec<(usize, f32)>>, String> {
         let cfg = self
             .cfg
             .moe
@@ -14996,6 +15459,46 @@ impl RustDecoder {
         Ok(routed)
     }
 
+    /// Count one layer's routing decisions into the rebalance window (`--expert-rebalance` only; otherwise a
+    /// no-op). `layer_idx` is the index in this decoder's layer list, which is also the window's row when the
+    /// decoder holds the whole model or one pipeline stage's contiguous range starting at 0; a stage that does
+    /// not start at layer 0 counts into its own rows and the leader plans from its stage's window only.
+    pub(crate) fn count_expert_route(&self, layer_idx: usize, routed: &[Vec<(usize, f32)>]) {
+        let rebalance = self.par.as_ref().is_some_and(|p| p.cfg.expert_rebalance);
+        if !rebalance {
+            return;
+        }
+        let mut total = 0u64;
+        if let Ok(window) = self.expert_load_window.lock() {
+            for (e, route) in routed.iter().enumerate() {
+                // one decision per (token, expert) pair: record once per routed token, not once per expert
+                for _ in 0..route.len() {
+                    window.record(layer_idx, &[e]);
+                }
+                total += route.len() as u64;
+            }
+        }
+        self.expert_window_tokens.fetch_add(total, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// The tensor rank that serves expert `e` for token `token` (all-to-all dispatch): the contiguous owner
+    /// normally, or the placement replica picked by the token under `--expert-rebalance` (the same token
+    /// always goes to the same replica within one placement).
+    pub(crate) fn expert_owner_for_token(&self, expert: usize, token: usize) -> usize {
+        let Some(par) = &self.par else { return 0 };
+        if par.cfg.expert_rebalance {
+            if let Ok(guard) = self.expert_placement.lock() {
+                if let Some(placement) = guard.as_ref() {
+                    let placement = crate::parallel::eplb::Placement { ranks: placement.iter().map(|l| l.iter().map(|&e| e as usize).collect()).collect() };
+                    if let Some(owner) = placement.route(expert, token as u64) {
+                        return owner;
+                    }
+                }
+            }
+        }
+        (0..par.tp_size()).find(|&d| crate::parallel::ParCtx::expert_range(self.cfg.moe.as_ref().map_or(0, |m| m.experts).max(expert + 1), par.tp_size(), d).contains(&expert)).unwrap_or(par.tp_size() - 1)
+    }
+
     /// The expert FFNs of a prompt batch through the joined all-expert queues
     /// (`Linear::forward_experts_prompt`): one result matrix per expert in `active`, or `None`
     /// when the layer does not qualify. The caller combines them in ascending expert order.
@@ -15058,8 +15561,8 @@ impl RustDecoder {
             return Ok(out);
         }
         let router_span = crate::cpu_profile::ops::span(crate::cpu_profile::ops::ROUTER);
-        let mut routed = self.moe_route(moe, input)?;
-        self.par_filter_routes(&mut routed);
+        let routed = self.moe_route(moe, input)?;
+        self.count_expert_route(layer_idx, &routed);
         // Routing trace for offline replay (`FLLM_TRACE_ROUTING`): the chosen experts of this
         // pass, in layer order. The slotted path reports through the policy instead.
         {
@@ -15202,7 +15705,10 @@ impl RustDecoder {
         let moe = cfg.moe.as_ref();
         let hidden = cfg.hidden;
         let rows = input.len() / hidden;
-        let width = cfg.kv_heads * cfg.value_dim;
+        // the full value width of the model; a tensor-parallel rank returns only its slice of it (the group sum in
+        // this function joins the slices, so the caller sees the full width again)
+        let full_width = cfg.kv_heads * cfg.value_dim;
+        let width = full_width;
         let logits = vm.router.forward(input)?;
         let count = vm.experts.len();
         let softmax = moe.is_some_and(|m| matches!(m.gating, crate::config::Gating::Softmax));
@@ -15229,14 +15735,22 @@ impl RustDecoder {
                 weights.iter_mut().for_each(|w| *w /= sum);
             }
             let x = &input[t * hidden..(t + 1) * hidden];
+            // the row of this rank: its slice of the value width (the localized config's kv_heads), and every
+            // chosen expert contributes its slice (see `shard_layer`); the group sum below joins the slices
             let dst = &mut out[t * width..(t + 1) * width];
             for (&e, w) in order.iter().zip(&weights) {
+                // under tensor parallelism every rank keeps only its experts and only its value columns (see
+                // `shard_layer`): the other ranks contribute their experts, and the caller sums over the group.
                 let value = vm.experts[e].forward(x)?;
                 for (d, v) in dst.iter_mut().zip(&value) {
                     *d += w * scale * (v / (1.0 + (-v).exp()));
                 }
             }
         }
+        // value experts under tensor parallelism: this rank holds only its slice of the value width, and the
+        // attention output projection expects exactly that slice; the group sum over the whole stage group would
+        // be wrong, because every rank holds a different slice (the slices are joined by the output projection's
+        // own row-parallel sum). What must be joined here is nothing: the values stay sliced.
         Ok(out)
     }
 
@@ -15287,7 +15801,16 @@ impl RustDecoder {
                         .for_each(|(g, u)| *g = activate(activation, *g) * u);
                 }
                 if let Some(weight) = &layer.ffn_sub_norm {
-                    rms(g, weight, self.cfg.eps);
+                    // the sub-norm is over the whole gated-activation row, which a tensor-parallel rank holds only
+                    // in its slice: reduce the statistics over the whole stage group first
+                    if self.par.as_ref().is_some_and(|p| p.tp_size() > 1) {
+                        let rows_now = (input.len() / self.cfg.hidden).max(1);
+                        let slice = g.len() / rows_now;
+                        let par = self.par.as_ref().expect("parallel decoder");
+                        par_shard::par_row_norm_tp(par, g, weight, None, self.cfg.eps, slice)?;
+                    } else {
+                        rms(g, weight, self.cfg.eps);
+                    }
                 }
                 if self.cfg.bitnet_activation_quant {
                     let width = g.len() / (input.len() / self.cfg.hidden).max(1);
@@ -15849,7 +16372,14 @@ impl RustDecoder {
             tables
         };
         if let Some(par) = self.par.clone() {
-            return self.par_forward(&par, ids, lengths, tables, key, value, logit_rows, embeddings, overrides, capture);
+            // measured shares (`plan-cluster --measured`): compute is the step minus the collectives inside it,
+            // so compute + collective + waiting adds up to the wall time
+            let started = std::time::Instant::now();
+            let collective_before = par.timings.collective_now();
+            let out = self.par_forward(&par, ids, lengths, tables, key, value, logit_rows, embeddings, overrides, capture);
+            let step_ns = started.elapsed().as_nanos() as u64;
+            par.timings.add_step(step_ns, par.timings.collective_now().saturating_sub(collective_before));
+            return out;
         }
         self.forward_batch(ids, lengths, tables, key, value, logit_rows, embeddings, overrides, capture)
     }
@@ -16185,6 +16715,21 @@ impl RustDecoder {
                 }
                 let _attn_span = matches!(layer.attn, Attn::Std { .. } | Attn::Mla(_))
                     .then(|| crate::cpu_profile::ops::span(crate::cpu_profile::ops::ATTENTION));
+                // Attention data parallelism partition (standard / MLA attention only; mixer layers refuse DP at
+                // load): this rank computes QKV, attention and KV only for its own replica's rows. The replica of
+                // every row travels with the step (`row_replicas`), assigned by the leader's placement.
+                let dp_replicas = self.row_replicas().filter(|r| r.len() == rows);
+                let mut normed_saved = Vec::new();
+                let dp_local: Option<Vec<usize>> = match (&self.par, &dp_replicas) {
+                    (Some(par), Some(reps)) if par.attn_dp() > 1 => {
+                        if positions3.is_some() || deepstack.is_some() {
+                            return Err("media row settings (positions3 / DeepStack) are not supported with attention data parallelism yet".into());
+                        }
+                        let me = par.dp_rank() as u32;
+                        Some(reps.iter().enumerate().filter(|(_, r)| **r == me).map(|(i, _)| i).collect())
+                    }
+                    _ => None,
+                };
                 let mut branch = if let Attn::Xlstm(xl) = &layer.attn {
                     self.xlstm_forward(xl, &layer.out, i, &normed, tables, lengths)?
                 } else if let Attn::Rglru(rg) = &layer.attn {
@@ -16200,6 +16745,43 @@ impl RustDecoder {
                 } else if let Attn::Kda(mixer) = &layer.attn {
                     self.kda_forward(mixer, &layer.out, i, &normed, tables, lengths)?
                 } else {
+                    // Attention data parallelism partition: compact to this replica's rows for QKV/attention/KV,
+                    // scatter the attention output back after it is produced (foreign rows stay zero until the
+                    // branch gather after the reduction fills them from their owner).
+                    let poss_owned: Vec<usize>;
+                    let tables_owned: Vec<i64>;
+                    let lengths_owned: Vec<i64>;
+                    let (rows, mut normed, positions, tables, lengths) = if let Some(local) = &dp_local {
+                        normed_saved = std::mem::take(&mut normed);
+                        let mut normed_c = Vec::with_capacity(local.len() * cfg.hidden);
+                        for &r in local {
+                            normed_c.extend_from_slice(&normed_saved[r * cfg.hidden..(r + 1) * cfg.hidden]);
+                        }
+                        tables_owned = local.iter().flat_map(|&r| tables[r * self.stride..(r + 1) * self.stride].to_vec()).collect();
+                        lengths_owned = local.iter().map(|&r| lengths[r]).collect();
+                        poss_owned = local.iter().map(|&r| positions[r]).collect();
+                        if let Some(par) = &self.par {
+                            par.timings.attn_rows.fetch_add(local.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                            let blocks: u64 = lengths_owned.iter().map(|&n| (n as usize).div_ceil(self.block_size) as u64).sum();
+                            par.timings.kv_blocks.fetch_add(blocks, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        (local.len(), normed_c, poss_owned.as_slice(), tables_owned.as_slice(), lengths_owned.as_slice())
+                    } else {
+                        (rows, normed.clone(), positions, tables, lengths)
+                    };
+                    let dp_full_rows = match &dp_replicas {
+                        Some(reps) if dp_local.is_some() => reps.len(),
+                        _ => rows,
+                    };
+                    // width of one attention-output row (also when this rank owns no row of the step, where the
+                    // compacted buffer is empty and the width cannot be read from it)
+                    let attn_width = if let Some(moa) = &layer.moa {
+                        moa.top_k * kv_heads * dk
+                    } else if layer.diff.is_some() {
+                        (heads / 2) * dv
+                    } else {
+                        heads * dv
+                    };
                     let table = &self.rope[layer.rope_table];
                     let mut gate_values: Option<Vec<f32>> = None;
                     let mut dsa_rows: Option<Vec<Option<Vec<u32>>>> = None;
@@ -16341,18 +16923,23 @@ impl RustDecoder {
                                 gate_values = Some(gate);
                             }
                             if !cfg.qk_norm_after_rope {
-                                qk_norm_cpu(
-                                    q,
-                                    layer.q_norm.as_deref(),
-                                    layer.q_norm_bias.as_deref(),
-                                    cfg.eps,
-                                );
-                                qk_norm_cpu(
-                                    k,
-                                    layer.k_norm.as_deref(),
-                                    layer.k_norm_bias.as_deref(),
-                                    cfg.eps,
-                                );
+                                if cfg.qk_norm == QkNorm::Full {
+                                    par_qk_norm_joined(self, q, layer.q_norm.as_deref(), layer.q_norm_bias.as_deref(), cfg.eps, heads * dk)?;
+                                    par_qk_norm_joined(self, k, layer.k_norm.as_deref(), layer.k_norm_bias.as_deref(), cfg.eps, kv_heads * dk)?;
+                                } else {
+                                    qk_norm_cpu(
+                                        q,
+                                        layer.q_norm.as_deref(),
+                                        layer.q_norm_bias.as_deref(),
+                                        cfg.eps,
+                                    );
+                                    qk_norm_cpu(
+                                        k,
+                                        layer.k_norm.as_deref(),
+                                        layer.k_norm_bias.as_deref(),
+                                        cfg.eps,
+                                    );
+                                }
                             }
                             if cfg.layer_rotates(i) {
                                 if let (Some(p3), Some(state)) = (&positions3, &self.mrope) {
@@ -16368,18 +16955,23 @@ impl RustDecoder {
                                 }
                             }
                             if cfg.qk_norm_after_rope {
-                                qk_norm_cpu(
-                                    q,
-                                    layer.q_norm.as_deref(),
-                                    layer.q_norm_bias.as_deref(),
-                                    cfg.eps,
-                                );
-                                qk_norm_cpu(
-                                    k,
-                                    layer.k_norm.as_deref(),
-                                    layer.k_norm_bias.as_deref(),
-                                    cfg.eps,
-                                );
+                                if cfg.qk_norm == QkNorm::Full {
+                                    par_qk_norm_joined(self, q, layer.q_norm.as_deref(), layer.q_norm_bias.as_deref(), cfg.eps, heads * dk)?;
+                                    par_qk_norm_joined(self, k, layer.k_norm.as_deref(), layer.k_norm_bias.as_deref(), cfg.eps, kv_heads * dk)?;
+                                } else {
+                                    qk_norm_cpu(
+                                        q,
+                                        layer.q_norm.as_deref(),
+                                        layer.q_norm_bias.as_deref(),
+                                        cfg.eps,
+                                    );
+                                    qk_norm_cpu(
+                                        k,
+                                        layer.k_norm.as_deref(),
+                                        layer.k_norm_bias.as_deref(),
+                                        cfg.eps,
+                                    );
+                                }
                             }
                             if let (Some((beta, context)), true) = (
                                 cfg.attn_temperature,
@@ -16533,7 +17125,14 @@ impl RustDecoder {
                     }
                     trace.mark(4);
                     if let Some(weight) = &layer.attn_sub_norm {
-                        rms(&mut attn, weight, cfg.eps);
+                        // the sub-norm is over the whole attention output row: on a tensor-parallel rank the row is
+                        // this rank's slice, so the statistics are reduced over the attention ranks first
+                        if self.par.as_ref().is_some_and(|p| p.tp_size() > 1 && p.attn_tp() > 1) {
+                            let slice = attn.len() / rows.max(1);
+                            par_qk_norm_joined(self, &mut attn, Some(weight), None, cfg.eps, slice)?;
+                        } else {
+                            rms(&mut attn, weight, cfg.eps);
+                        }
                     }
                     if cfg.bitnet_activation_quant {
                         bitnet_activation_quant(&mut attn, cfg.hidden);
@@ -16543,28 +17142,50 @@ impl RustDecoder {
                         // the mixture of attention heads: expert j's output is the heads g * top_k + j of every key head g, through the expert's output projection
                         let attn_hidden = kv_heads * dk;
                         let mut mixed = vec![0.0f32; rows * cfg.hidden];
-                        for r in 0..rows {
-                            let row = &attn[r * moa.top_k * attn_hidden..(r + 1) * moa.top_k * attn_hidden];
+                        for slot in 0..rows {
+                            let row = &attn[slot * moa.top_k * attn_hidden..(slot + 1) * moa.top_k * attn_hidden];
                             for j in 0..moa.top_k {
-                                let (e, gate) = moa_gates[r * moa.top_k + j];
+                                let (e, gate) = moa_gates[slot * moa.top_k + j];
                                 let mut part = Vec::with_capacity(attn_hidden);
                                 for g in 0..kv_heads {
                                     part.extend_from_slice(&row[(g * moa.top_k + j) * dk..(g * moa.top_k + j + 1) * dk]);
                                 }
                                 let y = moa.out[e].forward(&part)?;
-                                for (m, v) in mixed[r * cfg.hidden..(r + 1) * cfg.hidden].iter_mut().zip(&y) {
+                                for (m, v) in mixed[slot * cfg.hidden..(slot + 1) * cfg.hidden].iter_mut().zip(&y) {
                                     *m += gate * v;
                                 }
                             }
-                            for (m, b) in mixed[r * cfg.hidden..(r + 1) * cfg.hidden].iter_mut().zip(&moa.bias) {
+                            for (m, b) in mixed[slot * cfg.hidden..(slot + 1) * cfg.hidden].iter_mut().zip(&moa.bias) {
                                 *m += b;
                             }
                         }
-                        mixed
+                        // scatter the compacted branch back to full rows (foreign rows stay zero until the gather)
+                        match &dp_local {
+                            Some(local) => {
+                                let mut full = vec![0.0f32; dp_full_rows * cfg.hidden];
+                                for (slot, &r) in local.iter().enumerate() {
+                                    full[r * cfg.hidden..(r + 1) * cfg.hidden].copy_from_slice(&mixed[slot * cfg.hidden..(slot + 1) * cfg.hidden]);
+                                }
+                                full
+                            }
+                            None => mixed,
+                        }
                     } else {
+                        if let Some(local) = &dp_local {
+                            let width = if local.is_empty() { attn_width } else { attn.len() / local.len() };
+                            let mut full = vec![0.0f32; dp_full_rows * width];
+                            for (slot, &r) in local.iter().enumerate() {
+                                full[r * width..(r + 1) * width].copy_from_slice(&attn[slot * width..(slot + 1) * width]);
+                            }
+                            attn = full;
+                        }
                         layer.out.forward(&attn)?
                     }
                 };
+                if dp_local.is_some() {
+                    // restore the full-width normed input for the code after the branch (parallel branch, FFN norm)
+                    normed = normed_saved;
+                }
                 drop(_attn_span);
                 if let Some(parallel) = &layer.parallel {
                     for (b, m) in branch.iter_mut().zip(self.parallel_branch(parallel, i, &normed, tables, lengths)?) {
@@ -16572,8 +17193,21 @@ impl RustDecoder {
                     }
                 }
                 trace.mark(5);
-                // row-parallel output projection: sum the partial results of the tensor-parallel group
-                self.par_tp_reduce(&mut branch)?;
+                // row-parallel output projection: sum the partial results of the tensor-parallel group. A replicated
+                // mixer (state-space, short convolution, gated delta) holds the whole branch on every rank and its
+                // output projection is cut, so the same sum joins it; attention under data parallelism sums over its
+                // replica only, because every replica already holds the full row for its own sequences. The mixer
+                // arms above return through this same join (their `continue` paths below carry it).
+                if self.par.as_ref().is_some_and(|p| p.attn_dp() > 1 && matches!(layer.attn, Attn::Std { .. } | Attn::Mla(_))) {
+                    self.par_attn_reduce(&mut branch)?;
+                    // attention data parallelism: this rank holds only its replica's branch rows; gather the
+                    // owners' rows over the data-parallel group so every rank has the full branch
+                    if let Some(reps) = &dp_replicas {
+                        self.par_dp_gather(&mut branch, reps, cfg.hidden)?;
+                    }
+                } else {
+                    self.par_tp_reduce(&mut branch)?;
+                }
                 dump_layer("branch", i, &branch);
                 if opt_post {
                     // OPT post-norm: norm the merged stream, not the branch
@@ -19457,5 +20091,86 @@ mod zaya_folded_tests {
         zaya_residual(&mut x, &branch, &p);
         assert!(x.iter().all(|v| v.is_finite()), "zero hidden scale must not produce inf/NaN: {x:?}");
         assert_eq!(x, vec![5.0 + (1.0 + 0.5) * 2.0, 6.0 + (2.0 - 1.0) * 3.0]);
+    }
+}
+
+#[cfg(test)]
+mod identity_tests {
+    use super::*;
+
+    /// `model_identity` over real files: a changed byte region at the start, the middle
+    /// and the end, a re-quantized tensor (same name, other type id) and a metadata-only change must each
+    /// flip the identity; the untouched file must keep it.
+    #[test]
+    fn a_changed_region_anywhere_flips_the_identity() {
+        let recipe = crate::parallel::fixture::TinySpec::named("llama-f16").unwrap();
+        let base_path = crate::parallel::fixture::scratch_path("identity-base");
+        recipe.write(&base_path).unwrap();
+        let base = std::fs::read(&base_path).unwrap();
+        let _ = std::fs::remove_file(&base_path);
+        let identity_of = |bytes: &[u8], tag: &str| -> u64 {
+            let path = crate::parallel::fixture::scratch_path(&format!("identity-{tag}"));
+            std::fs::write(&path, bytes).unwrap();
+            let model = GgufModel::load(path.to_str().unwrap(), 64, 2, 1).unwrap_or_else(|e| panic!("mutated file {tag} must still load: {e}"));
+            let id = RustDecoder::model_identity_for_test(&model);
+            drop(model);
+            let _ = std::fs::remove_file(&path);
+            id
+        };
+        let original = identity_of(&base, "orig");
+        assert_eq!(identity_of(&base, "orig2"), original, "the same file must keep its identity");
+        // cold-file cost of one identity computation over this fixture (a number for the docs):
+        // sampled windows touch one page per 4 KiB, so this is the page-fault cost, not a whole-file hash.
+        {
+            let path = crate::parallel::fixture::scratch_path("identity-timed");
+            std::fs::write(&path, &base).unwrap();
+            let model = GgufModel::load(path.to_str().unwrap(), 64, 2, 1).unwrap();
+            let started = std::time::Instant::now();
+            let _ = RustDecoder::model_identity_for_test(&model);
+            eprintln!("[identity] {} bytes, sampled-window identity in {:?}", base.len(), started.elapsed());
+            drop(model);
+            let _ = std::fs::remove_file(&path);
+        }
+
+        // changed regions at file fractions that fall inside tensor data (start, middle, end): the
+        // probe flipped the file tail beside the old tail window; the dense windows must catch all of them.
+        // A flip that breaks the header/table (file does not load) is skipped to the next candidate region.
+        let file_len = base.len();
+        let mut checked = 0usize;
+        for frac in [1usize, 3, 5, 7, 9] {
+            let region = (file_len * frac / 10).min(file_len.saturating_sub(4000));
+            let mut changed = base.clone();
+            for i in region..(region + 4000).min(changed.len()) {
+                changed[i] ^= 0xA5;
+            }
+            let path = crate::parallel::fixture::scratch_path(&format!("identity-frac{frac}"));
+            std::fs::write(&path, &changed).unwrap();
+            let loads = GgufModel::load(path.to_str().unwrap(), 64, 2, 1).is_ok();
+            let _ = std::fs::remove_file(&path);
+            if !loads {
+                continue; // hit header/table bytes: try the next region (documented in the failure below)
+            }
+            checked += 1;
+            assert_ne!(identity_of(&changed, &format!("frac{frac}")), original, "a change at file fraction {frac}/10 (offset {region}) must flip the identity");
+        }
+        assert!(checked >= 3, "only {checked} payload regions were checked (header/table flips skipped); start/middle/end coverage required");
+
+        // a requantized model: the same recipe with Q8_0 weights instead of F16 (other tensor type ids and
+        // payloads, same architecture and shapes) must flip the identity
+        let mut requant = recipe.clone();
+        requant.formats = crate::parallel::fixture::Formats { attn: crate::parallel::fixture::Q8_0, ffn: crate::parallel::fixture::Q8_0, expert: crate::parallel::fixture::Q8_0, embed: crate::parallel::fixture::Q8_0, head: crate::parallel::fixture::Q8_0 };
+        let requant_path = crate::parallel::fixture::scratch_path("identity-requant");
+        requant.write(&requant_path).unwrap();
+        let requant_model = GgufModel::load(requant_path.to_str().unwrap(), 64, 2, 1).unwrap();
+        let requant_id = RustDecoder::model_identity_for_test(&requant_model);
+        drop(requant_model);
+        let _ = std::fs::remove_file(&requant_path);
+        assert_ne!(requant_id, original, "a requantized copy (F16 -> Q8_0) must flip the identity");
+
+        // a metadata-only revision change: same tensors, one extra metadata key -> other identity, file still loads
+        let mut meta = recipe.metadata();
+        meta.push(("general.name".into(), crate::parallel::fixture::Meta::Str("other-revision".into())));
+        let revised = crate::parallel::fixture::gguf_bytes(&meta, &recipe.tensors());
+        assert_ne!(identity_of(&revised, "revision"), original, "a metadata-only revision change must flip the identity");
     }
 }

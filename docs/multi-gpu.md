@@ -229,6 +229,16 @@ relative error 5e-2 (quantized activation rounding of the stand-in backend), tok
 * The Marlin dual weight copy of Q4_K on CUDA is off in a split (the planner does not budget it).
 * A tensor-parallel group needs devices of one backend and sizes that divide the heads and the block sizes of the weight format
   (the start fails with the tensor name and the sizes that work); the memory of a group is planned as `N` times its smallest member.
+* `--enable-attention-dp N` partitions the attention work (on the CPU backend and on the device path): the
+  scheduler places every request on one replica for its whole life (by cached prefix, free blocks and load), the
+  KV pool is split into per-replica segments, and attention/KV run only for the replica's rows — on the device
+  the normed input is gathered on the card, the attention output scattered back, and the branch rows joined with
+  a device all-gather. Layer kinds the device partition cannot row-partition yet (mixture-of-heads, value
+  experts, sparse indexer and similar) and recurrent mixers are refused by name. `--hybrid-ep N` (experts cut
+  inside their expert-parallel group) does run and is proven on CPU ranks. `--ep-dispatch alltoall` runs on the
+  device too (route, pack, exchange, grouped compute, combine; proven on the CPU stand-in, compiled for CUDA and
+  HIP, not yet run on several cards): shapes it cannot run (latent experts, hot-expert slots, zero experts, a
+  sigmoid router, hybrid cuts) are refused at start by name.
 * Two devices that share memory (an integrated GPU and the CPU) are budgeted separately; do not list both with a big model.
 * One backend that drives one GPU twice (HIP and Vulkan on the same Radeon) is **not** two devices: `--device hip:0,vulkan:0` would put
   two stages on one card. Only list a physical GPU once.
@@ -263,7 +273,8 @@ text below is the design of the underlying parts.
 | `--tensor-split 3,1` | Relative share of the weights per listed device; replaces the speed estimates of the planner. |
 | `--pipeline-parallel-size M`, `-pp M` | Pipeline stages (default 1). World size = N x M. |
 | `--expert-parallel` (`--enable-expert-parallel`) | Distribute the experts of MoE layers over the tensor-parallel group instead of splitting every expert. |
-| `--ep-dispatch allreduce\|alltoall` | Expert-parallel combine: sum partial outputs (default) or dispatch tokens to expert owners with an all-to-all. |
+| `--ep-dispatch allreduce\|alltoall` | Expert-parallel combine: sum partial outputs (default) or dispatch tokens to expert owners with an all-to-all. The choice is printed at group start from the traffic model (`2·(n−1)/n·T·H·4` bytes all-reduce vs `2·(n−1)/n·T·used·H·4` all-to-all); `--ep-dispatch` still selects the implemented path. |
+| `--expert-rebalance` | EPLB: count router decisions between steps and, from a window of at least 1024 routed tokens, plan a fresh expert placement (with replicas of hot experts in spare slots) and move whole experts to it between steps. Needs `--expert-parallel --ep-dispatch alltoall` (whole experts); hybrid cuts, latent experts and uploaded device expert pools are refused by name. Tokens are unchanged. |
 | `--devices 0,1,2,3` | Device ordinals of this node's ranks of the one backend `--device` names (default: the first N visible). `--device A,B,C` is the general form. |
 | `--distributed-backend nccl\|p2p\|local` | Traffic between devices (default: NCCL when libnccl is found, else p2p; `local` on the CPU). |
 | `--nnodes N --node-rank R --master-addr HOST --master-port P` | Multi-node rendezvous. Node 0 serves HTTP; every other node loads its ranks, prints that it waits for the first node, has no HTTP server and exits when node 0 ends the run. Start the same command on every node, changing `--node-rank` (and `--devices` if the GPUs differ). |
@@ -322,13 +333,37 @@ decoder methods alone would see the first stage only, so each row is either grou
 | Draft model snapshot/restore | yes | the draft decoder is a separate single decoder, never sharded |
 | Context shift | n/a | there is no context-shift feature |
 
+Features beside the step interface, audited for a parallel group (each row is what the group does today; a feature that
+cannot run is refused by name at enable time or stays off with a printed reason, never answered from one stage):
+
+| Feature | In a group | Why |
+|---|---|---|
+| Lookup (n-gram) speculation | runs | it proposes tokens from the leader's sequence history; verification is an ordinary parallel step |
+| Draft model / MTP / suffix / speculative head / DSpine | refused at enable | their per-token state lives on the leader's decoder only; the workers would verify a different stream |
+| CUDA graphs, device sampling, ahead launch | off | a stage hands FP32 activations over; the graph/sampler steers single-device steps (`par_forward` refuses them) |
+| LoRA adapters (slot-LoRA) | refused as unsupported | the slot projections are cut per rank; no adapter is applied in a group today (merging an adapter into the base model works: `fllm-rs merge-lora`) |
+| KV swap preemption, disk/memory tier | off (printed) | block bytes live per stage; preempted sequences recompute, the in-memory prefix cache still applies |
+| Vision towers / image embeddings | runs (leader-side) | the tower encodes on the leader; embeddings ride the step descriptor (`overrides`) to every rank. Media row settings (`positions3`/DeepStack) are refused under attention DP |
+| Elastic VRAM resize | refused | each rank owns its slot pool and free figure; a leader-only resize would desynchronise the pools |
+| Structured output (grammar, `response_format`, tool grammars) | runs (leader-side) | the grammar masks logits on the leader after the group step; nothing about it is sharded |
+
 The values of layer 0 of an RWKV-7 pass feed the value residual of every later layer, so in a split they travel with the
 hand-off (`any_rwkv7` from the same exchange): the first stage sends them after the activations, later stages seed their
 buffer from the wire. Every other model sends no extra message — the hand-off is exactly the activations, as before.
 
 A failed step on any rank aborts the group: the leader's step fails with a comm error (it never hangs waiting for a rank that
-looped on), the requests in flight fail with that error, `/health` and `/ready` turn red at once and the process ends, so a
-supervisor restarts it. Between steps there is no deadline at all: a worker waits for its next step or state operation however
+looped on), the requests in flight fail with that error, `/health` and `/ready` turn red at once with `Retry-After`, new
+requests are refused at once with 503 (the same cause named), and the leader relaunches the group in-process under a fresh
+attempt identity: the follower is started again (by hand or by an outer supervisor) and rejoins the attempt the leader
+publishes in its rendezvous store, in any start order, and the same server answers again with the same text (the prefix
+cache is cleared at the relaunch, because the relaunched ranks' KV memory is empty). Every start mints a new attempt
+identity from a counter that lives for the life of the leader process (recorded in the store, so a restarted leader
+continues it instead of repeating numbers), and the previous attempt is closed and its published addresses deleted
+before the new one is visible, so no rank can ever read the address of a dead listener. Every rendezvous wait
+(address wait, connect retry, accept poll) re-reads the published attempt at least once a second and ends when the
+attempt moves on or is closed, so a start never outlives the attempt it joined for. A shutdown (Ctrl-C / SIGTERM) during
+the restart ends the server within seconds instead of waiting for a missing node. Only when the restart budget
+(`FLLM_PAR_RESTARTS`) for this node's own ranks is spent does the process end, so an outer supervisor can take over. Between steps there is no deadline at all: a worker waits for its next step or state operation however
 long that takes (idle server, paused stream, unload), ended only by the stop message at shutdown, an abort, or a disconnect.
 The receive deadline (`FLLM_COMM_TIMEOUT_SECS`, 600 s by default) applies inside a step, where a message is owed at once.
 Socket connections carry TCP keepalive (30 s idle, three probes) so a peer machine that dies without closing is noticed and
@@ -338,12 +373,58 @@ no answer, SIGTERM did not end the server) and the server could answer "ok" with
 
 What the clients see after such a failure (measured with a hook that fails one worker step on a running two-stage server):
 the request in flight fails (HTTP 500 with the comm error as the message; a request sent after the failure is refused with
-503 before it starts), `/health` and `/ready` answer 503 from that moment, and the process exits by itself (measured: 0.1 s
-after the first failed request, exit code 1) — a supervisor, the
-desktop app or any other starter sees the exit and can start the server again. The desktop app does not restart a dead sidecar
+503 before it starts), `/health` and `/ready` answer 503 from that moment, and — with the follower started again — the
+process exits by itself only when the supervised restart budget is spent; while the group is relaunched the same server
+keeps answering 503 and then serves again on its own (measured with the two-node probe: kill node 1 under load, start it
+again, the old server answers 200 with the same text). The desktop app does not restart a dead sidecar
 by itself: it polls the sidecar (`try_wait`) and its probes see the port go quiet, so the user gets the "no server" screen and
 starts it again from there (the Windows build starts the sidecar the same way, without a console window). A plain
 `fllm-rs serve` under a supervisor (systemd, a shell script) is restarted by that supervisor as usual.
+
+The group launcher itself restarts the group in-process (`parallel::group::run_supervised`, backoff
+`FLLM_PAR_RESTART_BACKOFF_MS`, at most `FLLM_PAR_RESTARTS` restarts of complete groups that then died, under a fresh
+attempt identity each time; the leader publishes each attempt in its rendezvous store, so a follower that is started again joins exactly
+the attempt the leader waits in). A rendezvous that times out because a node is missing does not count against the limit:
+the leader waits in state 503 for the node (without a limit unless `FLLM_PAR_RENDEZVOUS_SECS` is set), and a permanent
+refusal (a different model file, another layout or build) ends the follower at once with the named cause instead of
+scanning on. The restart budget counts consecutive failures of this node's own ranks (their step failed, their
+device was lost, their load failed): a loss because a named other rank is unreachable or aborted counts nothing
+and waits nothing, however often the other rank is lost again (a node in a crash loop is named in the leader's
+log and in `/health`, with how often it was lost, and the survivors follow the leader at once). The counter
+resets only after a complete group stayed healthy for ten minutes (`FLLM_PAR_HEALTHY_RESET_SECS`), measured
+from the moment the group completed; waiting for a missing node is not health. A requested shutdown while the group is away (Ctrl-C / SIGTERM) ends the leader at once with exit
+code 0 and one plain line; the followers, whose leader process is gone, lose their group, fail to reach its store
+and follow it again as never-joined rounds (which cost no restart budget) until an outer supervisor stops them or
+a new leader answers on the same store port. A follower that is told cleanly that the leader ended the run exits
+with code 0; one that gives up (a permanent refusal, or the joined-failure budget spent) exits with code 1.
+
+### Ports and the network between the nodes
+
+A multi-node run opens these TCP ports, and only while it runs:
+
+| Port | Who listens | On which address | For how long |
+|---|---|---|---|
+| `--master-port` (the rendezvous store) | node 0 only | all local addresses (`0.0.0.0`); only `--master-addr` when `FLLM_NODE_ADDR` on node 0 names the same address | the life of the leader process; the store is kept across relaunches so a follower started again finds the published attempt under one fixed name |
+| the mesh listeners (one per local rank, ephemeral ports) | every node | the address the node publishes for itself: `FLLM_NODE_ADDR` when set, else the address of its connection to the store | only while that attempt's mesh is forming; the listened port is published in the store so the other ranks can dial it |
+| the HTTP port (`--port`, node 0 only) | node 0 | `--host` (default `0.0.0.0`) | the life of the process |
+
+The traffic between the nodes is plain TCP: **no encryption and no key**.
+Anyone who can reach the mesh or store ports can read the activations and
+the step descriptors, and can write to the store. Run a cluster only on a
+network you trust (a private LAN, a VPN, a WireGuard tunnel), and never
+expose these ports to the internet. A stranger that merely connects (a
+port scan, a monitoring check, a load balancer probe) ends only its own
+connection: the hello carries a magic word, the attempt identity and the
+protocol, a wrong hello is closed, and the rendezvous goes on; at most
+one log line a second names the refused connections.
+
+To keep the cluster traffic on one interface, set `FLLM_NODE_ADDR` to that
+interface's address on every node: the mesh listeners then bind there
+instead of all addresses, and the node publishes that address for the
+others to dial. On node 0 give the same address as `--master-addr` too (the
+same spelling): the store then listens on that address only. When the two
+differ, the store answers on all interfaces of node 0, because followers may
+dial another of its addresses; restrict the port with a firewall then.
 
 ## Tensor parallelism
 
@@ -480,10 +561,10 @@ layers; that waste does not exist on the GPU, where pools are sized per stage). 
 | HIP / Metal / SYCL in a split | the same code path; **not run** |
 | NCCL / peer-to-peer all-reduce between several CUDA cards from the device forward pass | wired (device-pointer collective on the compute stream); NCCL ran with one rank, the one-shot reducer ran in `selftest-comm` with ranks sharing one GPU; a real model hung in repeated runs of that shared-GPU arrangement; **between several cards never run** |
 | RCCL on AMD GPUs | same code as NCCL, `dlopen` of `librccl.so.1`; compiled for gfx942 / gfx950 / gfx1100, **never run** |
-| Custom all-reduce | one-shot kernel (L1 on one GPU, off by default); two-shot and fused add + RMSNorm **not done** |
+| Custom all-reduce | one-shot kernel (L1 on one GPU, off by default); the two-shot form (reduce-scatter + all-gather) runs in the group sums when the buffer divides by the group size; fused add + RMSNorm **not done** |
 | CUDA graphs with collectives | **not done** (graphs stay off in a group) |
-| Device all-to-all for the expert dispatch | the NCCL / RCCL send/recv primitive exists; the MoE layer still dispatches through the host |
-| Expert load balancing | statistics and replicating placement planner (`parallel/eplb.rs`, tested); no runtime weight movement |
+| Device all-to-all for the expert dispatch | **runs** (`--ep-dispatch alltoall`): route, pack, exchange, grouped compute and combine as device all-to-alls, proven on the CPU stand-in with recorded calls (zero activation host copies asserted), compiled for CUDA sm_75_80_90_120 and HIP gfx942/gfx950/gfx1100, not yet run on several cards; unfit shapes (latent, slots, zero experts, sigmoid router, hybrid) refused at start by name; a layer whose grouped kernels are not available on the device runs the dispatch on the host instead |
+| Expert load balancing | runtime built (`--expert-rebalance`, `parallel/eplb.rs` planner + counted window): whole experts move between steps with replicas for hot experts, tokens unchanged, proven on CPU ranks; hybrid/latent/device-pool shapes refused by name |
 | Planner for a node of identical GPUs | `fllm-rs plan-cluster`, `--tensor-parallel auto` (`parallel/cluster_plan.rs`), unit-tested; estimates are a roofline, not measurements |
 | Disaggregated prefill / decode | prefix-chain transfer, `fllm-router --prefill ... --decode ...`; tested with the CPU runtime, see [datacenter-gap.md](datacenter-gap.md) |
 | Multi-node data plane | rendezvous, control mesh and headless follower nodes implemented and tested with local processes on the CPU stand-in; no NCCL multi-node run |
@@ -501,6 +582,37 @@ layout of the matrix.
 (TP 2 and pipeline layouts are exact). The same recipe without biases, or with group size 32, passes (see the diagnostic test
 `qwen2_q4z_variants_localise_the_tp4_failure`); the slicing itself is verified for all formats with a bias. The matrix keeps this recipe
 at TP <= 2 until the cause is found.
+
+### MTP in a group: what is missing, and what DeepSeek loses without it
+
+MTP (multi-token prediction: the NextN block drafts the next tokens and the trunk verifies them in one wide step) is refused
+in a parallel group today (`--speculative mtp` with `--tensor-parallel` / `--pipeline-parallel-size` fails at enable with the
+reason; the table above says the same). The refusal is honest, but it is a real loss for DeepSeek V3 (`fllm-rs plan-cluster
+--model deepseek-v3 --gpu mi355x --gpus 8`): the planner's best layout for 8x MI355X (attention data parallelism x8 with expert
+parallelism, FP8) estimates a decode step of about 25 ms at batch 1 (about 40 tok/s) and about 2.2 ms of step time per token at
+batch 64 (about 29,000 tok/s node-wide). MTP with a measured acceptance of about 2.5 tokens per verification would cut the
+batch-1 step to roughly one verification for those same tokens: about 100 tok/s instead of 40, a factor of about 2.5 at low
+batch (where the step is weight-bandwidth bound and one wide verification reads the weights once for several tokens). At batch
+64 the gain is smaller, because the step is already wide; the planner does not model speculation, so these are roofline
+arithmetic from its step estimate, not measurements.
+
+What is missing to run it, in order:
+
+1. The NextN block's weights are not sharded: the block is one full layer on the leader's decoder only
+   (`RustDecoder::load_layers_ex_req` refuses `par` with an MTP prefix). It must load sharded like every other layer
+   (tensor-parallel cuts of its attention and FFN, or a pipeline stage slot), and its KV and recurrent state must live on
+   the ranks that hold its layers, with the same block numbers as the trunk they verify.
+2. The draft step itself: the leader proposes draft tokens by running the NextN block on the hidden states of the last
+   trunk step. The capture of those hidden rows already rides the step descriptor (`decoder_shard.rs`, "the last stage
+   fills it"), so a group can serve an MTP draft step; what is missing is the chained draft loop (draft token k feeds
+   draft step k+1 on every rank) and the verification step that takes depth+1 rows through the trunk in one pass.
+3. Rollback of the rejected draft tokens' KV on every rank (the trunk blocks they wrote must be freed or overwritten on
+   all ranks together), and the prefix-cache accounting for blocks a rejected draft filled.
+4. The planner's step estimate needs a speculation term (accepted tokens per verification) so `plan-cluster` can rank an
+   MTP layout against a plain one instead of quoting the plain step time.
+
+Until then a group runs without MTP and says so at enable; lookup (n-gram) speculation, which proposes from the leader's
+own token history and verifies with an ordinary parallel step, is the only speculation a group accepts.
 
 ## Verification
 

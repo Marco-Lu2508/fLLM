@@ -781,9 +781,23 @@ pub struct CpuStream {
     /// for `download_collect` (the stand-in copies at queue time, so the
     /// host bytes are already final; the slot only tracks what is pending).
     pub pending: [usize; 2],
+    /// Test builds: host copies counted on this stream, so a test can prove a path stayed on the "device"
+    /// (no download/upload between kernels) instead of staging through host memory.
+    #[cfg(test)]
+    pub copies: CopyCounters,
     /// Test builds: the block tables and lengths seen since `begin_step`, by address and length, with their contents.
     #[cfg(test)]
     step_arrays: Option<Vec<(usize, Vec<i64>)>>,
+}
+
+/// Host copies of one CPU stand-in stream (test builds only).
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CopyCounters {
+    pub uploads: usize,
+    pub upload_bytes: usize,
+    pub downloads: usize,
+    pub download_bytes: usize,
 }
 
 #[cfg(test)]
@@ -814,7 +828,167 @@ impl Stream for CpuStream {
         Ok(())
     }
 
+    /// The stand-in's buffers live in host memory, so a device-pointer all-reduce is a direct call into the group
+    /// over the buffer's own address: no download, no upload, exactly the shape the CUDA/HIP streams take. Only
+    /// FP32 activations are reduced here (the stand-in's default); a narrow stream answers `Ok(false)` and the
+    /// caller keeps its host path.
+    fn device_all_reduce(&mut self, buf: &mut DeviceBuffer, len: usize, group: &dyn crate::comm::DeviceCollectives) -> Result<bool, BackendError> {
+        if self.act_dtype() != crate::backend::act_dtype::ActDtype::F32 {
+            return Ok(false);
+        }
+        if len * 4 > buf.size {
+            return Err(BackendError::BufferError(format!("all-reduce of {len} values on a {} byte buffer", buf.size)));
+        }
+        with_buffer_slice_mut(buf, |bytes| -> Result<bool, BackendError> {
+            let ptr = bytes.as_mut_ptr() as u64;
+            group
+                .all_reduce(ptr, len, crate::comm::DType::F32, 0)
+                .map_err(BackendError::BufferError)?;
+            Ok(true)
+        })?
+    }
+
+    /// The stand-in's MLA latent slice: `latent[r] = kv_a[r][..kv_lora]` per row (the same data movement the
+    /// CUDA kernel does; the CPU decoder's expanded MLA path runs on this stand-in in the parallel tests).
+    fn mla_latent(&mut self, latent: &mut DeviceBuffer, kv_a: &DeviceBuffer, rows: usize, kv_lora: usize, width: usize) -> Result<(), BackendError> {
+        if self.act_dtype() != crate::backend::act_dtype::ActDtype::F32 {
+            return Err(BackendError::UnsupportedOperation("mla_latent (cpu stand-in is f32)".into()));
+        }
+        if kv_lora > width || latent.size < rows * kv_lora * 4 || kv_a.size < rows * width * 4 {
+            return Err(BackendError::BufferError(format!("MLA latent copy: {rows} rows of width {width} into {} byte buffers", latent.size)));
+        }
+        with_typed_mut::<f32, _>(latent, |l| {
+            with_typed_mut::<f32, _>(kv_a, |k| {
+                for r in 0..rows {
+                    l[r * kv_lora..(r + 1) * kv_lora].copy_from_slice(&k[r * width..r * width + kv_lora]);
+                }
+                Ok::<(), BackendError>(())
+            })?
+        })?
+    }
+
+    /// The stand-in's MLA assembly, mirroring the host layout (`mla_qkv_low`): queries and keys are
+    /// `[rotary | content]`, the shared rotary part of every key is `kv_a[r][kv_lora..]`, and the value is
+    /// the tail of the up-projection row.
+    fn mla_assemble(
+        &mut self,
+        q: &mut DeviceBuffer,
+        k: &mut DeviceBuffer,
+        v: &mut DeviceBuffer,
+        q_full: &DeviceBuffer,
+        kv_a: &DeviceBuffer,
+        kv: &DeviceBuffer,
+        rows: usize,
+        s: &crate::backend::MlaShape,
+    ) -> Result<(), BackendError> {
+        if self.act_dtype() != crate::backend::act_dtype::ActDtype::F32 {
+            return Err(BackendError::UnsupportedOperation("mla_assemble (cpu stand-in is f32)".into()));
+        }
+        let dk = s.nope + s.rope;
+        let per_head = s.nope + s.value;
+        let width = s.kv_lora + s.rope;
+        if q.size < rows * s.heads * dk * 4 || k.size < rows * s.heads * dk * 4 || v.size < rows * s.heads * s.value * 4 || q_full.size < rows * s.heads * dk * 4 || kv_a.size < rows * width * 4 || kv.size < rows * s.heads * per_head * 4 {
+            return Err(BackendError::BufferError("MLA assembly: buffers smaller than the layer needs".into()));
+        }
+        with_typed_mut::<f32, _>(q, |qq| {
+            with_typed_mut::<f32, _>(k, |kk| {
+                with_typed_mut::<f32, _>(v, |vv| {
+                    with_typed_mut::<f32, _>(q_full, |qf| {
+                        with_typed_mut::<f32, _>(kv_a, |ka| {
+                            with_typed_mut::<f32, _>(kv, |kvv| {
+                                for r in 0..rows {
+                                    let pe = &ka[r * width + s.kv_lora..(r + 1) * width];
+                                    for h in 0..s.heads {
+                                        let at = r * s.heads + h;
+                                        let source = &qf[at * dk..(at + 1) * dk];
+                                        qq[at * dk..at * dk + s.rope].copy_from_slice(&source[s.nope..]);
+                                        qq[at * dk + s.rope..(at + 1) * dk].copy_from_slice(&source[..s.nope]);
+                                        kk[at * dk..at * dk + s.rope].copy_from_slice(pe);
+                                        let content = &kvv[at * per_head..(at + 1) * per_head];
+                                        kk[at * dk + s.rope..(at + 1) * dk].copy_from_slice(&content[..s.nope]);
+                                        vv[at * s.value..(at + 1) * s.value].copy_from_slice(&content[s.nope..]);
+                                    }
+                                }
+                                Ok::<(), BackendError>(())
+                            })?
+                        })?
+                    })?
+                })?
+            })?
+        })?
+    }
+
+    /// The stand-in's all-gather over the buffers' own addresses (same shape as the all-reduce above).
+    fn device_all_gather(
+        &mut self,
+        buf: &DeviceBuffer,
+        len: usize,
+        recv: &mut DeviceBuffer,
+        group: &dyn crate::comm::DeviceCollectives,
+    ) -> Result<bool, BackendError> {
+        if self.act_dtype() != crate::backend::act_dtype::ActDtype::F32 {
+            return Ok(false);
+        }
+        // the group size is read off the exactly-sized recv buffer (the trait carries no size query)
+        let recv_values = recv.size / 4;
+        if len == 0 {
+            return Ok(true);
+        }
+        if !recv_values.is_multiple_of(len) {
+            return Err(BackendError::BufferError(format!("all-gather recv buffer of {} values is not a whole multiple of the per-rank count {len}", recv_values)));
+        }
+        if len * 4 > buf.size {
+            return Err(BackendError::BufferError(format!(
+                "all-gather of {len} values per rank on {} / {} byte buffers",
+                buf.size, recv.size
+            )));
+        }
+        with_buffer_slice_mut(recv, |rbytes| {
+            with_buffer_slice(buf, |sbytes| -> Result<bool, BackendError> {
+                group
+                    .all_gather(sbytes.as_ptr() as u64, rbytes.as_mut_ptr() as u64, len, crate::comm::DType::F32, 0)
+                    .map_err(BackendError::BufferError)?;
+                Ok(true)
+            })
+        })??
+    }
+
+    /// The stand-in's all-to-all over the buffers' own addresses (same shape as the all-reduce above).
+    fn device_all_to_all(
+        &mut self,
+        send: &DeviceBuffer,
+        send_counts: &[usize],
+        recv: &mut DeviceBuffer,
+        recv_counts: &[usize],
+        group: &dyn crate::comm::DeviceCollectives,
+    ) -> Result<bool, BackendError> {
+        if self.act_dtype() != crate::backend::act_dtype::ActDtype::F32 {
+            return Ok(false);
+        }
+        let send_total: usize = send_counts.iter().sum();
+        let recv_total: usize = recv_counts.iter().sum();
+        if send_total * 4 > send.size || recv_total * 4 > recv.size {
+            return Err(BackendError::BufferError(format!(
+                "all-to-all of {send_total} sent / {recv_total} received values on {} / {} byte buffers",
+                send.size, recv.size
+            )));
+        }
+        with_buffer_slice_mut(recv, |rbytes| {
+            with_buffer_slice(send, |sbytes| -> Result<bool, BackendError> {
+                group
+                    .all_to_all(sbytes.as_ptr() as u64, send_counts, rbytes.as_mut_ptr() as u64, recv_counts, crate::comm::DType::F32, 0)
+                    .map_err(BackendError::BufferError)?;
+                Ok(true)
+            })
+        })??
+    }
+
     fn upload(&mut self, dst: &mut DeviceBuffer, src: &[u8]) -> Result<(), BackendError> {
+        #[cfg(test)]
+        {
+            self.copies.uploads += 1;
+            self.copies.upload_bytes += src.len();
+        }
         if src.len() > dst.size {
             return Err(BackendError::BufferError(format!(
                 "upload overflow: src {} > dst {}",
@@ -826,6 +1000,11 @@ impl Stream for CpuStream {
     }
 
     fn download(&mut self, dst: &mut [u8], src: &DeviceBuffer) -> Result<(), BackendError> {
+        #[cfg(test)]
+        {
+            self.copies.downloads += 1;
+            self.copies.download_bytes += dst.len();
+        }
         if dst.len() > src.size {
             return Err(BackendError::BufferError(format!(
                 "download overflow: dst {} > src {}",

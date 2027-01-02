@@ -50,12 +50,12 @@ the test level); priority for a data-center node (P0 blocks large models, P1 big
 | CUDA graphs | yes | yes | yes on one GPU; **off in a parallel group** | P1 | next: capture the device all-reduce (NCCL is capturable; the one-shot kernel is too) |
 | Tensor parallelism | yes | yes | yes: 31 weight layouts sharded, CPU stand-in equal to the single device; **NCCL device-pointer all-reduce wired into the forward pass (new, L1 with 1 rank)** | - | done, hardware run pending |
 | Pipeline parallelism | yes | yes | yes, micro-batches, TP x PP, planner for uneven devices | - | done |
-| Expert parallelism | EP, TP x EP hybrid | EP = TP x DP | yes (`--expert-parallel`, all-reduce or all-to-all combine), proven on the CPU stand-in; **expert-TP x EP hybrid not implemented** | P0 | next |
-| Attention data parallelism | yes | yes | **no** | P0 for MLA models | planned (planner knows it, `parallel/cluster_plan.rs`) |
-| MLA attention under parallelism | TP with replicated latent KV, attention DP | DP attention | **MLA cannot be split** (error: use pipeline parallelism); DeepSeek-class models run as PP only | P0 | next: replicated or data-parallel MLA + EP |
-| Wide EP all-to-all kernels | NVLink one-sided, MNNVL | DeepEP, FlashInfer, MoRI | none. **Device all-to-all through NCCL / RCCL send/recv exists (new, compiled)** but the expert dispatch of the forward pass still goes through the host | P1 | wire the device all-to-all into the MoE layer, then measure |
-| Expert load balancing (EPLB) | offline + online, expert slots | `--enable-eplb`, redundant experts | **new: statistics and placement planner with replication (`parallel/eplb.rs`), unit-tested**; no runtime weight movement | P1 | runtime half after a multi-GPU run shows the skew |
-| Custom all-reduce (one-shot / two-shot, fused with RMSNorm) | yes | yes | **one-shot kernel over peer access (new, L1 on one GPU with 1..8 ranks sharing it)**; off unless `FLLM_CUSTOM_ALLREDUCE=1`; two-shot and fusion not built | P1 | measure on hardware, then two-shot |
+| Expert parallelism | EP, TP x EP hybrid | EP = TP x DP | yes (`--expert-parallel`, all-reduce or all-to-all combine), proven on the CPU stand-in; **expert-TP x EP hybrid runs** (`--hybrid-ep N`: experts cut inside their EP group, proven on CPU ranks) | P0 | done (hardware run pending) |
+| Attention data parallelism | yes | yes | **partitions on the CPU backend** (`--enable-attention-dp N`: the scheduler places every request on one replica for its whole life by cached prefix, free blocks and load; the KV pool is split into per-replica segments; attention and KV run only for the replica's rows, then the branch rows are gathered — proven on CPU ranks with per-rank row/block counters, sum over replicas = one device). The device attention path does not partition rows yet: a GPU group with DP is refused at load | P0 for MLA models | device partition next |
+| MLA attention under parallelism | TP with replicated latent KV, attention DP | DP attention | **runs**: the latent KV and both down-projections are replicated on every rank, only the head-wise up-projections (`q`, `kv_b`) and the output projection are cut over the attention ranks (CPU-proven, device paths compile); with `--enable-attention-dp` the replicas serve different requests on the CPU backend (device refusal above) | P0 | done for TP + CPU DP (hardware run pending) |
+| Wide EP all-to-all kernels | NVLink one-sided, MNNVL | DeepEP, FlashInfer, MoRI | **device expert dispatch runs**: route/pack/exchange/compute/combine as device all-to-alls (`--ep-dispatch alltoall`, proven on the CPU stand-in with recorded calls, compiled for CUDA sm_75+ and HIP gfx950; not yet run on several cards). Shapes it cannot run (latent experts, hot-expert slots, zero experts, sigmoid router, hybrid cuts) are refused at start by name. No one-sided NVLink/DeepEP-style kernel | P1 | measure on hardware |
+| Expert load balancing (EPLB) | offline + online, expert slots | `--enable-eplb`, redundant experts | **runtime half built** (`--expert-rebalance`): counts router decisions between steps, plans a placement with replicas from the window (`parallel/eplb.rs`), moves whole experts (exact packed bytes) to it between steps; tokens unchanged, proven on CPU ranks. Needs whole-expert all-to-all layout; hybrid/latent/device-pool shapes refused by name | P1 | measure the skew on hardware |
+| Custom all-reduce (one-shot / two-shot, fused with RMSNorm) | yes | yes | **one-shot kernel over peer access (new, L1 on one GPU with 1..8 ranks sharing it)**; off unless `FLLM_CUSTOM_ALLREDUCE=1`; the host/device two-shot (reduce-scatter + all-gather) is wired into the group sums (`ParCtx::group_sum`) when the buffer divides by the group size; fusion with RMSNorm not built; compute/collective overlap not built (collectives are synchronous on the step stream) | P1 | measure on hardware, then fusion |
 | NCCL / RCCL | NCCL | NCCL / RCCL | NCCL by `dlopen` (NCCL 2.30.7 ran with 1 rank, L1); **RCCL by `dlopen` of `librccl.so.1` (new, compiled for gfx942 / gfx950 / gfx1100, never run)** | - | done |
 | Peer access, topology report | yes | yes | `comm/topology.rs` (CUDA peer rank); `hipDeviceEnablePeerAccess` mapped (new, compiled) | P2 | run the report on an MI355X |
 | Multi-node | MPI / Ray, NCCL | Ray / multiprocessing | TCP rendezvous + socket control mesh, NCCL unique id exchange; **non-first nodes now run headless (new, tested with two local processes on the CPU stand-in)**; no NCCL multi-node run | P1 | run on two machines |
@@ -95,10 +95,10 @@ Commands and the lines that matter (full output: run the command). 671B and 1T a
 
 | Model, weights | Node | Layout the planner prefers | Runs in this build | Notes |
 | --- | --- | --- | --- | --- |
-| DeepSeek-V3 FP8 (630 GiB stored, 1250 GiB on AMD, where this build expands FP8 to F16) | 8x MI355X | attention data parallelism x 8 + expert parallelism 8: 175 GiB weights + 11 GiB buffers per rank, 73 GiB KV (8.9M tokens in the node); step 24.7 ms (2595 tok/s at batch 64) | pipeline x 8: 159 GiB per rank, 156 ms (410 tok/s) | with native FP8 weights (`--native-fp8`): 88 GiB per rank, 14.4 ms (4455 tok/s) ideal; pipeline x 8 83.7 ms |
-| DeepSeek-V3 FP4 (352 GiB) | 8x MI355X | the same layout: 49 GiB per rank, 199 GiB KV (24M tokens), 9.7 ms (6569 tok/s) | pipeline x 8: 51 ms (1251 tok/s) | |
-| DeepSeek-V3 FP8 | 8x B200 (179 GiB) | the same layout: 88 GiB per rank, 64 GiB KV (7.8M tokens), 13.4 ms (4772 tok/s) | pipeline x 8: 83.6 ms (765 tok/s) | |
-| DeepSeek-V3 FP4 | 8x B200 | 49 GiB per rank, 103 GiB KV, 8.8 ms (7280 tok/s) | pipeline x 8 | |
+| DeepSeek-V3 FP8 (630 GiB stored, 1250 GiB on AMD, where this build expands FP8 to F16) | 8x MI355X | attention data parallelism x 8 + expert parallelism 8: 175 GiB weights + 11 GiB buffers per rank, 73 GiB KV (8.9M tokens in the node); step 24.7 ms (2595 tok/s at batch 64) | replicated MLA under tensor parallelism 8 + expert parallelism (attention DP is planned, not runnable) | with native FP8 weights (`--native-fp8`): 88 GiB per rank, 14.4 ms (4455 tok/s) ideal; pipeline x 8 83.7 ms |
+| DeepSeek-V3 FP4 (352 GiB) | 8x MI355X | the same layout: 49 GiB per rank, 199 GiB KV (24M tokens), 9.7 ms (6569 tok/s) | the same runnable layout | |
+| DeepSeek-V3 FP8 | 8x B200 (179 GiB) | the same layout: 88 GiB per rank, 64 GiB KV (7.8M tokens), 13.4 ms (4772 tok/s) | the same runnable layout | |
+| DeepSeek-V3 FP4 | 8x B200 | 49 GiB per rank, 103 GiB KV, 8.8 ms (7280 tok/s) | the same runnable layout | |
 | DeepSeek-V3 FP8 | 8x H100 (79 GiB) | nothing fits (630 GiB of weights against 569 GiB usable) | - | the planner says so instead of inventing room |
 | 1T MoE FP8 (967 GiB) | 8x MI355X | tensor parallel 8 + expert parallel 8: 121 GiB weights per rank, 127 GiB KV (4.3M tokens), 19.4 ms (3308 tok/s) | the same (grouped-query attention can be split) | `--tensor-parallel 8 --pipeline-parallel-size 1 --expert-parallel` |
 | 1T MoE FP4 (540 GiB) | 8x B200 | tensor parallel 8 + expert parallel 8: 68 GiB per rank, 84 GiB KV, 12.9 ms (4966 tok/s) | the same | |
@@ -129,14 +129,21 @@ None of this says anything about GPU pools, large chains or NCCL / RCCL between 
 
 ## 6. What comes next, in order
 
-1. **MLA under parallelism** (P0): replicate the MLA attention weights (they are 2 % of a DeepSeek-V3) and run the experts expert-parallel, then
-   attention data parallelism proper. Without it the big MLA models run as a pipeline, which leaves 7 of 8 GPUs idle for one sequence.
-2. **Device expert dispatch** (P0/P1): use the device all-to-all (NCCL / RCCL send/recv, already built) for the expert exchange; today the
-   host path moves every token's activation twice per MoE layer.
-3. **A run on an 8-GPU machine** with the checklist below, then the two-shot all-reduce, fused all-reduce + RMSNorm and CUDA-graph capture of
-   the collectives, which only make sense with numbers.
+1. **A run on an 8-GPU machine** with the checklist below (`scripts/cluster-check.sh`): replicated MLA under tensor parallelism and hybrid
+   expert parallelism are proven on CPU ranks and their device paths compile, but they have not run on several
+   cards. Attention data parallelism partitions on the CPU backend; the device partition is still missing. Then the two-shot all-reduce, fused
+   all-reduce + RMSNorm and CUDA-graph capture of the collectives, which only make sense with numbers.
+2. **Device expert dispatch** (P0/P1): built — the forward pass routes, packs, exchanges, computes grouped and combines through device
+   all-to-alls when `--ep-dispatch alltoall` is asked for a fitting shape (CPU stand-in proof with recorded calls; refusal by name
+   otherwise, never a silent host-staged fallback). Remaining: a multi-card run and its numbers.
+3. Start-up over several nodes names its problems: the group exchange refuses mixed builds, different model
+   files and node clocks more than 10 s apart, and a dead rank aborts the group with its name and reason
+   (`FLLM_PAR_TIMINGS` records the measured compute/collective/waiting share per rank for `plan-cluster --measured`).
+   The group start prints the device peer topology and the node's RDMA capability; RDMA through NCCL/RCCL's own
+   transport still needs a two-machine run to be configured and proven (the control mesh stays TCP).
 4. FP8 / FP4 weights on AMD through the scaled MFMA instead of the F16 expansion, once the gfx950 self test passes on hardware.
-5. Runtime half of EPLB; RDMA / NVLink transport and TP-layout conversion for disaggregated serving; speculative decoding in a group.
+5. Hierarchical collectives over several nodes; speculative decoding in a group (the audit in `docs/multi-gpu.md` names why each draft engine is refused there).
+   Overlap of collectives with compute and the fused all-reduce+RMSNorm remain unbuilt (the two-shot form is wired; both need hardware numbers first).
 
 ## 7. Checklist for a person with an 8x MI355X node
 

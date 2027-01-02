@@ -17,6 +17,13 @@ pub struct MeshComm {
     name: &'static str,
 }
 
+impl MeshComm {
+    /// The byte fabric under this communicator (the group heartbeat rides it on its own channel).
+    pub fn fabric_arc(&self) -> Arc<dyn Fabric> {
+        self.fabric.clone()
+    }
+}
+
 fn mix(a: u32, b: u32, c: u32) -> u32 {
     let mut h: u32 = 0x811c_9dc5;
     for word in [a, b, c] {
@@ -100,6 +107,9 @@ impl Communicator for MeshComm {
     }
     fn backend(&self) -> &'static str {
         self.name
+    }
+    fn fabric(&self) -> Option<Arc<dyn Fabric>> {
+        Some(self.fabric.clone())
     }
 
     fn all_reduce(&self, data: &mut [f32]) -> CommResult<()> {
@@ -302,8 +312,14 @@ impl Communicator for MeshComm {
     fn abort(&self) {
         self.fabric.abort();
     }
+    fn abort_with(&self, cause: &str) {
+        self.fabric.abort_with(cause);
+    }
     fn aborted(&self) -> bool {
         self.fabric.aborted()
+    }
+    fn abort_cause(&self) -> Option<String> {
+        self.fabric.abort_cause()
     }
 
     fn split(&self, color: usize, key: usize) -> CommResult<Arc<dyn Communicator>> {

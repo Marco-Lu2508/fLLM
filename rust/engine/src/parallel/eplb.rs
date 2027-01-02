@@ -2,9 +2,10 @@
 //! ranks that spreads the load, replicating the hottest experts into spare slots (what vLLM and SGLang call redundant experts, and
 //! TensorRT-LLM's wide-EP expert slots).
 //!
-//! This module is the planning half only: it turns counts into a placement and reports the imbalance before and after. The runtime half
-//! (moving expert weights between ranks and routing a token to one replica) is not built; today the experts of a rank are the contiguous
-//! range of `ParCtx::expert_range`. `contiguous_placement` reproduces that layout so the gain of a placement can be quoted against it.
+//! The runtime half is `--expert-rebalance` (`parallel/decoder_shard.rs`): the decoder counts router decisions into an
+//! [`ExpertLoad`] window, the leader plans a placement with [`plan_placement`] and broadcasts it between steps, and every
+//! rank fetches the whole experts it lacks from a current holder. `contiguous_placement` reproduces the default layout so
+//! the gain of a placement can be quoted against it.
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Router decisions per layer and expert, counted lock-free from the ranks' threads.
@@ -26,6 +27,16 @@ impl ExpertLoad {
                 self.counts[layer * self.experts + e].fetch_add(1, Ordering::Relaxed);
             }
         }
+    }
+
+    /// The number of layers the window was sized for.
+    pub fn layers(&self) -> usize {
+        self.layers
+    }
+
+    /// The number of experts per layer the window was sized for.
+    pub fn experts(&self) -> usize {
+        self.experts
     }
 
     pub fn layer_counts(&self, layer: usize) -> Vec<u64> {

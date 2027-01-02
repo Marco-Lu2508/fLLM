@@ -46,6 +46,54 @@ behaviour between versions).
   `connect_drain_secs` for the SIGTERM drain; see [docs/cluster.md](docs/cluster.md)).
   Load scenario `scenarios/company-load.json` and the capacity calculator
   `scenarios/capacity.py` (users and tokens per day to cards, formula printed).
+- **MLA models run over a whole node, not only as a layer split:** DeepSeek-V3/V4, Kimi K2 and GLM-5 class models
+  (multi-head latent attention) now shard inside a stage under tensor parallelism: the latent KV and both
+  down-projections are replicated on every rank and only the head-wise up-projections and the output projection are
+  cut. `--hybrid-ep N` cuts experts inside their expert-parallel group (expert tensor parallelism x expert
+  parallelism). State-space mixers, short convolutions, latent-space experts, value experts, joined query/key norms
+  and sub-norms are sharded the same way (previously refused). Proven on CPU ranks against the single-device run
+  (`selftest-parallel`, every family at 2/4/8 ranks); the device paths compile for CUDA and HIP but have not run on
+  several cards. `--enable-attention-dp N` partitions the attention work on the CPU backend and on the device
+  path: the scheduler places every request on one replica for its whole life (by cached prefix, free blocks and
+  load), the KV pool is split into per-replica segments, and attention/KV run only for that replica's rows — the
+  per-rank row and KV-block counters sum to one device, not N times. On the device the normed input is gathered
+  on the card, the attention output scattered back, and the branch rows joined with a device all-gather (proven
+  on the CPU stand-in with recorded device calls; not yet run on several cards), so the planner's best layout for
+  the MLA presets (attention data parallelism over the node) is runnable. Layer kinds the device partition
+  cannot row-partition yet (mixture-of-heads, value experts, sparse indexer and similar) are refused by name.
+  See [docs/multi-gpu.md](docs/multi-gpu.md).
+- **A parallel group comes back after a node dies, however often and on however many nodes:** every group
+  start mints a fresh attempt identity from a counter that lives for the life of the leader process (recorded in
+  the rendezvous store), the previous attempt is closed and its published addresses deleted before the new one is
+  visible, and every rendezvous wait re-reads the published attempt at least once a second and ends when it moves
+  on, so no rank ever dials a dead listener. Start outcomes are typed (never joined, joined and lost, refused for
+  good), the restart budget counts failures of this node's own ranks only and resets after ten healthy
+  minutes measured from group completion (a named other rank's repeated losses cost nothing and wait
+  nothing, and are named in the log and in `/health`), a stranger on the mesh or store port (a port scan,
+  a monitoring check, random bytes, silence) closes only its own connection and never ends the group, and a requested
+  shutdown while the group is away ends the leader cleanly with exit code 0. Proven with real processes over TCP:
+  a four-node group (tensor-parallel 2 x pipeline-parallel 2, leader started last) survives seven losses of
+  different nodes, node 0 restarted alone, and a SIGTERM while away, answering with the one-process text after
+  every loss; the same node killed and started again eight times in a row answers within five seconds
+  every time with all nodes alive; with eight ranks on eight processes the idle cost stays at most 0.02 CPU-seconds per 10 s per
+  process after one and after five minutes, and killing the last rank turns `/health` 503 within a second. See
+  [docs/multi-gpu.md](docs/multi-gpu.md).
+- **A parallel group says what is wrong at start and when a rank dies:** ranks of different builds, ranks that loaded
+  a different model file (identity over all metadata, the tensor table and 64-byte windows every 4 KiB over every
+  tensor — every 1 MiB past 8 GiB of file; a change smaller than the spacing confined between windows of a
+  huge tensor is the documented residue) and node clocks more than 10 seconds apart are refused by name before any weight is read,
+  and a failed rank aborts the group with its name and reason in every waiter's error. `FLLM_PAR_TIMINGS=<file>`
+  records the measured compute/collective/waiting share per rank; `fllm-rs plan-cluster --measured <file>` prints it
+  next to the estimate. `scripts/cluster-check.sh` runs the collectives on the cards (1/2/4/8, one-shot all-reduce
+  included), every layout on tiny models, the stand-in failure modes and real requests at 1/32/256 tokens with a
+  SIGTERM and leak check on a fresh 8-card node, into one report file.
+- **Expert dispatch runs on the device, and experts move under load:** `--ep-dispatch alltoall` now routes, packs,
+  exchanges, computes grouped and combines through device all-to-alls (`Stream::device_all_to_all`; shapes it cannot
+  run are refused at start by name instead of silently staging through host memory). `--expert-rebalance` counts
+  router decisions and, from a 1024-token window, plans a fresh expert placement (hot experts replicated into spare
+  slots) and moves the whole experts to it between steps — tokens unchanged. The group start prints the device peer
+  topology and the node's RDMA capability. Proven on CPU ranks with recorded device calls; compiled for CUDA and HIP,
+  not yet run on several cards. See [docs/multi-gpu.md](docs/multi-gpu.md).
 - **A Monitor page in the app and the Studio, and the numbers behind it.** Both clients show the live
   telemetry of the server they talk to: generation and prompt speed, time to first token (mean, median,
   p95), running and waiting requests with their token counts, KV cache use, speculation, the expert
@@ -249,6 +297,20 @@ behaviour between versions).
   `docs/speculative-decoding.md`.
 - **Recurrent-state checkpoints at better places, kept across a restart, and slot files.** A chat whose last message is edited now resumes at the last block boundary before it (the server passes it as a hint that never changes a result, computed only for models with recurrent layers), a long prompt also keeps spread checkpoints and one a chunk before its end, and eviction bounds each prompt's share of the budget (a quarter) before touching other chats' newest checkpoints. Checkpoints of unsalted requests join the KV disk tier through the spill thread (versioned file with a payload checksum, model identity inside, own budget `FLLM_STATE_DISK_BYTES`, headers only at startup); a gone, broken or foreign file falls back to a full read. `POST /slots/{id}?action=save|restore|erase` (llama.cpp shape, `--slot-save-path`, off without it) saves a slot prompt cache with its state; completion answers name their `id_slot` and an `id_slot` in the request pins the slot; salted prompts are refused by name. A slot is assigned at admission (the hinted `id_slot` when free, otherwise a free slot; a busy hinted slot waits behind the running request, as in llama.cpp), `id_slot` outside `0..max_seqs` is refused, and beam/cache answers name no slot; a lost or broken state file no longer loses a KV block, the spill queue is bounded in bytes with drops counted, a failed state write corrects the disk index at once, and a normal stop flushes the queued state writes (30 s limit, logged). Measured on LFM2-350M Q8_0 (release, CPU, three alternating rounds against origin/main): a short edited last message 0.14-0.23 s against 3.7-3.9 s, a long one (220 words) 0.79-1.02 s against 4.2-4.7 s (5248 against 2864 tokens skipped); a cold 6000-word prompt takes 22.7 s on both, so the extra checkpoint targets do not slow a prompt down; after a restart with a disk tier the same edited prompt skips 2384 tokens in 0.90 s.
 ### Fixed
+- **A node that dies and is started again rejoins its parallel group, and the server answers again by itself.** The
+  leader publishes its current attempt number in its rendezvous store (which lives as long as the leader's process); a
+  follower that starts, or is started again after its death, reads that number and joins exactly that attempt, in any
+  start order (node 1 before node 0, node 0 restarted alone, both at once). The leader waits for a missing node without a
+  limit unless `FLLM_PAR_RENDEZVOUS_SECS` is set; only a complete group that then died counts against
+  `FLLM_PAR_RESTARTS`, and a permanent refusal (a different model file, another layout or build) ends the follower at once
+  with the named cause instead of scanning on. While the group is away, new requests get 503 with `Retry-After` at once
+  (the death cause named) and Ctrl-C / SIGTERM ends the server within seconds. At the relaunch the scheduler is rebuilt
+  whole (block manager with its reference counts, prefix cache, queues, slots, pins): the relaunched ranks' KV memory is
+  empty, so a prefix hit would have answered from zeros, and the aborted requests' blocks are whole again after every
+  failure. The group heartbeat no longer answers its own answers (ping and echo carry different marks; an echo is never
+  answered) and blocks on its inbox instead of polling every peer every 10 ms, so an idle group costs a handful of
+  wakeups per second. MTP in a group stays refused for now; `docs/multi-gpu.md` names what is missing and what DeepSeek
+  loses without it.
 - **`fllm-rs run` answers again.** The chat it opens sent the placeholder `fllm-model` as the model name, and the server
   refuses unknown names, so every question ended with HTTP 404. `run` and `chat` now ask the server for the name of its
   model, an answer may use the rest of the context instead of a fixed 512 tokens (which a small `--ctx` refused), and a

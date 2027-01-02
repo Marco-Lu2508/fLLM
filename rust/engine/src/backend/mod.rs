@@ -1806,6 +1806,33 @@ pub trait Stream: Send {
         Ok(false)
     }
 
+    /// Gather `len` values of `buf` from every rank of a group into `recv` (rank order, `group.size() * len`
+    /// values) with a device-pointer collective ordered on this stream. `Ok(false)`: this stream cannot do it
+    /// and the caller refuses loudly instead of staging through host memory.
+    fn device_all_gather(
+        &mut self,
+        _buf: &DeviceBuffer,
+        _len: usize,
+        _recv: &mut DeviceBuffer,
+        _group: &dyn crate::comm::DeviceCollectives,
+    ) -> Result<bool, BackendError> {
+        Ok(false)
+    }
+
+    /// Exchange per-rank segments of `send` for those of `recv` over a device-pointer all-to-all ordered on this
+    /// stream (the expert dispatch): `send_counts`/`recv_counts` are element counts per rank. `Ok(false)`: this
+    /// stream cannot do it; the caller refuses loudly instead of staging through host memory.
+    fn device_all_to_all(
+        &mut self,
+        _send: &DeviceBuffer,
+        _send_counts: &[usize],
+        _recv: &mut DeviceBuffer,
+        _recv_counts: &[usize],
+        _group: &dyn crate::comm::DeviceCollectives,
+    ) -> Result<bool, BackendError> {
+        Ok(false)
+    }
+
     /// Raw backend pointer of the underlying stream, if any.
     fn raw_stream_ptr(&mut self) -> *mut std::ffi::c_void {
         std::ptr::null_mut()

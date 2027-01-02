@@ -150,11 +150,29 @@ pub trait Communicator: Send + Sync {
         None
     }
 
+    /// The byte fabric under this communicator, where it has one (the group heartbeat rides it directly,
+    /// on its own channel, so pings never mix with step traffic).
+    fn fabric(&self) -> Option<Arc<dyn crate::comm::fabric::Fabric>> {
+        None
+    }
+
     /// A rank failed: wake every rank of the world that waits for a message, with an error.
     fn abort(&self) {}
+    /// [`Self::abort`] with the named cause (see `Fabric::abort_with`): waits on this communicator report it.
+    fn abort_with(&self, cause: &str) {
+        let _ = cause;
+        self.abort();
+    }
     /// Whether this communicator's fabric was aborted (the group is dead for good).
     fn aborted(&self) -> bool {
         false
+    }
+    /// The named abort cause, when this fabric recorded one (see
+    /// [`Self::abort_with`]): the cause of the group's death, read by the
+    /// leader before it drops the dead group, so the loss is counted and
+    /// named under the failure rule.
+    fn abort_cause(&self) -> Option<String> {
+        None
     }
 }
 

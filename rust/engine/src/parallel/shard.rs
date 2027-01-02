@@ -46,6 +46,8 @@ pub enum Tail {
     RowScales,
     /// Q4ZP (GPTQ with activation order): one `u32` source column per stored column.
     ColPerm,
+    /// FP8B: the f32 tile scales of the whole matrix and the 16-byte trailer follow the codes.
+    Fp8b,
 }
 
 /// How a tensor of one GGUF type is stored: `block` values take `block_bytes` bytes; `tail` follows the rows.
@@ -59,8 +61,10 @@ pub struct PackedLayout {
 
 pub fn layout_for(kind: u32) -> Result<PackedLayout, String> {
     if fllm_gguf_probe::fp8b_type(kind) {
-        // the tile scales and the trailer follow the codes of the whole matrix: a row or column range is not a byte range
-        return Err("tensor-parallel splitting of block-wise FP8 (FP8B) weights is not implemented (use pipeline parallelism or one device)".into());
+        // Block-wise FP8: one E4M3 code per value and one f32 scale per tile.
+        // `slice_packed` cuts it exactly (row and column ranges that end on a
+        // tile boundary), so the layout is known here and the cut happens there.
+        return Ok(PackedLayout { kind, block: 1, block_bytes: 1, tail: Tail::Fp8b });
     }
     let (block, block_bytes) = match kind {
         0 => (1, 4),
@@ -91,13 +95,37 @@ impl PackedLayout {
                 Tail::None => 0,
                 Tail::RowScales => rows * 2,
                 Tail::ColPerm => cols * 4,
+                Tail::Fp8b => {
+                    let layout = fp8b_layout_for(self.kind, rows, cols)
+                        .ok_or_else(|| format!("GGUF type {:#x} is not an FP8B type", self.kind))?;
+                    layout.tiles_per_slab() * 4 + fllm_gguf_probe::FP8B_TRAILER
+                }
             })
     }
 
     /// Smallest piece a split along the input dimension may have: a whole block (and a whole group, for the group formats).
+    /// For block-wise FP8 a column cut has to end on a tile column.
     pub fn k_granule(&self) -> usize {
-        self.block
+        if self.tail == Tail::Fp8b {
+            fp8b_layout_for(self.kind, 1, 1).map_or(1, |l| l.block_cols)
+        } else {
+            self.block
+        }
     }
+
+    /// Smallest piece a split along the output dimension may have: a whole tile row for block-wise FP8, else 1.
+    pub fn n_granule(&self) -> usize {
+        if self.tail == Tail::Fp8b {
+            fp8b_layout_for(self.kind, 1, 1).map_or(1, |l| l.block_rows)
+        } else {
+            1
+        }
+    }
+}
+
+/// One matrix of block-wise FP8 (`slabs` = 1) with the tile shape of its GGUF type.
+fn fp8b_layout_for(kind: u32, rows: usize, cols: usize) -> Option<fllm_gguf_probe::Fp8bLayout> {
+    fllm_gguf_probe::Fp8bLayout::new(kind, cols, rows, 1)
 }
 
 /// Alignment a split has to keep, in values.
@@ -116,10 +144,10 @@ fn marlin_kind(kind: u32) -> bool {
 
 pub fn alignment(kind: u32, gpu: bool) -> Result<Align, String> {
     let layout = layout_for(kind)?;
-    let mut align = Align { k: layout.k_granule(), n: 1 };
+    let mut align = Align { k: layout.k_granule(), n: layout.n_granule() };
     if gpu && marlin_kind(kind) {
         align.k = lcm(align.k, 16);
-        align.n = 64;
+        align.n = lcm(align.n, 64);
     }
     Ok(align)
 }
@@ -183,8 +211,71 @@ fn perm_at(perm: &[u8], c: usize) -> u32 {
     u32::from_le_bytes([perm[c * 4], perm[c * 4 + 1], perm[c * 4 + 2], perm[c * 4 + 3]])
 }
 
+/// Cut a range out of one block-wise FP8 matrix. A row range has to start and end on a tile row and a column range on a tile
+/// column, so that every tile of the shard is a whole tile of the source and keeps its scale. The shard carries the codes of its
+/// rows and columns, the scales of its tiles and a fresh trailer for its own geometry.
+fn slice_fp8b(layout: &PackedLayout, bytes: &[u8], rows: usize, cols: usize, spec: ShardSpec) -> Result<Piece, String> {
+    let src = fp8b_layout_for(layout.kind, rows, cols).ok_or_else(|| format!("GGUF type {:#x} is not an FP8B type", layout.kind))?;
+    let total = src.total_len();
+    if bytes.len() != total {
+        return Err(format!("packed tensor has {} bytes, a {rows} x {cols} matrix of this format has {total}", bytes.len()));
+    }
+    let (r0, r1, c0, c1) = match spec.dim {
+        ShardDim::Rows => {
+            if spec.len == 0 || spec.start + spec.len > rows {
+                return Err(format!("rows {}..{} are outside the {rows} rows", spec.start, spec.start + spec.len));
+            }
+            if !spec.start.is_multiple_of(src.block_rows) || !(spec.start + spec.len).is_multiple_of(src.block_rows) {
+                return Err(format!(
+                    "rows {}..{} do not start and end on a {}-row FP8B tile; tensor-parallel sizes that end on tile rows only",
+                    spec.start,
+                    spec.start + spec.len,
+                    src.block_rows
+                ));
+            }
+            (spec.start, spec.start + spec.len, 0, cols)
+        }
+        ShardDim::Cols => {
+            if spec.len == 0 || spec.start + spec.len > cols {
+                return Err(format!("columns {}..{} are outside the {cols} columns", spec.start, spec.start + spec.len));
+            }
+            if !spec.start.is_multiple_of(src.block_cols) || !(spec.start + spec.len).is_multiple_of(src.block_cols) {
+                return Err(format!(
+                    "columns {}..{} do not start and end on a {}-column FP8B tile; tensor-parallel sizes that end on tile columns only",
+                    spec.start,
+                    spec.start + spec.len,
+                    src.block_cols
+                ));
+            }
+            (0, rows, spec.start, spec.start + spec.len)
+        }
+    };
+    let out_rows = r1 - r0;
+    let out_cols = c1 - c0;
+    let dst = fllm_gguf_probe::Fp8bLayout::new(layout.kind, out_cols, out_rows, 1)
+        .ok_or_else(|| format!("GGUF type {:#x} is not an FP8B type", layout.kind))?;
+    let width = c1 - c0;
+    let mut out = Vec::with_capacity(dst.total_len());
+    for r in r0..r1 {
+        out.extend_from_slice(&bytes[r * cols + c0..r * cols + c0 + width]);
+    }
+    let scale_off = src.scale_offset();
+    for tr in 0..dst.rows.div_ceil(dst.block_rows) {
+        for tc in 0..dst.tile_cols() {
+            let s_tile = src.tile_index(0, r0 + tr * dst.block_rows, c0 + tc * dst.block_cols);
+            let at = scale_off + s_tile * 4;
+            out.extend_from_slice(&bytes[at..at + 4]);
+        }
+    }
+    out.extend_from_slice(&dst.trailer());
+    Ok(Piece::Owned(out))
+}
+
 /// Cut `spec` out of the packed tensor `bytes` (`rows x cols` of `layout`, tail included).
 pub fn slice_packed(layout: &PackedLayout, bytes: &[u8], rows: usize, cols: usize, spec: ShardSpec) -> Result<Piece, String> {
+    if layout.tail == Tail::Fp8b {
+        return slice_fp8b(layout, bytes, rows, cols, spec);
+    }
     let total = layout.total_bytes(rows, cols)?;
     if bytes.len() != total {
         return Err(format!("packed tensor has {} bytes, a {rows} x {cols} matrix of this format has {total}", bytes.len()));
@@ -203,7 +294,7 @@ pub fn slice_packed(layout: &PackedLayout, bytes: &[u8], rows: usize, cols: usiz
             let first = spec.start * row_bytes;
             let data = &bytes[first..(spec.start + spec.len) * row_bytes];
             match layout.tail {
-                Tail::None => Ok(Piece::Range { start: first, len: data.len() }),
+                Tail::None | Tail::Fp8b => Ok(Piece::Range { start: first, len: data.len() }),
                 Tail::RowScales => {
                     let mut out = data.to_vec();
                     out.extend_from_slice(&tail[spec.start * 2..(spec.start + spec.len) * 2]);
@@ -238,7 +329,7 @@ pub fn slice_packed(layout: &PackedLayout, bytes: &[u8], rows: usize, cols: usiz
                 out.extend_from_slice(&bytes[r * row_bytes + at..r * row_bytes + at + width]);
             }
             match layout.tail {
-                Tail::None => {}
+                Tail::None | Tail::Fp8b => {}
                 Tail::RowScales => out.extend_from_slice(tail),
                 Tail::ColPerm => {
                     // stored column c reads input column perm[c]; the shard keeps stored columns start..start+len and sees only the
@@ -310,8 +401,13 @@ pub fn shard_linear_rows_multi(l: &Linear, ranges: &[Range<usize>], what: &str) 
     }
     let rows: usize = pieces.iter().map(|p| p.rows).sum();
     let bias = if pieces.iter().all(|p| p.bias.is_some()) { Some(pieces.iter().flat_map(|p| p.bias.iter().flatten().copied()).collect()) } else { None };
-    let mut out = if let Some((kind, _)) = l.packed_storage() {
-        let layout = layout_for(kind)?;
+    let mut out = if let Some((kind, _storage)) = l.packed_storage() {
+        let layout = layout_for(kind).map_err(|e| format!("{what}: {e}"))?;
+        if layout.tail == Tail::Fp8b {
+            // a shard built from several row ranges cannot be joined byte-wise (each piece carries its own trailer), so a
+            // multi-range cut of block-wise FP8 is refused here instead of building wrong bytes
+            return Err(format!("{what}: a split gate layout is not supported for block-wise FP8 weights"));
+        }
         if layout.tail != Tail::None {
             return Err(format!("{what}: a split gate layout is not supported for this weight format"));
         }

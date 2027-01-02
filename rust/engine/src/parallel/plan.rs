@@ -2,7 +2,7 @@
 //! the tensor, its size and the sizes that would work.
 use super::config::ParallelConfig;
 use super::shard::{alignment, valid_parts};
-use crate::config::{ModelConfig, QkNorm};
+use crate::config::ModelConfig;
 use fllm_gguf_probe::MappedGguf;
 use std::ops::Range;
 
@@ -103,24 +103,43 @@ pub fn check_model(mapping: &MappedGguf, cfg: &ModelConfig, par: &ParallelConfig
     if par.pp > cfg.layers {
         problems.push(format!("--pipeline-parallel-size {} is larger than the {} layers of the model", par.pp, cfg.layers));
     }
+    if par.attn_dp() > 1 {
+        // The DP partition (host path) splits standard / MLA attention by request replica. Recurrent mixers
+        // (state-space, short convolution, gated delta, xLSTM) keep per-sequence state slots and a stage-group-cut
+        // output projection: partitioning their rows needs the state partition first, so refuse by name instead of
+        // silently replicating them (which would also break the KV/state accounting the partition promises).
+        let mixer = cfg.mamba.is_some()
+            || cfg.mamba1.is_some()
+            || cfg.shortconv.is_some()
+            || cfg.delta.is_some()
+            || cfg.xlstm.is_some()
+            || cfg.rglru.is_some()
+            || mapping.index().tensors.iter().any(|t| t.name.ends_with(".ssm_conv1d_q.weight"));
+        if mixer {
+            problems.push(format!(
+                "--enable-attention-dp {}: {} has recurrent mixer layers whose per-sequence state is not partitioned yet; use --tensor-parallel {} without attention data parallelism, or one rank",
+                par.attn_dp(),
+                cfg.arch,
+                par.tp
+            ));
+        }
+        // On a GPU backend the device attention path partitions the same standard / MLA layers (see
+        // `forward_backend_inner`); layer kinds it cannot partition rows for (mixture-of-heads, value
+        // experts, ZAYA, diff, sparse indexer, output gate, shared KV, low-rank query, a parallel mixer
+        // branch) are refused by name at the first such layer instead of silently replicating rows.
+    }
     if tp > 1 {
+        // What tensor parallelism replicates instead of cutting (see `decoder_shard::shard_layer`): MLA keeps its
+        // latent KV on every rank and cuts only the head-wise projections; the recurrent mixers run replicated with
+        // a row-parallel output projection; a joined query/key norm, value experts and the sub-norms are joined over
+        // the group. What stays refused by name is a per-layer geometry, which the head split cannot honour.
         let unsupported = if cfg.bitnet_activation_quant {
             // The per-token maximum is over the whole hidden width; a rank
             // sees only its heads' slice of the attention output (and its
             // slice of the down projection), which changes the scale.
             Some("BitLinear activation quantization (per-token maximum over the full width)")
-        } else if cfg.mla.is_some() {
-            Some("multi-head latent attention")
-        } else if cfg.delta.is_some() {
-            Some("Gated DeltaNet layers")
-        } else if cfg.mamba.is_some() || cfg.mamba1.is_some() || cfg.rwkv.is_some() {
-            Some("state-space layers")
-        } else if cfg.shortconv.as_ref().is_some_and(|s| s.layers.iter().any(|&c| c)) {
-            Some("short-convolution layers")
-        } else if cfg.value_experts.is_some() {
-            Some("value experts")
-        } else if cfg.qk_norm == QkNorm::Full {
-            Some("a query/key norm over all heads")
+        } else if !cfg.uniform_geometry() {
+            Some("per-layer attention geometry")
         } else {
             None
         };
@@ -129,15 +148,20 @@ pub fn check_model(mapping: &MappedGguf, cfg: &ModelConfig, par: &ParallelConfig
                 "{} uses {what}, which cannot be split across tensor-parallel ranks; use --pipeline-parallel-size to spread its layers instead",
                 cfg.arch
             ));
-        } else if let Err(e) = attention_split(cfg.heads, cfg.kv_heads, tp) {
+        } else if cfg.mla.is_none() {
+            if let Err(e) = attention_split(cfg.heads, cfg.kv_heads, par.attn_tp()) {
+                problems.push(e);
+            }
+        } else if let Err(e) = attention_split(cfg.heads, cfg.heads, par.attn_tp()) {
             problems.push(e);
         }
         if let Some(moe) = &cfg.moe {
-            if moe.latent.is_some() {
-                problems.push(format!("{}: latent mixture-of-experts layers are not supported with tensor parallelism", cfg.arch));
-            }
-            if par.expert_parallel && moe.experts < tp {
-                problems.push(format!("--expert-parallel needs at least one expert per rank: the model has {} experts for {tp} ranks", moe.experts));
+            if par.expert_parallel && moe.experts < par.tp / par.hybrid_ep.max(1) {
+                problems.push(format!(
+                    "--expert-parallel needs at least one expert per rank: the model has {} experts for {} ranks",
+                    moe.experts,
+                    par.tp / par.hybrid_ep.max(1)
+                ));
             }
         } else if par.expert_parallel {
             problems.push("--expert-parallel was given but the model has no experts".into());
@@ -175,13 +199,22 @@ pub fn check_model(mapping: &MappedGguf, cfg: &ModelConfig, par: &ParallelConfig
             }
         };
         let dv = cfg.value_dim;
+        let attn_tp = par.attn_tp();
         for layer in 0..cfg.layers {
             let p = format!("blk.{layer}");
-            split_k(&mut problems, &format!("{p}.attn_output.weight"), cfg.heads * dv, tp);
+            // The attention output projection and the query projection are cut over the attention ranks; under MLA
+            // the value width is the latent value width, not the model's.
+            let (out_w, _out_dv) = if cfg.mla.is_some() {
+                (cfg.heads * cfg.mla.as_ref().map_or(dv, |m| m.value), cfg.mla.as_ref().map_or(dv, |m| m.value))
+            } else {
+                (cfg.heads * dv, dv)
+            };
+            split_k(&mut problems, &format!("{p}.attn_output.weight"), out_w, attn_tp);
             for name in ["attn_q", "ffn_up", "ffn_gate"] {
                 let full = format!("{p}.{name}.weight");
                 if let Some((_, d)) = dims(mapping, &full) {
-                    split_n(&mut problems, &full, d.get(1).copied().unwrap_or(0), tp);
+                    let parts = if name == "attn_q" { attn_tp } else { tp };
+                    split_n(&mut problems, &full, d.get(1).copied().unwrap_or(0), parts);
                 }
             }
             if let Some((_, d)) = dims(mapping, &format!("{p}.ffn_down.weight")) {

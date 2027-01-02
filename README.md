@@ -229,7 +229,10 @@ not a repeated benchmark or an AMD/multi-GPU result.
   `auto` lets the planner choose tensor / pipeline / expert parallelism for identical GPUs, `fllm-rs plan-cluster` shows it), `--tensor-split 3,1` sets the shares, `fllm-rs devices --split MODEL
   --device a,b` shows the plan. Run on an NVIDIA GPU, an Intel iGPU and the CPU of one laptop (Vulkan; the text is right, it is not faster than
   the NVIDIA GPU alone); equal to the single-device result in tests with CPU stages; real N-GPU speed-ups, NCCL between several CUDA cards and
-  RCCL on AMD cards (MI300 / MI350 / MI355X nodes) are **unmeasured / never run**; what 8-GPU data-center nodes need and how fLLM compares with
+  RCCL on AMD cards (MI300 / MI350 / MI355X nodes) are **unmeasured / never run**; a group spread over several
+  machines (`--nnodes N --node-rank R`) comes back by itself after a node was lost and restarted, however often
+  and on however many nodes (fresh attempt identity per start, old addresses cleared before the new one is
+  published); what 8-GPU data-center nodes need and how fLLM compares with
   TensorRT-LLM and vLLM is in [docs/datacenter-gap.md](docs/datacenter-gap.md), the split itself in [docs/multi-gpu.md](docs/multi-gpu.md). Without a list one server process uses one device. See
   [docs/device-selection.md](docs/device-selection.md).
 - **CUDA.** int8 dot-product and tensor-core GEMMs for quantized weights, Marlin for AWQ/GPTQ/FP4,

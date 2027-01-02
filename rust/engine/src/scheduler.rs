@@ -206,6 +206,9 @@ pub struct SchedulerConfig {
     pub max_num_seqs: usize,
     pub max_num_batched_tokens: usize,
     pub prefix_cache: bool,
+    /// Attention-data-parallel size of the parallel group (1 = off): the block pool is split into this many
+    /// replica segments and every sequence is placed on one replica for its whole life.
+    pub attention_dp: usize,
     pub preemption: String,
     pub speculative_lookup: usize,
     pub speculative_window: usize,
@@ -268,6 +271,7 @@ impl Default for SchedulerConfig {
     fn default() -> Self {
         Self {
             block_size: 16,
+            attention_dp: 1,
             max_num_seqs: 16,
             max_num_batched_tokens: 512,
             prefix_cache: true,
@@ -595,6 +599,19 @@ impl Scheduler {
         if !self.bm.tables.contains_key(&sid) {
             self.bm.new_table(sid)?
         }
+        // Attention-data-parallel placement: the sequence keeps one replica for its whole life. Choose it by the
+        // cached prefix it can reuse on that replica (longest leading run of chain hashes whose cached blocks sit
+        // in the segment), then by free blocks in the segment, then by fewest running sequences there.
+        if self.cfg.attention_dp > 1 && !self.bm.seq_replica.contains_key(&sid) {
+            let n_full0 = prompt.len().saturating_sub(1) / self.cfg.block_size;
+            let (salt0, items0) = {
+                let seq = &self.sequences[&sid];
+                (seq.prefix_salt, seq.media_item_hashes.clone())
+            };
+            let hashes0 = chain_hashes(&prompt, n_full0, self.cfg.block_size, prefix_seed() ^ salt0, &items0);
+            let replica = self.place_replica(sid, &hashes0);
+            self.bm.set_replica(sid, replica);
+        }
         let n_full = prompt.len().saturating_sub(1) / self.cfg.block_size;
         // the chain of this prompt: the seed and salt at the root; the hash of a picture is
         // mixed into the first block that holds one of its placeholders, so everything before
@@ -615,6 +632,23 @@ impl Scheduler {
                 (1..=n_full).rev().find(|&k| self.ckpt_index.get(&hashes[k - 1]) == Some(&(k * self.cfg.block_size)) || self.ckpt_disk.get(&hashes[k - 1]) == Some(&(k * self.cfg.block_size))).unwrap_or(0)
             } else {
                 n_full
+            };
+            // segmented pools: reuse stops at the placed replica's segment boundary (a cached block of another
+            // replica is never claimed — `claim_block_for` would refuse it)
+            let limit = if self.cfg.attention_dp > 1 {
+                let replica = self.bm.replica_of(sid);
+                let mut run = 0usize;
+                if let Some(pc) = &self.pc {
+                    for &h in &hashes[..limit] {
+                        match pc.block_of(h) {
+                            Some(bid) if bid >= 0 && self.bm.allocator.segment_of(bid as usize) == replica => run += 1,
+                            _ => break,
+                        }
+                    }
+                }
+                run
+            } else {
+                limit
             };
             if limit > 0 {
                 let (pc, bm) = (&mut self.pc, &mut self.bm);
@@ -809,6 +843,46 @@ impl Scheduler {
             self.bm.allocator.dec_ref(shared)?;
         }
         Ok(())
+    }
+
+    /// Choose the attention-data-parallel replica for a new sequence: most cached prefix blocks reusable on the
+    /// replica, then most free blocks in its segment, then fewest running sequences there. Deterministic.
+    fn place_replica(&self, _sid: i64, hashes: &[u64]) -> usize {
+        let dp = self.cfg.attention_dp.max(1);
+        // leading cached run per replica: walk the chain while the cached block sits in one segment
+        let mut best_prefix = vec![0usize; dp];
+        if let Some(pc) = &self.pc {
+            let mut run_seg: Option<usize> = None;
+            let mut run_len = 0usize;
+            for &h in hashes {
+                match pc.block_of(h) {
+                    Some(bid) if bid >= 0 => {
+                        let seg = self.bm.allocator.segment_of(bid as usize);
+                        match run_seg {
+                            Some(s) if s == seg => run_len += 1,
+                            _ => {
+                                if let Some(s) = run_seg {
+                                    best_prefix[s] = best_prefix[s].max(run_len);
+                                }
+                                run_seg = Some(seg);
+                                run_len = 1;
+                            }
+                        }
+                    }
+                    _ => break,
+                }
+            }
+            if let Some(s) = run_seg {
+                best_prefix[s] = best_prefix[s].max(run_len);
+            }
+        }
+        let mut running_on = vec![0usize; dp];
+        for &s in &self.running {
+            running_on[self.bm.replica_of(s).min(dp - 1)] += 1;
+        }
+        (0..dp)
+            .max_by_key(|&r| (best_prefix[r], self.bm.allocator.available_for(r), std::cmp::Reverse(running_on[r]), std::cmp::Reverse(r)))
+            .unwrap_or(0)
     }
 
     fn admit_waiting(&mut self) -> Result<(), SchedulerError> {

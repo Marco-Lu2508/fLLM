@@ -858,6 +858,10 @@ impl RustDecoder {
         kvl.value_words.truncate(1);
         kvl.key_total = kvl.key_words[0];
         kvl.value_total = kvl.value_words[0];
+        let expert_count = match &layer.ffn {
+            Ffn::Moe(m) => m.experts.len(),
+            _ => 0,
+        };
         Ok(Self {
             ngram: None,
             ngram_store: std::sync::Mutex::new(NgramStore::default()),
@@ -930,6 +934,11 @@ impl RustDecoder {
             row_positions3: std::sync::Mutex::new(None),
             row_deepstack: std::sync::Mutex::new(None),
             row_visible_lengths: std::sync::Mutex::new(None),
+            row_replicas: std::sync::Mutex::new(None),
+            expert_placement: std::sync::Mutex::new(None),
+            expert_load_window: std::sync::Mutex::new(crate::parallel::eplb::ExpertLoad::new(1, expert_count)),
+            expert_window_tokens: std::sync::atomic::AtomicU64::new(0),
+            dp_pool_offset: 0,
             v4: None,
             nemo: None,
             inkling: None,

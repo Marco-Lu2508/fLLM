@@ -5024,6 +5024,68 @@ impl Stream for CudaStream {
         Ok(true)
     }
 
+    /// The attention-DP branch gather's device all-gather over this stream (the FP32 activations).
+    fn device_all_gather(
+        &mut self,
+        buf: &DeviceBuffer,
+        len: usize,
+        recv: &mut DeviceBuffer,
+        group: &dyn crate::comm::DeviceCollectives,
+    ) -> Result<bool, BackendError> {
+        use crate::comm::DType;
+        if self.act != ActDtype::F32 {
+            return Ok(false);
+        }
+        if len == 0 {
+            return Ok(true);
+        }
+        let recv_values = recv.size / 4;
+        if !recv_values.is_multiple_of(len) {
+            return Err(invalid(format!("all-gather recv buffer of {recv_values} values is not a whole multiple of the per-rank count {len}")));
+        }
+        if len * 4 > buf.size {
+            return Err(invalid(format!("all-gather of {len} values per rank on {} / {} byte buffers", buf.size, recv.size)));
+        }
+        let send_ptr = dev_ptr(buf)? as u64;
+        let recv_ptr = dev_ptr(recv)? as u64;
+        // SAFETY: live stream; the call enqueues the deferred work of the stream and returns the native handle (null on error).
+        let native = unsafe { fllm_cuda_stream_native(self.raw) };
+        if native.is_null() {
+            return Err(BackendError::BufferError("cannot get the native stream for the all-gather".into()));
+        }
+        group.all_gather(send_ptr, recv_ptr, len, DType::F32, native as u64).map_err(BackendError::BufferError)?;
+        Ok(true)
+    }
+
+    /// The expert dispatch's device all-to-all over this stream (the FP32 activations of the grouped shape).
+    fn device_all_to_all(
+        &mut self,
+        send: &DeviceBuffer,
+        send_counts: &[usize],
+        recv: &mut DeviceBuffer,
+        recv_counts: &[usize],
+        group: &dyn crate::comm::DeviceCollectives,
+    ) -> Result<bool, BackendError> {
+        use crate::comm::DType;
+        if self.act != ActDtype::F32 {
+            return Ok(false);
+        }
+        let send_total: usize = send_counts.iter().sum();
+        let recv_total: usize = recv_counts.iter().sum();
+        if send_total * 4 > send.size || recv_total * 4 > recv.size {
+            return Err(invalid(format!("all-to-all of {send_total} sent / {recv_total} received values on {} / {} byte buffers", send.size, recv.size)));
+        }
+        let send_ptr = dev_ptr(send)? as u64;
+        let recv_ptr = dev_ptr(recv)? as u64;
+        // SAFETY: live stream; the call enqueues the deferred work of the stream and returns the native handle (null on error).
+        let native = unsafe { fllm_cuda_stream_native(self.raw) };
+        if native.is_null() {
+            return Err(BackendError::BufferError("cannot get the native stream for the all-to-all".into()));
+        }
+        group.all_to_all(send_ptr, send_counts, recv_ptr, recv_counts, DType::F32, native as u64).map_err(BackendError::BufferError)?;
+        Ok(true)
+    }
+
     fn wait_stream(&mut self, other: &mut dyn Stream) -> Result<(), BackendError> {
         let other_ptr = other.raw_stream_ptr() as *mut RawStream;
         if !other_ptr.is_null() {

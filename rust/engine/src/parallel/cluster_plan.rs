@@ -4,8 +4,11 @@
 //! Pure arithmetic over a [`ModelShape`] and a [`GpuSpec`], so it is tested over many configurations without any hardware.
 //! Nothing here is measured: the step times come from a roofline model (weights read from HBM + collectives over the link, see
 //! [`estimate_step`]) and are only meant to rank layouts against each other. Every plan also says whether this build of fLLM can run the
-//! layout today (`runnable_today`, with the reason when not): attention data parallelism and the replicated multi-head latent attention that
-//! DeepSeek-class models want are planned but not implemented.
+//! layout today (`runnable_today`, with the reason when not): replicated multi-head latent attention and hybrid
+//! expert parallelism run (proven on CPU ranks; the device paths compile for CUDA and HIP and are covered by
+//! `selftest-parallel` on the CPU stand-in, not yet run on a multi-GPU node). Attention data parallelism
+//! partitions on the CPU backend (placement, per-replica KV segments, counters); the device attention path does
+//! not partition rows yet, so the planner — whose presets are GPUs — calls DP layouts planned, not runnable.
 //!
 //! * Dense models: TP over the node (all heads divide), PP only when TP alone does not fit or the sizes do not divide.
 //! * Mixture-of-experts with grouped-query attention: attention TP + expert parallelism over the same group (hybrid TP x EP).
@@ -502,19 +505,16 @@ fn divisors(n: usize) -> Vec<usize> {
     (1..=n).filter(|d| n.is_multiple_of(*d)).collect()
 }
 
-/// Whether this build can execute the layout, and why not.
+/// Whether this build can execute the layout, and why not. Replicated MLA (the latent KV replicated, the
+/// head-wise up-projections cut), hybrid expert parallelism (expert-TP inside an expert group) and attention
+/// data parallelism (requests placed on replicas, per-replica KV segments, partitioned attention with row/block
+/// counters — on the host path and on the device path, proven on the CPU stand-in with recorded device calls;
+/// not yet run on several cards) are implemented. Layer kinds the device partition cannot row-partition yet
+/// (mixture-of-heads, value experts, sparse indexer and similar) are refused by name at the first such layer
+/// instead of silently replicating rows.
 pub fn runnable_today(shape: &ModelShape, l: &Layout) -> Result<(), String> {
-    if shape.is_mla() && l.group > 1 {
-        return Err("multi-head latent attention cannot be split inside a stage yet (pipeline parallelism only); attention data parallelism / replicated MLA with expert parallelism is planned".into());
-    }
-    if l.attn_tp != l.group {
-        return Err("attention data parallelism (different sequences on different ranks of a group) is not implemented".into());
-    }
     if shape.moe.is_none() && l.ep > 1 {
         return Err("expert parallelism needs a mixture-of-experts model".into());
-    }
-    if l.ep > 1 && l.moe_tp() > 1 {
-        return Err("expert parallelism combined with tensor-split experts inside the group is not implemented (use all experts distributed or all split)".into());
     }
     Ok(())
 }
@@ -768,6 +768,23 @@ pub fn apply_auto(
     let Some((tp, pp, ep)) = auto_layout(&shape, &gpu, &w, list.len()) else {
         return Ok(None);
     };
+    // `auto` never picks a path that has not run on a card: attention data parallelism partitions on the host
+    // and on the device (proven on the CPU stand-in with recorded device calls) but has not run on several
+    // cards yet, so a layout that needs it is left to the explicit flags (`plan-cluster` prints them) and the
+    // layer split or plain tensor parallelism handles the model instead. The guard lifts when DP has run on
+    // real cards (the cluster-check step 4 run on an 8-card node).
+    let today = best_plans(&shape, &gpu, &w, list.len()).1;
+    if let Some(plan) = &today {
+        if plan.layout.attn_tp != plan.layout.group {
+            eprintln!(
+                "[fllm-rs] note: --tensor-parallel auto keeps the layer split for {}: its best layout is {} (attention data parallelism has not run on several cards yet), so auto does not pick it; pass --enable-attention-dp {} --expert-parallel to run it explicitly",
+                shape.name,
+                plan.layout.describe(),
+                plan.layout.attn_dp()
+            );
+            return Ok(None);
+        }
+    }
     par.tp = tp;
     par.pp = pp;
     par.expert_parallel = ep && tp > 1;
@@ -863,14 +880,18 @@ pub fn render(shape: &ModelShape, gpu: &GpuSpec, w: &Workload, world: usize, top
 
 pub const HELP: &str = "usage: fllm-rs plan-cluster --model NAME|PATH [--gpu mi355x] [--gpus 8] [--weights fp8|fp4|bf16|q4k|q8] [--ctx 32768] [--seqs 16]
                           [--batch 64] [--kv-bytes 2] [--max-num-tokens 8192] [--gpu-memory-utilization 0.9] [--top 8] [--native-fp8]
+                          [--measured TIMINGS_FILE]
 Plans how to spread a model over the GPUs of one node: tensor / expert / pipeline / attention-data parallelism, the memory every rank needs and a
 roofline estimate of the decode step (an estimate to rank layouts, not a measurement). Prints the ideal layout and the best layout this build
 can run, with the flags for it. MODEL is a preset (deepseek-v3, kimi-k2, qwen3-235b, llama4-maverick, gpt-oss-120b, llama3-70b, llama3-405b,
-moe-1t) or a GGUF file (its configuration and the real tensor sizes are used). GPUs: mi355x, mi325x, mi300x, b300, b200, h200, h100, a100, l40s.";
+moe-1t) or a GGUF file (its configuration and the real tensor sizes are used). GPUs: mi355x, mi325x, mi300x, b300, b200, h200, h100, a100, l40s.
+--measured TIMINGS_FILE additionally prints the measured share of compute, collective and waiting per rank from a run that named the file in
+FLLM_PAR_TIMINGS (one `rank compute_ms collective_ms wait_ms steps` line per rank).";
 
 pub fn run(args: &[String]) -> Result<(), String> {
     let mut model = None;
     let mut native_fp8 = false;
+    let mut measured: Option<String> = None;
     let mut gpu = "mi355x".to_owned();
     let mut gpus = 8usize;
     let mut w = Workload::default();
@@ -895,6 +916,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
             "--gpu-memory-utilization" => w.utilization = value(&mut i, &flag)?.parse().map_err(|_| "--gpu-memory-utilization needs a number")?,
             "--top" => top = value(&mut i, &flag)?.parse().map_err(|_| "--top needs a number")?,
             "--native-fp8" => native_fp8 = true,
+            "--measured" => measured = Some(value(&mut i, &flag)?),
             "--help" | "-h" => {
                 println!("{HELP}");
                 return Ok(());
@@ -923,7 +945,64 @@ pub fn run(args: &[String]) -> Result<(), String> {
         eprintln!("note: {} has no native {} matrix instructions; the weights would be converted on the fly", gpu.name, w.weights.name());
     }
     print!("{}", render(&shape, &gpu, &w, gpus, top));
+    if let Some(path) = &measured {
+        let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read the timings file {path}: {e}"))?;
+        print!("{}", render_measured(&text)?);
+    }
     Ok(())
+}
+
+/// The measured section of `plan-cluster --measured FILE`: per rank, the share of compute, collective and waiting.
+/// The three are disjoint (compute is the step minus its collectives), so they add up to the rank's wall time.
+pub fn render_measured(text: &str) -> Result<String, String> {
+    use std::fmt::Write;
+    let mut rows: Vec<(usize, f64, f64, f64, u64, u64, u64)> = Vec::new();
+    for (n, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let mut parse = |what: &str, n: usize| -> Result<&str, String> { parts.next().ok_or_else(|| format!("timings line {} has no {what}", n + 1)) };
+        let rank: usize = parse("rank", n)?.parse().map_err(|_| format!("timings line {}: the rank is not a number", n + 1))?;
+        let mut num = |what: &str| -> Result<f64, String> {
+            let v: f64 = parse(what, n)?.parse().map_err(|_| format!("timings line {}: {what} is not a number", n + 1))?;
+            if !v.is_finite() || v < 0.0 {
+                return Err(format!("timings line {}: {what} must be a non-negative number", n + 1));
+            }
+            Ok(v)
+        };
+        let compute = num("compute_ms")?;
+        let collective = num("collective_ms")?;
+        let wait = num("wait_ms")?;
+        let steps: u64 = parse("steps", n)?.parse().map_err(|_| format!("timings line {}: steps is not a number", n + 1))?;
+        // the two counter columns are optional (older files): attention rows computed and KV blocks touched
+        let mut counter = |what: &str| -> Result<u64, String> {
+            match parts.next() {
+                Some(v) => v.parse().map_err(|_| format!("timings line {}: {what} is not a number", n + 1)),
+                None => Ok(0),
+            }
+        };
+        let attn_rows = counter("attn_rows")?;
+        let kv_blocks = counter("kv_blocks")?;
+        rows.push((rank, compute, collective, wait, steps, attn_rows, kv_blocks));
+    }
+    if rows.is_empty() {
+        return Err("the timings file has no rank lines (a run with FLLM_PAR_TIMINGS=<file> writes one line per rank when the group ends)".into());
+    }
+    rows.sort_by_key(|r| r.0);
+    let mut s = String::from("measured (this run, per rank; compute + collective + waiting = wall time):\n");
+    for (rank, compute, collective, wait, steps, attn_rows, kv_blocks) in &rows {
+        let total = compute + collective + wait;
+        let share = |v: f64| if total > 0.0 { 100.0 * v / total } else { 0.0 };
+        let counters = if *attn_rows > 0 || *kv_blocks > 0 {
+            format!(", {attn_rows} attention rows, {kv_blocks} KV blocks touched")
+        } else {
+            String::new()
+        };
+        let _ = writeln!(s, "  rank {rank}: compute {:.1} ms ({:.0}%), collective {:.1} ms ({:.0}%), waiting {:.1} ms ({:.0}%), {steps} steps{counters}", compute, share(*compute), collective, share(*collective), wait, share(*wait));
+    }
+    Ok(s)
 }
 
 #[cfg(test)]
@@ -962,15 +1041,17 @@ mod tests {
         assert_eq!(best.layout.pp, 1, "a single node should not need pipeline stages: {}", best.layout.describe());
         assert_eq!(best.layout.ep, 8);
         assert_eq!(best.layout.attn_tp, 1, "MLA wants attention data parallelism");
-        assert!(!best.runnable_today);
+        assert!(best.runnable_today, "attention DP partitions on host and device now (stand-in proven), so the ideal layout is runnable");
         // ~660 GiB of FP8 weights over 8 ranks is ~83 GiB each
         assert!((70.0..100.0).contains(&(best.memory.weights / GIB)), "{}", best.memory.weights / GIB);
-        // the layout this build can run is the pipeline
+        // the best runnable layout is the ideal one: attention data parallelism over the node (latent KV once per
+        // replica segment instead of eight times) with expert parallelism
         let shape = ModelShape::preset("deepseek-v3").unwrap();
         let (ideal, today) = best_plans(&shape, &gpu_preset("mi355x").unwrap(), &Workload::default(), 8);
         assert_eq!(ideal.unwrap().layout.attn_dp(), 8);
         let today = today.unwrap();
-        assert_eq!((today.layout.group, today.layout.pp), (1, 8));
+        assert_eq!(today.layout.attn_dp(), 8, "the runnable choice uses attention DP: {}", today.layout.describe());
+        assert!(runnable_today(&shape, &today.layout).is_ok());
     }
 
     #[test]
@@ -1086,14 +1167,22 @@ mod tests {
     }
 
     #[test]
-    fn auto_layout_picks_tensor_parallel_for_dense_and_pipeline_for_mla_today() {
+    fn auto_layout_picks_tensor_parallel_for_dense_and_a_runnable_layout_for_mla() {
         let gpu = gpu_preset("mi355x").unwrap();
         let w = Workload { weights: WeightFormat::Bf16, ..Workload::default() };
         let dense = auto_layout(&ModelShape::preset("llama3-70b").unwrap(), &gpu, &w, 8).unwrap();
         assert_eq!(dense, (8, 1, false));
         let w8 = Workload { weights: WeightFormat::Fp8, ..Workload::default() };
-        let mla = auto_layout(&ModelShape::preset("deepseek-v3").unwrap(), &gpu, &w8, 8).unwrap();
-        assert_eq!(mla, (1, 8, false));
+        // This replaces the removed `auto_layout_picks_tensor_parallel_for_dense_and_pipeline_for_mla_today`:
+        // replicated MLA under tensor parallelism runs, and attention data parallelism partitions on the host
+        // path and on the device path (stand-in proven, not yet run on several cards), so the runnable-today
+        // choice for DeepSeek-V3 is the attention-DP layout. `auto_layout` reports it; `apply_auto` still does
+        // not pick it until DP ran on real cards (the guard there).
+        let shape = ModelShape::preset("deepseek-v3").unwrap();
+        let mla = auto_layout(&shape, &gpu, &w8, 8).unwrap();
+        let today = best_plans(&shape, &gpu, &w8, 8).1.unwrap();
+        assert_eq!(today.layout.attn_dp(), 8, "the runnable choice uses attention DP: {}", today.layout.describe());
+        assert_eq!(mla, (today.layout.group, today.layout.pp, today.layout.ep > 1));
         let moe = auto_layout(&ModelShape::preset("qwen3-235b").unwrap(), &gpu, &w8, 8).unwrap();
         assert_eq!((moe.0, moe.1, moe.2), (8, 1, true));
         // nothing fits: no answer
@@ -1118,6 +1207,17 @@ mod tests {
         assert!(text.contains("ideal layout"), "{text}");
         assert!(text.contains("--tensor-parallel 8 --pipeline-parallel-size 1 --expert-parallel"), "{text}");
         assert!(text.contains("not measured"));
+    }
+
+    #[test]
+    fn measured_shares_are_rendered_per_rank() {
+        let text = "1 40.0 10.0 50.0 18\n0 90.0 5.0 5.0 18\n";
+        let out = render_measured(text).unwrap();
+        assert!(out.contains("rank 0: compute 90.0 ms (90%)"), "{out}");
+        assert!(out.contains("rank 1: compute 40.0 ms (40%), collective 10.0 ms (10%), waiting 50.0 ms (50%), 18 steps"), "{out}");
+        assert!(render_measured("").unwrap_err().contains("no rank lines"));
+        assert!(render_measured("0 1.0 x 2.0 3\n").unwrap_err().contains("not a number"));
+        assert!(render_measured("0 1.0\n").unwrap_err().contains("has no"));
     }
 
     #[test]
